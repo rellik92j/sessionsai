@@ -60,6 +60,7 @@ Click a session to open its transcript. Your prompts are on the right and Claude
 - **An open transcript keeps up with its session.** When the session's log grows (you're talking to Claude in a terminal, say, or in another chat), new messages and results appear in the tab as they arrive, without moving your scroll position, losing a half-typed message or collapsing what you expanded. If you're at the bottom, the tab follows along. If you've scrolled up, the jump-to-latest button gets a dot and reads "New messages below" until you reach the bottom. A subagent's **Open run** tab updates the same way while that run is still writing.
 - **Two processes on one session.** If two Claude Code processes write to the same session at once, its log forks into two branches. Each reply stays under the prompt it answers, and a reply that was logged after the other branch went on is marked **other branch**. When the other branch's real answer arrives, the placeholder reply ("No response requested.") that closed that turn is hidden.
 - Transcripts open in a single preview tab that the next one replaces, so tabs don't pile up. Double-click a session, or click **Keep open**, to give it a tab of its own.
+- **Zoom a transcript without zooming VS Code.** Hold Ctrl (Cmd on macOS) and scroll, or pinch on a trackpad, to make everything in the tab bigger or smaller, from 70% to 200%. Ctrl+0 (Cmd+0) puts it back to 100%. Every transcript tab uses the same size, and it's remembered for next time.
 
 ### See what a session used and cost
 
@@ -193,9 +194,9 @@ In the sidebar:
 | Enter | Open transcript |
 | Ctrl+Enter (Cmd+Enter on macOS) | Resume |
 
-In a transcript: F3 / Shift+F3 step through search matches, and Esc clears them. In the message box, Enter sends and Shift+Enter adds a line.
+In a transcript: F3 / Shift+F3 step through search matches, and Esc clears them. Ctrl+scroll (Cmd+scroll on macOS) zooms the transcript, and Ctrl+0 (Cmd+0) resets it. In the message box, Enter sends and Shift+Enter adds a line.
 
-The **SessionsAI: Search Sessions…** command in the Command Palette searches transcripts too, **SessionsAI: Search Sessions for This File** searches for the file in the active editor, and **SessionsAI: Open Overview** opens the overview.
+The **SessionsAI: Search Sessions…** command in the Command Palette searches transcripts too, **SessionsAI: Search Sessions for This File** searches for the file in the active editor, and **SessionsAI: Open Overview** opens the overview. With a transcript in front, **SessionsAI: Zoom In Transcript**, **Zoom Out Transcript** and **Reset Transcript Zoom** change its size from the keyboard; you can give them shortcuts of your own in Keyboard Shortcuts.
 
 ## Settings
 
@@ -213,6 +214,7 @@ The **SessionsAI: Search Sessions…** command in the Command Palette searches t
 | `claudeSessions.terminalLocation` | `editor` | Open CLI terminals as an `editor` tab or in the bottom `panel`. |
 | `claudeSessions.showThinking` | `false` | Show Claude's thinking blocks in transcripts. |
 | `claudeSessions.transcriptLineWidth` | `full` | How wide transcript text gets: `full` (the whole column), `comfortable` (about 95 characters) or `narrow` (about 75). Code and tool output always use the full column. |
+| `claudeSessions.transcriptZoom` | `100` | How big everything in a transcript tab is drawn, in percent, from 70 to 200. Ctrl+scroll in a transcript changes it. |
 | `claudeSessions.reuseTranscriptTab` | `true` | Reuse one preview tab for transcripts. When off, every transcript gets its own tab. |
 | `claudeSessions.closeTranscriptOnResume` | `true` | Close a transcript tab when you resume, continue or open its session from it. |
 

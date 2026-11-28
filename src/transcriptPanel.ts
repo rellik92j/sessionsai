@@ -74,6 +74,9 @@ const LIVE_REDRAW_MS = 60;
  */
 const FOCUS_ON_LOAD_MS = 1_500;
 
+/** How long after the last zoom step the level is written to the transcriptZoom setting: one write per wheel turn. */
+const ZOOM_WRITE_DELAY = 400;
+
 /** Messages that act on the session as a whole: resuming, continuing, sending or renaming. A subagent tab ignores them. */
 const SESSION_ACTIONS = new Set([
   'resume',
@@ -152,6 +155,11 @@ export class TranscriptPanels {
   private readonly closing = new Map<SessionChat, { key: string; done: Promise<void> }>();
   /** When a session's own ended chats last heard from their process, by session key: their log writes are not another writer's. */
   private readonly ownActivity = new Map<string, number>();
+  /** The transcript tabs' zoom level in percent, the same in every tab (claudeSessions.transcriptZoom). */
+  private zoom = zoomSetting();
+  /** A write of `zoom` to the setting, waiting for the wheel to stop. */
+  private zoomTimer: NodeJS.Timeout | undefined;
+  private zoomWriting = false;
 
   constructor(
     private readonly extensionUri: vscode.Uri,
@@ -224,6 +232,70 @@ export class TranscriptPanels {
     }
   }
 
+  /**
+   * Zooms every transcript tab one step in (1) or out (-1), or back to 100% (0): Ctrl+wheel in a tab, Ctrl+0 and the
+   * zoom commands. The tabs follow at once; the setting is written a moment later, once the wheel has stopped.
+   */
+  zoomBy(dir: 1 | -1 | 0): number {
+    this.setZoom(dir === 0 ? 100 : stepZoom(this.zoom, dir), true);
+    return this.zoom;
+  }
+
+  /** Applies a transcriptZoom setting changed by hand (settings.json, the Settings editor, another window). */
+  applyZoomSetting(): void {
+    // Our own write, or one still to come, carries the level the tabs already show.
+    if (this.zoomTimer || this.zoomWriting) {
+      return;
+    }
+    const value = zoomSetting();
+    if (value !== this.zoom) {
+      this.setZoom(value, false, false);
+    }
+  }
+
+  private setZoom(value: number, show: boolean, write = true): void {
+    this.zoom = clampZoom(value);
+    for (const tab of this.tabs()) {
+      panelPost(tab, { type: 'zoom', value: this.zoom, show });
+    }
+    if (write) {
+      clearTimeout(this.zoomTimer);
+      this.zoomTimer = setTimeout(() => void this.writeZoom(), ZOOM_WRITE_DELAY);
+    }
+  }
+
+  private async writeZoom(): Promise<void> {
+    this.zoomTimer = undefined;
+    this.zoomWriting = true;
+    try {
+      const config = vscode.workspace.getConfiguration('claudeSessions');
+      // Where the level is set already; a workspace's own level stays the workspace's.
+      const inspect = config.inspect?.<number>('transcriptZoom');
+      const workspace = inspect?.workspaceValue !== undefined;
+      const value = this.zoom === 100 && !workspace ? undefined : this.zoom;
+      await config.update('transcriptZoom', value, workspace ? vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global);
+    } catch (err) {
+      logChat(`Could not save the transcript zoom: ${(err as Error).message}`);
+    } finally {
+      this.zoomWriting = false;
+    }
+  }
+
+  /** Which transcript tabs have the keyboard, for the claudeSessions.transcriptFocus context (Ctrl+0). */
+  private readonly focused = new Set<TranscriptTab>();
+
+  private setFocused(tab: TranscriptTab, on: boolean): void {
+    const before = this.focused.size > 0;
+    if (on && !tab.disposed) {
+      this.focused.add(tab);
+    } else {
+      this.focused.delete(tab);
+    }
+    if (before !== this.focused.size > 0) {
+      void vscode.commands.executeCommand('setContext', 'claudeSessions.transcriptFocus', this.focused.size > 0);
+    }
+  }
+
   async open(session: SessionInfo, highlight: string[] = [], keepOpen = false, run?: SubagentRun): Promise<void> {
     const usePreview = !keepOpen && vscode.workspace.getConfiguration('claudeSessions').get<boolean>('reuseTranscriptTab', true);
     const key = tabKey(session, run);
@@ -279,6 +351,7 @@ export class TranscriptPanels {
     }
     panel.onDidDispose(() => {
       tab.disposed = true;
+      this.setFocused(tab, false);
       tab.watcher?.disposable.dispose();
       tab.watcher = undefined;
       // Closing the tab ends its chat: stdin closed, killed if it will not exit.
@@ -304,6 +377,17 @@ export class TranscriptPanels {
           panel.reveal(panel.viewColumn, false);
         }
         focusOnLoad = false;
+        return;
+      }
+      if (msg?.command === 'zoom') {
+        // Ctrl+wheel in the page: one step, for every transcript tab (subagent runs too).
+        if (msg.step === 1 || msg.step === -1) {
+          this.zoomBy(msg.step);
+        }
+        return;
+      }
+      if (msg?.command === 'pageFocus') {
+        this.setFocused(tab, msg.focused === true);
         return;
       }
       if (tab.run && SESSION_ACTIONS.has(msg?.command)) {
@@ -720,6 +804,11 @@ export class TranscriptPanels {
    * shutting down, from tabs closed or chats ended just before, and waits for all of them.
    */
   dispose(turnGraceMs = 1500, graceMs = 1500): Promise<void> {
+    if (this.zoomTimer) {
+      // A zoom the wheel made just before the window closed is still kept.
+      clearTimeout(this.zoomTimer);
+      void this.writeZoom();
+    }
     for (const chat of [...this.closing.keys()]) {
       void chat.dispose(turnGraceMs, graceMs);
     }
@@ -833,6 +922,7 @@ export class TranscriptPanels {
       subagent: run ? { name, agentId: run.agentId ?? '', agentType: run.agentType, description: run.description } : undefined,
       showThinking,
       lineWidth: lineWidthSetting(),
+      zoom: this.zoom,
       composerTarget: this.composerTarget(sourceOf(session)),
       // A rebuilt page starts with the chat as it stands, since a message posted while it loads can be lost.
       chat:
@@ -1160,10 +1250,37 @@ export function lineWidthSetting(): LineWidth {
   return v === 'comfortable' || v === 'narrow' ? v : 'full';
 }
 
+/**
+ * The zoom levels of the transcript tabs, in percent, that Ctrl+wheel and the zoom commands step through. A level set
+ * by hand in settings.json between two of them steps to the next one either way.
+ */
+export const ZOOM_STEPS = [70, 80, 90, 100, 110, 125, 150, 175, 200] as const;
+export const ZOOM_MIN = ZOOM_STEPS[0];
+export const ZOOM_MAX = ZOOM_STEPS[ZOOM_STEPS.length - 1];
+
+/** A zoom level in percent, kept within ZOOM_MIN..ZOOM_MAX; 100 for anything that is not a number. */
+export function clampZoom(value: unknown): number {
+  const n = typeof value === 'number' && Number.isFinite(value) ? Math.round(value) : 100;
+  return Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, n));
+}
+
+/** The next zoom level from `level`: up for 1, down for -1. At either end it stays where it is. */
+export function stepZoom(level: number, dir: 1 | -1): number {
+  const next = dir > 0 ? ZOOM_STEPS.find((s) => s > level) : [...ZOOM_STEPS].reverse().find((s) => s < level);
+  return next ?? clampZoom(level);
+}
+
+/** The claudeSessions.transcriptZoom setting, in percent. */
+export function zoomSetting(): number {
+  return clampZoom(vscode.workspace.getConfiguration('claudeSessions').get<number>('transcriptZoom', 100));
+}
+
 interface HtmlOptions {
   showThinking: boolean;
   /** How wide prose gets; full when omitted. */
   lineWidth?: LineWidth;
+  /** The transcript's zoom level in percent; 100 when omitted. */
+  zoom?: number;
   /** The tool last chosen in a message box for this kind of session; the session's own tool when omitted. */
   composerTarget?: ComposerTarget;
   /**
@@ -1961,6 +2078,9 @@ function buildPage(session: SessionInfo, o: HtmlOptions, parts: PageParts): stri
   const source = SOURCES[sourceOf(session)];
   const claude = source.id === 'claude';
   const sub = o.subagent;
+  // Set by a script at the top of <body>, before anything is drawn: the page's CSP allows no style attribute, and a
+  // number from clampZoom is all that can go in it.
+  const zoom = clampZoom(o.zoom ?? 100) / 100;
   const { title, toolCount } = parts;
   const blocks = parts.blocks.map((b, i) => `<div class="block" data-block="${i}">${b}</div>`).join('\n');
   const keepOpen = o.preview
@@ -2000,6 +2120,7 @@ function buildPage(session: SessionInfo, o: HtmlOptions, parts: PageParts): stri
 <title>${escapeHtml(title)}</title>
 </head>
 <body class="line-${o.lineWidth ?? 'full'}${sub ? ' subagent-run' : ''}" data-session="${escapeHtml((session.key || session.id || '') + (sub ? `#${sub.agentId}` : ''))}"${o.highlight?.length ? ` data-highlight="${escapeHtml(JSON.stringify(o.highlight))}"` : ''}>
+<script nonce="${nonce}">document.body.style.zoom = '${zoom}'; document.body.style.setProperty('--zoom', '${zoom}');</script>
 <nav class="topbar">
   <div class="topbar-title">${mark}<span>${escapeHtml(title)}</span></div>
   <div class="topbar-actions">${actions}

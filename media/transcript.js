@@ -5,6 +5,11 @@
   // A new tab is focused by the workbench before its page exists, and that focus is lost; the extension gives it again.
   vscode.postMessage({ command: 'pageLoaded' });
 
+  /** The page's zoom, 1 at 100% (see "zoom" below). */
+  function zoomFactor() {
+    return Number(document.body.style.zoom) || 1;
+  }
+
   document.addEventListener('click', (e) => {
     const cmd = e.target.closest('[data-cmd]');
     if (cmd) {
@@ -362,12 +367,15 @@
   // ---------- session details side panel ----------
 
   /**
-   * From this width the panel sits beside the conversation, which moves over to make room (must match the
-   * min-width media query in transcript.css). Below it, the panel covers the conversation, so it starts closed
-   * and only opens on request; opening or closing it there isn't remembered for wider tabs.
+   * From this width the panel sits beside the conversation, which moves over to make room (body.side-docked in
+   * transcript.css). Below it, the panel covers the conversation, so it starts closed and only opens on request;
+   * opening or closing it there isn't remembered for wider tabs. The width is in the page's zoomed pixels, so a
+   * zoomed-in page needs a wider tab before the panel docks and the conversation keeps room for a line of prose.
    */
   const SIDE_DOCK_WIDTH = 900;
-  const docked = () => window.innerWidth >= SIDE_DOCK_WIDTH;
+  const docked = () => window.innerWidth / zoomFactor() >= SIDE_DOCK_WIDTH;
+  /** Called after the page's zoom changed, as after a resize; set below when the page has a side panel. */
+  let relayoutSide = () => {};
   const side = document.getElementById('side');
   const sideToggle = document.getElementById('side-toggle');
   function setSide(open, remember) {
@@ -380,17 +388,20 @@
     }
   }
   if (side && sideToggle) {
+    document.body.classList.toggle('side-docked', docked());
     setSide(docked() && saved.sideOpen !== false);
     sideToggle.addEventListener('click', () => setSide(!document.body.classList.contains('side-open'), true));
     document.getElementById('side-close').addEventListener('click', () => setSide(false, true));
-    // A tab that narrows (an editor split, a smaller window) closes the panel rather than letting it cover the
-    // conversation; widening again brings back what was chosen while it was docked.
+    // A tab that narrows (an editor split, a smaller window, zooming in) closes the panel rather than letting it cover
+    // the conversation; widening again brings back what was chosen while it was docked.
     let wasDocked = docked();
-    window.addEventListener('resize', () => {
+    relayoutSide = () => {
       const now = docked();
+      document.body.classList.toggle('side-docked', now);
       if (now !== wasDocked) setSide(now && saved.sideOpen !== false);
       wasDocked = now;
-    });
+    };
+    window.addEventListener('resize', relayoutSide);
     wireSections();
   }
 
@@ -440,6 +451,106 @@
   window.addEventListener('scroll', onScroll, { passive: true });
   jump.addEventListener('click', () => window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'smooth' }));
 
+  // ---------- zoom ----------
+
+  // Ctrl+wheel (Cmd+wheel on macOS; a trackpad pinch arrives as a ctrl+wheel too) zooms this tab's content, not VS
+  // Code's. The extension owns the level: it sends it to every transcript tab and keeps it in the transcriptZoom
+  // setting. The level is CSS zoom on <body>, set first thing by a script in the page, so the parts drawn at fixed
+  // pixel sizes (code, cards, pills, the message box) grow with the text. On <body> rather than <html>, the page's own
+  // scrolling (scrollY, scrollHeight, the viewport) stays in plain pixels.
+
+  /** How far the wheel has to turn for one step: a mouse notch is about 100, a pinch sends many small deltas. */
+  const WHEEL_STEP = 40;
+  let wheelTurn = 0;
+  let wheelIdle;
+  window.addEventListener(
+    'wheel',
+    (e) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      e.preventDefault();
+      const dy = e.deltaMode === 1 ? e.deltaY * 33 : e.deltaMode === 2 ? e.deltaY * 100 : e.deltaY;
+      // A turn the other way starts over, so a step never needs undoing first.
+      if (Math.sign(dy) !== Math.sign(wheelTurn)) wheelTurn = 0;
+      wheelTurn += dy;
+      clearTimeout(wheelIdle);
+      wheelIdle = setTimeout(() => (wheelTurn = 0), 300);
+      if (Math.abs(wheelTurn) >= WHEEL_STEP) {
+        vscode.postMessage({ command: 'zoom', step: wheelTurn < 0 ? 1 : -1 });
+        wheelTurn = 0;
+      }
+    },
+    { passive: false },
+  );
+
+  // Ctrl+0 resets the zoom through a keybinding that only applies while a transcript has the keyboard; without it,
+  // the key would go on to VS Code's Focus Side Bar.
+  const postFocus = () => vscode.postMessage({ command: 'pageFocus', focused: document.hasFocus() });
+  window.addEventListener('focus', postFocus);
+  window.addEventListener('blur', postFocus);
+  postFocus();
+
+  let zoomBadge;
+  let zoomBadgeTimer;
+  function showZoomBadge(value) {
+    if (!zoomBadge) {
+      zoomBadge = document.createElement('div');
+      zoomBadge.className = 'zoom-badge';
+      zoomBadge.setAttribute('role', 'status');
+      document.body.append(zoomBadge);
+    }
+    zoomBadge.textContent = `${value}%`;
+    zoomBadge.classList.add('visible');
+    clearTimeout(zoomBadgeTimer);
+    zoomBadgeTimer = setTimeout(() => zoomBadge.classList.remove('visible'), 1200);
+  }
+
+  /** Where the reading area starts: the bottom of the sticky top bar. */
+  const readingTop = () => document.querySelector('.topbar')?.getBoundingClientRect().bottom ?? 0;
+
+  /** The message at the top of the reading area, under the top bar. */
+  function topMessage() {
+    const top = readingTop() + 4;
+    const conv = document.querySelector('.conversation');
+    const x = conv ? conv.getBoundingClientRect().left + Math.min(40, conv.clientWidth / 2) : window.innerWidth / 2;
+    const hit = document.elementFromPoint(x, top)?.closest('.msg');
+    if (hit) return hit;
+    return [...document.querySelectorAll('.conversation .msg')].find((m) => m.getBoundingClientRect().bottom > top) ?? null;
+  }
+
+  function applyZoom(value, show) {
+    const z = Math.min(2, Math.max(0.7, Number(value) / 100 || 1));
+    if (Math.abs(zoomFactor() - z) > 0.001) {
+      // Whoever was following along stays at the bottom. Anyone else keeps the same line at the top: the same message,
+      // the same share of the way through it.
+      const following = fromBottom() <= AT_BOTTOM;
+      const anchor = following ? null : topMessage();
+      const r = anchor?.getBoundingClientRect();
+      const through = r && r.height ? (readingTop() - r.top) / r.height : 0;
+      // The browser's own scroll anchoring would move the page as well, on top of the move made here.
+      document.documentElement.style.overflowAnchor = 'none';
+      document.body.style.zoom = String(z);
+      document.body.style.setProperty('--zoom', String(z));
+      if (following) {
+        window.scrollTo(0, document.documentElement.scrollHeight);
+      } else if (anchor) {
+        for (let i = 0; i < 3; i++) {
+          const now = anchor.getBoundingClientRect();
+          const off = now.top + through * now.height - readingTop();
+          if (Math.abs(off) < 1) break;
+          window.scrollBy(0, off);
+        }
+      }
+      requestAnimationFrame(() => (document.documentElement.style.overflowAnchor = ''));
+      relayoutSide();
+      onScroll();
+    }
+    if (show) showZoomBadge(Math.round(z * 100));
+  }
+
+  window.addEventListener('message', (e) => {
+    if (e.data?.type === 'zoom') applyZoom(e.data.value, e.data.show === true);
+  });
+
   // ---------- stats ----------
 
   // Widths are set here because the page's CSP doesn't allow inline style attributes.
@@ -485,7 +596,8 @@
   const hero = document.querySelector('.hero');
   if (hero && document.querySelector('.topbar-stats')) {
     new IntersectionObserver(([entry]) => document.body.classList.toggle('hero-hidden', !entry.isIntersecting), {
-      rootMargin: `-${document.querySelector('.topbar').offsetHeight}px 0px 0px 0px`,
+      // As drawn, so zoomed: the margin is in the window's pixels.
+      rootMargin: `-${Math.round(document.querySelector('.topbar').getBoundingClientRect().height)}px 0px 0px 0px`,
     }).observe(hero);
     document.getElementById('to-top').addEventListener('click', () => window.scrollTo({ top: 0, behavior: 'smooth' }));
   }

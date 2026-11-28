@@ -250,7 +250,8 @@ the `copilot-` scenarios, which set `source: 'copilot-cli'`):
 | `copilot-terminal-guard` | Resume Session from the sidebar opens the terminal; then Chat here refuses with a warning naming two GitHub Copilot CLI processes, starts nothing, and the message stays in the box. |
 | `copilot-shell-id-refused` | A Copilot CLI session whose folder name, and so its id, has a `&` (written by the area's `seed`; Windows allows `&` in a folder name, not `"` or `\|`): Resume Session and Copy Resume Command from the sidebar, the transcript's Resume, and Send to this session in GitHub Copilot CLI each show the refusal and start no terminal; Chat here shows it in the tab, starts no stand-in, and the message stays in the box. |
 
-Area `transcript`, `test/e2e/scenarios/transcript.mjs`, reading a session as a chat, each on a synthetic log built for it:
+Area `transcript`, `test/e2e/scenarios/transcript.mjs`, reading a session as a chat, each on a synthetic log built for it
+(and one plain area session, `zoomOther`, for a second tab):
 
 | Name | What it checks |
 |---|---|
@@ -264,6 +265,8 @@ Area `transcript`, `test/e2e/scenarios/transcript.mjs`, reading a session as a c
 | `transcript-prompt-cost` | Each prompt shows `$0.10 · 2m` style cost and duration beside it, and the details panel's prompts show the same figures. |
 | `transcript-live-update` | Records appended to an open session's log appear in the tab in place (the page is not rebuilt, the reader's scroll stays), the new-messages dot shows when scrolled up and clears on Jump to latest, and at the bottom the page follows along. |
 | `transcript-other-branch` | A reply appended to the log from a second writer, parented on the first answer, shows in place with the "other branch" pill, under the question it answers. |
+| `transcript-zoom-wheel` | Ctrl+wheel over the tab zooms its page (computed `zoom` on `<body>`) one step a notch, with a "110%" badge that fades; at the bottom it stays at the bottom, scrolled up the same line stays at the top. The Send button and a top-bar icon grow by the same share; VS Code's activity bar keeps its size and `window.zoomLevel` is never written. It stops at 200% and 70%, the level reaches `claudeSessions.transcriptZoom`, and Ctrl+0 in the focused page resets it to 100% (clearing the setting) and leaves the keyboard in the page. |
+| `transcript-zoom-tabs-and-persistence` | With two transcript tabs open (the area's `zoomOther` session in the second), Zoom In Transcript from the command palette zooms both, twice, and saves 125 in the setting; a transcript opened again after every tab closed, and its page after Reload, start at 125%. Zoom Out and Reset Transcript Zoom step back down and clear the setting; the setting set to 150 by hand in settings.json reaches the open tab, and removing it goes back to 100%. Both zoom scenarios put the level back to 100% when they end. A window reload or restart is not run; the saved setting is what a restart reads. |
 
 Area `sidebar`, `test/e2e/scenarios/sidebar.mjs`. Its sessions are synthetic and seeded: four Claude Code sessions in two
 projects (`alpha-api`, two sessions minutes old, one with an edit, a skill, a commit, a pull request, an agent and a
