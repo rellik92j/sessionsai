@@ -26,6 +26,7 @@ import { renderMarkdown } from './markdown';
 import { projectName, projectPath, SessionModel } from './model';
 import { parseTranscript, SessionInfo, SubagentRun, TranscriptEntry, TranscriptPart, TurnStats } from './sessionParser';
 import { findSubagentRun, readSubagentRuns } from './sessionStore';
+import { progressCounts, SubagentProgress, SubagentProgressReader } from './subagentProgress';
 import { parseTranscriptAndTasks } from './transcripts';
 import { diffBlocks, logSignature } from './transcriptUpdate';
 import { canResumeIn, ContinueTarget, isClaude, NO_FOLDER, sessionKey, SessionSource, SourceInfo, SOURCES, sourceOf } from './sources';
@@ -75,7 +76,20 @@ interface TranscriptTab {
   tasks?: RunningTask[];
   /** The "live elsewhere" notice as the page last got it. */
   liveHtml?: string;
+  /** Watches the session's subagent logs, so the details panel's subagent rows follow a running one. */
+  subWatcher?: { key: string; disposable: vscode.Disposable };
+  /** Reads the subagent logs incrementally, for the rows' counts and current step. */
+  progress?: SubagentProgressReader;
+  /** Each running subagent's current step, by agent id, as last read; the notice shows them too. */
+  steps?: Map<string, string>;
+  /** The side panel's sections as the page last got them. */
+  sideHtml?: string;
+  /** A subagent rows refresh is waiting in the queue. */
+  progressQueued?: boolean;
 }
+
+/** A subagent row's progress: its own log's counts and step, and whether it is running now. */
+export type RowProgress = SubagentProgress & { running: boolean };
 
 /** How long a subagent run's log must be quiet before its tab updates; runs write in bursts. */
 const RUN_UPDATE_DELAY = 500;
@@ -201,6 +215,8 @@ export class TranscriptPanels {
     hooks.live?.onDidChange(() => {
       for (const tab of this.tabs()) {
         this.postLive(tab);
+        // A process that exits takes its subagents' current steps with it.
+        this.refreshSubagents(tab);
       }
     });
   }
@@ -223,7 +239,72 @@ export class TranscriptPanels {
     }
     const elsewhere = this.liveElsewhere(tab.session);
     const own = elsewhere.length ? undefined : this.hooks.live.ownFor(tab.session.id, this.chatPids());
-    return renderLiveNotice(elsewhere, own, tab.tasks ?? []);
+    return renderLiveNotice(elsewhere, own, tab.tasks ?? [], tab.steps);
+  }
+
+  /**
+   * Each of the session's subagents with a log on disk: its counts and step from its own log, and whether it runs
+   * now. Running takes all three: its own log has no end for it, the main log has none either (a foreground call with
+   * no result, or a background launch still listed), and a process has the session open, since a run whose process
+   * died leaves an unfinished log behind.
+   */
+  private async subagentProgress(tab: TranscriptTab, insights: SessionInsights): Promise<Map<string, RowProgress> | undefined> {
+    const session = tab.session;
+    if (tab.run || !isClaude(session) || !insights.subagents.some((a) => a.agentId)) {
+      tab.steps = undefined;
+      return undefined;
+    }
+    tab.progress ??= new SubagentProgressReader();
+    const elsewhere = this.liveElsewhere(session);
+    const proc = elsewhere[0] ?? this.hooks.live?.ownFor(session.id, this.chatPids());
+    const live = !!proc || !!(tab.chat ?? tab.ending);
+    const tasks = proc ? tasksOf(tab.tasks ?? [], proc) : tab.tasks ?? [];
+    const dir = path.join(path.dirname(session.filePath), session.id, 'subagents');
+    const out = new Map<string, RowProgress>();
+    const steps = new Map<string, string>();
+    for (const a of insights.subagents) {
+      if (!a.agentId || !/^[\w-]+$/.test(a.agentId) || out.has(a.agentId)) {
+        continue;
+      }
+      const p = await tab.progress.read(path.join(dir, `agent-${a.agentId}.jsonl`));
+      if (!p) {
+        continue;
+      }
+      const open = a.background ? tasks.some((t) => t.kind === 'agent' && t.id === a.agentId) : !!a.pending;
+      const running = live && open && !p.finished;
+      out.set(a.agentId, { ...p, running });
+      if (running && p.step) {
+        steps.set(a.agentId, p.step);
+      }
+    }
+    tab.steps = steps.size ? steps : undefined;
+    return out;
+  }
+
+  /**
+   * Brings the details panel's subagent rows (and the notice's steps) up to date after a subagent's log grew, without
+   * reading the session's own log again: only what each subagent log gained is read.
+   */
+  private refreshSubagents(tab: TranscriptTab): void {
+    if (tab.progressQueued || tab.disposed || tab.run || !tab.insights?.subagents.some((a) => a.agentId)) {
+      return;
+    }
+    tab.progressQueued = true;
+    tab.queue = tab.queue
+      .then(async () => {
+        tab.progressQueued = false;
+        if (tab.disposed || !tab.shown || !tab.insights) {
+          return;
+        }
+        const progress = await this.subagentProgress(tab, tab.insights);
+        const side = renderSideSections(tab.insights, projectPath(tab.session), progress);
+        if (side !== tab.sideHtml) {
+          tab.sideHtml = side;
+          panelPost(tab, { type: 'update', side });
+        }
+        this.postLive(tab);
+      })
+      .catch(() => undefined);
   }
 
   /** Sends the page the notice, when it has changed since the page last got it. */
@@ -382,6 +463,9 @@ export class TranscriptPanels {
       this.setFocused(tab, false);
       tab.watcher?.disposable.dispose();
       tab.watcher = undefined;
+      tab.subWatcher?.disposable.dispose();
+      tab.subWatcher = undefined;
+      tab.progress = undefined;
       // Closing the tab ends its chat: stdin closed, killed if it will not exit.
       clearTimeout(tab.liveTimer);
       void this.retire(tab);
@@ -993,6 +1077,7 @@ export class TranscriptPanels {
     const shownChat = tab.chat ?? tab.ending;
     const forgot = !!shownChat?.live.forget(logText);
     tab.insights = insights;
+    const subagentProgress = await this.subagentProgress(tab, insights);
     const showThinking = vscode.workspace.getConfiguration('claudeSessions').get<boolean>('showThinking', false);
     const webview = panel.webview;
     const name = run ? subagentName(run) : '';
@@ -1019,6 +1104,7 @@ export class TranscriptPanels {
       highlight: tab.highlight,
       preview: tab.preview,
       insights,
+      subagentProgress,
       hasClaudeCode: this.hasClaudeCode(),
       cspSource: webview.cspSource,
       codiconCss: webview.asWebviewUri(vscode.Uri.joinPath(this.codiconsUri, 'codicon.css')).toString(),
@@ -1037,8 +1123,10 @@ export class TranscriptPanels {
       }
     }
     tab.liveHtml = options.liveNotice;
+    tab.sideHtml = parts.side;
     tab.shown = { file, sig, blocks: parts.blocks, shape: parts.shape };
     this.watchRun(tab);
+    this.watchSubagents(tab);
     if (forgot && !full && shown && shown.shape === parts.shape) {
       // Right after the update that brought the same messages in from the log, so nothing shows twice.
       this.postChat(tab);
@@ -1069,6 +1157,54 @@ export class TranscriptPanels {
     watcher.onDidCreate(changed);
     tab.watcher = {
       file,
+      disposable: {
+        dispose: () => {
+          clearTimeout(timer);
+          watcher.dispose();
+        },
+      },
+    };
+  }
+
+  /**
+   * A running subagent writes only its own log, below the session's folder, where the extension's watcher does not
+   * look; a session tab whose details list subagents (any Agent call) watches those logs, so their rows follow along.
+   */
+  private watchSubagents(tab: TranscriptTab): void {
+    const session = tab.session;
+    const watch = !tab.disposed && !tab.run && isClaude(session) && !!tab.insights?.subagents.length;
+    const key = watch ? session.filePath : undefined;
+    if (tab.subWatcher?.key === key) {
+      return;
+    }
+    if (tab.subWatcher) {
+      // Another session's logs (the preview tab switched): the old ones need not be followed any more.
+      tab.progress = undefined;
+      tab.subWatcher.disposable.dispose();
+      tab.subWatcher = undefined;
+    }
+    if (!key) {
+      return;
+    }
+    const base = vscode.Uri.file(path.dirname(session.filePath));
+    const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(base, `${session.id}/subagents/*.jsonl`));
+    let timer: NodeJS.Timeout | undefined;
+    const changed = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => this.refreshSubagents(tab), RUN_UPDATE_DELAY);
+    };
+    watcher.onDidChange(changed);
+    watcher.onDidCreate(() => {
+      // A run that started after the page was drawn: its log is new, so the page is drawn again to take it in (a
+      // foreground run's main log does not change until it is done).
+      if (tab.shown) {
+        tab.shown.sig = '';
+      }
+      this.update(tab);
+      changed();
+    });
+    tab.subWatcher = {
+      key,
       disposable: {
         dispose: () => {
           clearTimeout(timer);
@@ -1356,6 +1492,8 @@ export function zoomSetting(): number {
 
 interface HtmlOptions {
   showThinking: boolean;
+  /** The details panel's subagent rows' counts and steps, by agent id, from each run's own log. */
+  subagentProgress?: Map<string, RowProgress>;
   /** How wide prose gets; full when omitted. */
   lineWidth?: LineWidth;
   /** The transcript's zoom level in percent; 100 when omitted. */
@@ -1916,7 +2054,7 @@ const countBadge = (n: number) => (n > 1 ? `<span class="side-badge">×${n}</spa
  * The session's side panel: what it changed and committed, what it used, and its prompts to jump between.
  * Every list comes from the transcript, so it shows what the log records, not what is on disk now.
  */
-function renderSideSections(ins: SessionInsights, cwd: string): string {
+export function renderSideSections(ins: SessionInsights, cwd: string, progress?: Map<string, RowProgress>): string {
   const fileRow = (f: FileTouch, changed: boolean) => {
     const rel = shortPath(f.path, cwd);
     const name = rel.split('/').pop() ?? rel;
@@ -1997,11 +2135,22 @@ function renderSideSections(ins: SessionInsights, cwd: string): string {
       'agents',
       'hubot',
       'Subagents',
-      ins.subagents.map((a) =>
-        a.agentId
-          ? `<li><button class="side-row" data-cmd="openSubagent" data-arg="${escapeHtml(a.agentId)}" title="Open this run's full log"><span class="side-main">${escapeHtml(a.description || a.type)}</span><span class="side-sub">${escapeHtml(a.type)}</span></button></li>`
-          : `<li><div class="side-row static"><span class="side-main">${escapeHtml(a.description || a.type)}</span><span class="side-sub">${escapeHtml(a.type)}</span></div></li>`,
-      ),
+      ins.subagents.map((a) => {
+        const p = a.agentId ? progress?.get(a.agentId) : undefined;
+        const sub = escapeHtml(a.type) + (p ? ` · ${escapeHtml(progressCounts(p, formatTokens))}` : '');
+        const tip = p
+          ? ` Tokens are counted as in the Tokens tile: ${p.inputTokens.toLocaleString()} prompt tokens in, cache included, and ${p.outputTokens.toLocaleString()} out.`
+          : '';
+        const step =
+          p?.running && p.step
+            ? `<span class="side-step"><i class="codicon codicon-loading codicon-modifier-spin"></i><span>${escapeHtml(p.step)}</span></span>`
+            : '';
+        const body = `<span class="side-main">${escapeHtml(a.description || a.type)}</span><span class="side-sub">${sub}</span>${step}`;
+        const cls = `side-row subagent-row${p?.running ? ' running' : ''}`;
+        return a.agentId
+          ? `<li><button class="${cls}" data-cmd="openSubagent" data-arg="${escapeHtml(a.agentId)}" data-agent="${escapeHtml(a.agentId)}" title="Open this run's full log.${escapeHtml(tip)}">${body}</button></li>`
+          : `<li><div class="${cls} static">${body}</div></li>`;
+      }),
     ),
     sideSection('mcp', 'plug', 'MCP servers', ins.mcpServers.map(named)),
     sideSection(
@@ -2143,7 +2292,7 @@ export function pageParts(session: SessionInfo, entries: TranscriptEntry[], o: H
     strip,
     toolCount,
     toolLabel: toolLabelText(toolCount),
-    side: renderSideSections(o.insights ?? collectInsights(entries), projectPath(session)),
+    side: renderSideSections(o.insights ?? collectInsights(entries), projectPath(session), o.subagentProgress),
     composer: composer && { context: composer.context, cacheExpires: composer.cacheExpires, contextTokens: composer.contextTokens },
     shape: JSON.stringify([!!usage, toolCount > 0, !!strip]),
   };

@@ -569,9 +569,10 @@ function timeHtml(ms: number): string {
 /**
  * The transcript's notice above the message box. With `elsewhere`, the session is live in another Claude Code
  * process: where, idle or working, and the subagents and shells it still runs. Without, `own` is the tab's own chat
- * process and only what it still runs is listed. Empty when neither has anything to say.
+ * process and only what it still runs is listed. `steps` gives a running subagent's current step, by agent id. Empty
+ * when neither has anything to say.
  */
-export function renderLiveNotice(elsewhere: LiveProcess[], own: LiveProcess | undefined, tasks: RunningTask[]): string {
+export function renderLiveNotice(elsewhere: LiveProcess[], own: LiveProcess | undefined, tasks: RunningTask[], steps?: ReadonlyMap<string, string>): string {
   const proc = elsewhere[0] ?? own;
   if (!proc) {
     return '';
@@ -584,12 +585,15 @@ export function renderLiveNotice(elsewhere: LiveProcess[], own: LiveProcess | un
     .map((t) => {
       const since = t.since === undefined ? '' : ` <span class="since">since ${timeHtml(t.since)}</span>`;
       const waiting = t.waiting ? ' <span class="since">· waiting on its own background work</span>' : '';
+      // What a running subagent is doing now, from its own log (subagentProgress.ts).
+      const step = t.kind === 'agent' && !t.waiting && steps?.get(t.id);
+      const doing = step ? ` <span class="since live-step">· ${escapeHtml(step)}</span>` : '';
       // A subagent's run opens as the block that started it does (openSubagent); a background shell has no run.
       const open =
         t.kind === 'agent'
           ? `<button class="subagent-open live-open" data-cmd="openSubagent" data-arg="${escapeHtml(t.id)}" title="Open this run's full log: its tool calls and messages"><i class="codicon codicon-go-to-file"></i>Open run</button>`
           : '';
-      return `<li><i class="codicon codicon-${t.kind === 'shell' ? 'terminal' : 'hubot'}"></i><span>${escapeHtml(taskLabel(t))}</span>${since}${waiting}${open}</li>`;
+      return `<li><i class="codicon codicon-${t.kind === 'shell' ? 'terminal' : 'hubot'}"></i><span>${escapeHtml(taskLabel(t))}</span>${since}${waiting}${doing}${open}</li>`;
     })
     .join('');
   const others = elsewhere.length - 1;

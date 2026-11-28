@@ -1,0 +1,204 @@
+// How far a subagent run has got, from its own log (`<sessionId>/subagents/agent-<id>.jsonl`): the tokens it used,
+// counted as the transcript's Tokens tile counts them, its tool calls, and what it is doing now. The log is read
+// incrementally, only the bytes added since the last read, so a long run is not parsed again on every change.
+// No VS Code imports here so it can be unit-tested with plain Node.
+
+import * as fs from 'fs/promises';
+import * as path from 'path';
+import { oneLine } from './sessionParser';
+import { UsageCollector } from './usage';
+
+export interface SubagentProgress {
+  /** Prompt tokens (input, cache writes and cache reads), as the Tokens tile's "in". */
+  inputTokens: number;
+  /** Output tokens, as the Tokens tile's "out". */
+  outputTokens: number;
+  /** Tool calls made, its hand-back not counted. */
+  toolUses: number;
+  /** The latest act in a short form ("Read src/usage.ts", "Bash: npm test", "Thinking…", "Writing…"). */
+  step?: string;
+  /** Its own log says it is done: it handed back, or its last message ended its turn with text. */
+  finished: boolean;
+}
+
+/** The tool call that is a subagent's last act. */
+const HANDBACK = 'SubagentHandback';
+/** Stop reasons that end a turn; `tool_use` (or none, in older logs) leaves it running. */
+const ENDS_TURN = new Set(['end_turn', 'stop_sequence', 'max_tokens']);
+const MAX_STEP = 80;
+
+const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() ? v : undefined);
+
+/** A file path as short as it can be said: relative to the run's folder when inside it, with forward slashes. */
+function shortPath(file: string, cwd: string | undefined): string {
+  let p = file;
+  if (cwd) {
+    // The log's paths are the machine's that wrote it, whatever this one is.
+    const paths = /^[A-Za-z]:[\\/]|\\/.test(cwd) ? path.win32 : path.posix;
+    const rel = paths.relative(cwd, file);
+    if (rel && !rel.startsWith('..') && !paths.isAbsolute(rel)) {
+      p = rel;
+    }
+  }
+  return p.replace(/\\/g, '/');
+}
+
+/**
+ * A tool call in a short form, as Claude Code's terminal names a subagent's current step: the tool and what it works
+ * on ("Read src/usage.ts", "Bash: npm test", "Grep TODO").
+ */
+export function toolStep(name: string, input: unknown, cwd?: string): string {
+  const o = input && typeof input === 'object' ? (input as Record<string, unknown>) : {};
+  const file = str(o.file_path) ?? str(o.notebook_path);
+  let what: string | undefined;
+  let sep = ' ';
+  if (file) {
+    what = shortPath(file, cwd);
+  } else if (str(o.command)) {
+    what = str(o.command)!.split(/\r?\n/)[0];
+    sep = ': ';
+  } else if (str(o.pattern)) {
+    what = str(o.pattern);
+  } else {
+    what = str(o.description) ?? str(o.url) ?? str(o.query) ?? str(o.skill) ?? str(o.path);
+    sep = ': ';
+  }
+  return oneLine(what ? `${name}${sep}${what}` : name, MAX_STEP);
+}
+
+/** Follows a subagent's own log record by record (see `SubagentProgress`). */
+export class ProgressTracker {
+  private readonly usage = new UsageCollector();
+  private readonly tools = new Set<string>();
+  private step: string | undefined;
+  private handedBack = false;
+  private ended = false;
+
+  add(r: any): void {
+    try {
+      this.addUnsafe(r);
+    } catch {
+      // A record of a shape this does not know is skipped.
+    }
+  }
+
+  private addUnsafe(r: any): void {
+    if (!r || typeof r !== 'object') {
+      return;
+    }
+    if (r.type === 'user') {
+      // A tool's result or a message from the main session: the turn carries on.
+      if (!r.isMeta || r.origin?.kind === 'coordinator') {
+        this.ended = false;
+      }
+      return;
+    }
+    if (r.type !== 'assistant' || !Array.isArray(r.message?.content)) {
+      return;
+    }
+    this.usage.add(r, true);
+    const cwd = str(r.cwd);
+    for (const p of r.message.content) {
+      if (p?.type === 'tool_use' && typeof p.name === 'string') {
+        if (p.name === HANDBACK) {
+          this.handedBack = true;
+          continue;
+        }
+        if (typeof p.id === 'string') {
+          this.tools.add(p.id);
+        }
+        this.step = toolStep(p.name, p.input, cwd);
+        this.ended = false;
+      } else if (p?.type === 'thinking' || p?.type === 'redacted_thinking') {
+        this.step = 'Thinking…';
+        this.ended = false;
+      } else if (p?.type === 'text' && typeof p.text === 'string' && p.text.trim()) {
+        this.step = 'Writing…';
+        this.ended = ENDS_TURN.has(r.message.stop_reason);
+      }
+    }
+  }
+
+  progress(): SubagentProgress {
+    const t = this.usage.summary()?.tokens;
+    return {
+      inputTokens: t ? t.input + t.cacheWrite5m + t.cacheWrite1h + t.cacheRead : 0,
+      outputTokens: t?.output ?? 0,
+      toolUses: this.tools.size,
+      ...(this.step ? { step: this.step } : {}),
+      finished: this.handedBack || this.ended,
+    };
+  }
+}
+
+/** The progress of a whole log at once. */
+export function subagentProgress(log: string): SubagentProgress {
+  const tracker = new ProgressTracker();
+  for (const line of log.split('\n')) {
+    addLine(tracker, line);
+  }
+  return tracker.progress();
+}
+
+function addLine(tracker: ProgressTracker, line: string): void {
+  const text = line.trim();
+  if (!text) {
+    return;
+  }
+  try {
+    tracker.add(JSON.parse(text));
+  } catch {
+    // A corrupt line; the rest of the log still counts.
+  }
+}
+
+interface Followed {
+  /** Bytes read so far, up to the end of the last whole line. */
+  offset: number;
+  tracker: ProgressTracker;
+}
+
+/**
+ * Keeps one tracker per log and reads only what was appended since the last read. A log that got shorter was
+ * rewritten, so it is read again from the start.
+ */
+export class SubagentProgressReader {
+  private readonly logs = new Map<string, Followed>();
+
+  async read(file: string): Promise<SubagentProgress | undefined> {
+    let handle: fs.FileHandle | undefined;
+    try {
+      handle = await fs.open(file, 'r');
+      const { size } = await handle.stat();
+      let f = this.logs.get(file);
+      if (!f || size < f.offset) {
+        f = { offset: 0, tracker: new ProgressTracker() };
+        this.logs.set(file, f);
+      }
+      if (size > f.offset) {
+        const buf = Buffer.alloc(size - f.offset);
+        const { bytesRead } = await handle.read(buf, 0, buf.length, f.offset);
+        // Only whole lines: a line still being written is read next time, from its start.
+        const end = buf.lastIndexOf(0x0a, bytesRead - 1);
+        if (end >= 0) {
+          for (const line of buf.subarray(0, end).toString('utf8').split('\n')) {
+            addLine(f.tracker, line);
+          }
+          f.offset += end + 1;
+        }
+      }
+      return f.tracker.progress();
+    } catch {
+      // Gone, or not readable now: no progress to show.
+      return undefined;
+    } finally {
+      await handle?.close().catch(() => undefined);
+    }
+  }
+}
+
+/** "12 tool uses · 1.2M in · 8.4k out" style counts, given a token formatter. */
+export function progressCounts(p: SubagentProgress, tokens: (n: number) => string): string {
+  const tools = `${p.toolUses} tool use${p.toolUses === 1 ? '' : 's'}`;
+  return p.inputTokens || p.outputTokens ? `${tools} · ${tokens(p.inputTokens)} in · ${tokens(p.outputTokens)} out` : tools;
+}
