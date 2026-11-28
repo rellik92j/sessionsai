@@ -170,6 +170,31 @@
         "title": "Open Overview",
         "category": "SessionsAI",
         "icon": "$(dashboard)"
+      },
+      {
+        "command": "claudeSessions.zoomInTranscript",
+        "title": "Zoom In Transcript",
+        "category": "SessionsAI",
+        "icon": "$(zoom-in)"
+      },
+      {
+        "command": "claudeSessions.zoomOutTranscript",
+        "title": "Zoom Out Transcript",
+        "category": "SessionsAI",
+        "icon": "$(zoom-out)"
+      },
+      {
+        "command": "claudeSessions.resetTranscriptZoom",
+        "title": "Reset Transcript Zoom",
+        "category": "SessionsAI"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "claudeSessions.resetTranscriptZoom",
+        "key": "ctrl+0",
+        "mac": "cmd+0",
+        "when": "claudeSessions.transcriptFocus && activeWebviewPanelId == 'claudeSessions.transcript'"
       }
     ],
     "menus": {
@@ -267,6 +292,18 @@
         {
           "command": "claudeSessions.searchFor",
           "when": "false"
+        },
+        {
+          "command": "claudeSessions.zoomInTranscript",
+          "when": "activeWebviewPanelId == 'claudeSessions.transcript'"
+        },
+        {
+          "command": "claudeSessions.zoomOutTranscript",
+          "when": "activeWebviewPanelId == 'claudeSessions.transcript'"
+        },
+        {
+          "command": "claudeSessions.resetTranscriptZoom",
+          "when": "activeWebviewPanelId == 'claudeSessions.transcript'"
         }
       ],
       "webview/context": [
@@ -443,6 +480,13 @@
           ],
           "default": "full",
           "description": "How wide paragraphs, lists and headings in transcripts can get. Code blocks, tables and tool output always use the full column."
+        },
+        "claudeSessions.transcriptZoom": {
+          "type": "number",
+          "default": 100,
+          "minimum": 70,
+          "maximum": 200,
+          "markdownDescription": "How big everything in a transcript tab is drawn, in percent (70 to 200). `Ctrl` + mouse wheel in a transcript changes it (`Cmd` on macOS), and `Ctrl+0` puts it back to 100. Every transcript tab uses the same level. VS Code's own size is not affected."
         },
         "claudeSessions.reuseTranscriptTab": {
           "type": "boolean",

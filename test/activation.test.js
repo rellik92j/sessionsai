@@ -67,7 +67,12 @@ function fakeVscode(state) {
       // Every source reads from temp folders (state.config), never from this machine's real sessions.
       getConfiguration: () => ({
         get: (k, d) => (k === 'projectsDir' ? state.projectsDir : k in (state.config ?? {}) ? state.config[k] : d),
-        update: async () => {},
+        // Writes are kept in state.updates, and read back by get, as a real setting would be.
+        update: async (k, v) => {
+          (state.updates ??= []).push([k, v]);
+          if (v === undefined) delete (state.config ??= {})[k];
+          else (state.config ??= {})[k] = v;
+        },
       }),
       // Watchers are kept in state.watchers, so a test can fire one as if its files had changed on disk.
       createFileSystemWatcher: (pattern) => {
@@ -2538,5 +2543,90 @@ test('a session live in another Claude Code process: shown on its card and trans
     assert.deepEqual(state.errors, []);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('transcript zoom: Ctrl+wheel steps and the commands reach every open tab, and the level is kept in transcriptZoom', async () => {
+  const projectsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-zoom-'));
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-zoom-repo-'));
+  const ts = new Date().toISOString();
+  for (const id of ['zoom-aaaa', 'zoom-bbbb']) {
+    writeSession(path.join(projectsDir, 'C--repo'), id, [
+      { type: 'user', message: { content: `Question in ${id}` }, cwd: repo, timestamp: ts },
+      { type: 'assistant', message: { id: `m-${id}`, model: 'claude-opus-5-5', content: [{ type: 'text', text: 'An answer.' }] }, timestamp: ts },
+    ]);
+  }
+  const none = path.join(projectsDir, 'none');
+  const state = {
+    projectsDir,
+    config: { copilotDir: none, vscodeUserDir: none, transcriptZoom: 125 },
+    providers: {},
+    commands: {},
+    panels: [],
+    panelPosts: [],
+    errors: [],
+    terminals: [],
+    infos: [],
+  };
+  try {
+    await activateWithSidebar(state);
+    await state.commands['claudeSessions.openTranscriptInNewTab']({ sessionKey: 'claude:zoom-aaaa' });
+    await state.commands['claudeSessions.openTranscriptInNewTab']({ sessionKey: 'claude:zoom-bbbb' });
+    assert.equal(state.panels.length, 2, 'two tabs');
+    // The saved level is set before the page draws anything.
+    for (const p of state.panels) {
+      assert.match(p.webview.html, /<body[^>]*>\n<script nonce="[^"]+">document\.body\.style\.zoom = '1\.25'; document\.body\.style\.setProperty\('--zoom', '1\.25'\);<\/script>/);
+    }
+    const zooms = () => state.panelPosts.filter((m) => m.type === 'zoom');
+
+    // Ctrl+wheel in one tab: one step, sent to both tabs, shown with the badge.
+    await state.panels[0].onMessage({ command: 'zoom', step: 1 });
+    assert.deepEqual(zooms(), [
+      { type: 'zoom', value: 150, show: true },
+      { type: 'zoom', value: 150, show: true },
+    ]);
+    await state.panels[1].onMessage({ command: 'zoom', step: -1 });
+    assert.equal(zooms().at(-1).value, 125);
+    // Not a step: ignored.
+    await state.panels[0].onMessage({ command: 'zoom', step: 5 });
+    assert.equal(zooms().length, 4);
+
+    // The commands, and the limits.
+    await state.commands['claudeSessions.zoomOutTranscript']();
+    assert.equal(zooms().at(-1).value, 110);
+    for (let i = 0; i < 10; i++) await state.commands['claudeSessions.zoomOutTranscript']();
+    assert.equal(zooms().at(-1).value, 70, 'stops at 70%');
+    for (let i = 0; i < 12; i++) await state.commands['claudeSessions.zoomInTranscript']();
+    assert.equal(zooms().at(-1).value, 200, 'stops at 200%');
+
+    // Written once the steps stop, not on every one.
+    assert.deepEqual(state.updates ?? [], []);
+    await waitFor(() => state.updates?.length, 'the level to be written to the setting');
+    assert.deepEqual(state.updates, [['transcriptZoom', 200]]);
+    // A tab opened now starts at it.
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: 'claude:zoom-aaaa' });
+    assert.match(state.panels[0].webview.html, /document\.body\.style\.zoom = '2'/);
+
+    // Reset: 100%, and the setting goes back to its default rather than holding 100.
+    await state.commands['claudeSessions.resetTranscriptZoom']();
+    assert.equal(zooms().at(-1).value, 100);
+    await waitFor(() => state.updates.length === 2, 'the reset to be written');
+    assert.deepEqual(state.updates[1], ['transcriptZoom', undefined]);
+
+    // The page says when it has the keyboard, for the Ctrl+0 keybinding's context.
+    const contexts = [];
+    state.commands.setContext = (k, v) => contexts.push([k, v]);
+    await state.panels[0].onMessage({ command: 'pageFocus', focused: true });
+    await state.panels[1].onMessage({ command: 'pageFocus', focused: true });
+    await state.panels[0].onMessage({ command: 'pageFocus', focused: false });
+    await state.panels[1].onMessage({ command: 'pageFocus', focused: false });
+    assert.deepEqual(contexts, [
+      ['claudeSessions.transcriptFocus', true],
+      ['claudeSessions.transcriptFocus', false],
+    ]);
+    assert.deepEqual(state.errors, []);
+  } finally {
+    fs.rmSync(projectsDir, { recursive: true, force: true });
+    fs.rmSync(repo, { recursive: true, force: true });
   }
 });

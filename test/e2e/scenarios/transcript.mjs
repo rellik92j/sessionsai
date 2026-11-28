@@ -1,14 +1,15 @@
 // The transcript area: reading a session as a chat. Tool rows, the tool-call switch and jump to latest, the pills and
 // cards for mid-turn prompts, other sessions' messages and subagent runs, opening from a search, the details panel,
-// what each prompt cost, and a log that grows while its tab is open. See docs/dev/e2e.md for how to add a scenario.
+// what each prompt cost, a log that grows while its tab is open, and the tab's own zoom. See docs/dev/e2e.md for how to
+// add a scenario.
 //
 // Each scenario's session is a log built here from real Claude Code record shapes and synthetic text (`log`, and `files`
 // for a subagent's own log), written before VS Code starts. The ones that watch a log grow append to it through the
 // `Log` that built it.
 
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { assert, frameWith, logPath, openTranscript, sidebar, transcript, waitFor } from '../harness.mjs';
+import { assert, frameWith, logPath, openTranscript, resetWorkbench, sidebar, transcript, waitFor } from '../harness.mjs';
 
 // ---------- building logs ----------
 
@@ -272,10 +273,88 @@ function branchLog(log) {
   log.text(25, 'The second answer.');
 }
 
+// ---------- zoom ----------
+
+const ZOOM_PROMPT = 'E2E transcript zoom with the wheel';
+const ZOOM_TABS_PROMPT = 'E2E transcript zoom in every tab';
+const ZOOM_OTHER_PROMPT = 'E2E transcript zoom, the other tab';
+
+/** Twelve questions and answers, each answer a few paragraphs, so there is a message at the top to keep there. */
+function zoomLog(prompt) {
+  return (log) => {
+    log.user(0, prompt);
+    for (let i = 1; i <= 12; i++) {
+      log.text(i * 20, `Answer ${i}.\n\n${filler(5)}\n\n\`\`\`ts\nconst answer${i} = ${i};\n\`\`\``);
+      if (i < 12) log.user(i * 20 + 10, `Question ${i + 1}.`);
+    }
+  };
+}
+
+/** The page's zoom, 1 at 100%. */
+const zoomOf = async (ctx) => (await page(ctx)).evaluate(() => Number(getComputedStyle(document.body).zoom) || 1);
+const waitZoom = (ctx, z, what) => waitFor(what ?? `the transcript's zoom to be ${z}`, async () => Math.abs((await zoomOf(ctx)) - z) < 0.001, 10_000);
+/** Drawn heights of parts with a fixed pixel size: the message box's Send button and a top-bar icon button. */
+const fixedSizes = async (ctx) =>
+  (await page(ctx)).evaluate(() => ['#composer-send', '#side-toggle'].map((s) => document.querySelector(s).getBoundingClientRect().height));
+
+/** Ctrl+wheel over the editor area: negative `deltaY` is away from the reader, which zooms in. */
+async function ctrlWheel(ctx, deltaY, times = 1) {
+  const box = await ctx.page.locator('.part.editor').boundingBox();
+  await ctx.page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await ctx.page.keyboard.down('Control');
+  try {
+    for (let i = 0; i < times; i++) {
+      await ctx.page.mouse.wheel(0, deltaY);
+      // One notch at a time: each is one step, and the extension sends the level back before the next.
+      await new Promise((r) => setTimeout(r, 120));
+    }
+  } finally {
+    await ctx.page.keyboard.up('Control');
+  }
+}
+
+/** The user settings.json of the test window. */
+const settingsFile = (ctx) => path.join(ctx.s.userData, 'User', 'settings.json');
+const zoomInSettings = (ctx) => JSON.parse(readFileSync(settingsFile(ctx), 'utf8'))['claudeSessions.transcriptZoom'];
+/** Sets (or with undefined removes) transcriptZoom in settings.json by hand, as a person editing the file would. */
+function editZoomSetting(ctx, value) {
+  const settings = JSON.parse(readFileSync(settingsFile(ctx), 'utf8'));
+  if (value === undefined) delete settings['claudeSessions.transcriptZoom'];
+  else settings['claudeSessions.transcriptZoom'] = value;
+  writeFileSync(settingsFile(ctx), JSON.stringify(settings, null, 2));
+}
+
+/** Puts the zoom back to 100% for the scenarios after this one, whatever state a failure left it in. */
+async function putZoomBack(ctx) {
+  // A write the wheel set off may still be on its way.
+  await new Promise((r) => setTimeout(r, 800));
+  if (zoomInSettings(ctx) !== undefined) editZoomSetting(ctx, undefined);
+}
+
+/** Runs a command from View > Command Palette: a key press can be lost to the webview that has the keyboard. */
+async function palette(ctx, title) {
+  await ctx.page.locator('.menubar .menubar-menu-button', { hasText: 'View' }).first().click();
+  await ctx.page.locator('.monaco-menu .action-item', { hasText: 'Command Palette' }).first().click();
+  await ctx.page.waitForSelector('.quick-input-widget', { state: 'visible', timeout: 10_000 });
+  await ctx.page.keyboard.type(title);
+  const row = ctx.page
+    .locator('.quick-input-list .monaco-list-row')
+    .filter({ has: ctx.page.locator('.label-name', { hasText: new RegExp(`^${title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`) }) })
+    .first();
+  await row.waitFor({ state: 'visible', timeout: 10_000 });
+  await row.click();
+  await ctx.page.waitForSelector('.quick-input-widget', { state: 'hidden', timeout: 10_000 });
+}
+
+/** The transcript frame of a session other than the scenario's own, by id. */
+const transcriptOf = (ctx, id, what) => frameWith(ctx.page, `body[data-session*="${id}"] #composer`, what);
+
 // ---------- scenarios ----------
 
 export default {
   name: 'transcript',
+  // A second tab for the zoom to reach.
+  sessions: [{ key: 'zoomOther', prompt: ZOOM_OTHER_PROMPT }],
   scenarios: [
     {
       name: 'transcript-tool-rows',
@@ -561,6 +640,127 @@ export default {
         const all = (await text(ctx, '.conversation')).join(' ');
         assert(all.indexOf('The first answer.') < all.indexOf('A late answer') && all.indexOf('A late answer') < all.indexOf('The second question.'), 'the late answer sits between the first answer and the second question');
         assert(await (await page(ctx)).evaluate(() => window.__e2eKept === true), 'the tab was updated in place');
+      },
+    },
+    {
+      name: 'transcript-zoom-wheel',
+      prompt: ZOOM_PROMPT,
+      log: (info) => logOf(info, zoomLog(ZOOM_PROMPT)),
+      async run(ctx) {
+        try {
+          await openTranscript(ctx);
+          await waitFor('the page to open at its bottom', async () => (await fromBottom(ctx)) <= 80);
+          assert((await zoomOf(ctx)) === 1, 'the transcript starts at 100%');
+          const [send0, icon0] = await fixedSizes(ctx);
+          const activityBar = async () => (await ctx.page.locator('.part.activitybar').boundingBox()).width;
+          const bar0 = await activityBar();
+
+          // At the bottom, a zoom keeps the reader at the bottom.
+          await ctrlWheel(ctx, -100);
+          await waitZoom(ctx, 1.1, 'Ctrl+wheel to zoom in to 110%');
+          assert((await text(ctx, '.zoom-badge.visible'))[0] === '110%', 'the badge shows 110% while zooming');
+          await waitFor('the page to stay at its bottom', async () => (await fromBottom(ctx)) <= 80, 3_000);
+          // Parts drawn at fixed pixel sizes grow with the text.
+          const [send1, icon1] = await fixedSizes(ctx);
+          assert(Math.abs(send1 / send0 - 1.1) < 0.05 && Math.abs(icon1 / icon0 - 1.1) < 0.05, `the Send button and the top bar's icons should grow by 10%: ${send0}→${send1}, ${icon0}→${icon1}`);
+          // VS Code's own size does not change.
+          assert((await activityBar()) === bar0, "VS Code's activity bar keeps its size");
+          assert(!('window.zoomLevel' in JSON.parse(readFileSync(settingsFile(ctx), 'utf8'))), "VS Code's window zoom is not set");
+          await waitFor('the badge to fade', async () => (await count(ctx, '.zoom-badge.visible')) === 0, 5_000);
+
+          // Scrolled up, the same line stays at the top: the same message, the same share of the way through it.
+          const anchor = async () =>
+            (await page(ctx)).evaluate(() => {
+              const top = document.querySelector('.topbar').getBoundingClientRect().bottom;
+              const msgs = [...document.querySelectorAll('.conversation .msg')];
+              const i = msgs.findIndex((m) => m.getBoundingClientRect().bottom > top + 4);
+              const r = msgs[i].getBoundingClientRect();
+              return { i, through: (top - r.top) / r.height };
+            });
+          await (await page(ctx)).evaluate(() => {
+            const m = document.querySelectorAll('.conversation .msg')[8];
+            const top = document.querySelector('.topbar').getBoundingClientRect().bottom;
+            window.scrollTo(0, window.scrollY + m.getBoundingClientRect().top - top - 30);
+          });
+          const before = await anchor();
+          await ctrlWheel(ctx, 100);
+          await waitZoom(ctx, 1, 'Ctrl+wheel the other way to zoom out to 100%');
+          const after = await anchor();
+          assert(after.i === before.i && Math.abs(after.through - before.through) < 0.03, `the same line should stay at the top: ${JSON.stringify(before)} then ${JSON.stringify(after)}`);
+          await ctrlWheel(ctx, 100);
+          await waitZoom(ctx, 0.9, 'Ctrl+wheel to zoom out to 90%');
+          assert((await text(ctx, '.zoom-badge.visible'))[0] === '90%', 'the badge shows 90%');
+
+          // The limits: 200% and 70%.
+          await ctrlWheel(ctx, -100, 12);
+          await waitZoom(ctx, 2, 'Ctrl+wheel to stop at 200%');
+          await ctrlWheel(ctx, -100);
+          await new Promise((r) => setTimeout(r, 400));
+          assert((await zoomOf(ctx)) === 2, 'the zoom goes no higher than 200%');
+          await ctrlWheel(ctx, 100, 12);
+          await waitZoom(ctx, 0.7, 'Ctrl+wheel to stop at 70%');
+          await waitFor('the level to reach the setting', async () => zoomInSettings(ctx) === 70, 5_000);
+
+          // Ctrl+0 with the tab's page focused puts it back to 100%.
+          await (await page(ctx)).click('.hero h1');
+          await waitFor('the transcript to have the keyboard', async () => (await page(ctx)).evaluate(() => document.hasFocus()), 5_000);
+          await (await page(ctx)).press('body', 'Control+0');
+          await waitZoom(ctx, 1, 'Ctrl+0 to reset the zoom to 100%');
+          assert(await (await page(ctx)).evaluate(() => document.hasFocus()), 'Ctrl+0 left the keyboard in the transcript (it did not focus the side bar)');
+          await waitFor('the reset to clear the setting', async () => zoomInSettings(ctx) === undefined, 5_000);
+        } finally {
+          await putZoomBack(ctx);
+        }
+      },
+    },
+    {
+      name: 'transcript-zoom-tabs-and-persistence',
+      prompt: ZOOM_TABS_PROMPT,
+      log: (info) => logOf(info, zoomLog(ZOOM_TABS_PROMPT)),
+      async run(ctx) {
+        const other = ctx.fixtures.zoomOther;
+        try {
+          // This session in a tab of its own, the other in the preview tab beside it.
+          const side = await sidebar(ctx);
+          await side.dblclick(`.card[data-id$=":${ctx.id}"]`);
+          await waitFor('the session to get a tab of its own', async () => !(await (await transcript(ctx)).$('[data-cmd="keepOpen"]')));
+          await (await sidebar(ctx)).click(`.card[data-id$=":${other.id}"]`);
+          await transcriptOf(ctx, other.id, 'the other transcript');
+          await waitFor('two transcript tabs', async () => (await ctx.page.locator('.part.editor .tabs-container .tab').count()) === 2);
+
+          // The commands zoom every open transcript tab, the one in front and the one behind it.
+          await palette(ctx, 'SessionsAI: Zoom In Transcript');
+          await waitZoom(ctx, 1.1, 'Zoom In Transcript to zoom the tab behind to 110%');
+          const otherZoom = async () => (await transcriptOf(ctx, other.id)).evaluate(() => Number(getComputedStyle(document.body).zoom) || 1);
+          await waitFor('the tab in front to be at 110%', async () => Math.abs((await otherZoom()) - 1.1) < 0.001, 10_000);
+          await palette(ctx, 'SessionsAI: Zoom In Transcript');
+          await waitZoom(ctx, 1.25, 'a second Zoom In Transcript to reach 125%');
+          await waitFor('the tab in front to be at 125%', async () => Math.abs((await otherZoom()) - 1.25) < 0.001, 10_000);
+          await waitFor('the level to be saved in the transcriptZoom setting', async () => zoomInSettings(ctx) === 125, 5_000);
+
+          // Kept when the tabs close and the transcript opens again, and when the page is reloaded.
+          await resetWorkbench(ctx.page);
+          await openTranscript(ctx);
+          assert(Math.abs((await zoomOf(ctx)) - 1.25) < 0.001, 'a transcript opened again starts at the saved 125%');
+          await (await page(ctx)).evaluate(() => (window.__e2eBefore = true));
+          await (await page(ctx)).click('.topbar [data-cmd="refresh"]');
+          await waitFor('the page to be reloaded', async () => (await page(ctx)).evaluate(() => window.__e2eBefore !== true), 10_000);
+          assert(Math.abs((await zoomOf(ctx)) - 1.25) < 0.001, 'the reloaded page is still at 125%');
+
+          await palette(ctx, 'SessionsAI: Zoom Out Transcript');
+          await waitZoom(ctx, 1.1, 'Zoom Out Transcript to go back to 110%');
+          await palette(ctx, 'SessionsAI: Reset Transcript Zoom');
+          await waitZoom(ctx, 1, 'Reset Transcript Zoom to go back to 100%');
+          await waitFor('the reset to clear the setting', async () => zoomInSettings(ctx) === undefined, 5_000);
+
+          // The setting changed by hand (settings.json, or another window) reaches the open tab too.
+          editZoomSetting(ctx, 150);
+          await waitZoom(ctx, 1.5, 'the tab to follow transcriptZoom set to 150 in settings.json');
+          editZoomSetting(ctx, undefined);
+          await waitZoom(ctx, 1, 'the tab to go back to 100% once the setting is removed');
+        } finally {
+          await putZoomBack(ctx);
+        }
       },
     },
   ],

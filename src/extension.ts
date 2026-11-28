@@ -340,6 +340,9 @@ export function activate(context: vscode.ExtensionContext): void {
       if (e.affectsConfiguration(`${CONFIG}.transcriptLineWidth`)) {
         transcripts.applyLineWidth();
       }
+      if (e.affectsConfiguration(`${CONFIG}.transcriptZoom`)) {
+        transcripts.applyZoomSetting();
+      }
       if (e.affectsConfiguration(`${CONFIG}.sources`)) {
         applySources();
       }
@@ -823,6 +826,11 @@ export function activate(context: vscode.ExtensionContext): void {
       return sidebar.searchFor(/\s/.test(name) ? `"${name}"` : name);
     }),
     vscode.commands.registerCommand('claudeSessions.openOverview', () => overview.show()),
+    // The transcript tabs' own zoom; VS Code's window zoom (Ctrl+= / Ctrl+-) is left alone. Ctrl+0 in a tab is bound
+    // to the reset in package.json.
+    vscode.commands.registerCommand('claudeSessions.zoomInTranscript', () => transcripts.zoomBy(1)),
+    vscode.commands.registerCommand('claudeSessions.zoomOutTranscript', () => transcripts.zoomBy(-1)),
+    vscode.commands.registerCommand('claudeSessions.resetTranscriptZoom', () => transcripts.zoomBy(0)),
     vscode.commands.registerCommand('claudeSessions.search', () => searchSessions(model)),
     vscode.commands.registerCommand('claudeSessions.groupByProject', () => setConfig('groupBy', 'project')),
     vscode.commands.registerCommand('claudeSessions.groupByDate', () => setConfig('groupBy', 'date')),
