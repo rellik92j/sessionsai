@@ -6,7 +6,9 @@ const path = require('path');
 const { EventEmitter } = require('events');
 const {
   KeepWarm,
-  SHARED_KEY,
+  sharedKey,
+  SHARED_PREFIX,
+  RETRY_JITTER_MS,
   RETRY_MS,
   COORD_MS,
   MIN_LEFT_MS,
@@ -113,9 +115,12 @@ const failedResult = pingEvents.map((e) =>
   e.type === 'result' ? { ...e, subtype: 'error_during_execution', is_error: true, errors: ['API Error: 529 overloaded'], model_usage_since_last_result: { m: { costUSD: 0.001 } } } : e,
 );
 
+/** A copy of a globalState value as VS Code stores it: JSON, and undefined removes the key. */
+const put = (map, k, v) => (v === undefined ? map.delete(k) : map.set(k, JSON.parse(JSON.stringify(v))));
+
 function fakeShared() {
   const data = new Map();
-  return { get: (k) => data.get(k), update: (k, v) => void data.set(k, JSON.parse(JSON.stringify(v))), data };
+  return { get: (k) => data.get(k), update: (k, v) => void put(data, k, v), keys: () => [...data.keys()], data };
 }
 
 /**
@@ -135,12 +140,12 @@ function delayedShared(clock, delay, mode) {
       views.push(local);
       return {
         get: (k) => local.get(k),
+        keys: () => [...local.keys()],
         update: (k, v) => {
-          const val = JSON.parse(JSON.stringify(v));
-          local.set(k, val);
+          put(local, k, v);
           clock.setTimer(() => {
-            store.set(k, val);
-            for (const o of views) if (mode === 'lastWins' || o !== local) o.set(k, store.get(k));
+            put(store, k, v);
+            for (const o of views) if (mode === 'lastWins' || o !== local) put(o, k, store.get(k));
           }, delay);
         },
       };
@@ -166,6 +171,8 @@ function setup(o = {}) {
     spawn: sp.spawn,
     shared,
     log: (l) => logs.push(l),
+    // No back-off jitter unless a test asks for it, so the times below are exact.
+    random: o.random ?? (() => 0),
     onChange: (id) => changes.push(id),
   });
   return { kw, clock, st, ...sp, shared, logs, changes };
@@ -175,13 +182,14 @@ function setup(o = {}) {
 
 test('schedule: next ping at max(last request, last ping) + TTL - margin; expiry at the same base + TTL', () => {
   assert.equal(marginFor(TTL_1H), 10 * MIN);
-  assert.equal(marginFor(TTL_5M), 1.5 * MIN);
+  assert.equal(marginFor(TTL_5M), 2 * MIN);
   assert.ok(marginFor(TTL_5M) > MIN_LEFT_MS + C, 'a 5-minute ping is not refused as too close to the expiry');
+  assert.ok(marginFor(TTL_5M) > C + RETRY_MS + RETRY_JITTER_MS + C + MIN_LEFT_MS, 'and a retry after it still fits');
   assert.equal(MIN_LEFT_MS, MIN);
   assert.equal(nextPingAt(T0, undefined, TTL_1H), T0 + 50 * MIN);
   assert.equal(nextPingAt(T0, T0 + 20 * MIN, TTL_1H), T0 + 70 * MIN);
   assert.equal(nextPingAt(T0 + 30 * MIN, T0 + 20 * MIN, TTL_1H), T0 + 80 * MIN, 'a later real turn pushes the ping back');
-  assert.equal(nextPingAt(T0, undefined, TTL_5M), T0 + 3.5 * MIN);
+  assert.equal(nextPingAt(T0, undefined, TTL_5M), T0 + 3 * MIN);
   assert.equal(cacheExpiry(T0, T0 + 20 * MIN, TTL_1H), T0 + 80 * MIN);
   assert.equal(cacheExpiry(undefined, undefined, TTL_1H), undefined);
 });
@@ -210,10 +218,10 @@ test('estimates from prices.json: a ping, a warm and a cold resume, break-even, 
   // The cache was last refreshed 40 minutes ago: the first ping is 10 minutes away.
   assert.equal(estimateKeepWarm({ model: 'claude-opus-5-5', contextTokens: 200_000, ttlMs: TTL_1H, durationMs: 30 * MIN, sinceLastMs: 40 * MIN }).pings, 1);
   assert.equal(estimateKeepWarm({ model: 'claude-opus-5-5', contextTokens: 200_000, ttlMs: TTL_1H, durationMs: 30 * MIN }).pings, 0);
-  // 5-minute TTL: a ping every 3.5 minutes, at the 5-minute write price.
+  // 5-minute TTL: a ping every 3 minutes, at the 5-minute write price.
   const short = estimateKeepWarm({ model: 'claude-opus-5-5', contextTokens: 200_000, ttlMs: TTL_5M, durationMs: 60 * MIN });
-  assert.equal(short.intervalMs, 3.5 * MIN);
-  assert.equal(short.pings, 17);
+  assert.equal(short.intervalMs, 3 * MIN);
+  assert.equal(short.pings, 20);
   close(short.coldResume, 1.0);
   // Haiku over 100k: the long-context rates (read $0.05/M, 1h write $1/M), as the SA-33 check's ping 2 measured.
   const haiku = estimateKeepWarm({ model: 'claude-haiku-5-5', contextTokens: 100_685, ttlMs: TTL_1H });
@@ -259,7 +267,7 @@ test('pings on schedule through runOneShot: no-persist arguments, no --model, it
   assert.equal(spawns.length, 0);
   await clock.to(T0 + 45 * MIN);
   assert.equal(spawns.length, 0, 'due, and claimed');
-  assert.deepEqual(shared.data.get(SHARED_KEY), { 'sess-0001': { claims: { 'win-A': T0 + 45 * MIN } } });
+  assert.deepEqual(shared.data.get(sharedKey('sess-0001')), { claims: { 'win-A': T0 + 45 * MIN } });
   await clock.to(T0 + 45 * MIN + C - 1);
   assert.equal(spawns.length, 0, 'still waiting to see whether another window claimed it');
   await clock.to(T0 + 45 * MIN + C);
@@ -288,7 +296,7 @@ test('pings on schedule through runOneShot: no-persist arguments, no --model, it
   assert.equal(k.lastPing, P1);
   assert.equal(k.expiresAt, P1 + 60 * MIN, 'the timer shows the last ping + TTL, not the log');
   assert.equal(k.nextPingAt, P1 + 50 * MIN);
-  assert.deepEqual(shared.data.get(SHARED_KEY), { 'sess-0001': { window: 'win-A', at: P1 } }, 'the claim gives way to the ping record');
+  assert.deepEqual(shared.data.get(sharedKey('sess-0001')), { window: 'win-A', at: P1 }, 'the claim gives way to the ping record');
   assert.ok(logs.some((l) => /ping 1 init: model claude-haiku-test, permissionMode dontAsk/.test(l)), 'init.permissionMode is logged');
 
   await clock.to(P1 + 50 * MIN + C);
@@ -334,13 +342,13 @@ test('pingNow refreshes at once, then at 50 and 100 minutes from that ping (the 
   await late.clock.to(T0 + C);
   assert.equal(late.spawns.length, 0);
   assert.equal(late.kw.get('s').lastSkip.why, 'the in-view chat is replying');
-  assert.equal(late.shared.data.get(SHARED_KEY).s, undefined, 'the claim is taken back');
+  assert.equal(late.shared.data.get(sharedKey('s')), undefined, 'the claim is taken back');
   late.st.busy = undefined;
   await late.clock.to(T0 + C + RETRY_MS + C);
   assert.equal(late.spawns.length, 1);
 });
 
-test('a real turn elsewhere pushes the next ping back; the 5-minute TTL pings 90 seconds before expiry', async () => {
+test('a real turn elsewhere pushes the next ping back; the 5-minute TTL pings 2 minutes before expiry', async () => {
   const { kw, clock, spawns, st } = setup();
   kw.start('s');
   await clock.to(T0 + 45 * MIN + C);
@@ -363,11 +371,11 @@ test('a real turn elsewhere pushes the next ping back; the 5-minute TTL pings 90
 
   const five = setup({ st: { lastRequest: T0, ttlMs: TTL_5M, model: 'claude-haiku-test', contextTokens: 1000 } });
   five.kw.start('s');
-  await five.clock.to(T0 + 3.5 * MIN + C - 1);
+  await five.clock.to(T0 + 3 * MIN + C - 1);
   assert.equal(five.spawns.length, 0);
-  await five.clock.to(T0 + 3.5 * MIN + C);
+  await five.clock.to(T0 + 3 * MIN + C);
   assert.equal(five.spawns.length, 1);
-  await five.clock.to(T0 + 7 * MIN + 2 * C);
+  await five.clock.to(T0 + 6 * MIN + 2 * C);
   assert.equal(five.spawns.length, 2);
   assert.equal(five.kw.get('s').active, true);
 });
@@ -493,15 +501,42 @@ test('after a sleep past the expiry it stops instead of pinging; an expired cach
   // Under a minute (MIN_LEFT_MS) left counts as expired: claude.exe's start-up might take the ping past the expiry.
   const close = setup({ st: { lastRequest: T0 - 60 * MIN + MIN_LEFT_MS - 1000, ttlMs: TTL_1H, model: 'claude-haiku-test' } });
   assert.match(close.kw.start('s').error, /already expired/);
-  // On the 5-minute TTL, a skip at the due time leaves too little for the re-check at 4:00: it stops, no ping.
+  // The claim's COORD_MS counts too: with MIN_LEFT_MS + 1 s left, a start is refused rather than claimed and dropped.
+  const coord = setup({ st: { lastRequest: T0 - 60 * MIN + MIN_LEFT_MS + 1000, ttlMs: TTL_1H, model: 'claude-haiku-test' } });
+  assert.match(coord.kw.start('s').error, /already expired/);
+
+  // On the 5-minute TTL, a skip at the due time (3:00) is tried again at 3:30, which still leaves room for a ping.
   const five = setup({ st: { lastRequest: T0, ttlMs: TTL_5M, model: 'claude-haiku-test', contextTokens: 1000, busy: 'it is open in a terminal' } });
   five.kw.start('s');
-  await five.clock.to(T0 + 3.5 * MIN);
+  await five.clock.to(T0 + 3 * MIN);
   assert.equal(five.kw.get('s').lastSkip.why, 'it is open in a terminal');
   five.st.busy = undefined;
-  await five.clock.to(T0 + 4 * MIN + C);
-  assert.equal(five.spawns.length, 0);
-  assert.equal(five.kw.get('s').stopped.reason, 'expired');
+  await five.clock.to(T0 + 3 * MIN + RETRY_MS + C);
+  assert.equal(five.spawns.length, 1);
+  assert.equal(five.kw.get('s').active, true);
+  // A second skip in a row (4:00) leaves too little: it stops as expired, no ping.
+  const twice = setup({ st: { lastRequest: T0, ttlMs: TTL_5M, model: 'claude-haiku-test', contextTokens: 1000, busy: 'it is open in a terminal' } });
+  twice.kw.start('s');
+  await twice.clock.to(T0 + 4 * MIN + C);
+  assert.equal(twice.spawns.length, 0);
+  assert.equal(twice.kw.get('s').stopped.reason, 'expired');
+});
+
+test('the 5-minute TTL has room for the retry of a failed ping', async () => {
+  const { kw, clock, spawns } = setup({
+    st: { lastRequest: T0, ttlMs: TTL_5M, model: 'claude-haiku-test', contextTokens: 1000 },
+    plan: (i) => (i === 0 ? { events: failedResult } : {}),
+  });
+  kw.start('s');
+  await clock.to(T0 + 3 * MIN + C);
+  assert.equal(spawns.length, 1);
+  assert.equal(kw.get('s').pings[0].ok, false);
+  assert.equal(kw.get('s').active, true, 'not stopped: the retry fits before the expiry');
+  const retry = T0 + 3 * MIN + C + RETRY_MS + C;
+  await clock.to(retry);
+  assert.equal(spawns.length, 2);
+  assert.equal(kw.get('s').pings[1].ok, true);
+  assert.equal(kw.get('s').expiresAt, retry + 5 * MIN);
 });
 
 test('stops at the spend cap, at the chosen duration, on Stop, when the window closes, and when the session goes', async () => {
@@ -558,10 +593,10 @@ test('Stop during a ping: the ping finishes and counts, nothing more is schedule
   kw.start('s');
   await clock.to(T0 + 45 * MIN + C);
   assert.equal(spawns.length, 1);
-  assert.deepEqual(shared.data.get(SHARED_KEY).s.claims, { 'win-A': T0 + 45 * MIN });
+  assert.deepEqual(shared.data.get(sharedKey('s')).claims, { 'win-A': T0 + 45 * MIN });
   kw.stop('s');
   await settle();
-  assert.equal(shared.data.get(SHARED_KEY).s, undefined);
+  assert.equal(shared.data.get(sharedKey('s')), undefined);
   spawns[0].child.say(...pingEvents);
   await settle();
   const k = kw.get('s');
@@ -570,17 +605,17 @@ test('Stop during a ping: the ping finishes and counts, nothing more is schedule
   assert.equal(clock.pending(), 0);
   // It did refresh the cache, so the expiry moves and other windows see the ping.
   assert.equal(k.expiresAt, T0 + 105 * MIN + C);
-  assert.deepEqual(shared.data.get(SHARED_KEY).s, { window: 'win-A', at: T0 + 45 * MIN + C });
+  assert.deepEqual(shared.data.get(sharedKey('s')), { window: 'win-A', at: T0 + 45 * MIN + C });
 
   // Stop during the claim's wait: no ping at all, and the claim is taken back.
   const early = setup();
   early.kw.start('s');
   await early.clock.to(T0 + 45 * MIN + 1000);
-  assert.ok(early.shared.data.get(SHARED_KEY).s.claims['win-A']);
+  assert.ok(early.shared.data.get(sharedKey('s')).claims['win-A']);
   early.kw.stop('s');
   await early.clock.to(T0 + 60 * MIN);
   assert.equal(early.spawns.length, 0);
-  assert.equal(early.shared.data.get(SHARED_KEY).s, undefined);
+  assert.equal(early.shared.data.get(sharedKey('s')), undefined);
   assert.equal(early.clock.pending(), 0);
 });
 
@@ -656,6 +691,130 @@ for (const mode of ['crossing', 'lastWins']) {
     assert.equal(a.kw.get('s').active && b.kw.get('s').active, true);
   });
 }
+
+/** A repeatable stand-in for Math.random, one sequence per window. */
+const seeded = (seed) => () => ((seed = (seed * 1103515245 + 12345) % 2 ** 31) / 2 ** 31);
+
+/**
+ * Two windows keep one session warm through a globalState that is `delay` ms late; B's log is `offB` ms behind A's,
+ * so B is due that much later. Returns the pings at each of `refreshes` refreshes, and how each window stopped.
+ */
+async function twoWindows({ delay, mode, offB = 0, ttl = TTL_1H, refreshes = 3, third }) {
+  const clock = fakeClock();
+  const net = delayedShared(clock, delay, mode);
+  const base = ttl === TTL_1H ? T0 - 5 * MIN : T0 - 30_000;
+  const stA = { lastRequest: base, ttlMs: ttl, model: 'claude-haiku-test', contextTokens: 52_440 };
+  const a = setup({ clock, shared: net.view(), st: stA, windowId: 'win-A', random: seeded(1) });
+  const b = setup({ clock, shared: net.view(), st: { ...stA, lastRequest: base + offB }, windowId: 'win-B', random: seeded(2) });
+  a.kw.start('s');
+  b.kw.start('s');
+  const period = ttl - marginFor(ttl);
+  third?.(clock, net.view(), base + period);
+  const per = [];
+  let before = 0;
+  for (let i = 1; i <= refreshes; i++) {
+    // Each refresh comes a little later than the last (the claim's wait, a back-off and its retry), so allow for it.
+    await clock.to(base + i * period + (i - 1) * 40_000 + (ttl === TTL_1H ? 3 * MIN : 45_000));
+    const n = a.spawns.length + b.spawns.length;
+    per.push(n - before);
+    before = n;
+  }
+  return { per, stopped: [a.kw.get('s').stopped?.reason, b.kw.get('s').stopped?.reason], a, b };
+}
+
+for (const mode of ['crossing', 'lastWins']) {
+  for (const ttl of [TTL_1H, TTL_5M]) {
+    const name = ttl === TTL_1H ? '1-hour' : '5-minute';
+    test(`${name} TTL, ${mode}: views up to 1 s late give exactly one ping per refresh, even when the windows are not due together`, async () => {
+      for (const delay of [100, 500, 999]) {
+        for (const offB of [0, 50, 1000, 2100, 3999]) {
+          const r = await twoWindows({ delay, mode, offB, ttl });
+          assert.deepEqual(r.per, [1, 1, 1], `delay ${delay} ms, B ${offB} ms later`);
+          assert.deepEqual(r.stopped, [undefined, undefined]);
+        }
+      }
+    });
+
+    test(`${name} TTL, ${mode}: views 2 s and 4 s late still give at least one ping per refresh, and the cache never expires`, async () => {
+      // Before the claim gave up backing off on a missing claim of its own, a 1.5-2.5 s delay left both windows
+      // backing off in step until the cache expired: no ping at all.
+      for (const delay of [1500, 2000, 4000]) {
+        for (const offB of [0, 150, 1000, 1999, 3000]) {
+          const r = await twoWindows({ delay, mode, offB, ttl });
+          assert.ok(
+            r.per.every((n) => n >= 1),
+            `delay ${delay} ms, B ${offB} ms later: pings per refresh ${r.per.join(', ')}`,
+          );
+          assert.ok(
+            r.per.every((n) => n <= 2),
+            `never more than one ping each: ${r.per.join(', ')}`,
+          );
+          assert.deepEqual(r.stopped, [undefined, undefined], `delay ${delay} ms, B ${offB} ms later`);
+        }
+      }
+    });
+  }
+}
+
+test('a window that backs off retries after 30 s plus its own random jitter', async () => {
+  const clock = fakeClock();
+  const shared = fakeShared();
+  const st = { lastRequest: T0 - 5 * MIN, ttlMs: TTL_1H, model: 'claude-haiku-test', contextTokens: 52_440 };
+  const a = setup({ clock, shared, st, windowId: 'win-A', plan: () => ({ events: failedResult }) });
+  const b = setup({ clock, shared, st, windowId: 'win-B', random: () => 0.5 });
+  a.kw.start('s');
+  b.kw.start('s');
+  await clock.to(T0 + 45 * MIN + C);
+  assert.equal(a.spawns.length, 1);
+  const backedOff = b.kw.get('s').lastSkip.at;
+  assert.equal(backedOff, T0 + 45 * MIN, "B saw A's claim at its own due time and gave way");
+  assert.equal(b.spawns.length, 0);
+  // A's ping failed, and A retries 30 s after it. B comes back 30 s + 0.5 x RETRY_JITTER_MS after it gave way: not
+  // in step with A, and here sooner, so B takes the refresh and A, seeing B's claim, gives way in turn.
+  const bBack = backedOff + RETRY_MS + RETRY_JITTER_MS / 2;
+  await clock.to(bBack + C - 1);
+  assert.equal(b.spawns.length, 0);
+  await clock.to(bBack + C);
+  assert.equal(b.spawns.length, 1, "B's refresh goes");
+  assert.equal(a.spawns.length, 1, 'A did not ping as well');
+  assert.equal(a.kw.get('s').lastSkip.why, 'another window is refreshing it');
+  await clock.to(T0 + 47 * MIN);
+  assert.equal(a.spawns.length + b.spawns.length, 2);
+  assert.equal(a.kw.get('s').lastPing, bBack + C, "A counts B's ping as its own");
+});
+
+test("one globalState key per session: another session's write, from a view that is behind, leaves this one alone", async () => {
+  for (const mode of ['crossing', 'lastWins']) {
+    for (const ttl of [TTL_1H, TTL_5M]) {
+      // A third window writes another session's record at moments inside the two windows' claim.
+      for (const at of [25, 100, 1000, 1950, 2050, 3000, 4050]) {
+        const r = await twoWindows({
+          delay: 100,
+          mode,
+          ttl,
+          third: (clock, view, due) => {
+            clock.setTimer(() => view.update(sharedKey('sess-other'), { window: 'win-C', at: clock.now() }), due - T0 + at);
+          },
+        });
+        assert.deepEqual(r.per, [1, 1, 1], `${mode}, ${ttl / MIN}-minute TTL, write at +${at} ms`);
+        assert.deepEqual(r.stopped, [undefined, undefined]);
+        assert.equal(r.a.shared.get(sharedKey('sess-other')).window, 'win-C', 'and the other record is not touched');
+      }
+    }
+  }
+});
+
+test("starting drops other sessions' records that have nothing left in them, and nothing else", async () => {
+  const { kw, shared } = setup();
+  shared.update(sharedKey('old'), { window: 'win-Z', at: T0 - 3 * 60 * MIN });
+  shared.update(sharedKey('stale-claim'), { claims: { 'win-Z': T0 - 10 * MIN } });
+  shared.update(sharedKey('fresh'), { window: 'win-Z', at: T0 - 30 * MIN });
+  shared.update('someOther.setting', { at: 1 });
+  kw.start('s');
+  await settle();
+  assert.deepEqual(shared.keys().sort(), [sharedKey('fresh'), 'someOther.setting'].sort());
+  assert.ok(sharedKey('s').startsWith(SHARED_PREFIX));
+});
 
 test("after a kept-warm session's next real turn, reports whether it read the context from the cache", async () => {
   const { kw, clock, st, changes } = setup();

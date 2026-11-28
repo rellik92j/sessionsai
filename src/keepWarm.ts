@@ -27,12 +27,21 @@ export const LATE_MS = 2 * 60_000;
 export const MIN_LEFT_MS = 60_000;
 
 /**
- * How long a window waits after writing its claim to ping, before it reads the claims again. Twice per ping (see
- * KeepWarm.claim), so a ping starts COORD_MS after it was due. globalState reaches other windows asynchronously; this
- * is well above the time that takes.
+ * How long a window waits after writing its claim to ping, before it reads the claims again. At least twice per ping
+ * (see KeepWarm.claim), so a ping usually starts COORD_MS after it was due. globalState reaches other windows
+ * asynchronously; this is well above the time that takes.
  */
 export const SETTLE_MS = 2_000;
-export const COORD_MS = 2 * SETTLE_MS;
+/** The usual rounds of a claim, and the most it takes when other windows' writes keep overwriting it. */
+export const CLAIM_ROUNDS = 2;
+export const CLAIM_ROUNDS_MAX = 4;
+export const COORD_MS = CLAIM_ROUNDS * SETTLE_MS;
+
+/**
+ * A window that backs off for another window's claim tries again after RETRY_MS plus up to this much, at random, so
+ * two windows that clashed once do not clash again at every retry.
+ */
+export const RETRY_JITTER_MS = 5_000;
 
 /** A ping with no `result` by then is stopped, and counts as failed. */
 export const PING_TIMEOUT_MS = 2 * 60_000;
@@ -50,18 +59,22 @@ export const PING_OUTPUT_TOKENS = 5;
 /** The cache read of a real turn after keep-warm counts as warm when it covers this share of the context before it. */
 export const WARM_READ_SHARE = 0.9;
 
-/** The `globalState` key where windows record their pings, so two windows do not both ping one session. */
-export const SHARED_KEY = 'keepWarm.pings';
+/**
+ * The `globalState` keys where windows record their pings, so two windows do not both ping one session. One key per
+ * session, so a write about one session, from a view that is behind, cannot overwrite another session's record.
+ */
+export const SHARED_PREFIX = 'keepWarm.pings.';
+export const sharedKey = (sessionId: string): string => SHARED_PREFIX + sessionId;
 
 /** Shared records older than this are dropped: their cache has expired whatever the TTL. */
 const SHARED_KEEP_MS = 2 * 60 * 60_000;
 
 /**
- * How long before the expiry to ping: 10 minutes on the 1-hour TTL, 90 seconds on the 5-minute one (doc section 6).
- * The short margin must exceed MIN_LEFT_MS plus COORD_MS, or every ping would be refused as too late.
+ * How long before the expiry to ping: 10 minutes on the 1-hour TTL, 2 minutes on the 5-minute one (doc section 6).
+ * The short margin leaves room past MIN_LEFT_MS and COORD_MS for one retry (RETRY_MS) of a failed or skipped ping.
  */
 export function marginFor(ttlMs: number): number {
-  return ttlMs > TTL_5M ? 10 * 60_000 : 90_000;
+  return ttlMs > TTL_5M ? 10 * 60_000 : 2 * 60_000;
 }
 
 /** When the cache was last refreshed: the later of the log's last request and the last ping. */
@@ -184,9 +197,11 @@ export function sessionCacheState(info: { model?: string; usage?: UsageSummary }
 export interface SharedState {
   get<T>(key: string): T | undefined;
   update(key: string, value: unknown): PromiseLike<void> | void;
+  /** Every key, to drop the records of sessions long since stopped. Optional: without it nothing else is pruned. */
+  keys?(): readonly string[];
 }
 
-/** A session's pings, as every window sees them (under SHARED_KEY, by session id). */
+/** A session's pings, as every window sees them (under sharedKey(sessionId)). */
 export interface SharedPing {
   /** The last ping that refreshed the cache: which window ran it, and when it started. */
   window?: string;
@@ -211,6 +226,8 @@ export interface KeepWarmDeps {
   spawn: Spawner;
   shared: SharedState;
   log(line: string): void;
+  /** In [0, 1), for the back-off jitter. Math.random when left out. */
+  random?(): number;
   /** Something about this session's keep-warm changed: a ping, a skip, a stop, a next-turn report. */
   onChange?(sessionId: string): void;
 }
@@ -328,9 +345,10 @@ export class KeepWarm {
       return { ok: false, error: "This session's log does not say when its prompt cache was last used." };
     }
     const expiry = cacheExpiry(s.lastRequest, lastPing, s.ttlMs)!;
-    if (now >= expiry - MIN_LEFT_MS) {
+    if (now >= expiry - MIN_LEFT_MS - COORD_MS) {
       return { ok: false, error: 'The prompt cache has already expired. A refresh cannot bring it back; the next turn writes it again.' };
     }
+    this.pruneShared(sessionId, now);
     const old = this.entries.get(sessionId);
     if (old?.timer !== undefined) {
       this.deps.clearTimer(old.timer);
@@ -455,11 +473,6 @@ export class KeepWarm {
     }, Math.max(0, fire - now));
   }
 
-  private sharedAll(): Record<string, unknown> {
-    const all = this.deps.shared.get<Record<string, unknown>>(SHARED_KEY);
-    return all && typeof all === 'object' ? all : {};
-  }
-
   /**
    * A shared record as this build reads it: a last ping kept while its cache could still be warm, and only the claims
    * young enough that their ping could still be running. Undefined when nothing is left; anything malformed is dropped.
@@ -485,26 +498,28 @@ export class KeepWarm {
   }
 
   private sharedPing(sessionId: string): SharedPing | undefined {
-    return this.cleanShared(this.sharedAll()[sessionId], this.deps.now());
+    return this.cleanShared(this.deps.shared.get(sharedKey(sessionId)), this.deps.now());
+  }
+
+  /**
+   * Drops other sessions' records that have nothing left in them (SHARED_KEEP_MS for a ping, a few minutes for a
+   * claim), so stopped sessions do not leave keys behind for good. A record written since, that this window's view
+   * has not caught up with, is at worst a claim the other window writes again (claim()).
+   */
+  private pruneShared(sessionId: string, now: number): void {
+    const keys = this.deps.shared.keys?.() ?? [];
+    for (const k of keys) {
+      if (k.startsWith(SHARED_PREFIX) && k !== sharedKey(sessionId) && !this.cleanShared(this.deps.shared.get(k), now)) {
+        void this.deps.shared.update(k, undefined);
+      }
+    }
   }
 
   /** Changes the session's shared record through `f`, leaving every other window's part of it as this window sees it. */
   private async updateShared(sessionId: string, f: (r: SharedPing) => SharedPing): Promise<void> {
-    const now = this.deps.now();
-    const all: Record<string, SharedPing> = {};
-    for (const [id, r] of Object.entries(this.sharedAll())) {
-      const c = this.cleanShared(r, now);
-      if (c) {
-        all[id] = c;
-      }
-    }
-    const next = this.cleanShared(f({ ...all[sessionId], claims: { ...all[sessionId]?.claims } }), now);
-    if (next) {
-      all[sessionId] = next;
-    } else {
-      delete all[sessionId];
-    }
-    await this.deps.shared.update(SHARED_KEY, all);
+    const cur = this.sharedPing(sessionId);
+    const next = this.cleanShared(f({ ...cur, claims: { ...cur?.claims } }), this.deps.now());
+    await this.deps.shared.update(sharedKey(sessionId), next);
   }
 
   private putClaim(sessionId: string, at: number): Promise<void> {
@@ -536,23 +551,25 @@ export class KeepWarm {
    * Claims the next ping of the session for this window, and says whether to go ahead. Two windows kept warm from the
    * same log are due at the same moment, and globalState reaches the other window late, so a claim is not enough by
    * itself: both would see no claim but their own. So the window writes its claim, waits SETTLE_MS, and reads the
-   * claims again, twice. An earlier claim from another window, by claim time and then window id, makes this one back
-   * off. A claim that another window's write has overwritten is written again after the first wait, merged with what
-   * is there by then, so after the second wait both windows see both claims, and only the first goes ahead.
+   * claims again, CLAIM_ROUNDS times. Only an earlier claim from another window, by claim time and then window id,
+   * makes this one back off. A claim that another window's write has overwritten is written again, merged with what is
+   * there by then, and waited on for another round, so the windows end up seeing each other's claims and only the
+   * first goes ahead. If writes keep crossing for CLAIM_ROUNDS_MAX rounds (globalState slower than SETTLE_MS), the
+   * window goes ahead as long as it sees no earlier claim: two pings cost one extra refresh, while two windows that
+   * both back off would let the cache expire.
    */
   private async claim(e: Entry, at: number): Promise<boolean> {
     const me = this.deps.windowId;
     e.pinging = true;
     await this.putClaim(e.sessionId, at);
-    for (let round = 1; round <= 2; round++) {
+    for (let round = 1; ; round++) {
       await this.wait(e, SETTLE_MS);
       if (!e.active) {
         return false;
       }
       const claims = this.sharedPing(e.sessionId)?.claims ?? {};
-      const mine = claims[me] === at;
       const first = Object.entries(claims).some(([w, t]) => w !== me && (t < at || (t === at && w < me)));
-      if (first || (round === 2 && !mine)) {
+      if (first) {
         e.pinging = false;
         // The other window's ping is the refresh pingNow asked for.
         e.pingNow = false;
@@ -563,15 +580,24 @@ export class KeepWarm {
         this.deps.log(`keep-warm ${e.sessionId}: skipped a refresh: another window claimed it first`);
         this.changed(e);
         if (e.active) {
-          this.schedule(e, now + RETRY_MS);
+          this.schedule(e, now + this.retryJitter());
         }
         return false;
+      }
+      const mine = claims[me] === at;
+      if (round >= (mine ? CLAIM_ROUNDS : CLAIM_ROUNDS_MAX)) {
+        return true;
       }
       if (!mine) {
         await this.putClaim(e.sessionId, at);
       }
     }
-    return true;
+  }
+
+  /** RETRY_MS plus up to RETRY_JITTER_MS, at random: how long a window that gave way to another waits. */
+  private retryJitter(): number {
+    const r = (this.deps.random ?? Math.random)();
+    return RETRY_MS + Math.floor(Math.min(Math.max(r, 0), 1) * RETRY_JITTER_MS);
   }
 
   /** Why something else is writing the session now, if it is: its turn refreshes the cache by itself. */
@@ -621,7 +647,8 @@ export class KeepWarm {
     if (e.until !== undefined && now >= e.until) {
       return this.halt(e, 'duration');
     }
-    if (now >= expiry - MIN_LEFT_MS) {
+    // The claim takes COORD_MS before the ping starts, so count it here.
+    if (now >= expiry - MIN_LEFT_MS - COORD_MS) {
       if (late) {
         return this.halt(e, 'slept');
       }
@@ -642,7 +669,8 @@ export class KeepWarm {
       e.lastSkip = { at: now, why: busy };
       this.deps.log(`keep-warm ${sessionId}: skipped a refresh: ${busy}`);
       this.changed(e);
-      this.schedule(e, now + RETRY_MS);
+      // Jitter when it is another window's claim, so two windows waiting on each other do not stay in step.
+      this.schedule(e, now + (this.writer(s, now) ? RETRY_MS : this.retryJitter()));
       return;
     }
     const cost = e.pings.filter((p) => p.ok && p.cost !== undefined).pop()?.cost;
@@ -737,7 +765,7 @@ export class KeepWarm {
       return this.halt(e, 'model', `Stopped keeping the cache warm: ${r.error}`);
     }
     const expiry = cacheExpiry(this.deps.state(e.sessionId)?.lastRequest ?? s.lastRequest, e.lastPing, e.ttlMs)!;
-    if (e.retried || end + RETRY_MS >= expiry - MIN_LEFT_MS) {
+    if (e.retried || end + RETRY_MS >= expiry - MIN_LEFT_MS - COORD_MS) {
       return this.halt(e, 'failed', `Stopped keeping the cache warm: the refresh failed${e.retried ? ' twice' : ''} (${r.error}).`);
     }
     e.retried = true;
