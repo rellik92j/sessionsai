@@ -202,3 +202,30 @@ export function progressCounts(p: SubagentProgress, tokens: (n: number) => strin
   const tools = `${p.toolUses} tool use${p.toolUses === 1 ? '' : 's'}`;
   return p.inputTokens || p.outputTokens ? `${tools} · ${tokens(p.inputTokens)} in · ${tokens(p.outputTokens)} out` : tools;
 }
+
+/**
+ * Calls `fn` once calls stop for `delay` ms, and at least every `maxWait` ms while they keep coming, so logs that are
+ * written to without a pause (several subagents at once) still show their progress. `cancel` drops a pending call.
+ */
+export function debounceWithMaxWait(fn: () => void, delay: number, maxWait: number): { call: () => void; cancel: () => void } {
+  let timer: NodeJS.Timeout | undefined;
+  let first: number | undefined;
+  const fire = () => {
+    timer = undefined;
+    first = undefined;
+    fn();
+  };
+  return {
+    call: () => {
+      const now = Date.now();
+      first ??= now;
+      clearTimeout(timer);
+      timer = setTimeout(fire, Math.max(0, Math.min(delay, first + maxWait - now)));
+    },
+    cancel: () => {
+      clearTimeout(timer);
+      timer = undefined;
+      first = undefined;
+    },
+  };
+}

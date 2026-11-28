@@ -26,7 +26,7 @@ import { renderMarkdown } from './markdown';
 import { projectName, projectPath, SessionModel } from './model';
 import { parseTranscript, SessionInfo, SubagentRun, TranscriptEntry, TranscriptPart, TurnStats } from './sessionParser';
 import { findSubagentRun, readSubagentRuns } from './sessionStore';
-import { progressCounts, SubagentProgress, SubagentProgressReader } from './subagentProgress';
+import { debounceWithMaxWait, progressCounts, SubagentProgress, SubagentProgressReader } from './subagentProgress';
 import { parseTranscriptAndTasks } from './transcripts';
 import { diffBlocks, logSignature } from './transcriptUpdate';
 import { canResumeIn, ContinueTarget, isClaude, NO_FOLDER, sessionKey, SessionSource, SourceInfo, SOURCES, sourceOf } from './sources';
@@ -93,6 +93,8 @@ export type RowProgress = SubagentProgress & { running: boolean };
 
 /** How long a subagent run's log must be quiet before its tab updates; runs write in bursts. */
 const RUN_UPDATE_DELAY = 500;
+/** The longest a subagent row waits for its logs to pause before it shows what they gained anyway. */
+const RUN_UPDATE_MAX_WAIT = 1500;
 
 /** How often the pending part of a chat is redrawn while a reply streams in. */
 const LIVE_REDRAW_MS = 60;
@@ -1188,26 +1190,48 @@ export class TranscriptPanels {
     }
     const base = vscode.Uri.file(path.dirname(session.filePath));
     const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(base, `${session.id}/subagents/*.jsonl`));
-    let timer: NodeJS.Timeout | undefined;
-    const changed = () => {
-      clearTimeout(timer);
-      timer = setTimeout(() => this.refreshSubagents(tab), RUN_UPDATE_DELAY);
-    };
-    watcher.onDidChange(changed);
-    watcher.onDidCreate(() => {
-      // A run that started after the page was drawn: its log is new, so the page is drawn again to take it in (a
-      // foreground run's main log does not change until it is done).
+    /** The page is drawn again, not only its rows, so runs it has not tied to their Agent call yet are taken in. */
+    const redraw = () => {
       if (tab.shown) {
         tab.shown.sig = '';
       }
       this.update(tab);
-      changed();
+    };
+    let unlinked = false;
+    const refresh = debounceWithMaxWait(
+      () => {
+        const full = unlinked;
+        unlinked = false;
+        if (full) {
+          redraw();
+        } else {
+          this.refreshSubagents(tab);
+        }
+      },
+      RUN_UPDATE_DELAY,
+      RUN_UPDATE_MAX_WAIT,
+    );
+    const changed = (uri?: vscode.Uri) => {
+      // A log whose run the rows do not know yet (its meta file came after its first line, say): only a full draw
+      // links it to its Agent call; the rows alone would never show it.
+      const agentId = uri && /^agent-([\w-]+)\.jsonl$/.exec(path.basename(uri.fsPath))?.[1];
+      if (agentId && !tab.insights?.subagents.some((a) => a.agentId === agentId)) {
+        unlinked = true;
+      }
+      refresh.call();
+    };
+    watcher.onDidChange(changed);
+    watcher.onDidCreate((uri) => {
+      // A run that started after the page was drawn: its log is new, so the page is drawn again to take it in (a
+      // foreground run's main log does not change until it is done).
+      redraw();
+      changed(uri);
     });
     tab.subWatcher = {
       key,
       disposable: {
         dispose: () => {
-          clearTimeout(timer);
+          refresh.cancel();
           watcher.dispose();
         },
       },

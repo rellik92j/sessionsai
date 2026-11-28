@@ -388,12 +388,18 @@ const LIVE_SCENARIOS = [
           const r = await row();
           return r?.sub.includes('0 tool uses · 50 in · 12 out') && r.step === 'Writing…';
         }, 10_000);
+        // The row has the keyboard: the redraws that follow its log must not take it away.
+        const rowSel = `#side-body details[data-section="agents"] [data-agent="${LIVE_AGENT}"]`;
+        await frame.focus(rowSel);
+        const rowFocused = () => frame.evaluate((sel) => document.activeElement === document.querySelector(sel), rowSel);
+        assert(await rowFocused(), 'the row did not take the keyboard');
         // The run calls a tool: the row follows its log without the session's own log changing.
         appendRun(3, [{ type: 'tool_use', id: 'toolu_e2e_run_bash', name: 'Bash', input: { command: 'npm test', description: 'Run the tests' } }], 'tool_use');
         await waitFor('the row to show the Bash step and 1 tool use', async () => {
           const r = await row();
           return r?.sub.includes('1 tool use · 150 in · 20 out') && r.step === 'Bash: npm test';
         }, 15_000);
+        assert(await rowFocused(), `the redrawn panel dropped the keyboard to ${await frame.evaluate(() => document.activeElement?.outerHTML.slice(0, 120))}`);
         await waitFor('the notice to show the same step', async () => (await noticeText(ctx)).includes('· Bash: npm test'), 10_000);
         // It hands back: the step goes, the totals stay.
         appendRun(4, [{ type: 'tool_use', id: 'toolu_e2e_run_back', name: 'SubagentHandback', input: { message: 'Reviewed.' } }], 'tool_use');
