@@ -16,6 +16,10 @@ const {
   ONE_SHOT_DENY_MESSAGE,
   PLAN_DENY_MESSAGE,
   pickerMode,
+  argPermissionMode,
+  DEFAULT_PERMISSION_MODE,
+  modeFallbackNotice,
+  startingPermissionMode,
   remoteCommand,
   remoteControlLine,
   requestUsage,
@@ -1467,4 +1471,75 @@ test('Remote Control is per process: a mode-change restart turns it on again, an
   await tick();
   assert.equal(spawns.length, 3);
   assert.equal(remoteRequests(spawns[2].child).length, 0);
+});
+
+test('claudeSessions.chatPermissionMode picks the mode a chat starts in; a missing or unknown value is "Ask me"', () => {
+  for (const mode of ['ask', 'acceptEdits', 'plan', 'auto', 'deny']) {
+    assert.equal(startingPermissionMode(mode), mode);
+  }
+  // The default: what every chat started in before the setting existed.
+  assert.equal(DEFAULT_PERMISSION_MODE, 'ask');
+  for (const v of [undefined, null, '', 'default', 'bypassPermissions', 'dontAsk', 'Auto', 3, {}]) {
+    assert.equal(startingPermissionMode(v), 'ask', JSON.stringify(v));
+  }
+  assert.equal(argPermissionMode(chatArgs('s', 'auto')), 'auto');
+  assert.equal(argPermissionMode([...chatArgs('s', 'ask'), '--permission-mode', 'dontAsk']), 'dontAsk', 'the last one wins');
+  assert.equal(argPermissionMode(['-p']), undefined);
+});
+
+test('a chat started in each mode launches Claude Code with it and shows it in the picker', async () => {
+  const cli = { ask: 'default', acceptEdits: 'acceptEdits', plan: 'plan', auto: 'auto', deny: 'default' };
+  for (const [mode, cliMode] of Object.entries(cli)) {
+    const { chat, spawns } = makeChat({ mode: startingPermissionMode(mode) });
+    assert.equal(chat.status.mode, mode);
+    chat.send('hi');
+    await tick();
+    const args = spawns[0].args;
+    assert.equal(args[args.indexOf('--permission-mode') + 1], cliMode, mode);
+    // Claude Code takes it: no notice.
+    spawns[0].child.say({ type: 'system', subtype: 'init', session_id: 's', permissionMode: cliMode });
+    assert.equal(chat.status.mode, mode);
+    assert.ok(!chat.live.pieces.some((p) => p.kind === 'notice'), `a notice for ${mode}`);
+  }
+});
+
+test('a mode Claude Code does not take falls back the way the picker follows any init, and the chat says so', async () => {
+  const { chat, spawns, logs } = makeChat({ mode: startingPermissionMode('auto') });
+  chat.send('Say hello.');
+  await tick();
+  const child = spawns[0].child;
+  assert.equal(spawns[0].args[spawns[0].args.indexOf('--permission-mode') + 1], 'auto');
+  child.say(...readStream('mode-fallback.jsonl'));
+  assert.equal(chat.status.mode, 'ask', 'the picker shows the mode Claude Code runs in');
+  const notices = chat.live.pieces.filter((p) => p.kind === 'notice');
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].text, modeFallbackNotice('auto', 'default', true));
+  assert.match(notices[0].text, /started in its default mode, not the auto mode/);
+  assert.match(notices[0].text, /picker now shows/);
+  assert.ok(logs.some((l) => /Started with --permission-mode auto, but init reports default/.test(l)));
+  await tick();
+
+  // Only a process's first init is checked: a later one that differs is a switch the CLI made, not a refusal.
+  chat.send('Again.');
+  await tick();
+  child.say({ type: 'system', subtype: 'init', session_id: 's', permissionMode: 'acceptEdits' });
+  assert.equal(chat.status.mode, 'acceptEdits');
+  assert.equal(chat.live.pieces.filter((p) => p.kind === 'notice').length, 0, 'the earlier notice went with the next message, and no new one');
+
+  // A mode the picker has no entry for leaves the picker alone, and the notice does not claim otherwise.
+  const other = makeChat({ mode: 'plan' });
+  other.chat.send('Plan.');
+  await tick();
+  other.spawns[0].child.say({ type: 'system', subtype: 'init', session_id: 's', permissionMode: 'dontAsk' });
+  assert.equal(other.chat.status.mode, 'plan');
+  const n = other.chat.live.pieces.find((p) => p.kind === 'notice');
+  assert.equal(n.text, modeFallbackNotice('plan', 'dontAsk', false));
+  assert.doesNotMatch(n.text, /picker/);
+
+  // A keep-warm ping's own --permission-mode is the one it asked for, and nobody watches it: no notice.
+  const ping = makeChat({ extraArgs: ['--permission-mode', 'dontAsk'], declineAll: 'no' });
+  ping.chat.send('ping');
+  await tick();
+  ping.spawns[0].child.say({ type: 'system', subtype: 'init', session_id: 's', permissionMode: 'dontAsk' });
+  assert.ok(!ping.chat.live.pieces.some((p) => p.kind === 'notice'));
 });

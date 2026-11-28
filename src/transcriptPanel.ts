@@ -5,7 +5,17 @@ import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { ChatChild, ClaudeChat, isPermissionMode, RECENT_WRITE_MS, remoteCommand, resolveClaudeExecutable, resolveExecutable, SessionChat } from './claudeChat';
+import {
+  ChatChild,
+  ClaudeChat,
+  isPermissionMode,
+  RECENT_WRITE_MS,
+  remoteCommand,
+  resolveClaudeExecutable,
+  resolveExecutable,
+  SessionChat,
+  startingPermissionMode,
+} from './claudeChat';
 import { chatModes, chatSpeaker, chatStateMessage, renderLive } from './chatView';
 import { COPILOT_EXECUTABLE, CopilotChat, DEFAULT_COPILOT_MODE, isCopilotMode } from './copilotChat';
 import { killTurnTree, turnSpawnOptions } from './copilotProcess';
@@ -54,6 +64,11 @@ interface TranscriptTab {
   waiting?: string[];
   /** The permission mode the chat runs (or will run) in: a PermissionMode for Claude Code, a CopilotMode for Copilot CLI. */
   chatMode: string;
+  /**
+   * The user picked chatMode in this tab. A preview tab that switches to another session keeps a picked mode; one it
+   * only started in comes from the setting again, so a setting changed meanwhile reaches the next session.
+   */
+  chatModePicked?: boolean;
   /** Streamed text arrives many times a second; the page is redrawn at most this often. */
   liveTimer?: NodeJS.Timeout;
   /** The background subagents and shells the log has no end for, as last read. */
@@ -104,8 +119,14 @@ function chatModeFor(session: SessionInfo, mode: unknown): string | undefined {
   return sourceOf(session) === 'copilot-cli' ? (isCopilotMode(mode) ? mode : undefined) : isPermissionMode(mode) ? mode : undefined;
 }
 
-/** The mode a new chat starts in: "Ask me" for Claude Code; for Copilot CLI, which cannot ask, read only. */
-const defaultChatMode = (session: SessionInfo): string => (sourceOf(session) === 'copilot-cli' ? DEFAULT_COPILOT_MODE : 'ask');
+/**
+ * The mode a new chat starts in: for Claude Code, the `claudeSessions.chatPermissionMode` setting ("Ask me" unless it
+ * says otherwise), read as the tab opens or switches to the session; for Copilot CLI, which cannot ask, read only.
+ */
+const defaultChatMode = (session: SessionInfo): string =>
+  sourceOf(session) === 'copilot-cli'
+    ? DEFAULT_COPILOT_MODE
+    : startingPermissionMode(vscode.workspace.getConfiguration('claudeSessions').get<string>('chatPermissionMode'));
 
 /** What the extension lends the transcript tabs for the chat. */
 export interface ChatHooks {
@@ -311,9 +332,15 @@ export class TranscriptPanels {
       tab = this.preview;
     }
     if (tab) {
+      const switched = sessionKey(tab.session) !== sessionKey(session);
       tab.session = session;
-      // The preview tab may switch to a session of another tool, whose chat has other modes.
-      tab.chatMode = chatModeFor(session, tab.chatMode) ?? defaultChatMode(session);
+      // The preview tab may switch to a session of another tool, whose chat has other modes. A mode it only started in
+      // is the setting's, read again for the new session; one the user picked stays. A chat's own tab never switches.
+      const kept = switched && !tab.chatModePicked ? undefined : chatModeFor(session, tab.chatMode);
+      if (!kept) {
+        tab.chatModePicked = false;
+      }
+      tab.chatMode = kept ?? defaultChatMode(session);
       tab.run = run;
       tab.highlight = highlight;
       tab.panel.reveal();
@@ -475,6 +502,7 @@ export class TranscriptPanels {
           const mode = chatModeFor(tab.session, msg.mode);
           if (mode) {
             tab.chatMode = mode;
+            tab.chatModePicked = true;
             tab.chat?.setMode(mode);
             this.postChat(tab);
           }
@@ -589,6 +617,7 @@ export class TranscriptPanels {
     const picked = !!sent && sent !== ((tab.chat ?? tab.ending)?.status.mode ?? tab.chatMode);
     if (picked) {
       tab.chatMode = sent;
+      tab.chatModePicked = true;
     }
     if (tab.waiting) {
       // Already waiting for an ended chat: this one goes after the others, with the new chat.

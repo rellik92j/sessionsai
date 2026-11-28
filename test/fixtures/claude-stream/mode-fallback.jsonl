@@ -1,0 +1,4 @@
+{"type":"system","subtype":"init","session_id":"sess-0008","model":"claude-haiku-test","permissionMode":"default","tools":["Bash","Edit","Read","Write"],"claude_code_version":"2.1.332","cwd":"/work/demo"}
+{"type":"system","subtype":"status","status":"requesting","session_id":"sess-0008"}
+{"type":"assistant","message":{"id":"msg_F","role":"assistant","model":"claude-haiku-test","content":[{"type":"text","text":"Hello."}],"usage":{"input_tokens":3,"output_tokens":2}},"session_id":"sess-0008","parent_tool_use_id":null,"uuid":"a-f1"}
+{"type":"result","subtype":"success","is_error":false,"result":"Hello.","duration_ms":800,"session_id":"sess-0008","model_usage_since_last_result":{"claude-haiku-test":{"costUSD":0.001}}}

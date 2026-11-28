@@ -19,6 +19,35 @@ export const isPermissionMode = (v: unknown): v is PermissionMode => typeof v ==
 /** The --permission-mode Claude Code runs in for a mode of the picker. */
 export const cliPermissionMode = (mode: PermissionMode): string => (mode === 'ask' || mode === 'deny' ? 'default' : mode);
 
+/** The mode a chat starts in when the `claudeSessions.chatPermissionMode` setting says nothing usable. */
+export const DEFAULT_PERMISSION_MODE: PermissionMode = 'ask';
+
+/**
+ * The mode a new Chat here chat with a Claude Code session starts in, from the `claudeSessions.chatPermissionMode`
+ * setting: one of the picker's modes, or "Ask me" for a missing or unknown value. Every chat passes --permission-mode
+ * explicitly (doc section 7), so Claude Code's own `permissions.defaultMode` never decides it.
+ */
+export const startingPermissionMode = (setting: unknown): PermissionMode => (isPermissionMode(setting) ? setting : DEFAULT_PERMISSION_MODE);
+
+/** The --permission-mode a command line asks for: the last one given, as the CLI takes the last of a repeated option. */
+export function argPermissionMode(args: readonly string[]): string | undefined {
+  const i = args.lastIndexOf('--permission-mode');
+  return i >= 0 ? args[i + 1] : undefined;
+}
+
+/**
+ * What the chat says when a process's first `init` reports another mode than the one it was started with: Claude Code
+ * did not take the mode (`auto` where this version or the account does not offer it, say) and runs in `reported`.
+ * `followed` is whether the picker now shows the reported mode.
+ */
+export function modeFallbackNotice(asked: string, reported: string, followed: boolean): string {
+  return (
+    `Claude Code started in its ${reported} mode, not the ${asked} mode this chat asked for: ${asked} may not be available ` +
+    `to this Claude Code version or account.` +
+    (followed ? ' The permission picker now shows the mode it runs in.' : '')
+  );
+}
+
 /**
  * What the chat answers every `can_use_tool` request with in the decline-prompts mode. Deliberately neutral:
  * `--permission-prompts none` tells the model approvals are gone for the rest of the session, and it stops retrying
@@ -1056,6 +1085,11 @@ export class ClaudeChat implements SessionChat {
   private picked: PermissionMode;
   /** The --permission-mode the running process was started with. */
   private runningCliMode?: string;
+  /**
+   * The mode the running process's command line asks for (extraArgs included), until its first `init` says which mode it
+   * took; cleared then, so only a process that did not take it gets a notice.
+   */
+  private awaitingInitMode?: string;
   /** The model the running process's `init` reported. */
   private initModel?: string;
   /** The running turn's API requests by message id, for onTurnEnd. */
@@ -1391,6 +1425,7 @@ export class ClaudeChat implements SessionChat {
     }
     this.child = child;
     this.runningCliMode = cliPermissionMode(this.mode);
+    this.awaitingInitMode = argPermissionMode(args);
     this.initModel = undefined;
     this.stdout = '';
     this.stderrTail = [];
@@ -1517,7 +1552,20 @@ export class ClaudeChat implements SessionChat {
         this.initModel = r.init.model ?? this.initModel;
         this.opts.onInit?.(r.init);
       }
+      const asked = r.init?.permissionMode ? this.awaitingInitMode : undefined;
+      if (r.init?.permissionMode) {
+        this.awaitingInitMode = undefined;
+      }
       if (r.init?.permissionMode && this.followCliMode(r.init.permissionMode)) {
+        changed = true;
+      }
+      if (asked && r.init?.permissionMode && r.init.permissionMode !== asked) {
+        // Claude Code did not take the mode it was started in. The picker follows it as for any init; this says why.
+        const reported = r.init.permissionMode;
+        this.opts.log(`Started with --permission-mode ${asked}, but init reports ${reported}.`);
+        if (!this.opts.declineAll) {
+          this.live.notice(modeFallbackNotice(asked, reported, pickerMode(reported, this.mode) === this.mode), 'info');
+        }
         changed = true;
       }
       if (r.request) {
