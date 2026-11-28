@@ -120,6 +120,9 @@
     const chatState = document.getElementById('chat-state');
     const chatStop = document.getElementById('chat-stop');
     const chatEnd = document.getElementById('chat-end');
+    const chatRemote = document.getElementById('chat-remote');
+    const chatRemoteInfo = document.getElementById('chat-remote-info');
+    let remoteHtml = '';
     const chatLive = document.getElementById('chat-live');
     let chatStatus = chat ? chat.state : null;
     /** An expired cache only tips the default to a handoff from this many tokens of context. */
@@ -186,6 +189,7 @@
       chatState.classList.toggle('busy', !!s.busy || !!s.waiting);
       chatStop.hidden = !s.busy;
       chatEnd.hidden = !(s.running || s.busy) || !!s.finishing;
+      renderRemote(s);
       const later = target === 'here' && (s.busy || s.waiting);
       sendBtn.querySelector('span').textContent = later ? 'Queue' : 'Send';
       sendBtn.title = !later
@@ -193,6 +197,38 @@
         : s.finishing || s.waiting
           ? 'Queue this message: it starts a new chat once the ended one has finished its reply (Enter)'
           : 'Queue this message: it goes when the running turn ends (Enter)';
+    }
+
+    /**
+     * Remote Control (Claude Code only): the button in the chat bar, and while it is on, a line under the bar that says
+     * so plainly, with the link and a Copy button. Anyone with the link can drive the chat, so it is never hidden away.
+     */
+    function renderRemote(s) {
+      if (!chatRemote) return;
+      const r = s.remote || { state: 'off' };
+      const on = r.state !== 'off';
+      chatRemote.hidden = !!s.finishing || !!s.waiting;
+      chatRemote.setAttribute('aria-pressed', String(on));
+      chatRemote.classList.toggle('on', on);
+      chatRemote.querySelector('span').textContent = r.state === 'on' ? 'Remote Control on' : r.state === 'starting' ? 'Turning on…' : 'Remote Control';
+      chatRemote.title = on
+        ? 'Turn off Remote Control: the link stops working for this chat'
+        : 'Turn on Remote Control: get a link to carry on this chat from claude.ai or the Claude app. Anyone with the link can send messages and approve tools here.';
+      chatRemoteInfo.hidden = chatBar.hidden || !on;
+      const html = !on
+        ? ''
+        : r.state === 'starting'
+          ? '<i class="codicon codicon-loading codicon-modifier-spin"></i><span>Turning on Remote Control…</span>'
+          : `<i class="codicon codicon-remote"></i><span class="rc-text"><strong>Remote Control is on.</strong> Anyone with this link can send messages in this chat and answer its permission requests.</span>` +
+            (r.url
+              ? `<code class="rc-url" title="${esc(r.url)}">${esc(r.url)}</code><button class="btn" data-rc="copy" title="Copy the link to the clipboard"><i class="codicon codicon-copy"></i><span>Copy link</span></button>`
+              : '<span class="rc-url none">Claude Code gave no link.</span>') +
+            '<button class="btn" data-rc="off" title="Turn off Remote Control"><i class="codicon codicon-debug-disconnect"></i><span>Turn off</span></button>';
+      if (html !== remoteHtml) {
+        remoteHtml = html;
+        chatRemoteInfo.innerHTML = html;
+      }
+      chatRemoteInfo.dataset.url = r.url || '';
     }
 
     /** The chat's pending messages, below the logged conversation; following along keeps the newest in view. */
@@ -221,6 +257,16 @@
       });
       chatStop.addEventListener('click', () => vscode.postMessage({ command: 'chatStop' }));
       chatEnd.addEventListener('click', () => vscode.postMessage({ command: 'chatEnd' }));
+      chatRemote?.addEventListener('click', () => {
+        const r = (chatStatus && chatStatus.remote) || { state: 'off' };
+        vscode.postMessage({ command: 'chatRemote', on: r.state === 'off' });
+      });
+      chatRemoteInfo?.addEventListener('click', (e) => {
+        const b = e.target.closest('button[data-rc]');
+        if (!b) return;
+        if (b.dataset.rc === 'copy' && chatRemoteInfo.dataset.url) vscode.postMessage({ command: 'copyText', text: chatRemoteInfo.dataset.url });
+        if (b.dataset.rc === 'off') vscode.postMessage({ command: 'chatRemote', on: false });
+      });
       if (chatLive) chatLive.innerHTML = chat.live || '';
     }
 

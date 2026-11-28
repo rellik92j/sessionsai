@@ -1596,6 +1596,18 @@ test('Chat here: refuses a second writer, shows start errors in the tab, and spa
     await panel.onMessage({ command: 'chatMode', mode: 'bypassPermissions' });
     assert.equal(posted('chatState').length, 1, 'an unknown mode is ignored');
 
+    // `/rc` is the Remote Control button, not a turn: it starts Claude Code with no message (node here, which exits at
+    // once), and the box empties without the text coming back. Remote Control then says it is off.
+    assert.match(panel.webview.html, /id="chat-remote"/);
+    assert.equal(await chatSend('/rc'), 'sent');
+    await waitFor(() => posted('chatLive').some((m) => /Remote Control is off: Claude Code exited/.test(m.html)), 'Remote Control to go off');
+    assert.equal(posted('chatRestore').length, 0, 'the command is not a message to give back');
+    await waitFor(() => posted('chatState').at(-1)?.running === false, 'the process to exit');
+    assert.equal(posted('chatState').at(-1).remote, undefined);
+    state.panelPosts.length = 0;
+    await panel.onMessage({ command: 'chatRemote', on: false });
+    assert.equal(posted('chatState').at(-1).remote, undefined, 'off while off changes nothing');
+
     // Open in a terminal this extension started: Chat here refuses, naming the forked log.
     await state.commands['claudeSessions.resume']({ sessionKey: `claude:${ID}` });
     assert.equal(state.terminals.length, 1);
@@ -1695,6 +1707,7 @@ process.stdin.on('end', () => {
     await state.commands['claudeSessions.openTranscript'](session);
     const panel = state.panels[0];
     assert.match(panel.webview.html, /id="chat-bar"/);
+    assert.doesNotMatch(panel.webview.html, /id="chat-remote/, 'Remote Control is Claude Code only');
     const posted = (type) => state.panelPosts.filter((m) => m.type === type);
     const chatSend = async (text, permissionMode) => {
       state.panelPosts.length = 0;

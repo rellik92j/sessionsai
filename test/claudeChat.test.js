@@ -16,6 +16,8 @@ const {
   ONE_SHOT_DENY_MESSAGE,
   PLAN_DENY_MESSAGE,
   pickerMode,
+  remoteCommand,
+  remoteControlLine,
   requestUsage,
   runOneShot,
   sessionGrants,
@@ -1266,4 +1268,203 @@ test('a one-shot run stops when checkInit refuses the model, when it times out, 
     ok: false,
     error: 'Nothing to send.',
   });
+});
+
+// ---------- Remote Control (SA-77) ----------
+
+const rcFixture = readStream('remote-control.jsonl');
+/** The fixture's line with `request_id` (in a control_response or a control_cancel_request) changed to `id`. */
+const withRequestId = (ev, id) => (ev.type === 'control_response' ? { ...ev, response: { ...ev.response, request_id: id } } : { ...ev, request_id: id });
+const rcLine = (subtype, pred = () => true) => rcFixture.find((e) => (e.type === subtype || e.subtype === subtype) && pred(e));
+const remoteRequests = (child) => child.controls().filter((c) => c.type === 'control_request' && c.request.subtype === 'remote_control');
+
+test('/rc and /remote-control are caught as the Remote Control button; other messages are not', () => {
+  assert.equal(remoteCommand('/rc'), 'on');
+  assert.equal(remoteCommand('  /remote-control  '), 'on');
+  assert.equal(remoteCommand('/RC on'), 'on');
+  assert.equal(remoteCommand('/rc My laptop'), 'on', 'a name, as the terminal takes one, still turns it on');
+  assert.equal(remoteCommand('/rc off'), 'off');
+  assert.equal(remoteCommand('/remote-control stop'), 'off');
+  assert.equal(remoteCommand('/rcx'), undefined);
+  assert.equal(remoteCommand('please run /rc'), undefined);
+  assert.equal(remoteCommand('/rc\nand then more'), undefined, 'a message of several lines is a message');
+  assert.equal(remoteCommand('/resume'), undefined);
+  assert.deepEqual(JSON.parse(remoteControlLine('rc-1', true)), { type: 'control_request', request_id: 'rc-1', request: { subtype: 'remote_control', enabled: true } });
+});
+
+test('Remote Control stream: the reply, an error reply, bridge_state and control_cancel_request, from the fixture', () => {
+  const live = new LiveChat();
+  const results = rcFixture.map((ev) => live.apply(ev));
+  // bridge_state is status; background_tasks_changed and post_turn_summary are skipped.
+  assert.deepEqual(results[0], { changed: false, bridge: 'ready' });
+  assert.deepEqual(results[1], { changed: false });
+  assert.deepEqual(results[3], { changed: false, bridge: 'connected' });
+  assert.deepEqual(results[10], { changed: false });
+  const on = results[2].control;
+  assert.equal(on.requestId, 'rc-on');
+  assert.equal(on.ok, true);
+  assert.equal(on.response.session_url, 'https://example.invalid/code/session-test-0007');
+  assert.deepEqual(results[12].control, { requestId: 'rc-off', ok: true, response: undefined });
+  assert.deepEqual(results[13].control, { requestId: 'rc-refused', ok: false, error: 'Remote Control is turned off for your organization.' });
+  // The card the request raised was withdrawn: closed, never answered from here.
+  assert.equal(results[7].changed, true);
+  const card = live.pieces.find((p) => p.kind === 'permission');
+  assert.equal(card.state, 'cancelled');
+  assert.equal(live.pendingPermissions().length, 0);
+  assert.equal(live.answer('req-rc-1', true), undefined, 'a withdrawn request is not answered');
+  assert.match(renderLive(live.pieces, false), /perm-outcome cancelled[^]*Answered through Remote Control/);
+  assert.ok(!renderLive(live.pieces, false).includes('data-perm="allow"'));
+  // A cancel for no open card changes nothing; one of an odd shape is skipped.
+  assert.deepEqual(live.apply({ type: 'control_cancel_request', request_id: 'nobody' }), { changed: false });
+  assert.deepEqual(live.apply({ type: 'control_cancel_request' }), { changed: false });
+  assert.deepEqual(live.apply({ type: 'control_response' }), { changed: false, control: undefined });
+  assert.deepEqual(live.apply({ type: 'system', subtype: 'bridge_state', state: 42 }), { changed: false });
+  assert.ok(!live.pieces.some((p) => p.kind === 'notice'), 'nothing in the stream became a notice');
+});
+
+test('the Remote Control button starts a process with no turn, shows the link, and turns it off', async () => {
+  const { chat, spawns, logs } = makeChat();
+  chat.setRemoteControl(true);
+  assert.equal(spawns.length, 1, 'no message needed: the process starts for it');
+  const { child } = spawns[0];
+  assert.deepEqual(child.users(), [], 'no turn is sent');
+  const [ask] = remoteRequests(child);
+  assert.equal(ask.request.enabled, true);
+  assert.equal(chat.status.remote.state, 'starting');
+  assert.equal(chatStateMessage(chat.status, 'ask').remote.state, 'starting');
+  assert.equal(chat.status.running, true);
+  assert.equal(chat.active, true, 'the session has a writer now');
+
+  child.say(rcFixture[0], rcFixture[1], withRequestId(rcLine('control_response', (e) => e.response.request_id === 'rc-on'), ask.request_id), rcFixture[3]);
+  assert.deepEqual(chat.status.remote, { state: 'on', url: 'https://example.invalid/code/session-test-0007', bridge: 'connected' });
+  assert.deepEqual(chatStateMessage(chat.status, 'ask').remote, { state: 'on', url: 'https://example.invalid/code/session-test-0007', bridge: 'connected' });
+  assert.ok(!logs.join('\n').includes('example.invalid'), 'the link is never logged');
+  assert.equal(chat.status.busy, false);
+
+  // Pressing it again while on changes nothing.
+  chat.setRemoteControl(true);
+  assert.equal(remoteRequests(child).length, 1);
+
+  // A turn sent from the other side: its init marks the chat busy, and a card it raises closes when withdrawn.
+  child.say(rcFixture[4], rcFixture[5], rcFixture[6]);
+  assert.equal(chat.status.busy, true);
+  assert.equal(chat.status.awaiting, 1);
+  child.say(rcFixture[7]);
+  assert.equal(chat.status.awaiting, undefined);
+  assert.equal(chat.answer('req-rc-1', true), false, 'the withdrawn card cannot be answered');
+  assert.ok(!child.controls().some((c) => c.type === 'control_response'), 'nothing answered the cancelled request');
+  chat.send('from here meanwhile');
+  assert.deepEqual(child.users(), [], 'a message typed during the remote turn waits for it');
+  child.say(rcFixture[8], rcFixture[9], rcFixture[10], rcFixture[11]);
+  await tick();
+  assert.deepEqual(child.users(), ['from here meanwhile']);
+  child.say(result());
+  await tick();
+
+  chat.setRemoteControl(false);
+  const off = remoteRequests(child).at(-1);
+  assert.equal(off.request.enabled, false);
+  assert.deepEqual(chat.status.remote, { state: 'off' });
+  assert.equal(chatStateMessage(chat.status, 'ask').remote, undefined);
+  child.say(withRequestId(rcLine('control_response', (e) => e.response.request_id === 'rc-off'), off.request_id));
+  assert.deepEqual(chat.status.remote, { state: 'off' });
+  // Off, a turn's init no longer counts as a remote turn.
+  child.say(rcFixture[4]);
+  assert.equal(chat.status.busy, false);
+});
+
+test('a refused Remote Control request shows its text and leaves it off', () => {
+  const { chat, spawns } = makeChat();
+  chat.send('hello');
+  const { child } = spawns[0];
+  child.say(result());
+  chat.setRemoteControl(true);
+  const [ask] = remoteRequests(child);
+  child.say(withRequestId(rcLine('control_response', (e) => e.response.subtype === 'error'), ask.request_id));
+  assert.deepEqual(chat.status.remote, { state: 'off' });
+  const notes = chat.live.pieces.filter((p) => p.kind === 'notice');
+  assert.deepEqual(
+    notes.map((n) => [n.tone, n.text]),
+    [['error', 'Remote Control did not turn on: Remote Control is turned off for your organization.']],
+  );
+  // Another chat's control replies (an interrupt's) are not Remote Control's.
+  child.say({ type: 'control_response', response: { subtype: 'success', request_id: 'interrupt-9', response: { still_queued: [] } } });
+  assert.deepEqual(chat.status.remote, { state: 'off' });
+  // Turned off before the on's reply came: the late reply does not turn it back on.
+  chat.setRemoteControl(true);
+  const second = remoteRequests(child).at(-1);
+  chat.setRemoteControl(false);
+  child.say(withRequestId(rcLine('control_response', (e) => e.response.request_id === 'rc-on'), second.request_id));
+  assert.deepEqual(chat.status.remote, { state: 'off' });
+  // A process that will not start: nothing is left half on.
+  const bad = makeChat({ launch: () => ({ error: 'Claude Code was not found.' }) });
+  bad.chat.setRemoteControl(true);
+  assert.equal(bad.spawns.length, 0);
+  assert.deepEqual(bad.chat.status.remote, { state: 'off' });
+  assert.equal(bad.chat.live.pieces.at(-1).text, 'Claude Code was not found.');
+});
+
+test('ending a chat with Remote Control on turns it off before stdin closes', async () => {
+  const { chat, spawns } = makeChat();
+  chat.setRemoteControl(true);
+  const { child } = spawns[0];
+  child.say(withRequestId(rcFixture[2], remoteRequests(child)[0].request_id));
+  const done = chat.end();
+  const off = remoteRequests(child).at(-1);
+  assert.equal(off.request.enabled, false, 'enabled: false is sent first');
+  assert.equal(child.ended, false, 'stdin waits for its reply');
+  assert.deepEqual(chat.status.remote, { state: 'off' });
+  child.say(withRequestId(rcFixture[12], off.request_id));
+  assert.equal(child.ended, true, 'the reply closes stdin');
+  await done;
+  assert.equal(remoteRequests(child).length, 2);
+
+  // No reply: stdin closes after a short wait anyway.
+  const b = makeChat();
+  b.chat.setRemoteControl(true);
+  const bChild = b.spawns[0].child;
+  bChild.say(withRequestId(rcFixture[2], remoteRequests(bChild)[0].request_id));
+  const started = Date.now();
+  await b.chat.end();
+  assert.equal(bChild.ended, true);
+  assert.ok(Date.now() - started >= 900, 'waited for the reply');
+  assert.ok(!b.chat.live.pieces.some((p) => p.kind === 'notice'), 'End chat says nothing about Remote Control');
+
+  // Off already: stdin closes at once, with no remote_control request.
+  const c = makeChat();
+  c.chat.send('hi');
+  const cChild = c.spawns[0].child;
+  cChild.say(result());
+  await c.chat.end();
+  assert.equal(remoteRequests(cChild).length, 0);
+});
+
+test('Remote Control is per process: a mode-change restart turns it on again, an exit leaves it off', async () => {
+  const { chat, spawns } = makeChat();
+  chat.setRemoteControl(true);
+  const first = spawns[0].child;
+  first.say(withRequestId(rcFixture[2], remoteRequests(first)[0].request_id));
+  chat.setMode('acceptEdits');
+  // The old process is told to turn it off, then its stdin closes.
+  const off = remoteRequests(first).at(-1);
+  assert.equal(off.request.enabled, false);
+  first.say(withRequestId(rcFixture[12], off.request_id));
+  await tick();
+  await tick();
+  assert.equal(spawns.length, 2, 'the new process starts at once, not at the next message');
+  const second = spawns[1].child;
+  assert.equal(spawns[1].args[spawns[1].args.indexOf('--permission-mode') + 1], 'acceptEdits');
+  assert.deepEqual(remoteRequests(second).map((c) => c.request.enabled), [true]);
+  assert.equal(chat.status.remote.state, 'starting');
+  second.say(withRequestId(rcFixture[2], remoteRequests(second)[0].request_id));
+  assert.equal(chat.status.remote.state, 'on');
+
+  // Claude Code exits on its own: Remote Control is off, it says so, and the next process does not turn it on.
+  second.emit('exit', 1, null);
+  assert.deepEqual(chat.status.remote, { state: 'off' });
+  assert.ok(chat.live.pieces.some((p) => p.kind === 'notice' && /Remote Control is off: Claude Code exited/.test(p.text)));
+  chat.send('again');
+  await tick();
+  assert.equal(spawns.length, 3);
+  assert.equal(remoteRequests(spawns[2].child).length, 0);
 });

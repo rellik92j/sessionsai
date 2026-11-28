@@ -192,6 +192,9 @@ function renderPermission(p: PermissionPiece, active: boolean): string {
     foot = active
       ? `<div class="perm-actions"><button class="btn primary" data-perm="allow" data-request="${rid}" title="${plan ? 'Approve the plan: Claude starts on it' : 'Let it run this once'}"><i class="codicon codicon-check"></i><span>${plan ? 'Approve plan' : 'Allow'}</span></button>${session}<button class="btn" data-perm="deny" data-request="${rid}" title="${plan ? 'Keep planning: Claude waits for your feedback' : 'Decline it: Claude carries on without it'}"><i class="codicon codicon-close"></i><span>${plan ? 'Keep planning' : 'Deny'}</span></button></div>${grants ? `<div class="perm-sub perm-grants">For this session: ${escapeHtml(grants)}.</div>` : ''}`
       : '<div class="perm-outcome waiting"><i class="codicon codicon-history"></i><span>Waiting: answer the request above first.</span></div>';
+  } else if (p.state === 'cancelled') {
+    // Withdrawn by Claude Code: the Remote Control side answered it first. What it answered shows in the transcript.
+    foot = `<div class="perm-outcome cancelled"><i class="codicon codicon-remote"></i><span>${escapeHtml(p.why ?? 'Answered elsewhere.')}</span></div>`;
   } else if (p.state === 'allowed') {
     const what = plan ? 'Plan approved' : p.forSession && grants ? `Allowed for this session: ${grants}` : 'Allowed';
     foot = `<div class="perm-outcome allowed"><i class="codicon codicon-${p.forSession ? 'check-all' : 'check'}"></i><span>${escapeHtml(what)}</span></div>`;
@@ -283,5 +286,7 @@ export function chatStateMessage(status: ChatStatus | undefined, mode: string, w
     waiting,
     mode: status?.mode ?? mode,
     last,
+    // Remote Control (Claude Code only): off, turning on, or on with the link to show.
+    remote: status?.remote && status.remote.state !== 'off' ? { state: status.remote.state, url: status.remote.url, bridge: status.remote.bridge } : undefined,
   };
 }

@@ -5,7 +5,7 @@ import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { ChatChild, ClaudeChat, isPermissionMode, RECENT_WRITE_MS, resolveClaudeExecutable, resolveExecutable, SessionChat } from './claudeChat';
+import { ChatChild, ClaudeChat, isPermissionMode, RECENT_WRITE_MS, remoteCommand, resolveClaudeExecutable, resolveExecutable, SessionChat } from './claudeChat';
 import { chatModes, chatSpeaker, chatStateMessage, renderLive } from './chatView';
 import { COPILOT_EXECUTABLE, CopilotChat, DEFAULT_COPILOT_MODE, isCopilotMode } from './copilotChat';
 import { killTurnTree, turnSpawnOptions } from './copilotProcess';
@@ -89,6 +89,7 @@ const SESSION_ACTIONS = new Set([
   'chatStop',
   'chatMode',
   'chatEnd',
+  'chatRemote',
   'chatPermission',
 ]);
 
@@ -443,6 +444,13 @@ export class TranscriptPanels {
           break;
         }
         case 'chatSend': {
+          // `/rc` or `/remote-control` is the Remote Control button typed: Claude Code refuses it as a turn in `-p` mode.
+          const rc = isClaude(tab.session) && typeof msg.text === 'string' ? remoteCommand(msg.text) : undefined;
+          if (rc) {
+            panel.webview.postMessage({ type: 'sent' });
+            await this.chatRemote(tab, rc === 'on');
+            break;
+          }
           // "Chat here": the tab stays open whatever closeTranscriptOnResume says; the reply streams in below. A message
           // that has to wait for an ended chat is taken (the box empties) before the wait, and only once.
           let answered = false;
@@ -474,6 +482,9 @@ export class TranscriptPanels {
         }
         case 'chatEnd':
           await this.endTabChat(tab);
+          break;
+        case 'chatRemote':
+          await this.chatRemote(tab, msg.on === true);
           break;
         case 'chatPermission':
           // Allow, Allow for this session, or Deny on a permission card. An answer to a card that is no longer the open
@@ -614,6 +625,20 @@ export class TranscriptPanels {
     if (tab.disposed) {
       return false;
     }
+    const chat = this.tabChat(tab);
+    if (picked) {
+      chat.setMode(tab.chatMode);
+    }
+    this.hooks.rememberTarget?.(sourceOf(session), 'here');
+    for (const t of texts) {
+      chat.send(t);
+    }
+    return true;
+  }
+
+  /** The tab's chat, made now if it has none. A chat keeps its tab, so a preview tab becomes a tab of its own. */
+  private tabChat(tab: TranscriptTab): SessionChat {
+    const session = tab.session;
     if (!tab.chat) {
       const common = {
         sessionId: session.id,
@@ -628,19 +653,44 @@ export class TranscriptPanels {
           ? new CopilotChat({ ...common, mode: isCopilotMode(mode) ? mode : DEFAULT_COPILOT_MODE, launch: () => copilotLaunch(tab.session), spawn: spawnCopilot })
           : new ClaudeChat({ ...common, mode: isPermissionMode(mode) ? mode : 'ask', launch: () => chatLaunch(tab.session), spawn: spawnChat });
     }
-    if (picked) {
-      tab.chat.setMode(tab.chatMode);
-    }
-    this.hooks.rememberTarget?.(sourceOf(session), 'here');
-    // A chat keeps its tab: the shared preview tab would otherwise be taken over by the next transcript opened.
+    // The shared preview tab would otherwise be taken over by the next transcript opened.
     if (tab.preview) {
       this.promote(tab);
       panelPost(tab, { type: 'promoted' });
     }
-    for (const t of texts) {
-      tab.chat.send(t);
+    return tab.chat;
+  }
+
+  /**
+   * The Remote Control button (or `/rc` typed): turns it on or off for the tab's chat (doc section 10). On with no
+   * chat process up starts one, after the same checks as a first message, since two writers fork the log.
+   */
+  private async chatRemote(tab: TranscriptTab, on: boolean): Promise<void> {
+    if (tab.run || tab.disposed || !isClaude(tab.session)) {
+      return;
     }
-    return true;
+    if (!on) {
+      tab.chat?.setRemoteControl?.(false);
+      this.postChat(tab);
+      return;
+    }
+    if (tab.waiting) {
+      // Messages wait for an ended chat to exit; the new chat they start can take Remote Control after that.
+      this.postChat(tab);
+      return;
+    }
+    if (!tab.chat?.active) {
+      await this.closed(sessionKey(tab.session));
+      if (tab.disposed || tab.waiting || !(await this.mayStartChat(tab))) {
+        this.postChat(tab);
+        return;
+      }
+    }
+    if (tab.disposed) {
+      return;
+    }
+    this.tabChat(tab).setRemoteControl?.(true);
+    this.postChat(tab);
   }
 
   private async mayStartChat(tab: TranscriptTab): Promise<boolean> {
@@ -1656,8 +1706,9 @@ function renderComposer(session: SessionInfo, o: HtmlOptions): string {
     <label class="chat-mode" title="${modeTitle}"><i class="codicon codicon-shield"></i><select id="chat-mode" aria-label="${copilot ? 'Tool permissions' : 'Permission mode'}"></select></label>
     <span class="chat-state" id="chat-state" aria-live="polite"></span>
     <button class="btn" id="chat-stop" title="${copilot ? 'Stop the running turn: ends its Copilot CLI process' : 'Stop the running turn'}" hidden><i class="codicon codicon-debug-stop"></i><span>Stop</span></button>
+    ${copilot ? '' : '<button class="btn" id="chat-remote" aria-pressed="false" hidden><i class="codicon codicon-remote"></i><span>Remote Control</span></button>'}
     <button class="btn" id="chat-end" title="End the chat: closes the ${tool} process behind it" hidden><i class="codicon codicon-close"></i><span>End chat</span></button>
-  </div>`
+  </div>${copilot ? '' : '\n  <div class="chat-remote" id="chat-remote-info" role="status" hidden></div>'}`
     : '';
   const notice = o.liveNotice ?? '';
   return `<footer class="composer" id="composer" data-composer="${escapeHtml(JSON.stringify(data))}">

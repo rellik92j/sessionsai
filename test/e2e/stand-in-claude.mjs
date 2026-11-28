@@ -13,7 +13,11 @@
 //                 "session" as well, the request offers Claude Code's suggestions (a Bash rule, Accept edits), and
 //                 those granted for the process by Allow for this session hold until it exits
 //                 (a later "permission" turn runs without asking, and the next init reports the mode)
+//                 "remote answers" as well, with Remote Control on: the remote side answers the request first, so it
+//                 is withdrawn (control_cancel_request) and the tool runs
 //   anything else a slow reply: REPLY_LINES lines, one every LINE_MS
+// A remote_control control request turns Remote Control on or off (docs/dev/claude-stream-json.md section 10), with a
+// synthetic link on example.invalid; it never connects anywhere.
 // "lingering" in a message (either script) makes the process wait LINGER_MS after its last turn ends and stdin has
 // closed, before it exits: a window in which the reply is over but the process is still there.
 // An interrupt control request stops either script where it is, as Claude Code does.
@@ -120,6 +124,41 @@ function stream(event, messageId) {
   out({ type: 'stream_event', event, session_id: sessionId, parent_tool_use_id: null, uuid: randomUUID(), api_message_id: messageId });
 }
 
+/** How long the remote side takes to answer a permission request before it is withdrawn here. */
+const REMOTE_ANSWER_MS = 700;
+/** Remote Control is on for this process. */
+let remoteOn = false;
+/** Requests withdrawn by control_cancel_request: an answer to one afterwards is a bug the scenario looks for. */
+const cancelled = new Set();
+/** The bridge session id, the same each time it is turned on in this session, as Claude Code reuses it. */
+const bridgeSessionId = `cse_e2e_${String(sessionId ?? '').slice(-6)}`;
+
+/** A remote_control control request: Claude Code's events and reply (doc section 10), with a synthetic link. */
+function remoteControl(requestId, enabled) {
+  note('remote-control', { enabled });
+  if (enabled) {
+    out({ type: 'system', subtype: 'bridge_state', state: 'ready', uuid: randomUUID(), session_id: sessionId });
+    out({ type: 'system', subtype: 'background_tasks_changed', tasks: [], uuid: randomUUID(), session_id: sessionId });
+    appendFileSync(logFile, JSON.stringify({ type: 'bridge-session', sessionId, bridgeSessionId, lastSequenceNum: 0, ownerAccountUuid: randomUUID(), ownerOrganizationUuid: randomUUID() }) + '\n');
+    remoteOn = true;
+    out({
+      type: 'control_response',
+      response: {
+        subtype: 'success',
+        request_id: requestId,
+        response: { session_url: `https://example.invalid/e2e/remote/${sessionId}`, connect_url: `https://example.invalid/e2e/connect/${sessionId}`, environment_id: '', bridge_epoch: 1, bridge_session_id: bridgeSessionId },
+      },
+    });
+    out({ type: 'system', subtype: 'bridge_state', state: 'connected', bridge_epoch: 1, uuid: randomUUID(), session_id: sessionId });
+  } else {
+    if (remoteOn) {
+      appendFileSync(logFile, JSON.stringify({ type: 'bridge-session', sessionId, bridgeSessionId: '', lastSequenceNum: 0 }) + '\n');
+    }
+    remoteOn = false;
+    out({ type: 'control_response', response: { subtype: 'success', request_id: requestId } });
+  }
+}
+
 let turnSeq = 0;
 /** The running turn's interrupt flag and the permission answer it waits for. */
 let turn;
@@ -201,7 +240,7 @@ async function slowReply(started, n) {
   note('turn-end', { how: 'completed' });
 }
 
-async function permissionReply(started, n, slowly, offer) {
+async function permissionReply(started, n, slowly, offer, remoteAnswers) {
   const messageId = `msg_e2e_${n}a`;
   const toolUseId = `toolu_e2e_${n}`;
   const requestId = `req-e2e-${n}`;
@@ -212,7 +251,27 @@ async function permissionReply(started, n, slowly, offer) {
   stream({ type: 'content_block_stop', index: 0 }, messageId);
   stream({ type: 'message_stop' }, messageId);
   let response;
-  if (sessionRules.has('echo *')) {
+  if (remoteOn && remoteAnswers) {
+    // The remote side answers first: Claude Code withdraws the request it sent here, and the tool runs.
+    const answer = new Promise((resolve) => (turn.answer = { requestId, resolve }));
+    out({ type: 'control_request', request_id: requestId, request: { subtype: 'can_use_tool', tool_name: 'Bash', display_name: 'Bash', input, description: input.description, tool_use_id: toolUseId, permission_suggestions: [] } });
+    note('permission-asked', { requestId });
+    const timer = setTimeout(() => {
+      cancelled.add(requestId);
+      out({ type: 'control_cancel_request', request_id: requestId });
+      note('permission-cancelled', { requestId });
+      turn.answer?.resolve({ behavior: 'allow', remote: true });
+    }, REMOTE_ANSWER_MS);
+    response = await answer;
+    clearTimeout(timer);
+    turn.answer = undefined;
+    if (!response) {
+      return interrupted(started, messageId, '');
+    }
+    if (!response.remote) {
+      note('permission-answered', { behavior: response.behavior, message: response.message, updatedPermissions: response.updatedPermissions });
+    }
+  } else if (sessionRules.has('echo *')) {
     // Granted for this process by an earlier Allow for this session: it runs without asking.
     note('permission-skipped', { rule: 'Bash(echo *)' });
     response = { behavior: 'allow' };
@@ -286,7 +345,7 @@ async function runTurn(text) {
   await sleep(150);
   out({ type: 'user', message: { role: 'user', content: text }, session_id: sessionId, parent_tool_use_id: null, uuid, timestamp: now(), isReplay: true });
   if (/permission/i.test(text)) {
-    await permissionReply(started, n, /slowly/i.test(text), /session/i.test(text));
+    await permissionReply(started, n, /slowly/i.test(text), /session/i.test(text), /remote answers/i.test(text));
   } else {
     await slowReply(started, n);
   }
@@ -339,9 +398,13 @@ function onLine(line) {
       turn.interrupted = true;
       turn.answer?.resolve(undefined);
     }
+  } else if (msg.type === 'control_request' && msg.request?.subtype === 'remote_control') {
+    remoteControl(msg.request_id, msg.request.enabled === true);
   } else if (msg.type === 'control_response') {
     const r = msg.response;
-    if (turn?.answer && r?.request_id === turn.answer.requestId) {
+    if (cancelled.has(r?.request_id)) {
+      note('answer-after-cancel', { requestId: r.request_id });
+    } else if (turn?.answer && r?.request_id === turn.answer.requestId) {
       turn.answer.resolve(r.response ?? {});
     }
   }

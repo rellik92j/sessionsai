@@ -737,6 +737,67 @@ const SCENARIOS = [
     },
   },
   {
+    name: 'remote-control',
+    prompt: 'E2E turn Remote Control on and off',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      const remoteEvents = () => events(ctx.s, ctx.id).filter((e) => e.event === 'remote-control');
+      const infoText = async () => (await transcript(ctx)).$eval('#chat-remote-info', (el) => (el.hidden ? '' : el.textContent || ''));
+      const button = async () => (await transcript(ctx)).$eval('#chat-remote', (el) => ({ hidden: el.hidden, pressed: el.getAttribute('aria-pressed'), label: el.textContent.trim() }));
+      const url = `https://example.invalid/e2e/remote/${ctx.id}`;
+      const b0 = await button();
+      assert(!b0.hidden && b0.pressed === 'false' && b0.label === 'Remote Control', `the button before: ${JSON.stringify(b0)}`);
+
+      // The button: Claude Code starts with no message, and the chat says plainly that the link drives it.
+      await click(ctx, '#chat-remote');
+      await waitEvent(ctx.s, ctx.id, 'remote-control', (e) => e.enabled === true, 10_000);
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-start'), 'turning Remote Control on sent a turn');
+      await waitFor('the chat to say Remote Control is on, with the link', async () => {
+        const t = await infoText();
+        return /Remote Control is on\./.test(t) && /Anyone with this link can send messages/.test(t) && t.includes(url);
+      }, 5_000);
+      const b1 = await button();
+      assert(b1.pressed === 'true' && b1.label === 'Remote Control on', `the button while on: ${JSON.stringify(b1)}`);
+      await click(ctx, '#chat-remote-info button[data-rc="copy"]');
+      await ctx.page.locator('.statusbar', { hasText: 'Copied to clipboard' }).first().waitFor({ state: 'visible', timeout: 5_000 });
+
+      // A permission request the remote side answers first is withdrawn: its card closes and nothing answers it here.
+      await send(await transcript(ctx), 'Run a command that needs permission, and the remote answers.');
+      await waitEvent(ctx.s, ctx.id, 'permission-cancelled', undefined, 15_000);
+      await waitFor('the card to say it was answered through Remote Control', async () => /Answered through Remote Control/.test(await liveText(ctx)), 5_000);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'answer-after-cancel' || e.event === 'permission-answered'), 'the withdrawn request was answered from the tab');
+
+      // Turn off, from the line under the bar.
+      await click(ctx, '#chat-remote-info button[data-rc="off"]');
+      await waitFor('Remote Control to be turned off', () => remoteEvents().at(-1)?.enabled === false, 5_000);
+      await waitFor('the line to go and the button to say off', async () => !(await infoText()) && (await button()).pressed === 'false', 5_000);
+
+      // /rc and /rc off in the box do the same, and are never sent to Claude.
+      await send(await transcript(ctx), '/rc');
+      await waitFor('/rc to turn it on', () => remoteEvents().length === 3 && remoteEvents().at(-1).enabled === true, 5_000);
+      await waitFor('the box to empty', async () => (await composerText(ctx)) === '', 5_000);
+      await waitFor('the link again', async () => (await infoText()).includes(url), 5_000);
+      await send(await transcript(ctx), '/rc off');
+      await waitFor('/rc off to turn it off', () => remoteEvents().length === 4 && remoteEvents().at(-1).enabled === false, 5_000);
+      await send(await transcript(ctx), '/remote-control');
+      await waitFor('/remote-control to turn it on', () => remoteEvents().length === 5 && remoteEvents().at(-1).enabled === true, 5_000);
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-start' && /^\/(rc|remote-control)/.test(e.text)), 'a /rc command went to Claude as a turn');
+
+      // End chat turns it off before stdin closes, so the log is left without a live bridge session.
+      await waitFor('the link before End chat', async () => (await infoText()).includes(url), 5_000);
+      await click(ctx, '#chat-end');
+      const end = await waitEvent(ctx.s, ctx.id, 'stdin-end', undefined, 10_000);
+      const last = remoteEvents().at(-1);
+      assert(last.enabled === false && last.i < end.i, 'End chat closed stdin without turning Remote Control off first');
+      await waitEvent(ctx.s, ctx.id, 'exit', undefined, 10_000);
+      const records = logText(ctx.s, ctx.id).split('\n').filter((l) => l.includes('"bridge-session"'));
+      assert(records.length && JSON.parse(records.at(-1)).bridgeSessionId === '', 'the log still names a bridge session');
+      await waitFor('the button to say off once the chat has ended', async () => !(await infoText()) && (await button()).pressed === 'false', 5_000);
+    },
+  },
+  {
     name: 'close-tab-mid-reply',
     prompt: 'E2E close the tab mid-reply',
     async run(ctx) {
