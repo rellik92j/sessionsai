@@ -21,6 +21,8 @@
 // "lingering" in a message (either script) makes the process wait LINGER_MS after its last turn ends and stdin has
 // closed, before it exits: a window in which the reply is over but the process is still there.
 // An interrupt control request stops either script where it is, as Claude Code does.
+// A session whose log has "no auto mode" in it (its synthetic first prompt) refuses --permission-mode auto: it runs
+// in default and its init reports default.
 
 import { appendFileSync, readdirSync, readFileSync, existsSync } from 'node:fs';
 import path from 'node:path';
@@ -84,6 +86,13 @@ let lastUuid = (() => {
   return null;
 })();
 const cwd = process.cwd();
+
+// A session whose log says "no auto mode" plays a Claude Code that does not offer auto (an older version, or an account
+// without it): started with --permission-mode auto, it runs in default, and its init says so.
+if (permissionMode === 'auto' && readFileSync(logFile, 'utf8').includes('no auto mode')) {
+  permissionMode = 'default';
+  note('mode-refused', { asked: 'auto' });
+}
 
 const out = (ev) => process.stdout.write(JSON.stringify(ev) + '\n');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));

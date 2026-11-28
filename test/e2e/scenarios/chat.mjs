@@ -2,7 +2,7 @@
 // while an ended chat finishes, and what Resume and Open in Claude Code Chat do while a chat is replying or the
 // session is live in another Claude Code process. See docs/dev/e2e.md for how to add a scenario.
 
-import { appendFileSync, mkdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { assert, chatHere, click, events, frameWith, logPath, logText, logged, modal, openTranscript, send, sidebar, sidebarMenu, tab, transcript, waitEvent, waitFor } from '../harness.mjs';
 
@@ -12,6 +12,23 @@ const LAST_LINE = 'Line 12 of the stand-in reply. Done.';
 // The page is rebuilt (a new frame) when the transcript's shape changes, a tool call for one, so everything below
 // looks the frame up again rather than holding on to one.
 const liveText = async (ctx) => (await transcript(ctx)).$eval('#chat-live', (el) => el.textContent || '');
+const pickerMode = async (ctx) => (await transcript(ctx)).$eval('#chat-mode', (el) => el.value);
+
+/** Sets (or with undefined removes) one user setting in the sandbox's settings.json; VS Code picks it up from disk. */
+async function setSetting(ctx, key, value) {
+  const file = path.join(ctx.s.userData, 'User', 'settings.json');
+  const settings = JSON.parse(readFileSync(file, 'utf8'));
+  if (value === undefined) delete settings[key];
+  else settings[key] = value;
+  writeFileSync(file, JSON.stringify(settings, null, 2));
+  await new Promise((r) => setTimeout(r, 1_500));
+}
+
+/** The --permission-mode the chat's stand-in was started with. */
+async function startedMode(ctx) {
+  const start = await waitEvent(ctx.s, ctx.id, 'start', undefined, 10_000);
+  return start.args[start.args.lastIndexOf('--permission-mode') + 1];
+}
 const chatState = async (ctx) => (await transcript(ctx)).$eval('#chat-state', (el) => el.textContent || '');
 
 /** Waits until part of the reply has streamed into the pending part, and the turn is still running. */
@@ -734,6 +751,52 @@ const SCENARIOS = [
       const args = starts[1].args;
       const mode = args[args.indexOf('--permission-mode') + 1];
       assert(mode === 'default', `the next chat started in "${mode}", not the picked mode (default)`);
+    },
+  },
+  {
+    name: 'start-mode-setting',
+    prompt: 'E2E start in the permission mode the setting names',
+    async run(ctx) {
+      await setSetting(ctx, 'claudeSessions.chatPermissionMode', 'auto');
+      try {
+        const frame = await openTranscript(ctx);
+        await chatHere(frame);
+        await waitFor('the picker to start on Auto', async () => (await pickerMode(ctx)) === 'auto', 5_000);
+        await send(frame, 'Say hello in Auto.');
+        const mode = await startedMode(ctx);
+        assert(mode === 'auto', `the chat started with --permission-mode ${mode}, not auto`);
+        await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
+        assert((await pickerMode(ctx)) === 'auto', `the picker left Auto: ${await pickerMode(ctx)}`);
+        assert(!/may not be available/.test(await liveText(ctx)), 'a fallback notice although Claude Code took the mode');
+        // A mode picked in the tab is the chat's alone: the setting stays Auto.
+        await (await transcript(ctx)).selectOption('#chat-mode', 'plan');
+        await waitFor('the picker to say Plan', async () => (await pickerMode(ctx)) === 'plan', 5_000);
+        const saved = JSON.parse(readFileSync(path.join(ctx.s.userData, 'User', 'settings.json'), 'utf8'));
+        assert(saved['claudeSessions.chatPermissionMode'] === 'auto', `the picker changed the setting to ${saved['claudeSessions.chatPermissionMode']}`);
+      } finally {
+        await setSetting(ctx, 'claudeSessions.chatPermissionMode', undefined);
+      }
+    },
+  },
+  {
+    name: 'start-mode-unavailable',
+    prompt: 'E2E start in a mode this Claude Code refuses, no auto mode',
+    async run(ctx) {
+      await setSetting(ctx, 'claudeSessions.chatPermissionMode', 'auto');
+      try {
+        const frame = await openTranscript(ctx);
+        await chatHere(frame);
+        await waitFor('the picker to start on Auto', async () => (await pickerMode(ctx)) === 'auto', 5_000);
+        await send(frame, 'Say hello.');
+        const mode = await startedMode(ctx);
+        assert(mode === 'auto', `the chat started with --permission-mode ${mode}, not auto`);
+        await waitEvent(ctx.s, ctx.id, 'mode-refused', undefined, 10_000);
+        // The picker follows Claude Code to the mode it runs in, and the chat says why.
+        await waitFor('the picker to fall back to Ask me', async () => (await pickerMode(ctx)) === 'ask', 10_000);
+        await waitFor('the chat to say auto was not taken', async () => /started in its default mode, not the auto mode/.test(await liveText(ctx)), 5_000);
+      } finally {
+        await setSetting(ctx, 'claudeSessions.chatPermissionMode', undefined);
+      }
     },
   },
   {

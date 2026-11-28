@@ -2248,6 +2248,85 @@ setInterval(() => {}, 1000);
   }
 });
 
+test('Chat here starts in the mode claudeSessions.chatPermissionMode names, read as a tab opens; a running chat keeps its own', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-chat-'));
+  const projectsDir = path.join(root, 'claude');
+  const repo = path.join(root, 'repo');
+  const ids = ['8a8a8a8a-1111-4222-8333-944455556661', '8a8a8a8a-1111-4222-8333-944455556662', '8a8a8a8a-1111-4222-8333-944455556663'];
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const spawned = [];
+  // Claude Code's command line is recorded; the process is a node that exits at once.
+  cp.spawn = (exe, args, opts) => {
+    if (exe !== process.execPath || !args.includes('--input-format')) {
+      return realSpawn(exe, args, opts);
+    }
+    spawned.push(args);
+    return realSpawn(process.execPath, ['-e', ''], opts);
+  };
+  try {
+    fs.mkdirSync(repo);
+    const old = new Date(Date.now() - 60_000);
+    for (const [i, id] of ids.entries()) {
+      const log = path.join(projectsDir, 'C--repo', `${id}.jsonl`);
+      writeSession(path.dirname(log), id, [
+        { type: 'user', message: { content: `Start mode test ${i}` }, cwd: repo, uuid: `pm-${i}-1`, timestamp: old.toISOString() },
+        { type: 'assistant', message: { id: `m${i}`, content: [{ type: 'text', text: 'Ready.' }] }, uuid: `pm-${i}-2`, timestamp: old.toISOString() },
+      ]);
+      fs.utimesSync(log, old, old);
+    }
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none'), claudeCommand: process.execPath, chatPermissionMode: 'auto' },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    await activateWithSidebar(state);
+    const open = (id) => state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${id}` });
+    const pageMode = (panel) => /&quot;chat&quot;:\{&quot;mode&quot;:&quot;(\w+)&quot;/.exec(panel.webview.html)?.[1];
+    const posted = (type) => state.panelPosts.filter((m) => m.type === type);
+
+    // A new tab starts in the setting's mode, and so does the process the first message starts.
+    await open(ids[0]);
+    const a = state.panels[0];
+    assert.equal(pageMode(a), 'auto');
+    // The setting changes while the tab is open: the page still shows Auto and sends it, so the chat runs in Auto.
+    state.config.chatPermissionMode = 'plan';
+    state.panelPosts.length = 0;
+    await a.onMessage({ command: 'chatSend', text: 'hello', permissionMode: 'auto' });
+    await waitFor(() => spawned.length === 1, 'Claude Code to start');
+    assert.equal(spawned[0][spawned[0].lastIndexOf('--permission-mode') + 1], 'auto');
+    await waitFor(() => posted('chatState').at(-1)?.running === false, 'the process to exit');
+    assert.equal(posted('chatState').at(-1).mode, 'auto', 'the chat kept its mode');
+
+    // The chat promoted that tab; the next session opens in a new preview tab, in the setting's new mode.
+    await open(ids[1]);
+    const preview = state.panels[1];
+    assert.ok(preview && preview !== a);
+    assert.equal(pageMode(preview), 'plan');
+    // The preview tab switching to another session reads the setting again for a mode it only started in.
+    state.config.chatPermissionMode = 'acceptEdits';
+    await open(ids[2]);
+    assert.equal(state.panels.length, 2, 'the preview tab was reused');
+    assert.equal(pageMode(preview), 'acceptEdits');
+    // A mode picked in the tab stays with it as it switches; it never writes the setting.
+    await preview.onMessage({ command: 'chatMode', mode: 'deny' });
+    await open(ids[1]);
+    assert.equal(pageMode(preview), 'deny');
+    assert.equal(state.config.chatPermissionMode, 'acceptEdits');
+    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
+    assert.deepEqual(state.errors, []);
+  } finally {
+    cp.spawn = realSpawn;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('Chat here: a message sent while an ended chat finishes its reply shows as waiting, then starts a new chat (SA-32)', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-chat-'));
   const projectsDir = path.join(root, 'claude');

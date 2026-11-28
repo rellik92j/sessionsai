@@ -461,6 +461,25 @@
           "default": "editor",
           "description": "Where Resume opens the Claude Code CLI terminal."
         },
+        "claudeSessions.chatPermissionMode": {
+          "type": "string",
+          "enum": [
+            "ask",
+            "acceptEdits",
+            "plan",
+            "auto",
+            "deny"
+          ],
+          "enumDescriptions": [
+            "Ask me: edits and commands that need approval show a card in the transcript, to allow or deny.",
+            "Accept edits: file edits and file-system commands in the session folder run without asking; anything else asks you.",
+            "Plan: Claude only plans, then asks you to approve the plan.",
+            "Auto: Claude Code's own classifier decides what runs; nothing is asked.",
+            "Decline prompts: anything that needs approval is declined without asking, and Claude carries on without it."
+          ],
+          "default": "ask",
+          "markdownDescription": "The permission mode a **Chat here** chat with a Claude Code session starts in, shown in the picker above the message box. Changing the mode in the picker during a chat does not change this setting. A change here applies to chats started afterwards; an open chat keeps its mode. Claude Code's own `permissions.defaultMode` is not used by Chat here. If Claude Code does not take the mode (for example Auto where it is not available), the chat says so and the picker shows the mode Claude Code runs in."
+        },
         "claudeSessions.showThinking": {
           "type": "boolean",
           "default": false,
