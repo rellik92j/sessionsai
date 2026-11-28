@@ -151,6 +151,10 @@ describes. `enabled: true` emits `bridge_state` `ready`, a `background_tasks_cha
 and appends a `bridge-session` record to the log. `enabled: false` replies with success and appends a `bridge-session`
 record with an empty `bridgeSessionId`. The link never connects anywhere.
 
+A session whose log contains `no auto mode` (put it in the scenario's `prompt`) plays a Claude Code that does not
+offer Auto: started with `--permission-mode auto`, it runs in `default`, its `init` reports `default`, and it records
+`mode-refused`.
+
 An `interrupt` control request stops either script where it is: the partial text and a `[Request interrupted by
 user]` record go to the log, and the turn ends with the interrupted `result`. Closing stdin does not interrupt; the
 running turn finishes and then the process exits, as the real CLI does.
@@ -158,7 +162,7 @@ running turn finishes and then the process exits, as the real CLI does.
 It writes what happened to it to the events file (`SESSIONSAI_E2E_EVENTS`), one JSON line each: `start`,
 `turn-start`, `permission-asked`, `permission-answered` (with `behavior`, `message` and `updatedPermissions`),
 `permission-skipped`, `permission-cancelled`, `answer-after-cancel`, `remote-control` (`enabled`), `settings-write`,
-`interrupt`, `turn-end`
+`mode-refused` (`asked`), `interrupt`, `turn-end`
 (`how`: `completed` or `interrupted`), `stdin-end`, `exit`. The terminal stub adds `terminal-resume` and the Claude
 Code stub `claude-code-open`. Scenarios assert on these, because they show what the process actually saw, which the
 page alone cannot.
@@ -231,6 +235,8 @@ the `copilot-` scenarios, which set `source: 'copilot-cli'`):
 | `permission-allow` | A permission card shows with Allow and Deny and the bar waits for an answer; Allow reaches the stand-in as `allow` and the reply carries on. |
 | `permission-deny` | Deny reaches the stand-in as `deny` with the extension's deny message, and the reply carries on without the tool. |
 | `permission-allow-for-session` | A card with suggestions offers Allow for this session and says what it grants; the stand-in gets the grants with `destination: "session"` only, the picker follows to Accept edits, and a second turn runs the command without asking or a restart. After End chat the picker is back on Ask me, and the next chat starts with `--permission-mode default`. |
+| `start-mode-setting` | With `claudeSessions.chatPermissionMode` set to `auto` in settings.json, a newly opened transcript's picker starts on Auto, the stand-in is started with `--permission-mode auto`, and after the turn the picker still says Auto with no fallback notice. Picking Plan in the picker leaves the setting at `auto`. The setting is removed at the end. |
+| `start-mode-unavailable` | The same setting on a session whose stand-in refuses Auto (`no auto mode`): it is started with `--permission-mode auto`, records `mode-refused`, the picker falls back to Ask me, and the chat says Claude Code started in its default mode, not auto. The setting is removed at the end. |
 | `close-tab-mid-reply` | Closing the transcript tab during the reply lets it finish (no interrupt, whole reply in the log), then stdin closes and the process exits. |
 | `resume-while-replying-wait` | Right-click the session in the sidebar, Resume Session: the "still replying" modal shows; Wait for the Reply lets the reply finish, the process exits, and only then does the terminal start. |
 | `resume-while-replying-stop` | The same modal; Stop It Now interrupts the reply, the process exits, then the terminal starts. |
