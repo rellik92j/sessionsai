@@ -233,3 +233,15 @@ test('renderMarkdown escapes HTML, highlights code, renders tables and lists', (
   assert.ok(renderMarkdown('a\nb', 'user').includes('<br>'));
   assert.equal(escapeHtml(`"'&`), '&quot;&#39;&amp;');
 });
+
+test('Remote Control: the bridge-session records a log gets are skipped, and the turns read the same', () => {
+  // Shaped like a log Remote Control was turned on and off in (claude-stream-json.md section 10): the record on, then
+  // the clearing one with an empty id. Neither has a uuid or a message.
+  const text = fs.readFileSync(path.join(__dirname, 'fixtures', 'claude-code', 'remote-control.jsonl'), 'utf8');
+  const without = text.split('\n').filter((l) => !l.includes('"bridge-session"')).join('\n');
+  const s = parseSession(text, 'f', 'p', 'id');
+  assert.equal(s.promptCount, 1);
+  assert.equal(s.title, parseSession(without, 'f', 'p', 'id').title);
+  assert.deepEqual(parseTranscript(text), parseTranscript(without));
+  assert.equal(parseTranscript(text).length, 2);
+});

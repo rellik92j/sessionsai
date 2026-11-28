@@ -155,6 +155,41 @@ export function pickerMode(cliMode: string, current: PermissionMode): Permission
   return isPermissionMode(cliMode) && cliMode !== 'ask' && cliMode !== 'deny' ? cliMode : undefined;
 }
 
+/**
+ * Turns Remote Control on or off for the running process (doc section 10). The `/remote-control` slash command is
+ * refused in `-p` mode, so this control request is the only way; the reply to `enabled: true` carries the link.
+ */
+export function remoteControlLine(requestId: string, enabled: boolean): string {
+  return JSON.stringify({ type: 'control_request', request_id: requestId, request: { subtype: 'remote_control', enabled } }) + '\n';
+}
+
+/**
+ * What `/rc` or `/remote-control` typed in the message box asks for, or undefined for any other message. Sent as a turn
+ * these are refused by Claude Code in `-p` mode (doc section 10), so the chat catches them. `off` (or `stop`,
+ * `disable`) turns it off; anything else, a bare command included, turns it on.
+ */
+export function remoteCommand(text: string): 'on' | 'off' | undefined {
+  const m = /^\/(?:rc|remote-control)(?:[ \t]+(\S.*))?$/i.exec(text.trim());
+  if (!m) {
+    return undefined;
+  }
+  return /^(off|stop|disable)$/i.test((m[1] ?? '').trim()) ? 'off' : 'on';
+}
+
+/** Remote Control on the chat's process: off, asked for and waiting for the reply, or on with the link it gave. */
+export interface RemoteState {
+  state: 'off' | 'starting' | 'on';
+  /** The claude.ai page for this session (`session_url`): anyone with it can drive the chat. */
+  url?: string;
+  /** The last `system`/`bridge_state` the process reported (`ready`, `connected`, …): status only. */
+  bridge?: string;
+}
+
+/** A link from a control response, when it is an http(s) URL; anything else is not shown. */
+function webUrl(v: unknown): string | undefined {
+  return typeof v === 'string' && /^https?:\/\/\S+$/i.test(v) ? v : undefined;
+}
+
 /** The answer to a control request this chat does not handle, so the CLI is never left waiting on it. */
 export function unsupportedLine(requestId: string, subtype: string): string {
   return JSON.stringify({ type: 'control_response', response: { subtype: 'error', request_id: requestId, error: `Unsupported request: ${subtype}` } }) + '\n';
@@ -359,7 +394,8 @@ export interface PermissionPiece {
   blockedPath?: string;
   /** What "Allow for this session" grants: the request's suggestions, scoped to the process. None: no such button. */
   grants?: SessionGrant[];
-  state: 'pending' | 'allowed' | 'denied';
+  /** `cancelled`: Claude Code withdrew the request (`control_cancel_request`), answered on the Remote Control side. */
+  state: 'pending' | 'allowed' | 'denied' | 'cancelled';
   /** Allowed with its grants, for the rest of the process. */
   forSession?: boolean;
   /** Why a card was denied without the user pressing Deny: Stop, the chat closing, the process exiting. */
@@ -384,8 +420,20 @@ export interface ApplyResult {
   init?: { permissionMode?: string; model?: string };
   /** A main-thread `assistant` event's usage: what that API request read from and wrote to the prompt cache. */
   request?: RequestUsage;
+  /** The process answered one of the chat's own control requests (`control_response`). */
+  control?: ControlReply;
+  /** A `system`/`bridge_state` event: Remote Control's connection state. */
+  bridge?: string;
   /** The live pieces changed. */
   changed: boolean;
+}
+
+/** A `control_response` from the process: success with its `response`, or an error with its text. */
+export interface ControlReply {
+  requestId: string;
+  ok: boolean;
+  response?: Record<string, unknown>;
+  error?: string;
 }
 
 function obj(v: unknown): Record<string, unknown> | undefined {
@@ -393,6 +441,20 @@ function obj(v: unknown): Record<string, unknown> | undefined {
 }
 
 const str = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
+
+/** A `control_response` line, or undefined when it names no request. */
+function controlReply(ev: Record<string, unknown>): ControlReply | undefined {
+  const r = obj(ev.response);
+  const requestId = str(r?.request_id);
+  if (!r || !requestId) {
+    return undefined;
+  }
+  if (r.subtype === 'error') {
+    const error = str(r.error)?.trim();
+    return { requestId, ok: false, error: error || 'Claude Code refused the request.' };
+  }
+  return { requestId, ok: true, response: obj(r.response) };
+}
 
 function inputJson(input: unknown): string {
   try {
@@ -538,6 +600,12 @@ export class LiveChat {
     if (ev.type === 'control_request') {
       return this.controlRequest(ev);
     }
+    if (ev.type === 'control_response') {
+      return { changed: false, control: controlReply(ev) };
+    }
+    if (ev.type === 'control_cancel_request') {
+      return { changed: this.cancelRequest(str(ev.request_id)) };
+    }
     // A subagent's own stream: its records go to its own log, not this session's.
     if (ev.parent_tool_use_id) {
       return none;
@@ -558,6 +626,11 @@ export class LiveChat {
         if (ev.subtype === 'permission_denied') {
           return { changed: this.denied(str(ev.tool_use_id), str(ev.tool_name), str(ev.decision_reason) ?? str(ev.message)) };
         }
+        if (ev.subtype === 'bridge_state') {
+          const state = str(ev.state);
+          return state ? { changed: false, bridge: state } : none;
+        }
+        // post_turn_summary, background_tasks_changed, status and the rest: nothing the chat shows.
         return none;
       }
       default:
@@ -727,6 +800,20 @@ export class LiveChat {
     return { changed: true };
   }
 
+  /**
+   * Claude Code withdrew a permission request (`control_cancel_request`): with Remote Control on, the other side
+   * answered it first (doc section 10). Its card closes and is never answered from here. True when a card closed.
+   */
+  private cancelRequest(requestId: string | undefined): boolean {
+    const card = this.pendingPermissions().find((p) => p.requestId === requestId);
+    if (!card) {
+      return false;
+    }
+    card.state = 'cancelled';
+    card.why = 'Answered through Remote Control.';
+    return true;
+  }
+
   /** Marks a tool call declined, and says so; the log records it only as a failed tool result. */
   private denied(toolUseId: string | undefined, name: string | undefined, reason: string | undefined, by: 'mode' | 'ended' | 'oneShot' | 'cli' = 'cli'): boolean {
     const tool = toolUseId ? this.pieces.find((p) => p.kind === 'tool' && p.toolUseId === toolUseId) : undefined;
@@ -883,6 +970,8 @@ export interface ChatStatus {
   finishing?: boolean;
   /** The last finished turn. */
   lastTurn?: { cost?: number; durationMs?: number; error?: boolean; interrupted?: boolean };
+  /** Remote Control on the process (Claude Code only). */
+  remote?: RemoteState;
 }
 
 /**
@@ -906,6 +995,8 @@ export interface SessionChat {
   /** Stop: ends the running turn; messages still waiting go back to the message box. */
   interrupt(): void;
   setMode(mode: string): void;
+  /** Turns Remote Control on (starting the process if none is up) or off. Only a CLI that has it implements this. */
+  setRemoteControl?(on: boolean): void;
   /** Ends the chat and lets a running turn finish. Resolves once its process has exited. */
   end(graceMs?: number): Promise<void>;
   /** Ends the chat now, stopping a running turn. */
@@ -920,6 +1011,11 @@ const CLOSE_GRACE_MS = 3000;
 const KILL_WAIT_MS = 1000;
 /** Window close: how long a running turn may carry on before it is interrupted. */
 const TURN_GRACE_MS = 1500;
+/**
+ * How long a closing process with Remote Control on gets to answer the `enabled: false` sent before its stdin closes.
+ * Without it the log keeps a stale `bridge-session` record (doc section 10).
+ */
+const REMOTE_OFF_WAIT_MS = 1000;
 
 /**
  * One chat: a `claude` process kept between turns, the messages waiting for it, and what the tab shows meanwhile.
@@ -964,6 +1060,18 @@ export class ClaudeChat implements SessionChat {
   private initModel?: string;
   /** The running turn's API requests by message id, for onTurnEnd. */
   private requests = new Map<string, RequestUsage>();
+  /** Remote Control on the running process, as the chat bar shows it. */
+  private remote: RemoteState = { state: 'off' };
+  /**
+   * The user turned Remote Control on and has not turned it off. It is per process (doc section 10), so a restart the
+   * chat makes itself (a permission-mode change) turns it on again in the new process. An exit the user did not ask
+   * for, and End chat, leave it off.
+   */
+  private remoteWanted = false;
+  /** The chat's own `remote_control` requests waiting for their reply, by request id: what each asked for. */
+  private remoteRequests = new Map<string, boolean>();
+  /** The `enabled: false` sent as stdin is about to close: stdin closes on its reply, or after REMOTE_OFF_WAIT_MS. */
+  private remoteOff?: { id: string; timer: ReturnType<typeof setTimeout>; go: () => void };
 
   constructor(private readonly opts: ChatOptions) {
     this.mode = opts.mode;
@@ -981,7 +1089,77 @@ export class ClaudeChat implements SessionChat {
       mode: this.mode,
       finishing: (this.disposed && this.busy && !!this.child) || undefined,
       lastTurn: this.lastTurn,
+      remote: { ...this.remote },
     };
+  }
+
+  /**
+   * Turns Remote Control on or off for this chat's process (doc section 10). On with no process up starts one, with no
+   * turn: the remote side can then send the first message. The reply's `session_url` is the link the chat bar shows;
+   * a refusal (`subtype: "error"`: an org policy, a first-use confirmation) is shown as its text.
+   */
+  setRemoteControl(on: boolean): void {
+    if (this.disposed) {
+      return;
+    }
+    this.remoteWanted = on;
+    if (on && this.remote.state === 'off') {
+      if (this.closing) {
+        // A restart is under way: the new process turns it on as it starts (close).
+        this.remote = { state: 'starting' };
+      } else if (this.child || this.start()) {
+        this.sendRemote(true);
+      }
+    } else if (!on && this.remote.state !== 'off') {
+      if (this.child && !this.closing) {
+        this.sendRemote(false);
+      }
+      this.remote = { state: 'off' };
+    }
+    this.opts.onChange();
+  }
+
+  private sendRemote(enabled: boolean): string {
+    const id = `remote-${++this.requestSeq}`;
+    this.remoteRequests.set(id, enabled);
+    this.opts.log(`Remote Control: asking to turn it ${enabled ? 'on' : 'off'}.`);
+    this.write(remoteControlLine(id, enabled));
+    if (enabled) {
+      this.remote = { state: 'starting' };
+    }
+    return id;
+  }
+
+  /** A reply to one of the chat's own `remote_control` requests; true when the chat changed. Others are not its. */
+  private remoteReply(c: ControlReply): boolean {
+    const enabled = this.remoteRequests.get(c.requestId);
+    if (enabled === undefined) {
+      return false;
+    }
+    this.remoteRequests.delete(c.requestId);
+    if (this.remoteOff?.id === c.requestId) {
+      this.remoteOff.go();
+    }
+    if (!c.ok) {
+      // The link is never logged: only whether it came.
+      this.opts.log(`Remote Control: the request to turn it ${enabled ? 'on' : 'off'} failed.`);
+      if (enabled && this.remoteWanted) {
+        this.remoteWanted = false;
+        this.remote = { state: 'off' };
+        this.live.notice(`Remote Control did not turn on: ${c.error}`, 'error');
+      } else if (!enabled && !this.disposed) {
+        this.live.notice(`Remote Control may still be on: Claude Code could not turn it off (${c.error}). End chat to be sure.`, 'error');
+      }
+      return true;
+    }
+    if (!enabled || !this.remoteWanted) {
+      // Off, or an on that was turned off again before its reply came: the off sent since then is what holds.
+      return false;
+    }
+    const url = webUrl(c.response?.session_url) ?? webUrl(c.response?.connect_url);
+    this.opts.log(`Remote Control: on${url ? ', with a link' : ', but the reply had no link'}.`);
+    this.remote = { state: 'on', url, bridge: this.remote.bridge };
+    return true;
   }
 
   /** A turn is running (including one finishing after the chat was ended). */
@@ -1242,6 +1420,7 @@ export class ClaudeChat implements SessionChat {
     this.busy = false;
     this.inFlight = undefined;
     this.queue = [];
+    this.remoteOffNow();
     this.live.dropUnsent();
     this.live.notice(text, 'error');
     if (unsent.length) {
@@ -1263,6 +1442,16 @@ export class ClaudeChat implements SessionChat {
     // A card still open can no longer be answered: nothing hangs on it, and it says why.
     this.live.abandonPending('Claude Code exited before it was answered.');
     const expected = !!this.closing || this.disposed;
+    // Remote Control ended with the process. A restart the chat made turns it on again in the next one (close).
+    const remoteWasOn = this.remote.state !== 'off';
+    const restartRemote = expected && !this.disposed && this.remoteWanted;
+    this.remoteOffNow();
+    if (restartRemote) {
+      this.remoteWanted = true;
+      this.remote = { state: 'starting' };
+    } else if (remoteWasOn && !this.disposed) {
+      this.live.notice('Remote Control is off: Claude Code exited. Turn it on again to reconnect.', 'info');
+    }
     if (!expected) {
       const tail = this.stderrTail.length ? ` ${this.stderrTail.join(' ')}` : '';
       // A process that died without a word never took the message it was given, so that one comes back too.
@@ -1309,6 +1498,21 @@ export class ClaudeChat implements SessionChat {
       }
       const r = this.live.apply(ev);
       changed ||= r.changed;
+      if (r.control && this.remoteReply(r.control)) {
+        changed = true;
+      }
+      if (r.bridge && this.remote.state !== 'off') {
+        this.remote = { ...this.remote, bridge: r.bridge };
+        changed = true;
+      }
+      if (r.init && !this.busy && this.remote.state !== 'off' && this.child && !this.closing) {
+        // `init` opens every turn (doc section 2). One the chat did not send came through Remote Control: the chat
+        // counts it as running, so Stop works and a message typed meanwhile waits for it.
+        this.opts.log('A turn started through Remote Control.');
+        this.busy = true;
+        this.requests = new Map();
+        changed = true;
+      }
       if (r.init) {
         this.initModel = r.init.model ?? this.initModel;
         this.opts.onInit?.(r.init);
@@ -1349,6 +1553,17 @@ export class ClaudeChat implements SessionChat {
     void this.pump();
   }
 
+  /** The process is gone (or never started): Remote Control is off, and nothing waits on a reply about it. */
+  private remoteOffNow(): void {
+    this.remote = { state: 'off' };
+    this.remoteWanted = false;
+    this.remoteRequests.clear();
+    if (this.remoteOff) {
+      clearTimeout(this.remoteOff.timer);
+      this.remoteOff = undefined;
+    }
+  }
+
   private write(line: string): void {
     try {
       this.child?.stdin?.write(line);
@@ -1383,8 +1598,7 @@ export class ClaudeChat implements SessionChat {
         clearTimeout(fallback);
         resolve();
       });
-      this.letGo = () => {
-        this.letGo = undefined;
+      const endStdin = () => {
         timer = setTimeout(() => {
           this.opts.log('Did not exit after stdin closed; killing it.');
           try {
@@ -1404,6 +1618,30 @@ export class ClaudeChat implements SessionChat {
           // Already closed.
         }
       };
+      this.letGo = () => {
+        this.letGo = undefined;
+        if (this.remote.state === 'off' || this.child !== child) {
+          endStdin();
+          return;
+        }
+        // Remote Control is turned off first, so the log does not keep naming the bridge session (doc section 10).
+        // Its state goes to off at once; stdin closes on the reply, or after a short wait for one.
+        const id = this.sendRemote(false);
+        this.remote = { state: 'off' };
+        let gone = false;
+        const go = () => {
+          if (gone) {
+            return;
+          }
+          gone = true;
+          if (this.remoteOff?.id === id) {
+            clearTimeout(this.remoteOff.timer);
+            this.remoteOff = undefined;
+          }
+          endStdin();
+        };
+        this.remoteOff = { id, go, timer: setTimeout(go, REMOTE_OFF_WAIT_MS) };
+      };
       if (!(this.busy && finishTurn)) {
         this.letGo();
       }
@@ -1411,6 +1649,13 @@ export class ClaudeChat implements SessionChat {
       this.closing = undefined;
       this.letGo = undefined;
       this.busy = false;
+      // A restart the chat made (a new permission mode) with Remote Control on: the new process starts now and turns it
+      // on again, so the remote side is not left without a chat until the next message from here.
+      if (this.remoteWanted && !this.disposed && !this.child) {
+        if (this.start()) {
+          this.sendRemote(true);
+        }
+      }
       this.opts.onChange();
     });
     this.opts.onChange();
