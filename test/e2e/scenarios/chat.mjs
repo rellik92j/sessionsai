@@ -347,6 +347,67 @@ const LIVE_SCENARIOS = [
     },
   },
   {
+    name: 'live-subagent-progress',
+    prompt: 'E2E live elsewhere, subagent progress in Session details',
+    async run(ctx) {
+      const live = goLive(ctx);
+      const projectDir = path.dirname(logPath(ctx.s, ctx.id));
+      const files = liveRunFiles({ id: ctx.id, cwd: ctx.s.work });
+      for (const [rel, text] of Object.entries(files)) {
+        mkdirSync(path.dirname(path.join(projectDir, rel)), { recursive: true });
+        writeFileSync(path.join(projectDir, rel), text);
+      }
+      const runLog = path.join(projectDir, `${ctx.id}/subagents/agent-${LIVE_AGENT}.jsonl`);
+      const appendRun = (n, content, stop) =>
+        appendFileSync(
+          runLog,
+          JSON.stringify({
+            isSidechain: true,
+            agentId: LIVE_AGENT,
+            sessionId: ctx.id,
+            cwd: ctx.s.work,
+            uuid: `${LIVE_AGENT}-${n}`,
+            timestamp: new Date().toISOString(),
+            type: 'assistant',
+            message: { id: `msg_e2e_live_run${n}`, type: 'message', role: 'assistant', model: 'claude-stand-in', content, stop_reason: stop, usage: { input_tokens: 100, output_tokens: 8 } },
+          }) + '\n',
+        );
+      /** The Subagents row in Session details: its counts line and its current step ('' when none). */
+      const row = async () =>
+        (await transcript(ctx)).$eval(`#side-body details[data-section="agents"] [data-agent="${LIVE_AGENT}"]`, (el) => ({
+          sub: el.querySelector('.side-sub')?.textContent || '',
+          step: el.querySelector('.side-step')?.textContent || '',
+        })).catch(() => undefined);
+      try {
+        await openTranscript(ctx);
+        await waitFor('the transcript notice to list the subagent', async () => (await noticeText(ctx)).includes(SUBAGENT), 20_000);
+        const frame = await transcript(ctx);
+        if (!(await frame.$eval('body', (b) => b.classList.contains('side-open')))) await frame.click('#side-toggle');
+        // Its own log so far: a prompt and some text, so it is writing, with no tool calls yet.
+        await waitFor('the row to show the counts and "Writing…"', async () => {
+          const r = await row();
+          return r?.sub.includes('0 tool uses · 50 in · 12 out') && r.step === 'Writing…';
+        }, 10_000);
+        // The run calls a tool: the row follows its log without the session's own log changing.
+        appendRun(3, [{ type: 'tool_use', id: 'toolu_e2e_run_bash', name: 'Bash', input: { command: 'npm test', description: 'Run the tests' } }], 'tool_use');
+        await waitFor('the row to show the Bash step and 1 tool use', async () => {
+          const r = await row();
+          return r?.sub.includes('1 tool use · 150 in · 20 out') && r.step === 'Bash: npm test';
+        }, 15_000);
+        await waitFor('the notice to show the same step', async () => (await noticeText(ctx)).includes('· Bash: npm test'), 10_000);
+        // It hands back: the step goes, the totals stay.
+        appendRun(4, [{ type: 'tool_use', id: 'toolu_e2e_run_back', name: 'SubagentHandback', input: { message: 'Reviewed.' } }], 'tool_use');
+        await waitFor('the step to go and the totals to stay', async () => {
+          const r = await row();
+          return r?.sub.includes('1 tool use · 250 in · 28 out') && r.step === '';
+        }, 15_000);
+        assert(!(await noticeText(ctx)).includes('Bash: npm test'), 'the notice still shows the step after the hand-back');
+      } finally {
+        live.exit();
+      }
+    },
+  },
+  {
     name: 'live-chat-here',
     prompt: 'E2E live elsewhere, Chat here',
     async run(ctx) {
