@@ -4,6 +4,15 @@ All notable changes to SessionsAI (published as Claude Sessions before 0.4.0) ar
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 Numbers in parentheses are the pull requests that made each change. Each version heading links to its GitHub release, which has the release notes and the `.vsix` for installing that version with **Install from VSIX…**.
 
+## [0.4.14](https://github.com/rellik92j/sessionsai/releases/tag/v0.4.14) - 2026-11-29
+
+### Added
+- **Send images with Chat here.** In a Claude Code session, paste a screenshot or other image into the message box (Ctrl+V, or Cmd+V on macOS), or drag an image file onto the box while holding **Shift**. Each image shows as a thumbnail above the box with an **×** to remove it, and goes to Claude with your next message; images can go without any text. The box takes PNG, JPEG, GIF and WebP, up to 10 MB each, 8 per message and 25 MB in all, and a line above the box says why anything else was not added. A message taken back unsent, with **Stop** say, brings its images back to the box with its text. Unsent images don't survive a window reload, though unsent text still does. Copilot CLI sessions don't take images, and the box says so. (#149)
+- **Images in the transcript.** Images in your prompts show as thumbnails under the prompt, in the order you sent them, whether they went with **Chat here** or were pasted into `claude` in a terminal. Click one to open it full size; Escape or a click closes it. Thumbnails load as you scroll to them, so a session full of screenshots still opens quickly, even with a very large session log. An image that can't be shown shows as **[image]**. (#151, #152)
+
+### Fixed
+- **A prompt made only of images shows as a prompt of its own** in the transcript. Before, it was skipped and its reply was folded into the turn before. (#149)
+
 ## [0.4.13](https://github.com/rellik92j/sessionsai/releases/tag/v0.4.13) - 2026-11-29
 
 ### Added
