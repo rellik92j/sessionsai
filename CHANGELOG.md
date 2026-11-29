@@ -4,6 +4,29 @@ All notable changes to SessionsAI (published as Claude Sessions before 0.4.0) ar
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 Numbers in parentheses are the pull requests that made each change. Each version heading links to its GitHub release, which has the release notes and the `.vsix` for installing that version with **Install from VSIX…**.
 
+## [0.4.13](https://github.com/rellik92j/sessionsai/releases/tag/v0.4.13) - 2026-11-29
+
+### Added
+- **Keep a session's prompt cache warm.** If you'll come back to a Claude Code session later, click the **Prompt cache** tile, or the cache countdown in the transcript's top bar, while the cache is still warm, and pick **Keep warm for 30 min**, **1 hour**, **4 hours** or **until I stop**. Each choice shows about how many refreshes it takes and what they cost, next to what a cold resume would cost. While it runs, the tile says until when and what this run has spent, with a **Stop** button, and the top-bar timer reads "kept warm". It stops by itself when the time is up, before a refresh would go past the spend cap (`claudeSessions.keepWarm.spendCapUsd`, $1.00 a run by default), when the cache expired anyway, or when you close the window, and the tile says why. **Keep prompt cache warm…** is also at the end of the ⌄ menu next to **Continue in new session**. (#136)
+- **Keep-warm from the sidebar, the Command Palette and the status bar.** Right-click a Claude Code session in the sidebar for **Keep Prompt Cache Warm…**, and **Stop Keeping Warm** while it's kept warm; its cache tag turns orange and reads "kept warm". **SessionsAI: Keep Session's Prompt Cache Warm…** lists the sessions that can still be kept warm. While anything is kept warm, a status bar item such as "2 kept warm, $0.06" lists each session with its end time and spend, so you can stop one or **Stop all**; **SessionsAI: Stop Keeping Sessions Warm** opens the same list. The new `claudeSessions.keepWarm.defaultDuration` setting (1 hour unless you change it) picks the duration the menu opens on, so Enter starts it. (#139)
+- **Keep-warm across several windows.** When two VS Code windows keep the same session warm, only one refreshes it at a time. If a refresh fails, or the window doing the refreshing stops or closes, the other one carries on while there is still time. Meanwhile its tile shows **Waiting on another window…** or **Refresh failed, watching for another window…**. (#127, #132, #133, #135, #137)
+- **Check your plan usage now.** The **Plan usage** line in a transcript has a **Check now** button. It reads your 5-hour and weekly limits fresh from Claude Code in a second or so, without starting a chat or opening a session. Nothing checks by itself. Before any figures have been read, the line shows just **Plan usage** and **Check now**. (#129)
+- **Show Terminal on the Remote Control notice.** When Remote Control can't start because the session is open in a terminal, the tab's notice has a **Show Terminal** button that takes you to that terminal. If the terminal has closed since, the notice says so instead. (#141)
+
+### Changed
+- **Remote Control says it is turning on.** Type `/rc` while an ended chat is still finishing its reply and the box empties at once, and the line under the bar says **Turning on Remote Control…** until it comes on. You can type your next message meanwhile, and a second `/rc` in that time is simply ignored. (#134, #138)
+- **One message when a terminal has the session.** `/rc` or the **Remote Control** button with the session open in a terminal shows the tab's notice only, without a warning pop-up saying the same thing. (#134)
+- **The Prompt cache countdown is timed from when the last request was sent**, not from when its reply started arriving, so the expiry shown, and keep-warm's refreshes, err early rather than late. A request's cost now counts on the day it was sent. (#124)
+- **The notice shown when Claude Code doesn't take the chosen mode names modes as the picker does**, such as "Ask me" and "Auto". (#126)
+
+### Fixed
+- **`/rc` that can't run stays in the message box.** While a message waits for an ended chat, or with the session open in a terminal, `/rc` used to empty the box and do nothing. Now it stays there and the tab says why. Pressing **End chat** or closing the tab while Remote Control was turning on no longer shows it as on for a moment. (#126)
+- **Sidebar arrow keys.** ArrowDown no longer stops on a project's header after that group was opened and closed again with a click, and a card reached with ArrowUp is no longer partly hidden under its group's sticky header. (#142, #131)
+- **Clicks land after moving with the keyboard.** The sidebar's arrow keys, the transcript's find (F3) and its jump to a prompt no longer shift the box VS Code draws the view in, which now and then made the next click miss. (#125)
+- **A transcript you open takes the keyboard more reliably**, even when it is slow to load, and leaves it alone if you click in the sidebar, switch terminal or leave the window while it loads. (#146)
+- **The transcript's compact stats move into the top bar just as the title goes under it**, at any zoom. They used to move in late. An edit to `claudeSessions.transcriptZoom` made just after zooming with the mouse wheel is no longer undone by the zoom. (#123)
+- **Stopping a Copilot CLI turn.** After **Stop**, a message Copilot had already taken no longer comes back to the box, and the stopped turn's late output no longer affects the next turn. A failed turn's error no longer goes missing from its notice, and **Stop** works again after a turn that failed to start. (#122, #130)
+
 ## [0.4.12](https://github.com/rellik92j/sessionsai/releases/tag/v0.4.12) - 2026-11-28
 
 ### Added
