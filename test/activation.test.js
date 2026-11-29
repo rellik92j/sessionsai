@@ -2623,7 +2623,11 @@ process.stdin.on('data', (d) => {
         open.add(id);
         out({ type: 'control_request', request_id: id, request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'echo ' + id }, description: 'Run ' + id, tool_use_id: 'toolu_' + id } });
       }
-      if (!n) { open = null; result(); }
+      if (/a question/.test(msg.message.content)) {
+        const id = 'q' + ++seq;
+        open.add(id);
+        out({ type: 'control_request', request_id: id, request: { subtype: 'can_use_tool', tool_name: 'AskUserQuestion', display_name: 'AskUserQuestion', input: { questions: [{ question: 'Which colour?', header: 'Colour', options: [{ label: 'Red', description: 'Warm' }, { label: 'Blue', description: 'Cool' }], multiSelect: false }] }, tool_use_id: 'toolu_' + id, requires_user_interaction: true } });
+      } else if (!n) { open = null; result(); }
     } else if (msg.type === 'control_response' && open) {
       open.delete(msg.response.request_id);
       if (!open.size) { open = null; result(); }
@@ -2716,13 +2720,28 @@ setInterval(() => {}, 1000);
     assert.match(answers(child)[2], /stopped the turn before answering/);
     assert.ok(alive(child));
 
+    // Claude asks a question (AskUserQuestion, SA-114): a question card, answered with the answers, not a plain Allow.
+    await chatSend('Ask a question');
+    await waitFor(() => /data-ask="submit" data-request="q5"/.test(lastLive()), 'a question card');
+    assert.match(lastLive(), /Claude has a question for you[\s\S]*Which colour\?[\s\S]*Red[\s\S]*Cool/);
+    await answer('q5', true);
+    await panel.onMessage({ command: 'chatAnswer', requestId: 'q5', picks: [{ options: [0, 1] }] });
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(answers(child).length, 5, 'neither a plain Allow nor two picks for one choice is sent');
+    await panel.onMessage({ command: 'chatAnswer', requestId: 'q5', picks: [{ options: [], other: 'Green' }] });
+    await waitFor(() => posted('chatState').at(-1)?.busy === false, 'the answered turn to end');
+    assert.equal(answers(child)[5], 'q5:allow:');
+    const stdin = fs.readFileSync(path.join(root, `stdin-${child.pid}.log`), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+    assert.deepEqual(stdin.find((m) => m.response?.request_id === 'q5').response.response.updatedInput.answers, { 'Which colour?': 'Green' });
+    assert.ok(posted('chatLive').some((m) => /Answers sent/.test(m.html)), 'the card said the answers went');
+
     // Closing the tab with a card open: denied at once, the reply finishes, and the process exits.
     await chatSend('Run 1 calls');
-    await waitFor(() => /data-request="q5"/.test(lastLive()), 'a card');
+    await waitFor(() => /data-request="q6"/.test(lastLive()), 'a card');
     panel.dispose();
     await waitFor(() => !alive(child), 'the process to exit after the tab closed');
-    assert.match(answers(child).at(-1), /^q5:deny:Not approved: the chat was closed/);
-    assert.equal(answers(child).length, 6, 'the reply was let finish, not interrupted');
+    assert.match(answers(child).at(-1), /^q6:deny:Not approved: the chat was closed/);
+    assert.equal(answers(child).length, 7, 'the reply was let finish, not interrupted');
     await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
     assert.ok(spawned.every((c) => !alive(c)));
     assert.deepEqual(state.errors, []);

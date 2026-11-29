@@ -1197,6 +1197,15 @@ export class TranscriptPanels {
             this.postChat(tab);
           }
           break;
+        case 'chatAnswer': {
+          // Send answers on a question card (AskUserQuestion). Answers that do not fit the card, or a card that is no
+          // longer the open one, change nothing; the card is drawn again so its buttons come back.
+          const chat = tab.chat ?? tab.ending;
+          if (typeof msg.requestId === 'string' && !chat?.answerQuestions?.(msg.requestId, msg.picks)) {
+            this.postChat(tab);
+          }
+          break;
+        }
         case 'copyId':
         case 'openRawFile':
         case 'openPr':

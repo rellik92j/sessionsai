@@ -754,3 +754,53 @@ all belong to the process and not to a session. Continue in new session already 
 of where this one left off.
 `conversation_reset` and the second `init` are skipped like any other event the chat does not use, so a `/clear` that
 reached the process another way would not crash the chat.
+
+## 14. Claude's questions: AskUserQuestion
+
+Finding for SA-114, tested on 2026-11-29 against the same `2.1.332`, with the chat's own flags (`--replay-user-messages
+--permission-prompt-tool stdio`) plus `--setting-sources project --strict-mcp-config`, `haiku`, six throwaway sessions
+in throwaway folders, all deleted afterwards. The prompt asked Claude to call AskUserQuestion with two questions, one
+single choice and one multi-select, and then quote the tool result.
+
+**The request.** AskUserQuestion is in `init`'s `tools`, and Claude Code asks the host about it through the same
+`can_use_tool` request as any tool, with `requires_user_interaction: true` and no `permission_suggestions`:
+
+```json
+{"type":"control_request","request_id":"<request-id>","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","display_name":"AskUserQuestion","input":{"questions":[{"question":"Which colour should the label be?","header":"Colour","options":[{"label":"Red","description":"Label is red"},{"label":"Blue","description":"Label is blue"}],"multiSelect":false},{"question":"Which fruits go in the bowl?","header":"Fruit","options":[{"label":"Apple","description":"…"},{"label":"Banana","description":"…"},{"label":"Cherry","description":"…"}],"multiSelect":true}]},"tool_use_id":"toolu_…","requires_user_interaction":true}}
+```
+
+It came the same way with `--permission-mode` `default`, `auto` and `plan`: no mode answers it on the user's behalf.
+The `assistant` tool_use block's input also has a `caller` key (`{"type":"direct"}`), which the request leaves out.
+
+**What each answer did:**
+
+| Reply | Tool result Claude got | `tool_use_result` |
+|---|---|---|
+| Allow with `updatedInput` the input unchanged (**what Chat here did before SA-114**) | `The user did not answer the questions.` (not an error) | `{questions, answers: {}}` |
+| Allow with `updatedInput: {questions, answers}`, an option's label per question, multi-select labels joined with `", "` | `Your questions have been answered: "Which colour should the label be?"="Red", "Which fruits go in the bowl?"="Apple, Banana". You can now continue with these answers in mind.` | `{questions, answers: {…}}` |
+| The same, with an answer that is no option's label (free text) | `The user answered: "Which colour should the label be?"="Something else entirely: green". Read the answers carefully — they may request clarification, changes, or that you not proceed — and follow what they actually say.` | as above |
+| Deny with a `message` | `message`, as an error (`is_error: true`) | `"Error: <message>"`; listed in `permission_denials` |
+
+So the answer is:
+
+```json
+{"type":"control_response","response":{"subtype":"success","request_id":"<request-id>","response":{"behavior":"allow","updatedInput":{"questions":["…as asked…"],"answers":{"Which colour should the label be?":"Red","Which fruits go in the bowl?":"Apple, Banana"}}}}}
+```
+
+`answers` is keyed by each question's full `question` text. Claude's next message used the answers in every allowed run
+(in the free-text run: "I will use green for the label."). As with a saved rule (section 6a), Claude Code wrote the
+reply back on stdout as a `control_response` with the request's id; the chat ignores it. The log's tool result record
+carries the same `toolUseResult` and a `permissionDecision`, and the transcript parser reads it as an ordinary tool
+result.
+
+**What the chat does with this (SA-114):** an AskUserQuestion request with at least one question that has text and a
+labelled option shows a question card instead of the permission card: each question with its header, its options (with
+their descriptions) as radio buttons, or check boxes for `multiSelect`, and an **Other** choice with a text box. Typing
+there picks Other. **Send answers** is enabled once every question has an answer and sends the reply above: the labels
+of the options picked, in their order on the card, then the Other text, joined with `", "`. **Skip** denies the request
+with a message saying the user chose not to answer. A plain Allow is never sent for it, since Claude reads that as no
+answer. The extension checks what the page sends against the card's own questions (an index that exists, one answer for
+a single choice, Other text of at most 2,000 characters) and sends nothing otherwise. Stop, End chat and closing the
+tab deny an open question card as they do any card, and Decline prompts declines it at once. A request whose input has
+no question the card can show falls back to the ordinary permission card. What was picked and typed on an open card
+survives the card being drawn again while the chat updates.
