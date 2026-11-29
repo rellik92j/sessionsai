@@ -1,0 +1,164 @@
+# Publish a GitHub release's .vsix to the VS Code Marketplace with trusted publishing (OIDC): no PAT, no secret.
+# The publish job runs in the `marketplace` environment, so it waits for a required reviewer to approve it.
+# One-time setup, and how to publish an existing release by hand: docs/dev/release.md.
+name: Publish to Marketplace
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to publish, for example v0.4.14
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+# One run per tag at a time; a second run for the same tag waits rather than cancelling one that may be mid-publish.
+concurrency:
+  group: publish-marketplace-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  # vsce 4.1.1 is the first stable release with `publish --oidc`. Pinned here only: releases are still packaged locally
+  # with the repo's own vsce devDependency, and this workflow never packages.
+  VSCE_VERSION: 4.1.1
+
+jobs:
+  # Everything that can be checked without a Marketplace credential, before anyone is asked to approve.
+  check:
+    # Pre-releases are skipped: neither the vsce README nor the VS Code publishing docs say whether --oidc covers them.
+    # A release event never fires for a draft. A dispatch run for a draft or pre-release fails in "Find the release".
+    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      asset: ${{ steps.release.outputs.asset }}
+      sha256: ${{ steps.vsix.outputs.sha256 }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      # Inputs reach the scripts as environment variables, never pasted into them.
+      TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
+    steps:
+      # GitHub creates a missing environment on first use with no protection rules, which would let a publish through
+      # unapproved. Refuse to go on unless `marketplace` exists and has a required reviewer.
+      - name: Check the marketplace environment needs approval
+        run: |
+          if ! rules=$(gh api "repos/$GH_REPO/environments/marketplace" --jq '[.protection_rules[]?.type] | join(",")'); then
+            echo "::error::Could not read the 'marketplace' environment. Create it in Settings > Environments with a required reviewer (docs/dev/release.md)."
+            exit 1
+          fi
+          if [[ ",$rules," != *",required_reviewers,"* ]]; then
+            echo "::error::The 'marketplace' environment has no required reviewer, so a publish would not wait for approval. Add one in Settings > Environments (docs/dev/release.md)."
+            exit 1
+          fi
+          echo "The marketplace environment requires a reviewer."
+
+      - name: Find the release and download its .vsix
+        id: release
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Tag '$TAG' is not of the form vMAJOR.MINOR.PATCH."
+            exit 1
+          fi
+          version="${TAG#v}"
+          asset="sessionsai-$version.vsix"
+          if ! state=$(gh release view "$TAG" --json isDraft,isPrerelease --jq '"\(.isDraft) \(.isPrerelease)"'); then
+            echo "::error::No GitHub release for tag $TAG."
+            exit 1
+          fi
+          if [[ "$state" != "false false" ]]; then
+            echo "::error::Release $TAG is a draft or a pre-release (isDraft isPrerelease: $state). Only full releases are published."
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/release"
+          if ! gh release download "$TAG" --pattern "$asset" --dir "$RUNNER_TEMP/release" --clobber; then
+            echo "::error::Release $TAG has no asset named $asset."
+            exit 1
+          fi
+          if [[ ! -s "$RUNNER_TEMP/release/$asset" ]]; then
+            echo "::error::Release $TAG has no asset named $asset, or it is empty."
+            exit 1
+          fi
+          {
+            echo "tag=$TAG"
+            echo "version=$version"
+            echo "asset=$asset"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check the .vsix matches the tag
+        id: vsix
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          VSIX: ${{ runner.temp }}/release/${{ steps.release.outputs.asset }}
+        run: |
+          if ! manifest=$(unzip -p "$VSIX" extension/package.json); then
+            echo "::error::$VSIX is not a .vsix: it has no extension/package.json."
+            exit 1
+          fi
+          read -r publisher name vsix_version < <(node -e '
+            const m = JSON.parse(require("fs").readFileSync(0, "utf8"));
+            console.log(m.publisher, m.name, m.version);
+          ' <<< "$manifest")
+          if [[ "$publisher.$name" != "rellik92j.sessionsai" ]]; then
+            echo "::error::The .vsix is $publisher.$name, not rellik92j.sessionsai."
+            exit 1
+          fi
+          if [[ "$vsix_version" != "$VERSION" ]]; then
+            echo "::error::The .vsix's package.json says version $vsix_version, but the tag says $VERSION."
+            exit 1
+          fi
+          # From stdin: given a path with a backslash in it, sha256sum prefixes the hash with one.
+          sha256=$(sha256sum < "$VSIX" | cut -d' ' -f1)
+          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
+          echo "Ready to publish $publisher.$name $vsix_version (sha256 $sha256)."
+
+  publish:
+    needs: check
+    runs-on: ubuntu-24.04
+    # The Marketplace credential lasts 15 minutes, and approval happens before the job starts.
+    timeout-minutes: 10
+    environment:
+      name: marketplace
+      url: https://marketplace.visualstudio.com/items?itemName=rellik92j.sessionsai
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.check.outputs.tag }}
+      ASSET: ${{ needs.check.outputs.asset }}
+      SHA256: ${{ needs.check.outputs.sha256 }}
+    steps:
+      # vsce 4 needs Node 22 or later.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+
+      # Downloaded again rather than passed between jobs; the hash proves it is the file the check job read, so an asset
+      # replaced while the run waited for approval is not published.
+      - name: Download the checked .vsix
+        run: |
+          mkdir -p "$RUNNER_TEMP/release"
+          gh release download "$TAG" --pattern "$ASSET" --dir "$RUNNER_TEMP/release" --clobber
+          actual=$(sha256sum < "$RUNNER_TEMP/release/$ASSET" | cut -d' ' -f1)
+          if [[ "$actual" != "$SHA256" ]]; then
+            echo "::error::$ASSET changed since it was checked (sha256 $actual, expected $SHA256). Run the workflow again."
+            exit 1
+          fi
+
+      # The exact release asset, never a rebuild. Run from the temp folder so no package.json or .npmrc is nearby.
+      - name: Publish
+        working-directory: ${{ runner.temp }}/release
+        run: npx --yes "@vscode/vsce@$VSCE_VERSION" publish --oidc --packagePath "$ASSET"
