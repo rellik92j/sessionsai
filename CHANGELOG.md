@@ -4,6 +4,19 @@ All notable changes to SessionsAI (published as Claude Sessions before 0.4.0) ar
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 Numbers in parentheses are the pull requests that made each change. Each version heading links to its GitHub release, which has the release notes and the `.vsix` for installing that version with **Install from VSIX…**.
 
+## [0.4.12](https://github.com/rellik92j/sessionsai/releases/tag/v0.4.12) - 2026-11-28
+
+### Added
+- **Remote Control for Chat here.** The Chat here bar on a Claude Code transcript has a **Remote Control** button, so you can carry on the chat from claude.ai or the Claude app. Press it, or type `/rc` or `/remote-control` in the message box, and a line under the bar shows the session's link with **Copy link** and **Turn off**. No message is needed first: if no chat is running, it starts one. Anyone with the link can send messages in the chat and answer its permission requests. A request answered on the other side closes its card, marked **Answered through Remote Control**. It goes off with **Turn off**, `/rc off`, **End chat**, closing the tab, or Claude Code exiting. (#113)
+- **Plan usage in the transcript.** Under the usage tiles, **Plan usage** shows how much of your plan's 5-hour and weekly limits you've used, each with a bar coloured like Claude Code's status line (green, yellow from 50%, red from 80%) and when it resets. The top bar shows the 5-hour figure too. The figures come from Claude Code while you use **Chat here** and update after each reply; without a chat running, every Claude Code transcript shows the last figures read and how long ago that was. (#117)
+- **Zoom a transcript without zooming VS Code.** Ctrl+scroll (Cmd+scroll on macOS), or a trackpad pinch, makes a transcript tab bigger or smaller, from 70% to 200%, and Ctrl+0 (Cmd+0) resets it. **SessionsAI: Zoom In Transcript**, **Zoom Out Transcript** and **Reset Transcript Zoom** do the same from the command palette. Every transcript tab uses one level, kept in the new `claudeSessions.transcriptZoom` setting. (#112)
+- **What each subagent is doing, in Session details.** Each row under Subagents shows how many tool calls the subagent made and the tokens it used. While it runs, the row also shows its current step, such as `Bash: npm test` or `Thinking…`, and the same step appears beside it in the notice above the message box. When it finishes, the step goes and the totals stay. (#115)
+- **Open a running subagent from the notice.** Each subagent listed in the **Still running in this chat** or **Live in a terminal** notice has an **Open run** button, so you can open its run after the place where Claude started it has scrolled far up. (#109)
+- **Choose the mode Chat here starts in.** The new `claudeSessions.chatPermissionMode` setting picks the permission mode a Claude Code chat starts in: `ask` (Ask me, the default), `acceptEdits`, `plan`, `auto` or `deny` (Decline prompts). A mode picked in the tab still applies to that tab only. If Claude Code doesn't take the mode, for example Auto where your version or account doesn't offer it, the chat says so and the picker shows the mode it runs in. (#114)
+
+### Changed
+- **The Prompt cache tile says how long ago the last request was**, beside the time the cache has left, as Claude Code's status line does. (#117)
+
 ## [0.4.11](https://github.com/rellik92j/sessionsai/releases/tag/v0.4.11) - 2026-11-27
 
 ### Added
