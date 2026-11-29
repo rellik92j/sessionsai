@@ -522,7 +522,9 @@ async function activateWithSidebar(state) {
   };
   try {
     delete require.cache[bundle];
-    require(bundle).activate({ subscriptions: [], extensionUri: vscode.Uri.file(extDir) });
+    // A test that sets state.memento gets a globalState kept in it.
+    const globalState = state.memento && { get: (k) => state.memento[k], update: async (k, v) => (state.memento[k] = v) };
+    require(bundle).activate({ subscriptions: [], extensionUri: vscode.Uri.file(extDir), ...(globalState ? { globalState } : {}) });
   } finally {
     Module._load = originalLoad;
   }
@@ -1782,6 +1784,128 @@ process.stdin.on('end', () => {
   }
 });
 
+test('Chat here: the plan usage limits from rate_limit_event and get_usage reach every Claude Code tab and are stored', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-chat-'));
+  const projectsDir = path.join(root, 'claude');
+  const repo = path.join(root, 'repo');
+  const ID = '5e5e5e5e-1111-4222-8333-944455556666';
+  const OTHER = '5e5e5e5e-2222-4222-8333-944455556666';
+  const log = path.join(projectsDir, 'C--repo', `${ID}.jsonl`);
+  // A stand-in for claude.exe: each turn sends a rate_limit_event (doc section 11) before its result, and a get_usage
+  // request gets newer figures back. The shapes are the CLI's; the figures are made up.
+  const standIn = path.join(root, 'stand-in.js');
+  fs.writeFileSync(
+    standIn,
+    `const fs = require('fs');
+const stdinLog = ${JSON.stringify(root)} + '/stdin-' + process.pid + '.log';
+let buf = '';
+const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+const reset = Math.floor(Date.now() / 1000) + 3 * 3600;
+process.stdin.on('data', (d) => {
+  buf += d;
+  let i;
+  while ((i = buf.indexOf('\\n')) >= 0) {
+    const line = buf.slice(0, i);
+    buf = buf.slice(i + 1);
+    fs.appendFileSync(stdinLog, line + '\\n');
+    const msg = JSON.parse(line);
+    if (msg.type === 'user') {
+      out({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed', unifiedWindows: { five_hour: { utilization: 0.42, resetsAt: reset, status: 'allowed' }, seven_day: { utilization: 0.1, resetsAt: reset + 86400, status: 'allowed' } } }, uuid: 'rl-1', session_id: 's' });
+      out({ type: 'result', subtype: 'success', is_error: false, result: 'ok', duration_ms: 5 });
+    } else if (msg.type === 'control_request' && msg.request.subtype === 'get_usage') {
+      out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { rate_limits_available: true, rate_limits: { five_hour: { utilization: 55, resets_at: new Date(reset * 1000).toISOString() }, seven_day: { utilization: 11, resets_at: new Date((reset + 86400) * 1000).toISOString() } }, behaviors: null } } });
+    }
+  }
+});
+process.stdin.on('end', () => setTimeout(() => process.exit(0), 50));
+setInterval(() => {}, 1000);
+`,
+  );
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const spawned = [];
+  cp.spawn = (exe, args, opts) => {
+    if (exe !== process.execPath || !args.includes('--input-format')) {
+      return realSpawn(exe, args, opts);
+    }
+    const child = realSpawn(process.execPath, [standIn], opts);
+    spawned.push(child);
+    return child;
+  };
+  const alive = (child) => child.exitCode === null && child.signalCode === null;
+  try {
+    fs.mkdirSync(repo);
+    for (const id of [ID, OTHER]) {
+      writeSession(path.dirname(log), id, [
+        { type: 'user', message: { content: `Start the limits test ${id.slice(9, 13)}` }, cwd: repo, uuid: `l-${id}-1`, timestamp: new Date().toISOString() },
+        {
+          type: 'assistant',
+          message: { id: `m-${id}`, model: 'claude-opus-5-5', content: [{ type: 'text', text: 'Ready.' }], usage: { input_tokens: 10, output_tokens: 5 } },
+          uuid: `l-${id}-2`,
+          timestamp: new Date().toISOString(),
+        },
+      ]);
+      const old = new Date(Date.now() - 60_000);
+      fs.utimesSync(path.join(path.dirname(log), `${id}.jsonl`), old, old);
+    }
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none'), claudeCommand: process.execPath, reuseTranscriptTab: false },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+      memento: {},
+    };
+    await activateWithSidebar(state);
+    // Nothing read yet: the page has the place for them, with no figures.
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ID}` });
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${OTHER}` });
+    const [panel, other] = state.panels;
+    assert.match(panel.webview.html, /id="limits"[^>]*data-limits="null"/);
+    assert.match(panel.webview.html, /id="strip-limits"/);
+    const limitsPosts = () => state.panelPosts.filter((m) => m.type === 'limits');
+
+    await panel.onMessage({ command: 'chatSend', text: 'hello' });
+    const figures = () => limitsPosts().map((m) => m.limits.windows.map((w) => [w.label, w.usedPct]));
+    await waitFor(() => limitsPosts().length >= 4, 'the event and the get_usage reply, in both tabs');
+    // Each figure goes to both Claude Code tabs: the event's first, then the reply's.
+    assert.deepEqual(figures(), [
+      [['5-hour', 42], ['Weekly', 10]],
+      [['5-hour', 42], ['Weekly', 10]],
+      [['5-hour', 55], ['Weekly', 11]],
+      [['5-hour', 55], ['Weekly', 11]],
+    ]);
+    assert.ok(limitsPosts()[2].limits.windows[0].resetsAt > Date.now(), 'with its reset time');
+    const asked = fs.readFileSync(path.join(root, `stdin-${spawned[0].pid}.log`), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+    assert.equal(asked.filter((m) => m.request?.subtype === 'get_usage').length, 1);
+    // Stored for the next window, and a tab opened now starts with them.
+    assert.deepEqual(state.memento.usageLimits.windows.map((w) => w.usedPct), [55, 11]);
+    other.dispose();
+    state.panels.length = 0;
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${OTHER}` });
+    const reopened = state.panels[0].webview.html;
+    const attr = /id="limits"[^>]*data-limits="([^"]*)"/.exec(reopened)[1].replace(/&quot;/g, '"').replace(/&amp;/g, '&');
+    assert.deepEqual(JSON.parse(attr).windows.map((w) => [w.id, w.usedPct]), [['five_hour', 55], ['seven_day', 11]]);
+    await panel.dispose();
+    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
+    assert.deepEqual(state.errors, []);
+  } finally {
+    cp.spawn = realSpawn;
+    for (const c of spawned) {
+      if (alive(c)) c.kill();
+    }
+    try {
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    } catch {
+      // A stand-in still exiting on Windows; the temp folder is left behind rather than hiding the test's own result.
+    }
+  }
+});
+
 test('Chat here: Resume, Send to the CLI and Open in Claude Code ask to end the chat, which holds the session until its process exits', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-chat-'));
   const projectsDir = path.join(root, 'claude');
@@ -2166,8 +2290,9 @@ setInterval(() => {}, 1000);
   const answers = (child) => {
     const file = path.join(root, `stdin-${child.pid}.log`);
     const lines = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+    // The chat's own get_usage request after a turn (SA-83) is not an answer.
     return lines
-      .filter((m) => m.type !== 'user')
+      .filter((m) => m.type !== 'user' && m.request?.subtype !== 'get_usage')
       .map((m) => (m.type === 'control_request' ? m.request.subtype : `${m.response.request_id}:${m.response.response.behavior}:${m.response.response.message ?? ''}`));
   };
   try {

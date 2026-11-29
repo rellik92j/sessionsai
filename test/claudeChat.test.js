@@ -1543,3 +1543,67 @@ test('a mode Claude Code does not take falls back the way the picker follows any
   ping.spawns[0].child.say({ type: 'system', subtype: 'init', session_id: 's', permissionMode: 'dontAsk' });
   assert.ok(!ping.chat.live.pieces.some((p) => p.kind === 'notice'));
 });
+
+// ---------- the plan's usage limits (SA-83) ----------
+
+const rlFixture = readStream('rate-limits.jsonl');
+const usageRequests = (child) => child.controls().filter((c) => c.type === 'control_request' && c.request.subtype === 'get_usage');
+
+test('usage limits: a rate_limit_event reaches onLimits; each turn asks get_usage, at most every 30 s, and its reply does too', async () => {
+  const got = [];
+  const { chat, spawns } = makeChat({ onLimits: (l) => got.push(l) });
+  chat.send('first');
+  await tick();
+  const { child } = spawns[0];
+  // The event comes before the turn's result; a stray line and an empty event among it change nothing.
+  child.say(rlFixture[0], 'not json', rlFixture[3]);
+  assert.deepEqual(got.map((l) => l.windows.map((w) => [w.id, w.usedPct])), [[['five_hour', 42], ['seven_day', 7]]]);
+  assert.deepEqual(usageRequests(child), [], 'nothing asked during the turn');
+  child.say(result());
+  await tick();
+  const asked = usageRequests(child);
+  assert.equal(asked.length, 1, 'asked once the turn ended');
+  assert.equal(asked[0].request.skip_behaviors, true);
+  child.say(withRequestId(rlFixture[4], asked[0].request_id));
+  assert.deepEqual(got.at(-1).windows.map((w) => [w.id, w.usedPct]), [['five_hour', 61], ['seven_day', 9]]);
+  // A reply to a request it did not send, or one that says there are no limits, is not the chat's figure.
+  child.say(withRequestId(rlFixture[4], 'someone-else'), withRequestId(rlFixture[5], asked[0].request_id));
+  assert.equal(got.length, 2);
+  // The next turn, within 30 s: not asked again.
+  chat.send('second');
+  await tick();
+  child.say(result());
+  await tick();
+  assert.equal(usageRequests(child).length, 1, 'not asked again within USAGE_ASK_MS');
+  assert.equal(chat.status.busy, false);
+});
+
+test('usage limits: a refused get_usage changes nothing; a chat without onLimits never asks', async () => {
+  const got = [];
+  const a = makeChat({ onLimits: (l) => got.push(l) });
+  a.chat.send('hi');
+  await tick();
+  a.spawns[0].child.say(result());
+  await tick();
+  const [req] = usageRequests(a.spawns[0].child);
+  a.spawns[0].child.say(withRequestId(rlFixture[6], req.request_id));
+  assert.deepEqual(got, []);
+  assert.ok(!a.chat.live.pieces.some((p) => p.kind === 'notice'), 'no notice for a refused usage request');
+
+  const b = makeChat();
+  b.chat.send('hi');
+  await tick();
+  b.spawns[0].child.say(rlFixture[0], result());
+  await tick();
+  assert.deepEqual(usageRequests(b.spawns[0].child), []);
+});
+
+test('usage limits: an ended chat does not ask as its last turn finishes', async () => {
+  const { chat, spawns } = makeChat({ onLimits: () => undefined });
+  chat.send('hi');
+  await tick();
+  void chat.end();
+  spawns[0].child.say(result());
+  await tick();
+  assert.deepEqual(usageRequests(spawns[0].child), []);
+});

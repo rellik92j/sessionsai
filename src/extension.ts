@@ -26,6 +26,8 @@ const CLAUDE_CODE_EXTENSION = 'anthropic.claude-code';
 const LIVE_MS = 3 * 60 * 1000;
 /** How often Claude Code's registry of running sessions is re-read, to notice a process that has gone without a trace. */
 const LIVE_POLL_MS = 10_000;
+/** Where the plan usage limits a chat last read are kept (globalState), so every window and the next start show them. */
+const USAGE_LIMITS_KEY = 'usageLimits';
 
 function config() {
   return vscode.workspace.getConfiguration(CONFIG);
@@ -134,6 +136,10 @@ export function activate(context: vscode.ExtensionContext): void {
     rememberTarget: (s, target) => void context.globalState?.update(composerKey(s), target),
     terminalFor: openTerminal,
     live,
+    limits: {
+      load: () => context.globalState?.get(USAGE_LIMITS_KEY),
+      save: (limits) => void context.globalState?.update(USAGE_LIMITS_KEY, limits),
+    },
   });
   disposeChats = () => transcripts.dispose();
   const overview = new OverviewPanel(context.extensionUri, model);

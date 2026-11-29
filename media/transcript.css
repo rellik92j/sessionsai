@@ -226,6 +226,36 @@ body.hero-hidden .topbar { box-shadow: none; background: var(--vscode-editor-bac
 .stat.warn .stat-value { color: var(--vscode-charts-yellow, #cca700); }
 .stat.cache.warm .stat-value { color: var(--green); }
 
+/* The plan's usage limits: one line under the tiles, a short bar per window, coloured as the status line has it. */
+.limits {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 18px;
+  margin-top: 10px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.limits[hidden], .strip-limits[hidden] { display: none; }
+.limits-title { display: inline-flex; align-items: center; gap: 6px; }
+.limits-title .codicon { font-size: 13px; }
+.limit { display: inline-flex; align-items: center; gap: 6px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.limit-label { color: var(--vscode-foreground); }
+.limit .meter { width: 64px; margin: 0; }
+.limit.ok { --limit: var(--green); }
+.limit.mid { --limit: var(--vscode-charts-yellow, #cca700); }
+.limit.high { --limit: var(--vscode-charts-red, #f14c4c); }
+.limit .meter span { background: var(--limit); }
+.limit-pct { font-weight: 600; color: var(--limit); }
+.limits-age { font-size: 11.5px; }
+.limits.stale .limit { opacity: 0.6; }
+.strip-limits { display: inline-flex; align-items: center; gap: 5px; flex: none; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.strip-limits .codicon { font-size: 13px; }
+.strip-limits.ok { color: var(--green); }
+.strip-limits.mid { color: var(--vscode-charts-yellow, #cca700); }
+.strip-limits.high { color: var(--vscode-charts-red, #f14c4c); }
+.strip-limits.stale { opacity: 0.6; }
+
 .cost-breakdown { margin-top: 8px; font-size: 12px; color: var(--muted); }
 .cost-breakdown summary { cursor: pointer; width: fit-content; }
 .cost-breakdown table { margin-top: 6px; border-collapse: collapse; font-variant-numeric: tabular-nums; }

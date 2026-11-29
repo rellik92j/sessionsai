@@ -1,0 +1,95 @@
+// The plan's usage limits (src/usageLimits.ts): rate_limit_event and get_usage replies, from the fixture.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const path = require('path');
+const { limitsFromRateLimitEvent, limitsFromUsageReply, limitsView, mergeLimits, normalizeLimits, usageRequestLine, windowLabel } = require('../out/usageLimits');
+
+const lines = fs
+  .readFileSync(path.join(__dirname, 'fixtures', 'claude-stream', 'rate-limits.jsonl'), 'utf8')
+  .split('\n')
+  .filter(Boolean)
+  .map((l) => JSON.parse(l));
+const NOW = Date.parse('2026-11-28T12:00:00Z');
+
+test('a rate_limit_event gives each window: used % from the fraction, reset from Unix seconds, status', () => {
+  const l = limitsFromRateLimitEvent(lines[0], NOW);
+  assert.equal(l.at, NOW);
+  assert.deepEqual(l.windows, [
+    { id: 'five_hour', usedPct: 42, resetsAt: 1795000000 * 1000, status: 'allowed' },
+    { id: 'seven_day', usedPct: 7, resetsAt: 1795400000 * 1000, status: 'allowed' },
+  ]);
+});
+
+test('an event with no unifiedWindows gives the one window its top level names', () => {
+  const l = limitsFromRateLimitEvent(lines[1], NOW);
+  assert.deepEqual(l.windows, [{ id: 'five_hour', usedPct: 86, resetsAt: 1795000000 * 1000, status: 'allowed_warning' }]);
+});
+
+test('unknown windows, non-number figures, null windows and unknown fields are skipped, not a crash', () => {
+  const l = limitsFromRateLimitEvent(lines[2], NOW);
+  assert.deepEqual(
+    l.windows.map((w) => w.id),
+    ['seven_day_sonnet'],
+    'five_hour has no number, tangelo is a code name, seven_day is null',
+  );
+  assert.equal(l.windows[0].usedPct, 50);
+  assert.equal(limitsFromRateLimitEvent(lines[3], NOW), undefined, 'an event with no rate_limit_info');
+  for (const junk of [null, 1, 'x', {}, { rate_limit_info: [] }, { rate_limit_info: { unifiedWindows: { five_hour: { utilization: NaN } } } }]) {
+    assert.equal(limitsFromRateLimitEvent(junk, NOW), undefined, JSON.stringify(junk));
+  }
+});
+
+test('a get_usage reply gives the same windows: used % as sent, reset from the ISO date; code-named and null keys skipped', () => {
+  const l = limitsFromUsageReply(lines[4].response.response, NOW);
+  assert.deepEqual(l, {
+    at: NOW,
+    windows: [
+      { id: 'five_hour', usedPct: 61, resetsAt: Date.parse('2026-11-29T05:00:00Z') },
+      { id: 'seven_day', usedPct: 9, resetsAt: Date.parse('2026-11-30T18:00:00Z') },
+    ],
+  });
+  assert.equal(limitsFromUsageReply(lines[5].response.response, NOW), undefined, 'rate_limits_available: false');
+  assert.equal(limitsFromUsageReply(undefined, NOW), undefined);
+  assert.equal(limitsFromUsageReply({ rate_limits: { five_hour: { utilization: 250 } } }, NOW).windows[0].usedPct, 100, 'clamped to 100');
+});
+
+test('the request line asks for usage without the scan of local transcripts', () => {
+  assert.deepEqual(JSON.parse(usageRequestLine('usage-7')), { type: 'control_request', request_id: 'usage-7', request: { subtype: 'get_usage', skip_behaviors: true } });
+});
+
+test('merging: the newer figures win, windows the newer ones leave out are kept until their reset passes', () => {
+  const full = limitsFromUsageReply(lines[4].response.response, NOW);
+  const event = limitsFromRateLimitEvent(lines[2], NOW + 1000);
+  const merged = mergeLimits(full, event, NOW + 1000);
+  assert.equal(merged.at, NOW + 1000);
+  assert.deepEqual(
+    merged.windows.map((w) => [w.id, w.usedPct]),
+    [['five_hour', 61], ['seven_day', 9], ['seven_day_sonnet', 50]],
+    'shown in order: 5-hour, weekly, then the rest',
+  );
+  // An older read never replaces a newer one.
+  assert.equal(mergeLimits(merged, full, NOW + 2000), merged);
+  // After the 5-hour reset, the kept 5-hour figure no longer holds.
+  const later = Date.parse('2026-11-29T06:00:00Z');
+  const after = mergeLimits(full, { at: later, windows: [{ id: 'seven_day_sonnet', usedPct: 1 }] }, later);
+  assert.deepEqual(after.windows.map((w) => w.id), ['seven_day', 'seven_day_sonnet']);
+});
+
+test('stored figures are read back field by field; anything unusable is dropped', () => {
+  const good = limitsFromRateLimitEvent(lines[0], NOW);
+  assert.deepEqual(normalizeLimits(JSON.parse(JSON.stringify(good))), good);
+  assert.equal(normalizeLimits(undefined), undefined);
+  assert.equal(normalizeLimits({ at: 'yesterday', windows: [] }), undefined);
+  assert.equal(normalizeLimits({ at: NOW, windows: [{ id: 'tangelo', usedPct: 3 }, { id: 'five_hour' }] }), undefined);
+  assert.deepEqual(normalizeLimits({ at: NOW, windows: [{ id: 'five_hour', usedPct: 3, resetsAt: 'soon' }, 7] }), { at: NOW, windows: [{ id: 'five_hour', usedPct: 3, resetsAt: undefined, status: undefined }] });
+});
+
+test('the page gets each window with its label', () => {
+  assert.equal(windowLabel('five_hour'), '5-hour');
+  assert.equal(windowLabel('seven_day'), 'Weekly');
+  assert.equal(windowLabel('seven_day_opus'), 'Weekly Opus');
+  const v = limitsView(limitsFromRateLimitEvent(lines[0], NOW));
+  assert.deepEqual(v.windows.map((w) => w.label), ['5-hour', 'Weekly']);
+  assert.equal(limitsView(undefined), undefined);
+});
