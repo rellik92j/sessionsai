@@ -713,6 +713,53 @@ const SCENARIOS = [
     },
   },
   {
+    name: 'usage-limits',
+    prompt: 'E2E plan usage limits',
+    async run(ctx) {
+      /** The Plan usage line under the tiles, and the top bar's item, as the page shows them. */
+      const shown = async () =>
+        (await transcript(ctx)).evaluate(() => {
+          const box = document.getElementById('limits');
+          const strip = document.getElementById('strip-limits');
+          const win = (id) => {
+            const el = box?.querySelector(`.limit[data-window="${id}"]`);
+            return el && { pct: el.querySelector('.limit-pct')?.textContent, reset: el.querySelector('.limit-reset')?.textContent || '', level: el.className.replace('limit', '').trim(), bar: el.querySelector('.meter span')?.style.width };
+          };
+          return {
+            visible: !!box && !box.hidden,
+            five: win('five_hour'),
+            week: win('seven_day'),
+            age: box?.querySelector('.limits-age')?.textContent || '',
+            strip: strip && !strip.hidden ? { text: strip.textContent.trim(), level: strip.className } : undefined,
+          };
+        });
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, 'Show the usage limits.');
+      await waitEvent(ctx.s, ctx.id, 'rate-limit-event', undefined, 20_000);
+      // The first turn's event: 42% of the 5-hour window (green), 12% of the weekly one, each with its reset time.
+      await waitFor('the Plan usage line to show 42% of the 5-hour window', async () => (await shown(ctx)).five?.pct === '42%', 10_000);
+      let s = await shown(ctx);
+      assert(s.visible, 'the Plan usage line is hidden');
+      assert(s.five.level === 'ok' && s.five.bar === '42%', `the 5-hour window: ${JSON.stringify(s.five)}`);
+      assert(/^resets /.test(s.five.reset), `the 5-hour reset reads "${s.five.reset}"`);
+      assert(s.week?.pct === '12%' && /^resets /.test(s.week.reset), `the weekly window: ${JSON.stringify(s.week)}`);
+      assert(s.age === 'Read just now', `the age reads "${s.age}"`);
+      // The turn ended, so the chat asked Claude Code for the figures as well.
+      await waitEvent(ctx.s, ctx.id, 'usage-asked', undefined, 10_000);
+      await waitFor('the top bar to show 5h 42%', async () => (await shown(ctx)).strip?.text === '5h 42%', 15_000);
+      assert(/\bok\b/.test((await shown(ctx)).strip.level), 'the top bar item is not green at 42%');
+      // The next turn's event moves it to 86%: red, in both places.
+      await waitFor('the chat to be ready again', async () => /^Ready/.test(await chatState(ctx)), 20_000);
+      await send(await transcript(ctx), 'Show the usage limits again.');
+      await waitFor('the 5-hour window to go to 86%', async () => (await shown(ctx)).five?.pct === '86%', 20_000);
+      s = await shown(ctx);
+      assert(s.five.level === 'high', `at 86% the 5-hour window is "${s.five.level}", not red`);
+      await waitFor('the top bar to follow', async () => (await shown(ctx)).strip?.text === '5h 86%', 5_000);
+      assert(/\bhigh\b/.test((await shown(ctx)).strip.level), 'the top bar item is not red at 86%');
+    },
+  },
+  {
     name: 'end-chat-mid-reply',
     prompt: 'E2E end the chat mid-reply',
     async run(ctx) {

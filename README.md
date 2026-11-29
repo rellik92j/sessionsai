@@ -71,11 +71,13 @@ The top of each transcript shows the numbers Claude Code's status line shows whi
 | Stat | What it tells you |
 | --- | --- |
 | **Context** | How full the context window was at the last request. Once it's filling up, continuing in a new session gives Claude room again. |
-| **Prompt cache** | Whether the conversation is still cached, with a countdown, and whether it's a 1-hour or 5-minute cache. Resuming while it's warm reads the context at a fraction of the price. After it expires, the whole context is written to the cache again. |
+| **Prompt cache** | Whether the conversation is still cached, with a countdown, how long ago the last request was, and whether it's a 1-hour or 5-minute cache. Resuming while it's warm reads the context at a fraction of the price. After it expires, the whole context is written to the cache again. |
 | **Cost at API prices** | What the session's tokens cost at Claude API prices, subagents included. Expand **Cost breakdown** to see each token type. On a Pro or Max plan you aren't billed per token, so this shows what the session would cost through the API. |
 | **Tokens** | Tokens in and out, and how much of the input was read from the cache. |
 
-When you scroll down into the conversation, a one-line version of the stats stays in the bar at the top, along with the switch for showing tool calls. Click it to go back to the top.
+Under the stats, **Plan usage** shows how much of your plan's limits you've used, like the 5-hour limit in Claude Code's status line: the 5-hour window and the weekly one, each with a bar and when it resets. The bar is green under 50%, yellow under 80% and red from 80%. The figures belong to your account, not to one session, so every Claude Code transcript shows the same ones. They come from Claude Code while you chat in a transcript (**Chat here**) and update after each reply. Without a chat running, the transcript shows the last figures read, with how long ago that was, and a window is hidden once it has reset. Until you've chatted once, nothing is shown.
+
+When you scroll down into the conversation, a one-line version of the stats stays in the bar at the top, with the 5-hour figure and the switch for showing tool calls. Click it to go back to the top.
 
 ![Session cards with cost, context and prompt cache badges, under the source chips](docs/images/cards.png)
 
@@ -250,6 +252,7 @@ How the code is laid out:
 | `src/copilotChat.ts` | Chat here for Copilot CLI sessions: one `copilot --resume=<id> --output-format json` process per message, its JSON output, and the tool allowances each mode grants |
 | `src/insights.ts` | What a session did, for the transcript's Session details panel |
 | `src/subagentProgress.ts` | A subagent's tokens, tool calls and current step, read incrementally from its own log for the Session details rows |
+| `src/usageLimits.ts` | The plan's 5-hour and weekly usage limits, from Claude Code's `rate_limit_event` and `get_usage` reply |
 | `src/overview.ts`, `src/overviewPanel.ts`, `media/overview.*` | The overview tab: `overview.ts` builds the numbers, the panel picks the projects |
 | `src/handoff.ts` | The prompt that starts Continue in New Session |
 | `src/agents.ts` | The Claude Code agents a new session can start as, and the `claude` arguments that launch it |

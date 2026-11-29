@@ -141,7 +141,11 @@ Each user message plays a script, picked by a word in it:
 | Message contains | What happens |
 |---|---|
 | `permission` | A Bash call, then a `can_use_tool` control request. It waits for the answer: Allow logs a tool result and "The command ran…"; Deny logs the error result with the extension's deny message and "…carrying on without it." With `slowly` in the message as well, 12 more lines follow the answer, one every 450 ms, so a scenario can act while that reply runs. With `session` as well, the request offers Claude Code's suggestions (a `Bash(echo *)` rule and Accept edits), as Allow for this session needs. What Allow for this session grants holds for the rest of the process: a later `permission` turn runs without asking (`permission-skipped`), and the next `init` reports the new mode. A grant whose `destination` is not `session` is recorded as `settings-write`, which a scenario asserts never happens. With `remote answers` as well and Remote Control on, the remote side answers first: after 0.7 s the request is withdrawn with a `control_cancel_request` (`permission-cancelled`) and the tool runs. An answer sent to it afterwards is recorded as `answer-after-cancel`, which a scenario asserts never happens. |
+| `limits` | The slow reply below, then a `rate_limit_event` just before its `result` (`rate-limit-event`), in the shape section 11 of `claude-stream-json.md` describes: 42% of the 5-hour window in the first such turn, 86% in later ones, and 12% of the weekly window, resetting 3 hours and 4 days later. |
 | anything else | A slow reply: 12 lines, one every 450 ms, streamed as `text_delta`s. |
+
+A `get_usage` control request (`usage-asked`) is answered with the figures of the last `rate_limit_event`, as percentages
+with ISO reset times, or with `rate_limits_available: false` before there was one.
 
 With `lingering` in a message (either script), the process stays up for 2.5 s after its last turn has ended and its stdin has closed, before it exits. That holds open the gap where the reply is over but the process is still there. It must stay under the extension's 3 s grace, after which the extension kills the process.
 
@@ -230,6 +234,7 @@ the `copilot-` scenarios, which set `source: 'copilot-cli'`):
 | Name | What it checks |
 |---|---|
 | `stream` | Open a transcript from the sidebar, pick Chat here in the ⌄ menu, send; the reply streams into the pending part (part of it shows before the rest), then lands in the logged conversation and the chat bar says Ready. |
+| `usage-limits` | A Chat here turn whose stand-in sends a `rate_limit_event` (42% of the 5-hour window, 12% of the weekly one): the Plan usage line under the tiles shows both, the 5-hour one green with its bar at 42%, each with a "resets" time, and "Read just now". After the turn the chat asks the stand-in `get_usage`, and the top bar shows `5h 42%`. The next turn's event (86%) turns the 5-hour window and the top bar item red. |
 | `end-chat-mid-reply` | End chat during the reply: the bar says Claude is finishing, the reply is not interrupted and ends up whole in the log, then the process exits. |
 | `stop` | Stop during the reply: the stand-in gets an interrupt, the turn ends interrupted, the bar says "Last turn stopped", and the process stays up. |
 | `permission-allow` | A permission card shows with Allow and Deny and the bar waits for an answer; Allow reaches the stand-in as `allow` and the reply carries on. |
