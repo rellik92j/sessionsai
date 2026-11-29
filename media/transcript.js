@@ -429,7 +429,9 @@
         chatStatus = e.data;
         renderChat();
       } else if (e.data?.type === 'chatRestore' && e.data.text) {
-        // Messages that never reached Claude (Stop, or Claude Code would not start) come back to the box.
+        // Messages that never reached Claude (Stop, or Claude Code would not start) come back to the box. A refused
+        // `/rc` (ifEmpty) comes back only if nothing has been typed since; the chat says why it was refused.
+        if (e.data.ifEmpty && input.value.trim()) return;
         input.value = input.value.trim() ? `${e.data.text}\n\n${input.value}` : e.data.text;
         saveDraft();
         grow();

@@ -1576,6 +1576,19 @@ test('Chat here: refuses a second writer, shows start errors in the tab, and spa
     // The log was written moments ago, perhaps by another Claude Code: asked first, and refused when not confirmed.
     assert.equal(await chatSend('hello'), 'sendFailed');
     assert.match(warnings.pop(), /written \d+s ago.*fork its log/);
+    // `/rc` then: taken at once (the box empties) and shown as turning on while the question is up (SA-94). Not
+    // confirmed, it is off again, and `/rc` comes back only to an empty box, so nothing typed meanwhile is lost.
+    assert.equal(await chatSend('/rc'), 'sent');
+    assert.equal(posted('sendFailed').length, 0);
+    assert.match(warnings.pop(), /written \d+s ago.*fork its log/);
+    assert.deepEqual(warnings, []);
+    const sentAt = state.panelPosts.findIndex((m) => m.type === 'sent');
+    const turningOn = state.panelPosts.findIndex((m) => m.type === 'chatState' && m.remote?.state === 'starting');
+    assert.ok(turningOn >= 0 && turningOn < state.panelPosts.findIndex((m) => m.type === 'chatRestore'), 'shown as turning on before the answer');
+    assert.ok(sentAt >= 0 && sentAt < turningOn, 'the box emptied at once, before the question');
+    assert.equal(posted('chatState').at(-1).remote, undefined, 'off again once refused');
+    assert.deepEqual(posted('chatRestore').map((m) => [m.text, m.ifEmpty]), [['/rc', true]]);
+    assert.ok(!posted('chatLive').some((m) => /tab-notice/.test(m.html)), 'the question said why; no notice as well');
     const old = new Date(Date.now() - 60_000);
     fs.utimesSync(log, old, old);
 
@@ -1623,10 +1636,16 @@ test('Chat here: refuses a second writer, shows start errors in the tab, and spa
     assert.equal(state.terminals.length, 1);
     assert.equal(await chatSend('hello'), 'sendFailed');
     assert.match(warnings.pop(), /open in a terminal.*fork its log/);
-    // `/rc` there is refused the same way: the command stays in the box, and the chat says why.
+    // `/rc` there is refused the same way: the command stays in the box, and the chat says why. That notice is the one
+    // message: no toast says it as well (SA-94). The Remote Control button is refused the same way.
     assert.equal(await chatSend('/rc'), 'sendFailed');
-    assert.match(warnings.pop(), /open in a terminal/);
+    assert.deepEqual(warnings, [], 'no toast besides the tab notice');
     assert.match(posted('chatLive').at(-1).html, /tab-notice.*Remote Control needs a running chat here, and this session is open in a terminal/);
+    assert.ok(!posted('chatState').some((m) => m.remote), 'never shown as turning on');
+    state.panelPosts.length = 0;
+    await panel.onMessage({ command: 'chatRemote', on: true });
+    assert.deepEqual(warnings, [], 'no toast for the button either');
+    assert.match(posted('chatLive').at(-1).html, /tab-notice.*this session is open in a terminal/);
     // The next message takes the notice away.
     assert.equal(await chatSend('hello'), 'sendFailed');
     warnings.pop();
@@ -2791,6 +2810,94 @@ setInterval(() => {}, 1000);
     await new Promise((r) => setTimeout(r, 200));
     assert.equal(spawned.length, 4, 'no new chat for a closed tab');
     assert.ok(spawned.every((x) => !stdinOf(x).includes('never sent')));
+
+    // 5. `/rc` while an ended chat finishes, with nothing waiting (SA-94): taken at once, so the box empties and the
+    //    bar shows Remote Control turning on. Nothing empties the box again or gives anything back to it, so text typed
+    //    after `/rc` stays. Once the old process has exited a new chat starts, with no turn, and is asked for it.
+    await state.commands['claudeSessions.openTranscript'](session);
+    panel = state.panels.at(-1);
+    await (await chatSend('slow six')).handled;
+    await waitFor(() => spawned.length === 5 && stdinOf(spawned[4]).includes('slow six'), 'a new chat to get "slow six"');
+    const sixth = spawned[4];
+    const { ending: ending6 } = await endChat();
+    state.panelPosts.length = 0;
+    const rcSent = panel.onMessage({ command: 'chatSend', text: '/rc' });
+    await waitFor(() => posted('sent').length, '/rc to be taken');
+    assert.equal(posted('sendFailed').length, 0);
+    assert.equal(lastState().remote?.state, 'starting', 'shown as turning on at once');
+    assert.equal(lastState().finishing, true, 'while the ended chat still finishes');
+    assert.equal(lastState().waiting, 0, '/rc is not a waiting message');
+    // Asked again meanwhile: the first request carries on.
+    state.panelPosts.length = 0;
+    await panel.onMessage({ command: 'chatSend', text: '/rc' });
+    assert.deepEqual(posted('sent').length, 1);
+    assert.ok(alive(sixth) && !stdinOf(sixth).includes('remote_control'), 'nothing asked the ended chat');
+    assert.equal(spawned.length, 5, 'no new process while the old one is up');
+    state.panelPosts.length = 0;
+    fs.writeFileSync(release, '');
+    await Promise.all([ending6, rcSent]);
+    await waitFor(() => spawned.length === 6 && stdinOf(spawned[5]).includes('"remote_control"'), 'the new chat to be asked for Remote Control');
+    assert.ok(!alive(sixth), 'the ended chat had exited first');
+    assert.equal(stdinOf(spawned[5]).match(/"remote_control"/g).length, 1, 'asked once');
+    assert.ok(!stdinOf(spawned[5]).includes('"type":"user"'), 'no turn for /rc');
+    assert.equal(lastState().remote?.state, 'starting', 'turning on in the new chat');
+    assert.deepEqual(posted('sent'), [], 'the box was not emptied again');
+    assert.deepEqual(posted('sendFailed'), []);
+    assert.deepEqual(posted('chatRestore'), [], 'nothing came back to the box');
+
+    // 6. `/rc` while an ended chat finishes, then the session let go of elsewhere (Open in Claude Code, Wait for the
+    //    Reply): the pending start would take the session straight back as a second writer, so it is dropped, `/rc`
+    //    comes back to an empty box, and no new chat starts once the old process has exited.
+    await panel.onMessage({ command: 'chatSend', text: '/rc off' });
+    assert.equal(lastState().remote, undefined, 'Remote Control off again');
+    await (await chatSend('slow seven')).handled;
+    await waitFor(() => stdinOf(spawned[5]).includes('slow seven'), 'the sixth chat to get "slow seven"');
+    const seventh = spawned[5];
+    const { ending: ending7 } = await endChat();
+    const asked7 = stdinOf(seventh).match(/"remote_control"/g).length;
+    state.panelPosts.length = 0;
+    const rc7 = panel.onMessage({ command: 'chatSend', text: '/rc' });
+    await waitFor(() => posted('sent').length, '/rc to be taken');
+    assert.equal(lastState().remote?.state, 'starting');
+    answer = 'Wait for the Reply';
+    const resumed = state.commands['claudeSessions.openInClaudeCode'](session);
+    await waitFor(() => warnings.length, 'Open in Claude Code to ask about the reply');
+    answer = undefined;
+    assert.match(warnings.pop(), /Claude is still replying in the chat/);
+    fs.writeFileSync(release, '');
+    assert.equal(await resumed, true);
+    await Promise.all([ending7, rc7]);
+    assert.ok(!alive(seventh));
+    assert.equal(opened.length, 2);
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(spawned.length, 6, 'no new chat: the session went to Claude Code, and a chat here would be a second writer');
+    assert.equal(stdinOf(seventh).match(/"remote_control"/g).length, asked7, 'nothing asked the ended chat');
+    assert.deepEqual(posted('chatRestore').map((m) => [m.text, m.ifEmpty]), [['/rc', true]], '/rc back, only to an empty box');
+    assert.equal(lastState().remote, undefined, 'no longer shown as turning on');
+
+    // 7. `/rc` while an ended chat finishes, then a message: it waits, and the chat it starts once the old process has
+    //    exited takes Remote Control too. Nothing comes back to the box and no notice says it was refused.
+    await (await chatSend('slow eight')).handled;
+    await waitFor(() => spawned.length === 7 && stdinOf(spawned[6]).includes('slow eight'), 'a new chat to get "slow eight"');
+    const eighth = spawned[6];
+    const { ending: ending8 } = await endChat();
+    state.panelPosts.length = 0;
+    const rc8 = panel.onMessage({ command: 'chatSend', text: '/rc' });
+    await waitFor(() => posted('sent').length, '/rc to be taken');
+    const f = await chatSend('after the rc');
+    assert.equal(lastState().waiting, 1);
+    assert.equal(lastState().remote?.state, 'starting', 'still shown as turning on while the message waits');
+    state.panelPosts.length = 0;
+    fs.writeFileSync(release, '');
+    await Promise.all([ending8, rc8, f.handled]);
+    await waitFor(() => spawned.length === 8 && stdinOf(spawned[7]).includes('"remote_control"'), 'the new chat to be asked for Remote Control');
+    assert.ok(!alive(eighth), 'the ended chat had exited first');
+    assert.ok(stdinOf(spawned[7]).includes('after the rc'), 'the message went to the new chat');
+    assert.equal(stdinOf(spawned[7]).match(/"remote_control"/g).length, 1, 'asked once');
+    assert.ok(!stdinOf(eighth).includes('remote_control'), 'nothing asked the ended chat');
+    assert.deepEqual(posted('chatRestore'), [], 'nothing came back to the box');
+    assert.doesNotMatch(lastLive(), /tab-notice/, 'no notice that it was refused');
+    assert.equal(lastState().remote?.state, 'starting', 'turning on in the new chat');
 
     await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
     assert.ok(spawned.every((x) => !alive(x)));

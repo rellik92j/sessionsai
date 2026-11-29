@@ -276,8 +276,12 @@ export function renderLive(
   return out.join('');
 }
 
-/** The chat bar's state, as the page gets it. `waiting`: messages held until an ended chat has exited. */
-export function chatStateMessage(status: ChatStatus | undefined, mode: string, waiting = 0) {
+/**
+ * The chat bar's state, as the page gets it. `waiting`: messages held until an ended chat has exited.
+ * `remoteStarting`: Remote Control was asked for before a chat process was up (an ended one still finishing, or the
+ * checks before a start), so it shows as turning on until that process has it.
+ */
+export function chatStateMessage(status: ChatStatus | undefined, mode: string, waiting = 0, remoteStarting = false) {
   const t = status?.lastTurn;
   const last = t
     ? t.interrupted
@@ -297,6 +301,11 @@ export function chatStateMessage(status: ChatStatus | undefined, mode: string, w
     mode: status?.mode ?? mode,
     last,
     // Remote Control (Claude Code only): off, turning on, or on with the link to show.
-    remote: status?.remote && status.remote.state !== 'off' ? { state: status.remote.state, url: status.remote.url, bridge: status.remote.bridge } : undefined,
+    remote:
+      status?.remote && status.remote.state !== 'off'
+        ? { state: status.remote.state, url: status.remote.url, bridge: status.remote.bridge }
+        : remoteStarting
+          ? { state: 'starting' as const, url: undefined, bridge: undefined }
+          : undefined,
   };
 }
