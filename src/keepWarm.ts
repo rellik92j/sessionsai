@@ -294,6 +294,8 @@ interface Entry extends KeptWarm {
   context?: number;
   /** The first refresh goes now rather than at the schedule's time (StartOptions.pingNow). */
   pingNow?: boolean;
+  /** Waiting on another window's live claim, looking again every SETTLE_MS (waitOnClaim), so the wait is logged once. */
+  waitingOnClaim?: boolean;
 }
 
 export interface StartOptions {
@@ -580,7 +582,12 @@ export class KeepWarm {
         this.deps.log(`keep-warm ${e.sessionId}: skipped a refresh: another window claimed it first`);
         this.changed(e);
         if (e.active) {
-          this.schedule(e, now + this.retryJitter());
+          // Back after the jitter, or sooner if that would be too late to step in should the other window's ping fail
+          // (tick() then waits on its claim).
+          const back = now + this.retryJitter();
+          const s = this.deps.state(e.sessionId);
+          const expiry = s && cacheExpiry(s.lastRequest, e.lastPing, e.ttlMs);
+          this.schedule(e, expiry !== undefined && back >= expiry - MIN_LEFT_MS - COORD_MS ? now + SETTLE_MS : back);
         }
         return false;
       }
@@ -592,6 +599,28 @@ export class KeepWarm {
         await this.putClaim(e.sessionId, at);
       }
     }
+  }
+
+  private skip(e: Entry, now: number, why: string): void {
+    e.lastSkip = { at: now, why };
+    this.deps.log(`keep-warm ${e.sessionId}: skipped a refresh: ${why}`);
+    this.changed(e);
+  }
+
+  /**
+   * Another window's claim is live and this window cannot wait RETRY_MS for it: it looks again every SETTLE_MS until
+   * the claim resolves. A ping record moves the expiry on and the schedule carries on from it; a claim gone with no
+   * ping leaves this window to refresh the cache if there is still time, or to stop as expired if not (tick()).
+   * Logged once per claim waited on.
+   */
+  private waitOnClaim(e: Entry, now: number, why: string): void {
+    if (!e.waitingOnClaim) {
+      e.waitingOnClaim = true;
+      e.lastSkip = { at: now, why: 'another window is refreshing it' };
+      this.deps.log(`keep-warm ${e.sessionId}: waiting on another window's refresh: ${why}`);
+      this.changed(e);
+    }
+    this.schedule(e, now + SETTLE_MS);
   }
 
   /** RETRY_MS plus up to RETRY_JITTER_MS, at random: how long a window that gave way to another waits. */
@@ -647,10 +676,20 @@ export class KeepWarm {
     if (e.until !== undefined && now >= e.until) {
       return this.halt(e, 'duration');
     }
-    // The claim takes COORD_MS before the ping starts, so count it here.
-    if (now >= expiry - MIN_LEFT_MS - COORD_MS) {
+    // Another window's claim that has not gone stale: its ping may be running now.
+    const othersClaim = Object.keys(other?.claims ?? {}).some((w) => w !== this.deps.windowId);
+    if (!othersClaim) {
+      e.waitingOnClaim = false;
+    }
+    // The last moment this window could start a refresh: the claim takes COORD_MS before the ping starts.
+    const lastStart = expiry - MIN_LEFT_MS - COORD_MS;
+    if (now >= lastStart) {
       if (late) {
         return this.halt(e, 'slept');
+      }
+      if (othersClaim) {
+        // Too late for this window, but the other window's ping, once its record lands, moves the expiry on.
+        return this.waitOnClaim(e, now, 'the cache has too little time left for this window to refresh it');
       }
       const why = e.lastSkip && now - e.lastSkip.at < e.ttlMs ? ` The refresh was skipped because ${e.lastSkip.why}.` : '';
       return this.halt(e, 'expired', `The cache expired before it could be refreshed, so keep-warm stopped.${why}`);
@@ -663,15 +702,22 @@ export class KeepWarm {
       return;
     }
     // Due (or a retry): skip while something else writes the session; its turn refreshes the cache by itself.
-    const busy =
-      this.writer(s, now) ?? (Object.keys(other?.claims ?? {}).some((w) => w !== this.deps.windowId) ? 'another window is refreshing it' : undefined);
-    if (busy) {
-      e.lastSkip = { at: now, why: busy };
-      this.deps.log(`keep-warm ${sessionId}: skipped a refresh: ${busy}`);
-      this.changed(e);
-      // Jitter when it is another window's claim, so two windows waiting on each other do not stay in step.
-      this.schedule(e, now + (this.writer(s, now) ? RETRY_MS : this.retryJitter()));
+    const writer = this.writer(s, now);
+    if (writer) {
+      this.skip(e, now, writer);
+      this.schedule(e, now + RETRY_MS);
       return;
+    }
+    if (othersClaim) {
+      // Jitter, so two windows waiting on each other do not stay in step.
+      const back = now + this.retryJitter();
+      if (back < lastStart) {
+        this.skip(e, now, 'another window is refreshing it');
+        this.schedule(e, back);
+        return;
+      }
+      // Coming back after the jitter would be too late to refresh the cache if the other window's ping fails.
+      return this.waitOnClaim(e, now, 'it will refresh the cache itself if that one fails');
     }
     const cost = e.pings.filter((p) => p.ok && p.cost !== undefined).pop()?.cost;
     const estimate =

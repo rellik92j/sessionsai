@@ -189,8 +189,9 @@ then grew by 11 lines with the real turn.
   claim below: claude.exe's start-up (MCP servers, Windows) could take its request past the expiry, and a late ping
   pays the full write. The 5-minute margin is 2 minutes for this reason (user, in chat, 2026-11-28): a ping due at
   3:00 starts at 3:04, and if it fails or is skipped, the retry 30 seconds later still starts before 3:56, the last
-  moment that leaves a minute. A second skip in a row on that TTL stops as expired. SA-72's run measures the real
-  spawn-to-request time.
+  moment that leaves a minute. A second skip in a row on that TTL, for another writer, stops as expired; one for
+  another window's refresh waits for that refresh instead (see Two VS Code windows below). SA-72's run measures the
+  real spawn-to-request time.
 - **Schedule from the wall clock.** Each tick computes the next ping from `max(last logged request, last ping)` and
   `Date.now()`, rather than counting `setTimeout`s, so drift does not add up and a real turn in a terminal (which
   refreshes the cache by itself) pushes the next ping back.
@@ -271,9 +272,19 @@ then grew by 11 lines with the real turn.
 
   Tested against a fake `globalState` whose writes reach the other window late, in two models (each window gets the
   other's write as written, or every window gets the last write to land): up to 1 second late, exactly one ping per
-  refresh (bar one exact tie, a write landing in the very millisecond of the other window's read); 1.25 to 4.5
-  seconds late, sometimes two, never none, and the cache never expires. VS Code's real
-  cross-window latency has not been measured.
+  refresh (bar one exact tie, a write landing in the very millisecond of the other window's read). Later than that,
+  never none and the cache never expires, but often two. With the last write winning, 1.25 to 1.75 seconds late
+  gives two pings at 4 to 12 percent of refreshes, and 2 seconds or later gives two at most of them: 67 to 83
+  percent, at 2 to 4.5 seconds. With each window getting the other's write as written, it stays at one up to
+  4 seconds late, and gives two at 70 percent at 4.5 seconds. (Measured over 41 offsets between the windows' due
+  times, 0 to 4 seconds, three refreshes each, on both TTLs.) VS Code's real cross-window latency has not been
+  measured.
+
+  A window that gave way to another window's claim does not stop as expired while that claim is live (2 minutes
+  and 4 seconds from its claim time, the longest a ping can run): the other window's ping, once its record lands,
+  moves the expiry on. Near the end, where coming back after 30 seconds would be too late to refresh the cache
+  itself, it looks every 2 seconds instead. If the claim then goes with no ping (that ping failed, or its window
+  closed) and there is still time, it refreshes the cache itself; if there is not, it stops as expired.
 
 ## 7. Conflicts with other writers
 
