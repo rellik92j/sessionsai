@@ -95,6 +95,15 @@ const s = makeSandbox(sandboxSessions);
 for (const p of chosenAreas.filter((p) => chosen.some((sc) => sc.area === p.area.name))) await p.area.seed?.(s);
 console.log(`Sandbox: ${s.dir}`);
 
+/** A failed scenario's events: its own session's, plus any session it names in `dumpIds` (one it works on but did not create). */
+function dumpEvents(s, sc) {
+  const seen = new Set();
+  return [sc.id, ...(sc.dumpIds ?? [])]
+    .flatMap((id) => events(s, id))
+    .filter((e) => !seen.has(e.i) && seen.add(e.i))
+    .sort((a, b) => a.i - b.i);
+}
+
 let app;
 let page;
 const results = [];
@@ -118,7 +127,7 @@ try {
     } catch (err) {
       const shot = path.join(OUT, `${sc.name}.png`);
       await page.screenshot({ path: shot }).catch(() => undefined);
-      writeFileSync(path.join(OUT, `${sc.name}.events.json`), JSON.stringify(events(s, sc.id), null, 2));
+      writeFileSync(path.join(OUT, `${sc.name}.events.json`), JSON.stringify(dumpEvents(s, sc), null, 2));
       results.push({ area: sc.area, name: sc.name, ok: false, error: err.message });
       console.log(`FAIL ${sc.area}/${sc.name}: ${err.message}\n     screenshot: ${shot}`);
       // Close whatever the failure left open (a menu, a dialog) so the next scenario starts clean.

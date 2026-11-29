@@ -438,6 +438,8 @@ const LIVE_SCENARIOS = [
 // ---------- Chat here with a GitHub Copilot CLI session (stand-in-copilot.mjs) ----------
 
 const COPILOT = 'copilot-cli';
+const SHELL_ID = 'e2e00000-shell&echo-e2e-injected';
+const SHELL_PROMPT = 'E2E Copilot session id with a shell character';
 /** True once no process has the pid any more: Stop kills a Copilot turn, so its stand-in records no exit. */
 const pidGone = (pid) => {
   try {
@@ -629,6 +631,10 @@ const COPILOT_SCENARIOS = [
     name: 'copilot-shell-id-refused',
     source: COPILOT,
     prompt: 'E2E Copilot shell id (unused: the scenario works on the seeded session)',
+    // The failure dump keeps this session's events too, since the scenario works on it and not on its own prompt's. The
+    // second id is the part before the `&`: a shell that ran the command line cuts the id there, and that is what the
+    // terminal stub records.
+    dumpIds: [SHELL_ID, SHELL_ID.split('&')[0]],
     async run(ctx) {
       // The seeded session whose folder name, and so its id, has a `&`.
       const bad = { ...ctx, id: SHELL_ID, title: SHELL_PROMPT };
@@ -671,10 +677,9 @@ const COPILOT_SCENARIOS = [
 
 /**
  * A Copilot CLI session whose folder name has a `&`, which Windows allows. Its id is that name, and cmd.exe would run
- * what follows the `&` if the id reached a command line. Run by the runner before VS Code starts.
+ * what follows the `&` if the id reached a command line. Run by the runner before VS Code starts. (SHELL_ID is
+ * declared with COPILOT, above the scenarios.)
  */
-const SHELL_ID = 'e2e00000-shell&echo-e2e-injected';
-const SHELL_PROMPT = 'E2E Copilot session id with a shell character';
 function seed(s) {
   const dir = path.join(s.copilot, 'session-state', SHELL_ID);
   mkdirSync(dir, { recursive: true });
