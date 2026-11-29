@@ -129,7 +129,8 @@ treats a turn it asked to interrupt, or one whose `terminal_reason` starts with 
 failed. After an error result, closing stdin makes the process exit with code 1.
 
 Other events seen and safe to ignore for a chat view: `system`/`status` (`"status":"requesting"`),
-`rate_limit_event`, `system`/`thinking_tokens`. Anything unknown should be skipped.
+`system`/`thinking_tokens`. Anything unknown should be skipped. `rate_limit_event` carries the plan's usage limits
+(section 11).
 
 ## 3. Resuming keeps the session id and the file
 
@@ -472,3 +473,82 @@ These need the remote side, which means opening the link, and that was out of sc
 4. **Restarts drop it.** Re-send on the next process if the user had it on, or show it as off.
 5. **Handle `control_cancel_request`** by closing the matching permission card.
 6. **Skip `system`/`post_turn_summary`** and the `bridge-session` log record, like any other unknown type.
+
+## 11. Plan usage limits: `rate_limit_event` and the `get_usage` control request
+
+Finding for SA-83, tested on 2026-11-28 against the same `2.1.332`, in a fresh throwaway folder and session, `haiku`,
+`--setting-sources project`. Every id, time and figure below is a placeholder.
+
+The terminal's status line gets its 5-hour figure from the statusLine payload's `rate_limits.five_hour.used_percentage`.
+A stream-json process never receives that payload, but it has two sources of the same figures.
+
+### `rate_limit_event`
+
+```json
+{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1790000000,"rateLimitType":"five_hour","overageStatus":"rejected","overageDisabledReason":"out_of_credits","isUsingOverage":false,"unifiedWindows":{"five_hour":{"utilization":0.12,"resetsAt":1790000000,"status":"allowed"},"seven_day":{"utilization":0.34,"resetsAt":1790500000,"status":"allowed"}}},"uuid":"<uuid>","session_id":"<session-id>"}
+```
+
+- **Windows:** `unifiedWindows` holds one entry per window: `five_hour` and `seven_day` here. Each has `utilization`
+  (**a fraction, 0 to 1**), `resetsAt` (**Unix seconds**) and `status` (`allowed`; the CLI's schema also has
+  `allowed_warning` and `rejected`).
+- The top level repeats the window that binds now (`rateLimitType`, `resetsAt`, `status`), and the CLI's schema allows
+  a top-level `utilization` too. An older or slimmer event with no `unifiedWindows` can be read from those alone.
+- `overageStatus`, `overageDisabledReason` and `isUsingOverage` are about paid extra usage beyond the plan.
+- **It is not sent every turn.** The CLI's schema describes it as "emitted when rate limit info changes". In a
+  two-turn run it came once, in the first turn, just before its `result`; the second turn's figures had not changed
+  and it sent none. So a chat cannot tell from the stream alone that a figure is still current.
+
+### `get_usage`: the same figures on request
+
+The `init` event lists a capability `get_usage_detached_v1`, and the CLI takes a control request for its `/usage`
+data. It works **with no user turn and no `--resume`**: in a process started with no session, this was answered in
+under a second, no session log was written, and closing stdin then let the process exit with code 0.
+
+```json
+{"type":"control_request","request_id":"usage-1","request":{"subtype":"get_usage","skip_behaviors":true}}
+```
+
+```json
+{"type":"control_response","response":{"subtype":"success","request_id":"usage-1","response":{"session":{"total_cost_usd":0,"…":"…"},"subscription_type":"<plan>","rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":12,"resets_at":"2026-09-21T14:13:20.000000+00:00","limit_dollars":null,"…":"…"},"seven_day":{"utilization":34,"resets_at":"2026-09-27T09:06:40.000000+00:00","…":"…"},"seven_day_opus":null,"seven_day_sonnet":null,"…":"…","limits":[{"kind":"session","group":"session","percent":12,"severity":"normal","resets_at":"…","is_active":true},{"kind":"weekly_all","group":"weekly","percent":34,"…":"…"}],"model_scoped":[{"display_name":"<model>","utilization":0,"resets_at":"…"}],"extra_usage":{"…":"…"}},"behaviors":null}}}
+```
+
+- Here **`utilization` is a percentage, 0 to 100**, and `resets_at` is an ISO date. That differs from the event.
+- `rate_limits` has many more keys than the two windows, most of them `null` and named with internal code names.
+  `seven_day_opus` and `seven_day_sonnet` are the per-model weekly windows some plans have. `limits[]` is the same data
+  as `/usage` draws it.
+- `skip_behaviors: true` skips a scan of every local transcript from the last seven days, which the reply's
+  `behaviors` section needs and a usage meter does not.
+- `rate_limits_available: false` (an API-key login, for one) means there is nothing to show.
+
+### Outside a running chat
+
+The session log has none of this: no record in it carries `rate_limit_info`, `utilization` or a reset time, and
+nothing under `~/.claude` was found that keeps the figures. So a transcript with no chat running can only show the
+last figure the extension saw, with its age, or start a short-lived `claude -p --input-format stream-json` process just
+to send `get_usage` (see above). The extension does the first. The second would start a CLI process each time it
+checks, so it is left for a later item.
+
+### What the transcript view already shows of the status line
+
+| Status-line item | Transcript view |
+|---|---|
+| Working folder | The folder chip |
+| Model | The model chip and the top bar, from the assistant records' `message.model` |
+| Effort | Shown after the model. Assistant records carry `effort` (and `perTurnEffort`), and the `api-request` record has `params.output_config.effort` |
+| Cache timer: time left on the cache | The Prompt cache tile and the top bar count down from the last request's time and its cache TTL |
+| Cache timer: time since the last message | **Missing.** Added to the Prompt cache tile as "last request Nm ago" |
+| Context bar and % | The Context tile (bar and %) and the top bar |
+| Tokens in and out | The Tokens tile and the top bar, input counted as input + cache writes + cache reads |
+| 5-hour limit bar and % | **Missing.** Added, with the weekly window, from the two sources above |
+
+### What the chat does with this (SA-83)
+
+1. Reads every `rate_limit_event` in a Chat here process as the newest figures.
+2. After a turn's `result`, sends `get_usage` (`skip_behaviors: true`) when it last asked more than 30 seconds ago, so
+   each turn confirms the figures even when no event came. A failed or `rate_limits_available: false` reply is ignored.
+3. Keeps the newest figures for the whole window and across restarts, with the time they were read, and shows them in
+   every Claude Code transcript: the 5-hour and weekly used % with a bar, coloured green under 50%, yellow under 80%
+   and red from 80% up, and when each resets. A window whose reset time has passed is hidden, since its figure no
+   longer holds. Figures not read in the last minute say how old they are.
+4. Reads only the windows it knows (`five_hour`, `seven_day`, and `seven_day_<model>`), so the code-named keys are
+   skipped, and treats a value that is not a number as missing.

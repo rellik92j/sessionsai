@@ -628,7 +628,10 @@
     if (cacheTile) {
       cacheTile.classList.toggle('warm', warm);
       cacheTile.querySelector('[data-cache-value]').textContent = warm ? `${duration(left)} left` : 'Expired';
-      cacheTile.querySelector('[data-cache-sub]').textContent = warm ? 'Warm' : `${duration(-left)} ago`;
+      // As the terminal's status line has it: how long since the last request, beside the time left.
+      const since = Date.now() - Number(cacheTile.dataset.last);
+      const last = Number.isFinite(since) && since >= 0 ? ` · last request ${since < 60_000 ? 'just now' : `${duration(since)} ago`}` : '';
+      cacheTile.querySelector('[data-cache-sub]').textContent = warm ? `Warm${last}` : `${duration(-left)} ago`;
     }
     if (cacheShort) {
       cacheShort.classList.toggle('warm', warm);
@@ -636,7 +639,87 @@
     }
   }
   updateCache();
-  setInterval(updateCache, 30_000);
+
+  // ---------- plan usage limits ----------
+
+  // The 5-hour and weekly windows a chat last read (docs/dev/claude-stream-json.md section 11). They belong to the
+  // account, not the session, so they come in their own message, and the page works out their age and reset times.
+  const limitsBox = document.getElementById('limits');
+  let limits = null;
+  try {
+    limits = JSON.parse(limitsBox?.dataset.limits || 'null');
+  } catch {
+    // Malformed attribute: none shown until a chat reads them.
+  }
+  /** Read this recently, the figures count as current and no age is shown. */
+  const LIMITS_FRESH_MS = 60_000;
+  /** Older than this, they are dimmed. */
+  const LIMITS_STALE_MS = 30 * 60_000;
+  const STRIP_LABELS = { five_hour: '5h', seven_day: 'wk' };
+  const escText = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+  // As the terminal's status line colours it: green under 50%, yellow under 80%, red from there. Chosen from the
+  // rounded % the label shows, so 49.6 reads "50%" in yellow, not green.
+  const limitLevel = (pct) => {
+    const shown = Math.round(pct);
+    return shown >= 80 ? 'high' : shown >= 50 ? 'mid' : 'ok';
+  };
+
+  /** "resets 3:20 PM" today, "resets Mon 6:00 PM" within the week, "resets Dec 4" after that. */
+  function resetText(at) {
+    const d = new Date(at);
+    const now = new Date();
+    const time = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    if (d.toDateString() === now.toDateString()) return `resets ${time}`;
+    if (at - now.getTime() < 6 * 86_400_000) return `resets ${d.toLocaleDateString([], { weekday: 'short' })} ${time}`;
+    return `resets ${d.toLocaleDateString([], { month: 'short', day: 'numeric' })}`;
+  }
+
+  function renderLimits() {
+    if (!limitsBox) return;
+    const strip = document.getElementById('strip-limits');
+    const now = Date.now();
+    // A window whose reset has passed no longer holds the figure it had.
+    const windows = (Array.isArray(limits?.windows) ? limits.windows : []).filter(
+      (w) => typeof w?.usedPct === 'number' && !(typeof w.resetsAt === 'number' && w.resetsAt <= now),
+    );
+    limitsBox.hidden = !windows.length;
+    if (strip) strip.hidden = !windows.length;
+    if (!windows.length) return;
+    const age = now - Number(limits.at);
+    const fresh = !(age >= LIMITS_FRESH_MS);
+    limitsBox.classList.toggle('stale', age >= LIMITS_STALE_MS);
+    const pct = (w) => Math.round(w.usedPct);
+    const rows = windows.map((w) => {
+      const reset = typeof w.resetsAt === 'number' ? resetText(w.resetsAt) : '';
+      const title = `${w.label} limit: ${pct(w)}% used${typeof w.resetsAt === 'number' ? `, resets ${new Date(w.resetsAt).toLocaleString()}` : ''}${w.status === 'rejected' ? '. Limit reached.' : ''}`;
+      return `<span class="limit ${limitLevel(w.usedPct)}" data-window="${escText(w.id)}" title="${escText(title)}">
+        <span class="limit-label">${escText(w.label)}</span>
+        <span class="meter"><span data-fill="${Math.min(1, w.usedPct / 100).toFixed(4)}"></span></span>
+        <span class="limit-pct">${pct(w)}%</span>${reset ? `<span class="limit-reset">${escText(reset)}</span>` : ''}
+      </span>`;
+    });
+    const read = fresh ? 'Read just now' : `Read ${duration(age)} ago`;
+    limitsBox.innerHTML = `<span class="limits-title"><i class="codicon codicon-dashboard"></i>Plan usage</span>${rows.join('')}<span class="limits-age" title="When a chat in this window last read them">${read}</span>`;
+    applyFills(limitsBox);
+    if (strip) {
+      const first = windows[0];
+      strip.className = `strip-limits ${limitLevel(first.usedPct)}${limitsBox.classList.contains('stale') ? ' stale' : ''}`;
+      strip.title = `${first.label} limit: ${pct(first)}% used${fresh ? '' : `, read ${duration(age)} ago`}`;
+      strip.innerHTML = `<i class="codicon codicon-dashboard"></i>${escText(STRIP_LABELS[first.id] ?? first.label)} ${pct(first)}%`;
+    }
+  }
+  renderLimits();
+  window.addEventListener('message', (e) => {
+    if (e.data?.type === 'limits') {
+      limits = e.data.limits ?? null;
+      renderLimits();
+    }
+  });
+
+  setInterval(() => {
+    updateCache();
+    renderLimits();
+  }, 30_000);
 
   // The compact stats appear in the top bar once the title and stats tiles have scrolled away.
   const hero = document.querySelector('.hero');

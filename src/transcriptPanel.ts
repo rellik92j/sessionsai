@@ -31,6 +31,7 @@ import { parseTranscriptAndTasks } from './transcripts';
 import { diffBlocks, logSignature } from './transcriptUpdate';
 import { canResumeIn, ContinueTarget, isClaude, NO_FOLDER, sessionKey, SessionSource, SourceInfo, SOURCES, sourceOf } from './sources';
 import { UsageSummary } from './usage';
+import { LimitsView, limitsView, mergeLimits, normalizeLimits, UsageLimits } from './usageLimits';
 
 type ToolPart = Extract<TranscriptPart, { kind: 'tool_use' }>;
 
@@ -152,6 +153,8 @@ export interface ChatHooks {
   terminalFor?: (session: SessionInfo) => vscode.Terminal | undefined;
   /** Claude Code's processes with a session open, from its registry of live sessions. */
   live?: LiveSessions;
+  /** Where the plan's usage limits last read are kept, so another window and the next start show them too. */
+  limits?: { load(): unknown; save(limits: UsageLimits): void };
 }
 
 let chatLog: vscode.OutputChannel | undefined;
@@ -198,6 +201,8 @@ export class TranscriptPanels {
   /** A write of `zoom` to the setting, waiting for the wheel to stop. */
   private zoomTimer: NodeJS.Timeout | undefined;
   private zoomWriting = false;
+  /** The plan's usage limits as last read by any chat in this window. */
+  private usageLimits?: UsageLimits;
 
   constructor(
     private readonly extensionUri: vscode.Uri,
@@ -307,6 +312,35 @@ export class TranscriptPanels {
         this.postLive(tab);
       })
       .catch(() => undefined);
+  }
+
+  /** The newest usage limits known: this window's, or the stored ones when another window read them later. */
+  private currentLimits(): UsageLimits | undefined {
+    let stored: UsageLimits | undefined;
+    try {
+      stored = normalizeLimits(this.hooks.limits?.load());
+    } catch {
+      // Unreadable storage: this window's own figures still count.
+    }
+    const own = this.usageLimits;
+    return stored && (!own || stored.at > own.at) ? stored : own;
+  }
+
+  /** A chat read the usage limits: kept, stored, and sent to every Claude Code session's tab. */
+  private gotLimits(limits: UsageLimits): void {
+    const merged = mergeLimits(this.currentLimits(), limits);
+    this.usageLimits = merged;
+    try {
+      this.hooks.limits?.save(merged);
+    } catch {
+      // Not stored: the open tabs still show them.
+    }
+    const view = limitsView(merged);
+    for (const tab of this.tabs()) {
+      if (!tab.run && tab.shown && isClaude(tab.session)) {
+        panelPost(tab, { type: 'limits', limits: view });
+      }
+    }
   }
 
   /** Sends the page the notice, when it has changed since the page last got it. */
@@ -766,7 +800,13 @@ export class TranscriptPanels {
       tab.chat =
         sourceOf(session) === 'copilot-cli'
           ? new CopilotChat({ ...common, mode: isCopilotMode(mode) ? mode : DEFAULT_COPILOT_MODE, launch: () => copilotLaunch(tab.session), spawn: spawnCopilot })
-          : new ClaudeChat({ ...common, mode: isPermissionMode(mode) ? mode : 'ask', launch: () => chatLaunch(tab.session), spawn: spawnChat });
+          : new ClaudeChat({
+              ...common,
+              mode: isPermissionMode(mode) ? mode : 'ask',
+              launch: () => chatLaunch(tab.session),
+              spawn: spawnChat,
+              onLimits: (limits) => this.gotLimits(limits),
+            });
     }
     // The shared preview tab would otherwise be taken over by the next transcript opened.
     if (tab.preview) {
@@ -1103,6 +1143,7 @@ export class TranscriptPanels {
             }
           : undefined,
       liveNotice: run ? undefined : this.liveHtml(tab),
+      limits: !run && isClaude(session) ? { view: limitsView(this.currentLimits()) } : undefined,
       highlight: tab.highlight,
       preview: tab.preview,
       insights,
@@ -1531,6 +1572,11 @@ interface HtmlOptions {
   chat?: { mode: string; live: string; state: ReturnType<typeof chatStateMessage> };
   /** The notice above the message box that the session is live in another process (renderLiveNotice); empty for none. */
   liveNotice?: string;
+  /**
+   * Show the plan's usage limits (a Claude Code session's own tab), starting with `view`, the figures last read; a chat
+   * sends newer ones as they come.
+   */
+  limits?: { view?: LimitsView };
   /** What the session did, for the side panel; collected from `entries` when omitted. */
   insights?: SessionInsights;
   /** Search words for transcript.js to mark. */
@@ -1934,7 +1980,7 @@ function renderStats(u: UsageSummary): string {
     const expires = u.cache.lastRequest + u.cache.ttlMs;
     const ttl = u.cache.ttlMs >= 3_600_000 ? '1-hour' : '5-minute';
     tiles.push(`
-      <div class="stat cache" data-expires="${expires}" title="Claude Code caches the conversation so the next request reads it at a fraction of the input price. Each request refreshes the ${ttl} timer; after it lapses, resuming writes the whole context to the cache again.">
+      <div class="stat cache" data-expires="${expires}" data-last="${u.cache.lastRequest}" title="Claude Code caches the conversation so the next request reads it at a fraction of the input price. Each request refreshes the ${ttl} timer; after it lapses, resuming writes the whole context to the cache again.">
         <div class="stat-label"><i class="codicon codicon-watch"></i>Prompt cache</div>
         <div class="stat-value" data-cache-value></div>
         <div class="stat-sub"><span data-cache-sub></span> · ${ttl} cache</div>
@@ -1990,14 +2036,17 @@ function renderStats(u: UsageSummary): string {
  * One-line version of the stats for the sticky top bar, shown once the full tiles scroll out of view.
  * Clicking it goes back to the top, where the tiles and the cost breakdown are.
  */
-function renderStatsStrip(items: string, toolCount: number): string {
+function renderStatsStrip(items: string, toolCount: number, limits: boolean): string {
   if (!items && !toolCount) {
     return '';
   }
   const toggle = toolCount
     ? `<label class="switch"><input type="checkbox" data-tools-toggle><span class="track"><span class="thumb"></span></span>Tool calls</label>`
     : '';
-  return `<div class="topbar-stats"><button class="strip-stats" id="to-top" title="Back to the top">${items}</button>${toggle}</div>`;
+  // Filled in by transcript.js from the usage limits, which change without the log; outside the button, which a live
+  // update redraws.
+  const limitsItem = limits ? '<span class="strip-limits" id="strip-limits" hidden></span>' : '';
+  return `<div class="topbar-stats"><button class="strip-stats" id="to-top" title="Back to the top">${items}</button>${limitsItem}${toggle}</div>`;
 }
 
 /** The compact stats themselves: model, context, cache, cost, tokens. */
@@ -2379,12 +2428,13 @@ function buildPage(session: SessionInfo, o: HtmlOptions, parts: PageParts): stri
   <div class="topbar-actions">${actions}
     <button class="icon-btn" id="side-toggle" title="Session details" aria-controls="side" aria-expanded="false"><i class="codicon codicon-layout-sidebar-right"></i></button>
   </div>
-  ${renderStatsStrip(parts.strip, toolCount)}
+  ${renderStatsStrip(parts.strip, toolCount, !!o.limits)}
 </nav>
 <header class="hero">
   <h1>${escapeHtml(title)}</h1>
   <div class="chips">${parts.chips}</div>
   <div class="hero-stats" id="hero-stats">${parts.heroStats}</div>
+  ${o.limits ? `<div class="limits" id="limits" role="group" aria-label="Plan usage limits" data-limits="${escapeHtml(JSON.stringify(o.limits.view ?? null))}" hidden></div>` : ''}
   ${
     toolCount
       ? `<label class="switch"><input type="checkbox" id="show-tools" data-tools-toggle checked><span class="track"><span class="thumb"></span></span><span data-tool-label>${parts.toolLabel}</span></label>`

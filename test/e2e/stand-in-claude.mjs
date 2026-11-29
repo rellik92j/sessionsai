@@ -16,6 +16,9 @@
 //                 "remote answers" as well, with Remote Control on: the remote side answers the request first, so it
 //                 is withdrawn (control_cancel_request) and the tool runs
 //   anything else a slow reply: REPLY_LINES lines, one every LINE_MS
+//   "limits"      a slow reply that also sends a rate_limit_event (doc section 11) before its result: 42% of the
+//                 5-hour window in the first such turn, 86% in later ones, and 12% of the weekly window
+// A get_usage control request is answered with the figures the last rate_limit_event gave (none before one).
 // A remote_control control request turns Remote Control on or off (docs/dev/claude-stream-json.md section 10), with a
 // synthetic link on example.invalid; it never connects anywhere.
 // "lingering" in a message (either script) makes the process wait LINGER_MS after its last turn ends and stdin has
@@ -172,6 +175,52 @@ let turnSeq = 0;
 /** The running turn's interrupt flag and the permission answer it waits for. */
 let turn;
 
+/** The plan's usage as the last rate_limit_event gave it: fractions, and resets in Unix seconds. */
+let usage;
+let limitTurns = 0;
+
+/** A "limits" turn's rate_limit_event, in Claude Code's shape, with synthetic figures. */
+function rateLimitEvent() {
+  limitTurns++;
+  const reset = Math.floor(Date.now() / 1000) + 3 * 3600;
+  usage = { five: limitTurns === 1 ? 0.42 : 0.86, fiveReset: reset, week: 0.12, weekReset: reset + 4 * 86400 };
+  out({
+    type: 'rate_limit_event',
+    rate_limit_info: {
+      status: 'allowed',
+      resetsAt: usage.fiveReset,
+      rateLimitType: 'five_hour',
+      isUsingOverage: false,
+      unifiedWindows: {
+        five_hour: { utilization: usage.five, resetsAt: usage.fiveReset, status: 'allowed' },
+        seven_day: { utilization: usage.week, resetsAt: usage.weekReset, status: 'allowed' },
+      },
+    },
+    uuid: randomUUID(),
+    session_id: sessionId,
+  });
+  note('rate-limit-event', { five: usage.five });
+}
+
+/** A get_usage control request: the reply's shape, with percentages and ISO resets (doc section 11). */
+function usageReply(requestId) {
+  note('usage-asked');
+  const window = (used, reset) => ({ utilization: Math.round(used * 100), resets_at: new Date(reset * 1000).toISOString(), limit_dollars: null, used_dollars: null, remaining_dollars: null, locked_reason: null });
+  out({
+    type: 'control_response',
+    response: {
+      subtype: 'success',
+      request_id: requestId,
+      response: {
+        session: { total_cost_usd: 0 },
+        rate_limits_available: !!usage,
+        rate_limits: usage ? { five_hour: window(usage.five, usage.fiveReset), seven_day: window(usage.week, usage.weekReset), seven_day_opus: null } : null,
+        behaviors: null,
+      },
+    },
+  });
+}
+
 function result(started, ok) {
   const durationMs = Date.now() - started;
   out(
@@ -234,7 +283,7 @@ function interrupted(started, messageId, partial) {
   note('turn-end', { how: 'interrupted' });
 }
 
-async function slowReply(started, n) {
+async function slowReply(started, n, limits = false) {
   const messageId = `msg_e2e_${n}a`;
   stream({ type: 'message_start', message: { id: messageId, role: 'assistant', model: MODEL, content: [] } }, messageId);
   const lines = Array.from({ length: REPLY_LINES }, (_, i) => (i === REPLY_LINES - 1 ? `Line ${i + 1} of the stand-in reply. Done.` : `Line ${i + 1} of the stand-in reply.`));
@@ -245,6 +294,9 @@ async function slowReply(started, n) {
   finishBlock(messageId, { type: 'text', text }, 'end_turn');
   stream({ type: 'content_block_stop', index: 0 }, messageId);
   stream({ type: 'message_stop' }, messageId);
+  if (limits) {
+    rateLimitEvent();
+  }
   result(started, true);
   note('turn-end', { how: 'completed' });
 }
@@ -356,7 +408,7 @@ async function runTurn(text) {
   if (/permission/i.test(text)) {
     await permissionReply(started, n, /slowly/i.test(text), /session/i.test(text), /remote answers/i.test(text));
   } else {
-    await slowReply(started, n);
+    await slowReply(started, n, /limits/i.test(text));
   }
   turn = undefined;
 }
@@ -407,6 +459,8 @@ function onLine(line) {
       turn.interrupted = true;
       turn.answer?.resolve(undefined);
     }
+  } else if (msg.type === 'control_request' && msg.request?.subtype === 'get_usage') {
+    usageReply(msg.request_id);
   } else if (msg.type === 'control_request' && msg.request?.subtype === 'remote_control') {
     remoteControl(msg.request_id, msg.request.enabled === true);
   } else if (msg.type === 'control_response') {

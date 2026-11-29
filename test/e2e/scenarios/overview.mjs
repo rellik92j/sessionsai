@@ -755,7 +755,8 @@ const scenarios = [
         assert(k.Context.warn, 'the Context tile does not warn at 85%');
         // Prompt cache: a countdown, and which cache it is.
         assert(/^\d+m left$/.test(k['Prompt cache'].value), `the cache tile says "${k['Prompt cache'].value}"`);
-        eq(k['Prompt cache'].sub, 'Warm · 1-hour cache', 'the cache note');
+        // Warm, how long since the last request (as the terminal's status line has it), and which cache it is.
+        assert(/^Warm · last request (just now|\d+[mhd] ago) · 1-hour cache$/.test(k['Prompt cache'].sub), `the cache note says "${k['Prompt cache'].sub}"`);
         // Cost and requests, and the tokens in and out with the share read from the cache.
         eq(k['Cost at API prices'].value, usd(t.cost), 'the Cost tile');
         eq(k['Cost at API prices'].sub, `${t.requests} requests`, 'the requests');

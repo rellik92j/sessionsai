@@ -4,6 +4,7 @@
 
 import * as path from 'path';
 import { toolHint } from './sessionParser';
+import { limitsFromRateLimitEvent, limitsFromUsageReply, UsageLimits, usageRequestLine } from './usageLimits';
 
 /**
  * The permission modes the chat's picker offers. `ask` and `deny` both run Claude Code in its `default` mode and differ
@@ -453,6 +454,8 @@ export interface ApplyResult {
   control?: ControlReply;
   /** A `system`/`bridge_state` event: Remote Control's connection state. */
   bridge?: string;
+  /** A `rate_limit_event`: the plan's usage limits as they are now (doc section 11). */
+  limits?: UsageLimits;
   /** The live pieces changed. */
   changed: boolean;
 }
@@ -648,6 +651,10 @@ export class LiveChat {
         return { changed: this.user(ev) };
       case 'result':
         return this.result(ev);
+      case 'rate_limit_event': {
+        const limits = limitsFromRateLimitEvent(ev);
+        return limits ? { changed: false, limits } : none;
+      }
       case 'system': {
         if (ev.subtype === 'init') {
           return { changed: false, init: { permissionMode: str(ev.permissionMode), model: str(ev.model) } };
@@ -974,6 +981,11 @@ export interface ChatOptions {
   onInit?: (init: { permissionMode?: string; model?: string }) => void;
   /** A turn ended: its result, the model `init` reported, and the usage of each API request it made. */
   onTurnEnd?: (turn: TurnReport) => void;
+  /**
+   * The plan's usage limits, from a `rate_limit_event` or a `get_usage` reply (doc section 11). When set, the chat also
+   * asks for them after a turn ends, at most once every USAGE_ASK_MS, since the event comes only when they change.
+   */
+  onLimits?: (limits: UsageLimits) => void;
 }
 
 /** One finished turn, for onTurnEnd. */
@@ -1045,6 +1057,8 @@ const TURN_GRACE_MS = 1500;
  * Without it the log keeps a stale `bridge-session` record (doc section 10).
  */
 const REMOTE_OFF_WAIT_MS = 1000;
+/** After a turn, the chat asks for the usage limits only if it last asked longer ago than this. */
+export const USAGE_ASK_MS = 30_000;
 
 /**
  * One chat: a `claude` process kept between turns, the messages waiting for it, and what the tab shows meanwhile.
@@ -1106,6 +1120,10 @@ export class ClaudeChat implements SessionChat {
   private remoteRequests = new Map<string, boolean>();
   /** The `enabled: false` sent as stdin is about to close: stdin closes on its reply, or after REMOTE_OFF_WAIT_MS. */
   private remoteOff?: { id: string; timer: ReturnType<typeof setTimeout>; go: () => void };
+  /** The chat's own `get_usage` requests waiting for their reply. */
+  private usageRequests = new Set<string>();
+  /** When the chat last asked for the usage limits (0: never). */
+  private usageAskedAt = 0;
 
   constructor(private readonly opts: ChatOptions) {
     this.mode = opts.mode;
@@ -1536,6 +1554,16 @@ export class ClaudeChat implements SessionChat {
       if (r.control && this.remoteReply(r.control)) {
         changed = true;
       }
+      if (r.control && this.usageRequests.delete(r.control.requestId)) {
+        // A refusal, or an account without plan limits, leaves the figures as they were.
+        const limits = r.control.ok ? limitsFromUsageReply(r.control.response) : undefined;
+        if (limits) {
+          this.opts.onLimits?.(limits);
+        }
+      }
+      if (r.limits) {
+        this.opts.onLimits?.(r.limits);
+      }
       if (r.bridge && this.remote.state !== 'off') {
         this.remote = { ...this.remote, bridge: r.bridge };
         changed = true;
@@ -1592,6 +1620,7 @@ export class ClaudeChat implements SessionChat {
     const requests = [...this.requests.values()];
     this.requests = new Map();
     this.opts.onTurnEnd?.({ ...end, model: this.initModel, requests });
+    this.askUsage();
     // An ended chat's last turn is in: now its stdin closes.
     this.letGo?.();
     if (this.restartAfterTurn) {
@@ -1599,6 +1628,20 @@ export class ClaudeChat implements SessionChat {
       void this.close();
     }
     void this.pump();
+  }
+
+  /**
+   * Asks the process for the plan's usage limits (doc section 11), so each turn confirms them even when no
+   * `rate_limit_event` came. Only for a chat that shows them, and not more often than USAGE_ASK_MS.
+   */
+  private askUsage(): void {
+    if (!this.opts.onLimits || !this.child || this.closing || Date.now() - this.usageAskedAt < USAGE_ASK_MS) {
+      return;
+    }
+    this.usageAskedAt = Date.now();
+    const id = `usage-${++this.requestSeq}`;
+    this.usageRequests.add(id);
+    this.write(usageRequestLine(id));
   }
 
   /** The process is gone (or never started): Remote Control is off, and nothing waits on a reply about it. */
