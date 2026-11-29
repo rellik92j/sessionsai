@@ -962,7 +962,7 @@ export interface ChatChild {
   stdin: { write(s: string): unknown; end(): unknown; on(event: 'error', f: (err: Error) => void): unknown } | null;
   stdout: { on(event: 'data', f: (chunk: Buffer | string) => void): unknown } | null;
   stderr: { on(event: 'data', f: (chunk: Buffer | string) => void): unknown } | null;
-  on(event: 'exit', f: (code: number | null, signal: string | null) => void): unknown;
+  on(event: 'exit' | 'close', f: (code: number | null, signal: string | null) => void): unknown;
   on(event: 'error', f: (err: Error) => void): unknown;
   kill(): unknown;
   pid?: number;
