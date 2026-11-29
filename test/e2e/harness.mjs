@@ -39,7 +39,8 @@ export const sessionIdFor = (n) => `e2e00000-0000-4000-8000-${String(n).padStart
  * The sandbox: folders, synthetic sessions, the terminal stub and the VS Code settings. `sessions` is a list of
  * { id, prompt, log?, files? } and each becomes a two-record log (the prompt and a short reply) dated a day ago, so the
  * chat's "written moments ago" guard does not fire. A session with `log` ({ id, cwd }) => text gets that log instead,
- * and `files` ({ id, cwd }) => { 'path/relative/to/the/project/folder': text } adds files beside it. A session with
+ * and `files` ({ id, cwd }) => { 'path/relative/to/the/project/folder': text } adds files beside its log, the default
+ * one or its own. A session with
  * `source: 'copilot-cli'` is a GitHub Copilot CLI session instead, in the sandbox's COPILOT_HOME.
  */
 export function makeSandbox(sessions) {
@@ -81,15 +82,16 @@ export function makeSandbox(sessions) {
       utimesSync(file, new Date(dayAgo), new Date(dayAgo));
       continue;
     }
+    // `files` are more files next to the session's log (subagent runs), whether the log is the scenario's or the default.
+    for (const [rel, text] of Object.entries(files ? files({ id, cwd: s.work }) : {})) {
+      mkdirSync(path.dirname(path.join(projectDir, rel)), { recursive: true });
+      writeFileSync(path.join(projectDir, rel), text);
+    }
     if (log) {
-      // A scenario that needs a log of its own shape builds it; `files` are more files next to it (subagent runs).
+      // A scenario that needs a log of its own shape builds it.
       const file = path.join(projectDir, `${id}.jsonl`);
       writeFileSync(file, log({ id, cwd: s.work }));
       utimesSync(file, new Date(dayAgo), new Date(dayAgo));
-      for (const [rel, text] of Object.entries(files ? files({ id, cwd: s.work }) : {})) {
-        mkdirSync(path.dirname(path.join(projectDir, rel)), { recursive: true });
-        writeFileSync(path.join(projectDir, rel), text);
-      }
       continue;
     }
     const common = { isSidechain: false, userType: 'external', entrypoint: 'cli', cwd: s.work, sessionId: id, version: '2.1.332', gitBranch: 'main' };
