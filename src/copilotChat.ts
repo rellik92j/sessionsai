@@ -364,6 +364,12 @@ export const KILL_WAIT_MS = 2000;
  * so the same wait is only longer than it needs to be there.
  */
 export const HAND_BACK_WAIT_MS = GROUP_KILL_GRACE_MS + KILL_WAIT_MS;
+/**
+ * How long after a process's exit its turn waits for the rest of its stdout. Node can report the exit before the last
+ * of the output has been read, so a turn ends at 'close' (exited, and its pipes closed); this caps the wait when
+ * something else, such as a process copilot started, still holds a pipe open.
+ */
+export const STDIO_DRAIN_MS = 250;
 /** Window close: how long a running turn may carry on before it is stopped. */
 const TURN_GRACE_MS = 1500;
 
@@ -397,6 +403,8 @@ export class CopilotChat implements SessionChat {
    * user.message from that process first means it took the message after all, and it stays sent.
    */
   private handBacks = new Map<ChatChild, { text: string; stdout: string; timer: unknown }>();
+  /** Processes whose exit has been heard, while what is left of their stdout drains. */
+  private exitHeard = new WeakSet<ChatChild>();
   private readonly clock: ChatClock;
   lastActivity = 0;
   mode: CopilotMode;
@@ -503,7 +511,8 @@ export class CopilotChat implements SessionChat {
 
   private kill(): void {
     const child = this.child;
-    if (!child || this.stopping) {
+    // A process that has exited, its last output still draining, has nothing left to kill: its turn ends as it is.
+    if (!child || this.stopping || this.exitHeard.has(child)) {
       return;
     }
     this.stopping = true;
@@ -516,7 +525,8 @@ export class CopilotChat implements SessionChat {
     // A kill whose exit is never reported must not hold up whoever waits for it (window close above all). The turn
     // ends here, but its message, if copilot had not taken it, only goes back once the process can no longer take it.
     this.clock.setTimeout(() => {
-      if (this.child === child) {
+      // An exit already heard ends the turn itself once its output has drained.
+      if (this.child === child && !this.exitHeard.has(child)) {
         this.opts.log('No exit reported after the kill; no longer waiting for it.');
         this.onExit(child, null, 'SIGTERM', false);
       }
@@ -604,7 +614,29 @@ export class CopilotChat implements SessionChat {
         this.failStart(err.message);
       }
     });
-    child.on('exit', (code, signal) => (this.child === child ? this.onExit(child, code, signal) : this.handBack(child)));
+    // Node can report the exit before the last of stdout has been read (a failed turn's error text, or the user.message
+    // of a stopped one), so the process is only done at 'close', or STDIO_DRAIN_MS after its exit if a pipe stays open.
+    let done = false;
+    let drain: unknown;
+    const finished = (code: number | null, signal: string | null) => {
+      if (done) {
+        return;
+      }
+      done = true;
+      this.clock.clearTimeout(drain);
+      if (this.child === child) {
+        this.onExit(child, code, signal);
+      } else {
+        this.handBack(child);
+      }
+    };
+    child.on('exit', (code, signal) => {
+      if (!done && !this.exitHeard.has(child)) {
+        this.exitHeard.add(child);
+        drain = this.clock.setTimeout(() => finished(code, signal), STDIO_DRAIN_MS);
+      }
+    });
+    child.on('close', finished);
     try {
       child.stdin?.write(text);
       child.stdin?.end();
@@ -624,6 +656,8 @@ export class CopilotChat implements SessionChat {
     this.opts.log(text);
     const unsent = [...(this.inFlight !== undefined && !this.taken ? [this.inFlight] : []), ...this.queue];
     this.busy = false;
+    // A Stop just before the error (its kill can be what fails) must not leave the next turn's Stop doing nothing.
+    this.stopping = false;
     this.inFlight = undefined;
     this.queue = [];
     this.live.dropUnsent();
@@ -675,8 +709,12 @@ export class CopilotChat implements SessionChat {
     if (this.child !== child) {
       return;
     }
-    if (this.stdout.trim()) {
-      this.onStdout('\n');
+    // A process that is done gets its unfinished last line read as a line. One given up on may still be printing it, so
+    // that start of a line is not read here: it is kept for the hand-back below, which reads the rest as it arrives.
+    const unfinished = this.stdout;
+    this.stdout = '';
+    if (heard && unfinished.trim()) {
+      this.onStdout(`${unfinished}\n`);
     }
     this.opts.log(`Exited: code ${code}${signal ? `, signal ${signal}` : ''}`);
     this.lastActivity = Date.now();
@@ -706,7 +744,7 @@ export class CopilotChat implements SessionChat {
         // Still possibly running: on macOS and Linux it may not even have had its SIGKILL yet. Back to the box only
         // once it can no longer take the message (the kill was KILL_WAIT_MS ago).
         const timer = this.clock.setTimeout(() => this.handBack(child), HAND_BACK_WAIT_MS - KILL_WAIT_MS);
-        this.handBacks.set(child, { text: this.inFlight, stdout: '', timer });
+        this.handBacks.set(child, { text: this.inFlight, stdout: unfinished, timer });
       }
     }
     this.live.endTurn();

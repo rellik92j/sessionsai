@@ -11,6 +11,7 @@ const {
   CopilotLive,
   HAND_BACK_WAIT_MS,
   KILL_WAIT_MS,
+  STDIO_DRAIN_MS,
   copilotChatArgs,
   copilotModeArgs,
   isCopilotMode,
@@ -186,7 +187,7 @@ function fakeSpawner() {
     child.stderr = new EventEmitter();
     child.kill = () => {
       child.killed = true;
-      setImmediate(() => child.emit('exit', null, 'SIGTERM'));
+      setImmediate(() => child.end(null, 'SIGTERM'));
     };
     child.say = (...lines) => {
       const text = lines.map((e) => (typeof e === 'string' ? e : JSON.stringify(e))).join('\n') + '\n';
@@ -194,7 +195,12 @@ function fakeSpawner() {
       child.stdout.emit('data', Buffer.from(text.slice(0, mid)));
       child.stdout.emit('data', Buffer.from(text.slice(mid)));
     };
-    child.exit = (code = 0) => child.emit('exit', code, null);
+    // As Node reports a process that is done: its exit, then 'close' once its pipes have closed.
+    child.end = (code, signal) => {
+      child.emit('exit', code, signal);
+      child.emit('close', code, signal);
+    };
+    child.exit = (code = 0) => child.end(code, null);
     spawns.push({ exe, args, cwd, shell, child });
     return child;
   };
@@ -503,7 +509,7 @@ test('a stopped turn whose exit is not heard gives its message back only once it
   b.chat.interrupt();
   b.clock.advance(KILL_WAIT_MS);
   assert.deepEqual(b.unsent, []);
-  b.spawns[0].child.emit('exit', null, 'SIGKILL');
+  b.spawns[0].child.end(null, 'SIGKILL');
   assert.deepEqual(b.unsent, ['unread']);
   assert.equal(b.clock.pending, 0, 'nothing left waiting');
 
@@ -543,6 +549,111 @@ test('output and exit from a stopped turn are ignored once the next turn runs', 
   assert.ok(current.killed);
   assert.deepEqual(unsent, ['second']);
   assert.ok(!chat.status.busy && !chat.status.running);
+});
+
+test('a user.message line the give-up cuts in two still counts: the stopped turn keeps its message', async () => {
+  const line = JSON.stringify(userRecord('u-split')) + '\n';
+  const cut = Math.floor(line.length / 2);
+
+  const { chat, spawns, unsent, clock, killHangs } = makeSlowStopChat();
+  chat.send('half printed');
+  killHangs();
+  chat.interrupt();
+  spawns[0].child.stdout.emit('data', Buffer.from(line.slice(0, cut)));
+  clock.advance(KILL_WAIT_MS);
+  assert.ok(!chat.status.busy && !chat.status.running, 'given up on with half the line printed');
+  spawns[0].child.stdout.emit('data', Buffer.from(line.slice(cut)));
+  clock.advance(HAND_BACK_WAIT_MS);
+  spawns[0].child.exit(0);
+  assert.deepEqual(unsent, [], 'copilot took it, so it is not in the box');
+  assert.equal(clock.pending, 0);
+
+  // The rest of the line, with no line end, then the exit: it still counts.
+  const b = makeSlowStopChat();
+  b.chat.send('half printed');
+  b.killHangs();
+  b.chat.interrupt();
+  b.spawns[0].child.stdout.emit('data', Buffer.from(line.slice(0, cut)));
+  b.clock.advance(KILL_WAIT_MS);
+  b.spawns[0].child.stdout.emit('data', Buffer.from(line.slice(cut).trimEnd()));
+  b.spawns[0].child.exit(0);
+  assert.deepEqual(b.unsent, []);
+
+  // Half a line of anything else does not: the message goes back once the process can no longer take it.
+  const c = makeSlowStopChat();
+  c.chat.send('not taken');
+  c.killHangs();
+  c.chat.interrupt();
+  const other = JSON.stringify({ type: 'session.info', data: {}, id: 'i' }) + '\n';
+  c.spawns[0].child.stdout.emit('data', Buffer.from(other.slice(0, 10)));
+  c.clock.advance(KILL_WAIT_MS);
+  c.spawns[0].child.stdout.emit('data', Buffer.from(other.slice(10)));
+  c.clock.advance(HAND_BACK_WAIT_MS);
+  assert.deepEqual(c.unsent, ['not taken']);
+});
+
+test("output that comes after a process's exit still belongs to its turn", async () => {
+  // A failed turn's error text, read after the exit, is in what the tab says, and its message goes back.
+  const clock = fakeClock();
+  const a = makeChat({ clock });
+  a.chat.send('hello');
+  a.spawns[0].child.emit('exit', 1, null);
+  assert.ok(a.chat.status.busy, 'the turn is not over until its output is in');
+  a.spawns[0].child.say("Error: No session, task, or name matched 'c0c0c0c0'.");
+  a.spawns[0].child.emit('close', 1, null);
+  assert.ok(!a.chat.status.busy);
+  assert.deepEqual(a.unsent, ['hello']);
+  assert.match(a.chat.live.pieces.find((p) => p.kind === 'notice').text, /exited with code 1\. Error: No session/);
+  assert.equal(clock.pending, 0);
+
+  // A user.message read after a failing exit means the session took it: it stays sent.
+  const b = makeChat({ clock: fakeClock() });
+  b.chat.send('taken');
+  b.spawns[0].child.emit('exit', 2, null);
+  b.spawns[0].child.say(userRecord('u-1'));
+  b.spawns[0].child.emit('close', 2, null);
+  assert.deepEqual(b.unsent, []);
+
+  // A pipe something else holds open: the turn ends STDIO_DRAIN_MS after the exit all the same, and Stop in between
+  // has nothing left to kill.
+  const c = makeSlowStopChat();
+  c.chat.send('one');
+  c.spawns[0].child.say(userRecord('u-1'));
+  c.spawns[0].child.emit('exit', 0, null);
+  c.chat.interrupt();
+  assert.ok(!c.spawns[0].child.killed, 'an exited process is not killed');
+  c.clock.advance(STDIO_DRAIN_MS - 1);
+  assert.ok(c.chat.status.busy);
+  c.clock.advance(1);
+  assert.ok(!c.chat.status.busy && !c.chat.status.running);
+  assert.ok(!c.chat.status.lastTurn.interrupted && !c.chat.status.lastTurn.error, 'it ended by itself');
+  c.spawns[0].child.say({ type: 'assistant.message_delta', data: { messageId: 'm', deltaContent: 'too late' }, id: 'd' });
+  c.spawns[0].child.emit('close', 0, null);
+  assert.ok(!c.chat.live.pieces.some((p) => p.kind === 'text' && p.text.includes('too late')));
+  assert.equal(c.clock.pending, 0);
+});
+
+test('Stop works on the turn after a child error that followed a kill', async () => {
+  const { chat, spawns, unsent, clock } = makeSlowStopChat();
+  chat.send('one');
+  const first = spawns[0].child;
+  first.kill = () => {
+    first.killed = true;
+    setImmediate(() => first.emit('error', new Error('kill EPERM')));
+  };
+  chat.interrupt();
+  await tick();
+  assert.ok(first.killed && !chat.status.busy);
+  assert.deepEqual(unsent, ['one']);
+  clock.advance(KILL_WAIT_MS);
+
+  chat.send('two');
+  assert.equal(spawns.length, 2);
+  chat.interrupt();
+  assert.ok(spawns[1].child.killed, "the next turn's Stop kills its process");
+  await tick();
+  assert.ok(!chat.status.busy && chat.status.lastTurn.interrupted);
+  assert.deepEqual(unsent, ['one', 'two']);
 });
 
 test('Copilot asks nothing here, so there is never a card to answer', () => {
