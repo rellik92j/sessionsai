@@ -235,6 +235,27 @@ function liveRunFiles({ id, cwd }) {
 }
 
 const noticeText = async (ctx) => (await transcript(ctx)).$eval('#live-elsewhere', (el) => (el.hidden ? '' : el.textContent || ''));
+/**
+ * The notice's rows as drawn: their text, whether each is one line (every part centred on the same height), its
+ * elapsed time and the start time on hover, and its tokens.
+ */
+const noticeRows = async (ctx) =>
+  (await transcript(ctx)).$$eval('#live-elsewhere .live-tasks li', (lis) =>
+    lis.map((li) => {
+      const mids = [...li.children].map((c) => {
+        const r = c.getBoundingClientRect();
+        return r.top + r.height / 2;
+      });
+      const time = li.querySelector('.live-elapsed');
+      return {
+        text: li.textContent || '',
+        oneLine: mids.length > 0 && Math.max(...mids) - Math.min(...mids) <= 4,
+        elapsed: time?.textContent || '',
+        started: time?.getAttribute('title') || '',
+        tokens: li.querySelector('.live-tokens')?.textContent || '',
+      };
+    }),
+  );
 const cardLive = async (ctx) => (await sidebar(ctx)).$eval(`.card[data-id$=":${ctx.id}"]`, (el) => el.querySelector('.tag.live-elsewhere')?.textContent || '');
 
 /** Waits for the "live elsewhere" modal, checks it names what runs, and closes it with Cancel or `button`. */
@@ -303,6 +324,20 @@ const LIVE_SCENARIOS = [
         const shellRow = rows.find((r) => r.text.includes(SHELL));
         assert(agentRow && JSON.stringify(agentRow.open) === JSON.stringify([`openSubagent:${LIVE_AGENT}:Open run`]), `the subagent's row should have one Open run: ${JSON.stringify(rows)}`);
         assert(shellRow && shellRow.open.length === 0, `the shell's row should have no button: ${JSON.stringify(rows)}`);
+        // Each row is one line, as Claude Code's agent list has it: the subagent's with its step, how long it has run
+        // and its latest request's tokens (50 in + 12 out); the shell's with its time only.
+        let drawn;
+        await waitFor('the rows to show the step, elapsed time and tokens on one line each', async () => {
+          drawn = await noticeRows(ctx);
+          const a = drawn.find((r) => r.text.includes(SUBAGENT));
+          const sh = drawn.find((r) => r.text.includes(SHELL));
+          return a?.oneLine && sh?.oneLine && a.text.includes('· Writing…') && a.tokens === '↓ 62' && /^\d+s$|^\d+m \d+s$/.test(a.elapsed) && /^Started /.test(a.started) && sh.tokens === '' && /\d+s$/.test(sh.elapsed);
+        }, 15_000).catch((e) => {
+          throw new Error(`${e.message}: ${JSON.stringify(drawn)}`);
+        });
+        // The elapsed time ticks on its own, with nothing new in any log.
+        const before = drawn.find((r) => r.text.includes(SUBAGENT)).elapsed;
+        await waitFor('the elapsed time to tick', async () => (await noticeRows(ctx)).find((r) => r.text.includes(SUBAGENT))?.elapsed !== before, 5_000);
         await click(ctx, '#live-elsewhere [data-cmd="openSubagent"]');
         // The run opens as a transcript of its own log, the same view the block's Open run gives.
         const run = await frameWith(ctx.page, 'body.subagent-run', 'the subagent run');
@@ -412,14 +447,38 @@ const LIVE_SCENARIOS = [
           return r?.sub.includes('1 tool use · 150 in · 20 out') && r.step === 'Bash: npm test';
         }, 15_000);
         assert(await rowFocused(), `the redrawn panel dropped the keyboard to ${await focusedNow()}`);
-        await waitFor('the notice to show the same step', async () => (await noticeText(ctx)).includes('· Bash: npm test'), 10_000);
+        // The notice's row shows it too, with the latest request's tokens (100 in + 8 out), not the running total.
+        await waitFor('the notice to show the same step and its tokens', async () => {
+          const r = (await noticeRows(ctx)).find((x) => x.text.includes(SUBAGENT));
+          return r?.text.includes('· Bash: npm test') && r.tokens === '↓ 108';
+        }, 10_000);
+        // Open run in the notice has the keyboard: a redraw for the next step keeps it there, and a long step stays on
+        // one line, cut short.
+        const openSel = `#live-elsewhere [data-cmd="openSubagent"][data-arg="${LIVE_AGENT}"]`;
+        const openFocused = async () => (await transcript(ctx)).evaluate((sel) => document.activeElement === document.querySelector(sel), openSel);
+        await waitFor('Open run to take the keyboard', async () => {
+          if (!(await openFocused())) await (await transcript(ctx)).focus(openSel);
+          await new Promise((r) => setTimeout(r, 300));
+          return openFocused();
+        }, 10_000);
+        const longCommand = `node scripts/check.js --out ${'C:/Users/someone/AppData/Local/Temp/a-long-folder-name/'.repeat(3)}result.json`;
+        appendRun(4, [{ type: 'tool_use', id: 'toolu_e2e_run_long', name: 'Bash', input: { command: longCommand } }], 'tool_use');
+        let longRow;
+        await waitFor('the notice to show the long step on one line', async () => {
+          longRow = (await noticeRows(ctx)).find((x) => x.text.includes(SUBAGENT));
+          return longRow?.text.includes('· Bash: node scripts/check.js') && longRow.oneLine;
+        }, 10_000).catch((e) => {
+          throw new Error(`${e.message}: ${JSON.stringify(longRow)}`);
+        });
+        assert(await openFocused(), `the redrawn notice dropped the keyboard to ${await focusedNow()}`);
         // It hands back: the step goes, the totals stay.
-        appendRun(4, [{ type: 'tool_use', id: 'toolu_e2e_run_back', name: 'SubagentHandback', input: { message: 'Reviewed.' } }], 'tool_use');
+        appendRun(5, [{ type: 'tool_use', id: 'toolu_e2e_run_back', name: 'SubagentHandback', input: { message: 'Reviewed.' } }], 'tool_use');
         await waitFor('the step to go and the totals to stay', async () => {
           const r = await row();
-          return r?.sub.includes('1 tool use · 250 in · 28 out') && r.step === '';
+          return r?.sub.includes('2 tool uses · 350 in · 36 out') && r.step === '';
         }, 15_000);
-        assert(!(await noticeText(ctx)).includes('Bash: npm test'), 'the notice still shows the step after the hand-back');
+        const after = await noticeText(ctx);
+        assert(!after.includes('Bash: npm test') && !after.includes('Bash: node scripts'), `the notice still shows the step after the hand-back: ${after}`);
       } finally {
         live.exit();
       }

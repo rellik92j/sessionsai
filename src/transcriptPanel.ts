@@ -42,7 +42,7 @@ import {
   toDurationId,
   usd,
 } from './keepWarmView';
-import { LiveProcess, LiveSessions, liveWarning, readRunningTasks, renderLiveNotice, RunningTask, settleWaitingFromDisk, tasksOf } from './liveSessions';
+import { LiveProcess, LiveSessions, LiveTaskProgress, liveWarning, readRunningTasks, renderLiveNotice, RunningTask, settleWaitingFromDisk, tasksOf } from './liveSessions';
 import { fixImageRanges, readLoggedImages } from './loggedImages';
 import { renderMarkdown } from './markdown';
 import { projectName, projectPath, SessionModel } from './model';
@@ -121,8 +121,8 @@ interface TranscriptTab {
   subWatcher?: { key: string; disposable: vscode.Disposable };
   /** Reads the subagent logs incrementally, for the rows' counts and current step. */
   progress?: SubagentProgressReader;
-  /** Each running subagent's current step, by agent id, as last read; the notice shows them too. */
-  steps?: Map<string, string>;
+  /** Each running subagent's current step and tokens, by agent id, as last read, for its row in the notice. */
+  runProgress?: Map<string, LiveTaskProgress>;
   /** The side panel's sections as the page last got them. */
   sideHtml?: string;
   /** A subagent rows refresh is waiting in the queue. */
@@ -676,7 +676,7 @@ export class TranscriptPanels {
     }
     const elsewhere = this.liveElsewhere(tab.session);
     const own = elsewhere.length ? undefined : this.hooks.live.ownFor(tab.session.id, this.chatPids());
-    return renderLiveNotice(elsewhere, own, tab.tasks ?? [], tab.steps);
+    return renderLiveNotice(elsewhere, own, tab.tasks ?? [], tab.runProgress);
   }
 
   /**
@@ -688,7 +688,7 @@ export class TranscriptPanels {
   private async subagentProgress(tab: TranscriptTab, insights: SessionInsights): Promise<Map<string, RowProgress> | undefined> {
     const session = tab.session;
     if (tab.run || !isClaude(session) || !insights.subagents.some((a) => a.agentId)) {
-      tab.steps = undefined;
+      tab.runProgress = undefined;
       return undefined;
     }
     tab.progress ??= new SubagentProgressReader();
@@ -698,7 +698,7 @@ export class TranscriptPanels {
     const tasks = proc ? tasksOf(tab.tasks ?? [], proc) : tab.tasks ?? [];
     const dir = path.join(path.dirname(session.filePath), session.id, 'subagents');
     const out = new Map<string, RowProgress>();
-    const steps = new Map<string, string>();
+    const runProgress = new Map<string, LiveTaskProgress>();
     for (const a of insights.subagents) {
       if (!a.agentId || !/^[\w-]+$/.test(a.agentId) || out.has(a.agentId)) {
         continue;
@@ -710,11 +710,11 @@ export class TranscriptPanels {
       const open = a.background ? tasks.some((t) => t.kind === 'agent' && t.id === a.agentId) : !!a.pending;
       const running = live && open && !p.finished;
       out.set(a.agentId, { ...p, running });
-      if (running && p.step) {
-        steps.set(a.agentId, p.step);
+      if (running && (p.step || p.latestTokens)) {
+        runProgress.set(a.agentId, { step: p.step, tokens: p.latestTokens || undefined });
       }
     }
-    tab.steps = steps.size ? steps : undefined;
+    tab.runProgress = runProgress.size ? runProgress : undefined;
     return out;
   }
 

@@ -560,19 +560,87 @@ export function liveWarning(title: string, p: LiveProcess, tasks: RunningTask[],
   );
 }
 
-/** A time of day for the notice, with the full date and time on hover. */
-function timeHtml(ms: number): string {
-  const short = new Date(ms).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
-  return `<time title="${escapeHtml(formatDateTime(ms))}">${escapeHtml(short)}</time>`;
+/**
+ * How long something has run, as Claude Code's agent list says it: "42s", "9m 59s", "1h 2m", "2d 3h". The page's
+ * script (`elapsed` in media/transcript.js) says it the same way as it ticks.
+ */
+export function elapsed(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  if (s < 60) {
+    return `${s}s`;
+  }
+  const m = Math.floor(s / 60);
+  if (m < 60) {
+    return `${m}m ${s % 60}s`;
+  }
+  const h = Math.floor(m / 60);
+  if (h < 24) {
+    return `${h}h ${m % 60}m`;
+  }
+  return `${Math.floor(h / 24)}d ${h % 24}h`;
+}
+
+/** What a running subagent's own log says now (subagentProgress.ts), for its row in the notice. */
+export interface LiveTaskProgress {
+  /** Its current step ("Read src/usage.ts", "Bash: npm test"). */
+  step?: string;
+  /** Its latest request's prompt plus output tokens: the figure Claude Code's agent list shows as "↓ N tokens". */
+  tokens?: number;
+}
+
+const COMPACT = new Intl.NumberFormat('en-US', { notation: 'compact', minimumFractionDigits: 1, maximumFractionDigits: 1 });
+
+/** A token count as Claude Code's agent list writes it: "900", "27.4k", "160.7k", "1.2m", "3k". */
+export function agentTokens(n: number): string {
+  return n < 1000 ? String(Math.round(n)) : COMPACT.format(n).toLowerCase().replace('.0', '');
+}
+
+const TOKENS_TITLE = "Tokens in this run's latest request, prompt and output, as Claude Code's agent list counts them";
+
+/**
+ * One running task as one line: icon, name, what it does now, how long it has run, its tokens, and Open run for a
+ * subagent. The name and the step are cut with "…" to fit, the whole of each on hover.
+ */
+function taskRow(t: RunningTask, progress: LiveTaskProgress | undefined, now: number): string {
+  const icon = `<i class="codicon codicon-${t.kind === 'shell' ? 'terminal' : 'hubot'}"></i>`;
+  const label = taskLabel(t);
+  const name = `<span class="live-name" title="${escapeHtml(label)}">${escapeHtml(label)}</span>`;
+  // What a running subagent is doing now, from its own log; one that stopped to wait says so instead.
+  const doing = t.waiting ? 'waiting on its own background work' : t.kind === 'agent' ? progress?.step : undefined;
+  const step = doing ? `<span class="live-step" title="${escapeHtml(doing)}">· ${escapeHtml(doing)}</span>` : '<span class="live-step"></span>';
+  const meta: string[] = [];
+  if (t.since !== undefined) {
+    // The page's script ticks it from data-since (media/transcript.js).
+    meta.push(
+      `<time class="live-elapsed" data-since="${t.since}" datetime="${new Date(t.since).toISOString()}" title="Started ${escapeHtml(formatDateTime(t.since))}">${elapsed(now - t.since)}</time>`,
+    );
+  }
+  const tokens = t.kind === 'agent' ? progress?.tokens : undefined;
+  if (tokens) {
+    meta.push(`<span class="live-tokens" title="${escapeHtml(TOKENS_TITLE)}: ${tokens.toLocaleString('en-US')}">↓ ${agentTokens(tokens)}</span>`);
+  }
+  const metaHtml = meta.length ? `<span class="live-meta">${meta.join(' · ')}</span>` : '';
+  // A subagent's run opens as the block that started it does (openSubagent); a background shell has no run.
+  const open =
+    t.kind === 'agent'
+      ? `<button class="subagent-open live-open" data-cmd="openSubagent" data-arg="${escapeHtml(t.id)}" title="Open this run's full log: its tool calls and messages"><i class="codicon codicon-go-to-file"></i>Open run</button>`
+      : '';
+  return `<li class="live-task">${icon}${name}${step}${metaHtml}${open}</li>`;
 }
 
 /**
  * The transcript's notice above the message box. With `elsewhere`, the session is live in another Claude Code
  * process: where, idle or working, and the subagents and shells it still runs. Without, `own` is the tab's own chat
- * process and only what it still runs is listed. `steps` gives a running subagent's current step, by agent id. Empty
- * when neither has anything to say.
+ * process and only what it still runs is listed. `progress` gives a running subagent's current step and tokens, by
+ * agent id; `now` is the clock the elapsed times start from. Empty when neither has anything to say.
  */
-export function renderLiveNotice(elsewhere: LiveProcess[], own: LiveProcess | undefined, tasks: RunningTask[], steps?: ReadonlyMap<string, string>): string {
+export function renderLiveNotice(
+  elsewhere: LiveProcess[],
+  own: LiveProcess | undefined,
+  tasks: RunningTask[],
+  progress?: ReadonlyMap<string, LiveTaskProgress>,
+  now = Date.now(),
+): string {
   const proc = elsewhere[0] ?? own;
   if (!proc) {
     return '';
@@ -581,21 +649,7 @@ export function renderLiveNotice(elsewhere: LiveProcess[], own: LiveProcess | un
   if (!elsewhere.length && !running.length) {
     return '';
   }
-  const items = running
-    .map((t) => {
-      const since = t.since === undefined ? '' : ` <span class="since">since ${timeHtml(t.since)}</span>`;
-      const waiting = t.waiting ? ' <span class="since">· waiting on its own background work</span>' : '';
-      // What a running subagent is doing now, from its own log (subagentProgress.ts).
-      const step = t.kind === 'agent' && !t.waiting && steps?.get(t.id);
-      const doing = step ? ` <span class="since live-step">· ${escapeHtml(step)}</span>` : '';
-      // A subagent's run opens as the block that started it does (openSubagent); a background shell has no run.
-      const open =
-        t.kind === 'agent'
-          ? `<button class="subagent-open live-open" data-cmd="openSubagent" data-arg="${escapeHtml(t.id)}" title="Open this run's full log: its tool calls and messages"><i class="codicon codicon-go-to-file"></i>Open run</button>`
-          : '';
-      return `<li><i class="codicon codicon-${t.kind === 'shell' ? 'terminal' : 'hubot'}"></i><span>${escapeHtml(taskLabel(t))}</span>${since}${waiting}${doing}${open}</li>`;
-    })
-    .join('');
+  const items = running.map((t) => taskRow(t, progress?.get(t.id), now)).join('');
   const others = elsewhere.length - 1;
   const more = others > 0 ? ` <span class="since">(and ${others} more process${others > 1 ? 'es' : ''})</span>` : '';
   const head = elsewhere.length

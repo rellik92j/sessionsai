@@ -131,11 +131,35 @@
     const focused = notice.contains(document.activeElement) ? document.activeElement.dataset?.arg : undefined;
     notice.innerHTML = html;
     notice.hidden = !html;
+    tickElapsed();
     if (focused) {
       const again = [...notice.querySelectorAll('[data-cmd="openSubagent"]')].find((b) => b.dataset.arg === focused);
       if (again) again.focus();
     }
   });
+
+  // How long a running task has run, as Claude Code's agent list says it ("9m 59s", "1h 2m"); the same as `elapsed`
+  // in src/liveSessions.ts, which draws the first value.
+  function elapsed(ms) {
+    const s = Math.max(0, Math.floor(ms / 1000));
+    if (s < 60) return `${s}s`;
+    const m = Math.floor(s / 60);
+    if (m < 60) return `${m}m ${s % 60}s`;
+    const h = Math.floor(m / 60);
+    if (h < 24) return `${h}h ${m % 60}m`;
+    return `${Math.floor(h / 24)}d ${h % 24}h`;
+  }
+  /** Brings the notice's elapsed times up to now; only text changes, so focus and hover are left as they are. */
+  function tickElapsed() {
+    const now = Date.now();
+    document.querySelectorAll('#live-elsewhere .live-elapsed[data-since]').forEach((el) => {
+      const since = Number(el.dataset.since);
+      if (!Number.isFinite(since)) return;
+      const text = elapsed(now - since);
+      if (el.textContent !== text) el.textContent = text;
+    });
+  }
+  setInterval(tickElapsed, 1000);
 
   // ---------- message box ----------
 
