@@ -652,7 +652,16 @@ const scenarios = [
           assert((await frame.evaluate(() => document.scrollingElement.scrollTop)) === 0, 'ArrowDown scrolled the sidebar page itself, not just its list');
           let boxes = await scrolledWebviews(ctx.page);
           assert(!boxes.length, `ArrowDown left the workbench's box around a webview scrolled: ${JSON.stringify(boxes)}`);
-          for (let i = 0; i < steps; i++) await press('ArrowUp');
+          for (let i = 0; i < steps; i++) {
+            await press('ArrowUp');
+            // A card reached from below stops under its own group's sticky header, not behind it (SA-93).
+            const hidden = await frame.evaluate(() => {
+              const el = document.activeElement;
+              const header = el.classList.contains('card') && el.closest('.group')?.querySelector('.group-header');
+              return header ? Math.round(header.getBoundingClientRect().bottom - el.getBoundingClientRect().top) : 0;
+            });
+            assert(hidden <= 1, `ArrowUp left the focused card ${hidden}px under its group header (step ${i + 1})`);
+          }
           await waitFor('the arrow keys to get back to the first step', async () => (await focused()) === 0, 5_000);
           assert(await focusedInView(), 'ArrowUp back to the top does not scroll the list back');
           boxes = await scrolledWebviews(ctx.page);

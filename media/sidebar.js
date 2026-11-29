@@ -370,8 +370,12 @@
    */
   function revealInList(el) {
     const view = $list.getBoundingClientRect();
-    const top = view.top + $list.clientTop;
-    const bottom = top + $list.clientHeight;
+    // A card's own group header sticks to the top of the list and covers whatever scrolls up under it.
+    const header = el.classList.contains('card') ? el.closest('.group')?.querySelector('.group-header') : null;
+    const edge = view.top + $list.clientTop;
+    // The header sticks inside the list's padding, so its bottom is the padding plus its own height below the edge.
+    const top = header ? edge + (parseFloat(getComputedStyle($list).paddingTop) || 0) + header.getBoundingClientRect().height : edge;
+    const bottom = edge + $list.clientHeight;
     const r = el.getBoundingClientRect();
     if (r.top < top && r.bottom > bottom) return; // taller than the list and already across it
     if (r.top < top) $list.scrollTop += r.top - top;
