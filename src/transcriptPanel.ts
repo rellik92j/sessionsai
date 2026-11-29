@@ -213,6 +213,11 @@ export class TranscriptPanels {
   /** A write of `zoom` to the setting, waiting for the wheel to stop. */
   private zoomTimer: NodeJS.Timeout | undefined;
   private zoomWriting = false;
+  /**
+   * The setting's own level as last known: read at start, then whatever our last successful write put there or an edit
+   * changed it to. A change event that leaves the setting at it is not an edit (see applyZoomSetting).
+   */
+  private zoomSaved = this.zoom;
   /** The plan's usage limits as last read by any chat in this window. */
   private usageLimits?: UsageLimits;
 
@@ -392,13 +397,28 @@ export class TranscriptPanels {
     return this.zoom;
   }
 
-  /** Applies a transcriptZoom setting changed by hand (settings.json, the Settings editor, another window). */
+  /**
+   * Applies a transcriptZoom setting changed by hand (settings.json, the Settings editor, another window). An edit made
+   * while a wheel step's write is still waiting wins: the waiting write is dropped, so it can't put the old level back.
+   */
   applyZoomSetting(): void {
-    // Our own write, or one still to come, carries the level the tabs already show.
-    if (this.zoomTimer || this.zoomWriting) {
+    // The change our own write makes, reported while the write is under way.
+    if (this.zoomWriting) {
       return;
     }
     const value = zoomSetting();
+    // The setting's level is unchanged: our last write reported late, or a change that doesn't reach the level in force
+    // here (a Global one under a workspace's own level, as another window's zoom makes). Not an edit, so a waiting
+    // write still goes ahead. Comparing with the setting's last known level, not with our last write, keeps an edit
+    // back to that write's level, after another edit replaced it, from being taken for its late report.
+    if (value === this.zoomSaved) {
+      return;
+    }
+    this.zoomSaved = value;
+    if (this.zoomTimer) {
+      clearTimeout(this.zoomTimer);
+      this.zoomTimer = undefined;
+    }
     if (value !== this.zoom) {
       this.setZoom(value, false, false);
     }
@@ -424,7 +444,10 @@ export class TranscriptPanels {
       const inspect = config.inspect?.<number>('transcriptZoom');
       const workspace = inspect?.workspaceValue !== undefined;
       const value = this.zoom === 100 && !workspace ? undefined : this.zoom;
+      const level = this.zoom;
       await config.update('transcriptZoom', value, workspace ? vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global);
+      // Only once the write has gone through: a failed one leaves the setting where it was.
+      this.zoomSaved = level;
     } catch (err) {
       logChat(`Could not save the transcript zoom: ${(err as Error).message}`);
     } finally {

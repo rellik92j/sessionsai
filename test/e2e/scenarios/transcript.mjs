@@ -278,6 +278,7 @@ function branchLog(log) {
 const ZOOM_PROMPT = 'E2E transcript zoom with the wheel';
 const ZOOM_TABS_PROMPT = 'E2E transcript zoom in every tab';
 const ZOOM_OTHER_PROMPT = 'E2E transcript zoom, the other tab';
+const ZOOM_STATS_PROMPT = 'E2E transcript zoom and the top bar stats';
 
 /** Twelve questions and answers, each answer a few paragraphs, so there is a message at the top to keep there. */
 function zoomLog(prompt) {
@@ -758,6 +759,52 @@ export default {
           await waitZoom(ctx, 1.5, 'the tab to follow transcriptZoom set to 150 in settings.json');
           editZoomSetting(ctx, undefined);
           await waitZoom(ctx, 1, 'the tab to go back to 100% once the setting is removed');
+        } finally {
+          await putZoomBack(ctx);
+        }
+      },
+    },
+    {
+      name: 'transcript-zoom-stats-in-top-bar',
+      prompt: ZOOM_STATS_PROMPT,
+      log: (info) => logOf(info, zoomLog(ZOOM_STATS_PROMPT)),
+      async run(ctx) {
+        /** Scrolls so the hero's bottom edge sits `gap` px below the top bar's (above it when negative). */
+        const heroAt = async (gap) =>
+          (await page(ctx)).evaluate((gap) => {
+            const bar = document.querySelector('.topbar').getBoundingClientRect().bottom;
+            const hero = document.querySelector('.hero').getBoundingClientRect().bottom;
+            window.scrollBy(0, hero - (bar + gap));
+          }, gap);
+        const statsInBar = async () => (await page(ctx)).evaluate(() => document.body.classList.contains('hero-hidden'));
+        /** The stats move into the top bar just as the hero goes under it, not sooner or later. */
+        const checkEdge = async (level) => {
+          await heroAt(10);
+          await waitFor(`at ${level}, the stats to stay out of the top bar while the hero shows 10 px under it`, async () => !(await statsInBar()), 3_000);
+          await heroAt(-10);
+          await waitFor(`at ${level}, the stats to move into the top bar once the hero is 10 px under it`, statsInBar, 3_000);
+          await heroAt(10);
+          await waitFor(`at ${level}, the stats to leave the top bar when the hero shows again`, async () => !(await statsInBar()), 3_000);
+        };
+        try {
+          await openTranscript(ctx);
+          assert((await zoomOf(ctx)) === 1, 'the transcript starts at 100%');
+          const barHeight = async () => (await page(ctx)).evaluate(() => document.querySelector('.topbar').getBoundingClientRect().height);
+          const bar0 = await barHeight();
+          await checkEdge('100%');
+
+          // Zoomed in, the bar is taller: the point the stats move at moves with it.
+          await ctrlWheel(ctx, -100, 3);
+          await waitZoom(ctx, 1.5, 'Ctrl+wheel to zoom in to 150%');
+          const bar1 = await barHeight();
+          // More than the 10 px either side checked, so a point measured at the 100% height would fail the check.
+          assert(bar1 - bar0 > 12, `the top bar should be more than 12 px taller at 150%: ${bar0} then ${bar1}`);
+          await checkEdge('150%');
+
+          // And back down, without the page being rebuilt in between.
+          await ctrlWheel(ctx, 100, 3);
+          await waitZoom(ctx, 1, 'Ctrl+wheel to zoom back out to 100%');
+          await checkEdge('100% again');
         } finally {
           await putZoomBack(ctx);
         }
