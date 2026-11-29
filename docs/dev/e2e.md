@@ -144,8 +144,13 @@ meantime. A scenario that double-clicks a card waits until the page has no Keep 
 A scenario opens the Command Palette with `openCommandPalette(page)` from `harness.mjs`, which uses View > Command
 Palette, never its own copy. F1 can be lost to a webview that has the keyboard. An item in a VS Code menu ignores
 `click`: it runs on `mouseup`, and it only starts listening for that 100 ms after it is drawn. A click that lands
-sooner leaves the menu open with the item highlighted and nothing run (SA-104). So the helper waits a moment after the
-item shows, and clicks again, reopening the menu if it closed, until the palette is there.
+sooner leaves the menu open with the item highlighted and nothing run (SA-104). So every click on a menu item, in a
+right-click menu (`sidebarMenu`, the `sidebar` area's `cardMenuPick`, `other-tools`' `cardMenu`) or the View menu, goes
+through `clickMenuItem(item)` in `harness.mjs`. It waits 200 ms after the item shows, and clicks again only while the
+item is still showing, since a menu closes as its action runs. It never opens a right-click menu again: if a click did
+land, a second pick would run Resume, Keep warm or Copy twice (SA-105). `openCommandPalette` alone opens the View menu
+again when it closed with no palette, since a second palette does no harm, and it waits for an input starting with
+`>`, so a picker left showing is never taken for the palette.
 
 ## The stand-in claude
 

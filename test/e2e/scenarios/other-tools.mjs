@@ -11,7 +11,7 @@
 import { mkdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { assert, events, frameWith, waitFor, sidebar } from '../harness.mjs';
+import { assert, clickMenuItem, events, frameWith, waitFor, sidebar } from '../harness.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const DAY = 24 * 3600 * 1000;
@@ -226,12 +226,11 @@ async function menuTitles(ctx, side, id) {
   return (await items.allTextContents()).map((t) => t.trim()).filter(Boolean);
 }
 
-/** Right-clicks the session's card and picks `label` (exactly) from the context menu. */
+/** Right-clicks the session's card and picks `label` (exactly) from the context menu (see clickMenuItem). */
 async function cardMenu(ctx, side, id, label) {
   await side.click(cardSel(id), { button: 'right' });
   const item = ctx.page.locator('.monaco-menu .action-item', { hasText: new RegExp(`^\\s*${label}\\s*$`) }).first();
-  await item.waitFor({ state: 'visible', timeout: 10_000 });
-  await item.click();
+  await clickMenuItem(item, { what: `"${label}" in the card's menu` });
 }
 
 const text = async (frame, selector) => frame.$$eval(selector, (els) => els.map((e) => (e.textContent || '').replace(/\s+/g, ' ').trim()));

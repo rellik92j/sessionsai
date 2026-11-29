@@ -10,7 +10,7 @@
 
 import { mkdirSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { assert, events, frameWith, openCommandPalette, projectDirName, scrolledWebviews, sidebar, transcript, waitFor } from '../harness.mjs';
+import { assert, clickMenuItem, events, frameWith, openCommandPalette, projectDirName, scrolledWebviews, sidebar, transcript, waitFor } from '../harness.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const MIN = 60_000;
@@ -429,12 +429,11 @@ async function cardMenu(page, frame, id) {
   return labels;
 }
 
-/** Right-clicks the card `id` and picks `label`. */
+/** Right-clicks the card `id` and picks `label` (see clickMenuItem). */
 async function cardMenuPick(page, frame, id, label) {
   await frame.click(cardSel(id), { button: 'right' });
   const item = page.locator('.monaco-menu .action-item', { hasText: label }).first();
-  await item.waitFor({ state: 'visible', timeout: 10_000 });
-  await item.click();
+  await clickMenuItem(item, { what: `"${label}" in the card's menu` });
 }
 
 /** The card's cache tag: its text, and whether it shows the session as kept warm. */
