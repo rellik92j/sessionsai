@@ -1240,6 +1240,11 @@ const SCENARIOS = [
       // A message now waits as well; the chat it starts takes Remote Control, so nothing is refused or comes back.
       await sendWhileFinishing(ctx, first);
       assert(/Turning on Remote Control/.test(await infoText()), 'Remote Control stopped showing as turning on when the message was sent');
+      // `/rc` again (SA-98): the first request carries on, so it is taken and ignored, with no notice to turn it on later.
+      await send(await transcript(ctx), '/rc');
+      await waitFor('the box to empty after the second /rc', async () => (await composerText(ctx)) === '', 5_000);
+      assert(!(await notice()), `the second /rc showed a notice: "${await notice()}"`);
+      assert(/Turning on Remote Control/.test(await infoText()), 'Remote Control stopped showing as turning on after the second /rc');
       await newChatGets(ctx, [first]);
       const exit = events(ctx.s, ctx.id).find((e) => e.event === 'exit');
       const rc = await waitEvent(ctx.s, ctx.id, 'remote-control', (e) => e.enabled === true, 15_000);
