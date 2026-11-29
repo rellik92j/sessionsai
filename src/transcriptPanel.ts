@@ -1161,17 +1161,18 @@ export class TranscriptPanels {
       this.postChat(tab);
       return true;
     }
+    if (tab.remoteStarting) {
+      // Asked again while it is turning on: the first request carries on, also when a message sent since then waits
+      // and is to take it into the chat it starts (chatSend).
+      accepted();
+      return true;
+    }
     if (tab.waiting) {
       // Messages wait for an ended chat to exit; the new chat they start can take Remote Control after that. Only `/rc`
       // gets here (the button is hidden meanwhile), so the chat says why nothing happened.
       tab.notice = REMOTE_WAITS_NOTICE;
       this.postChat(tab);
       return false;
-    }
-    if (tab.remoteStarting) {
-      // Asked again while it is turning on: the first request carries on.
-      accepted();
-      return true;
     }
     const key = sessionKey(tab.session);
     if (!tab.chat?.active && ![...this.closing.values()].some((c) => c.key === key) && this.hooks.terminalFor?.(tab.session)) {
