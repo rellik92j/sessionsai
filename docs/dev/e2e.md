@@ -21,9 +21,12 @@ An unknown area or scenario name exits 2 and lists the valid ones. The flags com
 
 ### When to run what
 
-The e2e suite is for UI changes, and a PR runs only the area it changes: a change to the transcript chat runs
-`--area chat`, a sidebar change runs `--area sidebar`. The full suite (no flag) runs before each release. It is not in
-CI, and a change with no UI (parsers, data, docs, scripts) runs none. Give the count from the last line in the PR body.
+The e2e suite is for UI changes. A PR runs only the scenarios it adds or touches, once, with
+`--only <name>[,<name>]`. A whole area (`--area <name>`) is for a change to something every scenario in that area goes
+through: the shared e2e helpers, the stand-in `claude`, or the page's common wiring. A fix round reruns only the
+scenarios for what it changed. The full suite (no flag) runs before each release, not on each PR and not in CI. A change
+with no UI (parsers, data, docs, scripts) runs none. The PR body names the scenarios run and gives the count from the
+last line.
 
 It bundles `dist/extension.js` first, so it tests the working tree as it is. A VS Code window opens on the desktop
 while it runs; leave it alone until it closes. The first run downloads VS Code (stable), about 1 GB on disk once
@@ -418,7 +421,7 @@ In the PR's worktree:
 git fetch origin
 git switch --detach origin/<branch>
 npm ci
-npm run test:e2e -- --area <the area the PR changes>
+npm run test:e2e -- --only <the scenarios the PR adds or touches>
 ```
 
 `npm ci` is needed when the branch changed `package-lock.json`; the VS Code download is shared, so a new worktree
