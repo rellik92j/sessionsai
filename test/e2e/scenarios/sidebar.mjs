@@ -393,7 +393,17 @@ async function pick(page, title, label) {
     .first();
   await row.waitFor({ state: 'visible', timeout: 10_000 });
   await row.click();
-  await waitFor('the picker to close', async () => !(await quickInput(page).isVisible()), 10_000);
+  await waitFor(`the picker "${title}" to close`, async () => !(await pickerShowing(page, title)), 10_000);
+}
+
+/**
+ * Whether the picker titled `title` is still the one showing. A pick that opens another picker (a session, then its
+ * keep-warm menu) reuses the same widget about 20-40 ms later (SA-103), so "no picker" may never be seen between them;
+ * another title showing means this one has closed.
+ */
+async function pickerShowing(page, title) {
+  const w = quickInput(page);
+  return (await w.isVisible()) && ((await w.locator('.quick-input-title').first().innerText()) || '').includes(title);
 }
 
 /** Runs a command from View > Command Palette: a key press can be lost to the webview that has the keyboard. */

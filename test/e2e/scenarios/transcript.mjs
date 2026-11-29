@@ -403,7 +403,17 @@ async function pick(ctx, title, label) {
     .first();
   await row.waitFor({ state: 'visible', timeout: 10_000 });
   await row.click();
-  await waitFor('the picker to close', async () => !(await quickInput(ctx).isVisible()), 10_000);
+  await waitFor(`the picker "${title}" to close`, async () => !(await pickerShowing(ctx, title)), 10_000);
+}
+
+/**
+ * Whether the picker titled `title` is still the one showing. A pick that opens another picker (Continue in New
+ * Session's tool, then the keep-warm menu) reuses the same widget about 20-40 ms later (SA-103), so "no picker" may
+ * never be seen between them; another title showing means this one has closed.
+ */
+async function pickerShowing(ctx, title) {
+  const w = quickInput(ctx);
+  return (await w.isVisible()) && ((await w.locator('.quick-input-title').first().innerText()) || '').includes(title);
 }
 
 /** The tile's value, sub line and note, the top-bar timer, and whether the tile offers the menu and shows Stop. */
