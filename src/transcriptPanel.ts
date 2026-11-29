@@ -16,7 +16,7 @@ import {
   SessionChat,
   startingPermissionMode,
 } from './claudeChat';
-import { chatModes, chatSpeaker, chatStateMessage, renderLive } from './chatView';
+import { chatModes, chatSpeaker, chatStateMessage, NoticeButton, renderLive } from './chatView';
 import { COPILOT_EXECUTABLE, CopilotChat, DEFAULT_COPILOT_MODE, isCopilotMode } from './copilotChat';
 import { killTurnTree, turnSpawnOptions } from './copilotProcess';
 import { escapeHtml, formatDateTime, formatTokens, formatUsd } from './format';
@@ -152,6 +152,7 @@ const SESSION_ACTIONS = new Set([
   'chatEnd',
   'chatRemote',
   'chatPermission',
+  'showTerminal',
 ]);
 
 /** `/rc` while messages wait for an ended chat: Remote Control is per process, and the new one has not started yet. */
@@ -160,6 +161,17 @@ export const REMOTE_WAITS_NOTICE =
 /** Remote Control with the session open in a terminal: a chat here would be a second process on it. */
 export const REMOTE_TERMINAL_NOTICE =
   'Remote Control needs a running chat here, and this session is open in a terminal. Close the terminal first, or turn Remote Control on in it with /remote-control.';
+/** Show Terminal on that notice, pressed after the terminal has closed: nothing holds the session now. */
+export const REMOTE_TERMINAL_CLOSED_NOTICE = 'That terminal has closed. Turn Remote Control on again to start it here.';
+/** The button on REMOTE_TERMINAL_NOTICE: brings the terminal that has the session forward. */
+const SHOW_TERMINAL_BUTTON: NoticeButton = {
+  command: 'showTerminal',
+  label: 'Show Terminal',
+  icon: 'terminal',
+  title: 'Bring the terminal that has this session forward',
+};
+/** The button the tab's notice carries, if any. */
+const noticeButton = (notice: string | undefined): NoticeButton | undefined => (notice === REMOTE_TERMINAL_NOTICE ? SHOW_TERMINAL_BUTTON : undefined);
 
 /** Where the message box can send: a tool, or "Chat here" in the transcript tab itself (Claude Code and Copilot CLI). */
 export type ComposerTarget = ContinueTarget | 'here';
@@ -1028,6 +1040,17 @@ export class TranscriptPanels {
         case 'chatRemote':
           await this.chatRemote(tab, msg.on === true);
           break;
+        case 'showTerminal': {
+          // Show Terminal on the notice that a terminal has the session. Closed since: the notice says so instead.
+          const terminal = this.hooks.terminalFor?.(tab.session);
+          if (terminal) {
+            terminal.show();
+          } else if (tab.notice === REMOTE_TERMINAL_NOTICE) {
+            tab.notice = REMOTE_TERMINAL_CLOSED_NOTICE;
+            this.postChat(tab);
+          }
+          break;
+        }
         case 'checkLimits':
           if (!tab.run && isClaude(tab.session)) {
             await this.checkLimits();
@@ -1385,7 +1408,7 @@ export class TranscriptPanels {
     const waiting = tab.waiting ?? [];
     panelPost(tab, {
       type: 'chatLive',
-      html: chat || waiting.length || tab.notice ? renderLive(chat?.live.pieces ?? [], !!status?.busy, waiting, chatSpeaker(sourceOf(tab.session)), tab.notice) : '',
+      html: chat || waiting.length || tab.notice ? renderLive(chat?.live.pieces ?? [], !!status?.busy, waiting, chatSpeaker(sourceOf(tab.session)), tab.notice, noticeButton(tab.notice)) : '',
     });
     panelPost(tab, chatStateMessage(status, tab.chatMode, waiting.length, !!tab.remoteStarting));
   }
@@ -1634,7 +1657,7 @@ export class TranscriptPanels {
               mode: tab.chatMode,
               live:
                 shownChat || tab.waiting?.length || tab.notice
-                  ? renderLive(shownChat?.live.pieces ?? [], !!shownChat?.status.busy, tab.waiting, chatSpeaker(sourceOf(session)), tab.notice)
+                  ? renderLive(shownChat?.live.pieces ?? [], !!shownChat?.status.busy, tab.waiting, chatSpeaker(sourceOf(session)), tab.notice, noticeButton(tab.notice))
                   : '',
               state: chatStateMessage(shownChat?.status, tab.chatMode, tab.waiting?.length, !!tab.remoteStarting),
             }

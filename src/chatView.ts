@@ -227,7 +227,7 @@ function renderPiece(p: LivePiece, activeRequest?: string): string {
  * The pending part of the conversation: the user's messages (marked queued while they wait), then Claude's reply as it
  * streams in, with what the log will not show (declined tools, errors). While Claude has said nothing yet, a typing
  * indicator. Then the messages `waiting` for an ended chat to finish its reply and exit, which start a new chat. Last,
- * a `notice` from the tab itself, saying why something asked of it was not done.
+ * a `notice` from the tab itself, saying why something asked of it was not done, with `noticeButton` under it if given.
  */
 export function renderLive(
   pieces: LivePiece[],
@@ -235,6 +235,7 @@ export function renderLive(
   waiting: readonly string[] = [],
   speaker: ChatSpeaker = CLAUDE_SPEAKER,
   notice?: string,
+  noticeButton?: NoticeButton,
 ): string {
   const out: string[] = [];
   let reply: string[] = [];
@@ -271,9 +272,20 @@ export function renderLive(
     );
   }
   if (notice) {
-    out.push(`<div class="chat-notice info tab-notice" role="status"><i class="codicon codicon-info"></i><span>${escapeHtml(notice)}</span></div>`);
+    const button = noticeButton
+      ? `<div class="notice-actions"><button class="btn" data-notice="${escapeHtml(noticeButton.command)}" title="${escapeHtml(noticeButton.title)}"><i class="codicon codicon-${noticeButton.icon}"></i><span>${escapeHtml(noticeButton.label)}</span></button></div>`
+      : '';
+    out.push(`<div class="chat-notice info tab-notice" role="status"><i class="codicon codicon-info"></i><div class="notice-body"><span>${escapeHtml(notice)}</span>${button}</div></div>`);
   }
   return out.join('');
+}
+
+/** A button on the tab's own notice: `command` is the message the page sends when it is pressed. */
+export interface NoticeButton {
+  command: string;
+  label: string;
+  icon: string;
+  title: string;
 }
 
 /**

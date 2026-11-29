@@ -1256,6 +1256,43 @@ const SCENARIOS = [
     },
   },
   {
+    name: 'rc-terminal-show-terminal',
+    prompt: 'E2E /rc while a terminal has the session, then Show Terminal',
+    async run(ctx) {
+      const notice = async () => (await transcript(ctx)).$eval('#chat-live', (el) => el.querySelector('.tab-notice')?.textContent || '');
+      const button = '#chat-live .tab-notice button[data-notice="showTerminal"]';
+      const inTerminal = () => ctx.page.evaluate(() => !!document.activeElement?.closest('.terminal-wrapper, .xterm'));
+      await sidebarMenu(ctx, 'Resume Session');
+      await waitEvent(ctx.s, ctx.id, 'terminal-resume', undefined, 20_000);
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      // `/rc` with the terminal holding the session: refused, and the notice offers Show Terminal (SA-99).
+      await send(frame, '/rc');
+      await waitFor('the notice that the session is open in a terminal', async () => /this session is open in a terminal/.test(await notice()), 5_000);
+      assert(await frame.$eval(button, (b) => b.textContent.trim() === 'Show Terminal'), 'the notice has no Show Terminal button');
+      await frame.click('#composer-input');
+      await waitFor('the keyboard to be in the transcript', async () => !(await inTerminal()), 5_000);
+      await frame.click(button);
+      await waitFor('the terminal to have the keyboard', inTerminal, 5_000);
+      assert(/this session is open in a terminal/.test(await notice()), 'Show Terminal took the notice away');
+      // Close the terminal (its shell exits), then Show Terminal again: the notice says it has closed, with no button.
+      await ctx.page.keyboard.type('exit');
+      await ctx.page.keyboard.press('Enter');
+      await waitFor(
+        'the notice to say the terminal has closed',
+        async () => {
+          const f = await transcript(ctx);
+          if (await f.$(button)) await f.click(button);
+          return /That terminal has closed/.test(await notice());
+        },
+        15_000,
+        500,
+      );
+      assert(!(await (await transcript(ctx)).$(button)), 'the closed notice still has Show Terminal');
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'start'), 'a chat process started next to the terminal');
+    },
+  },
+  {
     name: 'waiting-message-queue-button',
     prompt: 'E2E queue with the button while the ended chat finishes',
     async run(ctx) {

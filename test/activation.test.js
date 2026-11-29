@@ -134,7 +134,12 @@ function fakeVscode(state) {
         return panel;
       },
       onDidCloseTerminal: () => disposable,
-      createTerminal: (options) => (state.terminals.push(options), { show() {}, sendText(t) { options.sent = t; } }),
+      // `shown` counts show() calls; `terminal` is the object returned, so a test can close it (exitStatus).
+      createTerminal: (options) => {
+        const terminal = { show() { options.shown = (options.shown ?? 0) + 1; }, sendText(t) { options.sent = t; } };
+        state.terminals.push(Object.assign(options, { terminal }));
+        return terminal;
+      },
       showErrorMessage: (m) => state.errors.push(m),
       showWarningMessage: async () => undefined,
       showInformationMessage: async (m) => (state.infos?.push(m), undefined),
@@ -1713,6 +1718,27 @@ test('Chat here: refuses a second writer, shows start errors in the tab, and spa
     await panel.onMessage({ command: 'chatRemote', on: true });
     assert.deepEqual(warnings, [], 'no toast for the button either');
     assert.match(posted('chatLive').at(-1).html, /tab-notice.*this session is open in a terminal/);
+    // The notice's Show Terminal button (SA-99) brings that terminal forward, and leaves the notice as it was.
+    assert.match(posted('chatLive').at(-1).html, /tab-notice.*<button class="btn" data-notice="showTerminal"[^>]*>.*Show Terminal/);
+    const held = state.terminals.at(-1);
+    state.panelPosts.length = 0;
+    await panel.onMessage({ command: 'showTerminal' });
+    assert.equal(held.shown, 2, 'shown once by Resume, once by the button');
+    assert.equal(posted('chatLive').length, 0, 'the notice stays');
+    // Closed since: the button shows nothing, and the notice says the terminal has closed, with no button.
+    held.terminal.exitStatus = { code: 0 };
+    await panel.onMessage({ command: 'showTerminal' });
+    assert.equal(held.shown, 2, 'a closed terminal is not shown');
+    assert.match(posted('chatLive').at(-1).html, /tab-notice.*That terminal has closed\. Turn Remote Control on again/);
+    assert.doesNotMatch(posted('chatLive').at(-1).html, /data-notice/);
+    assert.deepEqual(warnings, []);
+    // Pressed again on the redrawn page (a click that was on its way): nothing changes.
+    state.panelPosts.length = 0;
+    await panel.onMessage({ command: 'showTerminal' });
+    assert.equal(posted('chatLive').length, 0);
+    // Resumed again: a new terminal has the session.
+    await state.commands['claudeSessions.resume']({ sessionKey: `claude:${ID}` });
+    assert.equal(state.terminals.length, 2);
     // The next message takes the notice away.
     assert.equal(await chatSend('hello'), 'sendFailed');
     warnings.pop();
