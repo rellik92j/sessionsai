@@ -500,6 +500,40 @@ export async function sidebarMenu(ctx, label) {
   await item.click();
 }
 
+/**
+ * Opens the Command Palette from View > Command Palette and waits for it to show. The menu is used rather than a key,
+ * which can be lost to the webview that has the keyboard.
+ *
+ * A menu item ignores `click`. It runs on `mouseup`, and only listens for it from 100 ms after it is drawn (VS Code's
+ * menu.ts arms it with a `RunOnceScheduler`). A click that lands sooner only highlights the item, and the menu stays
+ * open with the palette never shown (SA-104: a mouseup 0 or 50 ms after the item is drawn is ignored, one at 150 ms
+ * runs it). It was seen on the first palette of an `--only` run, likely while the window is still busy starting and
+ * the timer runs late. So the click waits a little after the item shows, and is repeated, with the menu opened again
+ * if it closed, until the palette is there.
+ */
+export async function openCommandPalette(page) {
+  const widget = page.locator('.quick-input-widget');
+  const item = page.locator('.monaco-menu .action-item', { hasText: 'Command Palette' }).first();
+  await waitFor(
+    'View > Command Palette to open the palette',
+    async () => {
+      if (await widget.isVisible()) return true;
+      if (!(await item.isVisible())) {
+        await page.locator('.menubar .menubar-menu-button', { hasText: 'View' }).first().click();
+        await item.waitFor({ state: 'visible', timeout: 5_000 });
+      }
+      await sleep(200);
+      await item.click({ timeout: 5_000 });
+      return widget.waitFor({ state: 'visible', timeout: 2_000 }).then(
+        () => true,
+        () => false,
+      );
+    },
+    20_000,
+    0,
+  );
+}
+
 /** Waits for the in-page modal (window.dialogStyle custom) and returns it. */
 export async function modal(ctx, text) {
   const box = ctx.page.locator('.monaco-dialog-box', { hasText: text }).first();

@@ -14,7 +14,7 @@
 
 import { mkdirSync, readFileSync, realpathSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { assert, click, events, openTranscript, projectDirName, sidebar, sidebarMenu, transcript, waitFor } from '../harness.mjs';
+import { assert, click, events, openCommandPalette, openTranscript, projectDirName, sidebar, sidebarMenu, transcript, waitFor } from '../harness.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -166,10 +166,12 @@ async function cancelStep(ctx) {
   await waitFor('the picker to close', async () => !(await widget(ctx).isVisible()), 10_000, 150);
 }
 
-/** Opens the command palette, types the command's title (without a trailing …) and clicks the row with its exact title. */
+/**
+ * Opens the command palette (see openCommandPalette: the View menu, since F1 can be lost to a webview that has the
+ * keyboard), types the command's title (without a trailing …) and clicks the row with its exact title.
+ */
 async function palette(ctx, title) {
-  await ctx.page.keyboard.press('F1');
-  await widget(ctx).waitFor({ state: 'visible', timeout: 10_000 });
+  await openCommandPalette(ctx.page);
   await ctx.page.keyboard.type(title.replace(/…$/, ''));
   // The first row is not always the command (Search Sessions… ranks below Search Sessions for This File).
   const row = ctx.page.locator('.quick-input-list .monaco-list-row').filter({ has: ctx.page.locator('.label-name', { hasText: exact(title) }) }).first();

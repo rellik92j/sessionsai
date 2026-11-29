@@ -141,6 +141,12 @@ double-click then turns it into a tab of its own and brings it forward, which cl
 meantime. A scenario that double-clicks a card waits until the page has no Keep open button before it goes on, as
 `overview-opens` does before View > Command Palette.
 
+A scenario opens the Command Palette with `openCommandPalette(page)` from `harness.mjs`, which uses View > Command
+Palette, never its own copy. F1 can be lost to a webview that has the keyboard. An item in a VS Code menu ignores
+`click`: it runs on `mouseup`, and it only starts listening for that 100 ms after it is drawn. A click that lands
+sooner leaves the menu open with the item highlighted and nothing run (SA-104). So the helper waits a moment after the
+item shows, and clicks again, reopening the menu if it closed, until the palette is there.
+
 ## The stand-in claude
 
 It speaks the stream-json protocol of `claude -p --resume <id> --input-format stream-json --output-format stream-json`
@@ -202,7 +208,7 @@ that its `pid` is gone instead.
 Scenarios are grouped by what they exercise, one module per area in `test/e2e/scenarios/`: `chat`, `transcript`,
 `sidebar`, `resume`, `overview` and `other-tools`. The runner finds areas by file name, so an
 area's name is its file name and no list needs editing. Two people adding scenarios to different areas never touch the
-same file. Shared steps (`openTranscript`, `chatHere`, `send`, `click`, `sidebarMenu`, `modal`, `assert`, `waitFor`,
+same file. Shared steps (`openTranscript`, `chatHere`, `send`, `click`, `sidebarMenu`, `openCommandPalette`, `modal`, `assert`, `waitFor`,
 `waitEvent`, ...) live in `harness.mjs`; a helper only one area uses stays in that area's module.
 
 An area module exports `{ name, scenarios, sessions? }` as its default. Each scenario's `prompt` creates its own
