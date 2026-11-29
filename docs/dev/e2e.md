@@ -125,6 +125,9 @@ webview sets the scroller's `scrollTop` itself, as `cardButton` in `resume.mjs` 
 the same way: `transcript-prompt-cost`'s card, left above the list by the scenario before, scrolled the sidebar's box by
 0.67 px and its click was now and then lost (SA-70). So `openTranscript` and `cardButton` first centre the card by
 scrolling the list itself (`centreCard` in `harness.mjs`), and `openTranscript`'s timeout names any box left scrolled.
+`centreCard` finds the card and scrolls in one `evaluate`. A `$eval` finds the element and runs the function on it in
+two round trips, and the sidebar re-renders its whole list on every state message, so a re-render in between handed
+the function a card no longer in the page, with no `.list` around it (SA-108).
 A card's quick-action buttons need more than that. They fade in over 0.12 s once the card is hovered, so a click right
 after the hover finds the button "not stable", and Playwright retries each time with a forced `scrollIntoView` (block
 end, center, start, in turn). That moves the list from under the mouse and puts the card under the sticky group header,
