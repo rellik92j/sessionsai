@@ -131,9 +131,14 @@ function fakeVscode(state) {
         panel.onDidDispose = (f) => ((panel.dispose = f), disposable);
         panel.webview.onDidReceiveMessage = (f) => ((panel.onMessage = f), disposable);
         state.panels.push(panel);
+        // A test can change a new panel before the extension uses it (make setting its page take time, say).
+        state.onPanel?.(panel);
         return panel;
       },
       onDidCloseTerminal: () => disposable,
+      // A test fires these as if the window lost focus or another terminal became the active one.
+      onDidChangeWindowState: (state.windowState = new EventEmitter()).event,
+      onDidChangeActiveTerminal: (state.activeTerminal = new EventEmitter()).event,
       // `shown` counts show() calls; `terminal` is the object returned, so a test can close it (exitStatus).
       createTerminal: (options) => {
         const terminal = { show() { options.shown = (options.shown ?? 0) + 1; }, sendText(t) { options.sent = t; } };
@@ -429,8 +434,8 @@ test('bundled extension activates, fills the sidebar, and renders a transcript',
     background.active = false;
     await background.onMessage({ command: 'pageLoaded' });
     assert.deepEqual(backgroundReveals, [], 'a tab that is no longer active is not brought forward');
-    // A page that loads late (a big log, a slow git call) leaves focus alone: by then the reader may be typing in a
-    // terminal or the sidebar, which does not make the tab inactive.
+    // A page that loads late after it was set leaves focus alone: by then the reader may be typing in a terminal or
+    // the sidebar, which does not make the tab inactive.
     background.dispose();
     await open('hhhh');
     assert.equal(state.panels.length, 7, 'hhhh opens in a new preview tab');
@@ -444,7 +449,64 @@ test('bundled extension activates, fills the sidebar, and renders a transcript',
     } finally {
       Date.now = realNow;
     }
-    assert.deepEqual(lateReveals, [], 'a page that loads 2 s after its tab opened does not take the keyboard');
+    assert.deepEqual(lateReveals, [], 'a page that loads 2 s after it was set does not take the keyboard');
+
+    // The time spent before the page is set (reading a big log, a slow git call) does not count: the reader is waiting
+    // for the tab, so a page set 2 s after the tab opened still takes the keyboard when it loads at once (SA-70).
+    // The fake's clock jumps 2 s as the extension sets the new tab's page.
+    late.dispose();
+    let skew = 0;
+    Date.now = () => realNow() + skew;
+    state.onPanel = (panel) => {
+      let html = '';
+      Object.defineProperty(panel.webview, 'html', {
+        get: () => html,
+        set: (v) => {
+          if (!html) skew += 2_000;
+          html = v;
+        },
+      });
+    };
+    let slowReveals;
+    try {
+      await open('iiii');
+      const slow = state.panels[7];
+      assert.equal(state.panels.length, 8, 'iiii opens in a new preview tab');
+      slowReveals = reveals(slow);
+      Object.assign(slow, { active: true, viewColumn: 1 });
+      await slow.onMessage({ command: 'pageLoaded' });
+      slow.dispose();
+    } finally {
+      Date.now = realNow;
+      delete state.onPanel;
+    }
+    assert.equal(skew, 2_000, 'the page was set 2 s after the tab opened');
+    assert.deepEqual(slowReveals, [[1, false]], 'a page set late but loaded at once takes the keyboard');
+
+    // Opens a new preview tab for `id`, does `meanwhile` before its page loads, and returns the tab's reveals.
+    const loadAfter = async (id, meanwhile) => {
+      await open(id);
+      const panel = state.panels[state.panels.length - 1];
+      const calls = reveals(panel);
+      Object.assign(panel, { active: true, viewColumn: 1 });
+      await meanwhile();
+      calls.length = 0; // only what the page's load does
+      await panel.onMessage({ command: 'pageLoaded' });
+      panel.dispose();
+      return calls;
+    };
+    // The reader clicks or types somewhere else while the page loads: it stays there, though the tab is still active.
+    assert.deepEqual(await loadAfter('jjjj', () => handler({ type: 'input' })), [], 'a click in the sidebar meanwhile keeps the keyboard there');
+    assert.deepEqual(await loadAfter('kkkk', () => state.windowState.fire({ focused: false })), [], 'the window losing focus meanwhile');
+    assert.deepEqual(await loadAfter('llll', () => state.activeTerminal.fire({})), [], 'another terminal becoming active meanwhile');
+    // A click before the tab opened (the one that opens it) does not count, and neither does the second click of a
+    // double-click, which asks for the same tab again.
+    handler({ type: 'input' });
+    const doubleClick = async () => {
+      handler({ type: 'input' });
+      await open('mmmm', [], true);
+    };
+    assert.deepEqual(await loadAfter('mmmm', doubleClick), [[1, false]], 'the second click of a double-click meanwhile');
 
     // Continue in new session: the CLI is the terminal's process, with the handoff as one argument (no shell typing).
     await state.panels[0].onMessage({ command: 'continueInNewSession' });
@@ -536,10 +598,11 @@ test('bundled extension activates, fills the sidebar, and renders a transcript',
     assert.deepEqual(state.errors, []);
 
     // Overview: one editor tab, filled when its page is ready, for the range the page asks for.
+    const panelsBefore = state.panels.length;
     await state.commands['claudeSessions.openOverview']();
     await state.commands['claudeSessions.openOverview']();
     const overview = state.panels[state.panels.length - 1];
-    assert.equal(state.panels.length, 8, 'overview opened once');
+    assert.equal(state.panels.length, panelsBefore + 1, 'overview opened once');
     assert.match(overview.webview.html, /overview\.js/);
     state.panelPosts.length = 0;
     overview.onMessage({ type: 'ready', range: 7, scope: 'workspace' });

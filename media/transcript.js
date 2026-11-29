@@ -3,7 +3,12 @@
   const vscode = acquireVsCodeApi();
   const saved = vscode.getState() || {};
   // A new tab is focused by the workbench before its page exists, and that focus is lost; the extension gives it again.
-  vscode.postMessage({ command: 'pageLoaded' });
+  // Only once the page's `load` has fired: VS Code's webview host keeps a new page in a hidden pending frame until then
+  // and only makes it the frame that takes focus on that event. A focus request that arrives sooner, while there is no
+  // such frame yet, goes to the host itself and the keyboard can stay where it was (SA-70).
+  const pageLoaded = () => vscode.postMessage({ command: 'pageLoaded' });
+  if (document.readyState === 'complete') pageLoaded();
+  else window.addEventListener('load', pageLoaded, { once: true });
 
   /** The page's zoom, 1 at 100% (see "zoom" below). */
   function zoomFactor() {

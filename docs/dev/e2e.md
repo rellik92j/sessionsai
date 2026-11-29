@@ -121,7 +121,11 @@ nothing, a right-click on a card opened no menu. `resume`'s card buttons did thi
 card with `scrollIntoView`), and every later sidebar scenario ran with the box scrolled, which is why
 `sidebar-search-help` failed in multi-area runs and passed alone (SA-64). So a scenario that needs to scroll in a
 webview sets the scroller's `scrollTop` itself, as `cardButton` in `resume.mjs` does, rather than calling
-`scrollIntoView`. The pages do the same: the sidebar's arrow keys, the transcript's find (F3) and its jump to a prompt
+`scrollIntoView`. A plain Playwright click on a card out of view does it too, since Playwright scrolls the card into view
+the same way: `transcript-prompt-cost`'s card, left above the list by the scenario before, scrolled the sidebar's box by
+0.67 px and its click was now and then lost (SA-70). So `openTranscript` and `cardButton` first centre the card by
+scrolling the list itself (`centreCard` in `harness.mjs`), and `openTranscript`'s timeout names any box left scrolled.
+The pages do the same: the sidebar's arrow keys, the transcript's find (F3) and its jump to a prompt
 scroll only the page's own scrollers (SA-69). The jump is a click on an in-page link (`href="#msg-0"`), which VS Code's
 own script around the page also handles with a `scrollIntoView` of its own, so the page stops that click from going
 further. `sidebar-arrow-keys-scroll-the-list`, `transcript-search-highlights` and `transcript-details-panel` check
@@ -130,7 +134,12 @@ with `scrolledWebviews` that every box is still at 0 afterwards.
 One side effect to know when writing a scenario: with no preview tab left to reuse, the first transcript a scenario
 opens from the sidebar is a new tab. The workbench focuses a new webview tab before its page has loaded, and that focus
 is lost, so the extension focuses the tab again once its first page has loaded (the page's `pageLoaded` message in
-`src/transcriptPanel.ts`), provided that page came within 1.5 s of the tab opening (`FOCUS_ON_LOAD_MS`). A key pressed on the page itself (`frame.press('body', 'F3')`) only reaches the page once
+`src/transcriptPanel.ts`). It does so provided the page loaded within 1.5 s of being set (`FOCUS_ON_LOAD_MS`; the time
+spent reading the log before that does not count) and nothing else took the keyboard since the tab opened: no click or
+key in the sidebar, no other terminal made active, and the window kept its focus. The page sends `pageLoaded` on its
+`load` event, since only then does VS Code's webview host make it the frame that takes focus. Sent sooner, a focus
+request could find no such frame and go to the host instead, the likely reason the keyboard now and then stayed in the
+sidebar search box in `transcript-search-highlights` (SA-70). A key pressed on the page itself (`frame.press('body', 'F3')`) only reaches the page once
 that has happened, since `body` cannot take focus, so a scenario that presses keys in a new transcript first waits until
 the page's `document.hasFocus()` is true, as `transcript-search-highlights` does before F3. It does not click into the
 page: that would hide a tab that never took the keyboard.

@@ -118,6 +118,8 @@ export class SidebarView implements vscode.WebviewViewProvider {
     private readonly liveFor: (s: SessionInfo) => LiveCard | undefined = () => undefined,
     /** The session's prompt cache as keep-warm sees it: its expiry from the last refresh, and whether it is kept warm. */
     private readonly keepWarmFor: (s: SessionInfo) => KeepWarmCard | undefined = () => undefined,
+    /** The reader clicked or pressed a key in the sidebar, so the keyboard is here now. */
+    private readonly onInput: () => void = () => undefined,
   ) {
     model.onDidChange(() => this.postState());
   }
@@ -237,6 +239,9 @@ export class SidebarView implements vscode.WebviewViewProvider {
         break;
       case 'refresh':
         vscode.commands.executeCommand('claudeSessions.refresh');
+        break;
+      case 'input':
+        this.onInput();
         break;
       case 'search': {
         // Searching happens in the extension host (transcript text never goes to the webview); it gets back the

@@ -600,6 +600,12 @@
     }
   });
 
+  // A click or key here puts the keyboard in the sidebar. The extension then keeps a transcript tab opened before it
+  // from taking the keyboard back when its page loads. Capture phase, so handlers that stop the event still report it.
+  const input = () => vscode.postMessage({ type: 'input' });
+  document.addEventListener('pointerdown', input, true);
+  document.addEventListener('keydown', input, true);
+
   $list.addEventListener('scroll', () => document.body.classList.toggle('scrolled', $list.scrollTop > 2), { passive: true });
 
   window.addEventListener('message', (e) => {

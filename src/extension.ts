@@ -261,6 +261,8 @@ export function activate(context: vscode.ExtensionContext): void {
       return p && { label: liveLabel(p), busy: p.status === 'busy' };
     },
     (s) => transcripts.keepWarmCard(s),
+    // A transcript tab opened before this click or key leaves the keyboard in the sidebar when its page loads.
+    () => transcripts.focusMovedElsewhere(),
   );
   // Keep-warm: the cards' cache tags and right-click entries, and the status bar item while any session is kept warm.
   const keepWarmItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);

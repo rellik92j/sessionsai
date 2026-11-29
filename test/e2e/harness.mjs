@@ -455,11 +455,35 @@ export async function sidebar(ctx) {
   return frameWith(page, selector, `the sidebar card of ${ctx.title}`);
 }
 
+/**
+ * Scrolls the sidebar's list so the card `selector` sits in the middle of it, before a click on the card. Centred,
+ * because a card scrolled to the very top of a long list sits under the sticky group header. Only the list scrolls:
+ * left to Playwright, a click on a card out of view scrolls every ancestor up through the frames, the workbench's box
+ * around the webview with them (by 0.67 px in a multi-area run), and a click into a scrolled box can be lost (see
+ * unscrollWebviews, SA-64, SA-70).
+ */
+export async function centreCard(side, selector) {
+  await side.$eval(selector, (el) => {
+    const list = el.closest('.list');
+    const [r, l] = [el.getBoundingClientRect(), list.getBoundingClientRect()];
+    list.scrollTop += r.top - l.top - (l.height - r.height) / 2;
+  });
+}
+
 /** Opens the session's transcript from its sidebar card and returns the transcript's webview frame. */
 export async function openTranscript(ctx) {
   const side = await sidebar(ctx);
-  await side.click(`.card[data-id$=":${ctx.id}"]`);
-  return transcript(ctx);
+  const card = `.card[data-id$=":${ctx.id}"]`;
+  await centreCard(side, card);
+  await side.click(card);
+  try {
+    return await transcript(ctx);
+  } catch (err) {
+    // A lost click shows here. Say whether a box around a webview was scrolled, the known way to lose one.
+    const boxes = await scrolledWebviews(ctx.page).catch(() => 'unknown');
+    err.message += `; boxes around webviews scrolled: ${JSON.stringify(boxes)}`;
+    throw err;
+  }
 }
 
 /** The session's open transcript frame. */
