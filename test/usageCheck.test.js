@@ -4,8 +4,15 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('events');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
-const { UsageChecker, USAGE_CHECK_ARGS } = require('../out/usageCheck');
+const { UsageChecker, USAGE_CHECK_ARGS, shortReason } = require('../out/usageCheck');
+
+/** Every check folder these tests make goes under this one, removed at the end. */
+const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-check-test-'));
+test.after(() => fs.rmSync(ROOT, { recursive: true, force: true }));
+/** The check folders still under ROOT. */
+const leftover = () => fs.readdirSync(ROOT);
 
 const fixture = fs
   .readFileSync(path.join(__dirname, 'fixtures', 'claude-stream', 'rate-limits.jsonl'), 'utf8')
@@ -54,20 +61,24 @@ function fakeSpawner({ exitOnEnd = true } = {}) {
 
 function makeChecker(overrides = {}, spawner = fakeSpawner()) {
   const logs = [];
-  const checker = new UsageChecker({ launch: () => ({ exe: '/bin/claude', cwd: '/tmp' }), spawn: spawner.spawn, log: (l) => logs.push(l), ...overrides });
+  const checker = new UsageChecker({ launch: () => ({ exe: '/bin/claude' }), tempRoot: ROOT, spawn: spawner.spawn, log: (l) => logs.push(l), ...overrides });
   return { checker, spawns: spawner.spawns, logs };
 }
 
 const tick = () => new Promise((r) => setImmediate(r));
 
-test('a check starts claude with no session in the folder it is given, asks get_usage, and reads the reply', async () => {
+test('a check starts claude with no session in a new folder of its own, asks get_usage, and reads the reply', async () => {
   const { checker, spawns } = makeChecker();
   const done = checker.check();
   assert.equal(checker.busy, true);
   assert.equal(spawns.length, 1);
   const { exe, args, cwd, child } = spawns[0];
   assert.equal(exe, '/bin/claude');
-  assert.equal(cwd, '/tmp');
+  // A new folder under the temp root, never the root itself, there while the process runs.
+  assert.equal(path.dirname(cwd), ROOT);
+  assert.ok(path.basename(cwd).startsWith('sessionsai-usage-'), cwd);
+  assert.ok(fs.statSync(cwd).isDirectory());
+  if (process.platform !== 'win32') assert.equal(fs.statSync(cwd).mode & 0o777, 0o700, 'only this user can open it');
   assert.deepEqual(args, [...USAGE_CHECK_ARGS]);
   assert.ok(!args.some((a) => a.startsWith('--resume')), 'no session is resumed');
   for (const flag of ['--no-session-persistence', '--strict-mcp-config']) assert.ok(args.includes(flag), flag);
@@ -86,6 +97,9 @@ test('a check starts claude with no session in the folder it is given, asks get_
   assert.equal(child.ended, true);
   assert.equal(child.killed, false);
   assert.equal(checker.busy, false);
+  // Once it has exited, its folder is removed.
+  await tick();
+  assert.equal(fs.existsSync(cwd), false, 'the folder is removed');
 });
 
 test('a click while a check runs is ignored: no second process', async () => {
@@ -167,4 +181,89 @@ test('a process that does not exit after answering is killed; dispose() kills a 
   assert.deepEqual(await running, { ok: false, error: 'The check was stopped.' });
   assert.equal(c.spawns[0].child.killed, true);
   assert.equal(c.checker.check(), undefined, 'no check after dispose');
+});
+
+test('the check folder is removed after every outcome, and none is made when there is no CLI', async () => {
+  const removed = async () => {
+    await tick();
+    await tick();
+    assert.deepEqual(leftover(), [], 'no check folder is left behind');
+  };
+  // The tests above left none behind, once their last exits have arrived.
+  await removed();
+  // No CLI: no folder at all.
+  let c = makeChecker({ launch: () => ({ error: 'Claude Code CLI not found.' }) });
+  await c.checker.check();
+  assert.deepEqual(leftover(), []);
+
+  // spawn() throws: removed at once.
+  c = makeChecker({
+    spawn: () => {
+      throw new Error('spawn EINVAL');
+    },
+  });
+  assert.equal((await c.checker.check()).ok, false);
+  assert.deepEqual(leftover(), []);
+
+  // ENOENT after spawn() returned.
+  c = makeChecker();
+  let done = c.checker.check();
+  assert.equal(leftover().length, 1, 'the folder is there while the check runs');
+  c.spawns[0].child.emit('error', new Error('spawn claude ENOENT'));
+  await done;
+  await removed();
+
+  // A refusal, then the exit that follows the closed stdin.
+  c = makeChecker();
+  done = c.checker.check();
+  c.spawns[0].child.answer(REFUSED);
+  await done;
+  await removed();
+
+  // An exit before the answer.
+  c = makeChecker();
+  done = c.checker.check();
+  c.spawns[0].child.emit('exit', 1, null);
+  await done;
+  await removed();
+
+  // A timeout: killed, then removed when the exit arrives.
+  c = makeChecker({ timeoutMs: 20 });
+  await c.checker.check();
+  await removed();
+
+  // The window closes mid-check.
+  c = makeChecker();
+  done = c.checker.check();
+  c.checker.dispose();
+  await done;
+  await removed();
+});
+
+test('dispose() in the grace period after the answer still kills the process, and its folder goes', async () => {
+  const c = makeChecker({ exitMs: 60_000 }, fakeSpawner({ exitOnEnd: false }));
+  const done = c.checker.check();
+  const { child, cwd } = c.spawns[0];
+  child.answer(REPLY);
+  assert.equal((await done).ok, true);
+  // Answered and stdin closed, but the process has not exited yet. The next click may start a new check...
+  assert.equal(c.checker.busy, false);
+  assert.equal(child.ended, true);
+  assert.equal(child.killed, false);
+  assert.ok(fs.existsSync(cwd));
+  // ...and closing the window now kills it at once, rather than leaving it to the (here 60 s) timer.
+  c.checker.dispose();
+  assert.equal(child.killed, true);
+  await tick();
+  assert.equal(fs.existsSync(cwd), false);
+});
+
+test('a long failure reason is cut to one short line for the Plan usage line', () => {
+  assert.equal(shortReason('Claude Code exited with code 1.'), 'Claude Code exited with code 1.');
+  const long = `Claude Code exited with code 1 before it answered: ${'x'.repeat(300)}`;
+  const cut = shortReason(long);
+  assert.equal(cut.length, 120);
+  assert.ok(cut.endsWith('…'));
+  assert.ok(long.startsWith(cut.slice(0, -1)));
+  assert.equal(shortReason('one\n  two\r\nthree'), 'one two three');
 });

@@ -2,13 +2,16 @@
 // the plan's usage limits by a `get_usage` control request and then closed (docs/dev/claude-stream-json.md section
 // 11). Runs only when the user clicks. No VS Code imports here, so it can be unit-tested with plain Node.
 
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import type { ChatChild, Spawner } from './claudeChat';
 import { limitsFromUsageReply, UsageLimits, usageRequestLine } from './usageLimits';
 
 /**
  * The check's command line. No `--resume`, so no session is opened, and `--no-session-persistence`, so none is written.
- * `--setting-sources project` in a folder with no project (os.tmpdir()) leaves out the user's settings and their
- * hooks, and `--strict-mcp-config` with no `--mcp-config` starts no MCP server. The login is still the user's.
+ * `--setting-sources project` in a new empty folder of the check's own (UsageCheckOptions.tempRoot) leaves out the
+ * user's settings and their hooks, and `--strict-mcp-config` with no `--mcp-config` starts no MCP server. The login is still the user's.
  */
 export const USAGE_CHECK_ARGS: readonly string[] = [
   '-p',
@@ -29,11 +32,29 @@ export const USAGE_CHECK_TIMEOUT_MS = 20_000;
 /** After the answer, stdin is closed and the process exits by itself; one still there this much later is killed. */
 export const USAGE_CHECK_EXIT_MS = 3_000;
 
+/** Each check runs in a new folder named this, under the temp folder, removed once the process has gone. */
+export const USAGE_CHECK_DIR_PREFIX = 'sessionsai-usage-';
+
+/** A failure reason longer than this is cut on the Plan usage line; the output channel keeps the whole of it. */
+export const USAGE_CHECK_REASON_MAX = 120;
+
+/** The reason as the Plan usage line shows it: on one line and at most `max` characters. */
+export function shortReason(text: string, max = USAGE_CHECK_REASON_MAX): string {
+  const one = text.replace(/\s+/g, ' ').trim();
+  return one.length <= max ? one : `${one.slice(0, max - 1).trimEnd()}…`;
+}
+
 export type UsageCheckResult = { ok: true; limits: UsageLimits } | { ok: false; error: string };
 
 export interface UsageCheckOptions {
-  /** The executable, and the folder to start it in, or why there is none. Asked at each check. */
-  launch: () => { exe: string; cwd: string } | { error: string };
+  /** The executable, or why there is none. Asked at each check. */
+  launch: () => { exe: string } | { error: string };
+  /**
+   * Where each check's own folder is made (default os.tmpdir()). The process never starts in this folder itself: on
+   * Linux /tmp is writable by every user, and a .claude/settings.json planted there would load its hooks with no trust
+   * prompt in -p mode. mkdtemp makes a new folder that only this user can open (0700 on POSIX).
+   */
+  tempRoot?: string;
   spawn: Spawner;
   /** Diagnostics: the start, stderr and the outcome. */
   log: (line: string) => void;
@@ -51,6 +72,8 @@ function obj(v: unknown): Record<string, unknown> | undefined {
  */
 export class UsageChecker {
   private running?: { promise: Promise<UsageCheckResult>; stop: () => void };
+  /** Kills for every check process that has not exited yet, answered or not, so dispose() reaches them all. */
+  private readonly live = new Set<() => void>();
   private seq = 0;
   private disposed = false;
 
@@ -78,10 +101,17 @@ export class UsageChecker {
     return promise;
   }
 
-  /** Ends a running check's process at once; its result is a failure. */
+  /**
+   * The window is closing: ends a running check's process at once (its result is a failure), and kills one that has
+   * answered but not exited yet. Each folder is removed when its process's exit arrives.
+   */
   dispose(): void {
     this.disposed = true;
     this.running?.stop();
+    // One that answered and is still in its grace period before exiting by itself.
+    for (const kill of [...this.live]) {
+      kill();
+    }
   }
 
   /** Starts the process and settles `done` once; returns what stops it. */
@@ -129,16 +159,43 @@ export class UsageChecker {
       settle({ ok: false, error: where.error });
       return () => undefined;
     }
-    const id = `usage-check-${++this.seq}`;
-    this.opts.log(`Usage check: ${where.exe} ${USAGE_CHECK_ARGS.join(' ')} (in ${where.cwd})`);
+    let cwd: string;
     try {
-      child = this.opts.spawn(where.exe, [...USAGE_CHECK_ARGS], where.cwd);
+      cwd = fs.mkdtempSync(path.join(this.opts.tempRoot ?? os.tmpdir(), USAGE_CHECK_DIR_PREFIX));
+    } catch (err) {
+      settle({ ok: false, error: `Could not make a folder for the check: ${(err as Error).message}` });
+      return () => undefined;
+    }
+    /** Removes the check's folder, once its process has gone (Windows will not remove a running process's folder). */
+    const removeDir = () => {
+      try {
+        fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch (err) {
+        this.opts.log(`Usage check: could not remove ${cwd}: ${(err as Error).message}`);
+      }
+    };
+    const id = `usage-check-${++this.seq}`;
+    this.opts.log(`Usage check: ${where.exe} ${USAGE_CHECK_ARGS.join(' ')} (in ${cwd})`);
+    try {
+      child = this.opts.spawn(where.exe, [...USAGE_CHECK_ARGS], cwd);
     } catch (err) {
       // Node throws EINVAL synchronously for a .cmd shim without a shell (doc section 8).
+      removeDir();
       settle({ ok: false, error: `Could not start Claude Code: ${(err as Error).message}` });
       return () => undefined;
     }
     const proc = child;
+    this.live.add(kill);
+    /** The process has gone: forget it, stop its kill timer, and remove its folder. Runs once. */
+    const gone = () => {
+      if (exited) {
+        return;
+      }
+      exited = true;
+      this.live.delete(kill);
+      clearTimeout(killTimer);
+      removeDir();
+    };
     let buf = '';
     proc.stdin?.on('error', (err) => this.opts.log(`Usage check stdin: ${err.message}`));
     proc.stdout?.on('data', (chunk) => {
@@ -162,13 +219,11 @@ export class UsageChecker {
     });
     proc.on('error', (err) => {
       // ENOENT and the like arrive here, after spawn() returned.
-      exited = true;
-      clearTimeout(killTimer);
+      gone();
       settle({ ok: false, error: `Could not start Claude Code: ${err.message}` });
     });
     proc.on('exit', (code, signal) => {
-      exited = true;
-      clearTimeout(killTimer);
+      gone();
       const how = signal ? `was stopped (${signal})` : `exited with code ${code}`;
       const why = stderrTail[stderrTail.length - 1];
       settle({ ok: false, error: `Claude Code ${how} before it answered${why ? `: ${why}` : '.'}` });

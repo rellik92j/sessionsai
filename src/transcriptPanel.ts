@@ -31,7 +31,7 @@ import { parseTranscriptAndTasks } from './transcripts';
 import { diffBlocks, logSignature } from './transcriptUpdate';
 import { canResumeIn, ContinueTarget, isClaude, NO_FOLDER, sessionKey, SessionSource, SourceInfo, SOURCES, sourceOf } from './sources';
 import { UsageSummary } from './usage';
-import { UsageChecker } from './usageCheck';
+import { shortReason, UsageChecker } from './usageCheck';
 import { LimitsView, limitsView, mergeLimits, normalizeLimits, UsageLimits } from './usageLimits';
 
 type ToolPart = Extract<TranscriptPart, { kind: 'tool_use' }>;
@@ -382,7 +382,8 @@ export class TranscriptPanels {
     if (r.ok) {
       this.gotLimits(r.limits);
     }
-    this.postLimits({ type: 'limitsCheck', checking: false, error: r.ok ? undefined : r.error });
+    // A long reason (a stderr line, a path) is cut to fit the line; the output channel has the whole of it.
+    this.postLimits({ type: 'limitsCheck', checking: false, error: r.ok ? undefined : shortReason(r.error) });
   }
 
   /** Sends the page the notice, when it has changed since the page last got it. */
@@ -1412,18 +1413,17 @@ function chatLaunch(session: SessionInfo): { exe: string; cwd?: string } | { err
 }
 
 /**
- * Where "Check now" starts its process: claude.exe, as for the chat, in the system's temp folder, so no project's
- * settings, hooks or CLAUDE.md apply (doc section 11).
+ * What "Check now" starts: claude.exe, as for the chat. UsageChecker runs it in a new empty folder of its own under the
+ * temp folder, so no project's settings, hooks or CLAUDE.md apply (doc section 11).
  */
-function usageCheckLaunch(): { exe: string; cwd: string } | { error: string } {
-  const cwd = os.tmpdir();
+function usageCheckLaunch(): { exe: string } | { error: string } {
   const standIn = process.env[STAND_IN_ENV];
   if (standIn) {
-    return { exe: standIn, cwd };
+    return { exe: standIn };
   }
   const command = vscode.workspace.getConfiguration('claudeSessions').get<string>('claudeCommand', 'claude') || 'claude';
   const found = resolveClaudeExecutable(command, resolveEnv());
-  return 'error' in found ? found : { exe: found.exe, cwd };
+  return 'error' in found ? found : { exe: found.exe };
 }
 
 function resolveEnv() {

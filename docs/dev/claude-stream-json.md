@@ -558,7 +558,11 @@ to send `get_usage` (see above). The extension does the first on its own, and th
 The Plan usage line has a **Check now** button, and when no figures have been read it is the whole line ("Plan usage
 Check now"). Nothing checks by itself: not opening a transcript, not a timer. A click (`src/usageCheck.ts`):
 
-1. Starts one process in `os.tmpdir()`, with no `--resume`:
+1. Makes a new empty folder for this check, `fs.mkdtempSync(<os.tmpdir()>/sessionsai-usage-)`, and starts one process
+   in it, with no `--resume`. It never starts in `os.tmpdir()` itself: on Linux that is `/tmp`, which every user can
+   write to, and a `.claude/settings.json` (or `.mcp.json`, `CLAUDE.md`) planted there would load, with its hooks
+   running and no trust prompt in `-p` mode. The new folder is empty and only this user can open it (mode 0700 on
+   POSIX). It is removed once the process has gone, whatever the outcome.
 
    ```
    claude -p --input-format stream-json --output-format stream-json --verbose
@@ -566,8 +570,8 @@ Check now"). Nothing checks by itself: not opening a transcript, not a timer. A 
    ```
 
    - No `--resume` opens no session, and `--no-session-persistence` writes none.
-   - `--setting-sources project` leaves out the user's settings and their hooks. The temp folder is no project, so
-     it has no project settings either, and no session's own folder is involved.
+   - `--setting-sources project` leaves out the user's settings and their hooks. The check's empty folder is no
+     project, so it has no project settings either, and no session's own folder is involved.
    - `--strict-mcp-config` with no `--mcp-config` starts no MCP server.
    - The login is still the user's, so the figures are the account's. `--bare` is not used: it skips keychain reads,
      which a subscription login needs.
@@ -578,7 +582,7 @@ Check now"). Nothing checks by itself: not opening a transcript, not a timer. A 
 3. Takes the `control_response` with its own request id (`usage-check-N`) as the answer and skips every other line.
    Then it closes stdin, and the process exits with code 0. One still running 3 s later is killed.
 4. Stores and broadcasts the figures as a chat's are (step 3 above). On failure the old figures stay, and the line
-   shows the reason for 15 s:
+   shows the reason for 15 s, on one line and cut to 120 characters (the output channel has the whole of it):
    - the CLI was not found or would not start;
    - an error reply (an older CLI: `Unsupported request: get_usage`);
    - `rate_limits_available: false`;
@@ -586,4 +590,5 @@ Check now"). Nothing checks by itself: not opening a transcript, not a timer. A 
    - no answer within 20 s, after which the process is killed.
 
 While a check runs, every Claude Code tab's button reads "Checking…" and is disabled, and a click that still gets
-through starts nothing. Closing the window kills a running check's process.
+through starts nothing. Closing the window kills a check's process that is still there, whether it has answered or
+not: the checker keeps hold of each process until its exit arrives, so one in the 3 s after its answer is killed too.

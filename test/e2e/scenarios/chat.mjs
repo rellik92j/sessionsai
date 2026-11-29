@@ -2,7 +2,7 @@
 // while an ended chat finishes, and what Resume and Open in Claude Code Chat do while a chat is replying or the
 // session is live in another Claude Code process. See docs/dev/e2e.md for how to add a scenario.
 
-import { appendFileSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { assert, chatHere, click, events, frameWith, logPath, logText, logged, modal, openTranscript, send, sidebar, sidebarMenu, tab, transcript, waitEvent, waitFor } from '../harness.mjs';
 
@@ -805,13 +805,21 @@ const SCENARIOS = [
             five: box?.querySelector('.limit[data-window="five_hour"] .limit-pct')?.textContent,
             week: box?.querySelector('.limit[data-window="seven_day"] .limit-pct')?.textContent,
             age: box?.querySelector('.limits-age')?.textContent || '',
+            rows: box?.querySelectorAll('.limit').length ?? 0,
+            /** The line's parts, as their text: ["Plan usage", "Check now"] when it has no figures. */
+            parts: box ? [...box.children].map((el) => el.textContent.trim()) : [],
           };
         });
       const from = events(ctx.s).length;
       await openTranscript(ctx);
       // With or without figures from an earlier scenario, the line has Check now, and opening the tab checked nothing.
       await waitFor('the Plan usage line to offer Check now', async () => (await line()).button?.text === 'Check now', 10_000);
-      assert((await line()).visible, 'the Plan usage line is hidden');
+      const opened = await line();
+      assert(opened.visible, 'the Plan usage line is hidden');
+      // Run on its own in a fresh sandbox, no figures have been read yet: the line is just "Plan usage" and Check now.
+      if (!opened.rows) {
+        assert(JSON.stringify(opened.parts) === '["Plan usage","Check now"]', `with no figures the line is ${JSON.stringify(opened.parts)}`);
+      }
       await new Promise((r) => setTimeout(r, 1000));
       assert(!checks(from).length, `opening the transcript started a usage check: ${JSON.stringify(checks(from))}`);
       // No chat is running: the click starts one short process with no session, which answers get_usage and exits.
@@ -824,8 +832,12 @@ const SCENARIOS = [
       const started = checks(from).filter((e) => e.event === 'usage-check-start');
       assert(started.length === 1, `${started.length} check processes started`);
       assert(!started[0].args.includes('--resume'), `the check resumed a session: ${started[0].args.join(' ')}`);
+      // In a new folder of its own, not the shared temp folder, and the folder is removed once the process has gone.
+      const dir = started[0].cwd;
+      assert(path.basename(dir).startsWith('sessionsai-usage-'), `the check ran in ${dir}`);
       assert(!events(ctx.s, ctx.id).some((e) => e.i >= from && e.event === 'start'), 'a chat process started for the session');
       await waitFor('the check process to exit', () => checks(from).some((e) => e.event === 'usage-check-exit'), 10_000);
+      await waitFor('the check folder to be removed', () => !existsSync(dir), 5_000);
     },
   },
   {

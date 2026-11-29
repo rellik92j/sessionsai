@@ -1923,13 +1923,17 @@ setInterval(() => {}, 1000);
     const check = calls[1];
     assert.ok(!check.args.some((a) => a.startsWith('--resume')), `no session: ${check.args.join(' ')}`);
     for (const flag of ['--no-session-persistence', '--strict-mcp-config', '--setting-sources']) assert.ok(check.args.includes(flag), flag);
-    assert.equal(check.cwd, os.tmpdir());
+    // A new folder of its own under the temp folder, never the shared temp folder itself.
+    assert.notEqual(path.resolve(check.cwd), path.resolve(os.tmpdir()));
+    assert.equal(path.dirname(check.cwd), os.tmpdir());
+    assert.ok(path.basename(check.cwd).startsWith('sessionsai-usage-'), check.cwd);
     const after = state.panelPosts.slice(before).filter((m) => m.type === 'limits' || m.type === 'limitsCheck');
     assert.deepEqual(
       after.map((m) => (m.type === 'limitsCheck' ? `check ${m.checking}${m.error ? ` ${m.error}` : ''}` : `limits ${m.limits.windows[0].usedPct}`)),
       ['check true', 'check true', 'limits 55', 'limits 55', 'check false', 'check false'],
     );
     await waitFor(() => !alive(spawned[1]), 'the check process to exit once it answered');
+    await waitFor(() => !fs.existsSync(check.cwd), 'the check folder to be removed');
     await panel.dispose();
     await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
     assert.deepEqual(state.errors, []);
