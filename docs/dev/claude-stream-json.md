@@ -27,8 +27,8 @@ One JSON object per line:
 {"type":"user","message":{"role":"user","content":"Read notes.txt and tell me its second word."},"parent_tool_use_id":null,"session_id":""}
 ```
 
-`session_id` can be empty; the process already knows its session. `content` should also accept an array of content
-blocks (`[{"type":"text","text":"…"}]`), as the API does, but only the string form was tested.
+`session_id` can be empty; the process already knows its session. `content` also takes an array of content blocks
+(`[{"type":"text","text":"…"}]`), as the API does; section 12 sends text and image blocks that way.
 
 **One process takes many turns.** Write the next user line after the previous turn's `result` and the process carries
 on in the same session, with the conversation context intact. The process stays alive until stdin is closed. After
@@ -592,3 +592,63 @@ Check now"). Nothing checks by itself: not opening a transcript, not a timer. A 
 While a check runs, every Claude Code tab's button reads "Checking…" and is disabled, and a click that still gets
 through starts nothing. Closing the window kills a check's process that is still there, whether it has answered or
 not: the checker keeps hold of each process until its exit arrives, so one in the 3 s after its answer is killed too.
+
+## 12. Images in a user turn
+
+Finding for SA-74, tested on 2026-11-29 against the same `2.1.332`, each run in a fresh throwaway folder and a new
+session (no `--resume`), `haiku`, `--setting-sources project --strict-mcp-config --replay-user-messages`. The images
+were generated for the test: a PNG whose left half is blue and right half yellow.
+
+**It works.** `content` takes an array of blocks, as the API does, and an `image` block carries the bytes in base64:
+
+```json
+{"type":"user","message":{"role":"user","content":[{"type":"text","text":"Which colour is on the left half of the attached picture, and which on the right?"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"<base64>"}}]},"parent_tool_use_id":null,"session_id":""}
+```
+
+The reply was "Left half is blue and right half is yellow." for a 64x64 PNG of 137 bytes, at $0.0045 for the turn. The
+replay (`isReplay`) echoes the same blocks, with the log record's `uuid`, so a pending bubble is matched as for text.
+
+**What the log gets.** The user record holds the blocks as sent, the image inline in base64, plus an `imagePasteIds`
+list. Right after it comes a second user record, `isMeta: true` and `turnCompanion: true`, whose only text names a
+copy Claude Code saved in its own temp folder:
+
+```json
+{"type":"user","message":{"role":"user","content":[{"type":"text","text":"Which colour …"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"<base64>"}}]},"uuid":"<uuid>","imagePasteIds":[1],"promptSource":"sdk","entrypoint":"sdk-cli","…":"…"}
+{"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Image: source: <temp>\\<session-id>\\images\\1.png]"}]},"isMeta":true,"turnCompanion":true,"uuid":"<uuid>","…":"…"}
+```
+
+A prompt with an image pasted in Claude Code's terminal has the same blocks, text first, with `[Image #1]` written into
+the text where the image went (seen in existing logs; only their shape was read).
+
+**A large image is scaled down by Claude Code, not refused.** A 3000x2500 PNG of 6.4 MB (noise, so it would not
+compress) was answered correctly at $0.0026. Claude Code re-encoded it before sending: the replay and the log both have
+`"media_type":"image/jpeg"` and about 470 KB of image. So the log keeps the scaled copy, not the original.
+
+### What the chat does with this
+
+1. **Images go with Chat here in a Claude Code session only.** Pasting (Ctrl+V) or dropping an image file on the box
+   adds a thumbnail with a remove button; the message then goes as text and image blocks (`userLine` in
+   `src/claudeChat.ts`), or as image blocks alone when nothing was typed. Without images the line is the plain string,
+   as before. Copilot CLI is refused with a note in the box (`docs/dev/copilot-chat.md`).
+2. **Limits:** PNG, JPEG, GIF and WebP (what the API takes), at most 10 MB each, 8 per message, and 25 MB for all of
+   a message's images together. Claude Code copes with larger images by scaling them, so the limits are for the
+   extension's own path: the bytes cross the webview's message channel and stdin in base64 (a third larger again), and
+   one message is one stdin line. 10 MB is well above any screenshot, and the 25 MB total keeps a full message to about
+   35 MB of base64 rather than the 107 MB eight 10 MB images would make; a message that large was never tried against
+   the CLI. An image over a limit, of another type, or past the eighth is refused in the box with a note saying why,
+   and is not added; the rest of the message is untouched. Send checks the count and the total again, since messages
+   taken back unsent can bring more back to the box than one message takes. The extension checks what the page sends
+   once more (`chatImages`): the type, each size, the count, the total, and that the data is base64 (its characters,
+   `=` only as end padding, and a length that is a multiple of 4). It refuses the whole message if any check fails,
+   since the page's checks are not a guarantee.
+3. **Drag and drop needs Shift.** VS Code hands a file drag over a webview to the editor area (so a drop opens the
+   file) unless Shift is held, and then the view never sees it. With Shift held the drop reaches the box.
+4. **Not kept across a reload.** The unsent text is kept in the tab's saved state, but the images are not: they can be
+   megabytes, and that state is rewritten on every keystroke. The tab itself is kept while hidden
+   (`retainContextWhenHidden`), so only a reload of the window drops them.
+5. **Stop, End chat, or a start that fails** give a message's images back to the box with its text, as thumbnails.
+6. **The pending bubble** says how many images went ("2 images") and does not draw them again. **The transcript**
+   shows `[image]` (or `[2 images]`) after the prompt's text once the log has it, unless the text already has an
+   `[Image #n]` from the terminal. A prompt of images alone is now a prompt of its own, titled by that placeholder;
+   it used to be skipped, folding its reply into the turn before. The `isMeta` companion record is skipped, as every
+   `isMeta` record without a known payload is.

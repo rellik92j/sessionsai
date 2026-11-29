@@ -885,6 +885,21 @@ test('Copilot CLI and VS Code Chat sessions: source chips, filters, search, tran
     await state.panels[0].onMessage({ command: 'chatSend', text: 'hello' });
     assert.deepEqual(state.panelPosts.map((m) => m.type), ['sendFailed']);
     await state.commands['claudeSessions.openTranscript']({ sessionKey: `copilot-cli:${shared}` });
+    // Images go only to Claude Code (SA-74): a Copilot CLI box takes none, and a message carrying some is refused
+    // before any Copilot process starts.
+    assert.equal(copilotBox.chat.images, null);
+    assert.match(state.panels[0].webview.html, /id="composer-images"/);
+    state.panelPosts.length = 0;
+    await state.panels[0].onMessage({ command: 'chatSend', text: 'look', images: [{ mediaType: 'image/png', data: 'AAAA' }] });
+    assert.deepEqual(state.panelPosts.map((m) => m.type), ['sendFailed']);
+    // A Claude Code box takes them, within its limits; one the extension's own check refuses is not sent.
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${shared}` });
+    const claudeBox = JSON.parse(/data-composer="([^"]*)"/.exec(state.panels[0].webview.html)[1].replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>'));
+    assert.deepEqual(claudeBox.chat.images, { types: ['image/png', 'image/jpeg', 'image/gif', 'image/webp'], maxBytes: 10 * 1024 * 1024, max: 8, maxTotalBytes: 25 * 1024 * 1024 });
+    state.panelPosts.length = 0;
+    await state.panels[0].onMessage({ command: 'chatSend', text: 'look', images: [{ mediaType: 'image/bmp', data: 'AAAA' }] });
+    assert.deepEqual(state.panelPosts.map((m) => m.type), ['sendFailed']);
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `copilot-cli:${shared}` });
 
     // Open in Claude Code Chat refuses other sources; resuming Copilot runs its CLI in the session's folder.
     const copilotSession = { sessionKey: `copilot-cli:${shared}` };

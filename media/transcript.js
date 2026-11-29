@@ -326,8 +326,123 @@
     function grow() {
       input.style.height = 'auto';
       input.style.height = `${input.scrollHeight}px`;
-      sendBtn.disabled = sending || !input.value.trim();
+      sendBtn.disabled = sending || (!input.value.trim() && !images.length);
     }
+
+    // ---------- images pasted or dropped into the box ----------
+
+    // They go with the next "Chat here" message of a Claude Code session, as image blocks (docs/dev/claude-stream-json.md
+    // section 12). Unlike the text, they are not kept in the tab's saved state, so a reload of the tab drops them.
+    const imagesBox = document.getElementById('composer-images');
+    const noteBox = document.getElementById('composer-note');
+    const box = composer.querySelector('.composer-box');
+    /** The images waiting to go: { mediaType, data (base64), size }. */
+    let images = [];
+    /** Images still being read from the clipboard or the drop. */
+    let reading = 0;
+    /** The bytes of the images still being read. */
+    let readingBytes = 0;
+    /** The bytes of the images waiting to go, all together. */
+    const imageBytes = () => images.reduce((n, im) => n + im.size, 0);
+    const mb =(n) => `${Math.round((n / 1024 / 1024) * 10) / 10} MB`;
+
+    function note(text) {
+      noteBox.textContent = text || '';
+      noteBox.hidden = !text;
+    }
+
+    function renderImages() {
+      imagesBox.hidden = !images.length;
+      imagesBox.innerHTML = images
+        .map(
+          (im, i) =>
+            `<div class="composer-image"><img src="data:${esc(im.mediaType)};base64,${im.data}" alt="Image ${i + 1}"><button data-remove-image="${i}" title="Remove this image" aria-label="Remove image ${i + 1}"><i class="codicon codicon-close"></i></button></div>`,
+        )
+        .join('');
+      grow();
+    }
+
+    /** Takes the image files of a paste or a drop; false when there were none. Why any is refused goes in the note. */
+    function addImages(files) {
+      const list = Array.from(files).filter((f) => f.type.startsWith('image/'));
+      if (!list.length) return false;
+      const can = chat && chat.images;
+      if (!can) {
+        note(chat ? `Images can't be sent to ${chat.tool} from here: only Claude Code sessions take them.` : 'Images can only be sent with Chat here, in a Claude Code session.');
+        return true;
+      }
+      if (target !== 'here') {
+        note('Images go only with Chat here. Pick Chat here in the ⌄ menu to send them.');
+        return true;
+      }
+      let refused = '';
+      for (const f of list) {
+        if (!can.types.includes(f.type)) {
+          refused = `${f.type.replace('image/', '').toUpperCase()} images can't be sent: only PNG, JPEG, GIF and WebP.`;
+          continue;
+        }
+        if (f.size > can.maxBytes) {
+          refused = `That image is ${mb(f.size)}; the limit is ${mb(can.maxBytes)} per image.`;
+          continue;
+        }
+        if (images.length + reading >= can.max) {
+          refused = `A message can take up to ${can.max} images.`;
+          break;
+        }
+        if (imageBytes() + readingBytes + f.size > can.maxTotalBytes) {
+          refused = `That image would take this message's images past ${mb(can.maxTotalBytes)} in all. Send these first, or remove some.`;
+          continue;
+        }
+        reading++;
+        readingBytes += f.size;
+        const reader = new FileReader();
+        reader.onload = () => {
+          reading--;
+          readingBytes -= f.size;
+          const url = String(reader.result);
+          images.push({ mediaType: f.type, data: url.slice(url.indexOf(',') + 1), size: f.size });
+          renderImages();
+        };
+        reader.onerror = () => {
+          reading--;
+          readingBytes -= f.size;
+          note('An image could not be read.');
+        };
+        reader.readAsDataURL(f);
+      }
+      note(refused);
+      return true;
+    }
+
+    input.addEventListener('paste', (e) => {
+      const files = e.clipboardData ? Array.from(e.clipboardData.files) : [];
+      if (files.some((f) => f.type.startsWith('image/'))) {
+        e.preventDefault();
+        addImages(files);
+      }
+    });
+    const dragsFiles = (e) => !!e.dataTransfer && Array.from(e.dataTransfer.types).includes('Files');
+    box.addEventListener('dragover', (e) => {
+      if (!dragsFiles(e)) return;
+      e.preventDefault();
+      box.classList.add('drop-target');
+    });
+    box.addEventListener('dragleave', () => box.classList.remove('drop-target'));
+    box.addEventListener('drop', (e) => {
+      box.classList.remove('drop-target');
+      const files = e.dataTransfer ? Array.from(e.dataTransfer.files) : [];
+      if (!files.length) return;
+      e.preventDefault();
+      if (!addImages(files)) note('Only images can be dropped here.');
+    });
+    imagesBox.addEventListener('click', (e) => {
+      const b = e.target.closest('button[data-remove-image]');
+      if (!b) return;
+      images.splice(Number(b.dataset.removeImage), 1);
+      note('');
+      renderImages();
+      input.focus();
+    });
 
     function saveDraft() {
       if (input.value) drafts[key] = input.value;
@@ -338,12 +453,28 @@
 
     function send(pickModel) {
       const text = input.value.trim();
-      if (!text || sending) return;
+      if ((!text && !images.length) || sending) return;
+      if (images.length && target !== 'here') {
+        note('Images go only with Chat here. Remove them, or pick Chat here in the ⌄ menu.');
+        return;
+      }
+      // Messages taken back unsent can bring more back to the box than one message takes.
+      const max = chat && chat.images ? chat.images.max : 0;
+      if (images.length > max) {
+        note(`A message can take up to ${max} images. Remove ${images.length - max} to send.`);
+        return;
+      }
+      const maxTotal = chat && chat.images ? chat.images.maxTotalBytes : 0;
+      if (images.length && imageBytes() > maxTotal) {
+        note(`This message's images come to ${mb(imageBytes())}; one message takes up to ${mb(maxTotal)}. Remove some to send.`);
+        return;
+      }
       sending = true;
       sendBtn.disabled = true;
       setMenu(false);
       if (target === 'here') {
-        vscode.postMessage({ command: 'chatSend', text, permissionMode: chatMode ? chatMode.value : undefined });
+        const sent = images.length ? images.map((im) => ({ mediaType: im.mediaType, data: im.data })) : undefined;
+        vscode.postMessage({ command: 'chatSend', text, images: sent, permissionMode: chatMode ? chatMode.value : undefined });
         return;
       }
       vscode.postMessage({ command: 'send', text, target, mode: mode(), pickModel: !!pickModel });
@@ -427,7 +558,9 @@
         sending = false;
         input.value = '';
         saveDraft();
-        grow();
+        images = [];
+        note('');
+        renderImages();
       } else if (e.data?.type === 'sendFailed') {
         // Cancelled or refused: the text stays, ready to send again.
         sending = false;
@@ -438,12 +571,17 @@
       } else if (e.data?.type === 'chatState') {
         chatStatus = e.data;
         renderChat();
-      } else if (e.data?.type === 'chatRestore' && e.data.text) {
-        // Messages that never reached Claude (Stop, or Claude Code would not start) come back to the box. A refused
-        // `/rc` (ifEmpty) comes back only if nothing has been typed since; the chat says why it was refused.
+      } else if (e.data?.type === 'chatRestore' && (e.data.text || e.data.images)) {
+        // Messages that never reached Claude (Stop, or Claude Code would not start) come back to the box, with their
+        // images. A refused `/rc` (ifEmpty) comes back only if nothing has been typed since; the chat says why.
         if (e.data.ifEmpty && input.value.trim()) return;
-        input.value = input.value.trim() ? `${e.data.text}\n\n${input.value}` : e.data.text;
+        if (e.data.text) input.value = input.value.trim() ? `${e.data.text}\n\n${input.value}` : e.data.text;
         saveDraft();
+        if (Array.isArray(e.data.images) && e.data.images.length) {
+          const back = e.data.images.map((im) => ({ mediaType: im.mediaType, data: im.data, size: (im.data.length / 4) * 3 - (im.data.match(/=*$/)[0].length) }));
+          images = [...back, ...images];
+          renderImages();
+        }
         grow();
       } else if (e.data?.type === 'promoted') {
         // Chatting keeps this tab, so it is no longer the shared preview tab.
