@@ -355,6 +355,18 @@ export function remoteCommand(text: string): 'on' | 'off' | undefined {
   return /^(off|stop|disable)$/i.test((m[1] ?? '').trim()) ? 'off' : 'on';
 }
 
+/**
+ * Whether the message is `/clear` (or its aliases), which Chat here does not send. As a turn Claude Code runs it in
+ * the same process: it emits `conversation_reset`, starts a new session with a new id and log, and carries on there
+ * (doc section 13). The tab stays on the session it shows, so it would no longer show what the chat writes.
+ */
+export function isClearCommand(text: string): boolean {
+  return CLEAR_COMMAND.test(text.trim());
+}
+// Whatever follows the command. Words after it still clear (`/clear please` did); further lines were not tried, and a
+// message that starts with `/clear` is far more likely meant as the command than as a message.
+const CLEAR_COMMAND = /^\/(?:clear|reset|new)(?:\s[\s\S]*)?$/i;
+
 /** Remote Control on the chat's process: off, asked for and waiting for the reply, or on with the link it gave. */
 export interface RemoteState {
   state: 'off' | 'starting' | 'on';

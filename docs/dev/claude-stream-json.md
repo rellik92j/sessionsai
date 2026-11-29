@@ -703,3 +703,54 @@ compress) was answered correctly at $0.0026. Claude Code re-encoded it before se
    image. An image that cannot be read (log rewritten or cut short so the range no longer holds the record, block gone,
    another type, over 20 MB) shows `[image]`. The page keeps at most 60 images or 48 M characters of them, letting
    go of the least recently shown ones out of view first.
+
+## 13. `/clear` sent as a turn
+
+Finding for SA-115, tested on 2026-11-29 against the same `2.1.332`, in a fresh throwaway folder, `haiku`,
+`--setting-sources project --permission-prompt-tool stdio`, once in a new session and once in a `--resume`d one. Each
+run sent a turn, then `/clear`, then a turn asking what the first reply had been. All the sessions were deleted
+afterwards.
+
+**It is run, not refused, and it moves the process to a new session.** Unlike `/remote-control` (section 10), `/clear`
+works in `-p` mode. It makes no API call. The stream, in order:
+
+```json
+{"type":"conversation_reset","new_conversation_id":"<uuid>","uuid":"<uuid>","trigger":"clear","user_message_uuid":"<uuid>","timestamp":"…","session_id":"<old-session-id>"}
+{"type":"system","subtype":"background_tasks_changed","tasks":[],"uuid":"<uuid>","session_id":"<old-session-id>"}
+{"type":"system","subtype":"init","session_id":"<new-session-id>","slash_commands":["clear","…"],"…":"…"}
+{"type":"result","subtype":"success","is_error":false,"num_turns":0,"result":"","local_command":"clear","session_id":"<new-session-id>","total_cost_usd":0,"…":"…"}
+```
+
+- `conversation_reset` still carries the old `session_id`. Its `new_conversation_id` is **not** the new session id; the
+  new id comes only in the second `init` and in the `result`.
+- The process keeps running. The next turn goes to the new session, and the model had no memory of the first turn
+  (it answered "unknown").
+- The same happened in the `--resume`d process: the resumed session kept its id up to `/clear` (section 3), then
+  the process moved to a new one.
+- **`/reset` and `/new` are aliases**: the same events, with `local_command` `"reset"` and `"new"`. `/clear please`
+  clears too, so words after the command do not stop it. A message that starts with `/clear` and goes on over several
+  lines was not tried.
+
+**What the logs get.** The old session's log gets nothing more. A new `<new-session-id>.jsonl` is written in the same
+project folder. Its first records are bookkeeping, then the command itself, then the next turns:
+
+```json
+{"type":"derived-from","v":1,"sessionId":"<new-session-id>","sessions":[{"type":"claude_code_session","id":"<old-session-id>","via":"clear"}]}
+{"type":"user","message":{"role":"user","content":"<local-command-caveat>…</local-command-caveat>"},"isMeta":true,"…":"…"}
+{"type":"user","message":{"role":"user","content":"<command-name>/clear</command-name>\n<command-message>clear</command-message>\n<command-args></command-args>"},"…":"…"}
+{"type":"system","subtype":"local_command","content":"<local-command-stdout></local-command-stdout>","…":"…"}
+```
+
+So a chat that sent `/clear` would go on writing a session the transcript tab is not showing, while the tab still
+shows the old one, which no longer changes.
+
+### For the build
+
+Chat here does not send `/clear`, `/reset` or `/new` (or any of them with words after it) to Claude Code: the
+command stays in the box, and the tab says why, with a **Continue in new session** button. Following the new session
+instead would mean switching the tab, its file watcher and its chat state to a session id that the stream names only
+after the fact, for a log the sidebar has not indexed yet, while Remote Control, waiting messages and permission grants
+all belong to the process and not to a session. Continue in new session already starts a new session, with a handoff
+of where this one left off.
+`conversation_reset` and the second `init` are skipped like any other event the chat does not use, so a `/clear` that
+reached the process another way would not crash the chat.
