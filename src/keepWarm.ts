@@ -742,16 +742,17 @@ export class KeepWarm {
       }
     }
     if (now >= lastStart) {
+      if (e.failedWatch && !othersClaim) {
+        // Nothing refreshed the cache after this window's own refresh failed: stop as that failure, as before the watch.
+        // This comes before the sleep check, so a sleep during the watch does not hide the failure's message.
+        return this.halt(e, 'failed', e.failedWatch.message);
+      }
       if (late) {
         return this.halt(e, 'slept');
       }
       if (othersClaim) {
         // Too late for this window, but the other window's ping, once its record lands, moves the expiry on.
         return this.waitOnClaim(e, now, 'the cache has too little time left for this window to refresh it');
-      }
-      if (e.failedWatch) {
-        // Nothing refreshed the cache after this window's own refresh failed: stop as that failure, as before the watch.
-        return this.halt(e, 'failed', e.failedWatch.message);
       }
       const why = e.lastSkip && now - e.lastSkip.at < e.ttlMs ? ` The refresh was skipped because ${e.lastSkip.why}.` : '';
       return this.halt(e, 'expired', `The cache expired before it could be refreshed, so keep-warm stopped.${why}`);

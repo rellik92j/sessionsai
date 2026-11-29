@@ -965,6 +965,24 @@ test('5-minute TTL, a ping fails with no time left to retry and no other window:
   assert.equal(c.clock.pending(), 0);
 });
 
+test('5-minute TTL, the computer sleeps while a lone window watches after its failed ping: it still stops as failed, with the same reason', async () => {
+  // The watch's timer fires late on waking. That must not turn the stop into 'slept' and lose the failure's message.
+  const base = T0 - 30_000;
+  const c = setup({ st: { lastRequest: base, ttlMs: TTL_5M, model: 'claude-haiku-test', contextTokens: 52_440 }, plan: () => ({ events: failedResult, after: 30_000 }) });
+  c.kw.start('s');
+  await c.clock.to(base + 3 * MIN + C + 30_000 + 1000);
+  assert.equal(c.spawns.length, 1);
+  assert.equal(c.kw.get('s').pings[0].ok, false);
+  assert.equal(c.kw.get('s').active, true, 'watching for another window');
+  await c.clock.sleep(10 * MIN);
+  const k = c.kw.get('s');
+  assert.equal(k.active, false);
+  assert.equal(k.stopped.reason, 'failed');
+  assert.equal(k.stopped.message, 'Stopped keeping the cache warm: the refresh failed (API Error: 529 overloaded).');
+  assert.equal(c.spawns.length, 1, 'no retry');
+  assert.equal(c.clock.pending(), 0);
+});
+
 test("one globalState key per session: another session's write, from a view that is behind, leaves this one alone", async () => {
   for (const mode of ['crossing', 'lastWins']) {
     for (const ttl of [TTL_1H, TTL_5M]) {

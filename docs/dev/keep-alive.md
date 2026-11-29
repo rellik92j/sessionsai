@@ -299,7 +299,7 @@ then grew by 11 lines with the real turn.
   window could take over if that one later closes (SA-96). It looks at the record every 2 seconds until its last
   moment to start a refresh. If another window's ping (or a real turn) moves the expiry on in that time, it carries
   on, counting that ping as its own, and takes the next refresh as usual. If not, it stops as failed, with the same
-  message as before. If another window's claim is still live at that moment, it waits on that claim as above, and
+  message as before, even if the computer slept during the watch. If another window's claim is still live at that moment, it waits on that claim as above, and
   stops as failed if the claim goes with no ping. The watch starts no pings of its own. A second failure in a row
   (the retry's) still stops at once.
 
