@@ -461,13 +461,38 @@ export async function sidebar(ctx) {
  * left to Playwright, a click on a card out of view scrolls every ancestor up through the frames, the workbench's box
  * around the webview with them (by 0.67 px in a multi-area run), and a click into a scrolled box can be lost (see
  * unscrollWebviews, SA-64, SA-70).
+ *
+ * The lookup and the scroll are one `evaluate`, not a `$eval`: Playwright's `$eval` finds the element in one round trip
+ * and runs the function on it in a second, and every state message re-renders the list (`$list.innerHTML = html`). A
+ * re-render in between hands the function a detached card, whose `closest('.list')` is null (SA-108). If the card is
+ * not in the list, this waits for it, and says what it found when it gives up.
  */
-export async function centreCard(side, selector) {
-  await side.$eval(selector, (el) => {
-    const list = el.closest('.list');
-    const [r, l] = [el.getBoundingClientRect(), list.getBoundingClientRect()];
-    list.scrollTop += r.top - l.top - (l.height - r.height) / 2;
-  });
+export async function centreCard(side, selector, timeout = 5_000) {
+  let found;
+  try {
+    await waitFor(`the card ${selector} in the sidebar's list`, async () => {
+      found = await side.evaluate((sel) => {
+        const list = document.querySelector('#list.list');
+        const el = list?.querySelector(sel);
+        if (el) {
+          const [r, l] = [el.getBoundingClientRect(), list.getBoundingClientRect()];
+          list.scrollTop += r.top - l.top - (l.height - r.height) / 2;
+          return 'ok';
+        }
+        const all = document.querySelectorAll(sel).length;
+        const cards = list ? list.querySelectorAll('.card:not(.skeleton)').length : 0;
+        const skeletons = list ? list.querySelectorAll('.card.skeleton').length : 0;
+        const empty = list?.querySelector('.empty h3')?.textContent;
+        return list
+          ? `no match in #list (${all} anywhere in the page); the list has ${cards} cards, ${skeletons} skeletons${empty ? `, empty state "${empty}"` : ''}`
+          : `no #list.list in the frame (${all} matches anywhere in the page)`;
+      }, selector);
+      return found === 'ok';
+    }, timeout, 100);
+  } catch (err) {
+    err.message += found ? `; last look: ${found}` : '';
+    throw err;
+  }
 }
 
 /**
