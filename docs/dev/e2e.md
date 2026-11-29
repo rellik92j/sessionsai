@@ -125,6 +125,12 @@ webview sets the scroller's `scrollTop` itself, as `cardButton` in `resume.mjs` 
 the same way: `transcript-prompt-cost`'s card, left above the list by the scenario before, scrolled the sidebar's box by
 0.67 px and its click was now and then lost (SA-70). So `openTranscript` and `cardButton` first centre the card by
 scrolling the list itself (`centreCard` in `harness.mjs`), and `openTranscript`'s timeout names any box left scrolled.
+A card's quick-action buttons need more than that. They fade in over 0.12 s once the card is hovered, so a click right
+after the hover finds the button "not stable", and Playwright retries each time with a forced `scrollIntoView` (block
+end, center, start, in turn). That moves the list from under the mouse and puts the card under the sticky group header,
+and in one multi-area run no retry landed for 25 s (SA-106). So every click on one goes through
+`clickCardAction(side, card, action)` in `harness.mjs`, which centres the card and then hovers and clicks with
+`scroll: 'none'`: the retries wait out the fade without moving anything.
 The pages do the same: the sidebar's arrow keys, the transcript's find (F3) and its jump to a prompt
 scroll only the page's own scrollers (SA-69). The jump is a click on an in-page link (`href="#msg-0"`), which VS Code's
 own script around the page also handles with a `scrollIntoView` of its own, so the page stops that click from going

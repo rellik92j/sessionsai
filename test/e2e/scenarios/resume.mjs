@@ -14,7 +14,7 @@
 
 import { mkdirSync, readFileSync, realpathSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { assert, centreCard, click, events, openCommandPalette, openTranscript, projectDirName, sidebar, sidebarMenu, transcript, waitFor } from '../harness.mjs';
+import { assert, clickCardAction, click, events, openCommandPalette, openTranscript, projectDirName, sidebar, sidebarMenu, transcript, waitFor } from '../harness.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -180,8 +180,8 @@ async function palette(ctx, title) {
 }
 
 /**
- * Hovers the session's card and clicks one of its quick-action buttons, which show only while the card is hovered. With
- * a long list the sidebar can redraw between the hover and the click, so the pair is retried.
+ * Hovers the session's card and clicks one of its quick-action buttons (see clickCardAction). With a long list the
+ * sidebar can redraw between the hover and the click, so the pair is retried.
  */
 async function cardButton(ctx, action) {
   const card = `.card[data-id$=":${ctx.id}"]`;
@@ -189,9 +189,7 @@ async function cardButton(ctx, action) {
     `the ${action} button on the card of ${ctx.title}`,
     async () => {
       const side = await sidebar(ctx);
-      await centreCard(side, card);
-      await side.hover(card, { timeout: 3_000 });
-      await side.click(`${card} [data-action="${action}"]`, { timeout: 3_000 });
+      await clickCardAction(side, card, action);
       return true;
     },
     25_000,

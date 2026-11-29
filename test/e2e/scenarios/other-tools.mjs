@@ -11,7 +11,7 @@
 import { mkdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { assert, clickMenuItem, events, frameWith, waitFor, sidebar } from '../harness.mjs';
+import { assert, clickCardAction, clickMenuItem, events, frameWith, waitFor, sidebar } from '../harness.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const DAY = 24 * 3600 * 1000;
@@ -453,9 +453,7 @@ const scenarios = [
         await searchShows(side, 'source:chat otools', [VSCHAT]);
         // The hover button: VS Code opens a chat only in the window of its own folder, and this window is not it, so the
         // extension says so and offers the folder and the transcript.
-        const card = side.locator(cardSel(VSCHAT));
-        await card.hover();
-        await card.locator('[data-action="resume"]').click();
+        await clickCardAction(side, cardSel(VSCHAT), 'resume');
         const buttons = ctx.page.locator('.notification-toast .monaco-button');
         await waitFor('the notice that the chat belongs to another folder', async () => /belongs to .*otools-chat/s.test(await toastText(ctx)), 10_000);
         const labels = (await buttons.allTextContents()).map((t) => t.trim());
