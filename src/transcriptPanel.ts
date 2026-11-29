@@ -44,7 +44,7 @@ import {
 import { LiveProcess, LiveSessions, liveWarning, readRunningTasks, renderLiveNotice, RunningTask, settleWaitingFromDisk, tasksOf } from './liveSessions';
 import { renderMarkdown } from './markdown';
 import { projectName, projectPath, SessionModel } from './model';
-import { parseTranscript, SessionInfo, SubagentRun, TranscriptEntry, TranscriptPart, TurnStats } from './sessionParser';
+import { imagesLabel, LoggedImage, LOGGED_IMAGE_TYPES, parseTranscript, readLoggedImage, SessionInfo, SubagentRun, TranscriptEntry, TranscriptPart, TurnStats } from './sessionParser';
 import { findSubagentRun, readSubagentRuns } from './sessionStore';
 import { debounceWithMaxWait, progressCounts, SubagentProgress, SubagentProgressReader } from './subagentProgress';
 import { parseTranscriptAndTasks } from './transcripts';
@@ -125,6 +125,51 @@ interface TranscriptTab {
   sideHtml?: string;
   /** A subagent rows refresh is waiting in the queue. */
   progressQueued?: boolean;
+  /**
+   * The prompts' images as last drawn, by the id their thumbnail carries, and the log they are in. The page asks for an
+   * image by that id when its thumbnail comes into view, and only these are read (readLoggedImage).
+   */
+  images?: { file: string; byId: Map<string, LoggedImage> };
+}
+
+/** The most image ids one request from the page may name; the page asks for what has come into view. */
+const MAX_IMAGE_REQUEST = 48;
+/** An image larger than this is not sent to the page: its thumbnail keeps the placeholder. */
+const MAX_SHOWN_IMAGE_BYTES = 20 * 1024 * 1024;
+
+/** The id a prompt image's thumbnail carries: its line and block in the log. */
+const imageId = (im: LoggedImage) => `${im.line}.${im.block}`;
+
+/** An image the transcript can draw: a type it takes, with bytes in the log. Others keep the placeholder. */
+const drawable = (im: LoggedImage) => im.bytes > 0 && im.bytes <= MAX_SHOWN_IMAGE_BYTES && LOGGED_IMAGE_TYPES.includes(im.mediaType);
+
+/** The images the entries' prompts carry that the page may ask for, by thumbnail id. */
+export function promptImages(entries: readonly TranscriptEntry[]): Map<string, LoggedImage> {
+  const byId = new Map<string, LoggedImage>();
+  for (const e of entries) {
+    for (const im of e.role === 'user' ? e.images ?? [] : []) {
+      if (drawable(im)) {
+        byId.set(imageId(im), im);
+      }
+    }
+  }
+  return byId;
+}
+
+/**
+ * The images the page asked for, read from the log the tab last drew: a `data:` URI for each one found, none for an
+ * id that was not drawn or an image no longer there (the thumbnail then shows the placeholder).
+ */
+export function loadPromptImages(text: string, byId: ReadonlyMap<string, LoggedImage>, ids: unknown): { id: string; src?: string }[] {
+  if (!Array.isArray(ids)) {
+    return [];
+  }
+  const wanted = [...new Set(ids.filter((id): id is string => typeof id === 'string'))].slice(0, MAX_IMAGE_REQUEST);
+  return wanted.map((id) => {
+    const im = byId.get(id);
+    const src = im ? readLoggedImage(text, im, MAX_SHOWN_IMAGE_BYTES) : undefined;
+    return src ? { id, src } : { id };
+  });
 }
 
 /** A subagent row's progress: its own log's counts and step, and whether it is running now. */
@@ -960,6 +1005,16 @@ export class TranscriptPanels {
         this.setFocused(tab, msg.focused === true);
         return;
       }
+      if (msg?.command === 'loadImages') {
+        // Thumbnails that came into view. Read from the log the page was drawn from, by the ids drawn, never by a path.
+        const shown = tab.images;
+        const text = shown?.byId.size ? await fs.readFile(shown.file, 'utf8').catch(() => '') : '';
+        const images = shown ? loadPromptImages(text, shown.byId, msg.ids) : [];
+        if (!tab.disposed && images.length) {
+          panelPost(tab, { type: 'images', images });
+        }
+        return;
+      }
       if (tab.run && SESSION_ACTIONS.has(msg?.command)) {
         // A subagent run is not a session: nothing resumes, continues, sends to or renames it.
         return;
@@ -1740,6 +1795,7 @@ export class TranscriptPanels {
     tab.liveHtml = options.liveNotice;
     tab.sideHtml = parts.side;
     tab.shown = { file, sig, blocks: parts.blocks, shape: parts.shape };
+    tab.images = { file, byId: promptImages(entries) };
     this.watchRun(tab);
     this.watchSubagents(tab);
     if (forgot && !full && shown && shown.shape === parts.shape) {
@@ -2433,6 +2489,23 @@ interface Speakers {
   assistant: string;
 }
 
+/**
+ * A prompt's images as thumbnails, in the order sent. None carries its bytes: the page asks for each one by its id when
+ * it comes into view. One the transcript cannot draw (another type, no data) is the "[image]" placeholder from the start.
+ */
+function renderPromptImages(images: readonly LoggedImage[]): string {
+  if (!images.length) {
+    return '';
+  }
+  const items = images.map((im, i) => {
+    const n = images.length === 1 ? 'The image' : `Image ${i + 1}`;
+    return drawable(im)
+      ? `<button type="button" class="prompt-image" data-image="${escapeHtml(imageId(im))}" title="${n}: click to open it full size" aria-label="${n}, open full size"></button>`
+      : `<span class="prompt-image-missing">${escapeHtml(imagesLabel(1))}</span>`;
+  });
+  return `<div class="prompt-images">${items.join('')}</div>`;
+}
+
 function renderEntry(e: TranscriptEntry, showThinking: boolean, source: SourceInfo, index: number, speakers?: Speakers): string {
   if (e.role === 'subagent') {
     return renderSubagent(e);
@@ -2442,7 +2515,10 @@ function renderEntry(e: TranscriptEntry, showThinking: boolean, source: SourceIn
     return `<div class="divider system"><span><i class="codicon codicon-fold"></i>${escapeHtml(text)}</span></div>`;
   }
   if (e.role === 'user') {
-    const body = renderParts(e.parts, 'user', showThinking);
+    const images = e.images ?? [];
+    // The thumbnails stand in for the parser's "[image]" placeholder; a thumbnail that cannot be drawn shows it instead.
+    const parts = images.length ? e.parts.filter((p) => !(p.kind === 'text' && p.text === imagesLabel(images.length))) : e.parts;
+    const body = renderParts(parts, 'user', showThinking) + renderPromptImages(images);
     const queued = e.queued
       ? '<span class="pill" title="Sent while Claude was still working on an earlier prompt. Claude read it during that turn."><i class="codicon codicon-history"></i>sent mid-turn</span>'
       : '';

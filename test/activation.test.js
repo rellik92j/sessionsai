@@ -1539,6 +1539,113 @@ test('a message from another session that arrived mid-turn renders as a session 
   }
 });
 
+test("a prompt's images: thumbnails with no bytes in the page, each image sent when the page asks for it by id, the placeholder when it cannot be read", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-images-'));
+  const projectsDir = path.join(root, 'claude');
+  const ID = '0f0f0f0f-2222-4333-8444-955566667777';
+  const BAD = '1b1b1b1b-3333-4444-8555-966677778888';
+  const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGNgYPj//w4DA4QCACVmBbUcEHyUAAAAAElFTkSuQmCC';
+  const log = path.join(projectsDir, 'C--work-demo', `${ID}.jsonl`);
+  try {
+    fs.mkdirSync(path.dirname(log), { recursive: true });
+    fs.copyFileSync(path.join(__dirname, 'fixtures', 'claude-code', 'image-prompt.jsonl'), log);
+    fs.copyFileSync(path.join(__dirname, 'fixtures', 'claude-code', 'image-unreadable.jsonl'), path.join(projectsDir, 'C--work-demo', `${BAD}.jsonl`));
+    relocate(projectsDir, 'C:\\work\\demo', path.join(root, 'demo'));
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none') },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    const { posted } = await activateWithSidebar(state);
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ID}` });
+    const panel = state.panels[0];
+    const html = panel.webview.html;
+    // Thumbnails in the order sent, by line and block; the page has none of the bytes.
+    assert.deepEqual([...html.matchAll(/<button type="button" class="prompt-image" data-image="([^"]+)"/g)].map((m) => m[1]), ['1.1', '4.0', '4.1', '6.1']);
+    assert.ok(!html.includes(PNG), 'no image data in the first render');
+    assert.doesNotMatch(html, /data:image\//);
+    const users = [...html.matchAll(/<div class="msg user" id="msg-\d+">[\s\S]*?<div class="bubble">([\s\S]*?)<\/div><\/div>/g)].map((m) => m[1]);
+    assert.equal(users.length, 3);
+    // The thumbnails take the placeholder's place.
+    assert.match(users[0], /Which colour is on the left of this picture\?/);
+    assert.doesNotMatch(users[0], /\[image\]/);
+    assert.doesNotMatch(users[1], /\[2 images\]/);
+    assert.match(users[1], /aria-label="Image 1, open full size"[\s\S]*aria-label="Image 2, open full size"/);
+    assert.match(users[2], /And this one, \[Image #4\]\?/);
+    // The CSP is as it was: images from the webview's own source and data: URIs.
+    assert.match(html, /img-src [^;]* data:;/);
+
+    const images = () => state.panelPosts.filter((m) => m.type === 'images');
+    const ask = async (ids) => {
+      const before = images().length;
+      await panel.onMessage({ command: 'loadImages', ids });
+      await waitFor(() => images().length > before, 'the images reply');
+      return images().pop().images;
+    };
+    // Only ids the page was drawn with are read; anything else, a path among them, gets no image.
+    assert.deepEqual(await ask(['1.1', '4.1', '1.1', '9.9', '../../secret.png', 7]), [
+      { id: '1.1', src: `data:image/png;base64,${PNG}` },
+      { id: '4.1', src: `data:image/png;base64,${PNG}` },
+      { id: '9.9' },
+      { id: '../../secret.png' },
+    ]);
+    const before = images().length;
+    await panel.onMessage({ command: 'loadImages', ids: 'all' });
+    await panel.onMessage({ command: 'loadImages' });
+    assert.equal(images().length, before, 'nothing to answer');
+
+    // The log rewritten under the page: the record on that line is another one now, so no image for it.
+    const text = fs.readFileSync(log, 'utf8');
+    fs.writeFileSync(log, text.replace('a1000000-0000-4000-8000-000000000011', 'a1000000-0000-4000-8000-0000000000ff'));
+    assert.deepEqual(await ask(['4.0', '6.1']), [{ id: '4.0' }, { id: '6.1', src: `data:image/png;base64,${PNG}` }]);
+    fs.writeFileSync(log, text);
+
+    // A prompt with an image arrives while the tab is open: the update draws its thumbnail, and it can be asked for.
+    const next = JSON.parse(text.trimEnd().split('\n')[6]);
+    next.uuid = 'a1000000-0000-4000-8000-000000000020';
+    next.parentUuid = 'a1000000-0000-4000-8000-000000000014';
+    next.timestamp = '2026-11-29T10:05:00.000Z';
+    next.message.content = [{ type: 'text', text: 'One more' }, { type: 'image', source: { type: 'base64', media_type: 'image/gif', data: 'R0lGODlhAQABAAAAACw=' } }];
+    fs.appendFileSync(log, JSON.stringify(next) + '\n');
+    const sessionWatcher = state.watchers.find((w) => w.pattern.pattern === '*/*.jsonl');
+    const states = posted.filter((m) => m.type === 'state').length;
+    sessionWatcher.change.forEach((f) => f());
+    await waitFor(() => posted.filter((m) => m.type === 'state').length > states, 'the model to reload', 5000);
+    await waitFor(() => state.panelPosts.some((m) => m.type === 'update'), 'the tab to post an update');
+    const update = state.panelPosts.find((m) => m.type === 'update');
+    const added = update.patch.blocks.map((b) => b.html).join('');
+    assert.match(added, /data-image="8\.1"/);
+    assert.ok(!added.includes('R0lGODlh'), 'no image data in the update either');
+    assert.deepEqual(await ask(['8.1']), [{ id: '8.1', src: 'data:image/gif;base64,R0lGODlhAQABAAAAACw=' }]);
+
+    // A session whose images cannot all be drawn: a bitmap and an image by URL are the placeholder from the start; data
+    // that is not base64 is a thumbnail the extension then has no image for, which the page turns into the placeholder.
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${BAD}` });
+    const badPanel = state.panels[state.panels.length - 1];
+    const badHtml = badPanel.webview.html;
+    assert.deepEqual([...badHtml.matchAll(/data-image="([^"]+)"/g)].map((m) => m[1]), ['0.3', '2.0', '5.1']);
+    assert.equal([...badHtml.matchAll(/<span class="prompt-image-missing">\[image\]<\/span>/g)].length, 3, 'the bitmap, the URL and the block with no source');
+    const badAsk = async (ids) => {
+      const n = images().length;
+      await badPanel.onMessage({ command: 'loadImages', ids });
+      await waitFor(() => images().length > n, 'the images reply');
+      return images().pop().images;
+    };
+    assert.deepEqual(await badAsk(['2.0', '0.1', '4.1']), [{ id: '2.0' }, { id: '0.1' }, { id: '4.1' }]);
+    // An id from the other tab is not one this tab drew.
+    assert.deepEqual(await badAsk(['1.1']), [{ id: '1.1' }]);
+    assert.deepEqual(state.errors, []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('an open transcript follows its log as it grows, redrawing only what changed', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-live-'));
   const projectsDir = path.join(root, 'claude');
