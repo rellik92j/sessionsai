@@ -19,6 +19,7 @@
 //   "limits"      a slow reply that also sends a rate_limit_event (doc section 11) before its result: 42% of the
 //                 5-hour window in the first such turn, 86% in later ones, and 12% of the weekly window
 // A get_usage control request is answered with the figures the last rate_limit_event gave (none before one).
+// Started with no --resume and --no-session-persistence ("Check now"), it only answers get_usage; see below.
 // A remote_control control request turns Remote Control on or off (docs/dev/claude-stream-json.md section 10), with a
 // synthetic link on example.invalid; it never connects anywhere.
 // "lingering" in a message (either script) makes the process wait LINGER_MS after its last turn ends and stdin has
@@ -67,6 +68,53 @@ function findLog() {
     }
   }
   return undefined;
+}
+
+// "Check now" on the Plan usage line starts claude with no session (no --resume, --no-session-persistence) just to
+// ask get_usage (docs/dev/claude-stream-json.md section 11). This mode answers that with fixed figures, 23% of the
+// 5-hour window and 64% of the weekly one, and exits when stdin closes. Its events carry no session id.
+if (!args.includes('--resume') && args.includes('--no-session-persistence') && args.includes('-p')) {
+  const record = (event, extra = {}) => {
+    if (eventsFile) appendFileSync(eventsFile, JSON.stringify({ t: Date.now(), pid: process.pid, event, ...extra }) + '\n');
+  };
+  record('usage-check-start', { args, cwd: process.cwd() });
+  const reset = (h) => new Date(Date.now() + h * 3600_000).toISOString();
+  let pending = '';
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', (chunk) => {
+    pending += chunk;
+    let nl;
+    while ((nl = pending.indexOf('\n')) >= 0) {
+      const line = pending.slice(0, nl).trim();
+      pending = pending.slice(nl + 1);
+      let msg;
+      try {
+        msg = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (msg.type === 'control_request' && msg.request?.subtype === 'get_usage') {
+        record('usage-check-asked');
+        const window = (utilization, resets_at) => ({ utilization, resets_at, limit_dollars: null, used_dollars: null });
+        process.stdout.write(
+          JSON.stringify({
+            type: 'control_response',
+            response: {
+              subtype: 'success',
+              request_id: msg.request_id,
+              response: { session: { total_cost_usd: 0 }, rate_limits_available: true, rate_limits: { five_hour: window(23, reset(2)), seven_day: window(64, reset(50)), seven_day_opus: null }, behaviors: null },
+            },
+          }) + '\n',
+        );
+      }
+    }
+  });
+  process.stdin.on('end', () => {
+    record('usage-check-exit');
+    process.exit(0);
+  });
+  // The session stand-in below never runs: this module's evaluation waits here until the process exits.
+  await new Promise(() => {});
 }
 
 const logFile = findLog();

@@ -525,8 +525,8 @@ under a second, no session log was written, and closing stdin then let the proce
 The session log has none of this: no record in it carries `rate_limit_info`, `utilization` or a reset time, and
 nothing under `~/.claude` was found that keeps the figures. So a transcript with no chat running can only show the
 last figure the extension saw, with its age, or start a short-lived `claude -p --input-format stream-json` process just
-to send `get_usage` (see above). The extension does the first. The second would start a CLI process each time it
-checks, so it is left for a later item.
+to send `get_usage` (see above). The extension does the first on its own, and the second only when the user clicks
+**Check now** (below).
 
 ### What the transcript view already shows of the status line
 
@@ -552,3 +552,38 @@ checks, so it is left for a later item.
    longer holds. Figures not read in the last minute say how old they are.
 4. Reads only the windows it knows (`five_hour`, `seven_day`, and `seven_day_<model>`), so the code-named keys are
    skipped, and treats a value that is not a number as missing.
+
+### Check now: `get_usage` with no chat running (SA-89)
+
+The Plan usage line has a **Check now** button, and when no figures have been read it is the whole line ("Plan usage
+Check now"). Nothing checks by itself: not opening a transcript, not a timer. A click (`src/usageCheck.ts`):
+
+1. Starts one process in `os.tmpdir()`, with no `--resume`:
+
+   ```
+   claude -p --input-format stream-json --output-format stream-json --verbose
+          --setting-sources project --no-session-persistence --strict-mcp-config
+   ```
+
+   - No `--resume` opens no session, and `--no-session-persistence` writes none.
+   - `--setting-sources project` leaves out the user's settings and their hooks. The temp folder is no project, so
+     it has no project settings either, and no session's own folder is involved.
+   - `--strict-mcp-config` with no `--mcp-config` starts no MCP server.
+   - The login is still the user's, so the figures are the account's. `--bare` is not used: it skips keychain reads,
+     which a subscription login needs.
+
+2. Writes `get_usage` (`skip_behaviors: true`) to stdin at once, without waiting for any output. When tried with
+   `2.1.332`, the `control_response` was the first stdout line, after about a second, and there was no `init` or other
+   event before it, since no turn runs.
+3. Takes the `control_response` with its own request id (`usage-check-N`) as the answer and skips every other line.
+   Then it closes stdin, and the process exits with code 0. One still running 3 s later is killed.
+4. Stores and broadcasts the figures as a chat's are (step 3 above). On failure the old figures stay, and the line
+   shows the reason for 15 s:
+   - the CLI was not found or would not start;
+   - an error reply (an older CLI: `Unsupported request: get_usage`);
+   - `rate_limits_available: false`;
+   - an exit before the answer, with the last stderr line;
+   - no answer within 20 s, after which the process is killed.
+
+While a check runs, every Claude Code tab's button reads "Checking…" and is disabled, and a click that still gets
+through starts nothing. Closing the window kills a running check's process.

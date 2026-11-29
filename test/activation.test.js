@@ -1846,8 +1846,10 @@ setInterval(() => {}, 1000);
     }
     const child = realSpawn(process.execPath, [standIn], opts);
     spawned.push(child);
+    calls.push({ args, cwd: opts?.cwd });
     return child;
   };
+  const calls = [];
   const alive = (child) => child.exitCode === null && child.signalCode === null;
   try {
     fs.mkdirSync(repo);
@@ -1906,6 +1908,28 @@ setInterval(() => {}, 1000);
     const reopened = state.panels[0].webview.html;
     const attr = /id="limits"[^>]*data-limits="([^"]*)"/.exec(reopened)[1].replace(/&quot;/g, '"').replace(/&amp;/g, '&');
     assert.deepEqual(JSON.parse(attr).windows.map((w) => [w.id, w.usedPct]), [['five_hour', 55], ['seven_day', 11]]);
+    // Opening tabs checked nothing by itself: the only process so far is the chat's.
+    assert.equal(spawned.length, 1);
+
+    // Check now, with the chat ended: one short process with no session, in the temp folder. A second click while it
+    // runs starts nothing.
+    await panel.onMessage({ command: 'chatEnd' });
+    await waitFor(() => !alive(spawned[0]), 'the chat process to exit');
+    const reopenedPanel = state.panels[0];
+    const before = state.panelPosts.length;
+    const clicks = [reopenedPanel.onMessage({ command: 'checkLimits' }), reopenedPanel.onMessage({ command: 'checkLimits' })];
+    await Promise.all(clicks);
+    assert.equal(spawned.length, 2, 'one check process');
+    const check = calls[1];
+    assert.ok(!check.args.some((a) => a.startsWith('--resume')), `no session: ${check.args.join(' ')}`);
+    for (const flag of ['--no-session-persistence', '--strict-mcp-config', '--setting-sources']) assert.ok(check.args.includes(flag), flag);
+    assert.equal(check.cwd, os.tmpdir());
+    const after = state.panelPosts.slice(before).filter((m) => m.type === 'limits' || m.type === 'limitsCheck');
+    assert.deepEqual(
+      after.map((m) => (m.type === 'limitsCheck' ? `check ${m.checking}${m.error ? ` ${m.error}` : ''}` : `limits ${m.limits.windows[0].usedPct}`)),
+      ['check true', 'check true', 'limits 55', 'limits 55', 'check false', 'check false'],
+    );
+    await waitFor(() => !alive(spawned[1]), 'the check process to exit once it answered');
     await panel.dispose();
     await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
     assert.deepEqual(state.errors, []);

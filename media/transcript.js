@@ -717,6 +717,28 @@
     return `resets ${d.toLocaleDateString([], { month: 'short', day: 'numeric' })}`;
   }
 
+  // "Check now": a click asks the extension to start one short check (doc section 11); nothing checks by itself. While
+  // it runs the button says so and takes no clicks. A failure shows its reason for a while, and the figures stay.
+  let checking = limitsBox?.dataset.checking === '1';
+  let checkError = '';
+  let checkErrorTimer;
+  /** How long a failed check's reason stays on the line. */
+  const CHECK_ERROR_MS = 15_000;
+  function checkControl() {
+    const button = checking
+      ? '<button class="limits-check" id="limits-check" disabled><i class="codicon codicon-loading codicon-modifier-spin"></i>Checking…</button>'
+      : '<button class="limits-check" id="limits-check" title="Ask Claude Code for the plan usage limits now. Starts a short Claude Code process with no session.">Check now</button>';
+    return `${button}${checkError ? `<span class="limits-error" role="status">${escText(checkError)}</span>` : ''}`;
+  }
+  limitsBox?.addEventListener('click', (e) => {
+    const b = e.target instanceof Element ? e.target.closest('#limits-check') : null;
+    if (!b || checking) return;
+    checking = true;
+    checkError = '';
+    renderLimits();
+    vscode.postMessage({ command: 'checkLimits' });
+  });
+
   function renderLimits() {
     if (!limitsBox) return;
     const strip = document.getElementById('strip-limits');
@@ -725,9 +747,15 @@
     const windows = (Array.isArray(limits?.windows) ? limits.windows : []).filter(
       (w) => typeof w?.usedPct === 'number' && !(typeof w.resetsAt === 'number' && w.resetsAt <= now),
     );
-    limitsBox.hidden = !windows.length;
+    // With no figures, the line is just the way to get some.
+    limitsBox.hidden = false;
+    limitsBox.classList.toggle('empty', !windows.length);
     if (strip) strip.hidden = !windows.length;
-    if (!windows.length) return;
+    if (!windows.length) {
+      limitsBox.classList.remove('stale');
+      limitsBox.innerHTML = `<span class="limits-title"><i class="codicon codicon-dashboard"></i>Plan usage</span>${checkControl()}`;
+      return;
+    }
     const age = now - Number(limits.at);
     const fresh = !(age >= LIMITS_FRESH_MS);
     limitsBox.classList.toggle('stale', age >= LIMITS_STALE_MS);
@@ -742,7 +770,7 @@
       </span>`;
     });
     const read = fresh ? 'Read just now' : `Read ${duration(age)} ago`;
-    limitsBox.innerHTML = `<span class="limits-title"><i class="codicon codicon-dashboard"></i>Plan usage</span>${rows.join('')}<span class="limits-age" title="When a chat in this window last read them">${read}</span>`;
+    limitsBox.innerHTML = `<span class="limits-title"><i class="codicon codicon-dashboard"></i>Plan usage</span>${rows.join('')}<span class="limits-age" title="When they were last read">${read}</span>${checkControl()}`;
     applyFills(limitsBox);
     if (strip) {
       const first = windows[0];
@@ -755,6 +783,17 @@
   window.addEventListener('message', (e) => {
     if (e.data?.type === 'limits') {
       limits = e.data.limits ?? null;
+      renderLimits();
+    } else if (e.data?.type === 'limitsCheck') {
+      checking = e.data.checking === true;
+      clearTimeout(checkErrorTimer);
+      checkError = typeof e.data.error === 'string' ? e.data.error : '';
+      if (checkError) {
+        checkErrorTimer = setTimeout(() => {
+          checkError = '';
+          renderLimits();
+        }, CHECK_ERROR_MS);
+      }
       renderLimits();
     }
   });
