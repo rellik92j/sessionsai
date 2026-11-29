@@ -286,6 +286,14 @@ then grew by 11 lines with the real turn.
   itself, it looks every 2 seconds instead. If the claim then goes with no ping (that ping failed, or its window
   closed) and there is still time, it refreshes the cache itself; if there is not, it stops as expired.
 
+  A window that gave way leaves its own claim in the record to go stale, because taking it out, from a view the
+  winner's ping record may not have reached yet, could overwrite that record. If that window then stops (Stop, or the
+  window closes), its leftover claim would hold the other window off: a retry after a failed ping would skip on it,
+  and near the end wait on it until it went stale, then stop as expired with nobody refreshing the cache (SA-95). So
+  a window that stops with a claim left behind writes the time it stopped under a key only it writes,
+  `keepWarm.released.<session id>.<window id>`, and every window ignores that window's claims from before then.
+  These keys are dropped once every claim they could void has gone stale.
+
 ## 7. Conflicts with other writers
 
 A no-persist ping writes nothing to the log, so it cannot fork it the way two chat processes do (SA-24 doc section
