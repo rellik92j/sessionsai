@@ -198,8 +198,8 @@ function spendCapSetting(): number {
 /** Keep-warm can start only while the cache has more than this left (KeepWarm.start): the page offers it until then. */
 const KEEP_WARM_LEAD_MS = MIN_LEFT_MS + COORD_MS;
 
-/** How long window close waits for a keep-warm ping's process to exit once it has been stopped. */
-const PING_EXIT_WAIT_MS = 3_000;
+/** How long window close waits for keep-warm's last globalState writes and a stopped ping's process to exit, together. */
+const KEEP_WARM_CLOSE_WAIT_MS = 3_000;
 
 let chatLog: vscode.OutputChannel | undefined;
 
@@ -1415,11 +1415,12 @@ export class TranscriptPanels {
     }
     this.usageChecker.dispose();
     // Keep-warm stops with the window: a running ping is stopped, and the notes other windows read are written (and
-    // waited for here, so they land before the host goes).
+    // waited for here, so they land before the host goes). The writes and the ping's exit share one limit, so a write
+    // that never settles cannot hold window close either.
     this.keepWarm.dispose();
-    const keepWarm = Promise.all([
-      ...this.keepWarmWrites,
-      Promise.race([Promise.all([...this.pingExits]), new Promise<void>((r) => setTimeout(r, PING_EXIT_WAIT_MS).unref?.())]),
+    const keepWarm = Promise.race([
+      Promise.all([...this.keepWarmWrites, ...this.pingExits]),
+      new Promise<void>((r) => setTimeout(r, KEEP_WARM_CLOSE_WAIT_MS).unref?.()),
     ]);
     for (const chat of [...this.closing.keys()]) {
       void chat.dispose(turnGraceMs, graceMs);

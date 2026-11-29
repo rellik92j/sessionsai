@@ -425,9 +425,9 @@ is `globalState` and the window id is `vscode.env.sessionId`, which is new on ev
 on activation and drops the stop notes (`keepWarm.released.*`) of windows long since closed, which `start()` alone
 would leave until the next start. On window close, `KeepWarm.dispose()` stops every session, aborts a running ping
 through `runOneShot`'s `signal` (its process gets the 1.5 s the chats get, then is killed), and `deactivate` waits for
-the `globalState` writes that makes and for the ping's process to exit (at most 3 s), so the stop note lands before
-the host goes. What the page shows comes from `keepWarmView()` (`src/keepWarmView.ts`): a run that is waiting on
-another window's claim (`waitingOnClaim`) or watching after its own failed refresh (`watchingAfterFailure`) says so,
+the `globalState` writes that makes and for the ping's process to exit (at most 3 s for both together, so a write
+that never settles cannot hold the close either), so the stop note lands before the host goes. What the page shows
+comes from `keepWarmView()` (`src/keepWarmView.ts`): a run that is waiting on another window's claim (`waitingOnClaim`) or watching after its own failed refresh (`watchingAfterFailure`) says so,
 and from the expiry on it shows as expired even while the window is still active, so a session is never shown as warm
 past its expiry. The spend cap is per run: each start counts from $0, a new duration from the menu is a new run, and
 each window counts its own pings. The UI says it as "$0.08 of $1.00 this run".
