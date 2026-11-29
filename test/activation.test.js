@@ -1551,6 +1551,18 @@ test("a prompt's images: thumbnails with no bytes in the page, each image sent w
     fs.copyFileSync(path.join(__dirname, 'fixtures', 'claude-code', 'image-prompt.jsonl'), log);
     fs.copyFileSync(path.join(__dirname, 'fixtures', 'claude-code', 'image-unreadable.jsonl'), path.join(projectsDir, 'C--work-demo', `${BAD}.jsonl`));
     relocate(projectsDir, 'C:\\work\\demo', path.join(root, 'demo'));
+    // A log with a line torn in the middle of a character before its second image (written after relocate, which
+    // would decode and re-encode it): that image is read from its place in the bytes on disk all the same.
+    const TORN = '2c2c2c2c-4444-4555-8666-977788889999';
+    const tornLines = fs
+      .readFileSync(path.join(__dirname, 'fixtures', 'claude-code', 'image-bom-multibyte.jsonl'), 'utf8')
+      .split(JSON.stringify('C:\\work\\demo').slice(1, -1))
+      .join(JSON.stringify(path.join(root, 'demo')).slice(1, -1))
+      .split('\n');
+    fs.writeFileSync(
+      path.join(projectsDir, 'C--work-demo', `${TORN}.jsonl`),
+      Buffer.concat([Buffer.from(tornLines[0] + '\n{"type":"assistant","text":"'), Buffer.from('🎨').subarray(0, 2), Buffer.from('\n' + tornLines.slice(1).join('\n'))]),
+    );
     const state = {
       projectsDir,
       config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none') },
@@ -1563,8 +1575,18 @@ test("a prompt's images: thumbnails with no bytes in the page, each image sent w
       infos: [],
     };
     const { posted } = await activateWithSidebar(state);
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${TORN}` });
+    const tornPanel = state.panels[0];
+    assert.deepEqual([...tornPanel.webview.html.matchAll(/data-image="([^"]+)"/g)].map((m) => m[1]), ['0.1', '3.1']);
+    const tornN = state.panelPosts.filter((m) => m.type === 'images').length;
+    await tornPanel.onMessage({ command: 'loadImages', ids: ['0.1', '3.1'] });
+    await waitFor(() => state.panelPosts.filter((m) => m.type === 'images').length > tornN, 'the torn log images reply');
+    assert.deepEqual(state.panelPosts.filter((m) => m.type === 'images').pop().images, [
+      { id: '0.1', src: `data:image/png;base64,${PNG}` },
+      { id: '3.1', src: `data:image/png;base64,${PNG}` },
+    ]);
     await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ID}` });
-    const panel = state.panels[0];
+    const panel = state.panels[state.panels.length - 1];
     const html = panel.webview.html;
     // Thumbnails in the order sent, by line and block; the page has none of the bytes.
     assert.deepEqual([...html.matchAll(/<button type="button" class="prompt-image" data-image="([^"]+)"/g)].map((m) => m[1]), ['1.1', '4.0', '4.1', '6.1']);
@@ -1604,7 +1626,11 @@ test("a prompt's images: thumbnails with no bytes in the page, each image sent w
     const text = fs.readFileSync(log, 'utf8');
     fs.writeFileSync(log, text.replace('a1000000-0000-4000-8000-000000000011', 'a1000000-0000-4000-8000-0000000000ff'));
     assert.deepEqual(await ask(['4.0', '6.1']), [{ id: '4.0' }, { id: '6.1', src: `data:image/png;base64,${PNG}` }]);
+    // Rewritten with a line more at the top: every image's bytes moved, so none is read at the old place.
+    fs.writeFileSync(log, '{"type":"summary","summary":"Rewritten"}\n' + text);
+    assert.deepEqual(await ask(['1.1', '6.1']), [{ id: '1.1' }, { id: '6.1' }]);
     fs.writeFileSync(log, text);
+    assert.deepEqual(await ask(['6.1']), [{ id: '6.1', src: `data:image/png;base64,${PNG}` }]);
 
     // A prompt with an image arrives while the tab is open: the update draws its thumbnail, and it can be asked for.
     const next = JSON.parse(text.trimEnd().split('\n')[6]);

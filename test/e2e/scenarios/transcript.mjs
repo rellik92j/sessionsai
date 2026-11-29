@@ -124,6 +124,14 @@ const logOf = (info, build) => {
 
 /** A 2x2 PNG, for the prompt images scenario. */
 const PROMPT_PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGNgYPj//w4DA4QCACVmBbUcEHyUAAAAAElFTkSuQmCC';
+/** Prompts with an image each in the image cache scenario: more than the 60 the page keeps. */
+const IMAGE_CACHE_PROMPTS = 64;
+/**
+ * That PNG with 19 MB of zeros after its end, which a browser ignores: under the 20 MB the extension sends, and about
+ * 26.6 M characters as a data: URI, so two of them are over the page's 48 M-character cap. Made when first asked for.
+ */
+let largePng;
+const LARGE_PNG_DATA = () => (largePng ??= Buffer.concat([Buffer.from(PROMPT_PNG, 'base64'), Buffer.alloc(19 * 1024 * 1024)]).toString('base64'));
 
 // ---------- reading what is on the page ----------
 
@@ -132,6 +140,15 @@ const text = async (ctx, selector) => (await page(ctx)).$$eval(selector, (els) =
 const count = async (ctx, selector) => (await page(ctx)).$$eval(selector, (els) => els.length);
 /** Distance from the bottom of the page, and whether the element is in the window. */
 const fromBottom = async (ctx) => (await page(ctx)).evaluate(() => document.documentElement.scrollHeight - (window.scrollY + window.innerHeight));
+/** The thumbnails with their image drawn, by their index on the page. */
+const loadedThumbs = async (ctx) =>
+  (await page(ctx)).$$eval('.prompt-image[data-image]', (els) => els.flatMap((el, i) => (el.classList.contains('loaded') ? [i] : [])));
+/** Scrolls the page alone (not VS Code's box around it) so the nth thumbnail is in the middle of the window. */
+const scrollToThumb = async (ctx, nth) =>
+  (await page(ctx)).$$eval('.prompt-image[data-image]', (els, i) => {
+    const r = els[i].getBoundingClientRect();
+    window.scrollTo(0, window.scrollY + r.top - window.innerHeight / 2);
+  }, nth);
 const inView = async (ctx, selector, nth = 0) =>
   (await page(ctx)).$$eval(selector, (els, i) => {
     const r = els[i]?.getBoundingClientRect();
@@ -557,6 +574,72 @@ export default {
         await (await page(ctx)).press('.image-overlay', 'Escape');
         await waitFor('Escape to close it', async () => (await count(ctx, '.image-overlay')) === 0, 5_000);
         assert((await (await page(ctx)).$$eval('.msg.user .prompt-image-missing', (els) => els.length)) === 1, 'only the unreadable image is the placeholder');
+        assert((await scrolledWebviews(ctx.page)).length === 0, `a box around a webview was left scrolled: ${JSON.stringify(await scrolledWebviews(ctx.page))}`);
+      },
+    },
+    {
+      // The page keeps at most 60 images: past that, the least recently shown one out of view is let go, and asked for
+      // again when it comes back (SA-111).
+      name: 'transcript-prompt-image-cache-count',
+      prompt: 'E2E transcript prompt image cache count',
+      log: (info) => logOf(info, (log) => {
+        const image = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: PROMPT_PNG } };
+        for (let i = 0; i < IMAGE_CACHE_PROMPTS; i++) {
+          log.user(i * 10, [{ type: 'text', text: i ? `Image prompt ${i}` : 'E2E transcript prompt image cache count' }, image]);
+          // Tall enough that only one thumbnail is near the view at a time; the last is short, so the page opens on it.
+          log.text(i * 10 + 5, i < IMAGE_CACHE_PROMPTS - 1 ? `Reply ${i}.\n\n${filler()}` : `Reply ${i}.`);
+        }
+      }),
+      async run(ctx) {
+        await openTranscript(ctx);
+        await waitFor('the page to open at its bottom', async () => (await fromBottom(ctx)) <= 80);
+        assert((await count(ctx, '.prompt-image[data-image]')) === IMAGE_CACHE_PROMPTS, 'a thumbnail per prompt');
+        // Opened at the bottom, the last one loads; then each one above, one at a time, up to the first.
+        await waitFor('the last thumbnail', async () => JSON.stringify(await loadedThumbs(ctx)) === JSON.stringify([IMAGE_CACHE_PROMPTS - 1]), 10_000);
+        for (let i = IMAGE_CACHE_PROMPTS - 2; i >= 0; i--) {
+          await scrollToThumb(ctx, i);
+          await waitFor(`thumbnail ${i} to load`, async () => (await loadedThumbs(ctx)).includes(i), 10_000);
+        }
+        // 64 shown, 60 kept: the four shown first (the bottom ones) were let go, and no other.
+        const range = (from, to) => Array.from({ length: to - from }, (_, i) => from + i);
+        await waitFor('the four shown first to be let go', async () => JSON.stringify(await loadedThumbs(ctx)) === JSON.stringify(range(0, 60)), 5_000);
+        // Back at the bottom, the last one is asked for again and loads; the least recently shown left (59) goes.
+        await (await page(ctx)).evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+        await waitFor('the last thumbnail to load again', async () => (await loadedThumbs(ctx)).includes(IMAGE_CACHE_PROMPTS - 1), 10_000);
+        await waitFor('the least recently shown to go', async () => JSON.stringify(await loadedThumbs(ctx)) === JSON.stringify([...range(0, 59), IMAGE_CACHE_PROMPTS - 1]), 5_000);
+        assert((await count(ctx, '.prompt-image-missing')) === 0, 'an image let go is not the placeholder');
+        assert((await scrolledWebviews(ctx.page)).length === 0, `a box around a webview was left scrolled: ${JSON.stringify(await scrolledWebviews(ctx.page))}`);
+      },
+    },
+    {
+      // The page keeps at most 48 M characters of images, and never lets go of one in view to get under it (SA-111).
+      name: 'transcript-prompt-image-cache-size',
+      prompt: 'E2E transcript prompt image cache size',
+      log: (info) => logOf(info, (log) => {
+        const image = (data) => ({ type: 'image', source: { type: 'base64', media_type: 'image/png', data } });
+        log.user(0, [{ type: 'text', text: 'E2E transcript prompt image cache size' }, image(PROMPT_PNG)]);
+        log.text(5, `A small one first.\n\n${filler()}`);
+        // Two side by side, over the cap together: in view at once, both stay.
+        log.user(10, [{ type: 'text', text: 'Two large ones' }, image(LARGE_PNG_DATA()), image(LARGE_PNG_DATA())]);
+        log.text(15, 'Both large.');
+      }),
+      async run(ctx) {
+        await openTranscript(ctx);
+        await waitFor('the page to open at its bottom', async () => (await fromBottom(ctx)) <= 80);
+        // Both large ones load, though together they are over the cap: they are in view.
+        await waitFor('both large images', async () => JSON.stringify(await loadedThumbs(ctx)) === JSON.stringify([1, 2]), 60_000);
+        // Up at the small one: it loads, and the large one shown first is let go to get under the cap; the other stays.
+        await scrollToThumb(ctx, 0);
+        await waitFor('the small image', async () => (await loadedThumbs(ctx)).includes(0), 10_000);
+        const kept = await waitFor('one large image to be let go', async () => {
+          const loaded = await loadedThumbs(ctx);
+          return loaded.length === 2 && loaded[0] === 0 ? loaded : null;
+        }, 5_000);
+        const gone = kept[1] === 1 ? 2 : 1;
+        // Back down: the one let go is asked for again and loads; now the small one, out of view, is the one let go.
+        await (await page(ctx)).evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+        await waitFor(`large image ${gone} to load again`, async () => JSON.stringify(await loadedThumbs(ctx)) === JSON.stringify([1, 2]), 60_000);
+        assert((await count(ctx, '.prompt-image-missing')) === 0, 'an image let go is not the placeholder');
         assert((await scrolledWebviews(ctx.page)).length === 0, `a box around a webview was left scrolled: ${JSON.stringify(await scrolledWebviews(ctx.page))}`);
       },
     },

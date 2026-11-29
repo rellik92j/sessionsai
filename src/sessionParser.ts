@@ -115,7 +115,7 @@ export interface TranscriptEntry {
   };
   /**
    * On a user prompt: where each of its images sits in the log, in the order sent (Claude Code only). The bytes stay
-   * in the log; the transcript reads one when its thumbnail comes into view (readLoggedImage).
+   * in the log; the transcript reads one when its thumbnail comes into view (readLoggedImages).
    */
   images?: LoggedImage[];
 }
@@ -126,6 +126,14 @@ export interface LoggedImage {
   line: number;
   /** The image's index in the record's `message.content`. */
   block: number;
+  /**
+   * Where the line starts in the log file, in bytes (UTF-8, as on disk), so the image is read from there alone
+   * (readLoggedImages) rather than from the whole log. Counted from the decoded text, which is the bytes on disk unless
+   * the log holds invalid UTF-8; fixImageRanges then takes it from the bytes.
+   */
+  offset: number;
+  /** The line's length in bytes, without its `\n` (a `\r` before it, or a byte-order mark on line 0, is counted). */
+  length: number;
   /** The record's uuid, so a rewritten log is noticed rather than read at the wrong place. */
   uuid?: string;
   /** As logged, e.g. `image/png`; empty when the block names none. */
@@ -145,7 +153,7 @@ function base64Size(data: string): number {
 }
 
 /** The image blocks of a user record's content, as references. */
-function loggedImages(content: unknown, line: number, uuid: unknown): LoggedImage[] {
+function loggedImages(content: unknown, line: number, at: () => { offset: number; length: number }, uuid: unknown): LoggedImage[] {
   if (!Array.isArray(content)) {
     return [];
   }
@@ -156,6 +164,7 @@ function loggedImages(content: unknown, line: number, uuid: unknown): LoggedImag
       const image: LoggedImage = {
         line,
         block,
+        ...at(),
         mediaType: typeof source?.media_type === 'string' ? source.media_type : '',
         bytes: source?.type === 'base64' && typeof source.data === 'string' ? base64Size(source.data) : 0,
       };
@@ -169,22 +178,15 @@ function loggedImages(content: unknown, line: number, uuid: unknown): LoggedImag
 }
 
 /**
- * Reads one image the parser found back out of the log it parsed, as a `data:` URI, or undefined when it is not there
- * any more (the log was rewritten, the block moved) or is not an image the transcript draws.
+ * One image the parser found, as a `data:` URI, from the log line it was found on (the bytes at its `offset` and
+ * `length`, decoded), or undefined when that line no longer holds it (the log was rewritten, the block moved) or it is
+ * not an image the transcript draws.
  */
-export function readLoggedImage(text: string, image: LoggedImage, maxBytes = Infinity): string | undefined {
-  let start = 0;
-  for (let i = 0; i < image.line; i++) {
-    const nl = text.indexOf('\n', start);
-    if (nl === -1) {
-      return undefined;
-    }
-    start = nl + 1;
-  }
-  const end = text.indexOf('\n', start);
+export function imageFromLogLine(lineText: string, image: LoggedImage, maxBytes = Infinity): string | undefined {
   let r: any;
   try {
-    r = JSON.parse(text.slice(start, end === -1 ? text.length : end));
+    // trim, as numberedRecords does: a byte-order mark on line 0, a `\r` from CRLF line ends.
+    r = JSON.parse(lineText.trim());
   } catch {
     return undefined;
   }
@@ -540,8 +542,11 @@ export function* records(text: string): Generator<any> {
   }
 }
 
-/** Parsed JSONL records with the line each came from (counted from 0), skipping blank and unparseable lines. */
-export function* numberedRecords(text: string): Generator<{ record: any; line: number }> {
+/**
+ * Parsed JSONL records with the line each came from (counted from 0), skipping blank and unparseable lines. `start` and
+ * `end` are where the line is in `text`, in characters, without its `\n`.
+ */
+export function* numberedRecords(text: string): Generator<{ record: any; line: number; start: number; end: number }> {
   let start = 0;
   let n = -1;
   while (start < text.length) {
@@ -550,13 +555,14 @@ export function* numberedRecords(text: string): Generator<{ record: any; line: n
       end = text.length;
     }
     n++;
+    const lineStart = start;
     const line = text.slice(start, end).trim();
     start = end + 1;
     if (!line) {
       continue;
     }
     try {
-      yield { record: JSON.parse(line), line: n };
+      yield { record: JSON.parse(line), line: n, start: lineStart, end };
     } catch {
       // A partially written last line (session still running) or corrupt line; skip it.
     }
@@ -1145,7 +1151,14 @@ export function parseTranscript(text: string, options: TranscriptOptions = {}): 
   // In a subagent's own log: its SubagentHandback calls, shown as its reply, whose "delivered" results are dropped.
   const handbackCalls = new Set<string>();
 
-  for (const { record: r, line } of numberedRecords(text)) {
+  // Byte positions in the log, counted only up to the lines that hold images, so a log without any costs nothing more.
+  let bytesTo = { char: 0, byte: 0 };
+  const byteAt = (char: number) => {
+    bytesTo = { char, byte: bytesTo.byte + Buffer.byteLength(text.slice(bytesTo.char, char), 'utf8') };
+    return bytesTo.byte;
+  };
+
+  for (const { record: r, line, start: lineStart, end: lineEnd } of numberedRecords(text)) {
     try {
       options.onRecord?.(r);
     } catch {
@@ -1357,7 +1370,15 @@ export function parseTranscript(text: string, options: TranscriptOptions = {}): 
       entries.push(entry);
     }
     // Where the images are, so the transcript can draw them when they come into view.
-    const images = c.kind === 'prompt' && c.images ? loggedImages(content, line, r.uuid) : [];
+    let at: { offset: number; length: number } | undefined;
+    const where = () => {
+      if (!at) {
+        const offset = byteAt(lineStart);
+        at = { offset, length: byteAt(lineEnd) - offset };
+      }
+      return at;
+    };
+    const images = c.kind === 'prompt' && c.images ? loggedImages(content, line, where, r.uuid) : [];
     if (images.length && !entry.images) {
       entry.images = images;
     }

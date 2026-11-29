@@ -42,9 +42,10 @@ import {
   usd,
 } from './keepWarmView';
 import { LiveProcess, LiveSessions, liveWarning, readRunningTasks, renderLiveNotice, RunningTask, settleWaitingFromDisk, tasksOf } from './liveSessions';
+import { fixImageRanges, readLoggedImages } from './loggedImages';
 import { renderMarkdown } from './markdown';
 import { projectName, projectPath, SessionModel } from './model';
-import { imagesLabel, LoggedImage, LOGGED_IMAGE_TYPES, parseTranscript, readLoggedImage, SessionInfo, SubagentRun, TranscriptEntry, TranscriptPart, TurnStats } from './sessionParser';
+import { imagesLabel, LoggedImage, LOGGED_IMAGE_TYPES, parseTranscript, SessionInfo, SubagentRun, TranscriptEntry, TranscriptPart, TurnStats } from './sessionParser';
 import { findSubagentRun, readSubagentRuns } from './sessionStore';
 import { debounceWithMaxWait, progressCounts, SubagentProgress, SubagentProgressReader } from './subagentProgress';
 import { parseTranscriptAndTasks } from './transcripts';
@@ -127,7 +128,7 @@ interface TranscriptTab {
   progressQueued?: boolean;
   /**
    * The prompts' images as last drawn, by the id their thumbnail carries, and the log they are in. The page asks for an
-   * image by that id when its thumbnail comes into view, and only these are read (readLoggedImage).
+   * image by that id when its thumbnail comes into view, and only these are read (readLoggedImages).
    */
   images?: { file: string; byId: Map<string, LoggedImage> };
 }
@@ -160,14 +161,18 @@ export function promptImages(entries: readonly TranscriptEntry[]): Map<string, L
  * The images the page asked for, read from the log the tab last drew: a `data:` URI for each one found, none for an
  * id that was not drawn or an image no longer there (the thumbnail then shows the placeholder).
  */
-export function loadPromptImages(text: string, byId: ReadonlyMap<string, LoggedImage>, ids: unknown): { id: string; src?: string }[] {
+export async function loadPromptImages(file: string, byId: ReadonlyMap<string, LoggedImage>, ids: unknown): Promise<{ id: string; src?: string }[]> {
   if (!Array.isArray(ids)) {
     return [];
   }
   const wanted = [...new Set(ids.filter((id): id is string => typeof id === 'string'))].slice(0, MAX_IMAGE_REQUEST);
+  const known = wanted.map((id) => byId.get(id)).filter((im): im is LoggedImage => im !== undefined);
+  // Each from its own line of the log, never the whole file: a log can be tens of MB.
+  const read = await readLoggedImages(file, known, MAX_SHOWN_IMAGE_BYTES);
+  const srcs = new Map(known.map((im, i) => [im, read[i]]));
   return wanted.map((id) => {
     const im = byId.get(id);
-    const src = im ? readLoggedImage(text, im, MAX_SHOWN_IMAGE_BYTES) : undefined;
+    const src = im ? srcs.get(im) : undefined;
     return src ? { id, src } : { id };
   });
 }
@@ -1008,8 +1013,7 @@ export class TranscriptPanels {
       if (msg?.command === 'loadImages') {
         // Thumbnails that came into view. Read from the log the page was drawn from, by the ids drawn, never by a path.
         const shown = tab.images;
-        const text = shown?.byId.size ? await fs.readFile(shown.file, 'utf8').catch(() => '') : '';
-        const images = shown ? loadPromptImages(text, shown.byId, msg.ids) : [];
+        const images = shown ? await loadPromptImages(shown.file, shown.byId, msg.ids) : [];
         if (!tab.disposed && images.length) {
           panelPost(tab, { type: 'images', images });
         }
@@ -1720,12 +1724,17 @@ export class TranscriptPanels {
     try {
       if (run?.file) {
         // The run's own log; its nested subagents, if any, show as the tool calls that started them.
-        entries = parseTranscript(await fs.readFile(run.file, 'utf8'), { sidechain: true });
+        // Read as bytes, so the prompts' images can be placed in them (fixImageRanges).
+        const raw = await fs.readFile(run.file);
+        entries = parseTranscript(raw.toString('utf8'), { sidechain: true });
+        fixImageRanges(raw, entries);
       } else {
         const subagents = isClaude(session) ? await readSubagentRuns(session.filePath, session.id) : [];
-        logText = await fs.readFile(session.filePath, 'utf8');
+        const raw = await fs.readFile(session.filePath);
+        logText = raw.toString('utf8');
         const read = parseTranscriptAndTasks(session, logText, subagents);
         entries = read.entries;
+        fixImageRanges(raw, entries);
         tab.tasks = read.tasks && (await settleWaitingFromDisk(read.tasks, session.filePath, session.id));
       }
     } catch (err) {
