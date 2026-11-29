@@ -10,7 +10,7 @@
 
 import { mkdirSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { assert, events, frameWith, projectDirName, scrolledWebviews, sidebar, transcript, waitFor } from '../harness.mjs';
+import { assert, events, frameWith, openCommandPalette, projectDirName, scrolledWebviews, sidebar, transcript, waitFor } from '../harness.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const MIN = 60_000;
@@ -406,11 +406,9 @@ async function pickerShowing(page, title) {
   return (await w.isVisible()) && ((await w.locator('.quick-input-title').first().innerText()) || '').includes(title);
 }
 
-/** Runs a command from View > Command Palette: a key press can be lost to the webview that has the keyboard. */
+/** Runs a command from View > Command Palette (see openCommandPalette). */
 async function palette(page, title) {
-  await page.locator('.menubar .menubar-menu-button', { hasText: 'View' }).first().click();
-  await page.locator('.monaco-menu .action-item', { hasText: 'Command Palette' }).first().click();
-  await page.waitForSelector('.quick-input-widget', { state: 'visible', timeout: 10_000 });
+  await openCommandPalette(page);
   await page.keyboard.type(title);
   const row = page
     .locator('.quick-input-list .monaco-list-row')

@@ -12,7 +12,7 @@
 
 import { mkdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { ROOT, assert, frameWith, projectDirName, sidebar, transcript, waitFor } from '../harness.mjs';
+import { ROOT, assert, frameWith, openCommandPalette, projectDirName, sidebar, transcript, waitFor } from '../harness.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const MIN = 60_000;
@@ -424,9 +424,7 @@ const scenarios = [
         // lands later: it turns that tab into a tab of its own and brings it forward, which closes a menu or palette
         // opened in the meantime. Once it is done, the page is drawn again without Keep open.
         await waitFor('the double-click to give the session a tab of its own', async () => !(await (await transcript(ctx)).$('[data-cmd="keepOpen"]')));
-        await ctx.page.locator('.menubar .menubar-menu-button', { hasText: 'View' }).first().click();
-        await ctx.page.locator('.monaco-menu .action-item', { hasText: 'Command Palette' }).first().click();
-        await ctx.page.waitForSelector('.quick-input-widget', { state: 'visible', timeout: 10_000 });
+        await openCommandPalette(ctx.page);
         await ctx.page.keyboard.type('SessionsAI: Open Overview');
         await sleep(400);
         await ctx.page.keyboard.press('Enter');

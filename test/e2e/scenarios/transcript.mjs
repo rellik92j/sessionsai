@@ -9,7 +9,7 @@
 
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { assert, events, frameWith, logPath, openTranscript, resetWorkbench, scrolledWebviews, sidebar, transcript, waitFor } from '../harness.mjs';
+import { assert, events, frameWith, logPath, openCommandPalette, openTranscript, resetWorkbench, scrolledWebviews, sidebar, transcript, waitFor } from '../harness.mjs';
 
 // ---------- building logs ----------
 
@@ -332,11 +332,9 @@ async function putZoomBack(ctx) {
   if (zoomInSettings(ctx) !== undefined) editZoomSetting(ctx, undefined);
 }
 
-/** Runs a command from View > Command Palette: a key press can be lost to the webview that has the keyboard. */
+/** Runs a command from View > Command Palette (see openCommandPalette). */
 async function palette(ctx, title) {
-  await ctx.page.locator('.menubar .menubar-menu-button', { hasText: 'View' }).first().click();
-  await ctx.page.locator('.monaco-menu .action-item', { hasText: 'Command Palette' }).first().click();
-  await ctx.page.waitForSelector('.quick-input-widget', { state: 'visible', timeout: 10_000 });
+  await openCommandPalette(ctx.page);
   await ctx.page.keyboard.type(title);
   const row = ctx.page
     .locator('.quick-input-list .monaco-list-row')
