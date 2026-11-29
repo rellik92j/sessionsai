@@ -77,7 +77,10 @@ Windows is where it has been run. The harness has a POSIX terminal stub too, but
 - **The Claude Code extension** is `test/e2e/claude-code-stub/`, loaded as a second `--extensionDevelopmentPath` with
   the id `anthropic.claude-code`, so SessionsAI offers Open in Claude Code Chat (sidebar menu and the transcript's
   "Open in chat" button). Its `claude-vscode.editor.open` command only appends a `claude-code-open` line (with the
-  session id) to the events file; it opens nothing.
+  session id) to the events file; it opens nothing. It is also how a scenario knows VS Code has read a setting it
+  wrote to settings.json: once started, and on every change, it appends a `settings` line whose `values` are the
+  `claudeSessions.*` user settings as VS Code sees them (by name under the section, unset ones left out). The chat
+  area's `setSetting` waits for the line with the new value, never for a fixed time.
 - `claudeSessions.closeTranscriptOnResume` is off, so the transcript tab stays open after its Resume or Open in chat
   button, and a scenario can check what is left in it.
 - `window.dialogStyle`, `window.titleBarStyle` and `window.menuStyle` are `custom`, so the modals and the sidebar's
@@ -171,7 +174,7 @@ It writes what happened to it to the events file (`SESSIONSAI_E2E_EVENTS`), one 
 `permission-skipped`, `permission-cancelled`, `answer-after-cancel`, `remote-control` (`enabled`), `settings-write`,
 `mode-refused` (`asked`), `interrupt`, `turn-end`
 (`how`: `completed` or `interrupted`), `stdin-end`, `exit`. The terminal stub adds `terminal-resume` and the Claude
-Code stub `claude-code-open`. Scenarios assert on these, because they show what the process actually saw, which the
+Code stub `claude-code-open` and `settings`. Scenarios assert on these, because they show what the process actually saw, which the
 page alone cannot.
 
 ## The stand-in copilot
@@ -245,11 +248,12 @@ the `copilot-` scenarios, which set `source: 'copilot-cli'`):
 | `permission-deny` | Deny reaches the stand-in as `deny` with the extension's deny message, and the reply carries on without the tool. |
 | `permission-allow-for-session` | A card with suggestions offers Allow for this session and says what it grants; the stand-in gets the grants with `destination: "session"` only, the picker follows to Accept edits, and a second turn runs the command without asking or a restart. After End chat the picker is back on Ask me, and the next chat starts with `--permission-mode default`. |
 | `start-mode-setting` | With `claudeSessions.chatPermissionMode` set to `auto` in settings.json, a newly opened transcript's picker starts on Auto, the stand-in is started with `--permission-mode auto`, and after the turn the picker still says Auto with no fallback notice. Picking Plan in the picker leaves the setting at `auto`. The setting is removed at the end. |
-| `start-mode-unavailable` | The same setting on a session whose stand-in refuses Auto (`no auto mode`): it is started with `--permission-mode auto`, records `mode-refused`, the picker falls back to Ask me, and the chat says Claude Code started in its default mode, not auto. The setting is removed at the end. |
+| `start-mode-unavailable` | The same setting on a session whose stand-in refuses Auto (`no auto mode`): it is started with `--permission-mode auto`, records `mode-refused`, the picker falls back to Ask me, and the chat says Claude Code started in the "Ask me" mode, not the "Auto" mode, naming them as the picker does. The setting is removed at the end. |
 | `close-tab-mid-reply` | Closing the transcript tab during the reply lets it finish (no interrupt, whole reply in the log), then stdin closes and the process exits. |
 | `resume-while-replying-wait` | Right-click the session in the sidebar, Resume Session: the "still replying" modal shows; Wait for the Reply lets the reply finish, the process exits, and only then does the terminal start. |
 | `resume-while-replying-stop` | The same modal; Stop It Now interrupts the reply, the process exits, then the terminal starts. |
 | `waiting-message-enter` | End chat mid-reply, then send with Enter: the box empties, the message shows below the reply (checked by DOM order) with the "waits for the previous reply to finish" pill, and the bar says it starts a new chat after it. A second message makes it "Your 2 messages…". Once the reply ends and the process exits, one new chat gets both, in order, and the pills go. |
+| `waiting-message-rc` | End chat mid-reply and send a message, so it waits; then `/rc`: the box keeps `/rc`, a notice below the waiting message says Remote Control needs a running chat here, and nothing asks the ended chat for Remote Control. The message still starts the new chat, and the notice goes with the wait. |
 | `waiting-message-queue-button` | While the ended chat finishes, the Send button reads Queue; sending with it waits and goes to the new chat as above. |
 | `waiting-message-stop` | Stop on the finishing reply with a message waiting: the reply is interrupted and the message goes to a new chat at once: its turn starts under 2.5 s after Stop, where waiting for the rest of the reply (about 4 s) would take longer. |
 | `waiting-message-after-reply-before-exit` | The stand-in lingers after its reply ends. In that gap the bar has stopped saying "finishing"; a message sent then shows as waiting, the bar says "Your message starts a new chat once the ended one has stopped…", the Send button reads Queue, and the message goes to a new chat once the process has exited. |

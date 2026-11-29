@@ -64,6 +64,11 @@ interface TranscriptTab {
    * sent to a new chat, in order.
    */
   waiting?: string[];
+  /**
+   * Why the tab did not do what was just asked of it, where no chat can say so (`/rc` while messages wait, or with the
+   * session open in a terminal): shown last in the pending part until the next message or Remote Control request.
+   */
+  notice?: string;
   /** The permission mode the chat runs (or will run) in: a PermissionMode for Claude Code, a CopilotMode for Copilot CLI. */
   chatMode: string;
   /**
@@ -124,6 +129,13 @@ const SESSION_ACTIONS = new Set([
   'chatRemote',
   'chatPermission',
 ]);
+
+/** `/rc` while messages wait for an ended chat: Remote Control is per process, and the new one has not started yet. */
+export const REMOTE_WAITS_NOTICE =
+  'Remote Control needs a running chat here. What you sent meanwhile starts a new chat once the ended one has stopped; turn Remote Control on after that.';
+/** Remote Control with the session open in a terminal: a chat here would be a second process on it. */
+export const REMOTE_TERMINAL_NOTICE =
+  'Remote Control needs a running chat here, and this session is open in a terminal. Close the terminal first, or turn Remote Control on in it with /remote-control.';
 
 /** Where the message box can send: a tool, or "Chat here" in the transcript tab itself (Claude Code and Copilot CLI). */
 export type ComposerTarget = ContinueTarget | 'here';
@@ -458,6 +470,9 @@ export class TranscriptPanels {
         tab.chatModePicked = false;
       }
       tab.chatMode = kept ?? defaultChatMode(session);
+      if (switched) {
+        tab.notice = undefined;
+      }
       tab.run = run;
       tab.highlight = highlight;
       tab.panel.reveal();
@@ -594,8 +609,10 @@ export class TranscriptPanels {
           // `/rc` or `/remote-control` is the Remote Control button typed: Claude Code refuses it as a turn in `-p` mode.
           const rc = isClaude(tab.session) && typeof msg.text === 'string' ? remoteCommand(msg.text) : undefined;
           if (rc) {
-            panel.webview.postMessage({ type: 'sent' });
-            await this.chatRemote(tab, rc === 'on');
+            // Done, the box empties; refused (messages are waiting, the session is open in a terminal), the command
+            // stays in the box and the chat says why.
+            const done = await this.chatRemote(tab, rc === 'on');
+            panel.webview.postMessage({ type: done ? 'sent' : 'sendFailed' });
             break;
           }
           // "Chat here": the tab stays open whatever closeTranscriptOnResume says; the reply streams in below. A message
@@ -730,6 +747,7 @@ export class TranscriptPanels {
     if (tab.run || !canChatHere(session)) {
       return false;
     }
+    this.clearNotice(tab);
     // The page sends the mode its picker shows. While a chat runs that can be a mode Claude Code switched to by itself
     // (an "Allow for this session" grant, a plan approved), which ends with its process and is not the tab's mode. So
     // only a mode other than the one shown is a new pick.
@@ -762,6 +780,8 @@ export class TranscriptPanels {
       const ok = (!waits || tab.waiting === texts) && !tab.disposed && (await this.mayStartChat(tab));
       if (waits && tab.waiting === texts) {
         tab.waiting = undefined;
+        // What a notice said about the wait no longer holds.
+        this.clearNotice(tab);
         if (!ok && !tab.disposed) {
           this.postChat(tab);
           panelPost(tab, { type: 'chatRestore', text: texts.join('\n\n') });
@@ -820,32 +840,47 @@ export class TranscriptPanels {
    * The Remote Control button (or `/rc` typed): turns it on or off for the tab's chat (doc section 10). On with no
    * chat process up starts one, after the same checks as a first message, since two writers fork the log.
    */
-  private async chatRemote(tab: TranscriptTab, on: boolean): Promise<void> {
+  private async chatRemote(tab: TranscriptTab, on: boolean): Promise<boolean> {
     if (tab.run || tab.disposed || !isClaude(tab.session)) {
-      return;
+      return false;
     }
+    this.clearNotice(tab);
     if (!on) {
       tab.chat?.setRemoteControl?.(false);
       this.postChat(tab);
-      return;
+      return true;
     }
     if (tab.waiting) {
-      // Messages wait for an ended chat to exit; the new chat they start can take Remote Control after that.
+      // Messages wait for an ended chat to exit; the new chat they start can take Remote Control after that. Only `/rc`
+      // gets here (the button is hidden meanwhile), so the chat says why nothing happened.
+      tab.notice = REMOTE_WAITS_NOTICE;
       this.postChat(tab);
-      return;
+      return false;
     }
     if (!tab.chat?.active) {
       await this.closed(sessionKey(tab.session));
       if (tab.disposed || tab.waiting || !(await this.mayStartChat(tab))) {
+        if (!tab.disposed && (tab.waiting || this.hooks.terminalFor?.(tab.session))) {
+          tab.notice = tab.waiting ? REMOTE_WAITS_NOTICE : REMOTE_TERMINAL_NOTICE;
+        }
         this.postChat(tab);
-        return;
+        return false;
       }
     }
     if (tab.disposed) {
-      return;
+      return false;
     }
     this.tabChat(tab).setRemoteControl?.(true);
     this.postChat(tab);
+    return true;
+  }
+
+  /** Takes the tab's own notice away, redrawing the pending part if one was showing. */
+  private clearNotice(tab: TranscriptTab): void {
+    if (tab.notice) {
+      tab.notice = undefined;
+      this.postChat(tab);
+    }
   }
 
   private async mayStartChat(tab: TranscriptTab): Promise<boolean> {
@@ -908,7 +943,10 @@ export class TranscriptPanels {
     const chat = tab.chat ?? tab.ending;
     const status = chat?.status;
     const waiting = tab.waiting ?? [];
-    panelPost(tab, { type: 'chatLive', html: chat || waiting.length ? renderLive(chat?.live.pieces ?? [], !!status?.busy, waiting, chatSpeaker(sourceOf(tab.session))) : '' });
+    panelPost(tab, {
+      type: 'chatLive',
+      html: chat || waiting.length || tab.notice ? renderLive(chat?.live.pieces ?? [], !!status?.busy, waiting, chatSpeaker(sourceOf(tab.session)), tab.notice) : '',
+    });
     panelPost(tab, chatStateMessage(status, tab.chatMode, waiting.length));
   }
 
@@ -987,6 +1025,7 @@ export class TranscriptPanels {
       if (t.waiting) {
         const texts = t.waiting;
         t.waiting = undefined;
+        t.notice = undefined;
         this.postChat(t);
         panelPost(t, { type: 'chatRestore', text: texts.join('\n\n') });
       }
@@ -1136,8 +1175,8 @@ export class TranscriptPanels {
           ? {
               mode: tab.chatMode,
               live:
-                shownChat || tab.waiting?.length
-                  ? renderLive(shownChat?.live.pieces ?? [], !!shownChat?.status.busy, tab.waiting, chatSpeaker(sourceOf(session)))
+                shownChat || tab.waiting?.length || tab.notice
+                  ? renderLive(shownChat?.live.pieces ?? [], !!shownChat?.status.busy, tab.waiting, chatSpeaker(sourceOf(session)), tab.notice)
                   : '',
               state: chatStateMessage(shownChat?.status, tab.chatMode, tab.waiting?.length),
             }

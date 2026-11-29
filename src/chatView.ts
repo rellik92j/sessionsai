@@ -1,7 +1,7 @@
 // The in-view chat's pending messages, drawn below the logged transcript until the log catches up with them.
 // No VS Code imports here, so it can be unit-tested with plain Node.
 
-import { ChatStatus, LivePiece, PERMISSION_MODES, PermissionMode, PermissionPiece, pickerMode, SessionGrant } from './claudeChat';
+import { ChatStatus, LivePiece, MODE_NAMES, PERMISSION_MODES, PermissionMode, PermissionPiece, pickerMode, SessionGrant } from './claudeChat';
 import { COPILOT_MODES, CopilotMode } from './copilotChat';
 import type { SessionSource } from './sessionParser';
 import { escapeHtml, formatUsd } from './format';
@@ -14,15 +14,15 @@ const CLAUDE_MARK = `<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden
  * in this tab. <tool> runs in the background; <note>".
  */
 export const MODE_LABELS: Record<PermissionMode, { label: string; title: string; note: string }> = {
-  ask: { label: 'Ask me', title: 'Edits and commands that need approval show a card here, to allow or deny.', note: 'tools that need approval ask you here first.' },
+  ask: { label: MODE_NAMES.ask, title: 'Edits and commands that need approval show a card here, to allow or deny.', note: 'tools that need approval ask you here first.' },
   acceptEdits: {
-    label: 'Accept edits',
+    label: MODE_NAMES.acceptEdits,
     title: 'File edits and file-system commands in the session folder run without asking; anything else asks you here.',
     note: 'tools that need approval ask you here first.',
   },
-  plan: { label: 'Plan', title: 'Claude only plans, then asks you here to approve the plan.', note: 'tools that need approval ask you here first.' },
-  auto: { label: 'Auto', title: "Claude Code's own classifier decides what runs; nothing is asked.", note: 'tools that need approval ask you here first.' },
-  deny: { label: 'Decline prompts', title: 'Anything that needs approval is declined without asking, and Claude carries on without it.', note: 'tools that need approval are declined.' },
+  plan: { label: MODE_NAMES.plan, title: 'Claude only plans, then asks you here to approve the plan.', note: 'tools that need approval ask you here first.' },
+  auto: { label: MODE_NAMES.auto, title: "Claude Code's own classifier decides what runs; nothing is asked.", note: 'tools that need approval ask you here first.' },
+  deny: { label: MODE_NAMES.deny, title: 'Anything that needs approval is declined without asking, and Claude carries on without it.', note: 'tools that need approval are declined.' },
 };
 
 /**
@@ -226,9 +226,16 @@ function renderPiece(p: LivePiece, activeRequest?: string): string {
 /**
  * The pending part of the conversation: the user's messages (marked queued while they wait), then Claude's reply as it
  * streams in, with what the log will not show (declined tools, errors). While Claude has said nothing yet, a typing
- * indicator. Last, the messages `waiting` for an ended chat to finish its reply and exit, which start a new chat.
+ * indicator. Then the messages `waiting` for an ended chat to finish its reply and exit, which start a new chat. Last,
+ * a `notice` from the tab itself, saying why something asked of it was not done.
  */
-export function renderLive(pieces: LivePiece[], busy: boolean, waiting: readonly string[] = [], speaker: ChatSpeaker = CLAUDE_SPEAKER): string {
+export function renderLive(
+  pieces: LivePiece[],
+  busy: boolean,
+  waiting: readonly string[] = [],
+  speaker: ChatSpeaker = CLAUDE_SPEAKER,
+  notice?: string,
+): string {
   const out: string[] = [];
   let reply: string[] = [];
   // Requests are answered in order: only the oldest open card has its buttons.
@@ -262,6 +269,9 @@ export function renderLive(pieces: LivePiece[], busy: boolean, waiting: readonly
     out.push(
       `<div class="msg user chat-pending waiting"><div class="msg-meta"><span class="pill" title="Sent once the ended chat has finished its reply and stopped; it starts a new chat"><i class="codicon codicon-watch"></i>waits for the previous reply to finish</span>You</div><div class="bubble"><div class="md">${renderMarkdown(text, 'user')}</div></div></div>`,
     );
+  }
+  if (notice) {
+    out.push(`<div class="chat-notice info tab-notice" role="status"><i class="codicon codicon-info"></i><span>${escapeHtml(notice)}</span></div>`);
   }
   return out.join('');
 }

@@ -14,14 +14,25 @@ const LAST_LINE = 'Line 12 of the stand-in reply. Done.';
 const liveText = async (ctx) => (await transcript(ctx)).$eval('#chat-live', (el) => el.textContent || '');
 const pickerMode = async (ctx) => (await transcript(ctx)).$eval('#chat-mode', (el) => el.value);
 
-/** Sets (or with undefined removes) one user setting in the sandbox's settings.json; VS Code picks it up from disk. */
+/**
+ * Sets (or with undefined removes) one `claudeSessions.*` user setting in the sandbox's settings.json, and returns
+ * once VS Code has picked it up from disk: the Claude Code stub reports the settings as VS Code sees them (`settings`
+ * events), so this waits for one with the new value rather than for a fixed time.
+ */
 async function setSetting(ctx, key, value) {
+  const name = key.replace(/^claudeSessions\./, '');
+  const seen = () => events(ctx.s).filter((e) => e.event === 'settings');
+  const holds = (e) => JSON.stringify(e.values[name]) === JSON.stringify(value);
+  // The stub reports the settings once it has started; before that, a change could go unreported.
+  await waitFor('the Claude Code stub to report the settings', () => seen().length, 20_000);
+  if (holds(seen().at(-1))) return;
+  const since = seen().at(-1).i;
   const file = path.join(ctx.s.userData, 'User', 'settings.json');
   const settings = JSON.parse(readFileSync(file, 'utf8'));
   if (value === undefined) delete settings[key];
   else settings[key] = value;
   writeFileSync(file, JSON.stringify(settings, null, 2));
-  await new Promise((r) => setTimeout(r, 1_500));
+  await waitFor(`VS Code to pick up ${key} = ${JSON.stringify(value)}`, () => seen().some((e) => e.i > since && holds(e)), 10_000);
 }
 
 /** The --permission-mode the chat's stand-in was started with. */
@@ -931,7 +942,8 @@ const SCENARIOS = [
         await waitEvent(ctx.s, ctx.id, 'mode-refused', undefined, 10_000);
         // The picker follows Claude Code to the mode it runs in, and the chat says why.
         await waitFor('the picker to fall back to Ask me', async () => (await pickerMode(ctx)) === 'ask', 10_000);
-        await waitFor('the chat to say auto was not taken', async () => /started in its default mode, not the auto mode/.test(await liveText(ctx)), 5_000);
+        // It names the modes as the picker does.
+        await waitFor('the chat to say Auto was not taken', async () => /started in the "Ask me" mode, not the "Auto" mode/.test(await liveText(ctx)), 5_000);
       } finally {
         await setSetting(ctx, 'claudeSessions.chatPermissionMode', undefined);
       }
@@ -1078,6 +1090,34 @@ const SCENARIOS = [
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 30_000);
       assert(!events(ctx.s, ctx.id).some((e) => e.event === 'interrupt'), 'sending while it finished interrupted the reply');
       await newChatGets(ctx, [first, second]);
+    },
+  },
+  {
+    name: 'waiting-message-rc',
+    prompt: 'E2E /rc while a message waits for the ended chat',
+    async run(ctx) {
+      const first = 'Message for the new chat.';
+      await endMidReply(ctx);
+      await sendWhileFinishing(ctx, first);
+      // `/rc` now: Remote Control needs the new chat, which has not started. The command stays in the box, and the
+      // chat says why, below the waiting message.
+      await send(await transcript(ctx), '/rc');
+      const notice = async () => (await transcript(ctx)).$eval('#chat-live', (el) => el.querySelector('.tab-notice')?.textContent || '');
+      await waitFor('the chat to say Remote Control needs a running chat', async () => /Remote Control needs a running chat here/.test(await notice()), 5_000);
+      assert((await composerText(ctx)) === '/rc', `the box holds "${await composerText(ctx)}", not /rc`);
+      const order = await (await transcript(ctx)).evaluate(() => {
+        const waiting = document.querySelector('#chat-live .chat-pending.waiting');
+        const note = document.querySelector('#chat-live .tab-notice');
+        return !!(waiting && note && waiting.compareDocumentPosition(note) & Node.DOCUMENT_POSITION_FOLLOWING);
+      });
+      assert(order, 'the notice is not below the waiting message');
+      const shown = await waitingShown(ctx);
+      assert(shown.length === 1 && shown[0].includes(first), `the waiting message shows as ${JSON.stringify(shown)}`);
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'remote-control'), 'Remote Control was asked for on the ended chat');
+      // The wait ends as before: the message starts the new chat, and the notice goes with the wait.
+      await newChatGets(ctx, [first]);
+      await waitFor('the notice to go', async () => !(await notice()), 10_000);
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-start' && /^\/rc/.test(e.text)), '/rc went to Claude as a turn');
     },
   },
   {
