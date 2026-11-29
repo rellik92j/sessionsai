@@ -211,9 +211,10 @@ export default {
 };
 ```
 
-A scenario (or an area session) that needs a log of its own shape gives `log: ({ id, cwd }) => jsonlText`, and
-`files: ({ id, cwd }) => ({ '<path relative to the project folder>': text })` for files beside it, such as a subagent's
-log. The sandbox writes them before VS Code starts. `transcript.mjs` builds its logs with a small `Log` class and keeps
+A scenario (or an area session) that needs a log of its own shape gives `log: ({ id, cwd }) => jsonlText`. It gives
+`files: ({ id, cwd }) => ({ '<path relative to the project folder>': text })` for files beside its log, such as a
+subagent's log. `files` works with or without `log`: a scenario on the default two-record log gets its files too. The
+sandbox writes them before VS Code starts. `transcript.mjs` builds its logs with a small `Log` class and keeps
 each one by session id, so a scenario can append records to the log of an open session.
 
 An area that needs sessions in several project folders, or another tool's log, exports `seed(s)`, which the runner
