@@ -311,7 +311,9 @@ Area `transcript`, `test/e2e/scenarios/transcript.mjs`, reading a session as a c
 Area `sidebar`, `test/e2e/scenarios/sidebar.mjs`. Its sessions are synthetic and seeded: four Claude Code sessions in two
 projects (`alpha-api`, two sessions minutes old, one with an edit, a skill, a commit, a pull request, an agent and a
 cost; `beta-web`, three and forty days old) and one Copilot CLI session in `beta-web`. Four plain sessions open in tabs,
-and sixteen more make the list longer than the view.
+and sixteen more make the list longer than the view. One more seeded session, in the sandbox's own folder and three
+minutes old with a 1-hour prompt cache, is the second session the keep-warm scenarios keep warm; the list scenarios do
+not count it.
 
 | Name | What it checks |
 |---|---|
@@ -327,6 +329,8 @@ and sixteen more make the list longer than the view.
 | `sidebar-click-opens-preview-tab` | A click opens a transcript in the preview tab (which offers Keep open) and the next click replaces it. |
 | `sidebar-double-click-keeps-tab` | A double-click gives the session a tab of its own; the next clicks use one preview tab beside it. |
 | `sidebar-keep-open-button` | Keep open in the transcript does the same. |
+| `sidebar-keep-warm-right-click` | The scenario's session wrote a 1-hour cache two minutes ago. Its right-click menu has Keep Prompt Cache Warm… and no Stop Keeping Warm, and a three-day-old session's menu has neither. Keep Prompt Cache Warm… opens the transcript's menu with Keep warm for 1 hour selected and marked "· default", and Enter starts it. The card's cache tag then reads "kept warm · …m", the status bar shows "1 kept warm, $0.00", and the menu has Stop Keeping Warm. Stop Keeping Warm puts the countdown back, removes the status bar item and takes Stop out of the menu. No claude process starts. |
+| `sidebar-keep-warm-palette-and-status-bar` | Keep Session's Prompt Cache Warm… from the palette lists the warm Claude Code sessions (the scenario's and the seeded warm one, each with "cache …m left") but not a cold or a Copilot CLI one. It keeps both warm (30 min, until I stop), and the status bar reads "2 kept warm, $0.00". Clicking the status bar lists both, with "until … · $0.00 of $1.00 this run" and "until you stop · …", and Stop all ("2 kept warm, $0.00"). Picking one stops it. Stop Keeping Sessions Warm from the palette opens the same list, and Stop all ends the rest and removes the item. No claude process starts. |
 
 Area `resume`, `test/e2e/scenarios/resume.mjs`: resuming, continuing and starting sessions, on the harness's plain
 two-record sessions, one per scenario. `seed` adds a project agent (`e2e-reviewer`) and a user agent (`e2e-planner`) for

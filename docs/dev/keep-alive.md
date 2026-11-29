@@ -438,13 +438,22 @@ each window counts its own pings. The UI says it as "$0.08 of $1.00 this run".
 |---|---|
 | Transcript: the "Prompt cache" tile and the top-bar cache timer | Click opens a menu: **Keep warm for 30 min / 1 hour / 4 hours / until I stop**, each with its estimate ("about 5 refreshes, $0.20; a cold resume would cost $1.56"). While kept warm, the tile reads "Kept warm until 14:30" over "52m left · $0.08 of $1.00 this run", with a Stop button, and the timer counts down from the last ping. |
 | Transcript: the ⌄ menu next to "Continue in new session" | A **Keep prompt cache warm…** entry, for users who look for actions there rather than on the tile. |
-| Sidebar right-click on a Claude Code session | **Keep Prompt Cache Warm…** (`sessionSource == 'claude'`), and **Stop Keeping Warm** when it is kept warm (a new `sessionKeptWarm` context key). The row's cache tag shows that it is kept warm. |
-| Command palette | **SessionsAI: Keep Session's Prompt Cache Warm…** (picks a recent Claude Code session) and **SessionsAI: Stop Keeping Sessions Warm**. |
-| Status bar | Shown only while at least one session is kept warm: "2 kept warm, $0.06". Click lists them with their end time, spend and a Stop action each, and a Stop All. |
+| Sidebar right-click on a Claude Code session | **Keep Prompt Cache Warm…** (`sessionSource == 'claude' && sessionCanKeepWarm`), and **Stop Keeping Warm** while it is kept warm (`sessionKeptWarm`). Both open or act on the same menu and `KeepWarm` as the transcript. The card's cache tag turns orange and reads "kept warm · 52m", counting down to the effective expiry (last refresh + TTL), with the end time and spend in its tooltip. |
+| Command palette | **SessionsAI: Keep Session's Prompt Cache Warm…** (the Claude Code sessions that can still be kept warm, most recent first, then the same menu) and **SessionsAI: Stop Keeping Sessions Warm** (shown while `claudeSessions.keepingWarm`; the status bar's list). |
+| Status bar | Shown only while at least one session is kept warm: "2 kept warm, $0.06". A click lists them with their end time and spend; picking one stops it, and with more than one a last **Stop all** stops them all. |
 
-**Settings.** `claudeSessions.keepWarm.defaultDuration` (`30m`, `1h`, `4h`, `untilStopped`; default `1h`) for a
-one-click start, and `claudeSessions.keepWarm.spendCapUsd` (per session, default `1.00`), after which keep-warm stops
-and says so.
+**Sidebar, palette and status bar (SA-71).** `TranscriptPanels.keepWarmCard()` gives each sidebar card its effective
+expiry, whether it is kept warm (`keptWarmSummary`: "until 14:30 · $0.02 of $1.00 this run") and, when it is not,
+`offerUntil`, the time from which keep-warm can no longer start (expiry minus `MIN_LEFT_MS + COORD_MS`). The card puts
+`sessionCanKeepWarm` and `sessionKeptWarm` in its `data-vscode-context`, and the page's 30-second timer clears
+`sessionCanKeepWarm` once `offerUntil` passes, so a cold session's menu no longer offers it (the menu itself still
+refuses a cold cache with a message). `TranscriptPanels.onDidChangeKeepWarm` fires on every keep-warm change; the
+sidebar posts its state again and the status bar item (`keptWarmStatus`) follows it. Copilot CLI and VS Code Chat cards
+get none of this: `keepWarmCard` returns nothing for them, and both menu entries need `sessionSource == 'claude'`.
+
+**Settings.** `claudeSessions.keepWarm.defaultDuration` (`30m`, `1h`, `4h`, `untilStopped`; default `1h`): the menu
+opens with that duration selected and marked "· default", so Enter starts it. Any other value is taken as `1h`.
+`claudeSessions.keepWarm.spendCapUsd` (per run, default `1.00`) is the cap after which keep-warm stops and says so.
 
 **Only for sessions whose cache can be read.** Offer it only while the cache is still warm (a cold session's first
 ping would pay the full write, the same as resuming) and only for Claude Code sessions. The same holds for a terminal:
@@ -467,7 +476,7 @@ The entry points above should be hidden for those sources.
    coordination, effective expiry and cost estimates, all unit-tested with a fake clock.
 4. **SA-72**: the timed check by hand that repeated pings keep a terminal's entry alive past two hours (section 8).
 5. **SA-36** (built): the transcript's tile, timer and ⌄ menu entry, and the spend-cap setting.
-6. **SA-71**: the sidebar, command palette and status bar, and the default-duration setting.
+6. **SA-71** (built): the sidebar, command palette and status bar, and the default-duration setting.
 
 ## 10. Trial spend
 

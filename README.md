@@ -83,6 +83,14 @@ When you scroll down into the conversation, a one-line version of the stats stay
 
 If you'll come back to a Claude Code session later, you can keep its prompt cache from expiring in the meantime, so resuming reads the conversation from the cache instead of paying to write all of it again. Click the **Prompt cache** tile, or the cache countdown in the bar at the top, while the cache is still warm, and pick **Keep warm for 30 min**, **1 hour**, **4 hours** or **until I stop**. Each choice shows about how many refreshes it takes and what they cost, next to what a cold resume would cost. You can also find **Keep prompt cache warm…** at the end of the ⌄ menu next to **Continue in new session**.
 
+You don't need the transcript open for it:
+
+- **In the sidebar**, right-click a Claude Code session and choose **Keep Prompt Cache Warm…**. While it's kept warm, its cache badge turns orange and reads "kept warm", and the right-click menu has **Stop Keeping Warm**.
+- **From the Command Palette**, **SessionsAI: Keep Session's Prompt Cache Warm…** lists your Claude Code sessions whose cache is still warm, most recent first.
+- **In the status bar**, while anything is kept warm, an item shows how many sessions are kept warm and what their refreshes have cost so far, for example "2 kept warm, $0.06". Click it to see each session with its end time and spend, then pick one to stop it, or **Stop all**. **SessionsAI: Stop Keeping Sessions Warm** in the Command Palette opens the same list.
+
+The menu opens with your usual duration already selected, so pressing Enter starts it. That's 1 hour unless you change `claudeSessions.keepWarm.defaultDuration`.
+
 Just before the cache would expire, SessionsAI sends the session one short message in the background, which reads the cached conversation and so restarts the cache's timer. On a 1-hour cache that's one refresh every 50 minutes, each costing a small fraction of a cold resume. It adds nothing to the session's log or the transcript. A refresh is skipped while the session is busy somewhere else (a reply in its transcript, or a terminal), since that work keeps the cache warm by itself.
 
 While a session is kept warm, the tile says until when and how much this run has spent, and the countdown starts again from each refresh. Click **Stop** on the tile, or pick **Stop keeping warm** from the same menu, to stop it. It also stops by itself when the time you picked is up, when the next refresh would go past the spend cap (`claudeSessions.keepWarm.spendCapUsd`, $1.00 by default), when the cache expired anyway (for example while the computer was asleep), and when you close the VS Code window. The tile says why it stopped. The spend cap counts each run on its own: starting again, or picking a new duration, starts again from $0. After your next turn in a kept-warm session, the tile says whether that turn read its context from the cache.
@@ -94,7 +102,7 @@ It's offered only for Claude Code sessions whose cache is still warm: a refresh 
 Cards keep it short. Each one shows the cost, plus two badges that only appear when they're worth acting on:
 
 - **Context**, once the window is more than half full. It turns yellow from 80%.
-- **Prompt cache countdown**, while the cache is still warm.
+- **Prompt cache countdown**, while the cache is still warm. It turns orange and says "kept warm" while the cache is kept warm.
 
 The numbers are worked out on your machine from the token counts in the session logs, using Claude API list prices. They leave out the few small background requests Claude Code doesn't log, such as naming the session.
 
@@ -228,6 +236,7 @@ The **SessionsAI: Search Sessions…** command in the Command Palette searches t
 | `claudeSessions.terminalLocation` | `editor` | Open CLI terminals as an `editor` tab or in the bottom `panel`. |
 | `claudeSessions.chatPermissionMode` | `ask` | The permission mode Chat here starts a Claude Code chat in: `ask` (Ask me), `acceptEdits`, `plan`, `auto` or `deny` (Decline prompts). It applies to chats started after you change it; the picker still changes the mode of a running chat. |
 | `claudeSessions.keepWarm.spendCapUsd` | `1` | The most, in US dollars at Claude API prices, that one run of **Keep prompt cache warm** may spend on refreshes for a session. Each start counts from $0, and each window counts its own refreshes. |
+| `claudeSessions.keepWarm.defaultDuration` | `1h` | The duration that's already selected when the **Keep prompt cache warm** menu opens, so Enter starts it: `30m`, `1h`, `4h` or `untilStopped`. |
 | `claudeSessions.showThinking` | `false` | Show Claude's thinking blocks in transcripts. |
 | `claudeSessions.transcriptLineWidth` | `full` | How wide transcript text gets: `full` (the whole column), `comfortable` (about 95 characters) or `narrow` (about 75). Code and tool output always use the full column. |
 | `claudeSessions.transcriptZoom` | `100` | How big everything in a transcript tab is drawn, in percent, from 70 to 200. Ctrl+scroll in a transcript changes it. |
@@ -267,7 +276,7 @@ How the code is laid out:
 | `src/overview.ts`, `src/overviewPanel.ts`, `media/overview.*` | The overview tab: `overview.ts` builds the numbers, the panel picks the projects |
 | `src/handoff.ts` | The prompt that starts Continue in New Session |
 | `src/agents.ts` | The Claude Code agents a new session can start as, and the `claude` arguments that launch it |
-| `src/keepWarm.ts`, `src/keepWarmView.ts` | Keep prompt cache warm: the refresh schedule, spend cap and cross-window claims, and what the transcript's cache tile and menu show |
+| `src/keepWarm.ts`, `src/keepWarmView.ts` | Keep prompt cache warm: the refresh schedule, spend cap and cross-window claims, and what the transcript's cache tile, the menu and the status bar show |
 
 Files without VS Code imports (the three parsers, `usage`, `query`, `overview`, `handoff`, `agents`, `insights`, `subagentProgress`, `keepWarm`, `keepWarmView`, `markdown`, `format`) are unit tested directly from `out/`; `test/activation.test.js` loads the bundled extension against a fake VS Code API and drives the webviews' messages.
 

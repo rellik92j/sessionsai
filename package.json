@@ -187,6 +187,26 @@
         "command": "claudeSessions.resetTranscriptZoom",
         "title": "Reset Transcript Zoom",
         "category": "SessionsAI"
+      },
+      {
+        "command": "claudeSessions.keepWarm",
+        "title": "Keep Prompt Cache Warm…",
+        "category": "SessionsAI"
+      },
+      {
+        "command": "claudeSessions.stopKeepWarm",
+        "title": "Stop Keeping Warm",
+        "category": "SessionsAI"
+      },
+      {
+        "command": "claudeSessions.keepSessionWarm",
+        "title": "Keep Session's Prompt Cache Warm…",
+        "category": "SessionsAI"
+      },
+      {
+        "command": "claudeSessions.stopKeepingSessionsWarm",
+        "title": "Stop Keeping Sessions Warm",
+        "category": "SessionsAI"
       }
     ],
     "keybindings": [
@@ -304,6 +324,18 @@
         {
           "command": "claudeSessions.resetTranscriptZoom",
           "when": "activeWebviewPanelId == 'claudeSessions.transcript'"
+        },
+        {
+          "command": "claudeSessions.keepWarm",
+          "when": "false"
+        },
+        {
+          "command": "claudeSessions.stopKeepWarm",
+          "when": "false"
+        },
+        {
+          "command": "claudeSessions.stopKeepingSessionsWarm",
+          "when": "claudeSessions.keepingWarm"
         }
       ],
       "webview/context": [
@@ -341,6 +373,16 @@
           "command": "claudeSessions.openPr",
           "when": "webviewId == 'claudeSessions.list' && webviewSection == 'session' && sessionHasPr",
           "group": "1_main@7"
+        },
+        {
+          "command": "claudeSessions.keepWarm",
+          "when": "webviewId == 'claudeSessions.list' && webviewSection == 'session' && sessionSource == 'claude' && sessionCanKeepWarm",
+          "group": "1_warm@1"
+        },
+        {
+          "command": "claudeSessions.stopKeepWarm",
+          "when": "webviewId == 'claudeSessions.list' && webviewSection == 'session' && sessionSource == 'claude' && sessionKeptWarm",
+          "group": "1_warm@2"
         },
         {
           "command": "claudeSessions.rename",
@@ -485,6 +527,23 @@
           "default": 1,
           "minimum": 0.01,
           "markdownDescription": "The most one run of **Keep prompt cache warm** may spend on refreshes for a session, in US dollars at Claude API prices. Keep-warm stops, and says so in the transcript, before a refresh would go past it. Each start is a new run that counts from $0, and each VS Code window counts its own refreshes."
+        },
+        "claudeSessions.keepWarm.defaultDuration": {
+          "type": "string",
+          "enum": [
+            "30m",
+            "1h",
+            "4h",
+            "untilStopped"
+          ],
+          "enumDescriptions": [
+            "Keep warm for 30 minutes.",
+            "Keep warm for 1 hour.",
+            "Keep warm for 4 hours.",
+            "Keep warm until you stop it (or the spend cap stops it)."
+          ],
+          "default": "1h",
+          "markdownDescription": "The duration **Keep prompt cache warm** has selected when its menu opens, so pressing Enter starts it."
         },
         "claudeSessions.showThinking": {
           "type": "boolean",

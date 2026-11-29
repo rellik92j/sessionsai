@@ -155,7 +155,17 @@
       );
     }
     const left = s.cacheExpires ? cacheLeft(s.cacheExpires, now) : '';
-    if (left) {
+    if (left && s.keptWarm) {
+      const why =
+        s.keptWarm.state === 'waiting'
+          ? ' Waiting on another window’s refresh.'
+          : s.keptWarm.state === 'watching'
+            ? ' The last refresh failed; watching for another window’s.'
+            : '';
+      tags.push(
+        `<span class="tag cache kept-warm" data-expires="${s.cacheExpires}" title="Prompt cache kept warm ${esc(s.keptWarm.summary)}. A short refresh before each expiry keeps it warm, so resuming reads the context instead of writing it again.${why}"><i class="codicon codicon-flame"></i><span>kept warm · ${left}</span></span>`,
+      );
+    } else if (left) {
       tags.push(
         `<span class="tag cache" data-expires="${s.cacheExpires}" title="Prompt cache still warm: resuming before it expires reuses it at the cheaper cache-read price"><i class="codicon codicon-watch"></i><span>${left}</span></span>`,
       );
@@ -172,6 +182,10 @@
       sessionKey: s.id,
       sessionSource: s.source,
       sessionHasPr: !!s.prNumber,
+      // Keep Prompt Cache Warm… while the cache is warm enough to start (updateTimes drops it once it is not), and
+      // Stop Keeping Warm while it is kept warm.
+      sessionCanKeepWarm: !!s.canKeepWarm && (s.keepWarmOfferUntil === undefined || now < s.keepWarmOfferUntil),
+      sessionKeptWarm: !!s.keptWarm,
       preventDefaultContextMenuItems: true,
     });
     const meta = [
@@ -191,7 +205,7 @@
       ...statTags(s, now),
     ].join('');
     return `
-      <div class="card${live ? ' is-live' : ''}" role="listitem" tabindex="-1" data-id="${esc(s.id)}" data-vscode-context='${esc(ctx)}'>
+      <div class="card${live ? ' is-live' : ''}" role="listitem" tabindex="-1" data-id="${esc(s.id)}"${s.canKeepWarm && s.keepWarmOfferUntil ? ` data-keep-warm-until="${s.keepWarmOfferUntil}"` : ''} data-vscode-context='${esc(ctx)}'>
         <div class="card-head">
           ${live ? '<span class="live" title="Active in the last few minutes"></span>' : ''}
           <div class="title">${hl(s.title, toks)}</div>
@@ -389,8 +403,18 @@
     });
     $list.querySelectorAll('.tag.cache[data-expires]').forEach((el) => {
       const left = cacheLeft(Number(el.dataset.expires), now);
-      if (left) el.lastElementChild.textContent = left;
+      if (left) el.lastElementChild.textContent = el.classList.contains('kept-warm') ? `kept warm · ${left}` : left;
       else el.remove();
+    });
+    // Too close to the expiry for keep-warm to start: the right-click menu stops offering it.
+    $list.querySelectorAll('.card[data-keep-warm-until]').forEach((el) => {
+      if (now < Number(el.dataset.keepWarmUntil)) return;
+      try {
+        el.dataset.vscodeContext = JSON.stringify({ ...JSON.parse(el.dataset.vscodeContext), sessionCanKeepWarm: false });
+      } catch {
+        // A context that does not parse is left alone: the menu's own check refuses a cold cache anyway.
+      }
+      delete el.dataset.keepWarmUntil;
     });
   }
 
