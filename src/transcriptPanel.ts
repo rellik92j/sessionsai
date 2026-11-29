@@ -62,6 +62,10 @@ interface TranscriptTab {
   run?: SubagentRun;
   /** What the page was last drawn from, so a live update can tell whether the log changed and send only what did. */
   shown?: { file: string; sig: string; blocks: string[]; shape: string };
+  /** When the page was last set (webview.html), which FOCUS_ON_LOAD_MS counts from. */
+  pageSetAt?: number;
+  /** TranscriptPanels.focusMoves when the tab was last opened or asked for: a change since means the keyboard went elsewhere. */
+  focusMovesAtOpen: number;
   /** Draws run one at a time per tab, in order. */
   queue: Promise<void>;
   /** A live update is waiting in the queue, so another would find nothing new. */
@@ -128,8 +132,9 @@ const RUN_UPDATE_MAX_WAIT = 1500;
 const LIVE_REDRAW_MS = 60;
 
 /**
- * A new tab takes the keyboard when its first page loads only if that happens this soon after the tab was created.
- * A slower load (a big log, a slow git call) leaves focus alone, since by then the reader may be typing elsewhere.
+ * A new tab takes the keyboard when its first page loads only if that happens this soon after the page was set. The
+ * time the extension spends reading the log and asking git before it sets the page does not count: the reader is
+ * waiting for the tab then, and anything they do elsewhere meanwhile is caught by `focusMoves` (see create).
  */
 const FOCUS_ON_LOAD_MS = 1_500;
 
@@ -334,6 +339,12 @@ export class TranscriptPanels {
   private readonly keepWarmChanged = new vscode.EventEmitter<string>();
   /** A session's keep-warm started, stopped or refreshed: the sidebar's cards and the status bar follow it. */
   readonly onDidChangeKeepWarm = this.keepWarmChanged.event;
+  /**
+   * Counts the times the keyboard went somewhere else as far as the extension can see: the window lost focus, another
+   * terminal became the active one, or the reader clicked or typed in the sidebar (focusMovedElsewhere). A new tab
+   * takes the keyboard when its page loads only if this has not changed since the tab opened (see create).
+   */
+  private focusMoves = 0;
 
   constructor(
     private readonly extensionUri: vscode.Uri,
@@ -363,6 +374,17 @@ export class TranscriptPanels {
         this.refreshSubagents(tab);
       }
     });
+    vscode.window.onDidChangeWindowState((state) => {
+      if (!state.focused) {
+        this.focusMovedElsewhere();
+      }
+    });
+    vscode.window.onDidChangeActiveTerminal(() => this.focusMovedElsewhere());
+  }
+
+  /** The reader put the keyboard somewhere other than a transcript tab (the sidebar calls it on a click or key). */
+  focusMovedElsewhere(): void {
+    this.focusMoves++;
   }
 
   // ---------- keep-warm ----------
@@ -841,6 +863,8 @@ export class TranscriptPanels {
       }
       tab.run = run;
       tab.highlight = highlight;
+      // Asked for again (the second click of a double-click, say): what came before this no longer counts as elsewhere.
+      tab.focusMovesAtOpen = this.focusMoves;
       tab.panel.reveal();
       await this.render(tab);
       return;
@@ -869,7 +893,16 @@ export class TranscriptPanels {
       retainContextWhenHidden: true,
       localResourceRoots: [this.codiconsUri, this.mediaUri],
     });
-    const tab: TranscriptTab = { panel, session, highlight, preview, run, queue: Promise.resolve(), chatMode: defaultChatMode(session) };
+    const tab: TranscriptTab = {
+      panel,
+      session,
+      highlight,
+      preview,
+      run,
+      queue: Promise.resolve(),
+      chatMode: defaultChatMode(session),
+      focusMovesAtOpen: this.focusMoves,
+    };
     if (preview) {
       this.preview = tab;
     } else {
@@ -894,15 +927,16 @@ export class TranscriptPanels {
     });
     // The workbench focuses a new tab before its page has loaded, and that focus is lost: the keyboard ends up nowhere,
     // so keys meant for the page (F3, Escape) do nothing until the reader clicks into it. Once the first page has
-    // loaded, a tab that is still the active one is focused again, provided the page came within FOCUS_ON_LOAD_MS:
-    // clicking a terminal or the sidebar does not change the active editor, so a late reveal could pull the keyboard
-    // out from under someone typing there. Later pages (a rebuilt one, another session in the preview tab) leave focus
+    // loaded, a tab that is still the active one is focused again, provided nothing else took the keyboard since the
+    // tab opened (focusMoves) and the page came within FOCUS_ON_LOAD_MS of being set. Clicking a terminal or the
+    // sidebar does not change the active editor, so without those checks a late reveal could pull the keyboard out
+    // from under someone typing there. Later pages (a rebuilt one, another session in the preview tab) leave focus
     // where it is.
     let focusOnLoad = true;
-    const createdAt = Date.now();
     panel.webview.onDidReceiveMessage(async (msg) => {
       if (msg?.command === 'pageLoaded') {
-        if (focusOnLoad && panel.active && Date.now() - createdAt <= FOCUS_ON_LOAD_MS) {
+        const inTime = tab.pageSetAt !== undefined && Date.now() - tab.pageSetAt <= FOCUS_ON_LOAD_MS;
+        if (focusOnLoad && panel.active && this.focusMoves === tab.focusMovesAtOpen && inTime) {
           panel.reveal(panel.viewColumn, false);
         }
         focusOnLoad = false;
@@ -1679,6 +1713,7 @@ export class TranscriptPanels {
     const shown = tab.shown;
     if (full || !shown || shown.shape !== parts.shape) {
       webview.html = buildPage(session, options, parts);
+      tab.pageSetAt = Date.now();
     } else {
       webview.postMessage(liveUpdate(shown.blocks, parts));
       if (options.liveNotice !== undefined && options.liveNotice !== tab.liveHtml) {
