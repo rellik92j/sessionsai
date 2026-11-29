@@ -6,7 +6,7 @@ const fs = require('fs');
 const path = require('path');
 const { EventEmitter } = require('events');
 const { KeepWarm, COORD_MS, MIN_LEFT_MS, PING_TIMEOUT_MS, estimateKeepWarm } = require('../out/keepWarm');
-const { keepWarmView, keepWarmChoices, canStartKeepWarm, usd } = require('../out/keepWarmView');
+const { keepWarmView, keepWarmChoices, canStartKeepWarm, usd, toDurationId, keptWarmStatus, keptWarmSummary } = require('../out/keepWarmView');
 const { runOneShot, ONE_SHOT_ABORTED } = require('../out/claudeChat');
 const { TTL_1H, TTL_5M } = require('../out/usage');
 
@@ -163,6 +163,31 @@ test('the menu: Stop while kept warm, then each duration with refreshes, cost an
   assert.equal(keepWarmChoices({ ...o, model: 'claude-unknown-9' })[1].description, 'cost unknown: no price for claude-unknown-9');
   // The 5-minute TTL refreshes every 3 minutes.
   assert.match(keepWarmChoices({ ...o, ttlMs: TTL_5M })[3].description, /every 3 min/);
+});
+
+test('the menu marks the default duration, and an unknown setting falls back to 1 hour', () => {
+  const o = { model: 'claude-opus-5-5', contextTokens: 200_000, ttlMs: TTL_1H, sinceLastMs: 0, spendCapUsd: 1, time: () => '14:30' };
+  assert.deepEqual(keepWarmChoices(o).filter((c) => c.isDefault), [], 'none marked without a default');
+  const four = keepWarmChoices({ ...o, defaultId: '4h' });
+  assert.deepEqual(four.map((c) => !!c.isDefault), [false, false, true, false]);
+  assert.match(four[2].description, /^about \d+ refreshes, \$\d+\.\d+ · default$/);
+  assert.doesNotMatch(four[1].description, /default/);
+  assert.equal(keepWarmChoices({ ...o, defaultId: 'untilStopped' })[3].isDefault, true);
+  // Stop, while kept warm, is never the default: the duration still is.
+  const running = keepWarmChoices({ ...o, defaultId: '1h', current: kept({ until: T0 + 60 * MIN }) });
+  assert.equal(running.findIndex((c) => c.isDefault), 2);
+  assert.equal(toDurationId('30m'), '30m');
+  assert.equal(toDurationId('untilStopped'), 'untilStopped');
+  assert.equal(toDurationId('forever'), '1h');
+  assert.equal(toDurationId(undefined), '1h');
+});
+
+test('the status bar: the count and the spend of the sessions kept warm, and each one\'s end and spend', () => {
+  assert.equal(keptWarmStatus([]), undefined);
+  assert.equal(keptWarmStatus([kept({ active: false, spent: 0.5 })]), undefined, 'a stopped run is not counted');
+  assert.equal(keptWarmStatus([kept({ spent: 0.04 }), kept({ spent: 0.02 }), kept({ active: false, spent: 1 })]), '2 kept warm, $0.06');
+  assert.equal(keptWarmSummary(kept({ until: T0 + 60 * MIN, spent: 0.02 }), () => '14:30'), 'until 14:30 · $0.02 of $1.00 this run');
+  assert.equal(keptWarmSummary(kept({ spendCapUsd: 0.5 }), () => 'x'), 'until you stop · $0.00 of $0.50 this run');
 });
 
 test('keep-warm is offered until a minute and the claim before the expiry, as KeepWarm.start allows', () => {

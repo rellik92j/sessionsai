@@ -10,7 +10,7 @@
 
 import { mkdirSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { assert, frameWith, projectDirName, scrolledWebviews, sidebar, transcript, waitFor } from '../harness.mjs';
+import { assert, events, frameWith, projectDirName, scrolledWebviews, sidebar, transcript, waitFor } from '../harness.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const MIN = 60_000;
@@ -24,10 +24,13 @@ const FLAKY = sid(2); // alpha-api, minutes ago: edits
 const ORDERS = sid(3); // beta-web, three days ago: conversation only
 const OLD = sid(4); // beta-web, forty days ago: conversation only
 const COPILOT = sid(5); // beta-web, two days ago: a Copilot CLI session
+// The sandbox's own folder, three minutes ago, with a 1-hour prompt cache still warm: the second session the keep-warm
+// scenarios keep warm. Not one of the seeds the list scenarios count.
+const WARM2 = sid(6);
 const CLAUDE_SEEDS = [AUTH, FLAKY, ORDERS, OLD];
 const ALL_SEEDS = [...CLAUDE_SEEDS, COPILOT];
 
-const AGES = { [AUTH]: 10 * MIN, [FLAKY]: 20 * MIN, [ORDERS]: 3 * DAY, [OLD]: 40 * DAY, [COPILOT]: 2 * DAY };
+const AGES = { [AUTH]: 10 * MIN, [FLAKY]: 20 * MIN, [ORDERS]: 3 * DAY, [OLD]: 40 * DAY, [COPILOT]: 2 * DAY, [WARM2]: 3 * MIN };
 // Taken once, when the module loads, so what the seeds wrote and what the scenarios expect agree.
 const NOW = Date.now();
 const timeOf = (id) => NOW - AGES[id];
@@ -50,7 +53,11 @@ const TITLES = {
   [ORDERS]: 'Sidebar postgres migration for the orders table',
   [OLD]: 'Sidebar redis session store',
   [COPILOT]: 'Sidebar copilot router fix',
+  [WARM2]: 'Sidebar keep-warm, the second warm session',
 };
+
+/** A request's usage that wrote a 1-hour prompt cache of 120 000 tokens. */
+const WARM_USAGE = { input_tokens: 10, output_tokens: 50, cache_read_input_tokens: 0, cache_creation_input_tokens: 120_000, cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 120_000 } };
 
 /** A Claude Code log: `steps` are { user }, { assistant: [blocks], usage? } or { results: [[toolUseId, text]] }. */
 function claudeLog(id, cwd, branch, steps, extra = []) {
@@ -149,6 +156,7 @@ function seed(s) {
 
   writeClaude(s, ORDERS, beta, claudeLog(ORDERS, beta, 'main', [{ user: TITLES[ORDERS] }, { assistant: [text('The migration adds an index on the status column.')] }]));
   writeClaude(s, OLD, beta, claudeLog(OLD, beta, 'main', [{ user: TITLES[OLD] }, { assistant: [text('Give every key a TTL.')] }]));
+  writeClaude(s, WARM2, s.work, claudeLog(WARM2, s.work, 'main', [{ user: TITLES[WARM2] }, { assistant: [text('Ready.')], usage: WARM_USAGE }]));
 
   // A GitHub Copilot CLI session: session-state/<id>/workspace.yaml and events.jsonl.
   const dir = path.join(s.copilot, 'session-state', COPILOT);
@@ -320,6 +328,131 @@ async function expectTabs(page, titles, what) {
 
 const cardOf = (ctx, key) => ({ page: ctx.page, id: ctx.fixtures[key].id, title: ctx.fixtures[key].title });
 
+// ---------- keep-warm ----------
+
+const KEEP_WARM_CLICK_PROMPT = 'E2E sidebar keep-warm from the right-click menu';
+const KEEP_WARM_PALETTE_PROMPT = 'E2E sidebar keep-warm from the palette and the status bar';
+const KEEP_WARM_TITLE = 'Keep Prompt Cache Warm';
+const KEPT_WARM_TITLE = 'Prompt Caches Kept Warm';
+
+/**
+ * A log of the scenario's own session whose last request, two minutes ago, wrote a 1-hour cache: warm for 58 more
+ * minutes, so keep-warm's first refresh would be 48 minutes away and no scenario here starts one.
+ */
+const warmLog = (prompt) => ({ id, cwd }) => {
+  const common = { isSidechain: false, userType: 'external', entrypoint: 'cli', cwd, sessionId: id, version: '2.1.332', gitBranch: 'main' };
+  const at = new Date(Date.now() - 2 * MIN).toISOString();
+  const u1 = `${id.slice(0, 8)}-0000-4000-8000-000000000001`;
+  const records = [
+    { parentUuid: null, ...common, type: 'user', message: { role: 'user', content: prompt }, uuid: u1, timestamp: at },
+    {
+      parentUuid: u1,
+      ...common,
+      type: 'assistant',
+      message: { model: 'claude-opus-5-5', id: `msg_warm_${id.slice(-4)}`, type: 'message', role: 'assistant', content: [text('Ready.')], stop_reason: 'end_turn', stop_sequence: null, usage: WARM_USAGE },
+      uuid: `${id.slice(0, 8)}-0000-4000-8000-000000000002`,
+      timestamp: at,
+    },
+  ];
+  return records.map((r) => JSON.stringify(r)).join('\n') + '\n';
+};
+
+const quickInput = (page) => page.locator('.quick-input-widget');
+
+/** Waits for the workbench picker whose title contains `title`, with its list showing. */
+async function atPicker(page, title) {
+  await waitFor(
+    `the picker "${title}"`,
+    async () => {
+      const w = quickInput(page);
+      return (await w.isVisible()) && ((await w.locator('.quick-input-title').first().innerText()) || '').includes(title) && (await w.locator('.quick-input-list').isVisible());
+    },
+    15_000,
+    200,
+  );
+}
+
+/** The open picker's rows (label, description), and the label of the row Enter would pick. */
+const pickerRows = (page) =>
+  page.locator('.quick-input-list .monaco-list-row').evaluateAll((rows) =>
+    rows.map((r) => ({
+      label: (r.querySelector('.label-name')?.textContent || '').replace(/\s+/g, ' ').trim(),
+      description: (r.querySelector('.label-description')?.textContent || '').replace(/\s+/g, ' ').trim(),
+      focused: r.classList.contains('focused'),
+    })),
+  );
+
+const escapeRe = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/** In the picker titled `title`, clicks the row whose label is exactly `label`, and waits for the picker to close. */
+async function pick(page, title, label) {
+  await atPicker(page, title);
+  const row = page
+    .locator('.quick-input-list .monaco-list-row')
+    .filter({ has: page.locator('.label-name', { hasText: new RegExp(`^\\s*${escapeRe(label)}\\s*$`) }) })
+    .first();
+  await row.waitFor({ state: 'visible', timeout: 10_000 });
+  await row.click();
+  await waitFor('the picker to close', async () => !(await quickInput(page).isVisible()), 10_000);
+}
+
+/** Runs a command from View > Command Palette: a key press can be lost to the webview that has the keyboard. */
+async function palette(page, title) {
+  await page.locator('.menubar .menubar-menu-button', { hasText: 'View' }).first().click();
+  await page.locator('.monaco-menu .action-item', { hasText: 'Command Palette' }).first().click();
+  await page.waitForSelector('.quick-input-widget', { state: 'visible', timeout: 10_000 });
+  await page.keyboard.type(title);
+  const row = page
+    .locator('.quick-input-list .monaco-list-row')
+    .filter({ has: page.locator('.label-name', { hasText: new RegExp(`^${escapeRe(title)}$`) }) })
+    .first();
+  await row.waitFor({ state: 'visible', timeout: 10_000 });
+  await row.click();
+}
+
+/** The labels of the right-click menu of the card `id`; the menu is closed again. */
+async function cardMenu(page, frame, id) {
+  await frame.click(cardSel(id), { button: 'right' });
+  const items = page.locator('.monaco-menu .action-item .action-label');
+  await items.first().waitFor({ state: 'visible', timeout: 10_000 });
+  const labels = (await items.allTextContents()).map((t) => t.trim()).filter(Boolean);
+  await page.keyboard.press('Escape');
+  await page.locator('.monaco-menu').first().waitFor({ state: 'hidden', timeout: 10_000 }).catch(() => undefined);
+  return labels;
+}
+
+/** Right-clicks the card `id` and picks `label`. */
+async function cardMenuPick(page, frame, id, label) {
+  await frame.click(cardSel(id), { button: 'right' });
+  const item = page.locator('.monaco-menu .action-item', { hasText: label }).first();
+  await item.waitFor({ state: 'visible', timeout: 10_000 });
+  await item.click();
+}
+
+/** The card's cache tag: its text, and whether it shows the session as kept warm. */
+const cacheTag = (frame, id) =>
+  frame.$eval(cardSel(id), (card) => {
+    const tag = card.querySelector('.tag.cache');
+    return { text: (tag?.textContent || '').replace(/\s+/g, ' ').trim(), kept: !!tag?.classList.contains('kept-warm') };
+  });
+
+/** The status bar item while sessions are kept warm ("2 kept warm, $0.00"), or '' while it is hidden. */
+async function keptWarmBar(page) {
+  // Read in one go: the item can go between a visibility check and a read of its text.
+  const shown = await page
+    .locator('.statusbar-item', { hasText: 'kept warm' })
+    .evaluateAll((els) => els.filter((e) => e.offsetParent !== null).map((e) => (e.textContent || '').replace(/\s+/g, ' ').trim()));
+  return shown[0] ?? '';
+}
+
+/** No ping process started for these sessions: the stand-in recorded nothing for them. */
+function assertNoPing(ctx, ids) {
+  for (const id of ids) {
+    const started = events(ctx.s, id).filter((e) => e.event === 'start');
+    assert(!started.length, `a claude process started for ${id}: ${JSON.stringify(started)}`);
+  }
+}
+
 // These look at the list as a whole, so they run with the projects open: a collapsed group shows no cards.
 const NEEDS_OPEN_GROUPS = new Set([
   'sidebar-workspace-filter',
@@ -328,6 +461,8 @@ const NEEDS_OPEN_GROUPS = new Set([
   'sidebar-search-words',
   'sidebar-search-filters',
   'sidebar-search-help',
+  // The cold session's card is in beta-web.
+  'sidebar-keep-warm-right-click',
 ]);
 
 // These count the seeded Claude Code sessions, or switch the Copilot CLI chip on and off, so they run on Claude Code
@@ -727,6 +862,111 @@ const scenarios = [
           await expectTabs(ctx.page, [alpha.title, charlie.title], 'a second click after Keep open');
         } finally {
           await closeMyTabs(ctx.page);
+        }
+      },
+    },
+    {
+      name: 'sidebar-keep-warm-right-click',
+      prompt: KEEP_WARM_CLICK_PROMPT,
+      log: warmLog(KEEP_WARM_CLICK_PROMPT),
+      async run(ctx) {
+        const { page } = ctx;
+        const frame = await sidebar(ctx);
+        try {
+          // A warm card offers keep-warm, and no Stop yet; a cold one (three days old) offers neither.
+          let labels = await cardMenu(page, frame, ctx.id);
+          assert(labels.includes('Keep Prompt Cache Warm…') && !labels.includes('Stop Keeping Warm'), `the warm card's menu: ${JSON.stringify(labels)}`);
+          labels = await cardMenu(page, frame, ORDERS);
+          assert(!labels.includes('Keep Prompt Cache Warm…') && !labels.includes('Stop Keeping Warm'), `the cold card's menu: ${JSON.stringify(labels)}`);
+          assert(/^\d+m$/.test((await cacheTag(frame, ctx.id)).text), `the cache tag before: ${JSON.stringify(await cacheTag(frame, ctx.id))}`);
+          assert((await keptWarmBar(page)) === '', 'the status bar shows keep-warm before anything is kept warm');
+
+          // Keep Prompt Cache Warm…: the same menu as the transcript's, with the default (1 hour) selected; Enter starts it.
+          await cardMenuPick(page, frame, ctx.id, 'Keep Prompt Cache Warm…');
+          await atPicker(page, KEEP_WARM_TITLE);
+          const rows = await pickerRows(page);
+          const focused = rows.find((r) => r.focused);
+          assert(focused?.label === 'Keep warm for 1 hour' && / · default$/.test(focused.description), `the menu's selected row: ${JSON.stringify(rows)}`);
+          await page.keyboard.press('Enter');
+          await waitFor('the picker to close', async () => !(await quickInput(page).isVisible()), 10_000);
+
+          // Kept warm: the card's tag and the status bar say so, and the menu offers Stop.
+          await waitFor('the card to show it is kept warm', async () => (await cacheTag(frame, ctx.id)).kept);
+          assert(/^kept warm · \d+m$/.test((await cacheTag(frame, ctx.id)).text), `the kept-warm tag: ${(await cacheTag(frame, ctx.id)).text}`);
+          await waitFor('the status bar to count it', async () => (await keptWarmBar(page)) === '1 kept warm, $0.00');
+          labels = await cardMenu(page, frame, ctx.id);
+          assert(labels.includes('Keep Prompt Cache Warm…') && labels.includes('Stop Keeping Warm'), `the kept-warm card's menu: ${JSON.stringify(labels)}`);
+
+          // Stop Keeping Warm: the countdown is back, and the status bar item goes.
+          await cardMenuPick(page, frame, ctx.id, 'Stop Keeping Warm');
+          await waitFor('the card to stop showing it kept warm', async () => !(await cacheTag(frame, ctx.id)).kept);
+          assert(/^\d+m$/.test((await cacheTag(frame, ctx.id)).text), `the cache tag after Stop: ${(await cacheTag(frame, ctx.id)).text}`);
+          await waitFor('the status bar item to go', async () => (await keptWarmBar(page)) === '');
+          labels = await cardMenu(page, frame, ctx.id);
+          assert(!labels.includes('Stop Keeping Warm'), `the menu after Stop: ${JSON.stringify(labels)}`);
+          assertNoPing(ctx, [ctx.id]);
+        } finally {
+          if (await quickInput(page).isVisible()) await page.keyboard.press('Escape');
+        }
+      },
+    },
+    {
+      name: 'sidebar-keep-warm-palette-and-status-bar',
+      prompt: KEEP_WARM_PALETTE_PROMPT,
+      log: warmLog(KEEP_WARM_PALETTE_PROMPT),
+      async run(ctx) {
+        const { page } = ctx;
+        const frame = await sidebar(ctx);
+        const PICK_SESSION = "Keep Session's Prompt Cache Warm";
+        try {
+          // Keep Session's Prompt Cache Warm…: the warm Claude Code sessions only, each with its cache's time left.
+          await palette(page, `SessionsAI: ${PICK_SESSION}…`);
+          await atPicker(page, PICK_SESSION);
+          const sessions = await pickerRows(page);
+          const own = sessions.find((r) => r.label === ctx.title);
+          assert(own && /^cache \d+m left · /.test(own.description), `the session picker: ${JSON.stringify(sessions)}`);
+          assert(sessions.some((r) => r.label === TITLES[WARM2]), `the second warm session is not offered: ${JSON.stringify(sessions)}`);
+          assert(!sessions.some((r) => r.label === TITLES[ORDERS] || r.label === TITLES[COPILOT]), `a cold or Copilot session is offered: ${JSON.stringify(sessions)}`);
+          await pick(page, PICK_SESSION, ctx.title);
+          await pick(page, KEEP_WARM_TITLE, 'Keep warm for 30 min');
+          await waitFor('the status bar to count one', async () => (await keptWarmBar(page)) === '1 kept warm, $0.00');
+          await palette(page, `SessionsAI: ${PICK_SESSION}…`);
+          await pick(page, PICK_SESSION, TITLES[WARM2]);
+          await pick(page, KEEP_WARM_TITLE, 'Keep warm until I stop');
+          await waitFor('the status bar to count two', async () => (await keptWarmBar(page)) === '2 kept warm, $0.00');
+
+          // The status bar's click: each session with its end and spend, and Stop all. Picking one stops it.
+          await page.locator('.statusbar-item', { hasText: 'kept warm' }).first().click();
+          await atPicker(page, KEPT_WARM_TITLE);
+          const kept = await pickerRows(page);
+          assert(
+            JSON.stringify(kept.map((r) => r.label)) === JSON.stringify([ctx.title, TITLES[WARM2], 'Stop all']),
+            `the kept-warm list: ${JSON.stringify(kept)}`,
+          );
+          assert(/^until \d.* · \$0\.00 of \$1\.00 this run$/.test(kept[0].description), `the 30-minute run: ${kept[0].description}`);
+          assert(kept[1].description === 'until you stop · $0.00 of $1.00 this run', `the until-stopped run: ${kept[1].description}`);
+          assert(kept[2].description === '2 kept warm, $0.00', `Stop all: ${kept[2].description}`);
+          await pick(page, KEPT_WARM_TITLE, ctx.title);
+          await waitFor('the status bar to count one again', async () => (await keptWarmBar(page)) === '1 kept warm, $0.00');
+          assert(!(await cacheTag(frame, ctx.id)).kept, 'the stopped session still shows kept warm');
+
+          // Stop Keeping Sessions Warm from the palette: the same list; Stop all ends the rest.
+          await palette(page, `SessionsAI: ${PICK_SESSION}…`);
+          await pick(page, PICK_SESSION, ctx.title);
+          await pick(page, KEEP_WARM_TITLE, 'Keep warm for 1 hour');
+          await waitFor('the status bar to count two again', async () => (await keptWarmBar(page)) === '2 kept warm, $0.00');
+          await palette(page, 'SessionsAI: Stop Keeping Sessions Warm');
+          await pick(page, KEPT_WARM_TITLE, 'Stop all');
+          await waitFor('the status bar item to go', async () => (await keptWarmBar(page)) === '');
+          assert(!(await cacheTag(frame, ctx.id)).kept, 'Stop all left the session kept warm');
+          assertNoPing(ctx, [ctx.id, WARM2]);
+        } finally {
+          if (await quickInput(page).isVisible()) await page.keyboard.press('Escape');
+          // Whatever a failure left running is stopped, so no later scenario sees the status bar item.
+          if (await keptWarmBar(page)) {
+            await page.locator('.statusbar-item', { hasText: 'kept warm' }).first().click().catch(() => undefined);
+            await pick(page, KEPT_WARM_TITLE, 'Stop all').catch(() => undefined);
+          }
         }
       },
     },

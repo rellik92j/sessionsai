@@ -21,8 +21,19 @@ import { COPILOT_EXECUTABLE, CopilotChat, DEFAULT_COPILOT_MODE, isCopilotMode } 
 import { killTurnTree, turnSpawnOptions } from './copilotProcess';
 import { escapeHtml, formatDateTime, formatTokens, formatUsd } from './format';
 import { collectInsights, editsAsDiff, FileTouch, SessionInsights, TodoStatus } from './insights';
-import { cacheExpiry, COORD_MS, DEFAULT_SPEND_CAP_USD, KeepWarm, MIN_LEFT_MS, lastWarmed, SessionCacheState, sessionCacheState, SharedState } from './keepWarm';
-import { canStartKeepWarm, keepWarmChoices, KeepWarmView, keepWarmView, usd } from './keepWarmView';
+import { cacheExpiry, COORD_MS, DEFAULT_SPEND_CAP_USD, KeepWarm, KeptWarm, MIN_LEFT_MS, lastWarmed, SessionCacheState, sessionCacheState, SharedState } from './keepWarm';
+import {
+  canStartKeepWarm,
+  DEFAULT_KEEP_WARM_DURATION,
+  KeepWarmChoice,
+  keepWarmChoices,
+  KeepWarmDurationId,
+  KeepWarmView,
+  keepWarmView,
+  keptWarmSummary,
+  toDurationId,
+  usd,
+} from './keepWarmView';
 import { LiveProcess, LiveSessions, liveWarning, readRunningTasks, renderLiveNotice, RunningTask, settleWaitingFromDisk, tasksOf } from './liveSessions';
 import { renderMarkdown } from './markdown';
 import { projectName, projectPath, SessionModel } from './model';
@@ -195,6 +206,52 @@ function spendCapSetting(): number {
   return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : DEFAULT_SPEND_CAP_USD;
 }
 
+/** The duration the keep-warm menu has selected, so Enter starts it (claudeSessions.keepWarm.defaultDuration). */
+function defaultDurationSetting(): KeepWarmDurationId {
+  return toDurationId(vscode.workspace.getConfiguration('claudeSessions').get<string>('keepWarm.defaultDuration', DEFAULT_KEEP_WARM_DURATION));
+}
+
+/** "14:30", in the user's locale: when a kept-warm session stops by itself. */
+export const timeOfDay = (at: number): string => new Date(at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+
+/** The keep-warm menu, with the default duration selected so Enter starts it. Undefined when dismissed. */
+function pickKeepWarmChoice(choices: KeepWarmChoice[], title: string, placeholder: string): Promise<KeepWarmChoice | undefined> {
+  type Item = vscode.QuickPickItem & { choice: KeepWarmChoice };
+  const items: Item[] = choices.map((c) => ({ label: c.label, description: c.description, detail: c.detail, choice: c }));
+  const qp = vscode.window.createQuickPick<Item>();
+  qp.title = title;
+  qp.placeholder = placeholder;
+  qp.items = items;
+  const preferred = items.find((i) => i.choice.isDefault);
+  if (preferred) {
+    qp.activeItems = [preferred];
+  }
+  return new Promise((resolve) => {
+    let picked: KeepWarmChoice | undefined;
+    qp.onDidAccept(() => {
+      picked = qp.selectedItems[0]?.choice ?? qp.activeItems[0]?.choice;
+      qp.hide();
+    });
+    qp.onDidHide(() => {
+      qp.dispose();
+      resolve(picked);
+    });
+    qp.show();
+  });
+}
+
+/** What a sidebar card shows of a session's prompt cache and keep-warm (TranscriptPanels.keepWarmCard). */
+export interface KeepWarmCard {
+  /** When the cache expires: the log's last request or keep-warm's last refresh, whichever is later, plus the TTL. */
+  cacheExpires?: number;
+  /** Kept warm in this window now: "until 14:30 · $0.02 of $1.00 this run", and the view's state. */
+  keptWarm?: { summary: string; state: 'warm' | 'waiting' | 'watching' };
+  /** Whether the right-click menu offers keep-warm: kept warm already, or warm enough to start. */
+  canKeepWarm?: boolean;
+  /** When not kept warm: from this time on keep-warm can no longer start, so the card stops offering it. */
+  offerUntil?: number;
+}
+
 /** Keep-warm can start only while the cache has more than this left (KeepWarm.start): the page offers it until then. */
 const KEEP_WARM_LEAD_MS = MIN_LEFT_MS + COORD_MS;
 
@@ -262,6 +319,9 @@ export class TranscriptPanels {
   private readonly keepWarmWrites = new Set<Promise<void>>();
   /** Running pings' processes, until they exit: window close waits for them once it has stopped them. */
   private readonly pingExits = new Set<Promise<void>>();
+  private readonly keepWarmChanged = new vscode.EventEmitter<string>();
+  /** A session's keep-warm started, stopped or refreshed: the sidebar's cards and the status bar follow it. */
+  readonly onDidChangeKeepWarm = this.keepWarmChanged.event;
 
   constructor(
     private readonly extensionUri: vscode.Uri,
@@ -341,7 +401,10 @@ export class TranscriptPanels {
       },
       shared,
       log: (line) => logChat(line),
-      onChange: (id) => this.postKeepWarm(id),
+      onChange: (id) => {
+        this.postKeepWarm(id);
+        this.keepWarmChanged.fire(id);
+      },
     });
     // The window id is new on every launch, so stop notes from windows closed long ago are dropped here.
     kw.prune();
@@ -430,19 +493,18 @@ export class TranscriptPanels {
       sinceLastMs: last === undefined ? 0 : now - last,
       spendCapUsd: cap,
       current: cur,
-      time: (at) => new Date(at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }),
+      defaultId: defaultDurationSetting(),
+      time: timeOfDay,
     });
-    const picked = await vscode.window.showQuickPick(
-      choices.map((c) => ({ label: c.label, description: c.description, detail: c.detail, choice: c })),
-      {
-        title: 'Keep Prompt Cache Warm',
-        placeHolder: `A short refresh before the cache expires, so resuming reads the context instead of writing it again. Up to ${usd(cap)} a run.`,
-      },
+    const picked = await pickKeepWarmChoice(
+      choices,
+      'Keep Prompt Cache Warm',
+      `A short refresh before the cache expires, so resuming reads the context instead of writing it again. Up to ${usd(cap)} a run.`,
     );
     if (!picked) {
       return;
     }
-    const action = picked.choice.action;
+    const action = picked.action;
     if (this.keepWarm.get(s.id)?.active) {
       // A new duration is a new run: the spend so far stays with the run it belonged to.
       this.keepWarm.stop(s.id);
@@ -456,12 +518,38 @@ export class TranscriptPanels {
       }
     }
     this.postKeepWarm(s.id);
+    this.keepWarmChanged.fire(s.id);
   }
 
-  /** The tile's Stop. */
-  stopKeepWarm(session: SessionInfo): void {
+  /** The tile's Stop, and the sidebar's and the status bar list's. */
+  stopKeepWarm(session: Pick<SessionInfo, 'id'>): void {
     this.keepWarm.stop(session.id);
     this.postKeepWarm(session.id);
+    this.keepWarmChanged.fire(session.id);
+  }
+
+  /** The sessions kept warm in this window now, with the session each belongs to (when the model still has it). */
+  keptWarmSessions(): { kept: KeptWarm; session?: SessionInfo }[] {
+    return this.keepWarm.active().map((kept) => ({ kept, session: this.model.find(kept.sessionId) }));
+  }
+
+  /**
+   * What a sidebar card shows of the session's prompt cache and keep-warm: when the cache expires (from the last
+   * refresh too, not only the log's last request), whether it is kept warm (and until when, for how much), and until
+   * when keep-warm can still be started on it.
+   */
+  keepWarmCard(session: SessionInfo): KeepWarmCard {
+    if (!isClaude(session)) {
+      return {};
+    }
+    const now = Date.now();
+    const expires = this.cacheExpiresAt(session);
+    const k = this.keepWarm.get(session.id);
+    const view = keepWarmView(k, now);
+    if (k?.active && view?.state !== 'expired') {
+      return { cacheExpires: expires, keptWarm: { summary: keptWarmSummary(k, timeOfDay), state: view?.state ?? 'warm' }, canKeepWarm: true };
+    }
+    return canStartKeepWarm(expires, now) ? { cacheExpires: expires, canKeepWarm: true, offerUntil: expires! - KEEP_WARM_LEAD_MS } : { cacheExpires: expires };
   }
 
   /** The pids of this extension's own chat processes, whose registry entries are not "somewhere else". */

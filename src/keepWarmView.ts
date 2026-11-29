@@ -62,18 +62,31 @@ export function keepWarmView(k: KeptWarm | undefined, now: number): KeepWarmView
   return view;
 }
 
+/** The claudeSessions.keepWarm.defaultDuration values, one per duration in the menu. */
+export type KeepWarmDurationId = '30m' | '1h' | '4h' | 'untilStopped';
+
 /** The menu's durations: 30 minutes, 1 hour, 4 hours, and until stopped. */
-export const KEEP_WARM_DURATIONS: readonly { label: string; ms?: number }[] = [
-  { label: 'Keep warm for 30 min', ms: 30 * 60_000 },
-  { label: 'Keep warm for 1 hour', ms: 60 * 60_000 },
-  { label: 'Keep warm for 4 hours', ms: 4 * 60 * 60_000 },
-  { label: 'Keep warm until I stop' },
+export const KEEP_WARM_DURATIONS: readonly { id: KeepWarmDurationId; label: string; ms?: number }[] = [
+  { id: '30m', label: 'Keep warm for 30 min', ms: 30 * 60_000 },
+  { id: '1h', label: 'Keep warm for 1 hour', ms: 60 * 60_000 },
+  { id: '4h', label: 'Keep warm for 4 hours', ms: 4 * 60 * 60_000 },
+  { id: 'untilStopped', label: 'Keep warm until I stop' },
 ];
+
+/** The default duration when the setting is missing or not one of the four. */
+export const DEFAULT_KEEP_WARM_DURATION: KeepWarmDurationId = '1h';
+
+/** The setting's value as a duration id: anything else is the default. */
+export function toDurationId(v: unknown): KeepWarmDurationId {
+  return KEEP_WARM_DURATIONS.find((d) => d.id === v)?.id ?? DEFAULT_KEEP_WARM_DURATION;
+}
 
 export interface KeepWarmChoice {
   label: string;
   description?: string;
   detail?: string;
+  /** The duration claudeSessions.keepWarm.defaultDuration names: the menu has it selected, so Enter starts it. */
+  isDefault?: boolean;
   /** Start with this duration (undefined: until stopped), or stop. */
   action: { start: true; durationMs?: number } | { stop: true };
 }
@@ -84,7 +97,7 @@ const every = (ms: number): string => (ms >= 3_600_000 && ms % 3_600_000 === 0 ?
 /**
  * The keep-warm menu for a session: Stop while it is kept warm, then each duration with what it costs (refreshes and
  * their price, from src/prices.json) and what a cold resume would cost instead. `sinceLastMs` is how long ago the
- * cache was last refreshed, so the first refresh comes sooner.
+ * cache was last refreshed, so the first refresh comes sooner. The `defaultId` duration says it is the default.
  */
 export function keepWarmChoices(o: {
   model?: string;
@@ -93,6 +106,8 @@ export function keepWarmChoices(o: {
   sinceLastMs: number;
   spendCapUsd: number;
   current?: KeptWarm;
+  /** The duration to mark as the default (claudeSessions.keepWarm.defaultDuration); none marked when not given. */
+  defaultId?: KeepWarmDurationId;
   /** Formats a time of day for "Kept warm until"; the caller's locale. */
   time: (at: number) => string;
 }): KeepWarmChoice[] {
@@ -126,9 +141,27 @@ export function keepWarmChoices(o: {
       }
       detail = `A cold resume would cost ${usd(est.coldResume)} to write the context again, against ${usd(est.warmResume)} warm.`;
     }
-    out.push({ label: d.label, description, detail, action: { start: true, durationMs: d.ms } });
+    const isDefault = d.id === o.defaultId;
+    out.push({
+      label: d.label,
+      description: isDefault ? `${description} · default` : description,
+      detail,
+      ...(isDefault ? { isDefault } : {}),
+      action: { start: true, durationMs: d.ms },
+    });
   }
   return out;
+}
+
+/** The status bar's text while sessions are kept warm: "2 kept warm, $0.06"; undefined while none is. */
+export function keptWarmStatus(kept: readonly KeptWarm[]): string | undefined {
+  const active = kept.filter((k) => k.active);
+  return active.length ? `${active.length} kept warm, ${usd(active.reduce((n, k) => n + k.spent, 0))}` : undefined;
+}
+
+/** One kept-warm session's end and spend, for the status bar's list and the sidebar card: "until 14:30 · $0.02 of $1.00 this run". */
+export function keptWarmSummary(k: KeptWarm, time: (at: number) => string): string {
+  return `${k.until === undefined ? 'until you stop' : `until ${time(k.until)}`} · ${usd(k.spent)} of ${usd(k.spendCapUsd)} this run`;
 }
 
 /** Whether a cache that expires at `expiresAt` can still be kept warm at `now`: KeepWarm.start refuses it otherwise. */

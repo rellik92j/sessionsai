@@ -18,7 +18,8 @@ import { canResumeIn, CONTINUE_TARGETS, ContinueTarget, isClaude, sessionKey, SO
 import { parseTranscriptFor } from './transcripts';
 import { OverviewPanel } from './overviewPanel';
 import { SidebarView } from './sidebarView';
-import { ComposerTarget, registerGitContentProvider, TranscriptPanels } from './transcriptPanel';
+import { keptWarmStatus, keptWarmSummary } from './keepWarmView';
+import { ComposerTarget, registerGitContentProvider, timeOfDay, TranscriptPanels } from './transcriptPanel';
 
 const CONFIG = 'claudeSessions';
 const CLAUDE_CODE_EXTENSION = 'anthropic.claude-code';
@@ -250,10 +251,40 @@ export function activate(context: vscode.ExtensionContext): void {
   const setConfig = (key: string, value: unknown) =>
     config().update(key, value, vscode.ConfigurationTarget.Global);
 
-  const sidebar = new SidebarView(context.extensionUri, model, setConfig, hasClaudeCode, (s) => {
-    const p = transcripts.liveElsewhere(s)[0];
-    return p && { label: liveLabel(p), busy: p.status === 'busy' };
-  });
+  const sidebar = new SidebarView(
+    context.extensionUri,
+    model,
+    setConfig,
+    hasClaudeCode,
+    (s) => {
+      const p = transcripts.liveElsewhere(s)[0];
+      return p && { label: liveLabel(p), busy: p.status === 'busy' };
+    },
+    (s) => transcripts.keepWarmCard(s),
+  );
+  // Keep-warm: the cards' cache tags and right-click entries, and the status bar item while any session is kept warm.
+  const keepWarmItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
+  keepWarmItem.name = 'SessionsAI: Prompt Caches Kept Warm';
+  keepWarmItem.command = 'claudeSessions.stopKeepingSessionsWarm';
+  const updateKeepWarmStatus = () => {
+    const kept = transcripts.keptWarmSessions();
+    const text = keptWarmStatus(kept.map((k) => k.kept));
+    void vscode.commands.executeCommand('setContext', 'claudeSessions.keepingWarm', !!text);
+    if (!text) {
+      keepWarmItem.hide();
+      return;
+    }
+    keepWarmItem.text = `$(flame) ${text}`;
+    keepWarmItem.tooltip = `${kept.map(({ kept: k, session }) => `${session?.title ?? k.sessionId}: ${keptWarmSummary(k, timeOfDay)}`).join('\n')}\n\nClick to see them or stop keeping them warm.`;
+    keepWarmItem.show();
+  };
+  context.subscriptions.push(
+    keepWarmItem,
+    transcripts.onDidChangeKeepWarm(() => {
+      updateKeepWarmStatus();
+      sidebar.postState();
+    }),
+  );
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider(SidebarView.viewId, sidebar, {
       webviewOptions: { retainContextWhenHidden: true },
@@ -813,7 +844,78 @@ export function activate(context: vscode.ExtensionContext): void {
     return pickSession(model, isClaude).then((picked) => picked && fn(picked));
   };
 
+  /**
+   * The sessions kept warm in this window, each with its end time and spend this run: picking one stops it, and with
+   * more than one, a last entry stops them all. From the status bar item and Stop Keeping Sessions Warm.
+   */
+  const keptWarmList = async (): Promise<void> => {
+    const kept = transcripts.keptWarmSessions();
+    if (!kept.length) {
+      vscode.window.showInformationMessage('No session is kept warm in this window.');
+      return;
+    }
+    type Item = vscode.QuickPickItem & { ids: string[] };
+    const items: Item[] = kept.map(({ kept: k, session }) => ({
+      label: `$(debug-stop) ${session?.title ?? k.sessionId}`,
+      description: keptWarmSummary(k, timeOfDay),
+      detail: session ? projectName(projectPath(session)) : undefined,
+      ids: [k.sessionId],
+    }));
+    if (kept.length > 1) {
+      items.push({ label: '$(debug-stop) Stop all', description: keptWarmStatus(kept.map((k) => k.kept)), ids: kept.map((k) => k.kept.sessionId) });
+    }
+    const picked = await vscode.window.showQuickPick(items, {
+      title: 'Prompt Caches Kept Warm',
+      placeHolder: 'Pick a session to stop keeping its prompt cache warm',
+      matchOnDescription: true,
+    });
+    for (const id of picked?.ids ?? []) {
+      transcripts.stopKeepWarm({ id });
+    }
+  };
+
+  /** Keep Session's Prompt Cache Warm… from the palette: a recent Claude Code session whose cache is still warm. */
+  const pickWarmSession = async (): Promise<SessionInfo | undefined> => {
+    if (!model.allSessions.length) {
+      await model.reload();
+    }
+    const warm = model.allSessions
+      .filter((s) => isClaude(s) && transcripts.keepWarmCard(s).canKeepWarm)
+      .sort((a, b) => sortTime(b) - sortTime(a));
+    if (!warm.length) {
+      vscode.window.showInformationMessage(
+        'No Claude Code session has a warm prompt cache now. Keep-warm can only keep a cache warm, not bring back one that has expired.',
+      );
+      return undefined;
+    }
+    const now = Date.now();
+    const picks = toPicks(warm).map((p) => {
+      const card = transcripts.keepWarmCard(p.session);
+      const left = card.cacheExpires === undefined ? '' : `cache ${Math.max(1, Math.round((card.cacheExpires - now) / 60_000))}m left`;
+      return { ...p, description: [card.keptWarm ? `kept warm ${card.keptWarm.summary}` : left, p.description].filter(Boolean).join(' · ') };
+    });
+    const picked = await vscode.window.showQuickPick(picks, {
+      title: "Keep Session's Prompt Cache Warm",
+      placeHolder: 'Select a Claude Code session whose prompt cache is still warm',
+      matchOnDescription: true,
+      matchOnDetail: true,
+    });
+    return picked?.session;
+  };
+
   context.subscriptions.push(
+    // Keep-warm (docs/dev/keep-alive.md section 9). The sidebar's right-click entries get the card's session; the
+    // palette's pick one, or list the kept-warm sessions.
+    vscode.commands.registerCommand('claudeSessions.keepWarm', withClaudeSession('Keeping the prompt cache warm', (s) => transcripts.keepWarmMenu(s))),
+    vscode.commands.registerCommand('claudeSessions.stopKeepWarm', (arg: unknown) => {
+      const s = toSession(arg);
+      return s ? transcripts.stopKeepWarm(s) : keptWarmList();
+    }),
+    vscode.commands.registerCommand('claudeSessions.keepSessionWarm', async (arg: unknown) => {
+      const s = toSession(arg) ?? (await pickWarmSession());
+      return s && transcripts.keepWarmMenu(s);
+    }),
+    vscode.commands.registerCommand('claudeSessions.stopKeepingSessionsWarm', () => keptWarmList()),
     vscode.commands.registerCommand('claudeSessions.refresh', () => {
       store.rescan();
       return model.reload();

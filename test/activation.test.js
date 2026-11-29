@@ -59,6 +59,7 @@ function fakeVscode(state) {
     ViewColumn: { Active: -1, Beside: -2 },
     TerminalLocation: { Panel: 1 },
     ProgressLocation: { Notification: 15 },
+    StatusBarAlignment: { Left: 1, Right: 2 },
     ConfigurationTarget: { Global: 1 },
     extensions: { getExtension: (id) => state.extensions?.[id], onDidChange: () => disposable },
     env: { clipboard: { writeText: async () => {} }, openExternal: async () => {} },
@@ -127,6 +128,39 @@ function fakeVscode(state) {
       setStatusBarMessage() {},
       // Tests answer quick picks by setting state.pick to a function of the items and options.
       showQuickPick: async (items, options) => state.pick?.(items, options),
+      // A quick pick built by hand is answered the same way: state.pick gets its items and { title, placeHolder,
+      // activeItems }, and what it returns is accepted (undefined dismisses it).
+      createQuickPick: () => {
+        const accept = [];
+        const hide = [];
+        const qp = {
+          items: [],
+          activeItems: [],
+          selectedItems: [],
+          onDidAccept: (f) => (accept.push(f), disposable),
+          onDidHide: (f) => (hide.push(f), disposable),
+          onDidChangeValue: () => disposable,
+          onDidTriggerItemButton: () => disposable,
+          hide: () => hide.forEach((f) => f()),
+          dispose() {},
+          show: () =>
+            void Promise.resolve(state.pick?.(qp.items, { title: qp.title, placeHolder: qp.placeholder, activeItems: qp.activeItems })).then((picked) => {
+              if (picked) {
+                qp.selectedItems = [picked];
+                accept.forEach((f) => f());
+              } else {
+                qp.hide();
+              }
+            }),
+        };
+        return qp;
+      },
+      // The status bar items made, so a test can read what they show.
+      createStatusBarItem: (alignment, priority) => {
+        const item = { alignment, priority, text: '', visible: false, show() { this.visible = true; }, hide() { this.visible = false; }, dispose() {} };
+        (state.statusBar ??= []).push(item);
+        return item;
+      },
       // Tests answer input boxes the same way, with state.input.
       showInputBox: async (options) => state.input?.(options),
     },
@@ -3474,6 +3508,168 @@ test("keep-warm from the transcript: the cache tile's and timer's menu, start an
     assert.deepEqual(warnings, []);
     assert.deepEqual(state.errors, []);
   } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('keep-warm from the sidebar, the command palette and the status bar, with the default duration', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-keep-warm-entry-'));
+  const projectsDir = path.join(root, 'claude');
+  const repo = path.join(root, 'repo');
+  const WARM = 'c3c3c3c3-1111-4222-8333-944455556666';
+  const WARM2 = 'd4d4d4d4-1111-4222-8333-944455556666';
+  const COLD = 'e5e5e5e5-1111-4222-8333-944455556666';
+  const session = (id, at, title) => {
+    const ts = new Date(at).toISOString();
+    writeSession(path.join(projectsDir, 'C--repo'), id, [
+      { type: 'user', message: { content: title }, cwd: repo, uuid: `${id}-1`, timestamp: ts },
+      {
+        type: 'assistant',
+        message: {
+          id: `m-${id}`,
+          model: 'claude-opus-5-5',
+          content: [{ type: 'text', text: 'Done.' }],
+          usage: { input_tokens: 10, cache_creation_input_tokens: 120_000, cache_creation: { ephemeral_1h_input_tokens: 120_000 }, cache_read_input_tokens: 0, output_tokens: 50 },
+        },
+        cwd: repo,
+        uuid: `${id}-2`,
+        timestamp: ts,
+      },
+      { type: 'ai-title', aiTitle: title },
+    ]);
+  };
+  const contexts = [];
+  try {
+    fs.mkdirSync(repo);
+    session(WARM, Date.now() - 2 * 60_000, 'Warm one');
+    session(WARM2, Date.now() - 5 * 60_000, 'Warm two');
+    session(COLD, Date.now() - 3 * 3_600_000, 'Cold one');
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none') },
+      providers: {},
+      commands: { setContext: (k, v) => contexts.push([k, v]) },
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+      memento: {},
+    };
+    const { posted } = await activateWithSidebar(state);
+    const cards = () => Object.fromEntries(posted.filter((m) => m.type === 'state').pop().groups.flatMap((g) => g.sessions).map((c) => [c.id.split(':').pop(), c]));
+    const bar = () => state.statusBar.find((i) => i.command === 'claudeSessions.stopKeepingSessionsWarm');
+    const keptWarmContext = () => contexts.filter(([k]) => k === 'claudeSessions.keepingWarm').pop()?.[1];
+    const ctx = (id) => ({ webviewSection: 'session', sessionKey: `claude:${id}`, sessionSource: 'claude' });
+
+    // The cards: a warm session offers keep-warm until a minute and the claim before its expiry; a cold one does not.
+    let c = cards();
+    assert.equal(c[WARM].canKeepWarm, true);
+    assert.ok(Math.abs(c[WARM].keepWarmOfferUntil - (c[WARM].cacheExpires - 64_000)) < 2, 'offered until the lead before the expiry');
+    assert.equal(c[WARM].keptWarm, undefined);
+    assert.equal(c[COLD].canKeepWarm, undefined);
+    assert.ok(bar(), 'a status bar item is made');
+    assert.equal(bar().visible, false, 'hidden while nothing is kept warm');
+
+    // The right-click entries are for Claude Code sessions only, and each needs its context key.
+    const pkg = JSON.parse(fs.readFileSync(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'package.json'), 'utf8'));
+    const menu = (cmd) => pkg.contributes.menus['webview/context'].find((m) => m.command === cmd)?.when ?? '';
+    assert.match(menu('claudeSessions.keepWarm'), /sessionSource == 'claude' && sessionCanKeepWarm$/);
+    assert.match(menu('claudeSessions.stopKeepWarm'), /sessionSource == 'claude' && sessionKeptWarm$/);
+    const palette = (cmd) => pkg.contributes.menus.commandPalette.find((m) => m.command === cmd)?.when;
+    assert.equal(palette('claudeSessions.keepWarm'), 'false');
+    assert.equal(palette('claudeSessions.stopKeepingSessionsWarm'), 'claudeSessions.keepingWarm');
+    assert.equal(palette('claudeSessions.keepSessionWarm'), undefined, 'always in the palette');
+    assert.equal(pkg.contributes.configuration.properties['claudeSessions.keepWarm.defaultDuration'].default, '1h');
+
+    // Sidebar right-click, Keep Prompt Cache Warm…: the menu has the default duration (1 hour) selected; Enter starts it.
+    let asked;
+    state.pick = (items, options) => ((asked = { items, options }), options.activeItems?.[0]);
+    await state.commands['claudeSessions.keepWarm'](ctx(WARM));
+    assert.equal(asked.options.title, 'Keep Prompt Cache Warm');
+    assert.equal(asked.options.activeItems[0].label, 'Keep warm for 1 hour');
+    assert.match(asked.options.activeItems[0].description, / · default$/);
+    assert.equal(asked.items.filter((i) => / · default$/.test(i.description)).length, 1, 'one default');
+    c = cards();
+    assert.match(c[WARM].keptWarm.summary, /^until .+ · \$0\.00 of \$1\.00 this run$/);
+    assert.equal(c[WARM].keptWarm.state, 'warm');
+    assert.equal(c[WARM].canKeepWarm, true, 'the menu stays offered, with Stop first');
+    assert.equal(c[WARM].keepWarmOfferUntil, undefined);
+    assert.equal(bar().visible, true);
+    assert.equal(bar().text, '$(flame) 1 kept warm, $0.00');
+    assert.match(bar().tooltip, /Warm one: until .+ · \$0\.00 of \$1\.00 this run/);
+    assert.equal(keptWarmContext(), true);
+
+    // Sidebar right-click, Stop Keeping Warm.
+    await state.commands['claudeSessions.stopKeepWarm'](ctx(WARM));
+    assert.equal(cards()[WARM].keptWarm, undefined);
+    assert.equal(bar().visible, false);
+    assert.equal(keptWarmContext(), false);
+
+    // Palette, Keep Session's Prompt Cache Warm…: only the warm Claude Code sessions, most recent first; the default
+    // duration comes from the setting.
+    state.config['keepWarm.defaultDuration'] = '4h';
+    const picks = [];
+    state.pick = (items, options) => {
+      picks.push({ items, options });
+      return picks.length === 1 ? items[0] : options.activeItems[0];
+    };
+    await state.commands['claudeSessions.keepSessionWarm']();
+    assert.deepEqual(picks[0].items.map((i) => i.label), ['Warm one', 'Warm two']);
+    assert.equal(picks[0].options.title, "Keep Session's Prompt Cache Warm");
+    assert.match(picks[0].items[0].description, /^cache \d+m left · /);
+    assert.equal(picks[1].options.activeItems[0].label, 'Keep warm for 4 hours');
+    assert.ok(cards()[WARM].keptWarm);
+    // A setting that is none of the four falls back to 1 hour.
+    state.config['keepWarm.defaultDuration'] = 'forever';
+    picks.length = 0;
+    await state.commands['claudeSessions.keepSessionWarm']();
+    assert.match(picks[0].items[0].description, /^kept warm until .+ · \$0\.00 of \$1\.00 this run · /, 'a kept-warm session says so');
+    assert.equal(picks[1].items[0].label, '$(debug-stop) Stop keeping warm');
+    assert.equal(picks[1].options.activeItems[0].label, 'Keep warm for 1 hour');
+    picks.length = 0;
+    state.pick = (items, options) => (picks.push({ items, options }), picks.length === 1 ? items.find((i) => i.label === 'Warm two') : options.activeItems[0]);
+    await state.commands['claudeSessions.keepSessionWarm']();
+    assert.equal(bar().text, '$(flame) 2 kept warm, $0.00');
+
+    // The status bar's click (and the palette's Stop Keeping Sessions Warm): each session with its end and spend, and
+    // Stop all. Picking one stops that one.
+    assert.equal(bar().command, 'claudeSessions.stopKeepingSessionsWarm');
+    state.pick = (items, options) => ((asked = { items, options }), items.find((i) => i.label === '$(debug-stop) Warm two'));
+    await state.commands['claudeSessions.stopKeepingSessionsWarm']();
+    assert.equal(asked.options.title, 'Prompt Caches Kept Warm');
+    assert.deepEqual(asked.items.map((i) => i.label), ['$(debug-stop) Warm one', '$(debug-stop) Warm two', '$(debug-stop) Stop all']);
+    assert.match(asked.items[0].description, /^until .+ · \$0\.00 of \$1\.00 this run$/);
+    assert.equal(asked.items[2].description, '2 kept warm, $0.00');
+    assert.equal(cards()[WARM2].keptWarm, undefined);
+    assert.ok(cards()[WARM].keptWarm);
+    assert.equal(bar().text, '$(flame) 1 kept warm, $0.00');
+    // With one left, no Stop all; dismissing stops nothing.
+    state.pick = (items) => ((asked = { items }), undefined);
+    await state.commands['claudeSessions.stopKeepingSessionsWarm']();
+    assert.deepEqual(asked.items.map((i) => i.label), ['$(debug-stop) Warm one']);
+    assert.ok(cards()[WARM].keptWarm);
+    // Stop all.
+    state.pick = (items, options) => (options?.activeItems ? options.activeItems[0] : items.find((i) => i.label === 'Warm two'));
+    await state.commands['claudeSessions.keepSessionWarm']();
+    state.pick = (items) => items.at(-1);
+    await state.commands['claudeSessions.stopKeepingSessionsWarm']();
+    assert.equal(cards()[WARM].keptWarm, undefined);
+    assert.equal(cards()[WARM2].keptWarm, undefined);
+    assert.equal(bar().visible, false);
+    // Nothing kept warm: the list says so.
+    await state.commands['claudeSessions.stopKeepingSessionsWarm']();
+    assert.equal(state.infos.at(-1), 'No session is kept warm in this window.');
+
+    // A cold session from the sidebar: no menu, the message instead.
+    picks.length = 0;
+    state.pick = (items) => (picks.push(items), undefined);
+    await state.commands['claudeSessions.keepWarm'](ctx(COLD));
+    assert.deepEqual(picks, []);
+    assert.match(state.infos.at(-1), /already expired/);
+    assert.deepEqual(state.errors, []);
+  } finally {
+    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

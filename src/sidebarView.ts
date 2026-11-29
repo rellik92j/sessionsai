@@ -7,6 +7,7 @@ import { parseQuery } from './query';
 import { SessionInfo } from './sessionParser';
 import { sortTime } from './sessionStore';
 import { sessionKey, SessionSource, SOURCE_IDS, SOURCES, sourceOf, toSources } from './sources';
+import type { KeepWarmCard } from './transcriptPanel';
 
 /** What a session card needs; kept small because the whole list is posted to the webview on every change. */
 export interface CardData {
@@ -31,8 +32,14 @@ export interface CardData {
   cost?: number;
   /** Context window fill at the last request, 0–1. */
   context?: number;
-  /** When the prompt cache expires (ms since epoch). */
+  /** When the prompt cache expires (ms since epoch): from keep-warm's last refresh too, when that is later. */
   cacheExpires?: number;
+  /** Kept warm in this window now: until when and the spend this run ("until 14:30 · $0.02 of $1.00 this run"). */
+  keptWarm?: KeepWarmCard['keptWarm'];
+  /** The right-click menu offers Keep Prompt Cache Warm… (a Claude Code session, warm enough or kept warm already). */
+  canKeepWarm?: boolean;
+  /** Not kept warm: when the offer ends, as the cache gets too close to its expiry for keep-warm to start. */
+  keepWarmOfferUntil?: number;
   /** Open in another Claude Code process right now: "Live in a terminal · idle", and whether a turn runs. */
   live?: LiveCard;
 }
@@ -42,7 +49,7 @@ export interface LiveCard {
   busy: boolean;
 }
 
-export function toCard(s: SessionInfo, live?: LiveCard): CardData {
+export function toCard(s: SessionInfo, live?: LiveCard, cache?: KeepWarmCard): CardData {
   const p = projectPath(s);
   // The title is shown whole: the agent chip is the `--agent` definition, not the session's name.
   const title = s.title;
@@ -69,8 +76,11 @@ export function toCard(s: SessionInfo, live?: LiveCard): CardData {
     prRepository: s.prRepository,
     cost: s.usage?.cost,
     context: s.usage?.context && s.usage.context.tokens / s.usage.context.limit,
-    cacheExpires: s.usage?.cache && s.usage.cache.lastRequest + s.usage.cache.ttlMs,
+    cacheExpires: cache?.cacheExpires ?? (s.usage?.cache && s.usage.cache.lastRequest + s.usage.cache.ttlMs),
     ...(live ? { live } : {}),
+    ...(cache?.keptWarm ? { keptWarm: cache.keptWarm } : {}),
+    ...(cache?.canKeepWarm ? { canKeepWarm: true } : {}),
+    ...(cache?.offerUntil !== undefined ? { keepWarmOfferUntil: cache.offerUntil } : {}),
   };
 }
 
@@ -106,6 +116,8 @@ export class SidebarView implements vscode.WebviewViewProvider {
     private readonly hasClaudeCode: () => boolean,
     /** Whether the session is open in another Claude Code process right now. */
     private readonly liveFor: (s: SessionInfo) => LiveCard | undefined = () => undefined,
+    /** The session's prompt cache as keep-warm sees it: its expiry from the last refresh, and whether it is kept warm. */
+    private readonly keepWarmFor: (s: SessionInfo) => KeepWarmCard | undefined = () => undefined,
   ) {
     model.onDidChange(() => this.postState());
   }
@@ -163,7 +175,7 @@ export class SidebarView implements vscode.WebviewViewProvider {
       path: g.path,
       hue: g.path ? hueFor(g.path) : 0,
       expanded: g.expanded,
-      sessions: g.sessions.map((s) => toCard(s, this.liveFor(s))),
+      sessions: g.sessions.map((s) => toCard(s, this.liveFor(s), this.keepWarmFor(s))),
     }));
     const total = groups.reduce((n, g) => n + g.sessions.length, 0);
     this.view.description = total ? String(total) : undefined;
