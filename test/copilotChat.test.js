@@ -9,12 +9,15 @@ const {
   COPILOT_EXECUTABLE,
   CopilotChat,
   CopilotLive,
+  HAND_BACK_WAIT_MS,
+  KILL_WAIT_MS,
   copilotChatArgs,
   copilotModeArgs,
   isCopilotMode,
   unsafeCopilotSessionId,
 } = require('../out/copilotChat');
 const { resolveExecutable } = require('../out/claudeChat');
+const { GROUP_KILL_GRACE_MS } = require('../out/copilotProcess');
 const { chatModes, chatStateMessage, renderLive, COPILOT_SPEAKER } = require('../out/chatView');
 
 const fixture = (name) =>
@@ -414,14 +417,126 @@ test('ending the chat lets the running turn finish and starts no more; stopNow a
   await makeChat().chat.end();
 });
 
+/** setTimeout and clearTimeout on a clock that only moves when the test says so. */
+function fakeClock() {
+  let now = 0;
+  let timers = [];
+  return {
+    setTimeout: (f, ms) => {
+      const t = { at: now + ms, f };
+      timers.push(t);
+      return t;
+    },
+    clearTimeout: (t) => (timers = timers.filter((x) => x !== t)),
+    /** Moves the clock on, running each timer that falls due, in order. */
+    advance(ms) {
+      const until = now + ms;
+      for (;;) {
+        const due = timers.filter((t) => t.at <= until).sort((a, b) => a.at - b.at)[0];
+        if (!due) {
+          break;
+        }
+        timers = timers.filter((t) => t !== due);
+        now = due.at;
+        due.f();
+      }
+      now = until;
+    },
+    get pending() {
+      return timers.length;
+    },
+  };
+}
+
+/** A chat on a fake clock whose first turn's kill is never followed by an exit until the test emits one. */
+function makeSlowStopChat() {
+  const clock = fakeClock();
+  const made = makeChat({ clock });
+  const killHangs = () => {
+    const child = made.spawns.at(-1).child;
+    child.kill = () => (child.killed = true);
+  };
+  return { ...made, clock, killHangs };
+}
+
 test('a kill whose exit never comes does not hold up the end', async () => {
-  const { chat, spawns } = makeChat();
+  const { chat, spawns, clock, killHangs } = makeSlowStopChat();
   chat.send('one');
-  spawns[0].child.kill = () => (spawns[0].child.killed = true);
-  const started = Date.now();
-  await chat.stopNow();
-  assert.ok(Date.now() - started < 5000);
+  killHangs();
+  const done = chat.stopNow();
+  assert.ok(spawns[0].child.killed);
+  clock.advance(KILL_WAIT_MS);
+  await done;
   assert.ok(!chat.status.running);
+});
+
+test('a stopped turn whose exit is not heard gives its message back only once its process can no longer take it', async () => {
+  // The hand-back waits past the SIGKILL macOS and Linux send GROUP_KILL_GRACE_MS after the SIGTERM.
+  assert.ok(HAND_BACK_WAIT_MS > GROUP_KILL_GRACE_MS);
+
+  const { chat, spawns, unsent, clock, killHangs } = makeSlowStopChat();
+  chat.send('not read yet');
+  killHangs();
+  chat.interrupt();
+  clock.advance(KILL_WAIT_MS);
+  assert.ok(!chat.status.busy && !chat.status.running, 'the turn ends: nothing waits on it any more');
+  assert.ok(!chat.live.pieces.some((p) => p.kind === 'user'), 'its bubble goes');
+  assert.deepEqual(unsent, [], 'but the message is not back in the box while copilot could still take it');
+  clock.advance(GROUP_KILL_GRACE_MS - 1);
+  assert.deepEqual(unsent, [], 'not even just before the SIGKILL grace has run out');
+  clock.advance(1);
+  assert.deepEqual(unsent, ['not read yet'], 'it can no longer be taken, so it goes back');
+  assert.equal(clock.pending, 0);
+  spawns[0].child.exit(0);
+  assert.deepEqual(unsent, ['not read yet'], 'a late exit does not give it back twice');
+
+  // Its real exit, heard late, gives it back at once.
+  const b = makeSlowStopChat();
+  b.chat.send('unread');
+  b.killHangs();
+  b.chat.interrupt();
+  b.clock.advance(KILL_WAIT_MS);
+  assert.deepEqual(b.unsent, []);
+  b.spawns[0].child.emit('exit', null, 'SIGKILL');
+  assert.deepEqual(b.unsent, ['unread']);
+  assert.equal(b.clock.pending, 0, 'nothing left waiting');
+
+  // A copilot slow to stop that takes the message after all keeps it: it is sent, so it is not in the box too.
+  const c = makeSlowStopChat();
+  c.chat.send('taken late');
+  c.killHangs();
+  c.chat.interrupt();
+  c.clock.advance(KILL_WAIT_MS);
+  c.spawns[0].child.say(userRecord('u-late'));
+  c.clock.advance(HAND_BACK_WAIT_MS);
+  c.spawns[0].child.exit(0);
+  assert.deepEqual(c.unsent, []);
+});
+
+test('output and exit from a stopped turn are ignored once the next turn runs', async () => {
+  const { chat, spawns, unsent, clock, killHangs } = makeSlowStopChat();
+  chat.send('first');
+  killHangs();
+  chat.interrupt();
+  chat.send('second');
+  clock.advance(KILL_WAIT_MS);
+  assert.equal(spawns.length, 2, 'the next turn starts once the stopped one is given up on');
+  const [old, current] = [spawns[0].child, spawns[1].child];
+
+  // The stopped process prints late: its user.message is its own, not the running turn's, and nothing of it shows.
+  old.say(userRecord('u-old'), { type: 'assistant.message_delta', data: { messageId: 'm-old', deltaContent: 'late' }, id: 'd-old' });
+  old.stderr.emit('data', 'late stderr\n');
+  assert.ok(!chat.live.pieces.some((p) => p.kind === 'text'), 'no text from the stopped turn');
+  old.exit(1);
+  assert.ok(chat.status.busy && chat.status.running, 'its exit does not end the running turn');
+  assert.ok(!chat.live.pieces.some((p) => p.kind === 'notice'), 'nor report an error');
+
+  // So Stop on the running turn, which copilot has not taken, still gives its message back.
+  chat.interrupt();
+  await tick();
+  assert.ok(current.killed);
+  assert.deepEqual(unsent, ['second']);
+  assert.ok(!chat.status.busy && !chat.status.running);
 });
 
 test('Copilot asks nothing here, so there is never a card to answer', () => {
