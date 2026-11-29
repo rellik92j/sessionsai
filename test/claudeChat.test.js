@@ -1443,6 +1443,53 @@ test('ending a chat with Remote Control on turns it off before stdin closes', as
   assert.equal(remoteRequests(cChild).length, 0);
 });
 
+test('End chat or closing the tab while Remote Control is turning on never reports it on or shows the link', async () => {
+  const onReply = rcLine('control_response', (e) => e.response.request_id === 'rc-on');
+  const seen = (chat) => {
+    const s = chatStateMessage(chat.status, 'ask').remote;
+    return s ? [s.state, s.url] : ['off'];
+  };
+  for (const how of ['end', 'dispose']) {
+    const { chat, spawns } = makeChat();
+    const states = [];
+    chat.setRemoteControl(true);
+    const { child } = spawns[0];
+    const [ask] = remoteRequests(child);
+    assert.equal(chat.status.remote.state, 'starting');
+    const done = how === 'end' ? chat.end() : chat.dispose();
+    states.push(seen(chat));
+    const off = remoteRequests(child).at(-1);
+    assert.equal(off.request.enabled, false, `${how}: enabled: false is sent before stdin closes`);
+    // The on's reply, with its link, arrives while the process closes.
+    child.say(withRequestId(onReply, ask.request_id));
+    states.push(seen(chat));
+    child.say(withRequestId(rcFixture[12], off.request_id));
+    states.push(seen(chat));
+    await done;
+    states.push(seen(chat));
+    assert.ok(!states.some(([s]) => s === 'on'), `${how}: reported on: ${JSON.stringify(states)}`);
+    assert.ok(!states.some(([, url]) => url), `${how}: the link showed`);
+    assert.deepEqual(chat.status.remote, { state: 'off' });
+  }
+
+  // With a turn running, End chat lets it finish: the reply that comes meanwhile is not shown as on either.
+  const { chat, spawns } = makeChat();
+  chat.send('hello');
+  const { child } = spawns[0];
+  chat.setRemoteControl(true);
+  const [ask] = remoteRequests(child);
+  const done = chat.end();
+  child.say(withRequestId(onReply, ask.request_id));
+  assert.notEqual(chat.status.remote.state, 'on');
+  assert.equal(chat.status.remote.url, undefined);
+  child.say(result());
+  const off = remoteRequests(child).at(-1);
+  assert.equal(off.request.enabled, false, 'it is turned off once the turn has finished, before stdin closes');
+  child.say(withRequestId(rcFixture[12], off.request_id));
+  await done;
+  assert.deepEqual(chat.status.remote, { state: 'off' });
+});
+
 test('Remote Control is per process: a mode-change restart turns it on again, an exit leaves it off', async () => {
   const { chat, spawns } = makeChat();
   chat.setRemoteControl(true);
@@ -1514,7 +1561,7 @@ test('a mode Claude Code does not take falls back the way the picker follows any
   const notices = chat.live.pieces.filter((p) => p.kind === 'notice');
   assert.equal(notices.length, 1);
   assert.equal(notices[0].text, modeFallbackNotice('auto', 'default', true));
-  assert.match(notices[0].text, /started in its default mode, not the auto mode/);
+  assert.match(notices[0].text, /started in the "Ask me" mode, not the "Auto" mode this chat asked for: Auto may not be available/, "the modes are named as the picker names them");
   assert.match(notices[0].text, /picker now shows/);
   assert.ok(logs.some((l) => /Started with --permission-mode auto, but init reports default/.test(l)));
   await tick();
@@ -1535,6 +1582,7 @@ test('a mode Claude Code does not take falls back the way the picker follows any
   const n = other.chat.live.pieces.find((p) => p.kind === 'notice');
   assert.equal(n.text, modeFallbackNotice('plan', 'dontAsk', false));
   assert.doesNotMatch(n.text, /picker/);
+  assert.match(n.text, /started in the "dontAsk" mode, not the "Plan" mode/, "a mode the picker has no name for keeps its own");
 
   // A keep-warm ping's own --permission-mode is the one it asked for, and nobody watches it: no notice.
   const ping = makeChat({ extraArgs: ['--permission-mode', 'dontAsk'], declineAll: 'no' });

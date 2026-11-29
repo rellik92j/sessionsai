@@ -2,7 +2,7 @@
   "name": "claude-code",
   "publisher": "anthropic",
   "displayName": "Claude Code (e2e stand-in)",
-  "description": "Stands in for the Claude Code extension in the end-to-end harness (docs/dev/e2e.md): it only records that its chat was asked to open.",
+  "description": "Stands in for the Claude Code extension in the end-to-end harness (docs/dev/e2e.md): it only records that its chat was asked to open, and the claudeSessions user settings as VS Code sees them.",
   "version": "0.0.1",
   "private": true,
   "engines": {
@@ -10,7 +10,8 @@
   },
   "main": "./extension.js",
   "activationEvents": [
-    "onCommand:claude-vscode.editor.open"
+    "onCommand:claude-vscode.editor.open",
+    "onStartupFinished"
   ],
   "contributes": {
     "commands": [

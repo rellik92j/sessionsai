@@ -36,15 +36,30 @@ export function argPermissionMode(args: readonly string[]): string | undefined {
   return i >= 0 ? args[i + 1] : undefined;
 }
 
+/** Each mode's name in the permission picker. The notices that name a mode use these, so they say what it shows. */
+export const MODE_NAMES: Record<PermissionMode, string> = {
+  ask: 'Ask me',
+  acceptEdits: 'Accept edits',
+  plan: 'Plan',
+  auto: 'Auto',
+  deny: 'Decline prompts',
+};
+
 /**
  * What the chat says when a process's first `init` reports another mode than the one it was started with: Claude Code
  * did not take the mode (`auto` where this version or the account does not offer it, say) and runs in `reported`.
- * `followed` is whether the picker now shows the reported mode.
+ * Both are --permission-mode values, named as the picker names them (`current` is the picker's mode, which tells
+ * Ask me from Decline prompts); one the picker has no entry for keeps its CLI name. `followed` is whether the picker
+ * now shows the reported mode.
  */
-export function modeFallbackNotice(asked: string, reported: string, followed: boolean): string {
+export function modeFallbackNotice(asked: string, reported: string, followed: boolean, current: PermissionMode = DEFAULT_PERMISSION_MODE): string {
+  const name = (cli: string) => {
+    const m = pickerMode(cli, current);
+    return m ? MODE_NAMES[m] : cli;
+  };
   return (
-    `Claude Code started in its ${reported} mode, not the ${asked} mode this chat asked for: ${asked} may not be available ` +
-    `to this Claude Code version or account.` +
+    `Claude Code started in the "${name(reported)}" mode, not the "${name(asked)}" mode this chat asked for: ` +
+    `${name(asked)} may not be available to this Claude Code version or account.` +
     (followed ? ' The permission picker now shows the mode it runs in.' : '')
   );
 }
@@ -1364,6 +1379,9 @@ export class ClaudeChat implements SessionChat {
     this.graceMs = Math.min(this.graceMs, graceMs);
     if (!this.disposed) {
       this.disposed = true;
+      // An on still waiting for its reply is not wanted any more: the reply that comes while the process closes is not
+      // shown as on, and its link never shows. The process is closed with Remote Control turned off (close).
+      this.remoteWanted = false;
       // Nobody is left to answer a card: open ones are denied, and so is any request the finishing turn still makes.
       this.live.decline = ENDED_DENY_MESSAGE;
       this.denyPending(ENDED_DENY_MESSAGE, 'The chat was ended before it was answered.');
@@ -1389,7 +1407,9 @@ export class ClaudeChat implements SessionChat {
 
   /**
    * The window is closing: a running turn gets `turnGraceMs` to finish and is then interrupted, and the process is
-   * killed if it has not exited `graceMs` after its stdin closed. Never waits longer than that.
+   * killed if it has not exited `graceMs` after its stdin closed. With Remote Control on (or turning on), stdin closes
+   * only once the `enabled: false` sent first is answered, or after REMOTE_OFF_WAIT_MS without a reply. So the longest
+   * wait is `turnGraceMs` + REMOTE_OFF_WAIT_MS + `graceMs` + KILL_WAIT_MS (after the kill, for an exit never reported).
    */
   dispose(turnGraceMs = TURN_GRACE_MS, graceMs = CLOSE_GRACE_MS): Promise<void> {
     const done = this.end(graceMs);
@@ -1592,7 +1612,7 @@ export class ClaudeChat implements SessionChat {
         const reported = r.init.permissionMode;
         this.opts.log(`Started with --permission-mode ${asked}, but init reports ${reported}.`);
         if (!this.opts.declineAll) {
-          this.live.notice(modeFallbackNotice(asked, reported, pickerMode(reported, this.mode) === this.mode), 'info');
+          this.live.notice(modeFallbackNotice(asked, reported, pickerMode(reported, this.mode) === this.mode, this.mode), 'info');
         }
         changed = true;
       }

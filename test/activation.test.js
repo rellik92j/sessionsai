@@ -1615,6 +1615,14 @@ test('Chat here: refuses a second writer, shows start errors in the tab, and spa
     assert.equal(state.terminals.length, 1);
     assert.equal(await chatSend('hello'), 'sendFailed');
     assert.match(warnings.pop(), /open in a terminal.*fork its log/);
+    // `/rc` there is refused the same way: the command stays in the box, and the chat says why.
+    assert.equal(await chatSend('/rc'), 'sendFailed');
+    assert.match(warnings.pop(), /open in a terminal/);
+    assert.match(posted('chatLive').at(-1).html, /tab-notice.*Remote Control needs a running chat here, and this session is open in a terminal/);
+    // The next message takes the notice away.
+    assert.equal(await chatSend('hello'), 'sendFailed');
+    warnings.pop();
+    assert.ok(posted('chatLive').length && !posted('chatLive').some((m) => /tab-notice/.test(m.html)), 'the notice stayed');
 
     // Closing the window ends every chat process.
     await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
@@ -2452,6 +2460,72 @@ test('Chat here starts in the mode claudeSessions.chatPermissionMode names, read
   }
 });
 
+test('Chat here with a Copilot CLI session ignores claudeSessions.chatPermissionMode: it starts read only', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-copilot-mode-'));
+  const repo = path.join(root, 'repo');
+  const copilotDir = path.join(root, 'copilot');
+  const ID = 'c1c1c1c1-1111-4222-8333-944455556666';
+  const sessionDir = path.join(copilotDir, 'session-state', ID);
+  const log = path.join(sessionDir, 'events.jsonl');
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const spawned = [];
+  // Copilot CLI's command line is recorded; the process is a node that exits at once.
+  cp.spawn = (exe, args, opts) => {
+    if (exe !== process.execPath || !args.some((a) => String(a).startsWith('--resume='))) {
+      return realSpawn(exe, args, opts);
+    }
+    spawned.push(args);
+    return realSpawn(process.execPath, ['-e', ''], opts);
+  };
+  try {
+    fs.mkdirSync(repo);
+    fs.mkdirSync(sessionDir, { recursive: true });
+    fs.writeFileSync(path.join(sessionDir, 'workspace.yaml'), `id: ${ID}\ncwd: ${repo}\nsummary: "Copilot start mode test"\n`);
+    const t0 = new Date(Date.now() - 120_000).toISOString();
+    fs.writeFileSync(
+      log,
+      [
+        { type: 'session.start', data: { sessionId: ID, version: 1, producer: 'copilot-agent', copilotVersion: '1.0.0', context: { cwd: repo } }, id: 'e-1', timestamp: t0 },
+        { type: 'user.message', data: { content: 'Start the Copilot start mode test' }, id: 'e-2', timestamp: t0 },
+        { type: 'assistant.message', data: { messageId: 'm0', content: 'Ready.', toolRequests: [] }, id: 'e-3', timestamp: t0 },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join('\n') + '\n',
+    );
+    const old = new Date(Date.now() - 60_000);
+    fs.utimesSync(log, old, old);
+    const state = {
+      projectsDir: path.join(root, 'claude'),
+      // "all" is a Copilot CLI mode name too (Allow all tools): the setting is Claude Code's only, whatever it says.
+      config: { copilotDir, vscodeUserDir: path.join(root, 'none'), copilotCommand: process.execPath, chatPermissionMode: 'all' },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    await activateWithSidebar(state);
+    const open = () => state.commands['claudeSessions.openTranscript']({ sessionKey: `copilot-cli:${ID}` });
+    const pageMode = (panel) => /&quot;chat&quot;:\{&quot;mode&quot;:&quot;(\w+)&quot;/.exec(panel.webview.html)?.[1];
+    await open();
+    const panel = state.panels[0];
+    assert.equal(pageMode(panel), 'read', 'the picker starts read only');
+    // A message with no mode from the page runs in the tab's own mode: no tool flag, and no Claude Code flag.
+    await panel.onMessage({ command: 'chatSend', text: 'hello' });
+    await waitFor(() => spawned.length === 1, 'Copilot CLI to start');
+    assert.ok(!spawned[0].some((a) => /^--allow-(all-tools|tool)/.test(a)), `tools were allowed: ${spawned[0].join(' ')}`);
+    assert.ok(!spawned[0].includes('--permission-mode'), 'Copilot CLI was given a Claude Code permission mode');
+    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
+    assert.deepEqual(state.errors, []);
+  } finally {
+    cp.spawn = realSpawn;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('Chat here: a message sent while an ended chat finishes its reply shows as waiting, then starts a new chat (SA-32)', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-chat-'));
   const projectsDir = path.join(root, 'claude');
@@ -2603,6 +2677,17 @@ setInterval(() => {}, 1000);
     const b = await chatSend('and another');
     assert.equal(lastLive().match(WAITS)?.length, 2);
     assert.equal(lastState().waiting, 2);
+    // `/rc` meanwhile: Remote Control needs the new chat, which has not started. The command stays in the box, the
+    // waiting messages still show, and the chat says why.
+    const beforeRc = state.panelPosts.length;
+    await panel.onMessage({ command: 'chatSend', text: '/rc' });
+    const rcPosts = state.panelPosts.slice(beforeRc);
+    assert.deepEqual(rcPosts.filter((m) => m.type === 'sent' || m.type === 'sendFailed').map((m) => m.type), ['sendFailed'], '/rc stays in the box');
+    assert.match(lastLive(), /tab-notice.*Remote Control needs a running chat here\. What you sent meanwhile starts a new chat/);
+    assert.equal(lastLive().match(WAITS)?.length, 2, 'the waiting messages still show');
+    assert.ok(lastLive().indexOf('and another') < lastLive().indexOf('tab-notice'), 'the notice comes last');
+    assert.equal(lastState().waiting, 2);
+    assert.ok(!stdinOf(first).includes('remote_control'), 'nothing asked the ended chat');
     assert.equal(spawned.length, 1, 'no new process while the old one is up');
     assert.ok(!stdinOf(first).includes('next'), 'nothing of it went to the ended chat');
     // The reply finishes and the process exits; then both go, in order, to a new chat, and the marker goes away.
@@ -2613,6 +2698,7 @@ setInterval(() => {}, 1000);
     assert.ok(stdinOf(spawned[1]).indexOf('next **message**') < stdinOf(spawned[1]).indexOf('and another'));
     await waitFor(() => lastState().busy === false && lastState().running, 'the new chat to answer');
     assert.doesNotMatch(lastLive(), WAITS);
+    assert.doesNotMatch(lastLive(), /tab-notice/, 'the notice went with the wait');
     assert.equal(lastState().waiting, 0);
     assert.equal(posted('sent').length, 1, 'the box was emptied once, not again when the wait ended');
     assert.deepEqual(posted('chatRestore'), [], 'nothing came back to the box');
