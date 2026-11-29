@@ -491,47 +491,77 @@ export const logged = async (ctx, needle) =>
 /** The tab of the session's transcript in the editor area. */
 export const tab = (ctx) => ctx.page.locator('.tabs-container .tab', { hasText: ctx.title }).first();
 
-/** Right-clicks the session's card in the sidebar and picks `label` from the context menu. */
+/**
+ * Clicks `item`, an item (`.monaco-menu .action-item`) of a menu that is open, so that its action runs. Every e2e
+ * click on a VS Code menu item goes through here.
+ *
+ * A menu item ignores `click`. It runs on `mouseup`, and only listens for it from 100 ms after it is drawn (VS Code's
+ * menu.ts arms it with a `RunOnceScheduler`). A click that lands sooner only highlights the item, and the menu stays
+ * open with nothing run (SA-104: a mouseup 0 or 50 ms after the item is drawn is ignored, one at 150 ms runs it; the
+ * timer can run late while the window is busy). So the click waits 200 ms after the item shows.
+ *
+ * A menu closes as its action runs, so an item still showing after a click means the click was swallowed, and only
+ * then is it clicked again. The menu is never opened again here: if a click did land, a second pick would run Resume,
+ * Keep warm or Copy twice (SA-105). `ran`, when given, is the caller's own sign that the action ran (the palette
+ * showing, say), and stops the clicks as soon as it is true. Returns the number of clicks it took.
+ */
+export async function clickMenuItem(item, { what = 'the menu item', ran, timeout = 10_000 } = {}) {
+  const end = Date.now() + timeout;
+  await item.waitFor({ state: 'visible', timeout });
+  let clicks = 0;
+  for (;;) {
+    if (ran && (await ran())) return clicks;
+    if (!(await item.isVisible())) {
+      if (clicks) return clicks;
+      throw new Error(`the menu closed before ${what} could be clicked`);
+    }
+    if (clicks && Date.now() > end) {
+      throw new Error(`${what} still showed after ${clicks} click${clicks === 1 ? '' : 's'}: no click took effect`);
+    }
+    await sleep(200);
+    // The item can go during the wait (the menu closed by something else); the check above says what that means.
+    if (!(await item.isVisible())) continue;
+    clicks++;
+    await item.click({ timeout: Math.max(1_000, end - Date.now()) }).catch(() => undefined);
+    await item.waitFor({ state: 'hidden', timeout: 1_000 }).catch(() => undefined);
+  }
+}
+
+/** Right-clicks the session's card in the sidebar and picks `label` from the context menu (see clickMenuItem). */
 export async function sidebarMenu(ctx, label) {
   const side = await sidebar(ctx);
   await side.click(`.card[data-id$=":${ctx.id}"]`, { button: 'right' });
   const item = ctx.page.locator('.monaco-menu .action-item', { hasText: label }).first();
-  await item.waitFor({ state: 'visible', timeout: 10_000 });
-  await item.click();
+  await clickMenuItem(item, { what: `"${label}" in the sidebar menu` });
 }
 
 /**
- * Opens the Command Palette from View > Command Palette and waits for it to show. The menu is used rather than a key,
- * which can be lost to the webview that has the keyboard.
- *
- * A menu item ignores `click`. It runs on `mouseup`, and only listens for it from 100 ms after it is drawn (VS Code's
- * menu.ts arms it with a `RunOnceScheduler`). A click that lands sooner only highlights the item, and the menu stays
- * open with the palette never shown (SA-104: a mouseup 0 or 50 ms after the item is drawn is ignored, one at 150 ms
- * runs it). It was seen on the first palette of an `--only` run, likely while the window is still busy starting and
- * the timer runs late. So the click waits a little after the item shows, and is repeated, with the menu opened again
- * if it closed, until the palette is there.
+ * Opens the Command Palette from View > Command Palette and waits for it to show, its input starting with `>`. The
+ * menu is used rather than a key, which can be lost to the webview that has the keyboard. The click goes through
+ * clickMenuItem. Unlike a context menu, View > Command Palette is opened again if it closed with no palette: opening
+ * the palette twice does no harm. A picker left showing from before is not the palette, since its input has no `>`.
  */
 export async function openCommandPalette(page) {
-  const widget = page.locator('.quick-input-widget');
+  const input = page.locator('.quick-input-widget .quick-input-box input').first();
+  const open = async () => (await input.isVisible()) && (await input.inputValue()).startsWith('>');
   const item = page.locator('.monaco-menu .action-item', { hasText: 'Command Palette' }).first();
-  await waitFor(
-    'View > Command Palette to open the palette',
-    async () => {
-      if (await widget.isVisible()) return true;
+  const end = Date.now() + 20_000;
+  let last = 'the View menu never showed Command Palette';
+  for (;;) {
+    if (await open()) return;
+    const left = end - Date.now();
+    if (left <= 0) throw new Error(`Timed out after 20000 ms waiting for View > Command Palette to open the palette (${last})`);
+    try {
       if (!(await item.isVisible())) {
-        await page.locator('.menubar .menubar-menu-button', { hasText: 'View' }).first().click();
-        await item.waitFor({ state: 'visible', timeout: 5_000 });
+        await page.locator('.menubar .menubar-menu-button', { hasText: 'View' }).first().click({ timeout: Math.min(left, 5_000) });
       }
-      await sleep(200);
-      await item.click({ timeout: 5_000 });
-      return widget.waitFor({ state: 'visible', timeout: 2_000 }).then(
-        () => true,
-        () => false,
-      );
-    },
-    20_000,
-    0,
-  );
+      const clicks = await clickMenuItem(item, { what: 'View > Command Palette', ran: open, timeout: Math.min(left, 10_000) });
+      if (await waitFor('the palette', open, Math.min(Math.max(end - Date.now(), 0), 2_000), 100).catch(() => false)) return;
+      last = `the menu closed after ${clicks} click${clicks === 1 ? '' : 's'} but no palette showed`;
+    } catch (err) {
+      last = err.message;
+    }
+  }
 }
 
 /** Waits for the in-page modal (window.dialogStyle custom) and returns it. */
