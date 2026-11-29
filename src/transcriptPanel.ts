@@ -201,6 +201,8 @@ export class TranscriptPanels {
   /** A write of `zoom` to the setting, waiting for the wheel to stop. */
   private zoomTimer: NodeJS.Timeout | undefined;
   private zoomWriting = false;
+  /** The level the last write put in the setting, so its change event, if it comes late, isn't taken for an edit. */
+  private zoomWritten: number | undefined;
   /** The plan's usage limits as last read by any chat in this window. */
   private usageLimits?: UsageLimits;
 
@@ -380,13 +382,24 @@ export class TranscriptPanels {
     return this.zoom;
   }
 
-  /** Applies a transcriptZoom setting changed by hand (settings.json, the Settings editor, another window). */
+  /**
+   * Applies a transcriptZoom setting changed by hand (settings.json, the Settings editor, another window). An edit made
+   * while a wheel step's write is still waiting wins: the waiting write is dropped, so it can't put the old level back.
+   */
   applyZoomSetting(): void {
-    // Our own write, or one still to come, carries the level the tabs already show.
-    if (this.zoomTimer || this.zoomWriting) {
+    // The change our own write makes, reported while the write is under way.
+    if (this.zoomWriting) {
       return;
     }
     const value = zoomSetting();
+    if (this.zoomTimer) {
+      // The level our last write left, reported late: not an edit, and the waiting write still goes ahead.
+      if (value === this.zoomWritten) {
+        return;
+      }
+      clearTimeout(this.zoomTimer);
+      this.zoomTimer = undefined;
+    }
     if (value !== this.zoom) {
       this.setZoom(value, false, false);
     }
@@ -412,6 +425,7 @@ export class TranscriptPanels {
       const inspect = config.inspect?.<number>('transcriptZoom');
       const workspace = inspect?.workspaceValue !== undefined;
       const value = this.zoom === 100 && !workspace ? undefined : this.zoom;
+      this.zoomWritten = this.zoom;
       await config.update('transcriptZoom', value, workspace ? vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global);
     } catch (err) {
       logChat(`Could not save the transcript zoom: ${(err as Error).message}`);

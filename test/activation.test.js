@@ -72,6 +72,8 @@ function fakeVscode(state) {
           (state.updates ??= []).push([k, v]);
           if (v === undefined) delete (state.config ??= {})[k];
           else (state.config ??= {})[k] = v;
+          // As VS Code does, the change is reported before the write's promise settles; only where a test asks.
+          if (state.reportUpdates) state.changeConfig(k);
         },
       }),
       // Watchers are kept in state.watchers, so a test can fire one as if its files had changed on disk.
@@ -85,7 +87,13 @@ function fakeVscode(state) {
           dispose: () => (w.disposed = true),
         };
       },
-      onDidChangeConfiguration: () => disposable,
+      // Listeners are kept, so state.changeConfig(key) can report a setting changed as if by hand.
+      onDidChangeConfiguration: (f) => {
+        (state.configListeners ??= []).push(f);
+        state.changeConfig ??= (key) =>
+          state.configListeners.forEach((l) => l({ affectsConfiguration: (s) => s === 'claudeSessions' || s === `claudeSessions.${key}` }));
+        return disposable;
+      },
       onDidChangeWorkspaceFolders: () => disposable,
       registerTextDocumentContentProvider: () => disposable,
     },
@@ -3025,6 +3033,65 @@ test('transcript zoom: Ctrl+wheel steps and the commands reach every open tab, a
       ['claudeSessions.transcriptFocus', true],
       ['claudeSessions.transcriptFocus', false],
     ]);
+    assert.deepEqual(state.errors, []);
+  } finally {
+    fs.rmSync(projectsDir, { recursive: true, force: true });
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('transcript zoom: a transcriptZoom edit made while a zoom step waits to be written is kept, and our own write is not taken for one', async () => {
+  const projectsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-zoom-edit-'));
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-zoom-edit-repo-'));
+  const ts = new Date().toISOString();
+  writeSession(path.join(projectsDir, 'C--repo'), 'zoom-edit', [
+    { type: 'user', message: { content: 'A question' }, cwd: repo, timestamp: ts },
+    { type: 'assistant', message: { id: 'm-zoom-edit', model: 'claude-opus-5-5', content: [{ type: 'text', text: 'An answer.' }] }, timestamp: ts },
+  ]);
+  const none = path.join(projectsDir, 'none');
+  const state = {
+    projectsDir,
+    config: { copilotDir: none, vscodeUserDir: none },
+    providers: {},
+    commands: {},
+    panels: [],
+    panelPosts: [],
+    errors: [],
+    terminals: [],
+    infos: [],
+    // Our own writes report a change, as in VS Code.
+    reportUpdates: true,
+  };
+  try {
+    await activateWithSidebar(state);
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: 'claude:zoom-edit' });
+    const zooms = () => state.panelPosts.filter((m) => m.type === 'zoom');
+
+    // A step, then an edit by hand before the step's write is due (it waits for the wheel to stop).
+    await state.panels[0].onMessage({ command: 'zoom', step: 1 });
+    assert.deepEqual(zooms().at(-1), { type: 'zoom', value: 110, show: true });
+    state.config.transcriptZoom = 150;
+    state.changeConfig('transcriptZoom');
+    assert.deepEqual(zooms().at(-1), { type: 'zoom', value: 150, show: false }, 'the tab follows the edit at once');
+    // Well past the write's delay: the waiting write was dropped, so the edit stays.
+    await new Promise((r) => setTimeout(r, 900));
+    assert.deepEqual(state.updates ?? [], [], 'no write after the edit');
+    assert.equal(state.config.transcriptZoom, 150, 'the edit is kept');
+    assert.equal(zooms().at(-1).value, 150);
+
+    // A step from there is written as usual, and the change its own write reports does not move the tabs.
+    const before = zooms().length;
+    await state.panels[0].onMessage({ command: 'zoom', step: 1 });
+    await waitFor(() => state.updates?.length === 1, 'the step to be written');
+    assert.deepEqual(state.updates, [['transcriptZoom', 175]]);
+    assert.equal(zooms().length, before + 1, 'only the step itself was sent to the tab');
+
+    // A late report of that write, while the next step waits, is not taken for an edit: the next step is still written.
+    await state.panels[0].onMessage({ command: 'zoom', step: 1 });
+    state.changeConfig('transcriptZoom');
+    assert.equal(zooms().at(-1).value, 200, 'the tab stays at the step');
+    await waitFor(() => state.updates.length === 2, 'the next step to be written');
+    assert.deepEqual(state.updates[1], ['transcriptZoom', 200]);
     assert.deepEqual(state.errors, []);
   } finally {
     fs.rmSync(projectsDir, { recursive: true, force: true });

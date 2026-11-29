@@ -563,6 +563,9 @@
     return [...document.querySelectorAll('.conversation .msg')].find((m) => m.getBoundingClientRect().bottom > top) ?? null;
   }
 
+  /** Called after the page's zoom changed, for what measured the page as drawn; added to further down. */
+  const afterZoom = [];
+
   function applyZoom(value, show) {
     const z = Math.min(2, Math.max(0.7, Number(value) / 100 || 1));
     if (Math.abs(zoomFactor() - z) > 0.001) {
@@ -588,6 +591,7 @@
       }
       requestAnimationFrame(() => (document.documentElement.style.overflowAnchor = ''));
       relayoutSide();
+      afterZoom.forEach((f) => f());
       onScroll();
     }
     if (show) showZoomBadge(Math.round(z * 100));
@@ -724,10 +728,18 @@
   // The compact stats appear in the top bar once the title and stats tiles have scrolled away.
   const hero = document.querySelector('.hero');
   if (hero && document.querySelector('.topbar-stats')) {
-    new IntersectionObserver(([entry]) => document.body.classList.toggle('hero-hidden', !entry.isIntersecting), {
-      // As drawn, so zoomed: the margin is in the window's pixels.
-      rootMargin: `-${Math.round(document.querySelector('.topbar').getBoundingClientRect().height)}px 0px 0px 0px`,
-    }).observe(hero);
+    // Measured each time rather than watched with an IntersectionObserver: in a webview, a frame from another origin,
+    // an observer's rootMargin is ignored, so it saw the hero leave the window, not go under the bar. Measuring both
+    // as drawn also follows a zoom or a resize that changes the bar's height, with nothing kept to go stale.
+    const bar = document.querySelector('.topbar');
+    const placeStats = () =>
+      document.body.classList.toggle('hero-hidden', hero.getBoundingClientRect().bottom <= bar.getBoundingClientRect().bottom);
+    window.addEventListener('scroll', placeStats, { passive: true });
+    window.addEventListener('resize', placeStats);
+    // A live update can change the hero's height (new chips, a wrapped title) without a scroll.
+    new ResizeObserver(placeStats).observe(hero);
+    afterZoom.push(placeStats);
+    placeStats();
     document.getElementById('to-top').addEventListener('click', () => window.scrollTo({ top: 0, behavior: 'smooth' }));
   }
 
