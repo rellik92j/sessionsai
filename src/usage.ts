@@ -94,7 +94,10 @@ export interface UsageSummary {
   lastCacheRead?: number;
   /** The model of the last main-thread request: the one whose cache that request used. */
   lastModel?: string;
-  /** Time of the last main-thread request and the TTL of the cache it was using; the cache expires at the sum. */
+  /**
+   * When the last main-thread request was sent, and the TTL of the cache it was using; the cache expires at the sum.
+   * See `UsageCollector` for how the send time is found.
+   */
   cache?: { lastRequest: number; ttlMs: number };
   /** Effort level of the last request, when the log records it. */
   effort?: string;
@@ -126,12 +129,65 @@ function writes(usage: any): { w5: number; w1h: number } {
 }
 
 /**
+ * The longest a reply's first block may land after the record before it and still be taken to answer it. Past this,
+ * the record is assumed to belong to something else and the request is timed from its first block instead. The
+ * longest wait seen in real logs was under two minutes (a long thinking block).
+ */
+export const MAX_FIRST_BLOCK_WAIT_MS = 15 * 60 * 1000;
+
+const timeOf = (r: any): number | undefined => {
+  const t = typeof r?.timestamp === 'string' ? Date.parse(r.timestamp) : NaN;
+  return Number.isNaN(t) ? undefined : t;
+};
+
+/**
  * Collects the usage of every API request in a session. Claude Code logs one line per content block, each repeating
  * the message's usage, so requests are keyed by message id.
+ *
+ * A request is timed from when it was sent, because the prompt cache's lifetime runs from the start of the request
+ * that wrote or read it (docs/dev/keep-alive.md, section 6). Each block is logged only once it has finished
+ * streaming, so even the first block lands after the request began: by seconds usually, by minutes after a long
+ * thinking block. The send time is taken from the last timestamped main-thread record written before the reply's
+ * first block (`sent()`): the `api-request` record where Claude Code writes one, otherwise the prompt, tool result,
+ * attachment or local command that went out with the request.
  */
 export class UsageCollector {
   private readonly requests = new Map<string, Request>();
   private effort: string | undefined;
+  /** Times of the main-thread records logged since the last new reply, which the next new reply is timed from. */
+  private pending: number[] = [];
+
+  /**
+   * Notes a main-thread record other than a reply (`api-request`, a `user` prompt or tool result, an `attachment`, a
+   * `system` record); one without a timestamp is ignored. The next new reply is timed from the latest of them that
+   * is not stamped after its first block.
+   */
+  sent(r: any): void {
+    const t = timeOf(r);
+    if (t !== undefined) {
+      this.pending.push(t);
+    }
+  }
+
+  /**
+   * When a main-thread reply whose first block was logged at `first` was sent: the latest record logged before it
+   * and stamped no later than it. Records Claude Code writes on the side while a reply streams (`file-history-delta`,
+   * `pr-link`, `queue-operation`) can be stamped after the first block; they are passed over.
+   */
+  private sentTime(first: number | undefined): number | undefined {
+    const pending = this.pending;
+    this.pending = [];
+    if (first === undefined) {
+      return undefined;
+    }
+    let sent: number | undefined;
+    for (const t of pending) {
+      if (t <= first && first - t <= MAX_FIRST_BLOCK_WAIT_MS && (sent === undefined || t > sent)) {
+        sent = t;
+      }
+    }
+    return sent ?? first;
+  }
 
   /** Adds an assistant record; `subagent` for sidechain records and subagent logs. */
   add(r: any, subagent: boolean): void {
@@ -145,15 +201,16 @@ export class UsageCollector {
     if (typeof id !== 'string') {
       return;
     }
-    const t = typeof r.timestamp === 'string' ? Date.parse(r.timestamp) : NaN;
+    const t = timeOf(r);
     const prev = this.requests.get(id);
     this.requests.set(id, {
       model,
       usage,
       speed: usage.speed,
       geo: usage.inference_geo,
-      // The first block's time is closest to when the request was made.
-      time: prev?.time ?? (Number.isNaN(t) ? undefined : t),
+      // Later blocks of a reply keep the time its first one gave it. A subagent's request is timed from its first
+      // block: only the day it fell on is read.
+      time: prev ? (prev.time ?? t) : subagent ? t : this.sentTime(t),
       subagent,
     });
     if (!subagent && typeof r.effort === 'string') {
