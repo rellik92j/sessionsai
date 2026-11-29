@@ -21,6 +21,8 @@ import { COPILOT_EXECUTABLE, CopilotChat, DEFAULT_COPILOT_MODE, isCopilotMode } 
 import { killTurnTree, turnSpawnOptions } from './copilotProcess';
 import { escapeHtml, formatDateTime, formatTokens, formatUsd } from './format';
 import { collectInsights, editsAsDiff, FileTouch, SessionInsights, TodoStatus } from './insights';
+import { cacheExpiry, COORD_MS, DEFAULT_SPEND_CAP_USD, KeepWarm, MIN_LEFT_MS, lastWarmed, SessionCacheState, sessionCacheState, SharedState } from './keepWarm';
+import { canStartKeepWarm, keepWarmChoices, KeepWarmView, keepWarmView, usd } from './keepWarmView';
 import { LiveProcess, LiveSessions, liveWarning, readRunningTasks, renderLiveNotice, RunningTask, settleWaitingFromDisk, tasksOf } from './liveSessions';
 import { renderMarkdown } from './markdown';
 import { projectName, projectPath, SessionModel } from './model';
@@ -129,6 +131,8 @@ const SESSION_ACTIONS = new Set([
   'continueInNewSession',
   'continueInNewSessionWithModel',
   'openInClaudeCode',
+  'keepWarmMenu',
+  'keepWarmStop',
   'send',
   'rename',
   'chatSend',
@@ -176,7 +180,26 @@ export interface ChatHooks {
   live?: LiveSessions;
   /** Where the plan's usage limits last read are kept, so another window and the next start show them too. */
   limits?: { load(): unknown; save(limits: UsageLimits): void };
+  /**
+   * Where keep-warm records its pings and claims, so two windows do not both refresh one session: globalState. Kept in
+   * memory, for this window alone, when not given.
+   */
+  shared?: SharedState;
+  /** This window, to tell its keep-warm records from other windows'; new on every launch. Random when not given. */
+  windowId?: string;
 }
+
+/** The spend cap for one run of keep-warm on one session (claudeSessions.keepWarm.spendCapUsd), in USD. */
+function spendCapSetting(): number {
+  const v = vscode.workspace.getConfiguration('claudeSessions').get<number>('keepWarm.spendCapUsd', DEFAULT_SPEND_CAP_USD);
+  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : DEFAULT_SPEND_CAP_USD;
+}
+
+/** Keep-warm can start only while the cache has more than this left (KeepWarm.start): the page offers it until then. */
+const KEEP_WARM_LEAD_MS = MIN_LEFT_MS + COORD_MS;
+
+/** How long window close waits for a keep-warm ping's process to exit once it has been stopped. */
+const PING_EXIT_WAIT_MS = 3_000;
 
 let chatLog: vscode.OutputChannel | undefined;
 
@@ -231,6 +254,14 @@ export class TranscriptPanels {
   private usageLimits?: UsageLimits;
   /** "Check now" on the Plan usage line: one short CLI process at a time, started only by a click. */
   private readonly usageChecker = new UsageChecker({ launch: usageCheckLaunch, spawn: spawnChat, log: (line) => logChat(line) });
+  /** Keeps sessions' prompt caches warm (docs/dev/keep-alive.md section 9), started from a transcript's cache tile. */
+  private readonly keepWarm: KeepWarm;
+  /** Sessions keep-warm was started for in this window, by id: their logs are watched for the next turn's report. */
+  private readonly keptWarm = new Set<string>();
+  /** keep-warm's globalState writes not yet landed, which window close waits for. */
+  private readonly keepWarmWrites = new Set<Promise<void>>();
+  /** Running pings' processes, until they exit: window close waits for them once it has stopped them. */
+  private readonly pingExits = new Set<Promise<void>>();
 
   constructor(
     private readonly extensionUri: vscode.Uri,
@@ -240,10 +271,16 @@ export class TranscriptPanels {
     private readonly composerTarget: (source: SessionSource) => ComposerTarget | undefined = () => undefined,
     private readonly hooks: ChatHooks = {},
   ) {
+    this.keepWarm = this.makeKeepWarm();
     // The model re-reads changed logs (debounced) and then fires; each open tab whose log changed follows along.
     model.onDidChange(() => {
       for (const tab of this.tabs()) {
         this.update(tab);
+      }
+      // A kept-warm session's next real turn says whether it read the context from the cache.
+      for (const id of this.keptWarm) {
+        this.keepWarm.observe(id);
+        this.postKeepWarm(id);
       }
     });
     // A process that opens, closes, goes busy or idle changes the notice without touching the log.
@@ -254,6 +291,177 @@ export class TranscriptPanels {
         this.refreshSubagents(tab);
       }
     });
+  }
+
+  // ---------- keep-warm ----------
+
+  private makeKeepWarm(): KeepWarm {
+    const memory = new Map<string, unknown>();
+    const raw: SharedState = this.hooks.shared ?? {
+      get: <T>(k: string) => memory.get(k) as T | undefined,
+      update: (k, v) => void (v === undefined ? memory.delete(k) : memory.set(k, v)),
+      keys: () => [...memory.keys()],
+    };
+    // Each write is kept until it lands, so window close can wait for the ones it makes (a stop note other windows read).
+    const shared: SharedState = {
+      get: (k) => raw.get(k),
+      keys: () => raw.keys?.() ?? [],
+      update: (k, v) => {
+        const p: Promise<void> = Promise.resolve(raw.update(k, v))
+          .catch((err) => logChat(`keep-warm: could not save ${k}: ${(err as Error).message}`))
+          .finally(() => this.keepWarmWrites.delete(p));
+        this.keepWarmWrites.add(p);
+        return p;
+      },
+    };
+    const kw = new KeepWarm({
+      windowId: this.hooks.windowId || randomBytes(8).toString('hex'),
+      now: () => Date.now(),
+      setTimer: (f, ms) => {
+        const t = setTimeout(f, ms);
+        // Keep-warm alone does not keep the extension host up.
+        t.unref?.();
+        return t;
+      },
+      clearTimer: (h) => clearTimeout(h as NodeJS.Timeout),
+      state: (id) => this.keepWarmState(id),
+      launch: (id) => {
+        const s = this.model.find(id);
+        return s ? chatLaunch(s) : { error: 'The session is no longer there.' };
+      },
+      spawn: (exe, args, cwd) => {
+        const child = spawnChat(exe, args, cwd);
+        const exited = new Promise<void>((resolve) => {
+          child.on('exit', () => resolve());
+          child.on('error', () => resolve());
+        });
+        this.pingExits.add(exited);
+        void exited.then(() => this.pingExits.delete(exited));
+        return child;
+      },
+      shared,
+      log: (line) => logChat(line),
+      onChange: (id) => this.postKeepWarm(id),
+    });
+    // The window id is new on every launch, so stop notes from windows closed long ago are dropped here.
+    kw.prune();
+    return kw;
+  }
+
+  /** What keep-warm reads about a session at each tick: its log's cache state, and whether something else writes it now. */
+  private keepWarmState(id: string): SessionCacheState | undefined {
+    const s = this.model.find(id);
+    if (!s || !isClaude(s)) {
+      return undefined;
+    }
+    return { ...sessionCacheState(s), logWrittenAt: statSync(s.filePath, { throwIfNoEntry: false })?.mtimeMs, busy: this.keepWarmBusy(s) };
+  }
+
+  /** Why the session has another writer now, whose turn refreshes the cache by itself (keep-alive doc section 7). */
+  private keepWarmBusy(s: SessionInfo): string | undefined {
+    if (this.chatReplying(s)) {
+      return 'the chat in its transcript tab is replying';
+    }
+    if (this.hooks.terminalFor?.(s)) {
+      return 'it is open in a terminal';
+    }
+    if (this.liveElsewhere(s).some((p) => p.status === 'busy')) {
+      return 'another Claude Code process is working on it';
+    }
+    return undefined;
+  }
+
+  private keepWarmViewFor(session: SessionInfo): KeepWarmView | undefined {
+    return keepWarmView(this.keepWarm.get(session.id), Date.now());
+  }
+
+  /** Sends the session's keep-warm to each of its tabs. */
+  private postKeepWarm(id: string): void {
+    for (const tab of this.tabs()) {
+      if (!tab.run && tab.shown && isClaude(tab.session) && tab.session.id === id) {
+        panelPost(tab, { type: 'keepWarm', view: this.keepWarmViewFor(tab.session) ?? null });
+      }
+    }
+  }
+
+  /** When the session's cache expires: from its log's last request, or a later refresh keep-warm knows of. */
+  private cacheExpiresAt(s: SessionInfo): number | undefined {
+    const k = this.keepWarm.get(s.id);
+    if (k?.active) {
+      return k.expiresAt;
+    }
+    const st = sessionCacheState(s);
+    return st.ttlMs === undefined ? undefined : cacheExpiry(st.lastRequest, k?.lastPing, st.ttlMs);
+  }
+
+  /** Whether keep-warm can be offered for the session now: a Claude Code session, kept warm already or still warm. */
+  canKeepWarm(session: SessionInfo): boolean {
+    const s = this.model.find(sessionKey(session)) ?? session;
+    return isClaude(s) && (!!this.keepWarm.get(s.id)?.active || canStartKeepWarm(this.cacheExpiresAt(s), Date.now()));
+  }
+
+  /**
+   * The keep-warm menu: Stop while it is kept warm, and each duration with its estimate. Opened from the cache tile,
+   * the top-bar timer and the ⌄ menu. A cold cache gets a message instead: a refresh cannot bring it back.
+   */
+  async keepWarmMenu(session: SessionInfo): Promise<void> {
+    const s = this.model.find(sessionKey(session)) ?? session;
+    if (!isClaude(s)) {
+      vscode.window.showInformationMessage('Keeping the prompt cache warm works only for Claude Code sessions.');
+      return;
+    }
+    const cur = this.keepWarm.get(s.id);
+    const now = Date.now();
+    const st = sessionCacheState(s);
+    if (!cur?.active && (st.ttlMs === undefined || !canStartKeepWarm(this.cacheExpiresAt(s), now))) {
+      vscode.window.showInformationMessage(
+        st.ttlMs === undefined
+          ? "This session's log does not say when its prompt cache was last used, so it cannot be kept warm."
+          : 'The prompt cache has already expired. A refresh cannot bring it back; the next turn writes it again.',
+      );
+      return;
+    }
+    const cap = spendCapSetting();
+    const last = lastWarmed(st.lastRequest, cur?.lastPing);
+    const choices = keepWarmChoices({
+      model: st.model,
+      contextTokens: st.contextTokens,
+      ttlMs: st.ttlMs ?? cur?.ttlMs ?? 0,
+      sinceLastMs: last === undefined ? 0 : now - last,
+      spendCapUsd: cap,
+      current: cur,
+      time: (at) => new Date(at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }),
+    });
+    const picked = await vscode.window.showQuickPick(
+      choices.map((c) => ({ label: c.label, description: c.description, detail: c.detail, choice: c })),
+      {
+        title: 'Keep Prompt Cache Warm',
+        placeHolder: `A short refresh before the cache expires, so resuming reads the context instead of writing it again. Up to ${usd(cap)} a run.`,
+      },
+    );
+    if (!picked) {
+      return;
+    }
+    const action = picked.choice.action;
+    if (this.keepWarm.get(s.id)?.active) {
+      // A new duration is a new run: the spend so far stays with the run it belonged to.
+      this.keepWarm.stop(s.id);
+    }
+    if ('start' in action) {
+      const r = this.keepWarm.start(s.id, { durationMs: action.durationMs, spendCapUsd: cap });
+      if (r.ok) {
+        this.keptWarm.add(s.id);
+      } else {
+        vscode.window.showWarningMessage(r.error);
+      }
+    }
+    this.postKeepWarm(s.id);
+  }
+
+  /** The tile's Stop. */
+  stopKeepWarm(session: SessionInfo): void {
+    this.keepWarm.stop(session.id);
+    this.postKeepWarm(session.id);
   }
 
   /** The pids of this extension's own chat processes, whose registry entries are not "somewhere else". */
@@ -635,12 +843,22 @@ export class TranscriptPanels {
             await this.open(tab.session);
           }
           break;
+        case 'keepWarmMenu':
+          if (isClaude(tab.session)) {
+            await this.keepWarmMenu(tab.session);
+          }
+          break;
+        case 'keepWarmStop':
+          this.stopKeepWarm(tab.session);
+          break;
         case 'resume':
         case 'continueInNewSession':
         case 'continueInNewSessionWithModel':
         case 'openInClaudeCode': {
-          // Each resolves to true once the session has opened elsewhere, which then takes this tab's place.
-          const opened = await vscode.commands.executeCommand<boolean>(`claudeSessions.${msg.command}`, tab.session);
+          // Each resolves to true once the session has opened elsewhere, which then takes this tab's place. The ⌄ menu
+          // is told it was opened here, where it also offers keep-warm.
+          const from = msg.command === 'continueInNewSessionWithModel' ? ['transcript'] : [];
+          const opened = await vscode.commands.executeCommand<boolean>(`claudeSessions.${msg.command}`, tab.session, ...from);
           if (opened === true && vscode.workspace.getConfiguration('claudeSessions').get<boolean>('closeTranscriptOnResume', true)) {
             panel.dispose();
           }
@@ -1196,13 +1414,20 @@ export class TranscriptPanels {
       void this.writeZoom();
     }
     this.usageChecker.dispose();
+    // Keep-warm stops with the window: a running ping is stopped, and the notes other windows read are written (and
+    // waited for here, so they land before the host goes).
+    this.keepWarm.dispose();
+    const keepWarm = Promise.all([
+      ...this.keepWarmWrites,
+      Promise.race([Promise.all([...this.pingExits]), new Promise<void>((r) => setTimeout(r, PING_EXIT_WAIT_MS).unref?.())]),
+    ]);
     for (const chat of [...this.closing.keys()]) {
       void chat.dispose(turnGraceMs, graceMs);
     }
     for (const t of this.tabs()) {
       void this.retire(t, (c) => c.dispose(turnGraceMs, graceMs));
     }
-    return Promise.all([...this.closing.values()].map((c) => c.done)).then(() => undefined);
+    return Promise.all([...[...this.closing.values()].map((c) => c.done), keepWarm]).then(() => undefined);
   }
 
   private get codiconsUri() {
@@ -1326,6 +1551,7 @@ export class TranscriptPanels {
           : undefined,
       liveNotice: run ? undefined : this.liveHtml(tab),
       limits: !run && isClaude(session) ? { view: limitsView(this.currentLimits()), checking: this.usageChecker.busy } : undefined,
+      keepWarm: !run && isClaude(session) ? { view: this.keepWarmViewFor(session) } : undefined,
       highlight: tab.highlight,
       preview: tab.preview,
       insights,
@@ -1784,6 +2010,11 @@ interface HtmlOptions {
    * in the header and a way back to the session.
    */
   subagent?: { name: string; agentId: string; agentType?: string; description?: string };
+  /**
+   * Offer keep-warm on the prompt cache tile and the top-bar timer (a Claude Code session's own tab), starting with
+   * `view`, its keep-warm as it stands; the extension sends changes as they come.
+   */
+  keepWarm?: { view?: KeepWarmView };
   hasClaudeCode: boolean;
   cspSource: string;
   codiconCss: string;
@@ -2159,8 +2390,11 @@ function renderComposer(session: SessionInfo, o: HtmlOptions): string {
 </footer>`;
 }
 
-/** Context, prompt cache, cost and token tiles, with the cost broken down by token type underneath. */
-function renderStats(u: UsageSummary): string {
+/**
+ * Context, prompt cache, cost and token tiles, with the cost broken down by token type underneath. With `keepWarm`,
+ * the cache tile opens the keep-warm menu while the cache is warm (transcript.js makes it a button then).
+ */
+function renderStats(u: UsageSummary, keepWarm = false): string {
   const tiles: string[] = [];
   if (u.context) {
     const fill = u.context.tokens / u.context.limit;
@@ -2176,10 +2410,16 @@ function renderStats(u: UsageSummary): string {
     const expires = u.cache.lastRequest + u.cache.ttlMs;
     const ttl = u.cache.ttlMs >= 3_600_000 ? '1-hour' : '5-minute';
     tiles.push(`
-      <div class="stat cache" data-expires="${expires}" data-last="${u.cache.lastRequest}" title="Claude Code caches the conversation so the next request reads it at a fraction of the input price. Each request refreshes the ${ttl} timer; after it lapses, resuming writes the whole context to the cache again.">
+      <div class="stat cache" data-expires="${expires}" data-last="${u.cache.lastRequest}"${keepWarm ? ` data-keep-warm="${KEEP_WARM_LEAD_MS}"` : ''} title="Claude Code caches the conversation so the next request reads it at a fraction of the input price. Each request refreshes the ${ttl} timer; after it lapses, resuming writes the whole context to the cache again.">
         <div class="stat-label"><i class="codicon codicon-watch"></i>Prompt cache</div>
         <div class="stat-value" data-cache-value></div>
-        <div class="stat-sub"><span data-cache-sub></span> · ${ttl} cache</div>
+        <div class="stat-sub"><span data-cache-sub></span> · ${ttl} cache</div>${
+          keepWarm
+            ? `
+        <div class="keep-warm-note" data-keep-warm-note hidden></div>
+        <button class="btn keep-warm-stop" data-cmd="keepWarmStop" title="Stop keeping the prompt cache warm" hidden><i class="codicon codicon-debug-stop"></i><span>Stop</span></button>`
+            : ''
+        }
       </div>`);
   }
   tiles.push(`
@@ -2245,8 +2485,8 @@ function renderStatsStrip(items: string, toolCount: number, limits: boolean): st
   return `<div class="topbar-stats"><button class="strip-stats" id="to-top" title="Back to the top">${items}</button>${limitsItem}${toggle}</div>`;
 }
 
-/** The compact stats themselves: model, context, cache, cost, tokens. */
-function stripItems(session: SessionInfo): string[] {
+/** The compact stats themselves: model, context, cache, cost, tokens. `keepWarm`: the timer opens the keep-warm menu. */
+function stripItems(session: SessionInfo, keepWarm = false): string[] {
   const u = session.usage;
   const items: string[] = [];
   if (session.model) {
@@ -2259,7 +2499,7 @@ function stripItems(session: SessionInfo): string[] {
     );
   }
   if (u?.cache) {
-    items.push(`<span class="cache" data-expires="${u.cache.lastRequest + u.cache.ttlMs}" title="Prompt cache"><i class="codicon codicon-watch"></i><span data-cache-short></span></span>`);
+    items.push(`<span class="cache" data-expires="${u.cache.lastRequest + u.cache.ttlMs}"${keepWarm ? ` data-keep-warm="${KEEP_WARM_LEAD_MS}"` : ''} title="Prompt cache"><i class="codicon codicon-watch"></i><span data-cache-short></span></span>`);
   }
   if (u) {
     const t = u.tokens;
@@ -2551,13 +2791,14 @@ export function pageParts(session: SessionInfo, entries: TranscriptEntry[], o: H
   const toolCount = entries.reduce((n, e) => n + e.parts.filter((p) => p.kind === 'tool_use').length, 0);
   // The parent's usage covers the whole session; a run shows only its per-prompt cost, beside each prompt.
   const usage = sub ? undefined : session.usage;
-  const strip = stripItems(sub ? { ...session, usage: undefined, model: undefined } : session).join('');
+  const keepWarm = !sub && !!o.keepWarm;
+  const strip = stripItems(sub ? { ...session, usage: undefined, model: undefined } : session, keepWarm).join('');
   const composer = sub ? undefined : composerData(session, o);
   return {
     title: sub ? `${sub.name}: ${sub.description ?? 'subagent run'}` : session.title,
     blocks: renderBlocks(session, entries, o),
     chips: renderChips(session, entries, sub),
-    heroStats: usage ? renderStats(usage) : '',
+    heroStats: usage ? renderStats(usage, keepWarm) : '',
     strip,
     toolCount,
     toolLabel: toolLabelText(toolCount),
@@ -2617,7 +2858,7 @@ function buildPage(session: SessionInfo, o: HtmlOptions, parts: PageParts): stri
 <link rel="stylesheet" href="${o.css}">
 <title>${escapeHtml(title)}</title>
 </head>
-<body class="line-${o.lineWidth ?? 'full'}${sub ? ' subagent-run' : ''}" data-session="${escapeHtml((session.key || session.id || '') + (sub ? `#${sub.agentId}` : ''))}"${o.highlight?.length ? ` data-highlight="${escapeHtml(JSON.stringify(o.highlight))}"` : ''}>
+<body class="line-${o.lineWidth ?? 'full'}${sub ? ' subagent-run' : ''}" data-session="${escapeHtml((session.key || session.id || '') + (sub ? `#${sub.agentId}` : ''))}"${o.highlight?.length ? ` data-highlight="${escapeHtml(JSON.stringify(o.highlight))}"` : ''}${o.keepWarm?.view && !sub ? ` data-keep-warm-view="${escapeHtml(JSON.stringify(o.keepWarm.view))}"` : ''}>
 <script nonce="${nonce}">document.body.style.zoom = '${zoom}'; document.body.style.setProperty('--zoom', '${zoom}');</script>
 <nav class="topbar">
   <div class="topbar-title">${mark}<span>${escapeHtml(title)}</span></div>

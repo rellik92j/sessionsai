@@ -288,6 +288,13 @@ export interface KeptWarm {
   lastSkip?: { at: number; why: string };
   stopped?: { reason: StopReason; message: string; at: number };
   nextTurn?: NextTurnReport;
+  /**
+   * Running, but waiting on another window's live claim near the expiry rather than refreshing the cache itself
+   * (waitOnClaim). The expiry above has not moved for it, so once it passes the cache is cold, whatever `active` says.
+   */
+  waitingOnClaim?: boolean;
+  /** Running, but only watching for another window's refresh after this window's own failed with no time to retry. */
+  watchingAfterFailure?: boolean;
 }
 
 interface Entry extends KeptWarm {
@@ -347,6 +354,8 @@ const STOP_MESSAGES: Record<Exclude<StopReason, 'failed' | 'model' | 'expired'>,
  */
 export class KeepWarm {
   private readonly entries = new Map<string, Entry>();
+  /** Stops a running ping when the window closes (dispose). */
+  private readonly aborter = new AbortController();
 
   constructor(private readonly deps: KeepWarmDeps) {}
 
@@ -401,13 +410,25 @@ export class KeepWarm {
     }
   }
 
-  /** The window is closing: stop everything, and take back any claim another window would wait on. */
+  /**
+   * The window is closing: stop everything, take back any claim another window would wait on, and stop a ping that is
+   * running, so its process and its timeout do not outlive the extension host.
+   */
   dispose(): void {
     for (const e of this.entries.values()) {
       if (e.active) {
         this.halt(e, 'window');
       }
     }
+    this.aborter.abort();
+  }
+
+  /**
+   * Drops the shared records and stop notes that have nothing left in them, as start() does. A window's id is new on
+   * every launch, so this also drops, on activation, the notes of windows long since closed.
+   */
+  prune(): void {
+    this.pruneShared('', this.deps.now());
   }
 
   /** The session's keep-warm, running or stopped (with its reason), if it was ever started in this window. */
@@ -453,6 +474,8 @@ export class KeepWarm {
       lastSkip: e.lastSkip,
       stopped: e.stopped,
       nextTurn: e.nextTurn,
+      waitingOnClaim: e.active && e.waitingOnClaim ? true : undefined,
+      watchingAfterFailure: e.active && e.failedWatch ? true : undefined,
     };
   }
 
@@ -818,6 +841,7 @@ export class KeepWarm {
       log: this.deps.log,
       text: pingText(n, now),
       timeoutMs: PING_TIMEOUT_MS,
+      signal: this.aborter.signal,
       checkInit: (init) => {
         record.model = init.model;
         record.permissionMode = init.permissionMode;

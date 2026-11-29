@@ -9,7 +9,7 @@
 
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { assert, frameWith, logPath, openTranscript, resetWorkbench, scrolledWebviews, sidebar, transcript, waitFor } from '../harness.mjs';
+import { assert, events, frameWith, logPath, openTranscript, resetWorkbench, scrolledWebviews, sidebar, transcript, waitFor } from '../harness.mjs';
 
 // ---------- building logs ----------
 
@@ -64,7 +64,7 @@ class Log {
   }
 
   /** An assistant record. `content` is an array of parts; `out` is the request's output tokens, which set its cost. */
-  assistant(sec, content, { out = 100, parent, model = 'claude-opus-5-5' } = {}) {
+  assistant(sec, content, { out = 100, parent, model = 'claude-opus-5-5', usage } = {}) {
     const message = {
       id: `msg_e2e_${++this.msgs}`,
       type: 'message',
@@ -73,7 +73,7 @@ class Log {
       content,
       stop_reason: 'end_turn',
       stop_sequence: null,
-      usage: { input_tokens: 1000, output_tokens: out, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+      usage: usage ?? { input_tokens: 1000, output_tokens: out, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
     };
     return this.push({ ...this.base(sec, parent), type: 'assistant', message });
   }
@@ -349,6 +349,85 @@ async function palette(ctx, title) {
 
 /** The transcript frame of a session other than the scenario's own, by id. */
 const transcriptOf = (ctx, id, what) => frameWith(ctx.page, `body[data-session*="${id}"] #composer`, what);
+
+// ---------- keep-warm ----------
+
+const KEEP_WARM_PROMPT = 'E2E transcript keep-warm from the cache tile';
+const KEEP_WARM_MENUS_PROMPT = 'E2E transcript keep-warm from the timer and the chevron';
+const KEEP_WARM_TITLE = 'Keep Prompt Cache Warm';
+const KEEP_WARM_DURATIONS = ['Keep warm for 30 min', 'Keep warm for 1 hour', 'Keep warm for 4 hours', 'Keep warm until I stop'];
+
+/**
+ * A session whose last request was two minutes ago and wrote a 1-hour cache: warm for 58 more minutes, so keep-warm's
+ * first refresh would be 48 minutes away and no scenario here ever starts one. `tall` adds filler, so the page scrolls
+ * and the top bar shows the compact stats.
+ */
+const warmLog = (prompt, tall) => (log) => {
+  log.start = Date.now() - 2 * 60_000;
+  log.user(0, prompt);
+  log.text(1, tall ? filler() : 'Ready.', {
+    usage: { input_tokens: 10, output_tokens: 50, cache_read_input_tokens: 0, cache_creation_input_tokens: 120_000, cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 120_000 } },
+  });
+};
+
+const quickInput = (ctx) => ctx.page.locator('.quick-input-widget');
+
+/** Waits for the workbench picker whose title contains `title`. */
+async function atPicker(ctx, title) {
+  await waitFor(
+    `the picker "${title}"`,
+    async () => {
+      const w = quickInput(ctx);
+      return (await w.isVisible()) && ((await w.locator('.quick-input-title').first().innerText()) || '').includes(title) && (await w.locator('.quick-input-list').isVisible());
+    },
+    15_000,
+    200,
+  );
+}
+
+/** The open picker's rows: label and description. */
+const pickerRows = async (ctx) =>
+  ctx.page.locator('.quick-input-list .monaco-list-row').evaluateAll((rows) =>
+    rows.map((r) => ({
+      label: (r.querySelector('.label-name')?.textContent || '').replace(/\s+/g, ' ').trim(),
+      description: (r.querySelector('.label-description')?.textContent || '').replace(/\s+/g, ' ').trim(),
+    })),
+  );
+
+/** In the picker titled `title`, clicks the row whose label is exactly `label`. */
+async function pick(ctx, title, label) {
+  await atPicker(ctx, title);
+  const row = ctx.page
+    .locator('.quick-input-list .monaco-list-row')
+    .filter({ has: ctx.page.locator('.label-name', { hasText: new RegExp(`^\\s*${label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`) }) })
+    .first();
+  await row.waitFor({ state: 'visible', timeout: 10_000 });
+  await row.click();
+  await waitFor('the picker to close', async () => !(await quickInput(ctx).isVisible()), 10_000);
+}
+
+/** The tile's value, sub line and note, the top-bar timer, and whether the tile offers the menu and shows Stop. */
+const cacheView = async (ctx) =>
+  (await page(ctx)).evaluate(() => {
+    const tile = document.querySelector('.stat.cache');
+    const t = (sel, root = tile) => (root?.querySelector(sel)?.textContent || '').replace(/\s+/g, ' ').trim();
+    const note = tile?.querySelector('[data-keep-warm-note]');
+    return {
+      value: t('[data-cache-value]'),
+      sub: t('.stat-sub'),
+      note: note && !note.hidden ? t('[data-keep-warm-note]') : '',
+      offer: !!tile?.matches('.keep-warm-offer[data-cmd="keepWarmMenu"][role="button"]'),
+      stop: !!tile && !tile.querySelector('[data-cmd="keepWarmStop"]').hidden,
+      timer: t('[data-cache-short]', document.querySelector('.topbar-stats')),
+      timerOffer: !!document.querySelector('.topbar-stats .cache.keep-warm-offer[data-cmd="keepWarmMenu"]'),
+    };
+  });
+
+/** No ping process started for the session: the stand-in recorded nothing for it. */
+function assertNoPing(ctx) {
+  const started = events(ctx.s, ctx.id).filter((e) => e.event === 'start');
+  assert(!started.length, `a claude process started for the session: ${JSON.stringify(started)}`);
+}
 
 // ---------- scenarios ----------
 
@@ -816,6 +895,74 @@ export default {
         } finally {
           await putZoomBack(ctx);
         }
+      },
+    },
+    {
+      name: 'transcript-keep-warm-tile',
+      prompt: KEEP_WARM_PROMPT,
+      log: (info) => logOf(info, warmLog(KEEP_WARM_PROMPT, false)),
+      async run(ctx) {
+        await openTranscript(ctx);
+        await waitFor('the cache tile to offer keep-warm', async () => (await cacheView(ctx)).offer);
+        let v = await cacheView(ctx);
+        assert(/^\d+m left$/.test(v.value) && !v.stop && !v.note, `the tile before: ${JSON.stringify(v)}`);
+        // The tile's click opens the menu: the four durations, each with what it costs.
+        await (await page(ctx)).click('.stat.cache');
+        await atPicker(ctx, KEEP_WARM_TITLE);
+        const rows = await pickerRows(ctx);
+        assert(JSON.stringify(rows.map((r) => r.label)) === JSON.stringify(KEEP_WARM_DURATIONS), `the menu: ${JSON.stringify(rows)}`);
+        assert(rows[0].description === 'no refresh needed in that time', `30 min: ${rows[0].description}`);
+        assert(/^about \d+ refresh(es)?, \$\d/.test(rows[1].description), `1 hour: ${rows[1].description}`);
+        assert(/a refresh, every 50 min, up to the \$1\.00 cap$/.test(rows[3].description), `until stopped: ${rows[3].description}`);
+        await pick(ctx, KEEP_WARM_TITLE, 'Keep warm for 1 hour');
+        // Kept warm: until when, the spend this run, the countdown, and Stop.
+        await waitFor('the tile to say it is kept warm', async () => /^Kept warm until \d/.test((await cacheView(ctx)).value));
+        v = await cacheView(ctx);
+        assert(/^\d+m left · \$0\.00 of \$1\.00 this run · 1-hour cache$/.test(v.sub), `the tile's sub line: ${v.sub}`);
+        assert(v.stop, 'the tile has Stop');
+        assert(/^kept warm · \d+m left$/.test(v.timer), `the top-bar timer: ${v.timer}`);
+        // Stop: the tile is the countdown again, and says keep-warm stopped.
+        await (await page(ctx)).click('.stat.cache [data-cmd="keepWarmStop"]');
+        await waitFor('the tile to say keep-warm stopped', async () => (await cacheView(ctx)).note === 'Stopped keeping the cache warm.');
+        v = await cacheView(ctx);
+        assert(/^\d+m left$/.test(v.value) && !v.stop && v.offer, `the tile after Stop: ${JSON.stringify(v)}`);
+        assert(!(await quickInput(ctx).isVisible()), 'Stop opened no menu');
+        assertNoPing(ctx);
+      },
+    },
+    {
+      name: 'transcript-keep-warm-timer-and-chevron',
+      prompt: KEEP_WARM_MENUS_PROMPT,
+      log: (info) => logOf(info, warmLog(KEEP_WARM_MENUS_PROMPT, true)),
+      async run(ctx) {
+        await openTranscript(ctx);
+        // Scrolled down, the top bar has the compact stats; its cache timer opens the menu, and does not scroll to the top.
+        await (await page(ctx)).evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+        await waitFor('the stats to move into the top bar', async () => (await page(ctx)).evaluate(() => document.body.classList.contains('hero-hidden')));
+        await waitFor('the timer to offer keep-warm', async () => (await cacheView(ctx)).timerOffer);
+        await (await page(ctx)).click('.topbar-stats .cache');
+        await atPicker(ctx, KEEP_WARM_TITLE);
+        assert(JSON.stringify((await pickerRows(ctx)).map((r) => r.label)) === JSON.stringify(KEEP_WARM_DURATIONS), 'the timer opens the same menu');
+        await ctx.page.keyboard.press('Escape');
+        await waitFor('the picker to close', async () => !(await quickInput(ctx).isVisible()), 10_000);
+        assert((await (await page(ctx)).evaluate(() => window.scrollY)) > 100, 'the timer did not scroll the page to the top');
+        assert(!(await cacheView(ctx)).stop, 'Escape started nothing');
+        // The top bar's ⌄ ends with a keep-warm entry, which opens the same menu.
+        await (await page(ctx)).click('.topbar [data-cmd="continueInNewSessionWithModel"]');
+        await atPicker(ctx, 'Continue in New Session: tool');
+        const tools = await pickerRows(ctx);
+        assert(tools.at(-1)?.label === 'Keep prompt cache warm…', `the ⌄ menu: ${JSON.stringify(tools)}`);
+        await pick(ctx, 'Continue in New Session: tool', 'Keep prompt cache warm…');
+        await pick(ctx, KEEP_WARM_TITLE, 'Keep warm until I stop');
+        await waitFor('the timer to say it is kept warm', async () => /^kept warm · \d+m left$/.test((await cacheView(ctx)).timer));
+        assert((await cacheView(ctx)).value === 'Kept warm until you stop', `the tile: ${(await cacheView(ctx)).value}`);
+        // The menu again, from the timer: Stop comes first.
+        await (await page(ctx)).click('.topbar-stats .cache');
+        await atPicker(ctx, KEEP_WARM_TITLE);
+        assert((await pickerRows(ctx))[0]?.label === 'Stop keeping warm', `the menu while kept warm: ${JSON.stringify(await pickerRows(ctx))}`);
+        await pick(ctx, KEEP_WARM_TITLE, 'Stop keeping warm');
+        await waitFor('the timer to stop saying kept warm', async () => /^cache \d+m left$/.test((await cacheView(ctx)).timer));
+        assertNoPing(ctx);
       },
     },
   ],

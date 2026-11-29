@@ -480,6 +480,12 @@
           "default": "ask",
           "markdownDescription": "The permission mode a **Chat here** chat with a Claude Code session starts in, shown in the picker above the message box. Changing the mode in the picker during a chat does not change this setting. A change here applies to chats started afterwards; an open chat keeps its mode. Claude Code's own `permissions.defaultMode` is not used by Chat here. If Claude Code does not take the mode (for example Auto where it is not available), the chat says so and the picker shows the mode Claude Code runs in."
         },
+        "claudeSessions.keepWarm.spendCapUsd": {
+          "type": "number",
+          "default": 1,
+          "minimum": 0.01,
+          "markdownDescription": "The most one run of **Keep prompt cache warm** may spend on refreshes for a session, in US dollars at Claude API prices. Keep-warm stops, and says so in the transcript, before a refresh would go past it. Each start is a new run that counts from $0, and each VS Code window counts its own refreshes."
+        },
         "claudeSessions.showThinking": {
           "type": "boolean",
           "default": false,

@@ -659,31 +659,121 @@
     return hr < 48 ? `${hr}h` : `${Math.round(hr / 24)}d`;
   }
 
+  // The session's keep-warm, as the extension last sent it (keepWarmView in src/keepWarmView.ts); null when it was
+  // never started here.
+  let keepWarm = null;
+  try {
+    keepWarm = JSON.parse(document.body.dataset.keepWarmView || 'null');
+  } catch {
+    // Malformed attribute: shown as not kept warm until the extension sends it again.
+  }
+  window.addEventListener('message', (e) => {
+    if (e.data?.type === 'keepWarm') {
+      keepWarm = e.data.view || null;
+      updateCache();
+    }
+  });
+
+  const clockTime = (at) => new Date(at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+
+  /**
+   * The tile and the timer open the keep-warm menu while it can start (more than `data-keep-warm` ms left) or while
+   * the session is kept warm; otherwise they are plain figures again.
+   */
+  function offerKeepWarm(el, on) {
+    if (!el.hasAttribute('data-keep-warm')) return;
+    if (el.dataset.baseTitle === undefined) el.dataset.baseTitle = el.title;
+    el.classList.toggle('keep-warm-offer', on);
+    if (on) {
+      el.dataset.cmd = 'keepWarmMenu';
+      const tile = el.classList.contains('stat');
+      el.title = tile ? `${el.dataset.baseTitle} Click to keep it warm, or to stop.` : `${el.dataset.baseTitle}: click to keep it warm, or to stop`;
+      if (tile) {
+        el.setAttribute('role', 'button');
+        el.tabIndex = 0;
+      }
+    } else {
+      delete el.dataset.cmd;
+      el.title = el.dataset.baseTitle;
+      el.removeAttribute('role');
+      el.removeAttribute('tabindex');
+    }
+  }
+
   /**
    * The prompt cache tile and its top-bar twin count down while the cache is warm, then say how long ago it expired.
-   * Looked up each time, since a live update replaces both.
+   * While the session is kept warm they count down from the last refresh, and the tile says until when and what it has
+   * cost. Once the expiry has passed they say it expired, whatever keep-warm is still waiting on. Looked up each time,
+   * since a live update replaces both.
    */
   function updateCache() {
     const cacheTile = document.querySelector('.stat.cache');
     const cacheShort = document.querySelector('.topbar-stats .cache');
     const el = cacheTile || cacheShort;
     if (!el) return;
-    const left = Number(el.dataset.expires) - Date.now();
+    const kw = keepWarm;
+    // A refresh moves the expiry past what the log alone says.
+    const expires = Math.max(Number(el.dataset.expires) || 0, (kw && kw.expiresAt) || 0);
+    const left = expires - Date.now();
     const warm = left > 0;
+    const kept = !!kw?.active && warm;
+    const status = kept ? kw.state : undefined;
+    const lead = Number(el.dataset.keepWarm) || 0;
+    for (const t of [cacheTile, cacheShort]) if (t) offerKeepWarm(t, !!kw?.active || left > lead);
     if (cacheTile) {
       cacheTile.classList.toggle('warm', warm);
-      cacheTile.querySelector('[data-cache-value]').textContent = warm ? `${duration(left)} left` : 'Expired';
-      // As the terminal's status line has it: how long since the last request, beside the time left.
-      const since = Date.now() - Number(cacheTile.dataset.last);
-      const last = Number.isFinite(since) && since >= 0 ? ` · last request ${since < 60_000 ? 'just now' : `${duration(since)} ago`}` : '';
-      cacheTile.querySelector('[data-cache-sub]').textContent = warm ? `Warm${last}` : `${duration(-left)} ago`;
+      cacheTile.classList.toggle('kept', kept);
+      const value = cacheTile.querySelector('[data-cache-value]');
+      const sub = cacheTile.querySelector('[data-cache-sub]');
+      if (status === 'waiting') {
+        value.textContent = 'Waiting on another window…';
+        sub.textContent = `${duration(left)} left · ${kw.spent}`;
+      } else if (status === 'watching') {
+        value.textContent = 'Refresh failed, watching for another window…';
+        sub.textContent = `${duration(left)} left · ${kw.spent}`;
+      } else if (kept) {
+        value.textContent = `Kept warm until ${kw.until ? clockTime(kw.until) : 'you stop'}`;
+        sub.textContent = `${duration(left)} left · ${kw.spent}`;
+      } else {
+        value.textContent = warm ? `${duration(left)} left` : 'Expired';
+        // As the terminal's status line has it: how long since the last request, beside the time left.
+        const since = Date.now() - Number(cacheTile.dataset.last);
+        const last = Number.isFinite(since) && since >= 0 ? ` · last request ${since < 60_000 ? 'just now' : `${duration(since)} ago`}` : '';
+        sub.textContent = warm ? `Warm${last}` : `${duration(-left)} ago`;
+      }
+      const stop = cacheTile.querySelector('[data-cmd="keepWarmStop"]');
+      if (stop) stop.hidden = !kw?.active;
+      const note = cacheTile.querySelector('[data-keep-warm-note]');
+      if (note) {
+        note.hidden = !kw?.note;
+        note.textContent = kw?.note ? kw.note.text : '';
+        note.className = `keep-warm-note${kw?.note ? ` ${kw.note.tone}` : ''}`;
+      }
     }
     if (cacheShort) {
       cacheShort.classList.toggle('warm', warm);
-      cacheShort.querySelector('[data-cache-short]').textContent = warm ? `cache ${duration(left)} left` : 'cache expired';
+      cacheShort.classList.toggle('kept', kept);
+      cacheShort.querySelector('[data-cache-short]').textContent =
+        status === 'waiting'
+          ? 'cache waiting on another window'
+          : status === 'watching'
+            ? 'cache refresh failed, watching'
+            : kept
+              ? `kept warm · ${duration(left)} left`
+              : warm
+                ? `cache ${duration(left)} left`
+                : 'cache expired';
     }
   }
   updateCache();
+
+  // The tile is a button while it offers keep-warm: Enter and Space open the menu too.
+  document.addEventListener('keydown', (e) => {
+    if ((e.key === 'Enter' || e.key === ' ') && e.target instanceof Element && e.target.matches('.stat.cache[data-cmd]')) {
+      e.preventDefault();
+      e.target.click();
+    }
+  });
 
   // ---------- plan usage limits ----------
 
@@ -823,7 +913,11 @@
     sizes.observe(bar);
     afterZoom.push(placeStats);
     placeStats();
-    document.getElementById('to-top').addEventListener('click', () => window.scrollTo({ top: 0, behavior: 'smooth' }));
+    document.getElementById('to-top').addEventListener('click', (e) => {
+      // The cache timer in it opens the keep-warm menu instead (the page's click listener sends that).
+      if (e.target instanceof Element && e.target.closest('[data-cmd]')) return;
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    });
   }
 
   // ---------- search highlights (when opened from a search) ----------

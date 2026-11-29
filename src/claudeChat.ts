@@ -1788,6 +1788,11 @@ export const ONE_SHOT_ARGS: readonly string[] = ['--no-session-persistence', '--
  */
 export const RECENT_WRITE_MS = 10_000;
 
+/** Why a one-shot run stopped when its `signal` was aborted. */
+export const ONE_SHOT_ABORTED = 'Stopped: the window is closing.';
+/** How long an aborted one-shot run's process gets to exit after its stdin closes before it is killed. */
+export const ONE_SHOT_ABORT_GRACE_MS = 1500;
+
 /** What a one-shot run answers a permission request with, should one still come. */
 export const ONE_SHOT_DENY_MESSAGE = 'Not approved: this run takes no tool calls. Reply in text only.';
 
@@ -1804,6 +1809,8 @@ export interface OneShotOptions {
   checkInit?: (init: { permissionMode?: string; model?: string }) => string | undefined;
   /** Stops the run when no `result` has come by then. */
   timeoutMs?: number;
+  /** Stops the run when aborted (the window is closing); it resolves as failed once its process has exited. */
+  signal?: AbortSignal;
 }
 
 /** How a one-shot run went. Its process has exited by the time this is known. */
@@ -1828,6 +1835,9 @@ export function runOneShot(o: OneShotOptions): Promise<OneShotResult> {
   if (!o.text.trim()) {
     return Promise.resolve({ ok: false, error: 'Nothing to send.' });
   }
+  if (o.signal?.aborted) {
+    return Promise.resolve({ ok: false, error: ONE_SHOT_ABORTED });
+  }
   return new Promise<OneShotResult>((resolve) => {
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -1836,13 +1846,16 @@ export function runOneShot(o: OneShotOptions): Promise<OneShotResult> {
       const notes = chat.live.pieces.filter((p): p is Extract<LivePiece, { kind: 'notice' }> => p.kind === 'notice' && p.tone === 'error');
       return notes[notes.length - 1]?.text;
     };
-    const finish = (r: OneShotResult, stop = false): void => {
+    // The window is closing: the process gets as long to exit as the chats get then, not a stopped run's 3 s.
+    const onAbort = (): void => finish({ ok: false, error: ONE_SHOT_ABORTED, model }, true, ONE_SHOT_ABORT_GRACE_MS);
+    const finish = (r: OneShotResult, stop = false, graceMs?: number): void => {
       if (settled) {
         return;
       }
       settled = true;
       clearTimeout(timer);
-      void (stop ? chat.stopNow() : chat.end()).then(() => resolve(r));
+      o.signal?.removeEventListener('abort', onAbort);
+      void (stop ? chat.stopNow(graceMs) : chat.end()).then(() => resolve(r));
     };
     const chat: ClaudeChat = new ClaudeChat({
       sessionId: o.sessionId,
@@ -1874,6 +1887,7 @@ export function runOneShot(o: OneShotOptions): Promise<OneShotResult> {
       const ms = o.timeoutMs;
       timer = setTimeout(() => finish({ ok: false, error: `No reply within ${Math.round(ms / 1000)}s.`, model }, true), ms);
     }
+    o.signal?.addEventListener('abort', onAbort);
     chat.send(o.text);
   });
 }
