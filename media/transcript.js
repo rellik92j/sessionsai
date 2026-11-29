@@ -657,8 +657,12 @@
   const LIMITS_STALE_MS = 30 * 60_000;
   const STRIP_LABELS = { five_hour: '5h', seven_day: 'wk' };
   const escText = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
-  // As the terminal's status line colours it: green under 50%, yellow under 80%, red from there.
-  const limitLevel = (pct) => (pct >= 80 ? 'high' : pct >= 50 ? 'mid' : 'ok');
+  // As the terminal's status line colours it: green under 50%, yellow under 80%, red from there. Chosen from the
+  // rounded % the label shows, so 49.6 reads "50%" in yellow, not green.
+  const limitLevel = (pct) => {
+    const shown = Math.round(pct);
+    return shown >= 80 ? 'high' : shown >= 50 ? 'mid' : 'ok';
+  };
 
   /** "resets 3:20 PM" today, "resets Mon 6:00 PM" within the week, "resets Dec 4" after that. */
   function resetText(at) {

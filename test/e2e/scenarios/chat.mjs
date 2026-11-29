@@ -757,6 +757,24 @@ const SCENARIOS = [
       assert(s.five.level === 'high', `at 86% the 5-hour window is "${s.five.level}", not red`);
       await waitFor('the top bar to follow', async () => (await shown(ctx)).strip?.text === '5h 86%', 5_000);
       assert(/\bhigh\b/.test((await shown(ctx)).strip.level), 'the top bar item is not red at 86%');
+      // The colour follows the rounded % the label shows: 49.6 reads "50%" in yellow, 79.6 reads "80%" in red.
+      // The figures are posted to the page as the extension posts them, again on each poll in case a late
+      // get_usage reply from the turn above lands in between.
+      const edge = async (usedPct) => {
+        const page = await transcript(ctx);
+        const resetsAt = Date.now() + 3 * 3600_000;
+        await page.evaluate(
+          ({ usedPct, resetsAt }) => window.postMessage({ type: 'limits', limits: { at: Date.now(), windows: [{ id: 'five_hour', label: '5-hour', usedPct, resetsAt }] } }, '*'),
+          { usedPct, resetsAt },
+        );
+        return shown(ctx);
+      };
+      for (const [usedPct, text, level] of [[49.6, '50%', 'mid'], [79.6, '80%', 'high']]) {
+        await waitFor(`${usedPct} to show as ${text}`, async () => (await edge(usedPct)).five?.pct === text, 5_000);
+        s = await shown(ctx);
+        assert(s.five.level === level, `at ${usedPct} the label reads ${text} but the colour is "${s.five.level}", not "${level}"`);
+        assert(new RegExp(`\\b${level}\\b`).test(s.strip?.level ?? ''), `at ${usedPct} the top bar item is "${s.strip?.level}", not "${level}"`);
+      }
     },
   },
   {
