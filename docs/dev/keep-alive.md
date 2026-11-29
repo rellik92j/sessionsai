@@ -246,8 +246,10 @@ then grew by 11 lines with the real turn.
   request now counts on the day it was sent rather than the day its first block landed, so one sent just before
   midnight whose reply finished after it moves to the previous day. Subagent requests are still dated by their first
   block.
-- **A failed ping** (non-zero exit, `is_error` result, model mismatch at `init`) is retried once after 30 seconds if
-  the cache still has time left. If the expiry passes, keep-warm stops and says why.
+- **A failed ping** (non-zero exit, `is_error` result) is retried once after 30 seconds if the cache still has time
+  left. A model mismatch at `init` is not retried: keep-warm stops and says why. If the retry fails too, or there is
+  no time for one, keep-warm watches for another window's refresh before it stops as failed (see Two VS Code windows
+  below).
 - **Sleep.** Timers do not run while the machine sleeps. On the first tick after waking, if the expiry has already
   passed, stop and tell the user ("the cache expired while the computer was asleep") instead of pinging: a ping
   then pays the full cache write, which is exactly the cost keep-warm exists to avoid, and the user may not come back.
@@ -294,14 +296,18 @@ then grew by 11 lines with the real turn.
   `keepWarm.released.<session id>.<window id>`, and every window ignores that window's claims from before then.
   These keys are dropped once every claim they could void has gone stale.
 
-  A window whose own first ping fails with no time left to retry it (on the 5-minute TTL, a ping that takes 25
-  seconds or more) does not stop at once, because another window may still be keeping the session warm, and this
-  window could take over if that one later closes (SA-96). It looks at the record every 2 seconds until its last
+  A window whose own ping fails, where that failure would otherwise stop it, does not stop at once, because another
+  window may still be keeping the session warm, and this window could take over if that one later closes. That is
+  a failed retry (the second failure in a row, SA-97), or a first failure with no time left to retry it (on the
+  5-minute TTL, a ping that takes 25 seconds or more, SA-96). It looks at the record every 2 seconds until its last
   moment to start a refresh. If another window's ping (or a real turn) moves the expiry on in that time, it carries
-  on, counting that ping as its own, and takes the next refresh as usual. If not, it stops as failed, with the same
-  message as before, even if the computer slept during the watch. If another window's claim is still live at that moment, it waits on that claim as above, and
-  stops as failed if the claim goes with no ping. The watch starts no pings of its own. A second failure in a row
-  (the retry's) still stops at once.
+  on, counting that ping as its own, and takes the next refresh as usual, with a retry available again. If not, it
+  stops as failed, with the same message as before ("the refresh failed twice" after a failed retry), even if the
+  computer slept during the watch. If another window's claim is still live at that moment, it waits on that claim as
+  above, and stops as failed if the claim goes with no ping. The watch starts no pings of its own. On the 1-hour
+  TTL a failed retry at the usual time leaves a watch of about 8 minutes, so a lone window now reports the failure
+  that much later than before. A model mismatch at `init` still stops at once: another window's ping would not make
+  this window's next one run on the right model.
 
 ## 7. Conflicts with other writers
 
