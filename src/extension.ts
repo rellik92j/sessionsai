@@ -140,6 +140,9 @@ export function activate(context: vscode.ExtensionContext): void {
       load: () => context.globalState?.get(USAGE_LIMITS_KEY),
       save: (limits) => void context.globalState?.update(USAGE_LIMITS_KEY, limits),
     },
+    // Keep-warm's pings and claims, shared with the other windows.
+    shared: context.globalState,
+    windowId: vscode.env.sessionId,
   });
   disposeChats = () => transcripts.dispose();
   const overview = new OverviewPanel(context.extensionUri, model);
@@ -849,12 +852,17 @@ export function activate(context: vscode.ExtensionContext): void {
       return !!s && typeof text === 'string' && sendMessage(s, text, target as ContinueTarget, mode === 'same' ? 'same' : 'handoff', pickModel === true);
     }),
     vscode.commands.registerCommand('claudeSessions.continueInNewSession', withSession((s) => continueInNewSession(s))),
-    vscode.commands.registerCommand(
-      'claudeSessions.continueInNewSessionWithModel',
+    // From a transcript's ⌄ (`from` is 'transcript'), the picker also offers keep-warm, for a Claude Code session whose
+    // cache can still be kept warm.
+    vscode.commands.registerCommand('claudeSessions.continueInNewSessionWithModel', (arg: unknown, from?: unknown) =>
       withSession(async (s) => {
-        const choice = await pickContinuation(s);
+        const choice = await pickContinuation(s, from === 'transcript' && transcripts.canKeepWarm(s));
+        if (choice === 'keepWarm') {
+          await transcripts.keepWarmMenu(s);
+          return false;
+        }
         return !!choice && continueInNewSession(s, choice.overrides, choice.target);
-      }),
+      })(arg),
     ),
     vscode.commands.registerCommand('claudeSessions.newClaudeSession', () => newClaudeSession()),
     vscode.commands.registerCommand('claudeSessions.openInClaudeCode', withClaudeSession('Open in Claude Code Chat', openInClaudeCode)),
@@ -928,9 +936,10 @@ const IN_INPUT_BOX = 'with the handoff in the input box, to send when you are re
  * Asks which tool the new session runs in, then (for a CLI) its model and effort, and for the Claude Code CLI its agent.
  * Undefined when any step is cancelled.
  * The chats have their own model pickers, so they take no overrides. The Claude Code chat is offered, next to its CLI,
- * when the Claude Code extension is installed.
+ * when the Claude Code extension is installed. With `keepWarm`, a last entry opens the keep-warm menu instead, and
+ * 'keepWarm' says it was picked.
  */
-async function pickContinuation(session: SessionInfo): Promise<{ target: ContinueTarget; overrides: Overrides } | undefined> {
+async function pickContinuation(session: SessionInfo, keepWarm = false): Promise<{ target: ContinueTarget; overrides: Overrides } | 'keepWarm' | undefined> {
   const title = 'Continue in New Session';
   const own = sourceOf(session);
   const claudeChat = !!vscode.extensions.getExtension(CLAUDE_CODE_EXTENSION);
@@ -956,7 +965,15 @@ async function pickContinuation(session: SessionInfo): Promise<{ target: Continu
   });
   // How many steps follow depends on the tool (none for the chats, two for Copilot CLI, three for Claude Code CLI), so
   // this one has no count; the steps after it count from 1 once the tool is known.
-  const tool = await vscode.window.showQuickPick(tools, { title: `${title}: tool`, placeHolder: 'Where the new session runs' });
+  const keepWarmPick: ValuePick<ContinueTarget> = {
+    label: '$(watch) Keep prompt cache warm…',
+    description: 'keep this session warm instead, to resume it later',
+  };
+  const picks = keepWarm ? [...tools, keepWarmPick] : tools;
+  const tool = await vscode.window.showQuickPick(picks, { title: `${title}: tool`, placeHolder: 'Where the new session runs' });
+  if (tool === keepWarmPick) {
+    return 'keepWarm';
+  }
   if (!tool?.value) {
     return undefined;
   }

@@ -2,8 +2,8 @@
 
 Proposal for SA-29: let the user keep a Claude Code session's prompt cache from expiring for a set time, so that
 resuming it later reads the conversation from the cache instead of writing all of it again. The scheduler is built
-(`src/keepWarm.ts`, SA-35), but nothing in the extension starts it yet; the rest of the build is split into the
-follow-up items listed in section 9.
+(`src/keepWarm.ts`, SA-35), and the transcript's cache tile, top-bar timer and ⌄ menu start it (SA-36); the rest of
+the build is in the follow-up items listed in section 9.
 
 **Tested against:** Claude Code `2.1.332`, the native `claude.exe` on Windows 11, Node 24, on 2026-11-25. Every run
 used throwaway sessions in a scratch folder, the `haiku` model (`claude-haiku-5-5`), and `--setting-sources project`.
@@ -416,13 +416,27 @@ read and write, `init` model and `init.permissionMode` are kept and logged: the 
 recorded yet; SA-72's README asks for it. `get()` gives the effective expiry (`max(last request, last ping) + TTL`) for the timers,
 `estimateKeepWarm()` the per-ping and cold-resume costs, and `observe()` reports whether the next real turn read its
 context from the cache. It refuses to start on a cache that has already expired. The spend cap is a start option
-(default $1.00); the `claudeSessions.keepWarm.spendCapUsd` setting that feeds it comes with the UI (SA-36).
+(default $1.00), fed by the `claudeSessions.keepWarm.spendCapUsd` setting.
+
+**In the extension (SA-36).** `TranscriptPanels` (`src/transcriptPanel.ts`) holds the window's one `KeepWarm`. Its
+`state()` is the model's parsed session (`sessionCacheState`), the log's mtime, and a `busy` reason when the tab's chat
+is replying, this window's terminal for the session is open, or another Claude Code process is busy on it. `shared`
+is `globalState` and the window id is `vscode.env.sessionId`, which is new on every launch, so `KeepWarm.prune()` runs
+on activation and drops the stop notes (`keepWarm.released.*`) of windows long since closed, which `start()` alone
+would leave until the next start. On window close, `KeepWarm.dispose()` stops every session, aborts a running ping
+through `runOneShot`'s `signal` (its process gets the 1.5 s the chats get, then is killed), and `deactivate` waits for
+the `globalState` writes that makes and for the ping's process to exit (at most 3 s), so the stop note lands before
+the host goes. What the page shows comes from `keepWarmView()` (`src/keepWarmView.ts`): a run that is waiting on
+another window's claim (`waitingOnClaim`) or watching after its own failed refresh (`watchingAfterFailure`) says so,
+and from the expiry on it shows as expired even while the window is still active, so a session is never shown as warm
+past its expiry. The spend cap is per run: each start counts from $0, a new duration from the menu is a new run, and
+each window counts its own pings. The UI says it as "$0.08 of $1.00 this run".
 
 **Entry points.**
 
 | Where | What |
 |---|---|
-| Transcript: the "Prompt cache" tile and the top-bar cache timer | Click opens a menu: **Keep warm for 30 min / 1 hour / 4 hours / until I stop**, each with its estimate ("about 5 refreshes, $0.20; a cold resume would cost $1.56"). While kept warm, the tile reads "Kept warm until 14:30, $0.08 so far" with a Stop button, and the timer counts down from the last ping. |
+| Transcript: the "Prompt cache" tile and the top-bar cache timer | Click opens a menu: **Keep warm for 30 min / 1 hour / 4 hours / until I stop**, each with its estimate ("about 5 refreshes, $0.20; a cold resume would cost $1.56"). While kept warm, the tile reads "Kept warm until 14:30" over "52m left · $0.08 of $1.00 this run", with a Stop button, and the timer counts down from the last ping. |
 | Transcript: the ⌄ menu next to "Continue in new session" | A **Keep prompt cache warm…** entry, for users who look for actions there rather than on the tile. |
 | Sidebar right-click on a Claude Code session | **Keep Prompt Cache Warm…** (`sessionSource == 'claude'`), and **Stop Keeping Warm** when it is kept warm (a new `sessionKeptWarm` context key). The row's cache tag shows that it is kept warm. |
 | Command palette | **SessionsAI: Keep Session's Prompt Cache Warm…** (picks a recent Claude Code session) and **SessionsAI: Stop Keeping Sessions Warm**. |
@@ -452,7 +466,7 @@ The entry points above should be hidden for those sources.
 3. **SA-35**: the scheduler: pings, wall-clock schedule, skip on another writer, retry, sleep, spend cap, cross-window
    coordination, effective expiry and cost estimates, all unit-tested with a fake clock.
 4. **SA-72**: the timed check by hand that repeated pings keep a terminal's entry alive past two hours (section 8).
-5. **SA-36**: the transcript's tile, timer and ⌄ menu entry, and the spend-cap setting.
+5. **SA-36** (built): the transcript's tile, timer and ⌄ menu entry, and the spend-cap setting.
 6. **SA-71**: the sidebar, command palette and status bar, and the default-duration setting.
 
 ## 10. Trial spend

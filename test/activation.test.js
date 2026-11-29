@@ -531,7 +531,11 @@ async function activateWithSidebar(state) {
   try {
     delete require.cache[bundle];
     // A test that sets state.memento gets a globalState kept in it.
-    const globalState = state.memento && { get: (k) => state.memento[k], update: async (k, v) => (state.memento[k] = v) };
+    const globalState = state.memento && {
+      get: (k) => state.memento[k],
+      update: async (k, v) => (v === undefined ? delete state.memento[k] : (state.memento[k] = v)),
+      keys: () => Object.keys(state.memento),
+    };
     require(bundle).activate({ subscriptions: [], extensionUri: vscode.Uri.file(extDir), ...(globalState ? { globalState } : {}) });
   } finally {
     Module._load = originalLoad;
@@ -729,10 +733,13 @@ test('Copilot CLI and VS Code Chat sessions: source chips, filters, search, tran
     assert.match(html, /<strong>Copilot<\/strong>/);
     assert.match(html, /<span>Open in Chat<\/span>/);
     assert.match(html, /data-cmd="continueInNewSession" title="Start a new chat/);
+    // Keep-warm is for Claude Code sessions only (keep-alive doc section 9).
+    assert.doesNotMatch(html, /data-keep-warm/);
     await state.commands['claudeSessions.openTranscript']({ sessionKey: `copilot-cli:${shared}` });
     html = state.panels[0].webview.html;
     assert.match(html, /GitHub Copilot CLI/);
     assert.match(html, /Create Chat Session/);
+    assert.doesNotMatch(html, /data-keep-warm/);
     // "Chat here" is offered for a Copilot CLI session too, with Copilot's own modes, read only first.
     assert.match(html, /id="chat-live"/);
     assert.match(html, /id="chat-bar"/);
@@ -3332,5 +3339,141 @@ test('transcript zoom: a transcriptZoom edit made while a zoom step waits to be 
   } finally {
     fs.rmSync(projectsDir, { recursive: true, force: true });
     fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("keep-warm from the transcript: the cache tile's and timer's menu, start and stop, the ⌄ entry, the spend cap and window close", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-keep-warm-'));
+  const projectsDir = path.join(root, 'claude');
+  const repo = path.join(root, 'repo');
+  const WARM = 'a1a1a1a1-1111-4222-8333-944455556666';
+  const COLD = 'b2b2b2b2-1111-4222-8333-944455556666';
+  const session = (id, at) => {
+    const ts = new Date(at).toISOString();
+    writeSession(path.join(projectsDir, 'C--repo'), id, [
+      { type: 'user', message: { content: `Keep-warm test ${id.slice(0, 4)}` }, cwd: repo, uuid: `${id}-1`, timestamp: ts },
+      {
+        type: 'assistant',
+        message: {
+          id: `m-${id}`,
+          model: 'claude-opus-5-5',
+          content: [{ type: 'text', text: 'Done.' }],
+          usage: { input_tokens: 10, cache_creation_input_tokens: 120_000, cache_creation: { ephemeral_1h_input_tokens: 120_000 }, cache_read_input_tokens: 0, output_tokens: 50 },
+        },
+        cwd: repo,
+        uuid: `${id}-2`,
+        timestamp: ts,
+      },
+    ]);
+  };
+  try {
+    fs.mkdirSync(repo);
+    session(WARM, Date.now() - 2 * 60_000);
+    session(COLD, Date.now() - 3 * 3_600_000);
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none') },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+      // A stop note from a window closed long ago, and one from a window that stopped a moment ago (SA-95 review).
+      memento: { 'keepWarm.released.old-session.old-window': Date.now() - 3_600_000, 'keepWarm.released.s.recent-window': Date.now() - 1_000 },
+    };
+    const { vscode } = await activateWithSidebar(state);
+    assert.ok(!('keepWarm.released.old-session.old-window' in state.memento), 'a stale stop note is dropped on activation');
+    assert.ok('keepWarm.released.s.recent-window' in state.memento, 'a recent one is kept');
+    const warnings = [];
+    vscode.window.showWarningMessage = async (m) => (warnings.push(m), undefined);
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${WARM}` }, [], true);
+    const panel = state.panels[0];
+    // The tile and the top-bar timer offer it (transcript.js turns them into buttons while the cache is warm).
+    assert.match(panel.webview.html, /class="stat cache" data-expires="\d+" data-last="\d+" data-keep-warm="64000"/);
+    assert.match(panel.webview.html, /<span class="cache" data-expires="\d+" data-keep-warm="64000"/);
+    assert.match(panel.webview.html, /data-cmd="keepWarmStop"[^>]*hidden/);
+    assert.doesNotMatch(panel.webview.html, /data-keep-warm-view/, 'not started yet');
+    const views = () => state.panelPosts.filter((m) => m.type === 'keepWarm').map((m) => m.view);
+
+    // The tile's click: the four durations, each with its estimate, and the cap in the prompt.
+    let asked;
+    state.pick = (items, options) => ((asked = { items, options }), items.find((i) => i.label === 'Keep warm for 1 hour'));
+    await panel.onMessage({ command: 'keepWarmMenu' });
+    assert.deepEqual(
+      asked.items.map((i) => i.label),
+      ['Keep warm for 30 min', 'Keep warm for 1 hour', 'Keep warm for 4 hours', 'Keep warm until I stop'],
+    );
+    assert.equal(asked.options.title, 'Keep Prompt Cache Warm');
+    assert.match(asked.options.placeHolder, /Up to \$1\.00 a run/);
+    assert.match(asked.items[2].description, /^about \d+ refreshes, \$\d/);
+    assert.match(asked.items[1].detail, /^A cold resume would cost \$\d+\.\d+ to write the context again/);
+    let v = views().at(-1);
+    assert.equal(v.active, true);
+    assert.equal(v.state, 'warm');
+    assert.equal(v.spent, '$0.00 of $1.00 this run');
+    assert.ok(Math.abs(v.until - (Date.now() + 3_600_000)) < 10_000, 'kept warm for an hour');
+    assert.ok(v.expiresAt > Date.now(), 'the timer counts down to the expiry');
+    // A rebuilt page starts with it.
+    await panel.onMessage({ command: 'refresh' });
+    await waitFor(() => /data-keep-warm-view="[^"]*&quot;active&quot;:true/.test(panel.webview.html), 'the page to carry the view');
+
+    // The menu again: Stop comes first. The tile's Stop button stops it too.
+    state.pick = (items) => ((asked = { items }), items[0]);
+    await panel.onMessage({ command: 'keepWarmMenu' });
+    assert.equal(asked.items[0].label, '$(debug-stop) Stop keeping warm');
+    assert.match(asked.items[0].description, /^kept warm until .+, \$0\.00 of \$1\.00 this run$/);
+    v = views().at(-1);
+    assert.equal(v.active, false);
+    assert.deepEqual(v.note, { text: 'Stopped keeping the cache warm.', tone: 'info' });
+
+    // The ⌄ menu in the transcript ends with a keep-warm entry, which opens the same menu. The spend cap comes from the
+    // setting, and each start is a run of its own.
+    state.config['keepWarm.spendCapUsd'] = 0.5;
+    const picks = [];
+    state.pick = (items, options) => {
+      picks.push({ items, options });
+      return picks.length === 1 ? items.at(-1) : items.find((i) => i.label === 'Keep warm until I stop');
+    };
+    await panel.onMessage({ command: 'continueInNewSessionWithModel' });
+    assert.equal(picks[0].items.at(-1).label, '$(watch) Keep prompt cache warm…');
+    assert.equal(picks[1].options.title, 'Keep Prompt Cache Warm');
+    assert.match(picks[1].options.placeHolder, /Up to \$0\.50 a run/);
+    v = views().at(-1);
+    assert.equal(v.active, true);
+    assert.equal(v.until, undefined, 'until stopped');
+    assert.equal(v.spent, '$0.00 of $0.50 this run');
+    await panel.onMessage({ command: 'keepWarmStop' });
+    assert.equal(views().at(-1).active, false);
+    assert.deepEqual(state.terminals, [], 'nothing was continued');
+    // From the sidebar, the same command offers no keep-warm entry (the sidebar's own entries are SA-71's).
+    picks.length = 0;
+    state.pick = (items) => (picks.push({ items }), undefined);
+    await state.commands['claudeSessions.continueInNewSessionWithModel']({ sessionKey: `claude:${WARM}` });
+    assert.ok(!picks[0].items.some((i) => /Keep prompt cache warm/.test(i.label)));
+
+    // A cold cache: no menu, a message saying a refresh cannot bring it back, and no ⌄ entry.
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${COLD}` }, [], true);
+    const cold = state.panels[1];
+    picks.length = 0;
+    await cold.onMessage({ command: 'keepWarmMenu' });
+    assert.deepEqual(picks, []);
+    assert.match(state.infos.at(-1), /already expired/);
+    await cold.onMessage({ command: 'continueInNewSessionWithModel' });
+    assert.ok(!picks[0].items.some((i) => /Keep prompt cache warm/.test(i.label)));
+
+    // Window close stops it, and says so.
+    state.pick = (items) => items.find((i) => i.label === 'Keep warm for 4 hours');
+    await panel.onMessage({ command: 'keepWarmMenu' });
+    assert.equal(views().at(-1).active, true);
+    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
+    v = views().at(-1);
+    assert.equal(v.active, false);
+    assert.match(v.note.text, /the window closed/);
+    assert.deepEqual(warnings, []);
+    assert.deepEqual(state.errors, []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });

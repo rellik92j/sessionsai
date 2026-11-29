@@ -225,6 +225,20 @@ body.hero-hidden .topbar { box-shadow: none; background: var(--vscode-editor-bac
 .stat.warn .meter span { background: var(--vscode-charts-yellow, #cca700); }
 .stat.warn .stat-value { color: var(--vscode-charts-yellow, #cca700); }
 .stat.cache.warm .stat-value { color: var(--green); }
+/* Keep-warm: the tile (and the top bar's timer) opens its menu while the cache is warm, and has Stop while kept warm. */
+.stat.cache { position: relative; }
+.stat.cache.keep-warm-offer { cursor: pointer; transition: border-color 0.15s, background 0.15s; }
+.stat.cache.keep-warm-offer:hover { border-color: color-mix(in srgb, var(--green) 45%, var(--hairline)); background: var(--subtle-2); }
+.stat.cache.keep-warm-offer:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 1px; }
+.stat.cache.kept { border-color: color-mix(in srgb, var(--green) 45%, var(--hairline)); }
+.stat.cache.kept .stat-value { font-size: 1.05em; }
+.keep-warm-stop { position: absolute; top: 6px; right: 6px; height: 22px; padding: 0 8px; font-size: 11.5px; gap: 4px; }
+.keep-warm-note { margin-top: 4px; font-size: 11.5px; color: var(--muted); white-space: normal; }
+.keep-warm-note.ok { color: var(--green); }
+.keep-warm-note.warn { color: var(--vscode-charts-yellow, #cca700); }
+.strip-stats .cache.keep-warm-offer { cursor: pointer; text-decoration: underline dotted; text-underline-offset: 3px; }
+.strip-stats .cache.kept { color: var(--green); }
+.keep-warm-stop[hidden], .keep-warm-note[hidden] { display: none; }
 
 /* The plan's usage limits: one line under the tiles, a short bar per window, coloured as the status line has it. */
 .limits {
