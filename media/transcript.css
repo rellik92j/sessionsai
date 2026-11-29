@@ -1070,6 +1070,9 @@ body.has-composer .fab { bottom: calc(var(--composer-h, 110px) + 12px); }
   border: 1px solid color-mix(in srgb, var(--vscode-charts-blue, #3794ff) 30%, transparent);
 }
 .chat-notice .codicon { margin-top: 2px; flex: none; }
+.chat-notice .notice-body { min-width: 0; }
+.chat-notice .notice-actions { display: flex; gap: 8px; margin-top: 7px; white-space: normal; }
+.chat-notice .notice-actions .codicon { margin-top: 0; }
 .chat-notice.error {
   background: var(--vscode-inputValidation-errorBackground, color-mix(in srgb, var(--red) 12%, transparent));
   border-color: var(--vscode-inputValidation-errorBorder, color-mix(in srgb, var(--red) 45%, transparent));

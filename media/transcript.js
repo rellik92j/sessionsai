@@ -285,6 +285,11 @@
         vscode.postMessage({ command: 'chatMode', mode: chatMode.value });
         describe();
       });
+      // A button on the tab's own notice (Show Terminal): the extension acts on it.
+      chatLive?.addEventListener('click', (e) => {
+        const b = e.target.closest('button[data-notice]');
+        if (b) vscode.postMessage({ command: b.dataset.notice });
+      });
       // Allow / Allow for this session / Deny on a permission card. The buttons go inactive at once; the extension
       // redraws the card.
       chatLive?.addEventListener('click', (e) => {
