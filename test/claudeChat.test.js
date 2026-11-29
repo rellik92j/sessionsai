@@ -25,6 +25,7 @@ const {
   modeFallbackNotice,
   startingPermissionMode,
   remoteCommand,
+  isClearCommand,
   remoteControlLine,
   requestUsage,
   runOneShot,
@@ -753,7 +754,7 @@ test('AskUserQuestion shows a question card with each question, its options, mul
 test('Send answers allows the call with the questions and the answers keyed by question text, as Claude Code takes them', () => {
   const { live, rest } = askCard();
   const [card] = live.pendingPermissions();
-  // A plain Allow would tell Claude "The user did not answer the questions." (doc section 13): it is refused.
+  // A plain Allow would tell Claude "The user did not answer the questions." (doc section 14): it is refused.
   assert.equal(live.answer('req-ask', true), undefined);
   assert.equal(live.answer('req-ask', true, 'session'), undefined);
   assert.equal(live.answerQuestionsLine('other-request', [{ options: [0] }, { options: [0] }]), undefined);
@@ -1579,6 +1580,29 @@ test('/rc and /remote-control are caught as the Remote Control button; other mes
   assert.equal(remoteCommand('/rc\nand then more'), undefined, 'a message of several lines is a message');
   assert.equal(remoteCommand('/resume'), undefined);
   assert.deepEqual(JSON.parse(remoteControlLine('rc-1', true)), { type: 'control_request', request_id: 'rc-1', request: { subtype: 'remote_control', enabled: true } });
+});
+
+// ---------- /clear (SA-115) ----------
+
+test('/clear and its aliases are caught, whatever follows them; other messages are not', () => {
+  for (const text of ['/clear', '  /clear  ', '/CLEAR', '/reset', '/new', '/clear please', '/clear\nand then more']) {
+    assert.equal(isClearCommand(text), true, JSON.stringify(text));
+  }
+  for (const text of ['/clearer', '/news', 'please /clear', 'clear', '/compact', '/rc', '']) {
+    assert.equal(isClearCommand(text), false, JSON.stringify(text));
+  }
+});
+
+test('a /clear stream: conversation_reset and the new session\'s init and empty result are read without trouble', () => {
+  const live = new LiveChat();
+  for (const ev of readStream('clear.jsonl')) {
+    const r = live.apply(ev);
+    if (ev.type === 'conversation_reset') {
+      assert.equal(r.changed, false, 'conversation_reset is skipped');
+    }
+  }
+  assert.ok(!live.pieces.some((p) => p.kind === 'notice'), JSON.stringify(live.pieces));
+  assert.ok(live.pieces.some((p) => p.kind === 'text' && p.text === 'apple'), 'the reply before /clear is kept');
 });
 
 test('Remote Control stream: the reply, an error reply, bridge_state and control_cancel_request, from the fixture', () => {

@@ -83,7 +83,7 @@ export const ASK_SKIP_MESSAGE = 'The user chose not to answer these questions. C
 
 const OWN_DENY_MESSAGES = new Set([DENY_MESSAGE, USER_DENY_MESSAGE, PLAN_DENY_MESSAGE, STOP_DENY_MESSAGE, ENDED_DENY_MESSAGE, ASK_SKIP_MESSAGE]);
 
-// ---------- Claude's questions (AskUserQuestion, doc section 13) ----------
+// ---------- Claude's questions (AskUserQuestion, doc section 14) ----------
 
 /** The tool Claude asks the user questions with. Its request is answered with the answers, not a plain allow. */
 export const ASK_TOOL = 'AskUserQuestion';
@@ -127,7 +127,7 @@ export function askQuestions(input: unknown): AskQuestion[] | undefined {
 
 /**
  * The answers to send for the page's picks, one per question in order, keyed by the question's text as Claude Code
- * expects (`updatedInput.answers`, doc section 13): the option's label, the labels joined with ", " for a multi-select
+ * expects (`updatedInput.answers`, doc section 14): the option's label, the labels joined with ", " for a multi-select
  * question, and the text typed under "Other" in place of (or, multi-select, after) them. Undefined unless every question
  * has an answer: a single-choice question exactly one, an option index that exists, and "Other" text at most
  * MAX_ANSWER_CHARS long.
@@ -432,6 +432,18 @@ export function remoteCommand(text: string): 'on' | 'off' | undefined {
   return /^(off|stop|disable)$/i.test((m[1] ?? '').trim()) ? 'off' : 'on';
 }
 
+/**
+ * Whether the message is `/clear` (or its aliases), which Chat here does not send. As a turn Claude Code runs it in
+ * the same process: it emits `conversation_reset`, starts a new session with a new id and log, and carries on there
+ * (doc section 13). The tab stays on the session it shows, so it would no longer show what the chat writes.
+ */
+export function isClearCommand(text: string): boolean {
+  return CLEAR_COMMAND.test(text.trim());
+}
+// Whatever follows the command. Words after it still clear (`/clear please` did); further lines were not tried, and a
+// message that starts with `/clear` is far more likely meant as the command than as a message.
+const CLEAR_COMMAND = /^\/(?:clear|reset|new)(?:\s[\s\S]*)?$/i;
+
 /** Remote Control on the chat's process: off, asked for and waiting for the reply, or on with the link it gave. */
 export interface RemoteState {
   state: 'off' | 'starting' | 'on';
@@ -653,7 +665,7 @@ export interface PermissionPiece {
   grants?: SessionGrant[];
   /** What "Always allow" has Claude Code save to the project's settings.local.json. None: no such button. */
   saveRules?: LocalRuleGrant[];
-  /** An AskUserQuestion request's questions: the card asks them, and is answered with the answers (doc section 13). */
+  /** An AskUserQuestion request's questions: the card asks them, and is answered with the answers (doc section 14). */
   questions?: AskQuestion[];
   /** The answers sent, by question text. */
   answers?: Record<string, string>;
@@ -782,7 +794,7 @@ export class LiveChat {
       return undefined;
     }
     if (allow && card.questions) {
-      // Allowed with no answers, Claude hears "The user did not answer the questions." (doc section 13): a question
+      // Allowed with no answers, Claude hears "The user did not answer the questions." (doc section 14): a question
       // card is answered with answerQuestionsLine, or skipped.
       return undefined;
     }
@@ -804,7 +816,7 @@ export class LiveChat {
 
   /**
    * The user's answers on a question card (AskUserQuestion): the reply line, which allows the call with the questions
-   * and the answers as `updatedInput` (doc section 13). Undefined when the card is not the one waiting, has no
+   * and the answers as `updatedInput` (doc section 14). Undefined when the card is not the one waiting, has no
    * questions, or `picks` does not answer every question (questionAnswers).
    */
   answerQuestionsLine(requestId: string, picks: unknown): string | undefined {
@@ -1538,7 +1550,7 @@ export class ClaudeChat implements SessionChat {
 
   /**
    * The user answered Claude's questions (AskUserQuestion): the call is allowed with the answers, which Claude gets as
-   * its tool result (doc section 13). Skip goes through answer() as a deny.
+   * its tool result (doc section 14). Skip goes through answer() as a deny.
    */
   answerQuestions(requestId: string, picks: unknown): boolean {
     const line = this.live.answerQuestionsLine(requestId, picks);

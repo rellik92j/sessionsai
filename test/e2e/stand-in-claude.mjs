@@ -445,7 +445,7 @@ async function permissionReply(started, n, slowly, offer, remoteAnswers) {
   note('turn-end', { how: 'completed' });
 }
 
-/** The questions a "question" turn asks (AskUserQuestion), in Claude Code's shape (doc section 13). */
+/** The questions a "question" turn asks (AskUserQuestion), in Claude Code's shape (doc section 14). */
 const QUESTIONS = [
   { question: 'Which colour should the label be?', header: 'Colour', options: [{ label: 'Red', description: 'A warm label' }, { label: 'Blue', description: 'A cool label' }], multiSelect: false },
   {

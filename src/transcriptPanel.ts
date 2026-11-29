@@ -12,6 +12,7 @@ import {
   chatImages,
   ChatMessage,
   ClaudeChat,
+  isClearCommand,
   isPermissionMode,
   MAX_IMAGE_BYTES,
   MAX_IMAGES,
@@ -232,8 +233,22 @@ const SHOW_TERMINAL_BUTTON: NoticeButton = {
   icon: 'terminal',
   title: 'Bring the terminal that has this session forward',
 };
+/**
+ * `/clear` typed in Chat here: Claude Code would start a new session in the chat's process (doc section 13), and the
+ * tab would stay on this one, showing none of what the chat writes from then on. So it is not sent.
+ */
+export const CLEAR_NOTICE =
+  "/clear isn't sent from here: Claude Code would start a new session, and this tab would stay on this one. To start afresh, use Continue in new session.";
+/** The button on CLEAR_NOTICE: the same as the top bar's Continue in new session. */
+const CONTINUE_NEW_BUTTON: NoticeButton = {
+  command: 'continueInNewSession',
+  label: 'Continue in new session',
+  icon: 'arrow-circle-right',
+  title: 'Start a new Claude Code session with a handoff of where this one left off',
+};
 /** The button the tab's notice carries, if any. */
-const noticeButton = (notice: string | undefined): NoticeButton | undefined => (notice === REMOTE_TERMINAL_NOTICE ? SHOW_TERMINAL_BUTTON : undefined);
+const noticeButton = (notice: string | undefined): NoticeButton | undefined =>
+  notice === REMOTE_TERMINAL_NOTICE ? SHOW_TERMINAL_BUTTON : notice === CLEAR_NOTICE ? CONTINUE_NEW_BUTTON : undefined;
 
 /** Where the message box can send: a tool, or "Chat here" in the transcript tab itself (Claude Code and Copilot CLI). */
 export type ComposerTarget = ContinueTarget | 'here';
@@ -1082,6 +1097,14 @@ export class TranscriptPanels {
           break;
         }
         case 'chatSend': {
+          // `/clear` would move the chat to a new session this tab does not show (doc section 13): it stays in the box,
+          // and the tab says why and offers Continue in new session.
+          if (isClaude(tab.session) && typeof msg.text === 'string' && isClearCommand(msg.text)) {
+            tab.notice = CLEAR_NOTICE;
+            this.postChat(tab);
+            panel.webview.postMessage({ type: 'sendFailed' });
+            break;
+          }
           // `/rc` or `/remote-control` is the Remote Control button typed: Claude Code refuses it as a turn in `-p` mode.
           const rc = isClaude(tab.session) && typeof msg.text === 'string' && !msg.images?.length ? remoteCommand(msg.text) : undefined;
           if (rc) {

@@ -1914,6 +1914,17 @@ test('Chat here: refuses a second writer, shows start errors in the tab, and spa
     await panel.onMessage({ command: 'chatRemote', on: false });
     assert.equal(posted('chatState').at(-1).remote, undefined, 'off while off changes nothing');
 
+    // `/clear` (or an alias) would move the chat to a new session this tab does not show (SA-115). It is not sent, so
+    // no process starts; it stays in the box, and the tab says why, with a Continue in new session button.
+    for (const text of ['/clear', '/reset', '/new', '/clear and start over']) {
+      assert.equal(await chatSend(text), 'sendFailed', text);
+      assert.match(posted('chatLive').at(-1).html, /tab-notice.*\/clear isn&#39;t sent from here.*Continue in new session/, text);
+      assert.match(posted('chatLive').at(-1).html, /<button class="btn" data-notice="continueInNewSession"[^>]*>.*Continue in new session/, text);
+      assert.ok(!posted('chatState').some((m) => m.running || m.busy), `${text} started Claude Code`);
+      assert.equal(posted('chatRestore').length, 0, text);
+    }
+    assert.deepEqual(warnings, [], 'no toast besides the tab notice');
+
     // Open in a terminal this extension started: Chat here refuses, naming the forked log.
     await state.commands['claudeSessions.resume']({ sessionKey: `claude:${ID}` });
     assert.equal(state.terminals.length, 1);

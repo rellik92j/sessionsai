@@ -251,7 +251,7 @@ function renderPermission(p: PermissionPiece, active: boolean): string {
 }
 
 /**
- * A question card (AskUserQuestion, doc section 13): each question with its options as radio buttons, or check boxes
+ * A question card (AskUserQuestion, doc section 14): each question with its options as radio buttons, or check boxes
  * when several may be picked, and an "Other" choice with a text box. Send answers stays disabled until every question
  * has an answer (the page checks); Skip declines the call. Once answered, it shows each question with the answer sent.
  */
