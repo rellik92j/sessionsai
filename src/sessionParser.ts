@@ -507,6 +507,11 @@ export function parseSession(
     if (!r || typeof r !== 'object') {
       continue;
     }
+    if (r.type !== 'assistant' && !r.isSidechain) {
+      // What the main thread logs before a reply (the `api-request`, the prompt or tool result, its attachments, a
+      // local command) is written before or as the request goes out; the reply's request is timed from the last of it.
+      usage.sent(r);
+    }
     switch (r.type) {
       case 'custom-title':
         if (typeof r.customTitle === 'string' && r.customTitle.trim()) {

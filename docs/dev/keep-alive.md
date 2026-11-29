@@ -194,6 +194,57 @@ then grew by 11 lines with the real turn.
 - **Schedule from the wall clock.** Each tick computes the next ping from `max(last logged request, last ping)` and
   `Date.now()`, rather than counting `setTimeout`s, so drift does not add up and a real turn in a terminal (which
   refreshes the cache by itself) pushes the next ping back.
+- **The last request is timed from when it was sent (SA-79).** Which moment within a request starts the cache
+  entry's lifetime has not been measured here, and Anthropic's prompt-caching docs say only that a hit refreshes the
+  TTL, not whether the timer starts at the start or the end of the request. So this is an assumption, chosen because
+  it is the safe direction. The cache entry can only be written after the request reaches the API and before the
+  first output token, since the prompt is processed before any output. The send time is therefore the earliest the
+  real write can be. Timing from it can only make the shown expiry and keep-warm's ping early, never late, and an
+  early ping costs only a cheap extra cache read, where a late one pays the full write. If the timer does start at
+  the request's start, generation time counts against it: a 4-minute reply on the 5-minute TTL would leave about a
+  minute. Claude Code logs one `assistant` record per content block, each stamped once that block has finished
+  streaming, so even the first block lands after the send. Before SA-79, `usage.ts` used the first block. Using the
+  last block, as first suggested, would have moved the time later still, the unsafe way.
+
+  The send time comes from the log. Recent Claude Code (2.1.332 here) writes an `api-request` record as each request
+  goes out, before the reply's blocks; older builds do not, but every request still follows the prompt, tool result
+  or attachments that went out with it. `UsageCollector` looks at the main-thread records logged since the previous
+  reply that are stamped no later than the reply's first block. Of those it takes the latest `api-request`, and only
+  when there is none, the latest other record: the prompt, tool result, attachment or local command. Records Claude
+  Code writes on the side while a reply streams (`pr-link`, `queue-operation`, `file-history-delta`, attachments such
+  as `deferred_tools_record`) can be stamped after the `api-request`, so they never win over one; measured over this
+  machine's logs, before this rule they would have won in 28% of the requests that have an `api-request`. Side
+  records stamped after the first block never qualify. With no qualifying record within 15 minutes
+  (`MAX_FIRST_BLOCK_WAIT_MS`), the first block is used, as before.
+
+  ```json
+  {"type":"user","message":{"role":"user","content":[{"type":"tool_result","…":"…"}]},"timestamp":"…T10:05:00.200Z","…":"…"}
+  {"type":"api-request","id":"<uuid>","timestamp":"…T10:05:00.250Z","params":{"model":"claude-opus-5-5","…":"…"},"thread":{"type":"continue","previous_message_id":"msg_…"},"…":"…"}
+  {"type":"data-flow-records","records":[{"response_id":"msg_…B","listed":["…"]}],"…":"…"}
+  {"type":"assistant","message":{"id":"msg_…B","content":[{"type":"thinking","…":"…"}],"usage":{"…":"…"}},"thinkingDurationMs":149000,"timestamp":"…T10:07:30.000Z","…":"…"}
+  {"type":"assistant","message":{"id":"msg_…B","content":[{"type":"text","…":"…"}],"usage":{"…":"…"}},"timestamp":"…T10:09:00.000Z","…":"…"}
+  ```
+
+  In this shape (the fixture `test/fixtures/claude-code/long-reply-blocks.jsonl`), the expiry reads 10:10:00 on
+  the 5-minute TTL, and keep-warm pings at 10:08:00. Timed from the first block, as before, the expiry would have read
+  10:12:30 and the ping would have been due at 10:10:30, which is after the expiry if the timer starts at the send.
+
+  Measured over the 151 local session logs on this machine (about 7,000 main-thread requests), the first block lands
+  a median of 2.8 seconds after the send, 9.7 seconds at the 90th percentile, 31.5 at the 99th, and up to 105 seconds
+  behind a long thinking block; 15 requests waited more than a minute. Where an `api-request` record exists (about
+  1,500 requests), its gap to the first block was 2.4 seconds median and at most 39 seconds. A reply's last block
+  came up to 2 minutes after its first. On the 1-hour TTL these gaps hardly matter. On the 5-minute TTL a long one
+  takes most of the 2-minute margin, which is why the send time matters there.
+
+  The same value feeds everything: `cache.lastRequest` in `UsageSummary`, which the transcript's cache tile, its
+  top-bar timer and the sidebar's cache tag add the TTL to, and `sessionCacheState()`, which keep-warm schedules from.
+  A ping's own time (`lastPing`) is taken just before its process starts, a second or two before its request goes
+  out, so both bases mark the start of a request, and the ping's base, if anything, is a little early.
+
+  The same `req.time` also sets the day a request's cost is counted on (`daily` in `UsageSummary`). A main-thread
+  request now counts on the day it was sent rather than the day its first block landed, so one sent just before
+  midnight whose reply finished after it moves to the previous day. Subagent requests are still dated by their first
+  block.
 - **A failed ping** (non-zero exit, `is_error` result, model mismatch at `init`) is retried once after 30 seconds if
   the cache still has time left. If the expiry passes, keep-warm stops and says why.
 - **Sleep.** Timers do not run while the machine sleeps. On the first tick after waking, if the expiry has already
