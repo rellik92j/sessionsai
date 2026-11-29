@@ -1,7 +1,20 @@
 // The in-view chat's pending messages, drawn below the logged transcript until the log catches up with them.
 // No VS Code imports here, so it can be unit-tested with plain Node.
 
-import { ChatMessage, ChatStatus, LivePiece, MODE_NAMES, PERMISSION_MODES, PermissionMode, PermissionPiece, pickerMode, SessionGrant } from './claudeChat';
+import {
+  ChatMessage,
+  ChatStatus,
+  LivePiece,
+  LOCAL_SETTINGS_FILE,
+  LocalRuleGrant,
+  MODE_NAMES,
+  PERMISSION_MODES,
+  PermissionMode,
+  PermissionPiece,
+  PermissionRule,
+  pickerMode,
+  SessionGrant,
+} from './claudeChat';
 import { COPILOT_MODES, CopilotMode } from './copilotChat';
 import type { SessionSource } from './sessionParser';
 import { escapeHtml, formatUsd } from './format';
@@ -153,6 +166,13 @@ export function permissionDetail(toolName: string, input: Record<string, unknown
   return json && json !== '{}' ? pre(clip(json)) : '';
 }
 
+/** Rules as Claude Code writes them in a settings file: `Bash(git tag *)`, or the bare tool name for every call. */
+export const rulesText = (rules: readonly PermissionRule[]): string =>
+  rules.map((r) => (r.ruleContent !== undefined ? `${r.toolName}(${r.ruleContent})` : r.toolName)).join(', ');
+
+/** The exact rules "Always allow" has Claude Code save. */
+export const savedRulesText = (saves: readonly LocalRuleGrant[]): string => rulesText(saves.flatMap((s) => s.rules));
+
 /** What one "Allow for this session" grant does, in words. */
 export function describeGrant(g: SessionGrant): string {
   switch (g.type) {
@@ -171,7 +191,8 @@ const grantsText = (grants: SessionGrant[]) => grants.map(describeGrant).join(';
 
 /**
  * A permission card: what Claude wants to run, with Allow and Deny while it is the one waiting (`active`), and Allow
- * for this session when the request offers grants Claude Code keeps for the running process (doc section 6a).
+ * for this session when the request offers grants Claude Code keeps for the running process, and Always allow when it
+ * offers an allow rule for the project's settings.local.json (doc section 6a).
  */
 function renderPermission(p: PermissionPiece, active: boolean): string {
   const plan = p.toolName === 'ExitPlanMode';
@@ -185,19 +206,39 @@ function renderPermission(p: PermissionPiece, active: boolean): string {
   const rid = escapeHtml(p.requestId);
   let foot: string;
   const grants = !plan && p.grants?.length ? grantsText(p.grants) : '';
+  const saves = !plan && p.saveRules?.length ? savedRulesText(p.saveRules) : '';
   if (p.state === 'pending') {
     const session = grants
       ? `<button class="btn" data-perm="session" data-request="${rid}" title="${escapeHtml(`Let it run, and for as long as this chat runs: ${grants}. Ends when the tab closes, End chat, or the permission mode changes. Nothing is written to settings files.`)}"><i class="codicon codicon-check-all"></i><span>Allow for this session</span></button>`
       : '';
+    // Claude Code writes the file when it gets the rule back; the extension never touches it (doc section 6a).
+    const always = saves
+      ? `<button class="btn" data-perm="project" data-request="${rid}" title="${escapeHtml(
+          `Let it run, and have Claude Code save ${saves} to this project's ${LOCAL_SETTINGS_FILE}. ` +
+            `From then on Claude Code allows it without asking in this folder: in this chat, in later chats here, and in the terminal. ` +
+            `To undo, remove the rule from that file. The file is your own, not shared: Claude Code usually keeps it out of git, ` +
+            `but if this project does not ignore it, it shows up in git status and could be committed.`,
+        )}"><i class="codicon codicon-save"></i><span>Always allow in settings.local.json</span></button>`
+      : '';
+    const subs =
+      (grants ? `<div class="perm-sub perm-grants">For this session: ${escapeHtml(grants)}.</div>` : '') +
+      (saves ? `<div class="perm-sub perm-save">Always allow saves <code>${escapeHtml(saves)}</code> to ${LOCAL_SETTINGS_FILE}.</div>` : '');
     foot = active
-      ? `<div class="perm-actions"><button class="btn primary" data-perm="allow" data-request="${rid}" title="${plan ? 'Approve the plan: Claude starts on it' : 'Let it run this once'}"><i class="codicon codicon-check"></i><span>${plan ? 'Approve plan' : 'Allow'}</span></button>${session}<button class="btn" data-perm="deny" data-request="${rid}" title="${plan ? 'Keep planning: Claude waits for your feedback' : 'Decline it: Claude carries on without it'}"><i class="codicon codicon-close"></i><span>${plan ? 'Keep planning' : 'Deny'}</span></button></div>${grants ? `<div class="perm-sub perm-grants">For this session: ${escapeHtml(grants)}.</div>` : ''}`
+      ? `<div class="perm-actions"><button class="btn primary" data-perm="allow" data-request="${rid}" title="${plan ? 'Approve the plan: Claude starts on it' : 'Let it run this once'}"><i class="codicon codicon-check"></i><span>${plan ? 'Approve plan' : 'Allow'}</span></button>${session}${always}<button class="btn" data-perm="deny" data-request="${rid}" title="${plan ? 'Keep planning: Claude waits for your feedback' : 'Decline it: Claude carries on without it'}"><i class="codicon codicon-close"></i><span>${plan ? 'Keep planning' : 'Deny'}</span></button></div>${subs}`
       : '<div class="perm-outcome waiting"><i class="codicon codicon-history"></i><span>Waiting: answer the request above first.</span></div>';
   } else if (p.state === 'cancelled') {
     // Withdrawn by Claude Code: the Remote Control side answered it first. What it answered shows in the transcript.
     foot = `<div class="perm-outcome cancelled"><i class="codicon codicon-remote"></i><span>${escapeHtml(p.why ?? 'Answered elsewhere.')}</span></div>`;
   } else if (p.state === 'allowed') {
-    const what = plan ? 'Plan approved' : p.forSession && grants ? `Allowed for this session: ${grants}` : 'Allowed';
-    foot = `<div class="perm-outcome allowed"><i class="codicon codicon-${p.forSession ? 'check-all' : 'check'}"></i><span>${escapeHtml(what)}</span></div>`;
+    const what = plan
+      ? 'Plan approved'
+      : p.forSession && grants
+        ? `Allowed for this session: ${grants}`
+        : p.saved && saves
+          ? `Allowed and saved to ${LOCAL_SETTINGS_FILE}: ${saves}`
+          : 'Allowed';
+    const icon = p.forSession ? 'check-all' : p.saved ? 'save' : 'check';
+    foot = `<div class="perm-outcome allowed"><i class="codicon codicon-${icon}"></i><span>${escapeHtml(what)}</span></div>`;
   } else {
     foot = `<div class="perm-outcome denied"><i class="codicon codicon-circle-slash"></i><span>${plan ? 'Plan not approved' : 'Denied'}${p.why ? `. ${escapeHtml(p.why)}` : ''}</span></div>`;
   }

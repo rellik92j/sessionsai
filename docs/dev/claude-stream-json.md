@@ -285,6 +285,44 @@ picked, and the next process starts in it. This holds for an approved plan too, 
 its next process. A plan is approved once, for one plan, and going back to the more restrictive mode the user chose
 never grants something they did not pick.
 
+### Saving a rule to the project's local settings (SA-62)
+
+Tested on 2026-11-29 against the same `2.1.332`, `haiku`, in a fresh throwaway folder holding an empty git repository,
+with **the chat's own flags**: `--replay-user-messages --permission-prompt-tool stdio --permission-mode default` and
+**no `--setting-sources`**. That is what `chatArgs` passes, so Claude Code reads all its sources: user, project and
+local settings. (The SA-37 runs above used `--setting-sources project`, which is why a `localSettings` rule was asked
+again there.)
+
+| Step | What happened |
+|---|---|
+| `git tag first-tag`, answered with the `addRules` suggestion **sent back unchanged** (`destination: "localSettings"`) | Ran (`source: "user_temporary"`). Claude Code created `<cwd>/.claude/settings.local.json` with `{"permissions":{"allow":["Bash(git tag *)"]}}` |
+| `git tag second-tag`, next turn, same process | Not asked: `source: "config"`, `reason_type: "subcommandResults"` |
+| `git tag third-tag`, a **new process** (`--resume` of the same session, same flags) whose host would deny everything | Not asked, ran (`source: "config"`, `reason_type: "subcommandResults"`) |
+| `claude -p --permission-mode default` from a terminal in that folder, a new session, no prompt tool: `git tag fourth-tag`, then `git branch extra-branch` | The tag ran; the branch, which no rule covers, was refused ("requires approval") and listed in `permission_denials` |
+
+After the `addRules` reply Claude Code also wrote the reply back on stdout as a `control_response` with the request's
+id (with `--replay-user-messages`). It names no request of the chat's own, so the chat ignores it.
+
+**So a saved rule holds in the chat that saved it, in every later chat from the extension, and in the terminal CLI.**
+`localSettings` is the destination Claude Code itself offers for a Bash rule, and the only one the extension passes
+on: `projectSettings` (`.claude/settings.json`, usually committed and shared) and `userSettings` (every project) are
+never sent, and `addDirectories` and `setMode` are only ever granted for the session.
+
+**Git.** In the test folder `git status` stayed clean after the file appeared: `git check-ignore` matched
+`**/.claude/settings.local.json` in the user's global ignore file (`~/.config/git/ignore`), which held only that
+line and was dated the day of the SA-37 runs, the first time a `localSettings` rule was written on this machine. That
+points to Claude Code adding the entry itself, but it was not proven (the check would have needed git pointed at
+another global config). Where nothing ignores the file (another machine's global ignore, a project `.gitignore` that
+un-ignores `.claude/`), it shows up in `git status` as untracked and a broad `git add` would commit it. The button's
+tooltip and the README say so.
+
+**What the chat does with this (SA-62):** a card whose request offers an `addRules` allow suggestion with
+`destination: "localSettings"` has a fourth button, **Always allow in settings.local.json**, and a line showing the
+exact rule (`Always allow saves Bash(git tag *) to .claude/settings.local.json.`). The tooltip names the rule and the
+file and says what happens when the file is not ignored. Clicking it sends only those suggestions, as Claude Code
+offered them, and the card then says "Allowed and saved to .claude/settings.local.json: Bash(git tag *)". The
+extension never writes the file: Claude Code does, as it does for the terminal's "don't ask again".
+
 ## 7. How `--permission-mode` combines with the above
 
 Each mode was run on a fresh session with `--permission-prompt-tool stdio` and a host that denies everything, asking

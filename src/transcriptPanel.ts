@@ -1165,9 +1165,12 @@ export class TranscriptPanels {
           }
           break;
         case 'chatPermission':
-          // Allow, Allow for this session, or Deny on a permission card. An answer to a card that is no longer the open
-          // one changes nothing.
-          if (typeof msg.requestId === 'string' && !(tab.chat ?? tab.ending)?.answer(msg.requestId, msg.allow === true, msg.session === true)) {
+          // Allow, Allow for this session, Always allow, or Deny on a permission card. An answer to a card that is no
+          // longer the open one changes nothing.
+          if (
+            typeof msg.requestId === 'string' &&
+            !(tab.chat ?? tab.ending)?.answer(msg.requestId, msg.allow === true, msg.project === true ? 'project' : msg.session === true ? 'session' : 'once')
+          ) {
             this.postChat(tab);
           }
           break;

@@ -24,6 +24,8 @@ const {
   remoteControlLine,
   requestUsage,
   runOneShot,
+  localRuleGrants,
+  LOCAL_SETTINGS_FILE,
   sessionGrants,
   STOP_DENY_MESSAGE,
   USER_DENY_MESSAGE,
@@ -786,6 +788,128 @@ test('"Allow for this session" sends the suggestions scoped to the process, neve
   assert.doesNotMatch(renderLive(bare.pieces, true), /data-perm="session"/);
   // Asked for the session anyway (a stale page): allowed once, with nothing to grant.
   assert.equal(JSON.parse(bare.answer('r', true, true)).response.response.updatedPermissions, undefined);
+});
+
+test('"Always allow" is offered only for allow rules Claude Code proposes for localSettings', () => {
+  assert.equal(LOCAL_SETTINGS_FILE, '.claude/settings.local.json');
+  // Real shapes from Claude Code 2.1.332 (doc section 6a). Only an allow rule for localSettings is kept, as it came.
+  assert.deepEqual(
+    localRuleGrants([
+      { type: 'addRules', rules: [{ toolName: 'Bash', ruleContent: 'git tag *' }, { toolName: 'Bash', ruleContent: 'git push' }], behavior: 'allow', destination: 'localSettings' },
+      { type: 'setMode', mode: 'acceptEdits', destination: 'session' },
+      { type: 'addDirectories', directories: ['/work/notes'], destination: 'session' },
+      { type: 'addDirectories', directories: ['/work/notes'], destination: 'localSettings' },
+      { type: 'setMode', mode: 'acceptEdits', destination: 'localSettings' },
+      { type: 'addRules', rules: [{ toolName: 'Read', ruleContent: '//work/other/**' }], behavior: 'allow', destination: 'session' },
+      { type: 'addRules', rules: [{ toolName: 'Bash', ruleContent: 'npm test' }], behavior: 'allow', destination: 'projectSettings' },
+      { type: 'addRules', rules: [{ toolName: 'WebFetch' }], behavior: 'allow', destination: 'userSettings' },
+    ]),
+    [{ type: 'addRules', rules: [{ toolName: 'Bash', ruleContent: 'git tag *' }, { toolName: 'Bash', ruleContent: 'git push' }], behavior: 'allow', destination: 'localSettings' }],
+  );
+  // A deny rule, another rule type, a malformed or unknown entry: left out, never a crash.
+  assert.deepEqual(
+    localRuleGrants([
+      { type: 'addRules', rules: [{ toolName: 'Bash', ruleContent: 'rm *' }], behavior: 'deny', destination: 'localSettings' },
+      { type: 'replaceRules', rules: [{ toolName: 'Bash' }], behavior: 'allow', destination: 'localSettings' },
+      { type: 'addRules', rules: [{ ruleContent: 'x' }, 7, null], behavior: 'allow', destination: 'localSettings' },
+      { type: 'addRules', behavior: 'allow', destination: 'localSettings' },
+      { type: 'addRules', rules: [{ toolName: 'Bash', ruleContent: 'ls', extra: true }], behavior: 'allow', destination: 'localSettings', future: 1 },
+      null,
+      'addRules',
+    ]),
+    [{ type: 'addRules', rules: [{ toolName: 'Bash', ruleContent: 'ls' }], behavior: 'allow', destination: 'localSettings' }],
+  );
+  assert.deepEqual(localRuleGrants(undefined), []);
+  assert.deepEqual(localRuleGrants({ type: 'addRules' }), []);
+});
+
+test('"Always allow" sends the localSettings rule back unchanged, and the card names the file and the rule', () => {
+  const events = readStream('local-settings-rule.jsonl');
+  const at = (id) => events.findIndex((e) => e.type === 'control_request' && e.request_id === id);
+  const live = new LiveChat();
+  live.addUser('Run git tag first-tag.', false);
+  for (const ev of events.slice(0, at('req-l1') + 1)) {
+    assert.equal(live.apply(ev).reply, undefined);
+  }
+  let html = renderLive(live.pieces, true);
+  assert.match(
+    html,
+    /data-perm="allow" data-request="req-l1"[\s\S]*data-perm="session" data-request="req-l1"[\s\S]*data-perm="project" data-request="req-l1"[\s\S]*data-perm="deny" data-request="req-l1"/,
+    'Allow, for this session, Always allow, then Deny',
+  );
+  assert.match(html, /Always allow in settings\.local\.json/, 'the label names the file');
+  assert.match(html, /Always allow saves <code>Bash\(git tag \*\)<\/code> to \.claude\/settings\.local\.json\./, 'the card shows the exact rule');
+  const title = /data-perm="project"[^>]*title="([^"]*)"/.exec(html)[1];
+  assert.match(title, /save Bash\(git tag \*\) to this project&#39;s \.claude\/settings\.local\.json/, 'the tooltip names the rule and the file');
+  assert.match(title, /git status/, 'the tooltip says what happens when the file is not ignored');
+
+  // The reply carries the suggestion as Claude Code offered it: destination localSettings, so Claude Code writes the file.
+  const answered = live.answerLine('req-l1', true, 'project');
+  assert.equal(answered.cliMode, undefined, 'a saved rule does not change the mode');
+  assert.deepEqual(JSON.parse(answered.line), {
+    type: 'control_response',
+    response: {
+      subtype: 'success',
+      request_id: 'req-l1',
+      response: {
+        behavior: 'allow',
+        updatedInput: { command: 'git tag first-tag', description: 'Create git tag first-tag' },
+        updatedPermissions: [{ type: 'addRules', rules: [{ toolName: 'Bash', ruleContent: 'git tag *' }], behavior: 'allow', destination: 'localSettings' }],
+      },
+    },
+  });
+  html = renderLive(live.pieces, true);
+  assert.match(html, /perm-outcome allowed"><i class="codicon codicon-save"><\/i><span>Allowed and saved to \.claude\/settings\.local\.json: Bash\(git tag \*\)/);
+  assert.doesNotMatch(html, /data-perm=/, 'no buttons once answered');
+
+  // The rest: the echoed control_response is ignored, the second git tag runs without a request, and the Read outside
+  // the folder (a rule offered for the session only) has no Always allow.
+  for (const ev of events.slice(at('req-l1') + 1, at('req-r1') + 1)) {
+    assert.equal(live.apply(ev).reply, undefined);
+  }
+  assert.deepEqual(live.pendingPermissions().map((p) => p.requestId), ['req-r1']);
+  html = renderLive(live.pieces, true);
+  assert.match(html, /data-perm="session" data-request="req-r1"/);
+  assert.doesNotMatch(html, /data-perm="project" data-request="req-r1"/);
+  assert.doesNotMatch(html.slice(html.indexOf('data-request="req-r1"')), /Always allow saves/);
+  // Asked to save anyway (a stale page): allowed once, with nothing sent to a settings file.
+  assert.equal(JSON.parse(live.answer('req-r1', true, 'project')).response.response.updatedPermissions, undefined);
+
+  // "Allow for this session" on the same card still rewrites to session; plain Allow sends nothing.
+  for (const [scope, want] of [
+    ['session', [{ type: 'addRules', rules: [{ toolName: 'Bash', ruleContent: 'git tag *' }], behavior: 'allow', destination: 'session' }]],
+    ['once', undefined],
+    [false, undefined],
+  ]) {
+    const one = new LiveChat();
+    one.apply(events[at('req-l1')]);
+    assert.deepEqual(JSON.parse(one.answer('req-l1', true, scope)).response.response.updatedPermissions, want, String(scope));
+    assert.doesNotMatch(renderLive(one.pieces, true), /saved to/);
+  }
+
+  // A plan card never offers it, even if the request were to carry a rule.
+  const plan = new LiveChat();
+  plan.apply({
+    type: 'control_request',
+    request_id: 'p',
+    request: { subtype: 'can_use_tool', tool_name: 'ExitPlanMode', input: { plan: 'Do it.' }, permission_suggestions: [{ type: 'addRules', rules: [{ toolName: 'Bash' }], behavior: 'allow', destination: 'localSettings' }] },
+  });
+  assert.doesNotMatch(renderLive(plan.pieces, true), /data-perm="project"/);
+});
+
+test('ClaudeChat writes the Always allow reply to the process', async () => {
+  const { chat, spawns } = makeChat();
+  chat.send('Run git tag first-tag.');
+  await tick();
+  const child = spawns[0].child;
+  child.say(readStream('local-settings-rule.jsonl').find((e) => e.request_id === 'req-l1' && e.type === 'control_request'));
+  assert.equal(chat.answer('req-l1', true, 'project'), true);
+  const reply = child.controls().find((m) => m.type === 'control_response');
+  assert.deepEqual(reply.response.response.updatedPermissions, [
+    { type: 'addRules', rules: [{ toolName: 'Bash', ruleContent: 'git tag *' }], behavior: 'allow', destination: 'localSettings' },
+  ]);
+  assert.equal(chat.answer('req-l1', true, 'project'), false, 'answered once');
+  assert.equal(chat.status.mode, 'ask', 'the mode stays');
 });
 
 test('the picker follows the mode Claude Code switches to: a session grant, an approved plan, or what init reports', async () => {

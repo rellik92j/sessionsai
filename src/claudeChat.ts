@@ -221,9 +221,9 @@ export function denyLine(requestId: string, message = DENY_MESSAGE): string {
 
 /**
  * Allows a `can_use_tool` request: the tool runs with `input`, the input it asked for (doc section 6). `grants` go along
- * as `updatedPermissions` (doc section 6a): the "Allow for this session" button.
+ * as `updatedPermissions` (doc section 6a): the "Allow for this session" or "Always allow" button.
  */
-export function allowLine(requestId: string, input: Record<string, unknown>, grants?: SessionGrant[]): string {
+export function allowLine(requestId: string, input: Record<string, unknown>, grants?: readonly (SessionGrant | LocalRuleGrant)[]): string {
   const response: Record<string, unknown> = { behavior: 'allow', updatedInput: input };
   if (grants?.length) {
     response.updatedPermissions = grants;
@@ -231,14 +231,68 @@ export function allowLine(requestId: string, input: Record<string, unknown>, gra
   return JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: requestId, response } }) + '\n';
 }
 
+/** One rule of an `addRules` suggestion: a tool, and what of it (`git tag *`); no `ruleContent` is every call. */
+export interface PermissionRule {
+  toolName: string;
+  ruleContent?: string;
+}
+
 /** A permission suggestion as the chat sends it back: one Claude Code honours, scoped to the running process. */
 export type SessionGrant =
-  | { type: 'addRules'; rules: { toolName: string; ruleContent?: string }[]; behavior: 'allow'; destination: 'session' }
+  | { type: 'addRules'; rules: PermissionRule[]; behavior: 'allow'; destination: 'session' }
   | { type: 'addDirectories'; directories: string[]; destination: 'session' }
   | { type: 'setMode'; mode: string; destination: 'session' };
 
+/**
+ * An allow rule Claude Code offered to keep in the project's local settings, sent back as it came: Claude Code then
+ * writes it to `<cwd>/.claude/settings.local.json` itself (doc section 6a). The extension never writes that file.
+ */
+export interface LocalRuleGrant {
+  type: 'addRules';
+  rules: PermissionRule[];
+  behavior: 'allow';
+  destination: 'localSettings';
+}
+
+/** Where Claude Code saves a `localSettings` rule, relative to the folder the chat runs in (doc section 6a). */
+export const LOCAL_SETTINGS_FILE = '.claude/settings.local.json';
+
+/**
+ * How far an Allow on a permission card reaches: this call only, the running process ("Allow for this session"), or
+ * the project's settings.local.json ("Always allow").
+ */
+export type AllowScope = 'once' | 'session' | 'project';
+
 /** The CLI modes a `setMode` grant may switch to: the ones the picker can show. */
 const GRANTABLE_MODES = new Set(['acceptEdits', 'default', 'auto']);
+
+/** An `addRules` allow suggestion's well-formed rules; none for anything else. */
+function allowRules(s: Record<string, unknown> | undefined): PermissionRule[] {
+  if (s?.type !== 'addRules' || s.behavior !== 'allow' || !Array.isArray(s.rules)) {
+    return [];
+  }
+  return s.rules
+    .map((r) => obj(r))
+    .filter((r): r is Record<string, unknown> => typeof r?.toolName === 'string' && !!r.toolName)
+    .map((r) => (typeof r.ruleContent === 'string' ? { toolName: r.toolName as string, ruleContent: r.ruleContent } : { toolName: r.toolName as string }));
+}
+
+/**
+ * The request's `permission_suggestions` that "Always allow" sends: only allow rules Claude Code itself offered for
+ * `localSettings`, the project's own untracked settings file (doc section 6a). Directories, mode switches, and rules for
+ * the shared project settings or the user's settings are left out, so the button never appears for them.
+ */
+export function localRuleGrants(suggestions: unknown): LocalRuleGrant[] {
+  const out: LocalRuleGrant[] = [];
+  for (const raw of Array.isArray(suggestions) ? suggestions : []) {
+    const s = obj(raw);
+    const rules = s?.destination === 'localSettings' ? allowRules(s) : [];
+    if (rules.length) {
+      out.push({ type: 'addRules', rules, behavior: 'allow', destination: 'localSettings' });
+    }
+  }
+  return out;
+}
 
 /**
  * The request's `permission_suggestions` that "Allow for this session" sends: allow rules, directories and a mode
@@ -249,11 +303,8 @@ export function sessionGrants(suggestions: unknown): SessionGrant[] {
   const out: SessionGrant[] = [];
   for (const raw of Array.isArray(suggestions) ? suggestions : []) {
     const s = obj(raw);
-    if (s?.type === 'addRules' && s.behavior === 'allow' && Array.isArray(s.rules)) {
-      const rules = s.rules
-        .map((r) => obj(r))
-        .filter((r): r is Record<string, unknown> => typeof r?.toolName === 'string' && !!r.toolName)
-        .map((r) => (typeof r.ruleContent === 'string' ? { toolName: r.toolName as string, ruleContent: r.ruleContent } : { toolName: r.toolName as string }));
+    if (s?.type === 'addRules') {
+      const rules = allowRules(s);
       if (rules.length) {
         out.push({ type: 'addRules', rules, behavior: 'allow', destination: 'session' });
       }
@@ -523,10 +574,14 @@ export interface PermissionPiece {
   blockedPath?: string;
   /** What "Allow for this session" grants: the request's suggestions, scoped to the process. None: no such button. */
   grants?: SessionGrant[];
+  /** What "Always allow" has Claude Code save to the project's settings.local.json. None: no such button. */
+  saveRules?: LocalRuleGrant[];
   /** `cancelled`: Claude Code withdrew the request (`control_cancel_request`), answered on the Remote Control side. */
   state: 'pending' | 'allowed' | 'denied' | 'cancelled';
   /** Allowed with its grants, for the rest of the process. */
   forSession?: boolean;
+  /** Allowed with its `saveRules`, which Claude Code saves to the project's settings.local.json. */
+  saved?: boolean;
   /** Why a card was denied without the user pressing Deny: Stop, the chat closing, the process exiting. */
   why?: string;
   expire?: boolean;
@@ -635,22 +690,26 @@ export class LiveChat {
 
   /**
    * The user's answer to a card: the reply line for the process, or undefined when the card is not the one waiting
-   * (already answered, or a later one while an earlier is still open). `forSession` allows with the card's grants (a
-   * card without any is allowed once). `cliMode` is the mode the process switches to with this answer, if it does: the
-   * grants' `setMode`, or `default` once a plan is approved (doc section 6a).
+   * (already answered, or a later one while an earlier is still open). `scope` `session` (or `true`) allows with the
+   * card's grants, `project` with its `saveRules`; a card without them is allowed once. `cliMode` is the mode the
+   * process switches to with this answer, if it does: the grants' `setMode`, or `default` once a plan is approved (doc
+   * section 6a).
    */
-  answerLine(requestId: string, allow: boolean, forSession = false): { line: string; cliMode?: string } | undefined {
+  answerLine(requestId: string, allow: boolean, scope: AllowScope | boolean = 'once'): { line: string; cliMode?: string } | undefined {
     const card = this.pendingPermissions()[0];
     if (!card || card.requestId !== requestId) {
       return undefined;
     }
     if (allow) {
+      const how = scope === true ? 'session' : scope === false ? 'once' : scope;
       card.state = 'allowed';
-      const grants = forSession && card.grants?.length ? card.grants : undefined;
+      const grants = how === 'session' && card.grants?.length ? card.grants : undefined;
+      const saved = how === 'project' && card.saveRules?.length ? card.saveRules : undefined;
       card.forSession = !!grants || undefined;
+      card.saved = !!saved || undefined;
       const setMode = grants?.find((g): g is Extract<SessionGrant, { type: 'setMode' }> => g.type === 'setMode');
       return {
-        line: allowLine(card.requestId, card.input, grants),
+        line: allowLine(card.requestId, card.input, grants ?? saved),
         cliMode: setMode ? setMode.mode : card.toolName === 'ExitPlanMode' ? 'default' : undefined,
       };
     }
@@ -658,8 +717,8 @@ export class LiveChat {
   }
 
   /** answerLine's reply line alone. */
-  answer(requestId: string, allow: boolean, forSession = false): string | undefined {
-    return this.answerLine(requestId, allow, forSession)?.line;
+  answer(requestId: string, allow: boolean, scope: AllowScope | boolean = 'once'): string | undefined {
+    return this.answerLine(requestId, allow, scope)?.line;
   }
 
   /** Denies every open card with `message` (Stop, the chat ending), noting `why` on each; the reply lines, in order. */
@@ -920,6 +979,8 @@ export class LiveChat {
       return { changed: false };
     }
     const grants = sessionGrants(request.permission_suggestions);
+    // A plan is approved once, so its card never offers to save a rule (it has no suggestions anyway).
+    const saveRules = name === 'ExitPlanMode' ? [] : localRuleGrants(request.permission_suggestions);
     this.pieces.push({
       kind: 'permission',
       id: this.nextId++,
@@ -930,6 +991,7 @@ export class LiveChat {
       description: str(request.description),
       blockedPath: str(request.blocked_path),
       grants: grants.length ? grants : undefined,
+      saveRules: saveRules.length ? saveRules : undefined,
       state: 'pending',
     });
     return { changed: true };
@@ -1131,8 +1193,11 @@ export interface SessionChat {
   readonly lastActivity: number;
   /** `images` go with the message; only a CLI that takes them (Claude Code) is given any. */
   send(text: string, images?: ChatImage[]): void;
-  /** The user's answer to a permission card, `forSession` for "Allow for this session"; false when nothing was waiting on it. */
-  answer(requestId: string, allow: boolean, forSession?: boolean): boolean;
+  /**
+   * The user's answer to a permission card, `scope` `session` (or `true`) for "Allow for this session" and `project` for
+   * "Always allow"; false when nothing was waiting on it.
+   */
+  answer(requestId: string, allow: boolean, scope?: AllowScope | boolean): boolean;
   /** Stop: ends the running turn; messages still waiting go back to the message box. */
   interrupt(): void;
   setMode(mode: string): void;
@@ -1342,10 +1407,11 @@ export class ClaudeChat implements SessionChat {
   /**
    * The user answered a permission card: Allow lets the tool run, Deny declines it and Claude carries on. Only the
    * oldest open card can be answered, so requests go in order; an answer to any other is ignored. "Allow for this
-   * session" (`forSession`) also sends the card's grants, which last as long as this process.
+   * session" (`scope` `session`) also sends the card's grants, which last as long as this process. "Always allow"
+   * (`project`) sends its rules for `localSettings`, which Claude Code saves to the project's settings.local.json.
    */
-  answer(requestId: string, allow: boolean, forSession = false): boolean {
-    const answered = this.live.answerLine(requestId, allow, forSession);
+  answer(requestId: string, allow: boolean, scope: AllowScope | boolean = 'once'): boolean {
+    const answered = this.live.answerLine(requestId, allow, scope);
     if (!answered) {
       return false;
     }
