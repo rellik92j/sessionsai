@@ -293,7 +293,10 @@ export interface KeptWarm {
    * (waitOnClaim). The expiry above has not moved for it, so once it passes the cache is cold, whatever `active` says.
    */
   waitingOnClaim?: boolean;
-  /** Running, but only watching for another window's refresh after this window's own failed with no time to retry. */
+  /**
+   * Running, but only watching for another window's refresh after this window's own failed: a failed retry, or a
+   * failure with no time left to retry.
+   */
   watchingAfterFailure?: boolean;
 }
 
