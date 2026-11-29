@@ -76,8 +76,11 @@ function fakeClock(start = T0) {
   };
 }
 
-/** Spawns fake claude processes that answer the ping with the fixture, unless `plan` says otherwise for that spawn. */
-function fakeSpawner(plan = () => ({})) {
+/**
+ * Spawns fake claude processes that answer the ping with the fixture, unless `plan` says otherwise for that spawn:
+ * `events` to answer with, `reply: false` for no answer, `after` ms on `clock` before the answer comes.
+ */
+function fakeSpawner(plan = () => ({}), clock) {
   const spawns = [];
   const spawn = (exe, args, cwd) => {
     const how = plan(spawns.length) ?? {};
@@ -89,7 +92,9 @@ function fakeSpawner(plan = () => ({})) {
         child.written.push(s);
         const m = JSON.parse(s);
         if (m.type === 'user' && how.reply !== false) {
-          setImmediate(() => child.say(...(how.events ?? pingEvents)));
+          const answer = () => child.say(...(how.events ?? pingEvents));
+          if (how.after) clock.setTimer(answer, how.after);
+          else setImmediate(answer);
         }
       },
       end: () => {
@@ -157,7 +162,7 @@ function delayedShared(clock, delay, mode) {
 function setup(o = {}) {
   const clock = o.clock ?? fakeClock();
   const st = o.st ?? { lastRequest: T0 - 5 * MIN, ttlMs: TTL_1H, model: 'claude-haiku-test', contextTokens: 52_440, cacheRead: 52_000 };
-  const sp = o.sp ?? fakeSpawner(o.plan);
+  const sp = o.sp ?? fakeSpawner(o.plan, clock);
   const shared = o.shared ?? fakeShared();
   const logs = [];
   const changes = [];
@@ -699,13 +704,16 @@ const seeded = (seed) => () => ((seed = (seed * 1103515245 + 12345) % 2 ** 31) /
  * Two windows keep one session warm through a globalState that is `delay` ms late; B's log is `offB` ms behind A's,
  * so B is due that much later. Returns the pings at each of `refreshes` refreshes, and how each window stopped.
  */
-async function twoWindows({ delay, mode, offB = 0, ttl = TTL_1H, refreshes = 3, third }) {
+async function twoWindows({ delay, mode, offB = 0, ttl = TTL_1H, refreshes = 3, third, plan }) {
   const clock = fakeClock();
   const net = delayedShared(clock, delay, mode);
   const base = ttl === TTL_1H ? T0 - 5 * MIN : T0 - 30_000;
   const stA = { lastRequest: base, ttlMs: ttl, model: 'claude-haiku-test', contextTokens: 52_440 };
-  const a = setup({ clock, shared: net.view(), st: stA, windowId: 'win-A', random: seeded(1) });
-  const b = setup({ clock, shared: net.view(), st: { ...stA, lastRequest: base + offB }, windowId: 'win-B', random: seeded(2) });
+  // `plan` is given the number of pings either window has spawned so far.
+  let spawned = 0;
+  const both = plan && (() => plan(spawned++));
+  const a = setup({ clock, shared: net.view(), st: stA, windowId: 'win-A', random: seeded(1), plan: both });
+  const b = setup({ clock, shared: net.view(), st: { ...stA, lastRequest: base + offB }, windowId: 'win-B', random: seeded(2), plan: both });
   a.kw.start('s');
   b.kw.start('s');
   const period = ttl - marginFor(ttl);
@@ -783,22 +791,102 @@ test('a window that backs off retries after 30 s plus its own random jitter', as
   assert.equal(a.kw.get('s').lastPing, bBack + C, "A counts B's ping as its own");
 });
 
+test("5-minute TTL, the other window's ping takes 70 s: the window that gave way waits for it rather than stop as expired, then takes over", async () => {
+  // The PR #111 re-review's first case. B gives way at its due time, and its retries come after its own last moment to
+  // ping (expiry - MIN_LEFT_MS - COORD_MS) while A's ping is still running.
+  const clock = fakeClock();
+  const shared = fakeShared();
+  const base = T0 - 30_000;
+  const st = { lastRequest: base, ttlMs: TTL_5M, model: 'claude-haiku-test', contextTokens: 52_440 };
+  const a = setup({ clock, shared, st, windowId: 'win-A', plan: () => ({ reply: false }) });
+  const b = setup({ clock, shared, st, windowId: 'win-B' });
+  a.kw.start('s');
+  b.kw.start('s');
+  const due = base + 3 * MIN;
+  await clock.to(due + C);
+  assert.equal(a.spawns.length, 1);
+  clock.setTimer(() => a.spawns[0].child.say(...pingEvents), 70_000);
+  const lastMoment = base + TTL_5M - MIN_LEFT_MS - C;
+  await clock.to(lastMoment + 10_000);
+  assert.equal(b.kw.get('s').active, true, "B does not stop while A's claim is live");
+  assert.equal(b.kw.get('s').stopped, undefined);
+  assert.equal(b.spawns.length, 0, 'and does not ping either');
+  await clock.to(due + C + 70_000 + 2_000);
+  assert.equal(b.kw.get('s').lastPing, due + C, "B counts A's ping once it lands");
+  assert.equal(b.kw.get('s').expiresAt, due + C + TTL_5M);
+  assert.equal(b.logs.filter((l) => /waiting on another window/.test(l)).length, 1, 'the wait is logged once');
+  // A's window closes: B keeps the session warm by itself.
+  a.kw.dispose();
+  await clock.to(due + C + 3 * MIN + C);
+  assert.equal(b.spawns.length, 1, 'B takes the next refresh');
+  assert.equal(b.kw.get('s').active, true);
+  assert.equal(b.kw.get('s').lastPing, due + C + 3 * MIN + C);
+});
+
+test("a live claim that ends with no ping: the window waiting on it stops as expired once the claim is gone", async () => {
+  const clock = fakeClock();
+  const shared = fakeShared();
+  const base = T0 - 30_000;
+  const st = { lastRequest: base, ttlMs: TTL_5M, model: 'claude-haiku-test', contextTokens: 52_440 };
+  const a = setup({ clock, shared, st, windowId: 'win-A', plan: () => ({ reply: false }) });
+  const b = setup({ clock, shared, st, windowId: 'win-B' });
+  a.kw.start('s');
+  b.kw.start('s');
+  const lastMoment = base + TTL_5M - MIN_LEFT_MS - C;
+  await clock.to(lastMoment + 10_000);
+  assert.equal(b.kw.get('s').active, true);
+  // A's window closes mid-ping, taking its claim back: nothing refreshed the cache, so B stops.
+  a.kw.dispose();
+  await clock.to(lastMoment + 10_000 + 2_000);
+  assert.equal(b.kw.get('s').stopped?.reason, 'expired');
+  assert.match(b.kw.get('s').stopped.message, /skipped because another window is refreshing it/);
+  assert.equal(b.spawns.length, 0);
+});
+
+test("5-minute TTL, the first ping fails and the views are 2 s late: the window that gave way steps in, and the session stays warm", async () => {
+  // The PR #111 re-review's second case. The window that gave way came back after its last moment to ping, so when the
+  // other window's ping failed, both stopped: one as failed, the other as expired, and nothing kept the session warm.
+  // Now the window that gave way looks again every SETTLE_MS near the end and refreshes the cache itself.
+  for (const mode of ['crossing', 'lastWins']) {
+    for (const offB of [-2000, 0, 150, 1000, 1999, 3000]) {
+      for (const after of [0, 20_000, 30_000, 40_000]) {
+        const at = `${mode}, B ${offB} ms later, pings take ${after / 1000} s`;
+        const r = await twoWindows({ delay: 2000, mode, offB, ttl: TTL_5M, plan: (n) => (n === 0 ? { events: failedResult, after } : { after }) });
+        assert.ok(!r.stopped.includes('expired'), `${at}: stopped ${r.stopped.join(', ')}`);
+        // The window whose ping failed may stop for want of time to retry it; the other carries on.
+        assert.ok(r.stopped.includes(undefined), `${at}: one window still keeps the session warm`);
+        assert.ok(r.stopped.every((s) => s === undefined || s === 'failed'), `${at}: stopped ${r.stopped.join(', ')}`);
+        // Views 2 s late often give two pings a refresh (keep-alive doc section 6), and the first has the failed one too.
+        assert.ok(r.per.every((n, i) => n >= 1 && n <= (i === 0 ? 3 : 2)), `${at}: pings per refresh ${r.per.join(', ')}`);
+      }
+    }
+  }
+});
+
 test("one globalState key per session: another session's write, from a view that is behind, leaves this one alone", async () => {
   for (const mode of ['crossing', 'lastWins']) {
     for (const ttl of [TTL_1H, TTL_5M]) {
-      // A third window writes another session's record at moments inside the two windows' claim.
-      for (const at of [25, 100, 1000, 1950, 2050, 3000, 4050]) {
+      // A third window keeps another session warm, through KeepWarm itself so that its writes go wherever the build
+      // puts them, and is due `at` ms after the two windows, so its claim and ping record land inside theirs. Under one
+      // key shared by every session, its write from a view 100 ms behind put back that key as it was, wiping the two
+      // windows' claims, and both pinged.
+      for (const at of [25, 50, 75, 100, 1000, 1950, 2050, 3000, 4050]) {
+        let c;
         const r = await twoWindows({
           delay: 100,
           mode,
           ttl,
           third: (clock, view, due) => {
-            clock.setTimer(() => view.update(sharedKey('sess-other'), { window: 'win-C', at: clock.now() }), due - T0 + at);
+            const period = ttl - marginFor(ttl);
+            c = setup({ clock, shared: view, windowId: 'win-C', st: { lastRequest: due - period + at, ttlMs: ttl, model: 'claude-haiku-test', contextTokens: 52_440 } });
+            c.kw.start('sess-other');
           },
         });
-        assert.deepEqual(r.per, [1, 1, 1], `${mode}, ${ttl / MIN}-minute TTL, write at +${at} ms`);
-        assert.deepEqual(r.stopped, [undefined, undefined]);
-        assert.equal(r.a.shared.get(sharedKey('sess-other')).window, 'win-C', 'and the other record is not touched');
+        const where = `${mode}, ${ttl / MIN}-minute TTL, the other session due +${at} ms`;
+        assert.deepEqual(r.per, [1, 1, 1], where);
+        assert.deepEqual(r.stopped, [undefined, undefined], where);
+        assert.equal(c.spawns.length, 3, `${where}: and the other session is kept warm as well`);
+        assert.equal(c.kw.get('sess-other').active, true, where);
       }
     }
   }
