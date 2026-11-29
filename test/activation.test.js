@@ -3087,11 +3087,26 @@ test('transcript zoom: a transcriptZoom edit made while a zoom step waits to be 
     assert.equal(zooms().length, before + 1, 'only the step itself was sent to the tab');
 
     // A late report of that write, while the next step waits, is not taken for an edit: the next step is still written.
+    // The same holds for any report that leaves the setting's value as it was (a Global change under a workspace's own level).
     await state.panels[0].onMessage({ command: 'zoom', step: 1 });
     state.changeConfig('transcriptZoom');
     assert.equal(zooms().at(-1).value, 200, 'the tab stays at the step');
     await waitFor(() => state.updates.length === 2, 'the next step to be written');
     assert.deepEqual(state.updates[1], ['transcriptZoom', 200]);
+
+    // Once an edit has replaced our write's level, an edit back to that level is an edit too, not a late report.
+    state.config.transcriptZoom = 130;
+    state.changeConfig('transcriptZoom');
+    assert.equal(zooms().at(-1).value, 130, 'the tab follows the edit to 130');
+    await state.panels[0].onMessage({ command: 'zoom', step: 1 });
+    assert.equal(zooms().at(-1).value, 150);
+    state.config.transcriptZoom = 200;
+    state.changeConfig('transcriptZoom');
+    assert.deepEqual(zooms().at(-1), { type: 'zoom', value: 200, show: false }, 'the tab follows the edit back to 200');
+    await new Promise((r) => setTimeout(r, 900));
+    assert.equal(state.updates.length, 2, 'the waiting step to 150 was dropped');
+    assert.equal(state.config.transcriptZoom, 200, 'the edit back to 200 is kept');
+    assert.equal(zooms().at(-1).value, 200);
     assert.deepEqual(state.errors, []);
   } finally {
     fs.rmSync(projectsDir, { recursive: true, force: true });

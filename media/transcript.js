@@ -736,8 +736,11 @@
       document.body.classList.toggle('hero-hidden', hero.getBoundingClientRect().bottom <= bar.getBoundingClientRect().bottom);
     window.addEventListener('scroll', placeStats, { passive: true });
     window.addEventListener('resize', placeStats);
-    // A live update can change the hero's height (new chips, a wrapped title) without a scroll.
-    new ResizeObserver(placeStats).observe(hero);
+    // A live update can change the hero's height (new chips, a wrapped title), or the bar's, without a scroll. Showing
+    // the bar's stats doesn't change its height (.topbar-stats is placed absolutely), so this can't feed back on itself.
+    const sizes = new ResizeObserver(placeStats);
+    sizes.observe(hero);
+    sizes.observe(bar);
     afterZoom.push(placeStats);
     placeStats();
     document.getElementById('to-top').addEventListener('click', () => window.scrollTo({ top: 0, behavior: 'smooth' }));
