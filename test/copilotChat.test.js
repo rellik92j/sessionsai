@@ -406,13 +406,19 @@ test('ending the chat lets the running turn finish and starts no more; stopNow a
   await b.chat.stopNow();
   assert.ok(b.spawns[0].child.killed);
 
-  const c = makeChat();
+  // The grace runs on a fake clock, so a slow machine cannot use it up between two checks.
+  const grace = 1000;
+  const clock = fakeClock();
+  const c = makeChat({ clock });
   c.chat.send('one');
-  const closing = c.chat.dispose(10);
+  const closing = c.chat.dispose(grace);
+  await tick();
+  clock.advance(grace - 1);
   await tick();
   assert.ok(!c.spawns[0].child.killed, 'a grace period first');
+  clock.advance(1);
+  assert.ok(c.spawns[0].child.killed, 'killed once the grace has passed');
   await closing;
-  assert.ok(c.spawns[0].child.killed);
   // Nothing running: resolves at once.
   await makeChat().chat.end();
 });
