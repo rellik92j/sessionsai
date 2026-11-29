@@ -6,6 +6,7 @@
 
 import { toolHint } from './sessionParser';
 import { ChatChild, ChatStatus, ExecutableSpec, LiveChat, LivePiece, SessionChat } from './claudeChat';
+import { GROUP_KILL_GRACE_MS } from './copilotProcess';
 
 /**
  * What the chat's picker offers. Copilot CLI cannot ask for approval in this mode (a request with no rule is declined
@@ -75,6 +76,18 @@ function obj(v: unknown): Record<string, unknown> | undefined {
 }
 
 const str = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
+
+/** The record a turn's output carries once the session has taken its message. */
+const isUserMessageRecord = (ev: unknown): boolean => obj(ev)?.type === 'user.message';
+
+/** Whether one line of a turn's output is that record; anything else, garbage included, is not. */
+function isUserMessage(line: string): boolean {
+  try {
+    return isUserMessageRecord(JSON.parse(line));
+  } catch {
+    return false;
+  }
+}
 
 function inputText(args: unknown): string {
   if (typeof args === 'string') {
@@ -328,10 +341,29 @@ export interface CopilotChatOptions {
   /** Messages taken back unsent (Stop, a process that would not start), for the message box. */
   onUnsent: (texts: string[]) => void;
   log: (line: string) => void;
+  /** The timers a kill waits on; the real ones unless a test passes a fake clock. */
+  clock?: ChatClock;
 }
 
+export interface ChatClock {
+  setTimeout: (f: () => void, ms: number) => unknown;
+  clearTimeout: (handle: unknown) => void;
+}
+
+const realClock: ChatClock = {
+  setTimeout: (f, ms) => setTimeout(f, ms),
+  clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+};
+
 /** How long to wait for the exit after a kill before giving up on hearing it. */
-const KILL_WAIT_MS = 2000;
+export const KILL_WAIT_MS = 2000;
+/**
+ * How long after a kill whose exit was never heard its process may still take its message. On macOS and Linux a
+ * stopped turn gets SIGTERM and only gets SIGKILL GROUP_KILL_GRACE_MS later, so until then a copilot slow to stop can
+ * still read stdin; after the SIGKILL it gets as long again as any kill's exit. Windows kills at once (taskkill /F),
+ * so the same wait is only longer than it needs to be there.
+ */
+export const HAND_BACK_WAIT_MS = GROUP_KILL_GRACE_MS + KILL_WAIT_MS;
 /** Window close: how long a running turn may carry on before it is stopped. */
 const TURN_GRACE_MS = 1500;
 
@@ -359,11 +391,19 @@ export class CopilotChat implements SessionChat {
   /** Resolves when the running turn's process has exited. */
   private exited?: Promise<void>;
   private onExited?: () => void;
+  /**
+   * Stopped turns given up on before their exit was heard, whose message copilot had not taken. Each message goes back
+   * to the box once its process can no longer take it: at its exit, or HAND_BACK_WAIT_MS after the kill. A
+   * user.message from that process first means it took the message after all, and it stays sent.
+   */
+  private handBacks = new Map<ChatChild, { text: string; stdout: string; timer: unknown }>();
+  private readonly clock: ChatClock;
   lastActivity = 0;
   mode: CopilotMode;
 
   constructor(private readonly opts: CopilotChatOptions) {
     this.mode = opts.mode;
+    this.clock = opts.clock ?? realClock;
   }
 
   get status(): ChatStatus {
@@ -407,7 +447,7 @@ export class CopilotChat implements SessionChat {
 
   /**
    * Stop: the running turn's process is killed; messages still waiting go back to the message box, and so does the
-   * running turn's own message once the process has exited, if copilot never took it.
+   * running turn's own message once its process has exited (or can no longer take it), if copilot never took it.
    */
   interrupt(): void {
     const dropped = this.queue.splice(0);
@@ -454,8 +494,8 @@ export class CopilotChat implements SessionChat {
       if (turnGraceMs <= 0) {
         this.kill();
       } else {
-        const timer = setTimeout(() => this.kill(), turnGraceMs);
-        void done.then(() => clearTimeout(timer));
+        const timer = this.clock.setTimeout(() => this.kill(), turnGraceMs);
+        void done.then(() => this.clock.clearTimeout(timer));
       }
     }
     return done;
@@ -473,13 +513,46 @@ export class CopilotChat implements SessionChat {
     } catch {
       // Already gone.
     }
-    // A kill whose exit is never reported must not hold up whoever waits for it (window close above all).
-    setTimeout(() => {
+    // A kill whose exit is never reported must not hold up whoever waits for it (window close above all). The turn
+    // ends here, but its message, if copilot had not taken it, only goes back once the process can no longer take it.
+    this.clock.setTimeout(() => {
       if (this.child === child) {
         this.opts.log('No exit reported after the kill; no longer waiting for it.');
-        this.onExit(child, null, 'SIGTERM');
+        this.onExit(child, null, 'SIGTERM', false);
       }
     }, KILL_WAIT_MS);
+  }
+
+  /** Output from a stopped turn's process the chat no longer waits on: only a user.message matters, and only to it. */
+  private onStaleStdout(child: ChatChild, chunk: string): void {
+    const pending = this.handBacks.get(child);
+    if (!pending) {
+      return;
+    }
+    pending.stdout += chunk;
+    const lines = pending.stdout.split('\n');
+    pending.stdout = lines.pop() ?? '';
+    if (lines.some(isUserMessage)) {
+      this.opts.log('A stopped turn took its message after all; it stays sent.');
+      this.clock.clearTimeout(pending.timer);
+      this.handBacks.delete(child);
+    }
+  }
+
+  /** A stopped turn's process has exited, or has had as long as it can take: its untaken message goes back. */
+  private handBack(child: ChatChild): void {
+    const pending = this.handBacks.get(child);
+    if (!pending) {
+      return;
+    }
+    this.clock.clearTimeout(pending.timer);
+    this.handBacks.delete(child);
+    if (isUserMessage(pending.stdout)) {
+      return;
+    }
+    this.opts.log('A stopped turn never took its message; it goes back to the box.');
+    this.opts.onUnsent([pending.text]);
+    this.opts.onChange();
   }
 
   private pump(): void {
@@ -513,11 +586,15 @@ export class CopilotChat implements SessionChat {
     this.child = child;
     this.exited = new Promise<void>((resolve) => (this.onExited = resolve));
     child.stdin?.on('error', (err) => this.opts.log(`stdin: ${err.message}`));
-    child.stdout?.on('data', (chunk) => this.onStdout(String(chunk)));
+    // A stopped process can still print after the chat stopped waiting for it, even once the next turn runs: its
+    // output and exit belong to it, never to whichever turn is current.
+    child.stdout?.on('data', (chunk) => (this.child === child ? this.onStdout(String(chunk)) : this.onStaleStdout(child, String(chunk))));
     child.stderr?.on('data', (chunk) => {
       const s = String(chunk);
       this.opts.log(`stderr: ${s.trimEnd()}`);
-      this.keepTail(s);
+      if (this.child === child) {
+        this.keepTail(s);
+      }
     });
     child.on('error', (err) => {
       // ENOENT and the like arrive here, after spawn() returned.
@@ -527,7 +604,7 @@ export class CopilotChat implements SessionChat {
         this.failStart(err.message);
       }
     });
-    child.on('exit', (code, signal) => this.onExit(child, code, signal));
+    child.on('exit', (code, signal) => (this.child === child ? this.onExit(child, code, signal) : this.handBack(child)));
     try {
       child.stdin?.write(text);
       child.stdin?.end();
@@ -577,7 +654,7 @@ export class CopilotChat implements SessionChat {
         this.keepTail(line);
         continue;
       }
-      if (obj(ev)?.type === 'user.message') {
+      if (isUserMessageRecord(ev)) {
         this.taken = true;
       }
       changed = this.live.applyCopilot(ev) || changed;
@@ -593,7 +670,8 @@ export class CopilotChat implements SessionChat {
     this.exited = undefined;
   }
 
-  private onExit(child: ChatChild, code: number | null, signal: string | null): void {
+  /** The turn's process exited, or (heard false) a kill's exit was given up on and the process may still be running. */
+  private onExit(child: ChatChild, code: number | null, signal: string | null, heard = true): void {
     if (this.child !== child) {
       return;
     }
@@ -622,7 +700,14 @@ export class CopilotChat implements SessionChat {
       // Stopped before the session took the message: it was never sent, so it goes back to the box. Messages sent
       // after Stop stay queued and run next, as they would after any stopped turn.
       this.live.dropInFlight();
-      this.opts.onUnsent([this.inFlight]);
+      if (heard) {
+        this.opts.onUnsent([this.inFlight]);
+      } else {
+        // Still possibly running: on macOS and Linux it may not even have had its SIGKILL yet. Back to the box only
+        // once it can no longer take the message (the kill was KILL_WAIT_MS ago).
+        const timer = this.clock.setTimeout(() => this.handBack(child), HAND_BACK_WAIT_MS - KILL_WAIT_MS);
+        this.handBacks.set(child, { text: this.inFlight, stdout: '', timer });
+      }
     }
     this.live.endTurn();
     this.lastTurn = { durationMs: Date.now() - this.started, error: failed || undefined, interrupted: stopped || undefined };
