@@ -128,7 +128,8 @@ export interface LoggedImage {
   block: number;
   /**
    * Where the line starts in the log file, in bytes (UTF-8, as on disk), so the image is read from there alone
-   * (readLoggedImages) rather than from the whole log.
+   * (readLoggedImages) rather than from the whole log. Counted from the decoded text, which is the bytes on disk unless
+   * the log holds invalid UTF-8; fixImageRanges then takes it from the bytes.
    */
   offset: number;
   /** The line's length in bytes, without its `\n` (a `\r` before it, or a byte-order mark on line 0, is counted). */

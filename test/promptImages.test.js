@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { parseTranscript, records, numberedRecords } = require('../out/sessionParser');
-const { readLoggedImages } = require('../out/loggedImages');
+const { fixImageRanges, readLoggedImages } = require('../out/loggedImages');
 
 const fixture = (...p) => path.join(__dirname, 'fixtures', ...p);
 const read = (...p) => fs.readFileSync(fixture(...p), 'utf8');
@@ -140,6 +140,46 @@ test('byte ranges count UTF-8 bytes, a byte-order mark on line 0 and CRLF line e
   await check(crlf, fs.readFileSync(crlf, 'utf8'));
   const [first] = prompts(fs.readFileSync(crlf, 'utf8'))[0].images;
   assert.equal(fs.readFileSync(crlf)[first.offset + first.length - 1], 0x0d, 'the range ends with the line\'s \\r');
+});
+
+test('a line torn mid-character before an image line: the range is taken from the bytes on disk, and the image loads', async (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, 'torn.jsonl');
+  const lines = read('claude-code', 'image-bom-multibyte.jsonl').split('\n');
+  const emoji = Buffer.from('🎨');
+  // After line 0: a line cut after half an emoji, then one with a lone 0xE9 (latin-1 é), each followed by more log.
+  const raw = Buffer.concat([
+    Buffer.from(lines[0] + '\n'),
+    Buffer.from('{"type":"assistant","text":"'),
+    emoji.subarray(0, 2),
+    Buffer.from('\n{"type":"assistant","text":"caf'),
+    Buffer.from([0xe9]),
+    Buffer.from('"}\n'),
+    Buffer.from(lines.slice(1).join('\n')),
+  ]);
+  fs.writeFileSync(file, raw);
+  assert.equal(require('node:buffer').isUtf8(raw), false);
+  const text = raw.toString('utf8');
+  const entries = parseTranscript(text);
+  const images = entries.filter((e) => e.role === 'user').flatMap((e) => e.images);
+  assert.deepEqual(images.map((i) => i.line), [0, 4]);
+  // Counted from the decoded text, the second range is off: each invalid byte became U+FFFD, 3 bytes.
+  assert.notEqual(images[1].offset, byteRange(file, 4).offset);
+  fixImageRanges(raw, entries);
+  assert.deepEqual(images.map(({ offset, length }) => ({ offset, length })), [byteRange(file, 0), byteRange(file, 4)]);
+  assert.deepEqual(await readLoggedImages(file, images), [`data:image/png;base64,${PNG}`, `data:image/png;base64,${PNG}`]);
+
+  // A valid log is left as the parser placed it.
+  const valid = fixture('claude-code', 'image-prompt.jsonl');
+  const validEntries = parseTranscript(fs.readFileSync(valid, 'utf8'));
+  const before = JSON.stringify(validEntries);
+  fixImageRanges(fs.readFileSync(valid), validEntries);
+  assert.equal(JSON.stringify(validEntries), before);
+  // An image line past the end of the bytes (they changed since the parse) gets an empty range, which reads as nothing.
+  const gone = { ...images[1], line: 99 };
+  fixImageRanges(raw, [{ role: 'user', parts: [], images: [gone] }]);
+  assert.equal(gone.length, 0);
+  assert.deepEqual(await readLoggedImages(file, [gone]), [undefined]);
 });
 
 test('a 48-image request on a 50 MB log reads only the image lines', async (t) => {

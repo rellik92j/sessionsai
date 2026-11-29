@@ -1,8 +1,36 @@
 // Reads a prompt's images back out of the session's log, each from its own line only (SA-111).
 // No VS Code imports here so it can be unit-tested with plain Node.
 
+import { isUtf8 } from 'buffer';
 import { promises as fs } from 'fs';
-import { imageFromLogLine, LoggedImage } from './sessionParser';
+import { imageFromLogLine, LoggedImage, TranscriptEntry } from './sessionParser';
+
+/**
+ * Makes the byte ranges the parser gave the entries' images right for the log's bytes as on disk (`raw`, the bytes the
+ * parsed text was decoded from). The parser counts the UTF-8 bytes of the decoded text, which are the bytes on disk
+ * unless the log holds invalid UTF-8 (a line torn mid-character): each invalid byte decoded as U+FFFD, 3 bytes, and
+ * every later range would be off. Only then are the ranges taken again from the raw bytes, by line, up to the last
+ * image's line; a valid log (the usual case) is checked in one native pass and left as it is.
+ */
+export function fixImageRanges(raw: Buffer, entries: readonly TranscriptEntry[]): void {
+  const images = entries.flatMap((e) => (e.role === 'user' ? e.images ?? [] : []));
+  if (!images.length || isUtf8(raw)) {
+    return;
+  }
+  images.sort((a, b) => a.line - b.line);
+  let line = 0;
+  let start = 0;
+  for (const image of images) {
+    // Decoding never adds or drops a `\n` (an ASCII byte is never part of an invalid sequence), so lines are the same.
+    for (; line < image.line && start <= raw.length; line++) {
+      const nl = raw.indexOf(0x0a, start);
+      start = nl === -1 ? raw.length + 1 : nl + 1;
+    }
+    const nl = raw.indexOf(0x0a, start);
+    image.offset = start;
+    image.length = start > raw.length ? 0 : (nl === -1 ? raw.length : nl) - start;
+  }
+}
 
 /**
  * The images, as `data:` URIs in the order given, each read from the bytes of the log line the parser found it on

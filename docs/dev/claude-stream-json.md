@@ -659,7 +659,9 @@ compress) was answered correctly at $0.0026. Claude Code re-encoded it before se
    reads just that line's bytes from the log the tab was drawn from (`readLoggedImages`, SA-111: never the whole file,
    so a 48-image request on a 50 MB log reads about 1 MB), checks the uuid, the type and the base64, and sends a
    `data:` URI back. The offsets count UTF-8 bytes as on disk; a byte-order mark on line 0 and a `\r` before each `\n`
-   are part of their line and trimmed before parsing. It reads nothing else: an id the page was not drawn with gets no
+   are part of their line and trimmed before parsing. The parser counts them from the decoded text; a log with invalid
+   UTF-8 (a line torn mid-character, decoded as U+FFFD) has the ranges taken again from its bytes, line by line
+   (`fixImageRanges`), so the images after the torn line still load. It reads nothing else: an id the page was not drawn with gets no
    image. An image that cannot be read (log rewritten or cut short so the range no longer holds the record, block gone,
    another type, over 20 MB) shows `[image]`. The page keeps at most 60 images or 48 M characters of them, letting
    go of the least recently shown ones out of view first.

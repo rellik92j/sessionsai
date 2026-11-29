@@ -42,7 +42,7 @@ import {
   usd,
 } from './keepWarmView';
 import { LiveProcess, LiveSessions, liveWarning, readRunningTasks, renderLiveNotice, RunningTask, settleWaitingFromDisk, tasksOf } from './liveSessions';
-import { readLoggedImages } from './loggedImages';
+import { fixImageRanges, readLoggedImages } from './loggedImages';
 import { renderMarkdown } from './markdown';
 import { projectName, projectPath, SessionModel } from './model';
 import { imagesLabel, LoggedImage, LOGGED_IMAGE_TYPES, parseTranscript, SessionInfo, SubagentRun, TranscriptEntry, TranscriptPart, TurnStats } from './sessionParser';
@@ -1724,12 +1724,17 @@ export class TranscriptPanels {
     try {
       if (run?.file) {
         // The run's own log; its nested subagents, if any, show as the tool calls that started them.
-        entries = parseTranscript(await fs.readFile(run.file, 'utf8'), { sidechain: true });
+        // Read as bytes, so the prompts' images can be placed in them (fixImageRanges).
+        const raw = await fs.readFile(run.file);
+        entries = parseTranscript(raw.toString('utf8'), { sidechain: true });
+        fixImageRanges(raw, entries);
       } else {
         const subagents = isClaude(session) ? await readSubagentRuns(session.filePath, session.id) : [];
-        logText = await fs.readFile(session.filePath, 'utf8');
+        const raw = await fs.readFile(session.filePath);
+        logText = raw.toString('utf8');
         const read = parseTranscriptAndTasks(session, logText, subagents);
         entries = read.entries;
+        fixImageRanges(raw, entries);
         tab.tasks = read.tasks && (await settleWaitingFromDisk(read.tasks, session.filePath, session.id));
       }
     } catch (err) {
