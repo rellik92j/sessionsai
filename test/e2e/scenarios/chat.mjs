@@ -2,7 +2,7 @@
 // while an ended chat finishes, and what Resume and Open in Claude Code Chat do while a chat is replying or the
 // session is live in another Claude Code process. See docs/dev/e2e.md for how to add a scenario.
 
-import { appendFileSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { assert, chatHere, click, events, frameWith, logPath, logText, logged, modal, openTranscript, send, sidebar, sidebarMenu, tab, transcript, waitEvent, waitFor } from '../harness.mjs';
 
@@ -787,6 +787,57 @@ const SCENARIOS = [
         assert(s.five.level === level, `at ${usedPct} the label reads ${text} but the colour is "${s.five.level}", not "${level}"`);
         assert(new RegExp(`\\b${level}\\b`).test(s.strip?.level ?? ''), `at ${usedPct} the top bar item is "${s.strip?.level}", not "${level}"`);
       }
+    },
+  },
+  {
+    name: 'check-usage-now',
+    prompt: 'E2E check the plan usage now',
+    async run(ctx) {
+      /** The "Check now" process's events: they carry no session, so they are read from all of them. */
+      const checks = (from) => events(ctx.s).filter((e) => e.i >= from && e.event.startsWith('usage-check-'));
+      const line = async () =>
+        (await transcript(ctx)).evaluate(() => {
+          const box = document.getElementById('limits');
+          const button = document.getElementById('limits-check');
+          return {
+            visible: !!box && !box.hidden,
+            button: button ? { text: button.textContent.trim(), disabled: button.disabled } : undefined,
+            five: box?.querySelector('.limit[data-window="five_hour"] .limit-pct')?.textContent,
+            week: box?.querySelector('.limit[data-window="seven_day"] .limit-pct')?.textContent,
+            age: box?.querySelector('.limits-age')?.textContent || '',
+            rows: box?.querySelectorAll('.limit').length ?? 0,
+            /** The line's parts, as their text: ["Plan usage", "Check now"] when it has no figures. */
+            parts: box ? [...box.children].map((el) => el.textContent.trim()) : [],
+          };
+        });
+      const from = events(ctx.s).length;
+      await openTranscript(ctx);
+      // With or without figures from an earlier scenario, the line has Check now, and opening the tab checked nothing.
+      await waitFor('the Plan usage line to offer Check now', async () => (await line()).button?.text === 'Check now', 10_000);
+      const opened = await line();
+      assert(opened.visible, 'the Plan usage line is hidden');
+      // Run on its own in a fresh sandbox, no figures have been read yet: the line is just "Plan usage" and Check now.
+      if (!opened.rows) {
+        assert(JSON.stringify(opened.parts) === '["Plan usage","Check now"]', `with no figures the line is ${JSON.stringify(opened.parts)}`);
+      }
+      await new Promise((r) => setTimeout(r, 1000));
+      assert(!checks(from).length, `opening the transcript started a usage check: ${JSON.stringify(checks(from))}`);
+      // No chat is running: the click starts one short process with no session, which answers get_usage and exits.
+      await click(ctx, '#limits-check');
+      await waitFor('the check to show 23% of the 5-hour window', async () => (await line()).five === '23%', 15_000);
+      const s = await line();
+      assert(s.week === '64%', `the weekly window reads ${s.week}`);
+      assert(s.age === 'Read just now', `the age reads "${s.age}"`);
+      assert(s.button?.text === 'Check now' && !s.button.disabled, `after the check the button is ${JSON.stringify(s.button)}`);
+      const started = checks(from).filter((e) => e.event === 'usage-check-start');
+      assert(started.length === 1, `${started.length} check processes started`);
+      assert(!started[0].args.includes('--resume'), `the check resumed a session: ${started[0].args.join(' ')}`);
+      // In a new folder of its own, not the shared temp folder, and the folder is removed once the process has gone.
+      const dir = started[0].cwd;
+      assert(path.basename(dir).startsWith('sessionsai-usage-'), `the check ran in ${dir}`);
+      assert(!events(ctx.s, ctx.id).some((e) => e.i >= from && e.event === 'start'), 'a chat process started for the session');
+      await waitFor('the check process to exit', () => checks(from).some((e) => e.event === 'usage-check-exit'), 10_000);
+      await waitFor('the check folder to be removed', () => !existsSync(dir), 5_000);
     },
   },
   {

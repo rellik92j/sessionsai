@@ -31,6 +31,7 @@ import { parseTranscriptAndTasks } from './transcripts';
 import { diffBlocks, logSignature } from './transcriptUpdate';
 import { canResumeIn, ContinueTarget, isClaude, NO_FOLDER, sessionKey, SessionSource, SourceInfo, SOURCES, sourceOf } from './sources';
 import { UsageSummary } from './usage';
+import { shortReason, UsageChecker } from './usageCheck';
 import { LimitsView, limitsView, mergeLimits, normalizeLimits, UsageLimits } from './usageLimits';
 
 type ToolPart = Extract<TranscriptPart, { kind: 'tool_use' }>;
@@ -220,6 +221,8 @@ export class TranscriptPanels {
   private zoomSaved = this.zoom;
   /** The plan's usage limits as last read by any chat in this window. */
   private usageLimits?: UsageLimits;
+  /** "Check now" on the Plan usage line: one short CLI process at a time, started only by a click. */
+  private readonly usageChecker = new UsageChecker({ launch: usageCheckLaunch, spawn: spawnChat, log: (line) => logChat(line) });
 
   constructor(
     private readonly extensionUri: vscode.Uri,
@@ -352,12 +355,35 @@ export class TranscriptPanels {
     } catch {
       // Not stored: the open tabs still show them.
     }
-    const view = limitsView(merged);
+    this.postLimits({ type: 'limits', limits: limitsView(merged) });
+  }
+
+  /** Sends `msg` to every tab that shows the Plan usage line: a Claude Code session's own tab. */
+  private postLimits(msg: Record<string, unknown>): void {
     for (const tab of this.tabs()) {
       if (!tab.run && tab.shown && isClaude(tab.session)) {
-        panelPost(tab, { type: 'limits', limits: view });
+        panelPost(tab, msg);
       }
     }
+  }
+
+  /**
+   * "Check now" clicked: asks a short CLI process with no session for the usage limits (doc section 11). Every tab shows
+   * that it is checking, then the new figures or why there are none; the old figures stay. A click while a check is
+   * running is ignored.
+   */
+  private async checkLimits(): Promise<void> {
+    const check = this.usageChecker.check();
+    if (!check) {
+      return;
+    }
+    this.postLimits({ type: 'limitsCheck', checking: true });
+    const r = await check;
+    if (r.ok) {
+      this.gotLimits(r.limits);
+    }
+    // A long reason (a stderr line, a path) is cut to fit the line; the output channel has the whole of it.
+    this.postLimits({ type: 'limitsCheck', checking: false, error: r.ok ? undefined : shortReason(r.error) });
   }
 
   /** Sends the page the notice, when it has changed since the page last got it. */
@@ -673,6 +699,11 @@ export class TranscriptPanels {
           break;
         case 'chatRemote':
           await this.chatRemote(tab, msg.on === true);
+          break;
+        case 'checkLimits':
+          if (!tab.run && isClaude(tab.session)) {
+            await this.checkLimits();
+          }
           break;
         case 'chatPermission':
           // Allow, Allow for this session, or Deny on a permission card. An answer to a card that is no longer the open
@@ -1076,6 +1107,7 @@ export class TranscriptPanels {
       clearTimeout(this.zoomTimer);
       void this.writeZoom();
     }
+    this.usageChecker.dispose();
     for (const chat of [...this.closing.keys()]) {
       void chat.dispose(turnGraceMs, graceMs);
     }
@@ -1205,7 +1237,7 @@ export class TranscriptPanels {
             }
           : undefined,
       liveNotice: run ? undefined : this.liveHtml(tab),
-      limits: !run && isClaude(session) ? { view: limitsView(this.currentLimits()) } : undefined,
+      limits: !run && isClaude(session) ? { view: limitsView(this.currentLimits()), checking: this.usageChecker.busy } : undefined,
       highlight: tab.highlight,
       preview: tab.preview,
       insights,
@@ -1378,6 +1410,20 @@ function chatLaunch(session: SessionInfo): { exe: string; cwd?: string } | { err
   const command = vscode.workspace.getConfiguration('claudeSessions').get<string>('claudeCommand', 'claude') || 'claude';
   const found = resolveClaudeExecutable(command, resolveEnv());
   return 'error' in found ? found : { exe: found.exe, cwd };
+}
+
+/**
+ * What "Check now" starts: claude.exe, as for the chat. UsageChecker runs it in a new empty folder of its own under the
+ * temp folder, so no project's settings, hooks or CLAUDE.md apply (doc section 11).
+ */
+function usageCheckLaunch(): { exe: string } | { error: string } {
+  const standIn = process.env[STAND_IN_ENV];
+  if (standIn) {
+    return { exe: standIn };
+  }
+  const command = vscode.workspace.getConfiguration('claudeSessions').get<string>('claudeCommand', 'claude') || 'claude';
+  const found = resolveClaudeExecutable(command, resolveEnv());
+  return 'error' in found ? found : { exe: found.exe };
 }
 
 function resolveEnv() {
@@ -1638,7 +1684,7 @@ interface HtmlOptions {
    * Show the plan's usage limits (a Claude Code session's own tab), starting with `view`, the figures last read; a chat
    * sends newer ones as they come.
    */
-  limits?: { view?: LimitsView };
+  limits?: { view?: LimitsView; checking?: boolean };
   /** What the session did, for the side panel; collected from `entries` when omitted. */
   insights?: SessionInsights;
   /** Search words for transcript.js to mark. */
@@ -2496,7 +2542,7 @@ function buildPage(session: SessionInfo, o: HtmlOptions, parts: PageParts): stri
   <h1>${escapeHtml(title)}</h1>
   <div class="chips">${parts.chips}</div>
   <div class="hero-stats" id="hero-stats">${parts.heroStats}</div>
-  ${o.limits ? `<div class="limits" id="limits" role="group" aria-label="Plan usage limits" data-limits="${escapeHtml(JSON.stringify(o.limits.view ?? null))}" hidden></div>` : ''}
+  ${o.limits ? `<div class="limits" id="limits" role="group" aria-label="Plan usage limits" data-limits="${escapeHtml(JSON.stringify(o.limits.view ?? null))}"${o.limits.checking ? ' data-checking="1"' : ''} hidden></div>` : ''}
   ${
     toolCount
       ? `<label class="switch"><input type="checkbox" id="show-tools" data-tools-toggle checked><span class="track"><span class="thumb"></span></span><span data-tool-label>${parts.toolLabel}</span></label>`
