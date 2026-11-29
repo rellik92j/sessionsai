@@ -787,6 +787,19 @@ button.side-row:hover, a.side-row:hover { background: var(--vscode-list-hoverBac
 .side-sub { flex: 1 0 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 11.5px; order: 3; }
 .side-sub:empty { display: none; }
 .side-sub code { font-family: var(--mono); font-size: 11px; }
+/* A running subagent's current step, under its counts. */
+.side-step {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  flex: 1 0 100%;
+  min-width: 0;
+  order: 4;
+  color: var(--vscode-charts-yellow, #cca700);
+  font-size: 11.5px;
+}
+.side-step > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.side-step .codicon { flex: none; font-size: 11px; }
 .side-badge { flex: none; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
 .side-tag {
   margin-left: 6px;

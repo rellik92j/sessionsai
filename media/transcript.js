@@ -810,6 +810,8 @@
       const expanded = Array.from(sideBody.querySelectorAll('details[data-section]'))
         .filter((d) => !d.querySelector('[data-more]') && d.querySelector('[data-extra]'))
         .map((d) => d.dataset.section);
+      // A running subagent redraws the panel every second or so; whatever had the keyboard keeps it.
+      const focus = sideFocus(sideBody);
       sideBody.innerHTML = u.side;
       for (const id of expanded) {
         const d = sideBody.querySelector(`details[data-section="${id}"]`);
@@ -818,6 +820,7 @@
       }
       applyFills(sideBody);
       wireSections();
+      focus?.();
     }
     updateCache();
 
@@ -829,6 +832,30 @@
       }
     }
     onScroll();
+  }
+
+  /**
+   * Notes which element in `root` has the keyboard, by what it does (data-cmd and data-arg, the nth of the same) or,
+   * for a section heading, by its section, and returns a function that focuses the same element once `root` has been
+   * drawn again. Undefined when nothing in `root` has the keyboard.
+   */
+  function sideFocus(root) {
+    const el = document.activeElement;
+    if (!el || el === root || !root.contains(el)) return undefined;
+    const { cmd, arg } = el.dataset || {};
+    if (cmd) {
+      const same = (r) => [...r.querySelectorAll('[data-cmd]')].filter((b) => b.dataset.cmd === cmd && b.dataset.arg === arg);
+      const index = same(root).indexOf(el);
+      return () => {
+        const again = same(root);
+        (again[index] || again[0])?.focus({ preventScroll: true });
+      };
+    }
+    const section = el.tagName === 'SUMMARY' ? el.parentElement?.dataset.section : undefined;
+    if (section) {
+      return () => root.querySelector(`details[data-section="${CSS.escape(section)}"] > summary`)?.focus({ preventScroll: true });
+    }
+    return undefined;
   }
 
   /** Replaces the blocks that changed and adds the new ones; returns how many messages were added. */

@@ -379,3 +379,26 @@ test('subagent runs know their log file and agent id, and are found by it only f
   const t = parseTranscript(read(BG), { sessionId: BG, subagents: await readSubagentRuns(logOf(BG), BG) });
   assert.ok(t.filter((e) => e.subagent?.toolUseId === 'toolu_R').every((e) => !e.subagent.agentId), 'no open control for the missing log');
 });
+
+test("the details panel's subagents say which ran in the background and which still wait for their call's result", async () => {
+  const { collectInsights } = require('../out/insights');
+  const runs = await readSubagentRuns(logOf(ID), ID);
+  const done = collectInsights(parseTranscript(read(ID), { sessionId: ID, subagents: runs })).subagents;
+  assert.deepEqual(
+    done.map((a) => [a.agentId, !!a.background, !!a.pending]),
+    [
+      ['a1111111111111111', true, false],
+      ['a2222222222222222', false, false],
+    ],
+  );
+  // The log cut before the one-off drafter's result: its call is still pending.
+  const lines = read(ID).split('\n');
+  const call = lines.findIndex((l) => l.includes('"tool_use"') && l.includes('Draft release notes'));
+  const callId = JSON.parse(lines[call]).message.content.find((p) => p.type === 'tool_use' && p.input?.description === 'Draft release notes').id;
+  const result = lines.findIndex((l) => l.includes('"tool_result"') && l.includes(`"${callId}"`));
+  assert.ok(result > call && call > 0);
+  const cut = lines.slice(0, result).join('\n') + '\n';
+  const pending = collectInsights(parseTranscript(cut, { sessionId: ID, subagents: runs })).subagents.find((a) => a.description === 'Draft release notes');
+  assert.equal(pending.pending, true);
+  assert.equal(pending.background, undefined);
+});

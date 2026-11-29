@@ -2638,6 +2638,190 @@ test('a session live in another Claude Code process: shown on its card and trans
   }
 });
 
+test("Session details: a subagent's row shows its tokens and tool uses, and its current step while it runs, following its own log", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-progress-'));
+  const projectsDir = path.join(root, 'claude');
+  const registry = path.join(root, 'sessions');
+  const noSources = path.join(root, 'none');
+  const id = '0e0e0e0e-1111-4222-8333-944455556666';
+  const AGENT = 'a7777777777777777';
+  const runLines = fs.readFileSync(path.join(__dirname, 'fixtures', 'claude-code', 'subagent-progress.jsonl'), 'utf8').split('\n').filter(Boolean);
+  try {
+    const dir = path.join(projectsDir, 'C--repo');
+    const common = { sessionId: id, cwd: 'C:\\repo', version: '2.1.332', isSidechain: false };
+    writeSession(dir, id, [
+      { ...common, type: 'user', message: { role: 'user', content: 'Find where tokens are counted.' }, uuid: 'm1', timestamp: '2026-10-05T09:59:58.000Z' },
+      {
+        ...common,
+        type: 'assistant',
+        message: {
+          id: 'msg_main_1',
+          role: 'assistant',
+          model: 'claude-opus-4-1',
+          content: [{ type: 'tool_use', id: 'toolu_prog_agent', name: 'Agent', input: { subagent_type: 'general-purpose', description: 'Find the token counting', prompt: 'Find where the usage tile counts tokens.' } }],
+          stop_reason: 'tool_use',
+          usage: { input_tokens: 3, output_tokens: 5 },
+        },
+        uuid: 'm2',
+        timestamp: '2026-10-05T09:59:59.000Z',
+      },
+    ]);
+    const sub = path.join(dir, id, 'subagents');
+    fs.mkdirSync(sub, { recursive: true });
+    const runLog = path.join(sub, `agent-${AGENT}.jsonl`);
+    fs.writeFileSync(runLog, runLines.slice(0, 6).join('\n') + '\n');
+    fs.writeFileSync(path.join(sub, `agent-${AGENT}.meta.json`), JSON.stringify({ agentType: 'general-purpose', isBuiltIn: true, description: 'Find the token counting', toolUseId: 'toolu_prog_agent' }));
+    relocate(dir, 'C:\\repo', path.join(root, 'repo'));
+    fs.mkdirSync(registry, { recursive: true });
+    const regFile = path.join(registry, `${process.pid}.json`);
+    const entry = { pid: process.pid, sessionId: id, cwd: path.join(root, 'repo'), startedAt: Date.parse('2026-10-05T09:00:00.000Z'), kind: 'interactive', entrypoint: 'cli', status: 'busy' };
+    fs.writeFileSync(regFile, JSON.stringify(entry));
+    const state = {
+      projectsDir,
+      config: { copilotDir: noSources, vscodeUserDir: noSources },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+    };
+    const { last } = await activateWithSidebar(state);
+    const card = () => last('state').groups.flatMap((g) => g.sessions).find((c) => c.id === `claude:${id}`);
+    await waitFor(() => card()?.live, 'the card to show the session live');
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${id}` });
+    const agentsOf = (html) => /<details class="side-section" data-section="agents"[\s\S]*?<\/details>/.exec(html)?.[0] ?? '';
+    const first = agentsOf(state.panels[0].webview.html);
+    assert.match(first, /class="side-row subagent-row running" data-cmd="openSubagent" data-arg="a7777777777777777"/);
+    assert.match(first, /<span class="side-sub">general-purpose · 2 tool uses · 6\.2k in · 70 out<\/span>/);
+    assert.match(first, /<span class="side-step"><i class="codicon codicon-loading codicon-modifier-spin"><\/i><span>Bash: npm test<\/span><\/span>/);
+
+    // The run's log grows: only the side panel is sent, with the new step and counts.
+    const watcher = state.watchers.find((w) => !w.disposed && w.pattern.pattern === `${id}/subagents/*.jsonl`);
+    assert.ok(watcher, "the tab watches the session's subagent logs");
+    assert.equal(watcher.pattern.base.fsPath, dir);
+    const sides = () => state.panelPosts.filter((m) => m.type === 'update' && typeof m.side === 'string' && !m.patch).map((m) => agentsOf(m.side));
+    fs.appendFileSync(runLog, runLines.slice(6, 10).join('\n') + '\n');
+    watcher.change.forEach((f) => f());
+    await waitFor(() => sides().some((s) => s.includes('Grep formatTokens')), 'the row to show the new step');
+    assert.match(sides().at(-1), /3 tool uses · 9\.5k in · 90 out/);
+
+    // The process exits: the run cannot be running any more, so its step goes and its counts stay.
+    fs.rmSync(regFile);
+    const regWatcher = state.watchers.find((w) => !w.disposed && w.pattern.base.fsPath === registry);
+    regWatcher.change.forEach((f) => f());
+    await waitFor(() => !card().live, 'the card to stop showing the session live');
+    await waitFor(() => !sides().at(-1).includes('side-step'), 'the step to go once the process has exited');
+    assert.match(sides().at(-1), /3 tool uses · 9\.5k in · 90 out/);
+    // Live again: the step is back.
+    fs.writeFileSync(regFile, JSON.stringify(entry));
+    regWatcher.change.forEach((f) => f());
+    await waitFor(() => sides().at(-1).includes('Grep formatTokens'), 'the step to come back');
+
+    // It ends its turn: the step goes, the final totals stay.
+    fs.appendFileSync(runLog, runLines.slice(10).join('\n') + '\n');
+    watcher.change.forEach((f) => f());
+    await waitFor(() => /3 tool uses · 13k in · 105 out/.test(sides().at(-1)), 'the final totals');
+    assert.doesNotMatch(sides().at(-1), /side-step|subagent-row running/);
+    assert.deepEqual(state.errors, []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Session details: a run whose log changes before it is tied to its Agent call is drawn in once it is, and rows keep updating under writes that never pause", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-progress-late-'));
+  const projectsDir = path.join(root, 'claude');
+  const registry = path.join(root, 'sessions');
+  const noSources = path.join(root, 'none');
+  const id = '0e0e0e0e-1111-4222-8333-944455556666';
+  const AGENT = 'a7777777777777777';
+  const runLines = fs.readFileSync(path.join(__dirname, 'fixtures', 'claude-code', 'subagent-progress.jsonl'), 'utf8').split('\n').filter(Boolean);
+  try {
+    const dir = path.join(projectsDir, 'C--repo');
+    const common = { sessionId: id, cwd: 'C:\\repo', version: '2.1.332', isSidechain: false };
+    writeSession(dir, id, [
+      { ...common, type: 'user', message: { role: 'user', content: 'Find where tokens are counted.' }, uuid: 'm1', timestamp: '2026-10-05T09:59:58.000Z' },
+      {
+        ...common,
+        type: 'assistant',
+        message: {
+          id: 'msg_main_1',
+          role: 'assistant',
+          model: 'claude-opus-4-1',
+          content: [{ type: 'tool_use', id: 'toolu_prog_agent', name: 'Agent', input: { subagent_type: 'general-purpose', description: 'Find the token counting', prompt: 'Find where the usage tile counts tokens.' } }],
+          stop_reason: 'tool_use',
+          usage: { input_tokens: 3, output_tokens: 5 },
+        },
+        uuid: 'm2',
+        timestamp: '2026-10-05T09:59:59.000Z',
+      },
+    ]);
+    // The run's first lines are on disk, but its meta file, which ties it to the Agent call, is not yet.
+    const sub = path.join(dir, id, 'subagents');
+    fs.mkdirSync(sub, { recursive: true });
+    const runLog = path.join(sub, `agent-${AGENT}.jsonl`);
+    fs.writeFileSync(runLog, runLines.slice(0, 3).join('\n') + '\n');
+    relocate(dir, 'C:\\repo', path.join(root, 'repo'));
+    fs.mkdirSync(registry, { recursive: true });
+    const entry = { pid: process.pid, sessionId: id, cwd: path.join(root, 'repo'), startedAt: Date.parse('2026-10-05T09:00:00.000Z'), kind: 'interactive', entrypoint: 'cli', status: 'busy' };
+    fs.writeFileSync(path.join(registry, `${process.pid}.json`), JSON.stringify(entry));
+    const state = {
+      projectsDir,
+      config: { copilotDir: noSources, vscodeUserDir: noSources },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+    };
+    const { last } = await activateWithSidebar(state);
+    const card = () => last('state').groups.flatMap((g) => g.sessions).find((c) => c.id === `claude:${id}`);
+    await waitFor(() => card()?.live, 'the card to show the session live');
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${id}` });
+    const agentsOf = (html) => /<details class="side-section" data-section="agents"[\s\S]*?<\/details>/.exec(html)?.[0] ?? '';
+    assert.doesNotMatch(agentsOf(state.panels[0].webview.html), /data-agent=/, 'the run is not tied to its call yet');
+
+    // The meta file arrives and the log grows: the change comes from a log the rows do not know, so the page is drawn again.
+    fs.writeFileSync(path.join(sub, `agent-${AGENT}.meta.json`), JSON.stringify({ agentType: 'general-purpose', isBuiltIn: true, description: 'Find the token counting', toolUseId: 'toolu_prog_agent' }));
+    fs.appendFileSync(runLog, runLines.slice(3, 6).join('\n') + '\n');
+    const watcher = state.watchers.find((w) => !w.disposed && w.pattern.pattern === `${id}/subagents/*.jsonl`);
+    assert.ok(watcher, "the tab watches the session's subagent logs");
+    const uri = { fsPath: runLog, scheme: 'file', path: runLog };
+    const sides = () => state.panelPosts.filter((m) => m.type === 'update' && typeof m.side === 'string').map((m) => agentsOf(m.side));
+    watcher.change.forEach((f) => f(uri));
+    await waitFor(() => sides().some((s) => s.includes(`data-agent="${AGENT}"`) && s.includes('Bash: npm test')), 'the late-linked run to get its row');
+
+    // Writes every 100 ms for 2.5 s, never pausing for the 500 ms debounce: the row still follows, at least every 1.5 s.
+    const before = sides().length;
+    const seen = [];
+    for (let n = 0; n < 25; n++) {
+      fs.appendFileSync(
+        runLog,
+        JSON.stringify({
+          parentUuid: null,
+          isSidechain: true,
+          agentId: AGENT,
+          sessionId: id,
+          type: 'assistant',
+          uuid: `burst-${n}`,
+          timestamp: '2026-10-05T10:00:30.000Z',
+          message: { id: `msg_burst_${n}`, type: 'message', role: 'assistant', model: 'claude-opus-4-1', content: [{ type: 'tool_use', id: `toolu_burst_${n}`, name: 'Grep', input: { pattern: `burst${n}` } }], stop_reason: 'tool_use', usage: { input_tokens: 1, output_tokens: 1 } },
+        }) + '\n',
+      );
+      watcher.change.forEach((f) => f(uri));
+      await new Promise((r) => setTimeout(r, 100));
+      seen.push(sides().length);
+    }
+    assert.ok(seen.at(-1) - before >= 1, `the rows were redrawn while the writes went on (redraws seen: ${seen.join(',')})`);
+    assert.ok(sides().slice(before).some((s) => /Grep burst\d+/.test(s)), 'a redraw during the writes shows a step from them');
+    assert.deepEqual(state.errors, []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('transcript zoom: Ctrl+wheel steps and the commands reach every open tab, and the level is kept in transcriptZoom', async () => {
   const projectsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-zoom-'));
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-zoom-repo-'));

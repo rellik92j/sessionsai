@@ -46,8 +46,11 @@ export interface SessionInsights {
   skills: { name: string; count: number }[];
   /** Slash commands typed as prompts ("/model", "/start-change …"), by name. */
   commands: { name: string; count: number }[];
-  /** Agent calls; `agentId` when the run's log was read, so its full run can be opened. */
-  subagents: { type: string; description: string; agentId?: string }[];
+  /**
+   * Agent calls; `agentId` when the run's log was read, so its full run can be opened. `background` when it was
+   * launched in the background, `pending` when it ran in the foreground and its call has no result yet.
+   */
+  subagents: { type: string; description: string; agentId?: string; background?: true; pending?: true }[];
   web: { kind: 'fetch' | 'search'; text: string }[];
   /** MCP servers whose tools were called, with call counts. */
   mcpServers: { name: string; count: number }[];
@@ -159,9 +162,14 @@ export function collectInsights(entries: TranscriptEntry[]): SessionInsights {
   let failedTools = 0;
   // Runs whose log was read, by the Agent call that started them.
   const runs = new Map<string, string>();
+  // Agent calls that launched their run in the background.
+  const background = new Set<string>();
   for (const e of entries) {
     if (e.subagent?.toolUseId && e.subagent.agentId) {
       runs.set(e.subagent.toolUseId, e.subagent.agentId);
+    }
+    if (e.subagent?.toolUseId && e.subagent.background) {
+      background.add(e.subagent.toolUseId);
     }
   }
 
@@ -215,7 +223,13 @@ export function collectInsights(entries: TranscriptEntry[]): SessionInsights {
         bump(skills, skill, () => ({ name: skill, count: 0 }));
       } else if ((name === 'agent' || name === 'task') && (p.args?.description || p.args?.subagent_type)) {
         const agentId = p.id ? runs.get(p.id) : undefined;
-        subagents.push({ type: p.args?.subagent_type || 'general-purpose', description: p.args?.description ?? '', ...(agentId ? { agentId } : {}) });
+        const bg = (!!p.id && background.has(p.id)) || /^Async agent launched\b/.test(p.result?.text ?? '');
+        subagents.push({
+          type: p.args?.subagent_type || 'general-purpose',
+          description: p.args?.description ?? '',
+          ...(agentId ? { agentId } : {}),
+          ...(bg ? { background: true as const } : !p.result ? { pending: true as const } : {}),
+        });
       } else if ((name === 'webfetch' || name === 'web_fetch' || name === 'fetch') && p.args?.url) {
         web.push({ kind: 'fetch', text: p.args.url });
       } else if (name === 'websearch' && p.args?.query) {
