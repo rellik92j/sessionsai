@@ -903,6 +903,68 @@ test("5-minute TTL, the first ping fails and the views are 2 s late: the window 
   }
 });
 
+test("5-minute TTL, a window's first ping fails with no time left to retry while the other window's ping lands: it keeps covering the session", async () => {
+  // SA-96. A's ping takes 30 s and fails, leaving no room for a retry, so A stopped as failed straight away. B, which
+  // gave way to A, then refreshed the cache itself; once B's window closed, nobody was left keeping the session warm.
+  // Now A watches the shared record until its last moment to refresh, sees B's ping, and carries on.
+  const models = [['instant', null], ['crossing', 100], ['lastWins', 100]];
+  for (const [mode, delay] of models) {
+    for (const how of ['stop', 'dispose']) {
+      const where = `${mode}, B ${how === 'stop' ? 'stopped' : 'closed'}`;
+      const clock = fakeClock();
+      const net = delay === null ? null : delayedShared(clock, delay, mode);
+      const shared = net ? null : fakeShared();
+      const base = T0 - 30_000;
+      const st = { lastRequest: base, ttlMs: TTL_5M, model: 'claude-haiku-test', contextTokens: 52_440 };
+      const a = setup({ clock, shared: net ? net.view() : shared, st, windowId: 'win-A', plan: (n) => (n === 0 ? { events: failedResult, after: 30_000 } : {}) });
+      const b = setup({ clock, shared: net ? net.view() : shared, st, windowId: 'win-B' });
+      a.kw.start('s');
+      b.kw.start('s');
+      const due = base + 3 * MIN;
+      const lastStart = base + TTL_5M - MIN_LEFT_MS - C;
+      await clock.to(due + C + 30_000 + 1000);
+      assert.equal(a.spawns.length, 1, where);
+      assert.equal(a.kw.get('s').pings[0].ok, false, `${where}: A's ping failed`);
+      assert.ok(due + C + 30_000 + RETRY_MS >= lastStart, `${where}: no time left for A to retry`);
+      assert.equal(a.kw.get('s').active, true, `${where}: A does not stop at once`);
+      await clock.to(lastStart + 10_000);
+      assert.equal(b.spawns.length, 1, `${where}: B refreshed the cache`);
+      const bPing = b.kw.get('s').lastPing;
+      assert.ok(bPing !== undefined, where);
+      const k = a.kw.get('s');
+      assert.equal(k.active, true, `${where}: A stopped ${k.stopped?.reason}`);
+      assert.equal(k.lastPing, bPing, `${where}: A counts B's ping as its own`);
+      assert.equal(a.spawns.length, 1, `${where}: the watch added no ping`);
+      if (how === 'stop') b.kw.stop('s');
+      else b.kw.dispose();
+      // B has gone: A takes the next refresh, due 3 minutes after B's ping, and keeps the session warm.
+      await clock.to(bPing + 3 * MIN + C + 1000);
+      assert.equal(a.spawns.length, 2, `${where}: A takes the next refresh`);
+      assert.equal(a.kw.get('s').pings[1].ok, true, where);
+      assert.equal(a.kw.get('s').lastPing, bPing + 3 * MIN + C, where);
+      assert.equal(a.kw.get('s').active, true, where);
+      assert.equal(b.spawns.length, 1, where);
+    }
+  }
+});
+
+test('5-minute TTL, a ping fails with no time left to retry and no other window: it still stops as failed, with the same reason', async () => {
+  const base = T0 - 30_000;
+  const c = setup({ st: { lastRequest: base, ttlMs: TTL_5M, model: 'claude-haiku-test', contextTokens: 52_440 }, plan: () => ({ events: failedResult, after: 30_000 }) });
+  c.kw.start('s');
+  const lastStart = base + TTL_5M - MIN_LEFT_MS - C;
+  await c.clock.to(lastStart - 1);
+  assert.equal(c.spawns.length, 1);
+  assert.equal(c.kw.get('s').pings[0].ok, false);
+  await c.clock.to(lastStart);
+  const k = c.kw.get('s');
+  assert.equal(k.active, false);
+  assert.equal(k.stopped.reason, 'failed');
+  assert.equal(k.stopped.message, 'Stopped keeping the cache warm: the refresh failed (API Error: 529 overloaded).');
+  assert.equal(c.spawns.length, 1, 'no retry');
+  assert.equal(c.clock.pending(), 0);
+});
+
 test("one globalState key per session: another session's write, from a view that is behind, leaves this one alone", async () => {
   for (const mode of ['crossing', 'lastWins']) {
     for (const ttl of [TTL_1H, TTL_5M]) {

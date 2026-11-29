@@ -306,6 +306,12 @@ interface Entry extends KeptWarm {
   waitingOnClaim?: boolean;
   /** This window gave way in claim() and left its claim in the shared record to go stale; halt() voids it. */
   claimLeft?: boolean;
+  /**
+   * This window's ping failed with no time left to retry it. Rather than stop at once, it looks at the shared record
+   * every SETTLE_MS until its last moment to start a refresh: if another window's ping (or a real turn) has moved the
+   * expiry past `expiry` by then, it carries on covering the session; if not, it stops with `message` (tick()).
+   */
+  failedWatch?: { expiry: number; message: string };
 }
 
 export interface StartOptions {
@@ -723,6 +729,18 @@ export class KeepWarm {
     }
     // The last moment this window could start a refresh: the claim takes COORD_MS before the ping starts.
     const lastStart = expiry - MIN_LEFT_MS - COORD_MS;
+    if (e.failedWatch) {
+      if (expiry > e.failedWatch.expiry) {
+        // Another window's ping (or a real turn) has refreshed the cache: this window carries on from it.
+        e.failedWatch = undefined;
+        e.retried = false;
+        this.deps.log(`keep-warm ${sessionId}: the cache was refreshed after this window's failed refresh; carrying on`);
+        this.changed(e);
+      } else if (now < lastStart) {
+        this.schedule(e, Math.min(now + SETTLE_MS, lastStart));
+        return;
+      }
+    }
     if (now >= lastStart) {
       if (late) {
         return this.halt(e, 'slept');
@@ -730,6 +748,10 @@ export class KeepWarm {
       if (othersClaim) {
         // Too late for this window, but the other window's ping, once its record lands, moves the expiry on.
         return this.waitOnClaim(e, now, 'the cache has too little time left for this window to refresh it');
+      }
+      if (e.failedWatch) {
+        // Nothing refreshed the cache after this window's own refresh failed: stop as that failure, as before the watch.
+        return this.halt(e, 'failed', e.failedWatch.message);
       }
       const why = e.lastSkip && now - e.lastSkip.at < e.ttlMs ? ` The refresh was skipped because ${e.lastSkip.why}.` : '';
       return this.halt(e, 'expired', `The cache expired before it could be refreshed, so keep-warm stopped.${why}`);
@@ -851,8 +873,17 @@ export class KeepWarm {
       return this.halt(e, 'model', `Stopped keeping the cache warm: ${r.error}`);
     }
     const expiry = cacheExpiry(this.deps.state(e.sessionId)?.lastRequest ?? s.lastRequest, e.lastPing, e.ttlMs)!;
-    if (e.retried || end + RETRY_MS >= expiry - MIN_LEFT_MS - COORD_MS) {
-      return this.halt(e, 'failed', `Stopped keeping the cache warm: the refresh failed${e.retried ? ' twice' : ''} (${r.error}).`);
+    const message = `Stopped keeping the cache warm: the refresh failed${e.retried ? ' twice' : ''} (${r.error}).`;
+    if (e.retried) {
+      return this.halt(e, 'failed', message);
+    }
+    if (end + RETRY_MS >= expiry - MIN_LEFT_MS - COORD_MS) {
+      // No time left to retry. Another window may still be keeping the session warm, and this one could take over from
+      // it later, so watch for its ping until this window's last moment to refresh (tick()); stop as failed if none comes.
+      // The watch adds no pings.
+      e.failedWatch = { expiry, message };
+      this.deps.log(`keep-warm ${e.sessionId}: no time left to retry; watching for another window's refresh before stopping`);
+      return this.tick(e.sessionId);
     }
     e.retried = true;
     this.schedule(e, end + RETRY_MS);
