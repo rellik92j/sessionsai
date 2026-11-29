@@ -441,18 +441,20 @@ async function permissionReply(started, n, slowly, offer, remoteAnswers) {
   note('turn-end', { how: 'completed' });
 }
 
-async function runTurn(text) {
+async function runTurn(text, blocks) {
   const n = ++turnSeq;
   const started = Date.now();
   turn = { interrupted: false };
-  note('turn-start', { text });
+  const content = blocks ?? text;
+  const images = (blocks ?? []).filter((b) => b?.type === 'image').map((b) => ({ mediaType: b.source?.media_type, bytes: Buffer.from(b.source?.data ?? '', 'base64').length }));
+  note('turn-start', images.length ? { text, images } : { text });
   if (/lingering/i.test(text)) {
     lingering = true;
   }
   out({ type: 'system', subtype: 'init', session_id: sessionId, model: MODEL, permissionMode, tools: ['Bash', 'Edit', 'Read', 'Write'], claude_code_version: VERSION, cwd });
-  const uuid = logRecord({ type: 'user', message: { role: 'user', content: text }, promptId: randomUUID(), permissionMode, origin: { kind: 'human' } });
+  const uuid = logRecord({ type: 'user', message: { role: 'user', content }, promptId: randomUUID(), permissionMode, origin: { kind: 'human' } });
   await sleep(150);
-  out({ type: 'user', message: { role: 'user', content: text }, session_id: sessionId, parent_tool_use_id: null, uuid, timestamp: now(), isReplay: true });
+  out({ type: 'user', message: { role: 'user', content }, session_id: sessionId, parent_tool_use_id: null, uuid, timestamp: now(), isReplay: true });
   if (/permission/i.test(text)) {
     await permissionReply(started, n, /slowly/i.test(text), /session/i.test(text), /remote answers/i.test(text));
   } else {
@@ -476,7 +478,8 @@ async function pump() {
   }
   busy = true;
   while (queue.length) {
-    await runTurn(queue.shift());
+    const next = queue.shift();
+    await runTurn(next.text, next.content);
   }
   busy = false;
   if (stdinClosed) {
@@ -498,7 +501,8 @@ function onLine(line) {
   }
   if (msg.type === 'user') {
     const c = msg.message?.content;
-    queue.push(typeof c === 'string' ? c : Array.isArray(c) ? c.map((b) => b?.text ?? '').join('') : '');
+    // Blocks (a message with images) are logged and replayed as they came, as Claude Code does; the text drives the turn.
+    queue.push({ text: typeof c === 'string' ? c : Array.isArray(c) ? c.map((b) => b?.text ?? '').join('') : '', content: Array.isArray(c) ? c : undefined });
     void pump();
   } else if (msg.type === 'control_request' && msg.request?.subtype === 'interrupt') {
     note('interrupt');

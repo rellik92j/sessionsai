@@ -1,7 +1,7 @@
 // The in-view chat's pending messages, drawn below the logged transcript until the log catches up with them.
 // No VS Code imports here, so it can be unit-tested with plain Node.
 
-import { ChatStatus, LivePiece, MODE_NAMES, PERMISSION_MODES, PermissionMode, PermissionPiece, pickerMode, SessionGrant } from './claudeChat';
+import { ChatMessage, ChatStatus, LivePiece, MODE_NAMES, PERMISSION_MODES, PermissionMode, PermissionPiece, pickerMode, SessionGrant } from './claudeChat';
 import { COPILOT_MODES, CopilotMode } from './copilotChat';
 import type { SessionSource } from './sessionParser';
 import { escapeHtml, formatUsd } from './format';
@@ -223,6 +223,15 @@ function renderPiece(p: LivePiece, activeRequest?: string): string {
   }
 }
 
+/** A pending message's bubble: its text, and a line saying how many images go with it (not the images themselves). */
+function userBody(text: string, images = 0): string {
+  const md = text.trim() ? `<div class="md">${renderMarkdown(text, 'user')}</div>` : '';
+  const chip = images
+    ? `<div class="chat-images"><i class="codicon codicon-file-media"></i>${images === 1 ? '1 image' : `${images} images`}</div>`
+    : '';
+  return md + chip;
+}
+
 /**
  * The pending part of the conversation: the user's messages (marked queued while they wait), then Claude's reply as it
  * streams in, with what the log will not show (declined tools, errors). While Claude has said nothing yet, a typing
@@ -232,7 +241,7 @@ function renderPiece(p: LivePiece, activeRequest?: string): string {
 export function renderLive(
   pieces: LivePiece[],
   busy: boolean,
-  waiting: readonly string[] = [],
+  waiting: readonly (string | ChatMessage)[] = [],
   speaker: ChatSpeaker = CLAUDE_SPEAKER,
   notice?: string,
   noticeButton?: NoticeButton,
@@ -256,7 +265,7 @@ export function renderLive(
       const pill = p.queued
         ? '<span class="pill" title="Sent after the running turn ends"><i class="codicon codicon-history"></i>queued</span>'
         : '';
-      out.push(`<div class="msg user chat-pending"><div class="msg-meta">${pill}You</div><div class="bubble"><div class="md">${renderMarkdown(p.text, 'user')}</div></div></div>`);
+      out.push(`<div class="msg user chat-pending"><div class="msg-meta">${pill}You</div><div class="bubble">${userBody(p.text, p.images)}</div></div>`);
     } else {
       reply.push(renderPiece(p, active));
     }
@@ -266,9 +275,10 @@ export function renderLive(
     reply.push(`<div class="chat-typing" aria-label="${escapeHtml(speaker.name)} is working"><span></span><span></span><span></span></div>`);
   }
   flush();
-  for (const text of waiting) {
+  for (const w of waiting) {
+    const m = typeof w === 'string' ? { text: w } : w;
     out.push(
-      `<div class="msg user chat-pending waiting"><div class="msg-meta"><span class="pill" title="Sent once the ended chat has finished its reply and stopped; it starts a new chat"><i class="codicon codicon-watch"></i>waits for the previous reply to finish</span>You</div><div class="bubble"><div class="md">${renderMarkdown(text, 'user')}</div></div></div>`,
+      `<div class="msg user chat-pending waiting"><div class="msg-meta"><span class="pill" title="Sent once the ended chat has finished its reply and stopped; it starts a new chat"><i class="codicon codicon-watch"></i>waits for the previous reply to finish</span>You</div><div class="bubble">${userBody(m.text, m.images?.length)}</div></div>`,
     );
   }
   if (notice) {

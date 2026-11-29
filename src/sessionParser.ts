@@ -150,13 +150,31 @@ const NOISE_PATTERNS = [
 ];
 
 type Classified =
-  | { kind: 'prompt'; text: string }
+  /** `images`: how many image blocks the prompt carries. */
+  | { kind: 'prompt'; text: string; images?: number }
   | { kind: 'command'; text: string }
   | { kind: 'noise' };
 
-/** Classifies a user message's content as a real prompt, a slash command, or noise. */
+/** What the transcript shows for a prompt's images, which it does not draw. */
+export function imagesLabel(n: number): string {
+  return n === 1 ? '[image]' : `[${n} images]`;
+}
+
+/**
+ * True when the prompt's text already marks where its images went: Claude Code's terminal writes `[Image #1]` into
+ * the text of a prompt it pasted an image into.
+ */
+export function marksImages(text: string): boolean {
+  return /\[Image #\d+\]/.test(text);
+}
+
+/**
+ * Classifies a user message's content as a real prompt, a slash command, or noise. A prompt of images alone is a
+ * prompt whose text is the images' placeholder.
+ */
 export function classifyUserContent(content: unknown): Classified {
   let raw: string;
+  let images = 0;
   if (typeof content === 'string') {
     raw = content;
   } else if (Array.isArray(content)) {
@@ -167,13 +185,14 @@ export function classifyUserContent(content: unknown): Classified {
       .filter((p) => p && p.type === 'text' && typeof p.text === 'string')
       .map((p) => p.text as string)
       .join('\n');
+    images = content.filter((p) => p && p.type === 'image').length;
   } else {
     return { kind: 'noise' };
   }
 
   const text = raw.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim();
   if (!text) {
-    return { kind: 'noise' };
+    return images ? { kind: 'prompt', text: imagesLabel(images), images } : { kind: 'noise' };
   }
 
   if (text.startsWith('<command-name>') || text.startsWith('<command-message>')) {
@@ -186,7 +205,7 @@ export function classifyUserContent(content: unknown): Classified {
   if (NOISE_PATTERNS.some((re) => re.test(text))) {
     return { kind: 'noise' };
   }
-  return { kind: 'prompt', text };
+  return images ? { kind: 'prompt', text, images } : { kind: 'prompt', text };
 }
 
 const PEER_MESSAGE = /<cross-session-message\b([^>]*)>([\s\S]*?)(?:<\/cross-session-message>|$)/;
@@ -1230,7 +1249,12 @@ export function parseTranscript(text: string, options: TranscriptOptions = {}): 
     // A prompt already shown where it was queued mid-turn is not shown again, but it still starts the turn it opens.
     const repeated = c.kind === 'prompt' ? queuedEntries.find((e) => e.parts[0]?.kind === 'text' && e.parts[0].text === c.text) : undefined;
     queuedEntries = [];
-    const entry: TranscriptEntry = repeated ?? { role: 'user', timestamp: r.timestamp, parts: [{ kind: 'text', text: c.text }] };
+    const parts: TranscriptPart[] = [{ kind: 'text', text: c.text }];
+    // The images are not drawn: a placeholder says they were there, unless the text already says so.
+    if (c.kind === 'prompt' && c.images && c.text !== imagesLabel(c.images) && !marksImages(c.text)) {
+      parts.push({ kind: 'text', text: imagesLabel(c.images) });
+    }
+    const entry: TranscriptEntry = repeated ?? { role: 'user', timestamp: r.timestamp, parts };
     if (!repeated) {
       entries.push(entry);
     }

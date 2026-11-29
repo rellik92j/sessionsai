@@ -489,6 +489,19 @@ const COPILOT_SCENARIOS = [
     },
   },
   {
+    name: 'copilot-image-refused',
+    source: COPILOT,
+    prompt: 'E2E Copilot refuses a pasted image',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await giveImages(frame, [{ name: 'a.png', type: 'image/png', data: PNG }]);
+      await waitFor('the note saying Copilot takes no images', async () => /only Claude Code sessions take them/.test(await composerNote(ctx)), 5_000);
+      assert((await thumbnails(ctx)).length === 0, 'a thumbnail was added');
+      assert(events(ctx.s, ctx.id).length === 0, 'Copilot was started');
+    },
+  },
+  {
     name: 'copilot-second-message',
     source: COPILOT,
     prompt: 'E2E Copilot second message continues the session',
@@ -707,8 +720,78 @@ function seed(s) {
   utimesSync(file, new Date(dayAgo), new Date(dayAgo));
 }
 
+// ---------- images in the message box (SA-74) ----------
+
+/** A 2x2 PNG. */
+const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGNgYPj//w4DA4QCACVmBbUcEHyUAAAAAElFTkSuQmCC';
+const PNG_BYTES = Buffer.from(PNG, 'base64').length;
+
+/**
+ * Pastes (into the box's textarea) or drops (onto the box, Shift held) files made in the page from `files`
+ * ({ name, type, data: base64 }), as the clipboard or a drag from the desktop would hand them over.
+ */
+async function giveImages(frame, files, how = 'paste') {
+  await frame.evaluate(
+    ({ files, how }) => {
+      const dt = new DataTransfer();
+      for (const f of files) {
+        const bin = atob(f.data);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        dt.items.add(new File([bytes], f.name, { type: f.type }));
+      }
+      if (how === 'paste') {
+        document.getElementById('composer-input').dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+      } else {
+        // With Shift held, as VS Code asks for a drop into a view: without it, VS Code takes the drag for the editor
+        // area and the view never sees the drop.
+        const box = document.querySelector('.composer-box');
+        const init = { dataTransfer: dt, bubbles: true, cancelable: true, shiftKey: true };
+        box.dispatchEvent(new DragEvent('dragenter', init));
+        box.dispatchEvent(new DragEvent('dragover', init));
+        box.dispatchEvent(new DragEvent('drop', init));
+      }
+    },
+    { files, how },
+  );
+}
+const thumbnails = async (ctx) => (await transcript(ctx)).$$eval('#composer-images .composer-image img', (els) => els.map((el) => el.getAttribute('src') || ''));
+const composerNote = async (ctx) => (await transcript(ctx)).$eval('#composer-note', (el) => (el.hidden ? '' : el.textContent || ''));
+
 // ---------- the scenarios ----------
 const SCENARIOS = [
+  {
+    name: 'paste-image',
+    prompt: 'E2E paste an image into Chat here',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      // Two pasted, one dropped: three thumbnails.
+      await giveImages(frame, [
+        { name: 'a.png', type: 'image/png', data: PNG },
+        { name: 'b.png', type: 'image/png', data: PNG },
+      ]);
+      await waitFor('two thumbnails', async () => (await thumbnails(ctx)).length === 2, 5_000);
+      assert((await thumbnails(ctx)).every((src) => src === `data:image/png;base64,${PNG}`), 'a thumbnail is not the pasted image');
+      await giveImages(frame, [{ name: 'c.png', type: 'image/png', data: PNG }], 'drop');
+      await waitFor('the dropped image as a third thumbnail', async () => (await thumbnails(ctx)).length === 3, 5_000);
+      // A type the API does not take is refused with a note, and nothing is added.
+      await giveImages(frame, [{ name: 'd.bmp', type: 'image/bmp', data: PNG }]);
+      await waitFor('the note refusing the BMP', async () => /BMP images can't be sent/.test(await composerNote(ctx)), 5_000);
+      assert((await thumbnails(ctx)).length === 3, 'the BMP was added');
+      // Remove takes one off.
+      await frame.click('#composer-images button[data-remove-image="0"]');
+      await waitFor('two thumbnails after Remove', async () => (await thumbnails(ctx)).length === 2, 5_000);
+      assert(!(await composerNote(ctx)), 'the note stayed after Remove');
+      await send(frame, 'What is in these pictures?');
+      const start = await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text === 'What is in these pictures?', 30_000);
+      assert(JSON.stringify(start.images) === JSON.stringify([{ mediaType: 'image/png', bytes: PNG_BYTES }, { mediaType: 'image/png', bytes: PNG_BYTES }]), `Claude got ${JSON.stringify(start.images)}`);
+      await waitFor('the thumbnails to clear once sent', async () => (await thumbnails(ctx)).length === 0, 5_000);
+      assert((await composerText(ctx)) === '', 'the box kept the text');
+      // The log has the image blocks: the transcript shows where they were.
+      await waitFor('the prompt and its images placeholder in the logged conversation', async () => (await logged(ctx, 'What is in these pictures?')) && (await logged(ctx, '[2 images]')), 30_000);
+    },
+  },
   {
     name: 'stream',
     prompt: 'E2E stream a reply',

@@ -46,6 +46,26 @@ that the log does not keep. `--stream on` (the default) adds the deltas. What th
 Everything else (`session.mcp_*`, `session.skills_loaded`, `model.call_*`, `session.usage_checkpoint`,
 `assistant.idle`, ...) is skipped, as is any type the chat does not know and any line that is not JSON.
 
+## Images: not sent (SA-74)
+
+Checked against GitHub Copilot CLI 1.0.116 on 2026-11-29, in a throwaway folder and session. Chat here in a Copilot CLI
+session refuses a pasted or dropped image with a note in the box, and sends nothing.
+
+- **There is no image on stdin.** The prompt is plain text, so an image can only go by file path.
+- **`--attachment <path>` exists** ("Attach a file (image or native document) to the initial prompt; only valid in
+  non-interactive mode"), and it works with how the chat drives Copilot: `--resume=<id> --output-format json --stream on
+  --attachment <png>` with the prompt on stdin ran, and the `user.message` record got
+  `"attachments":[{"type":"file","path":"<png>","displayName":"<name>"}]`, with a note in `transformedContent` that
+  "images have been attached to this message".
+- **But the reply did not see it.** The session's model was `auto`, which picked `mai-code-2-flash`, and it answered
+  that it could not tell the colours from the attachment (`supportedNativeDocumentMimeTypes` was `[]`). Asking for
+  another model with `--model` (`claude-haiku-5.5`, `claude-haiku-4.5`, `gpt-5.6-luna`) failed at once on the test
+  account with `session.error` "Model … is not available" and exit code 1. So whether a model that takes images sees an
+  `--attachment` was not shown.
+
+Sending them would also need the image written to a file first, which the chat does not do today. Until a run with a
+model that takes images shows it working, the box says plainly that only Claude Code sessions take images.
+
 ## Permissions
 
 In this mode Copilot CLI cannot ask. A tool call no rule allows is declined at once: the log records

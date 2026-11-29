@@ -155,7 +155,9 @@ test('classifyUserContent filters CLI noise and system reminders', () => {
   assert.equal(classifyUserContent([{ type: 'tool_result', content: 'x' }]).kind, 'noise');
   assert.equal(classifyUserContent(undefined).kind, 'noise');
   assert.deepEqual(classifyUserContent('<system-reminder>ctx</system-reminder>\nreal question'), { kind: 'prompt', text: 'real question' });
-  assert.deepEqual(classifyUserContent([{ type: 'text', text: 'a' }, { type: 'image' }, { type: 'text', text: 'b' }]), { kind: 'prompt', text: 'a\nb' });
+  assert.deepEqual(classifyUserContent([{ type: 'text', text: 'a' }, { type: 'image' }, { type: 'text', text: 'b' }]), { kind: 'prompt', text: 'a\nb', images: 1 });
+  // Images alone are still a prompt, shown by their placeholder.
+  assert.deepEqual(classifyUserContent([{ type: 'image' }, { type: 'image' }]), { kind: 'prompt', text: '[2 images]', images: 2 });
 });
 
 test('transcript merges a whole Claude turn and attaches tool results to their calls', () => {

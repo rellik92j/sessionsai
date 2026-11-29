@@ -121,9 +121,76 @@ export function unsafeClaudeSessionId(sessionId: string): string | undefined {
   );
 }
 
-/** One user turn, as a stdin line. */
-export function userLine(text: string): string {
-  return JSON.stringify({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null, session_id: '' }) + '\n';
+/** An image sent with a message (doc section 12): its media type and its bytes, base64-encoded. */
+export interface ChatImage {
+  mediaType: string;
+  data: string;
+}
+
+/** A message for the chat: its text and the images that go with it. */
+export interface ChatMessage {
+  text: string;
+  images?: ChatImage[];
+}
+
+/** The image types the API takes; the message box refuses any other. */
+export const CHAT_IMAGE_TYPES: readonly string[] = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
+/** The largest image the message box takes, in bytes. Claude Code scales a large one down itself (doc section 12). */
+export const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+/** The most images one message takes. */
+export const MAX_IMAGES = 8;
+
+/** The decoded size of base64 `data`, in bytes. */
+export function base64Bytes(data: string): number {
+  const pad = data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0;
+  return Math.max(0, Math.floor((data.length * 3) / 4) - pad);
+}
+
+/**
+ * The images a message from the page carries, checked again here: the page checks them as they are pasted, but the
+ * extension writes what it is given to Claude Code's stdin. A string is why they are refused.
+ */
+export function chatImages(raw: unknown): ChatImage[] | string {
+  if (raw === undefined || raw === null) {
+    return [];
+  }
+  if (!Array.isArray(raw)) {
+    return 'The images could not be read.';
+  }
+  if (raw.length > MAX_IMAGES) {
+    return `A message can take up to ${MAX_IMAGES} images.`;
+  }
+  const images: ChatImage[] = [];
+  for (const r of raw) {
+    const o = obj(r);
+    const mediaType = str(o?.mediaType);
+    const data = str(o?.data);
+    if (!mediaType || !data || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) {
+      return 'An image could not be read.';
+    }
+    if (!CHAT_IMAGE_TYPES.includes(mediaType)) {
+      return `${mediaType} images cannot be sent: only PNG, JPEG, GIF and WebP.`;
+    }
+    if (base64Bytes(data) > MAX_IMAGE_BYTES) {
+      return `An image is larger than ${MAX_IMAGE_BYTES / 1024 / 1024} MB.`;
+    }
+    images.push({ mediaType, data });
+  }
+  return images;
+}
+
+/**
+ * One user turn, as a stdin line. With images, `content` is a list of blocks: the text, then one `image` block per
+ * image (doc section 12). Without, it is the plain string, as before.
+ */
+export function userLine(text: string, images: readonly ChatImage[] = []): string {
+  const content = images.length
+    ? [
+        ...(text ? [{ type: 'text', text }] : []),
+        ...images.map((i) => ({ type: 'image', source: { type: 'base64', media_type: i.mediaType, data: i.data } })),
+      ]
+    : text;
+  return JSON.stringify({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null, session_id: '' }) + '\n';
 }
 
 /** Stops the running turn; the process stays up for the next one (doc section 4). */
@@ -402,7 +469,8 @@ export function resolveClaudeExecutable(command: string, env: ResolveEnv): { exe
 // ---------- what the chat shows while the log catches up ----------
 
 export type LivePiece =
-  | { kind: 'user'; id: number; text: string; uuid?: string; queued?: boolean; expire?: boolean }
+  /** `images`: how many images went with it. */
+  | { kind: 'user'; id: number; text: string; images?: number; uuid?: string; queued?: boolean; expire?: boolean }
   | { kind: 'text' | 'thinking'; id: number; text: string; messageId?: string; index?: number; uuid?: string; streaming: boolean; expire?: boolean }
   | {
       kind: 'tool';
@@ -605,12 +673,12 @@ export class LiveChat {
     return denyLine(card.requestId, message);
   }
 
-  addUser(text: string, queued: boolean): void {
+  addUser(text: string, queued: boolean, images = 0): void {
     // A new turn clears errors and notes from earlier ones; one queued behind a running turn leaves that turn's alone.
     if (!queued) {
       this.pieces = this.pieces.filter((p) => p.kind !== 'notice' && !(p.kind === 'permission' && p.state !== 'pending'));
     }
-    this.pieces.push({ kind: 'user', id: this.nextId++, text, queued: queued || undefined });
+    this.pieces.push({ kind: 'user', id: this.nextId++, text, images: images || undefined, queued: queued || undefined });
   }
 
   /** The oldest queued message is now on its way to Claude. */
@@ -979,7 +1047,7 @@ export interface ChatOptions {
   /** The live pieces or the status changed. */
   onChange: () => void;
   /** Messages that were taken back unsent (Stop, or a process that would not start), for the message box. */
-  onUnsent: (texts: string[]) => void;
+  onUnsent: (texts: string[], images?: ChatImage[]) => void;
   /** Diagnostics: stderr, spawns and exits. */
   log: (line: string) => void;
   /**
@@ -1045,7 +1113,8 @@ export interface SessionChat {
   readonly active: boolean;
   /** When this chat last heard from its process; its own writes to the log are not another writer's. */
   readonly lastActivity: number;
-  send(text: string): void;
+  /** `images` go with the message; only a CLI that takes them (Claude Code) is given any. */
+  send(text: string, images?: ChatImage[]): void;
   /** The user's answer to a permission card, `forSession` for "Allow for this session"; false when nothing was waiting on it. */
   answer(requestId: string, allow: boolean, forSession?: boolean): boolean;
   /** Stop: ends the running turn; messages still waiting go back to the message box. */
@@ -1087,7 +1156,7 @@ export const USAGE_ASK_MS = 30_000;
 export class ClaudeChat implements SessionChat {
   readonly live = new LiveChat();
   private child?: ChatChild;
-  private queue: string[] = [];
+  private queue: ChatMessage[] = [];
   private busy = false;
   private restartAfterTurn = false;
   private closing?: Promise<void>;
@@ -1101,7 +1170,7 @@ export class ClaudeChat implements SessionChat {
   private lastTurn?: ChatStatus['lastTurn'];
   private requestSeq = 0;
   /** The message of the running turn, and whether the process has said anything since it was sent. */
-  private inFlight?: string;
+  private inFlight?: ChatMessage;
   private heard = false;
   /** When this chat last heard from its process; its own writes to the log are not another writer's. */
   lastActivity = 0;
@@ -1244,12 +1313,12 @@ export class ClaudeChat implements SessionChat {
     return !!this.child || this.busy || this.queue.length > 0;
   }
 
-  send(text: string): void {
-    if (this.disposed || !text.trim()) {
+  send(text: string, images: ChatImage[] = []): void {
+    if (this.disposed || (!text.trim() && !images.length)) {
       return;
     }
-    this.live.addUser(text, this.busy || this.queue.length > 0 || !!this.closing);
-    this.queue.push(text);
+    this.live.addUser(text, this.busy || this.queue.length > 0 || !!this.closing, images.length);
+    this.queue.push(images.length ? { text, images } : { text });
     this.opts.onChange();
     void this.pump();
   }
@@ -1324,7 +1393,7 @@ export class ClaudeChat implements SessionChat {
     const dropped = this.queue.splice(0);
     if (dropped.length) {
       this.live.dropQueued();
-      this.opts.onUnsent(dropped);
+      this.giveBack(dropped);
     }
     if (this.busy && this.child) {
       this.denyPending(STOP_DENY_MESSAGE, 'Stopped before it was answered.');
@@ -1387,9 +1456,7 @@ export class ClaudeChat implements SessionChat {
       this.denyPending(ENDED_DENY_MESSAGE, 'The chat was ended before it was answered.');
       const unsent = this.queue.splice(0);
       this.live.dropQueued();
-      if (unsent.length) {
-        this.opts.onUnsent(unsent);
-      }
+      this.giveBack(unsent);
     }
     return this.close(true);
   }
@@ -1434,13 +1501,13 @@ export class ClaudeChat implements SessionChat {
     if (!this.child && !this.start()) {
       return;
     }
-    const text = this.queue.shift()!;
+    const message = this.queue.shift()!;
     this.busy = true;
-    this.inFlight = text;
+    this.inFlight = message;
     this.heard = false;
     this.requests = new Map();
     this.live.markSent();
-    this.write(userLine(text));
+    this.write(userLine(message.text, message.images));
     this.opts.onChange();
   }
 
@@ -1496,10 +1563,18 @@ export class ClaudeChat implements SessionChat {
     this.remoteOffNow();
     this.live.dropUnsent();
     this.live.notice(text, 'error');
-    if (unsent.length) {
-      this.opts.onUnsent(unsent);
-    }
+    this.giveBack(unsent);
     this.opts.onChange();
+  }
+
+  /** Messages taken back unsent go to the message box: their texts, and their images with them. */
+  private giveBack(messages: ChatMessage[]): void {
+    if (messages.length) {
+      this.opts.onUnsent(
+        messages.map((m) => m.text),
+        messages.flatMap((m) => m.images ?? []),
+      );
+    }
   }
 
   private onExit(child: ChatChild, code: number | null, signal: string | null): void {
@@ -1542,9 +1617,7 @@ export class ClaudeChat implements SessionChat {
       this.live.expireAll();
       this.busy = false;
       this.inFlight = undefined;
-      if (unsent.length) {
-        this.opts.onUnsent(unsent);
-      }
+      this.giveBack(unsent);
     }
     this.opts.onChange();
   }

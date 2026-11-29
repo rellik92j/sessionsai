@@ -7,8 +7,14 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import {
   ChatChild,
+  CHAT_IMAGE_TYPES,
+  ChatImage,
+  chatImages,
+  ChatMessage,
   ClaudeChat,
   isPermissionMode,
+  MAX_IMAGE_BYTES,
+  MAX_IMAGES,
   RECENT_WRITE_MS,
   remoteCommand,
   resolveClaudeExecutable,
@@ -81,7 +87,7 @@ interface TranscriptTab {
    * Messages sent while a chat with the session was still ending: shown as waiting until its process has exited, then
    * sent to a new chat, in order.
    */
-  waiting?: string[];
+  waiting?: ChatMessage[];
   /**
    * Why the tab did not do what was just asked of it, where no chat can say so (`/rc` while messages wait, or with the
    * session open in a terminal): shown last in the pending part until the next message or Remote Control request.
@@ -1017,7 +1023,7 @@ export class TranscriptPanels {
         }
         case 'chatSend': {
           // `/rc` or `/remote-control` is the Remote Control button typed: Claude Code refuses it as a turn in `-p` mode.
-          const rc = isClaude(tab.session) && typeof msg.text === 'string' ? remoteCommand(msg.text) : undefined;
+          const rc = isClaude(tab.session) && typeof msg.text === 'string' && !msg.images?.length ? remoteCommand(msg.text) : undefined;
           if (rc) {
             // Taken (the box empties) as soon as it is not refused outright, so an ended chat still finishing, or a
             // Chat Anyway prompt, shows it as turning on and leaves the box free. Refused at once (messages are
@@ -1047,7 +1053,15 @@ export class TranscriptPanels {
               panel.webview.postMessage({ type: 'sent' });
             }
           };
-          const ok = typeof msg.text === 'string' && !!msg.text.trim() && (await this.chatSend(tab, msg.text, msg.permissionMode, accepted));
+          const text = typeof msg.text === 'string' ? msg.text : '';
+          const images = chatImages(msg.images);
+          if (typeof images === 'string') {
+            logChat(`${tab.session.id.slice(0, 8)} Images refused: ${images}`);
+          }
+          const ok =
+            typeof images !== 'string' &&
+            (!!text.trim() || images.length > 0) &&
+            (await this.chatSend(tab, images.length ? { text, images } : { text }, msg.permissionMode, accepted));
           if (ok) {
             accepted();
           } else if (!answered) {
@@ -1181,9 +1195,10 @@ export class TranscriptPanels {
    * and then starts a new chat. It is `accepted` at once and shown as waiting meanwhile; if the start is then refused,
    * it goes back to the box. A tab closed meanwhile sends nothing.
    */
-  private async chatSend(tab: TranscriptTab, text: string, mode: unknown, accepted: () => void = () => undefined): Promise<boolean> {
+  private async chatSend(tab: TranscriptTab, message: ChatMessage, mode: unknown, accepted: () => void = () => undefined): Promise<boolean> {
     const session = tab.session;
-    if (tab.run || !canChatHere(session)) {
+    // Images go only to Claude Code: the page refuses them for any other session, so this is a second check.
+    if (tab.run || !canChatHere(session) || (message.images?.length && !isClaude(session))) {
       return false;
     }
     this.clearNotice(tab);
@@ -1198,13 +1213,13 @@ export class TranscriptPanels {
     }
     if (tab.waiting) {
       // Already waiting for an ended chat: this one goes after the others, with the new chat.
-      tab.waiting.push(text);
+      tab.waiting.push(message);
       accepted();
       this.postChat(tab);
       return true;
     }
     // Messages sent while this one waits join it here.
-    const texts = [text];
+    const texts = [message];
     // Remote Control asked for while the ended chat finishes, before this message: the chat this starts takes it.
     let remote = false;
     if (!tab.chat?.active) {
@@ -1228,7 +1243,7 @@ export class TranscriptPanels {
         tab.remoteStarting = undefined;
         if (!ok && !tab.disposed) {
           this.postChat(tab);
-          panelPost(tab, { type: 'chatRestore', text: texts.join('\n\n') });
+          panelPost(tab, restoreMessages(texts));
         }
       }
       if (!ok) {
@@ -1244,7 +1259,7 @@ export class TranscriptPanels {
     }
     this.hooks.rememberTarget?.(sourceOf(session), 'here');
     for (const t of texts) {
-      chat.send(t);
+      chat.send(t.text, t.images);
     }
     if (remote) {
       chat.setRemoteControl?.(true);
@@ -1261,7 +1276,7 @@ export class TranscriptPanels {
         sessionId: session.id,
         onChange: () => this.scheduleLive(tab),
         // After the page has heard "sent" (which empties the box) for the message that started this.
-        onUnsent: (texts: string[]) => setTimeout(() => panelPost(tab, { type: 'chatRestore', text: texts.join('\n\n') }), 0),
+        onUnsent: (texts: string[], images?: ChatImage[]) => setTimeout(() => panelPost(tab, restoreMessage(texts, images)), 0),
         log: (line: string) => logChat(`${session.id.slice(0, 8)} ${line}`),
       };
       const mode = tab.chatMode;
@@ -1520,11 +1535,11 @@ export class TranscriptPanels {
     for (const t of tabs) {
       // A message waiting to start a new chat would take the session straight back: it returns to the box instead.
       if (t.waiting) {
-        const texts = t.waiting;
+        const messages = t.waiting;
         t.waiting = undefined;
         t.notice = undefined;
         this.postChat(t);
-        panelPost(t, { type: 'chatRestore', text: texts.join('\n\n') });
+        panelPost(t, restoreMessages(messages));
       }
       // So would a pending Remote Control start: it is dropped, and a typed `/rc` goes back to an empty box.
       if (t.remoteStarting) {
@@ -1840,6 +1855,18 @@ function panelPost(tab: TranscriptTab, message: unknown): void {
   if (!tab.disposed) {
     void tab.panel.webview.postMessage(message);
   }
+}
+
+/** Messages that never reached the CLI, back to the message box: their texts, and their images as attachments again. */
+function restoreMessage(texts: readonly string[], images: readonly ChatImage[] = []) {
+  return { type: 'chatRestore', text: texts.filter((t) => t.trim()).join('\n\n'), images: images.length ? images : undefined };
+}
+
+function restoreMessages(messages: readonly ChatMessage[]) {
+  return restoreMessage(
+    messages.map((m) => m.text),
+    messages.flatMap((m) => m.images ?? []),
+  );
 }
 
 /**
@@ -2495,6 +2522,8 @@ function composerData(session: SessionInfo, o: HtmlOptions) {
       // Who works in the background, and who replies, for the message box's and the chat bar's wording.
       tool: SOURCES[own].label,
       assistant: chatSpeaker(own).name,
+      // Pasted or dropped images go with the message to Claude Code only (docs/dev/copilot-chat.md says why not Copilot).
+      images: own === 'claude' ? { types: CHAT_IMAGE_TYPES, maxBytes: MAX_IMAGE_BYTES, max: MAX_IMAGES } : null,
     },
     context: fill >= CONTEXT_WARN ? Math.round(fill * 100) : 0,
     // When the prompt cache lapses (ms since epoch); 0 when unknown, as for sources without usage.
@@ -2526,6 +2555,8 @@ function renderComposer(session: SessionInfo, o: HtmlOptions): string {
   return `<footer class="composer" id="composer" data-composer="${escapeHtml(JSON.stringify(data))}">
   <div class="live-elsewhere" id="live-elsewhere" role="status"${notice ? '' : ' hidden'}>${notice}</div>
   ${chatBar}
+  <div class="composer-images" id="composer-images" aria-label="Images to send with the message" hidden></div>
+  <div class="composer-note" id="composer-note" role="status" hidden></div>
   <div class="composer-box">
     <textarea id="composer-input" rows="1" placeholder="Message to continue this session" aria-label="Message to continue this session" aria-describedby="composer-status"></textarea>
     <div class="composer-actions">

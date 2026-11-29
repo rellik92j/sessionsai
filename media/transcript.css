@@ -964,6 +964,46 @@ body.has-composer .fab { bottom: calc(var(--composer-h, 110px) + 12px); }
   background: var(--vscode-input-background, var(--subtle));
 }
 .composer-box:focus-within { border-color: var(--vscode-focusBorder); }
+.composer-box.drop-target { border-color: var(--vscode-focusBorder); border-style: dashed; }
+
+/* Images pasted or dropped into the box, sent with the next message (Chat here, Claude Code only). */
+.composer-images { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 8px; }
+.composer-images[hidden], .composer-note[hidden] { display: none; }
+.composer-image {
+  position: relative;
+  width: 64px;
+  height: 64px;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid var(--vscode-input-border, var(--hairline));
+  background: var(--subtle);
+}
+.composer-image img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.composer-image button {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  cursor: pointer;
+  color: var(--vscode-button-foreground, #fff);
+  background: rgba(0, 0, 0, 0.6);
+}
+.composer-image button .codicon { font-size: 12px; }
+.composer-note {
+  margin: 0 4px 8px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--vscode-charts-yellow, #cca700);
+}
+.chat-images { display: flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); }
+.chat-images .codicon { font-size: 12px; }
 .composer-box textarea {
   flex: 1;
   min-width: 0;
