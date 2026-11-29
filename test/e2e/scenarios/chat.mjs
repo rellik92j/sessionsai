@@ -1181,9 +1181,10 @@ const SCENARIOS = [
       // `/rc` with nothing waiting: taken at once, so the box empties and the chat shows Remote Control turning on
       // while the ended chat still finishes its reply.
       await send(await transcript(ctx), '/rc');
-      await waitFor('the box to empty', async () => (await composerText(ctx)) === '', 5_000);
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'exit'), 'the ended chat had already exited when /rc was sent: the stand-in reply is too quick for this check');
+      await waitFor('the box to empty while the ended chat finishes (/rc taken at once)', async () => (await composerText(ctx)) === '', 5_000);
+      assert(/Chat ended: Claude is finishing/.test(await chatState(ctx)), 'the box emptied only once the ended chat had stopped: /rc was not taken at once');
       await waitFor('the chat to show Remote Control turning on', async () => /Turning on Remote Control/.test(await infoText()), 5_000);
-      assert(/Chat ended: Claude is finishing/.test(await chatState(ctx)), 'the ended chat had already stopped: the stand-in reply is too quick for this check');
       assert(!events(ctx.s, ctx.id).some((e) => e.event === 'remote-control'), 'Remote Control was asked for on the ended chat');
       // Typed meanwhile: it stays in the box through the start.
       await (await transcript(ctx)).fill('#composer-input', typed);
@@ -1194,6 +1195,59 @@ const SCENARIOS = [
       await waitFor('the link', async () => (await infoText()).includes(`https://example.invalid/e2e/remote/${ctx.id}`), 5_000);
       assert((await composerText(ctx)) === typed, `the box holds "${await composerText(ctx)}", not what was typed after /rc`);
       assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-start' && e.i > exit.i), 'the new chat was sent a turn');
+    },
+  },
+  {
+    name: 'rc-while-finishing-resume-wait',
+    prompt: 'E2E /rc while the ended chat finishes, then Resume and wait',
+    async run(ctx) {
+      const infoText = async () => (await transcript(ctx)).$eval('#chat-remote-info', (el) => (el.hidden ? '' : el.textContent || ''));
+      await endMidReply(ctx);
+      await send(await transcript(ctx), '/rc');
+      await waitFor('the chat to show Remote Control turning on', async () => /Turning on Remote Control/.test(await infoText()), 5_000);
+      await waitFor('the box to empty', async () => (await composerText(ctx)) === '', 5_000);
+      // Resume from the top bar, waiting for the reply: the session goes to a terminal, so the pending start is
+      // dropped and `/rc` comes back to the box. A chat started here once the old process exits would be a second
+      // writer next to the terminal.
+      await click(ctx, '[data-cmd="resume"]');
+      const box = await modal(ctx, 'Claude is still replying');
+      await box.locator('.monaco-button', { hasText: 'Wait for the Reply' }).click();
+      await waitFor('/rc to come back to the box', async () => (await composerText(ctx)) === '/rc', 5_000);
+      await waitFor('Remote Control to stop showing as turning on', async () => !/Turning on Remote Control/.test(await infoText()), 5_000);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 30_000);
+      const exit = await waitEvent(ctx.s, ctx.id, 'exit', undefined, 10_000);
+      const opened = await waitEvent(ctx.s, ctx.id, 'terminal-resume', undefined, 20_000);
+      assert(exit.i < opened.i, 'the session opened in the terminal before the chat process had exited');
+      // Give a wrongly started chat time to show up before looking.
+      await new Promise((r) => setTimeout(r, 3_000));
+      const ev = events(ctx.s, ctx.id);
+      assert(ev.filter((e) => e.event === 'start').length === 1, 'a new chat started next to the terminal');
+      assert(!ev.some((e) => e.event === 'remote-control'), 'Remote Control was asked for');
+      assert((await composerText(ctx)) === '/rc', `the box holds "${await composerText(ctx)}", not /rc`);
+    },
+  },
+  {
+    name: 'rc-then-message-while-finishing',
+    prompt: 'E2E /rc, then a message, while the ended chat finishes',
+    async run(ctx) {
+      const first = 'Message after /rc.';
+      const infoText = async () => (await transcript(ctx)).$eval('#chat-remote-info', (el) => (el.hidden ? '' : el.textContent || ''));
+      const notice = async () => (await transcript(ctx)).$eval('#chat-live', (el) => el.querySelector('.tab-notice')?.textContent || '');
+      await endMidReply(ctx);
+      await send(await transcript(ctx), '/rc');
+      await waitFor('the chat to show Remote Control turning on', async () => /Turning on Remote Control/.test(await infoText()), 5_000);
+      await waitFor('the box to empty', async () => (await composerText(ctx)) === '', 5_000);
+      // A message now waits as well; the chat it starts takes Remote Control, so nothing is refused or comes back.
+      await sendWhileFinishing(ctx, first);
+      assert(/Turning on Remote Control/.test(await infoText()), 'Remote Control stopped showing as turning on when the message was sent');
+      await newChatGets(ctx, [first]);
+      const exit = events(ctx.s, ctx.id).find((e) => e.event === 'exit');
+      const rc = await waitEvent(ctx.s, ctx.id, 'remote-control', (e) => e.enabled === true, 15_000);
+      assert(rc.i > exit.i, 'Remote Control was asked for before the ended chat had exited');
+      await waitFor('the link', async () => (await infoText()).includes(`https://example.invalid/e2e/remote/${ctx.id}`), 10_000);
+      assert(!(await notice()), `the chat shows a notice: "${await notice()}"`);
+      assert((await composerText(ctx)) === '', `the box holds "${await composerText(ctx)}"`);
+      assert(events(ctx.s, ctx.id).filter((e) => e.event === 'remote-control').length === 1, 'Remote Control was asked for more than once');
     },
   },
   {

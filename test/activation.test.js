@@ -2845,6 +2845,60 @@ setInterval(() => {}, 1000);
     assert.deepEqual(posted('sendFailed'), []);
     assert.deepEqual(posted('chatRestore'), [], 'nothing came back to the box');
 
+    // 6. `/rc` while an ended chat finishes, then the session let go of elsewhere (Open in Claude Code, Wait for the
+    //    Reply): the pending start would take the session straight back as a second writer, so it is dropped, `/rc`
+    //    comes back to an empty box, and no new chat starts once the old process has exited.
+    await panel.onMessage({ command: 'chatSend', text: '/rc off' });
+    assert.equal(lastState().remote, undefined, 'Remote Control off again');
+    await (await chatSend('slow seven')).handled;
+    await waitFor(() => stdinOf(spawned[5]).includes('slow seven'), 'the sixth chat to get "slow seven"');
+    const seventh = spawned[5];
+    const { ending: ending7 } = await endChat();
+    const asked7 = stdinOf(seventh).match(/"remote_control"/g).length;
+    state.panelPosts.length = 0;
+    const rc7 = panel.onMessage({ command: 'chatSend', text: '/rc' });
+    await waitFor(() => posted('sent').length, '/rc to be taken');
+    assert.equal(lastState().remote?.state, 'starting');
+    answer = 'Wait for the Reply';
+    const resumed = state.commands['claudeSessions.openInClaudeCode'](session);
+    await waitFor(() => warnings.length, 'Open in Claude Code to ask about the reply');
+    answer = undefined;
+    assert.match(warnings.pop(), /Claude is still replying in the chat/);
+    fs.writeFileSync(release, '');
+    assert.equal(await resumed, true);
+    await Promise.all([ending7, rc7]);
+    assert.ok(!alive(seventh));
+    assert.equal(opened.length, 2);
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(spawned.length, 6, 'no new chat: the session went to Claude Code, and a chat here would be a second writer');
+    assert.equal(stdinOf(seventh).match(/"remote_control"/g).length, asked7, 'nothing asked the ended chat');
+    assert.deepEqual(posted('chatRestore').map((m) => [m.text, m.ifEmpty]), [['/rc', true]], '/rc back, only to an empty box');
+    assert.equal(lastState().remote, undefined, 'no longer shown as turning on');
+
+    // 7. `/rc` while an ended chat finishes, then a message: it waits, and the chat it starts once the old process has
+    //    exited takes Remote Control too. Nothing comes back to the box and no notice says it was refused.
+    await (await chatSend('slow eight')).handled;
+    await waitFor(() => spawned.length === 7 && stdinOf(spawned[6]).includes('slow eight'), 'a new chat to get "slow eight"');
+    const eighth = spawned[6];
+    const { ending: ending8 } = await endChat();
+    state.panelPosts.length = 0;
+    const rc8 = panel.onMessage({ command: 'chatSend', text: '/rc' });
+    await waitFor(() => posted('sent').length, '/rc to be taken');
+    const f = await chatSend('after the rc');
+    assert.equal(lastState().waiting, 1);
+    assert.equal(lastState().remote?.state, 'starting', 'still shown as turning on while the message waits');
+    state.panelPosts.length = 0;
+    fs.writeFileSync(release, '');
+    await Promise.all([ending8, rc8, f.handled]);
+    await waitFor(() => spawned.length === 8 && stdinOf(spawned[7]).includes('"remote_control"'), 'the new chat to be asked for Remote Control');
+    assert.ok(!alive(eighth), 'the ended chat had exited first');
+    assert.ok(stdinOf(spawned[7]).includes('after the rc'), 'the message went to the new chat');
+    assert.equal(stdinOf(spawned[7]).match(/"remote_control"/g).length, 1, 'asked once');
+    assert.ok(!stdinOf(eighth).includes('remote_control'), 'nothing asked the ended chat');
+    assert.deepEqual(posted('chatRestore'), [], 'nothing came back to the box');
+    assert.doesNotMatch(lastLive(), /tab-notice/, 'no notice that it was refused');
+    assert.equal(lastState().remote?.state, 'starting', 'turning on in the new chat');
+
     await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
     assert.ok(spawned.every((x) => !alive(x)));
     assert.deepEqual(state.errors, []);

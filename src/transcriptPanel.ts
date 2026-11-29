@@ -73,9 +73,11 @@ interface TranscriptTab {
   /**
    * `/rc` (or the button) asked for Remote Control while no chat process was up: set while the tab waits for an ended
    * chat to exit and for the checks before a start, so the page shows it as turning on. Each request has its own
-   * token, and one taken away meanwhile (the tab switched session) is not acted on.
+   * token, and one taken away meanwhile (turned off, the tab switched session, the session let go of elsewhere, or
+   * handed to the chat a message sent meanwhile starts) is not acted on. `text`: the `/rc` typed, which goes back to
+   * the box if the request is dropped (none for the button).
    */
-  remoteStarting?: object;
+  remoteStarting?: { text?: string };
   /** The permission mode the chat runs (or will run) in: a PermissionMode for Claude Code, a CopilotMode for Copilot CLI. */
   chatMode: string;
   /**
@@ -840,6 +842,8 @@ export class TranscriptPanels {
     }
     // Messages sent while this one waits join it here.
     const texts = [text];
+    // Remote Control asked for while the ended chat finishes, before this message: the chat this starts takes it.
+    let remote = false;
     if (!tab.chat?.active) {
       // A chat with this session that is still shutting down (End chat a moment ago) exits before a new one starts.
       const key = sessionKey(session);
@@ -856,6 +860,9 @@ export class TranscriptPanels {
         tab.waiting = undefined;
         // What a notice said about the wait no longer holds.
         this.clearNotice(tab);
+        // chatRemote left a pending start to this message (or has not looked yet, and now finds it taken).
+        remote = !!tab.remoteStarting;
+        tab.remoteStarting = undefined;
         if (!ok && !tab.disposed) {
           this.postChat(tab);
           panelPost(tab, { type: 'chatRestore', text: texts.join('\n\n') });
@@ -875,6 +882,10 @@ export class TranscriptPanels {
     this.hooks.rememberTarget?.(sourceOf(session), 'here');
     for (const t of texts) {
       chat.send(t);
+    }
+    if (remote) {
+      chat.setRemoteControl?.(true);
+      this.postChat(tab);
     }
     return true;
   }
@@ -917,6 +928,8 @@ export class TranscriptPanels {
    * Until that process is up the tab shows Remote Control as turning on, and the request is `accepted` at once. If the
    * start is then refused and `text` (the `/rc` typed) is given, it goes back to the box, unless something else has
    * been typed there meanwhile. With the session open in a terminal the tab's own notice says so, and no toast does.
+   * A message sent meanwhile takes the request into the chat it starts (chatSend); the session let go of elsewhere
+   * drops it (endChat).
    */
   private async chatRemote(tab: TranscriptTab, on: boolean, accepted: () => void = () => undefined, text?: string): Promise<boolean> {
     if (tab.run || tab.disposed || !isClaude(tab.session)) {
@@ -950,22 +963,27 @@ export class TranscriptPanels {
       return false;
     }
     if (!tab.chat?.active) {
-      const token = {};
+      const token = { text };
       tab.remoteStarting = token;
       accepted();
       this.postChat(tab);
       await this.closed(key);
       const ours = () => tab.remoteStarting === token;
-      const ok = ours() && !tab.disposed && !tab.waiting && (await this.mayStartChat(tab, false));
+      if (ours() && !tab.disposed && tab.waiting) {
+        // A message sent meanwhile waits too, and starts the new chat once its own checks pass: chatSend asks that
+        // chat for Remote Control, so it still shows as turning on until then.
+        return false;
+      }
+      const ok = ours() && !tab.disposed && (await this.mayStartChat(tab, false));
       if (!ours()) {
-        // Turned off, or the tab moved to another session, meanwhile.
+        // Turned off, the tab moved to another session, or the session was let go of elsewhere (endChat), meanwhile.
         return false;
       }
       tab.remoteStarting = undefined;
       if (!ok) {
         if (!tab.disposed) {
-          if (tab.waiting || this.hooks.terminalFor?.(tab.session)) {
-            tab.notice = tab.waiting ? REMOTE_WAITS_NOTICE : REMOTE_TERMINAL_NOTICE;
+          if (this.hooks.terminalFor?.(tab.session)) {
+            tab.notice = REMOTE_TERMINAL_NOTICE;
           }
           this.postChat(tab);
           if (text) {
@@ -1143,6 +1161,15 @@ export class TranscriptPanels {
         t.notice = undefined;
         this.postChat(t);
         panelPost(t, { type: 'chatRestore', text: texts.join('\n\n') });
+      }
+      // So would a pending Remote Control start: it is dropped, and a typed `/rc` goes back to an empty box.
+      if (t.remoteStarting) {
+        const text = t.remoteStarting.text;
+        t.remoteStarting = undefined;
+        this.postChat(t);
+        if (text) {
+          panelPost(t, { type: 'chatRestore', text, ifEmpty: true });
+        }
       }
     }
     const ending = tabs.map((t) => this.endTabChat(t, end));
