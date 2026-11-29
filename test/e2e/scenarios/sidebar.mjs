@@ -780,7 +780,9 @@ const scenarios = [
           // Down through the list (the window may list every area's sessions: at most 40 steps), and up again.
           const steps = Math.min(total - 1, 40);
           for (let i = 0; i < steps; i++) await press('ArrowDown');
-          await waitFor('the arrow keys to reach the last step', async () => (await focused()) === steps, 5_000);
+          await waitFor('the arrow keys to reach the last step', async () => (await focused()) === steps, 5_000).catch(async (err) => {
+            throw new Error(`${err.message} (${steps} of ${total} items; focus stopped at item ${await focused()})`);
+          });
           assert((await list((l) => l.scrollTop)) > 0, 'ArrowDown past the bottom of the view does not scroll the list');
           assert(await focusedInView(), 'the card ArrowDown moved to is not scrolled into view');
           // The list scrolled, and nothing around it did: not the page, not VS Code's box around the webview (SA-69).
@@ -801,6 +803,27 @@ const scenarios = [
           assert(await focusedInView(), 'ArrowUp back to the top does not scroll the list back');
           boxes = await scrolledWebviews(ctx.page);
           assert(!boxes.length, `ArrowUp left the workbench's box around a webview scrolled: ${JSON.stringify(boxes)}`);
+          // A group opened and closed again by a click leaves no hidden cards to step on: ArrowDown on its header goes on to
+          // the next item, and ArrowUp comes back to it (SA-102). Checked here rather than in the walk above, which may not
+          // reach the group when every area's sessions are listed.
+          const wasClosed = await openGroup(frame, 'alpha-api');
+          await closeGroup(frame, 'alpha-api');
+          try {
+            const header = group(frame, 'alpha-api').locator('.group-header');
+            await header.focus();
+            const at = await focused();
+            const last = (await frame.$$eval(ITEMS, (els) => els.length)) - 1;
+            if (at < last) {
+              await press('ArrowDown');
+              await waitFor('ArrowDown on a closed group to move past it', async () => (await focused()) === at + 1, 5_000).catch(async (err) => {
+                throw new Error(`${err.message} (focus is on item ${await focused()}, the group's header is ${at})`);
+              });
+              await press('ArrowUp');
+              await waitFor('ArrowUp to come back to the closed group', async () => (await focused()) === at, 5_000);
+            }
+          } finally {
+            if (!wasClosed) await openGroup(frame, 'alpha-api').catch(() => undefined);
+          }
         } finally {
           await frame.evaluate(() => document.activeElement?.blur()).catch(() => undefined);
           await list((l) => (l.scrollTop = 0)).catch(() => undefined);
