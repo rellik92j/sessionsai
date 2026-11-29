@@ -10,6 +10,41 @@
     return Number(document.body.style.zoom) || 1;
   }
 
+  /** How far a box must scroll so [start, end] sits at `block` ('start', 'center' or 'nearest') of [viewStart, viewEnd]. */
+  function alignBy(start, end, viewStart, viewEnd, block) {
+    if (block === 'start') return start - viewStart;
+    if (block === 'center') return (start + end) / 2 - (viewStart + viewEnd) / 2;
+    if ((start < viewStart && end > viewEnd) || (start >= viewStart && end <= viewEnd)) return 0;
+    return start < viewStart ? start - viewStart : Math.min(end - viewEnd, start - viewStart);
+  }
+
+  /**
+   * Brings `el` into view the way `el.scrollIntoView({ block, behavior })` would, but scrolls only this page's own
+   * scrollers: the scrolling boxes around it (a tool's output, a wide code block), then the page. `scrollIntoView`
+   * scrolls every scrollable box up through the frames as well, VS Code's own box around this webview among them, and
+   * that box left scrolled by a pixel makes clicks into the tab now and then miss the page (SA-69).
+   */
+  function reveal(el, block, behavior = 'auto') {
+    for (let box = el.parentElement; box && box !== document.body; box = box.parentElement) {
+      const s = getComputedStyle(box);
+      const scrollsY = /auto|scroll/.test(s.overflowY) && box.scrollHeight > box.clientHeight;
+      const scrollsX = /auto|scroll/.test(s.overflowX) && box.scrollWidth > box.clientWidth;
+      if (!scrollsY && !scrollsX) continue;
+      const b = box.getBoundingClientRect();
+      const r = el.getBoundingClientRect();
+      // Rects are in the page's pixels and scrollTop in the box's own, which differ by the page's zoom.
+      const scale = b.height / (box.offsetHeight || b.height || 1) || 1;
+      const top = b.top + box.clientTop * scale;
+      const left = b.left + box.clientLeft * scale;
+      if (scrollsY) box.scrollTop += alignBy(r.top, r.bottom, top, top + box.clientHeight * scale, block) / scale;
+      if (scrollsX) box.scrollLeft += alignBy(r.left, r.right, left, left + box.clientWidth * scale, 'nearest') / scale;
+    }
+    const r = el.getBoundingClientRect();
+    const margin = block === 'start' ? (parseFloat(getComputedStyle(el).scrollMarginTop) || 0) * zoomFactor() : 0;
+    const dy = alignBy(r.top - margin, r.bottom, 0, window.innerHeight, block);
+    if (Math.abs(dy) >= 1) window.scrollBy({ top: dy, behavior });
+  }
+
   document.addEventListener('click', (e) => {
     const cmd = e.target.closest('[data-cmd]');
     if (cmd) {
@@ -18,10 +53,14 @@
     }
     const jumpTo = e.target.closest('[data-jump]');
     if (jumpTo) {
+      // VS Code's own script around the page also handles a click on an in-page link, whatever the page did with it,
+      // and scrolls to the target with scrollIntoView, which shifts its box around the webview as well (SA-69). The
+      // click goes no further than here.
       e.preventDefault();
+      e.stopPropagation();
       const target = document.getElementById(jumpTo.dataset.jump);
       if (target) {
-        target.scrollIntoView({ block: 'start', behavior: 'smooth' });
+        reveal(target, 'start', 'smooth');
         target.classList.remove('flash');
         void target.offsetWidth;
         target.classList.add('flash');
@@ -817,7 +856,7 @@
       d.setAttribute('open', '');
       d.dataset.touched = '';
     }
-    mark.scrollIntoView({ block: 'center' });
+    reveal(mark, 'center');
     findBar.querySelector('.find-count').textContent = `${current + 1} of ${hits.length}`;
   }
 

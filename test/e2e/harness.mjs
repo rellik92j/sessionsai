@@ -312,8 +312,9 @@ export async function resetWorkbench(page) {
  * scrollable ancestor up through the frames, scrolls it. The iframe then sits a few pixels above where VS Code put it,
  * and from then on a click into that webview now and then reaches the workbench's iframe element instead of the page in
  * it: the click is lost, and so is a right-click that should open the sidebar's menu (SA-64). `resume`'s card buttons
- * did it (they centred the card with scrollIntoView), and the transcript's own find (F3) still does it to the transcript's
- * box. Run before each scenario, so one scenario's scroll cannot break the next one's clicks.
+ * did it (they centred the card with scrollIntoView), and so did the sidebar's arrow keys and the transcript's find (F3)
+ * until they scrolled only their own scrollers (SA-69). Run before each scenario, so one scenario's scroll cannot break the
+ * next one's clicks.
  */
 export async function unscrollWebviews(page) {
   return page
@@ -329,6 +330,17 @@ export async function unscrollWebviews(page) {
       return n;
     })
     .catch(() => 0);
+}
+
+/**
+ * The workbench's boxes around webviews (see `unscrollWebviews`) that are scrolled, as `{ top, left }` each; empty when
+ * every one sits at 0. A scenario that scrolls inside a webview checks this is empty afterwards: the pages scroll only
+ * their own scrollers (SA-69), never the box.
+ */
+export async function scrolledWebviews(page) {
+  return page.evaluate(() =>
+    [...document.querySelectorAll('.webview-overlay-content')].filter((b) => b.scrollTop || b.scrollLeft).map((b) => ({ top: b.scrollTop, left: b.scrollLeft })),
+  );
 }
 
 // ---------- what scenarios use ----------

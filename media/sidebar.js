@@ -358,9 +358,24 @@
     if (next && next !== from) {
       items.forEach((el) => (el.tabIndex = -1));
       next.tabIndex = 0;
-      next.focus();
-      next.scrollIntoView({ block: 'nearest' });
+      next.focus({ preventScroll: true });
+      revealInList(next);
     }
+  }
+
+  /**
+   * Scrolls the list, and nothing else, just far enough to show `el`. Not `scrollIntoView` (nor a scrolling `focus()`):
+   * those scroll every scrollable box up through the frames, VS Code's own box around this webview among them, and that
+   * box left a few pixels scrolled makes clicks into the view now and then miss the page (SA-69).
+   */
+  function revealInList(el) {
+    const view = $list.getBoundingClientRect();
+    const top = view.top + $list.clientTop;
+    const bottom = top + $list.clientHeight;
+    const r = el.getBoundingClientRect();
+    if (r.top < top && r.bottom > bottom) return; // taller than the list and already across it
+    if (r.top < top) $list.scrollTop += r.top - top;
+    else if (r.bottom > bottom) $list.scrollTop += Math.min(r.bottom - bottom, r.top - top);
   }
 
   function updateTimes() {
