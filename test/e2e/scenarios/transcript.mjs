@@ -9,7 +9,7 @@
 
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { assert, frameWith, logPath, openTranscript, resetWorkbench, sidebar, transcript, waitFor } from '../harness.mjs';
+import { assert, frameWith, logPath, openTranscript, resetWorkbench, scrolledWebviews, sidebar, transcript, waitFor } from '../harness.mjs';
 
 // ---------- building logs ----------
 
@@ -517,6 +517,10 @@ export default {
           await waitFor('F3 to wrap to the first match', async () => (await which()) === '1 of 3');
           await press('Shift+F3');
           await waitFor('Shift+F3 to wrap back to the last match', async () => (await which()) === '3 of 3');
+          assert(await inView(ctx, 'mark.hit', 2), 'Shift+F3 scrolls the last match into view');
+          // Moving between matches scrolls the page alone, never VS Code's box around the webview (SA-69).
+          const boxes = await scrolledWebviews(ctx.page);
+          assert(!boxes.length, `F3 left the workbench's box around a webview scrolled: ${JSON.stringify(boxes)}`);
           // Escape clears the marks.
           await press('Escape');
           await waitFor('Escape to clear the highlights', async () => (await count(ctx, 'mark.hit')) === 0 && (await count(ctx, '.findbar')) === 0);
@@ -561,6 +565,10 @@ export default {
         await (await page(ctx)).click(`${section('prompts')} .side-row.prompt >> nth=0`);
         await waitFor('the page to scroll to the first prompt', async () => inView(ctx, '#msg-0'));
         assert(await (await page(ctx)).$eval('#msg-0', (m) => m.classList.contains('flash')), 'the prompt jumped to is flashed');
+        // The jump scrolls the page alone, never VS Code's box around the webview (SA-69). The row is an in-page link,
+        // and before the page kept the click to itself, VS Code's own handling of it scrolled the box by 4 px.
+        const boxes = await scrolledWebviews(ctx.page);
+        assert(!boxes.length, `the jump left the workbench's box around a webview scrolled: ${JSON.stringify(boxes)}`);
       },
     },
     {

@@ -10,7 +10,7 @@
 
 import { mkdirSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { assert, frameWith, projectDirName, sidebar, transcript, waitFor } from '../harness.mjs';
+import { assert, frameWith, projectDirName, scrolledWebviews, sidebar, transcript, waitFor } from '../harness.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const MIN = 60_000;
@@ -621,6 +621,49 @@ const scenarios = [
       },
     },
     {
+      name: 'sidebar-arrow-keys-scroll-the-list',
+      prompt: 'E2E sidebar arrow keys',
+      async run(ctx) {
+        const frame = await sidebar(ctx);
+        const ITEMS = '.list .group-header, .list .card:not(.skeleton)';
+        const list = (fn, arg) => frame.$eval('.list', fn, arg);
+        await list((l) => (l.scrollTop = 0));
+        assert(await list((l) => l.scrollHeight > l.clientHeight + 100), 'the list is too short to scroll, so the arrow keys would not need to scroll it');
+        const total = await frame.$$eval(ITEMS, (els) => els.length);
+        const focused = () => frame.$$eval(ITEMS, (els) => els.indexOf(document.activeElement));
+        /** Whether the focused card or header lies wholly inside the list's visible part. */
+        const focusedInView = () =>
+          list((l) => {
+            const v = l.getBoundingClientRect();
+            const r = document.activeElement.getBoundingClientRect();
+            return r.top >= v.top - 1 && r.bottom <= v.top + l.clientTop + l.clientHeight + 1;
+          });
+        const press = (key) => frame.press('.list :focus', key);
+        try {
+          await frame.focus(`:is(${ITEMS})`);
+          assert((await focused()) === 0, 'the first header or card does not take the keyboard');
+          // Down through the list (the window may list every area's sessions: at most 40 steps), and up again.
+          const steps = Math.min(total - 1, 40);
+          for (let i = 0; i < steps; i++) await press('ArrowDown');
+          await waitFor('the arrow keys to reach the last step', async () => (await focused()) === steps, 5_000);
+          assert((await list((l) => l.scrollTop)) > 0, 'ArrowDown past the bottom of the view does not scroll the list');
+          assert(await focusedInView(), 'the card ArrowDown moved to is not scrolled into view');
+          // The list scrolled, and nothing around it did: not the page, not VS Code's box around the webview (SA-69).
+          assert((await frame.evaluate(() => document.scrollingElement.scrollTop)) === 0, 'ArrowDown scrolled the sidebar page itself, not just its list');
+          let boxes = await scrolledWebviews(ctx.page);
+          assert(!boxes.length, `ArrowDown left the workbench's box around a webview scrolled: ${JSON.stringify(boxes)}`);
+          for (let i = 0; i < steps; i++) await press('ArrowUp');
+          await waitFor('the arrow keys to get back to the first step', async () => (await focused()) === 0, 5_000);
+          assert(await focusedInView(), 'ArrowUp back to the top does not scroll the list back');
+          boxes = await scrolledWebviews(ctx.page);
+          assert(!boxes.length, `ArrowUp left the workbench's box around a webview scrolled: ${JSON.stringify(boxes)}`);
+        } finally {
+          await frame.evaluate(() => document.activeElement?.blur()).catch(() => undefined);
+          await list((l) => (l.scrollTop = 0)).catch(() => undefined);
+        }
+      },
+    },
+    {
       name: 'sidebar-click-opens-preview-tab',
       prompt: 'E2E sidebar preview',
       async run(ctx) {
@@ -685,7 +728,11 @@ export default {
   seed,
   // Four plain sessions to open in tabs. Their titles share TAB_PREFIX, which is how the scenarios tell their tabs
   // from every other.
-  sessions: ['alpha', 'bravo', 'charlie', 'delta'].map((w) => ({ key: w, prompt: `${TAB_PREFIX} ${w}` })),
+  // And sixteen more, so the list is longer than the view and the arrow keys have to scroll it.
+  sessions: [
+    ...['alpha', 'bravo', 'charlie', 'delta'].map((w) => ({ key: w, prompt: `${TAB_PREFIX} ${w}` })),
+    ...Array.from({ length: 16 }, (_, i) => ({ key: `long${i + 1}`, prompt: `E2E sidebar long list ${i + 1}` })),
+  ],
   scenarios: scenarios.map(wrap),
 };
 

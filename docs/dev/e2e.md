@@ -119,7 +119,11 @@ nothing, a right-click on a card opened no menu. `resume`'s card buttons did thi
 card with `scrollIntoView`), and every later sidebar scenario ran with the box scrolled, which is why
 `sidebar-search-help` failed in multi-area runs and passed alone (SA-64). So a scenario that needs to scroll in a
 webview sets the scroller's `scrollTop` itself, as `cardButton` in `resume.mjs` does, rather than calling
-`scrollIntoView`. The transcript's own find (F3) still calls it, which the reset puts right before the next scenario.
+`scrollIntoView`. The pages do the same: the sidebar's arrow keys, the transcript's find (F3) and its jump to a prompt
+scroll only the page's own scrollers (SA-69). The jump is a click on an in-page link (`href="#msg-0"`), which VS Code's
+own script around the page also handles with a `scrollIntoView` of its own, so the page stops that click from going
+further. `sidebar-arrow-keys-scroll-the-list`, `transcript-search-highlights` and `transcript-details-panel` check
+with `scrolledWebviews` that every box is still at 0 afterwards.
 
 One side effect to know when writing a scenario: with no preview tab left to reuse, the first transcript a scenario
 opens from the sidebar is a new tab. The workbench focuses a new webview tab before its page has loaded, and that focus
@@ -287,8 +291,8 @@ Area `transcript`, `test/e2e/scenarios/transcript.mjs`, reading a session as a c
 | `transcript-jump-to-latest` | A transcript opens at its bottom with no jump button; scrolled up, the button shows, and clicking it goes back to the bottom. |
 | `transcript-mid-turn-and-session-messages` | A prompt logged as a queued command shows with the "sent mid-turn" pill (a typed one does not); another session's message is a card with its sender, "session message" pill and text. |
 | `transcript-subagent-run` | A subagent block in the session has Open run; it opens the run's own log with no message box and a Back to session button, which returns to the session. |
-| `transcript-search-highlights` | Searching in the sidebar and opening the session into an empty editor area marks every match in message text (not in a tool call), starts at the first ("1 of 3", in view); the new tab takes the keyboard without a click, F3 and Shift+F3 move and wrap, Escape clears. |
-| `transcript-details-panel` | The panel's sections count and list changed files (with New), to-dos, skills and prompts; a section folds and opens; a folded one (Web) opens; clicking a prompt scrolls to it and flashes it. |
+| `transcript-search-highlights` | Searching in the sidebar and opening the session into an empty editor area marks every match in message text (not in a tool call), starts at the first ("1 of 3", in view); the new tab takes the keyboard without a click, F3 and Shift+F3 move and wrap, Escape clears. No box around a webview is left scrolled (`scrolledWebviews`). |
+| `transcript-details-panel` | The panel's sections count and list changed files (with New), to-dos, skills and prompts; a section folds and opens; a folded one (Web) opens; clicking a prompt scrolls to it and flashes it, and leaves no box around a webview scrolled. |
 | `transcript-prompt-cost` | Each prompt shows `$0.10 · 2m` style cost and duration beside it, and the details panel's prompts show the same figures. |
 | `transcript-live-update` | Records appended to an open session's log appear in the tab in place (the page is not rebuilt, the reader's scroll stays), the new-messages dot shows when scrolled up and clears on Jump to latest, and at the bottom the page follows along. |
 | `transcript-other-branch` | A reply appended to the log from a second writer, parented on the first answer, shows in place with the "other branch" pill, under the question it answers. |
@@ -298,7 +302,8 @@ Area `transcript`, `test/e2e/scenarios/transcript.mjs`, reading a session as a c
 
 Area `sidebar`, `test/e2e/scenarios/sidebar.mjs`. Its sessions are synthetic and seeded: four Claude Code sessions in two
 projects (`alpha-api`, two sessions minutes old, one with an edit, a skill, a commit, a pull request, an agent and a
-cost; `beta-web`, three and forty days old) and one Copilot CLI session in `beta-web`. Four plain sessions open in tabs.
+cost; `beta-web`, three and forty days old) and one Copilot CLI session in `beta-web`. Four plain sessions open in tabs,
+and sixteen more make the list longer than the view.
 
 | Name | What it checks |
 |---|---|
@@ -310,6 +315,7 @@ cost; `beta-web`, three and forty days old) and one Copilot CLI session in `beta
 | `sidebar-search-words` | Words in any case, an exact phrase (with the matching passage and its highlight), `-` exclusion, `OR`, file paths searched and tool output not, the no-matches message, the summary. |
 | `sidebar-search-filters` | `source:`, `file:`, `skill:`, `has:commits`, `has:pr`, `has:edits` and their `-` forms, and a filter with a word. |
 | `sidebar-search-help` | The ? button lists the filters, clicking one adds it to the box; Escape, the clear button and `/` behave. |
+| `sidebar-arrow-keys-scroll-the-list` | ArrowDown from the first header through up to 40 headers and cards, then ArrowUp back: the list scrolls to keep the focused one in view, and neither the sidebar page itself nor any box around a webview is left scrolled. |
 | `sidebar-click-opens-preview-tab` | A click opens a transcript in the preview tab (which offers Keep open) and the next click replaces it. |
 | `sidebar-double-click-keeps-tab` | A double-click gives the session a tab of its own; the next clicks use one preview tab beside it. |
 | `sidebar-keep-open-button` | Keep open in the transcript does the same. |
