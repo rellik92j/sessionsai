@@ -110,35 +110,40 @@ test("the still-running notice shows a running subagent's current step", () => {
   assert.doesNotMatch(renderLiveNotice([proc], undefined, tasks), /live-step/);
 });
 
-test('the refresh debounce waits for a pause, but fires at least every maxWait while calls keep coming', async () => {
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+test('the refresh debounce waits for a pause, but fires at least every maxWait while calls keep coming', (t) => {
+  // A fake clock, so nothing here depends on how busy the machine is.
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const fired = [];
   const start = Date.now();
   const d = debounceWithMaxWait(() => fired.push(Date.now() - start), 100, 300);
   // Calls every 20 ms for 1 s: a trailing-only debounce would not fire until they stop.
-  while (Date.now() - start < 1000) {
+  for (let at = 0; at < 1000; at += 20) {
     d.call();
-    await sleep(20);
+    t.mock.timers.tick(20);
   }
   const during = fired.length;
   assert.ok(during >= 2, `fired ${during} times during 1 s of calls, at ${fired.join(', ')} ms`);
+  assert.equal(fired[0], 300, 'the first refresh comes at maxWait, not after the pause');
   for (let i = 1; i < fired.length; i++) {
-    assert.ok(fired[i] - fired[i - 1] < 450, `a gap of ${fired[i] - fired[i - 1]} ms between refreshes`);
+    assert.ok(fired[i] - fired[i - 1] <= 320, `a gap of ${fired[i] - fired[i - 1]} ms between refreshes`);
   }
   // Once they stop, the calls since the last refresh get at most one more, after the pause, then nothing.
-  await sleep(250);
+  t.mock.timers.tick(250);
   const after = fired.length;
-  assert.ok(after - during <= 1, `fired ${after - during} times after the calls stopped`);  await sleep(200);
+  assert.ok(after - during <= 1, `fired ${after - during} times after the calls stopped`);
+  t.mock.timers.tick(200);
   assert.equal(fired.length, after);
 
   // A lone call waits only for the pause, and cancel drops it.
   const lone = [];
   const l = debounceWithMaxWait(() => lone.push(1), 50, 300);
   l.call();
-  await sleep(120);
+  t.mock.timers.tick(49);
+  assert.equal(lone.length, 0, 'not before the pause');
+  t.mock.timers.tick(1);
   assert.equal(lone.length, 1);
   l.call();
   l.cancel();
-  await sleep(120);
+  t.mock.timers.tick(120);
   assert.equal(lone.length, 1, 'cancelled');
 });
