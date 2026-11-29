@@ -22,6 +22,32 @@ test.after(() => {
   fs.rmSync(emptyConfigDir, { recursive: true, force: true });
 });
 
+/**
+ * The `finally` of a Chat here test: stops the stand-in processes still running, waits for them to exit, then removes
+ * the test's temp folder. It never throws. On Windows a stand-in that is still running (or still exiting) holds its
+ * working folder, so removing the folder fails with EPERM, and an error thrown from a `finally` would replace the
+ * test's own failure, the one that left the stand-in running. A folder that still cannot be removed is left behind,
+ * with a warning.
+ */
+async function stopStandInsAndRemove(root, children = []) {
+  const running = children.filter((c) => c.exitCode === null && c.signalCode === null);
+  await Promise.all(
+    running.map(
+      (c) =>
+        new Promise((resolve) => {
+          const timer = setTimeout(resolve, 5000);
+          c.once('exit', () => (clearTimeout(timer), resolve()));
+          c.kill();
+        }),
+    ),
+  );
+  try {
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  } catch (err) {
+    console.warn(`Left the test folder ${root} behind: ${err.code ?? err.message}`);
+  }
+}
+
 function fakeVscode(state) {
   class EventEmitter {
     constructor() {
@@ -1853,10 +1879,7 @@ process.stdin.on('end', () => {
     assert.deepEqual(state.errors, []);
   } finally {
     cp.spawn = realSpawn;
-    for (const s of spawned) {
-      if (alive(s.child)) s.child.kill();
-    }
-    fs.rmSync(root, { recursive: true, force: true });
+    await stopStandInsAndRemove(root, spawned.map((s) => s.child));
   }
 });
 
@@ -1999,14 +2022,7 @@ setInterval(() => {}, 1000);
     assert.deepEqual(state.errors, []);
   } finally {
     cp.spawn = realSpawn;
-    for (const c of spawned) {
-      if (alive(c)) c.kill();
-    }
-    try {
-      fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-    } catch {
-      // A stand-in still exiting on Windows; the temp folder is left behind rather than hiding the test's own result.
-    }
+    await stopStandInsAndRemove(root, spawned);
   }
 });
 
@@ -2147,10 +2163,7 @@ setInterval(() => {}, 1000);
     assert.deepEqual(state.errors, []);
   } finally {
     cp.spawn = realSpawn;
-    for (const c of spawned) {
-      if (alive(c)) c.kill();
-    }
-    fs.rmSync(root, { recursive: true, force: true });
+    await stopStandInsAndRemove(root, spawned);
   }
 });
 
@@ -2324,10 +2337,7 @@ setInterval(() => {}, 1000);
     assert.deepEqual(state.errors, []);
   } finally {
     cp.spawn = realSpawn;
-    for (const c of spawned) {
-      if (alive(c)) c.kill();
-    }
-    fs.rmSync(root, { recursive: true, force: true });
+    await stopStandInsAndRemove(root, spawned);
   }
 });
 
@@ -2470,10 +2480,7 @@ setInterval(() => {}, 1000);
     assert.deepEqual(state.errors, []);
   } finally {
     cp.spawn = realSpawn;
-    for (const c of spawned) {
-      if (alive(c)) c.kill();
-    }
-    fs.rmSync(root, { recursive: true, force: true });
+    await stopStandInsAndRemove(root, spawned);
   }
 });
 
@@ -2552,7 +2559,7 @@ test('Chat here starts in the mode claudeSessions.chatPermissionMode names, read
     assert.deepEqual(state.errors, []);
   } finally {
     cp.spawn = realSpawn;
-    fs.rmSync(root, { recursive: true, force: true });
+    await stopStandInsAndRemove(root);
   }
 });
 
@@ -2618,7 +2625,7 @@ test('Chat here with a Copilot CLI session ignores claudeSessions.chatPermission
     assert.deepEqual(state.errors, []);
   } finally {
     cp.spawn = realSpawn;
-    fs.rmSync(root, { recursive: true, force: true });
+    await stopStandInsAndRemove(root);
   }
 });
 
@@ -3010,10 +3017,7 @@ setInterval(() => {}, 1000);
     assert.deepEqual(state.errors, []);
   } finally {
     cp.spawn = realSpawn;
-    for (const x of spawned) {
-      if (alive(x)) x.kill();
-    }
-    fs.rmSync(root, { recursive: true, force: true });
+    await stopStandInsAndRemove(root, spawned);
   }
 });
 
