@@ -470,6 +470,24 @@ export async function centreCard(side, selector) {
   });
 }
 
+/**
+ * Clicks one of a sidebar card's quick-action buttons (`data-action`), which show only while the card is hovered: centres
+ * the card, hovers it, and clicks the button, with Playwright's own scrolling off for both (`scroll: 'none'`).
+ *
+ * The buttons fade and slide in over 0.12 s when the card is hovered, so a click straight after the hover finds the
+ * button "not stable". Playwright retries that, and each retry first scrolls the button into view with a forced
+ * `scrollIntoView`, block 'end', then 'center', then 'start', round and round. That moves the list out from under the
+ * mouse, so the card is no longer hovered and its own head "intercepts pointer events", and at 'start' the card sits
+ * under the sticky group header, which intercepts instead. Logging in a multi-area run showed the list jumping
+ * 500 -> 183 -> 488 -> 797 -> 795 -> 182 -> 488 px during one click; usually a 'center' lands, but in SA-106 none did
+ * for 25 s. With the card centred, nothing needs scrolling, so the retries wait out the fade in place.
+ */
+export async function clickCardAction(side, card, action, timeout = 3_000) {
+  await centreCard(side, card);
+  await side.hover(card, { timeout, scroll: 'none' });
+  await side.click(`${card} [data-action="${action}"]`, { timeout, scroll: 'none' });
+}
+
 /** Opens the session's transcript from its sidebar card and returns the transcript's webview frame. */
 export async function openTranscript(ctx) {
   const side = await sidebar(ctx);
