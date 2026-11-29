@@ -441,13 +441,15 @@
       const nowCollapsed = !header.parentElement.classList.contains('collapsed');
       collapsed[key] = nowCollapsed;
       save();
-      if (!nowCollapsed && group) {
-        // Render the cards lazily on expand.
-        header.parentElement.querySelector('.cards').innerHTML = group.sessions
-          .filter(matches)
-          .map((s) => renderCard(s, group.kind === 'date', words(), Date.now()))
-          .join('');
-      }
+      // Render the cards lazily on expand, and drop them on collapse, as render() does for a collapsed group. Hidden cards
+      // left in the list would still be arrow-key steps that cannot take focus, so ArrowDown stopped at this header (SA-102).
+      header.parentElement.querySelector('.cards').innerHTML =
+        !nowCollapsed && group
+          ? group.sessions
+              .filter(matches)
+              .map((s) => renderCard(s, group.kind === 'date', words(), Date.now()))
+              .join('')
+          : '';
       header.parentElement.classList.toggle('collapsed', nowCollapsed);
       header.setAttribute('aria-expanded', String(!nowCollapsed));
       return;

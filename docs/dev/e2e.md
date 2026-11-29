@@ -326,7 +326,7 @@ not count it.
 | `sidebar-search-words` | Words in any case, an exact phrase (with the matching passage and its highlight), `-` exclusion, `OR`, file paths searched and tool output not, the no-matches message, the summary. |
 | `sidebar-search-filters` | `source:`, `file:`, `skill:`, `has:commits`, `has:pr`, `has:edits` and their `-` forms, and a filter with a word. |
 | `sidebar-search-help` | The ? button lists the filters, clicking one adds it to the box; Escape, the clear button and `/` behave. |
-| `sidebar-arrow-keys-scroll-the-list` | ArrowDown from the first header through up to 40 headers and cards, then ArrowUp back: the list scrolls to keep the focused one in view, and neither the sidebar page itself nor any box around a webview is left scrolled. |
+| `sidebar-arrow-keys-scroll-the-list` | ArrowDown from the first header through up to 40 headers and cards, then ArrowUp back: the list scrolls to keep the focused one in view, and neither the sidebar page itself nor any box around a webview is left scrolled. Then `alpha-api` is opened and closed again by clicks, and ArrowDown on its header moves to the next item and ArrowUp comes back: a closed group leaves no hidden cards to step on (SA-102). |
 | `sidebar-click-opens-preview-tab` | A click opens a transcript in the preview tab (which offers Keep open) and the next click replaces it. |
 | `sidebar-double-click-keeps-tab` | A double-click gives the session a tab of its own; the next clicks use one preview tab beside it. |
 | `sidebar-keep-open-button` | Keep open in the transcript does the same. |
