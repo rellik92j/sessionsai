@@ -307,9 +307,10 @@ interface Entry extends KeptWarm {
   /** This window gave way in claim() and left its claim in the shared record to go stale; halt() voids it. */
   claimLeft?: boolean;
   /**
-   * This window's ping failed with no time left to retry it. Rather than stop at once, it looks at the shared record
-   * every SETTLE_MS until its last moment to start a refresh: if another window's ping (or a real turn) has moved the
-   * expiry past `expiry` by then, it carries on covering the session; if not, it stops with `message` (tick()).
+   * This window's ping failed, and either it was already the retry or there is no time left to retry it. Rather than
+   * stop at once, it looks at the shared record every SETTLE_MS until its last moment to start a refresh: if another
+   * window's ping (or a real turn) has moved the expiry past `expiry` by then, it carries on covering the session; if
+   * not, it stops with `message` (tick()).
    */
   failedWatch?: { expiry: number; message: string };
 }
@@ -875,15 +876,14 @@ export class KeepWarm {
     }
     const expiry = cacheExpiry(this.deps.state(e.sessionId)?.lastRequest ?? s.lastRequest, e.lastPing, e.ttlMs)!;
     const message = `Stopped keeping the cache warm: the refresh failed${e.retried ? ' twice' : ''} (${r.error}).`;
-    if (e.retried) {
-      return this.halt(e, 'failed', message);
-    }
-    if (end + RETRY_MS >= expiry - MIN_LEFT_MS - COORD_MS) {
-      // No time left to retry. Another window may still be keeping the session warm, and this one could take over from
-      // it later, so watch for its ping until this window's last moment to refresh (tick()); stop as failed if none comes.
-      // The watch adds no pings.
+    if (e.retried || end + RETRY_MS >= expiry - MIN_LEFT_MS - COORD_MS) {
+      // The retry failed too, or there is no time left to retry. Another window may still be keeping the session warm,
+      // and this one could take over from it later, so watch for its ping until this window's last moment to refresh
+      // (tick()); stop as failed if none comes. The watch adds no pings.
       e.failedWatch = { expiry, message };
-      this.deps.log(`keep-warm ${e.sessionId}: no time left to retry; watching for another window's refresh before stopping`);
+      this.deps.log(
+        `keep-warm ${e.sessionId}: ${e.retried ? 'the retry failed too' : 'no time left to retry'}; watching for another window's refresh before stopping`,
+      );
       return this.tick(e.sessionId);
     }
     e.retried = true;

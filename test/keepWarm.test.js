@@ -447,12 +447,21 @@ test('a failed ping is retried once after 30s; a second failure stops it', async
   assert.equal(k.pings[1].ok, true);
   assert.equal(k.lastPing, retry);
 
+  // With no other window, a second failure stops it as failed: after watching for another window's refresh until its
+  // last moment to start one (SA-97), with no third ping, and no timer left behind.
   const twice = setup({ plan: () => ({ events: failedResult }) });
   twice.kw.start('s');
   await twice.clock.to(T0 + 46 * MIN);
   assert.equal(twice.spawns.length, 2);
+  assert.equal(twice.kw.get('s').active, true, 'watching for another window');
+  assert.ok(twice.logs.some((l) => /the retry failed too; watching for another window's refresh/.test(l)));
+  const lastStart = T0 - 5 * MIN + TTL_1H - MIN_LEFT_MS - C;
+  await twice.clock.to(lastStart - 1);
+  assert.equal(twice.kw.get('s').active, true);
+  await twice.clock.to(lastStart);
+  assert.equal(twice.spawns.length, 2, 'the watch added no ping');
   assert.equal(twice.kw.get('s').stopped.reason, 'failed');
-  assert.match(twice.kw.get('s').stopped.message, /failed twice \(API Error: 529 overloaded\)/);
+  assert.equal(twice.kw.get('s').stopped.message, 'Stopped keeping the cache warm: the refresh failed twice (API Error: 529 overloaded).');
   assert.equal(twice.clock.pending(), 0);
 });
 
@@ -981,6 +990,62 @@ test('5-minute TTL, the computer sleeps while a lone window watches after its fa
   assert.equal(k.stopped.message, 'Stopped keeping the cache warm: the refresh failed (API Error: 529 overloaded).');
   assert.equal(c.spawns.length, 1, 'no retry');
   assert.equal(c.clock.pending(), 0);
+});
+
+test("a window's ping fails and so does its retry while the other window's ping lands: it keeps covering the session", async () => {
+  // SA-97. The watch of SA-96 ran only when a first failure left no time to retry; a failed retry still stopped at
+  // once. B, which gave way to A, then refreshed the cache itself, and once B's window closed nobody was left keeping
+  // the session warm. Now a failed retry watches the shared record too, sees B's ping, and carries on.
+  // B is either kept warm from the start, giving way to A's ping and to its retry (with one instant store only: in the
+  // delayed views the claim B leaves when it gives way holds A's retry off, SA-95), or started once A's retry has failed.
+  const models = [
+    ['instant', null, 'early'],
+    ['instant', null, 'late'],
+    ['crossing', 100, 'late'],
+    ['lastWins', 100, 'late'],
+  ];
+  for (const [mode, delay, bStarts] of models) {
+    for (const how of ['stop', 'dispose']) {
+      const where = `${mode}, B started ${bStarts}, B ${how === 'stop' ? 'stopped' : 'closed'}`;
+      const clock = fakeClock();
+      const net = delay === null ? null : delayedShared(clock, delay, mode);
+      const shared = net ? null : fakeShared();
+      const base = T0 - 5 * MIN;
+      const st = { lastRequest: base, ttlMs: TTL_1H, model: 'claude-haiku-test', contextTokens: 52_440 };
+      const a = setup({ clock, shared: net ? net.view() : shared, st, windowId: 'win-A', plan: (n) => (n < 2 ? { events: failedResult } : {}) });
+      // B's back-off jitter is near its longest, so A's retry comes before B's own refresh.
+      const b = setup({ clock, shared: net ? net.view() : shared, st, windowId: 'win-B', random: () => 0.99 });
+      a.kw.start('s');
+      if (bStarts === 'early') b.kw.start('s');
+      const due = base + 50 * MIN;
+      const lastStart = base + TTL_1H - MIN_LEFT_MS - C;
+      // A's ping at due + C fails, and so does its retry 30 s later.
+      await clock.to(due + C + RETRY_MS + C + 1000);
+      assert.equal(a.spawns.length, 2, `${where}: A pinged and retried`);
+      assert.deepEqual(a.kw.get('s').pings.map((p) => p.ok), [false, false], `${where}: both failed`);
+      assert.equal(b.spawns.length, 0, `${where}: B has not pinged yet`);
+      assert.equal(a.kw.get('s').active, true, `${where}: A does not stop at once`);
+      if (bStarts === 'late') assert.deepEqual(b.kw.start('s'), { ok: true }, where);
+      await clock.to(due + 3 * MIN);
+      assert.equal(b.spawns.length, 1, `${where}: B refreshed the cache`);
+      const bPing = b.kw.get('s').lastPing;
+      assert.ok(bPing !== undefined && bPing < lastStart, where);
+      await clock.to(lastStart + 10_000);
+      const k = a.kw.get('s');
+      assert.equal(k.active, true, `${where}: A stopped ${k.stopped?.reason}`);
+      assert.equal(k.lastPing, bPing, `${where}: A counts B's ping as its own`);
+      assert.equal(a.spawns.length, 2, `${where}: the watch added no ping`);
+      if (how === 'stop') b.kw.stop('s');
+      else b.kw.dispose();
+      // B has gone: A takes the next refresh, due 50 minutes after B's ping, and keeps the session warm.
+      await clock.to(bPing + 50 * MIN + C + 1000);
+      assert.equal(a.spawns.length, 3, `${where}: A takes the next refresh`);
+      assert.equal(a.kw.get('s').pings[2].ok, true, where);
+      assert.equal(a.kw.get('s').lastPing, bPing + 50 * MIN + C, where);
+      assert.equal(a.kw.get('s').active, true, where);
+      assert.equal(b.spawns.length, 1, where);
+    }
+  }
 });
 
 test("one globalState key per session: another session's write, from a view that is behind, leaves this one alone", async () => {
