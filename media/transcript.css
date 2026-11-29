@@ -1252,11 +1252,18 @@ body.has-composer .fab { bottom: calc(var(--composer-h, 110px) + 12px); }
 .live-elsewhere .live-head.busy .codicon { color: var(--green); }
 .live-elsewhere p { margin: 3px 0 0; color: var(--muted); }
 .live-elsewhere .live-tasks { list-style: none; margin: 5px 0 0; padding: 0; }
-.live-elsewhere .live-tasks li { display: flex; align-items: baseline; gap: 6px; padding: 1px 0; }
+/*
+ * One line per task, as Claude Code's agent list has it: icon, name, step, then elapsed and tokens and Open run at
+ * the right. It never wraps: the step gives way first, then the name, each cut with "…" (the whole on hover).
+ */
+.live-elsewhere .live-tasks li { display: flex; align-items: center; gap: 6px; padding: 1px 0; white-space: nowrap; min-width: 0; }
 .live-elsewhere .live-tasks .codicon { flex: none; }
+.live-elsewhere .live-tasks .live-name { flex: 0 1 auto; min-width: 3em; max-width: 60%; overflow: hidden; text-overflow: ellipsis; }
+.live-elsewhere .live-tasks .live-step { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--muted); }
+.live-elsewhere .live-tasks .live-meta { flex: none; color: var(--muted); font-variant-numeric: tabular-nums; }
 .live-elsewhere .since { color: var(--muted); }
 /* A running subagent's Open run, at the end of its row, in the notice's yellow rather than the block's green. */
-.live-elsewhere .live-tasks .live-open { align-self: center; color: var(--vscode-foreground); }
+.live-elsewhere .live-tasks .live-open { flex: none; margin-left: 0; color: var(--vscode-foreground); }
 .live-elsewhere .live-tasks .live-open .codicon { color: var(--vscode-charts-yellow, #cca700); }
 .live-elsewhere .live-tasks .live-open:hover,
 .live-elsewhere .live-tasks .live-open:focus-visible {

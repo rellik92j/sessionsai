@@ -226,7 +226,7 @@ test('the transcript notice: each running subagent opens its run, a background s
   const p = { pid: 1, sessionId: SESSION, kind: 'interactive', entrypoint: 'cli', status: 'idle' };
   // Both forms of the notice: live in another process, and what this tab's own chat still runs.
   for (const html of [renderLiveNotice([p], undefined, tasks), renderLiveNotice([], p, tasks)]) {
-    const rows = [...html.matchAll(/<li>([\s\S]*?)<\/li>/g)].map((m) => m[1]);
+    const rows = [...html.matchAll(/<li class="live-task">([\s\S]*?)<\/li>/g)].map((m) => m[1]);
     assert.equal(rows.length, 3);
     const open = (row) => [...row.matchAll(/<button class="subagent-open live-open" data-cmd="openSubagent" data-arg="([^"]+)"[^>]*>[\s\S]*?Open run<\/button>/g)].map((m) => m[1]);
     assert.deepEqual(open(rows[0]), ['a1111111111111111'], 'a running subagent has Open run');
@@ -236,6 +236,60 @@ test('the transcript notice: each running subagent opens its run, a background s
   }
   // An id is markup-escaped like any other text from the log.
   assert.match(renderLiveNotice([], p, [{ kind: 'agent', id: 'x"><b>' }]), /data-arg="x&quot;&gt;&lt;b&gt;"/);
+});
+
+test('elapsed time and tokens as Claude Code\'s agent list writes them', () => {
+  assert.equal(live.elapsed(0), '0s');
+  assert.equal(live.elapsed(42_900), '42s');
+  assert.equal(live.elapsed(599_000), '9m 59s');
+  assert.equal(live.elapsed(60_000), '1m 0s');
+  assert.equal(live.elapsed(3_720_000), '1h 2m');
+  assert.equal(live.elapsed(27 * 3_600_000), '1d 3h');
+  assert.equal(live.elapsed(-5000), '0s', 'a clock a little behind the log is not negative');
+  assert.equal(live.agentTokens(900), '900');
+  assert.equal(live.agentTokens(27_444), '27.4k');
+  assert.equal(live.agentTokens(160_700), '160.7k');
+  assert.equal(live.agentTokens(3000), '3k', 'no ".0"');
+  assert.equal(live.agentTokens(1_234_567), '1.2m');
+});
+
+test('the transcript notice: each task is one row of name, step, elapsed, tokens and Open run, in both forms', () => {
+  const start = Date.parse('2026-11-29T16:05:00Z');
+  const now = start + 599_000;
+  const longStep = `Bash: ${'C:/Users/someone/AppData/Local/Temp/very/long/path/'.repeat(3)}`;
+  const tasks = [
+    { kind: 'agent', id: 'a1111111111111111', name: 'ext-worker', description: 'ext-worker SA-114', since: start },
+    { kind: 'shell', id: 'b3333', description: 'npm test -- --watch', since: start + 60_000 },
+    { kind: 'agent', id: 'a4444444444444444', description: 'Just launched' },
+  ];
+  const progress = new Map([
+    ['a1111111111111111', { step: longStep, tokens: 160_700 }],
+    // A shell has no log of its own; anything keyed by its id is not shown.
+    ['b3333', { step: 'nope', tokens: 5 }],
+  ]);
+  const p = { pid: 1, sessionId: SESSION, kind: 'interactive', entrypoint: 'cli', status: 'busy', startedAt: start - 1000 };
+  for (const html of [renderLiveNotice([p], undefined, tasks, progress, now), renderLiveNotice([], p, tasks, progress, now)]) {
+    const rows = [...html.matchAll(/<li class="live-task">([\s\S]*?)<\/li>/g)].map((m) => m[1]);
+    assert.equal(rows.length, 3);
+    const [agent, shell, fresh] = rows;
+    // The parts in order: icon, name, step, then elapsed · tokens, then Open run at the end.
+    const parts = (row) => [...row.matchAll(/<(i|span|time|button) class="([^"]+)"/g)].map((m) => m[2].split(' ')[0]).filter((c) => !c.startsWith('codicon-'));
+    assert.deepEqual(parts(agent), ['codicon', 'live-name', 'live-step', 'live-meta', 'live-elapsed', 'live-tokens', 'subagent-open', 'codicon']);
+    assert.match(agent, /<span class="live-name" title="ext-worker &quot;ext-worker SA-114&quot;">ext-worker &quot;ext-worker SA-114&quot;<\/span>/);
+    // The whole step is there to hover; the page cuts what is shown (white-space: nowrap; text-overflow: ellipsis).
+    assert.ok(agent.includes(`title="${longStep}"`), 'the full step on hover');
+    assert.match(agent, /<time class="live-elapsed" data-since="\d+" datetime="2026-11-29T16:05:00.000Z" title="Started [^"]+">9m 59s<\/time>/);
+    assert.match(agent, /↓ 160.7k<\/span>/);
+    assert.match(agent, /title="[^"]*: 160,700"/, 'the exact count on hover');
+    assert.doesNotMatch(agent, /since /, 'no "since 4:05 PM" any more: the duration says it');
+    // A background shell: the same row, with no tokens and no Open run.
+    assert.deepEqual(parts(shell), ['codicon', 'live-name', 'live-step', 'live-meta', 'live-elapsed']);
+    assert.match(shell, /codicon-terminal/);
+    assert.match(shell, />8m 59s<\/time>/);
+    assert.doesNotMatch(shell, /nope|live-tokens|<button/);
+    // Nothing read from its log yet and no launch time: name and Open run only.
+    assert.deepEqual(parts(fresh), ['codicon', 'live-name', 'live-step', 'subagent-open', 'codicon']);
+  }
 });
 
 const waitingDir = path.join(__dirname, 'fixtures', 'claude-live', 'projects', 'C--repo');
@@ -275,7 +329,7 @@ test('a subagent waiting on its own background work drops off once its own log s
     ],
   );
   const html = renderLiveNotice([], { pid: 1, sessionId: WAIT_SESSION }, settled);
-  assert.equal((html.match(/waiting on its own background work/g) ?? []).length, 2);
+  assert.equal((html.match(/>· waiting on its own background work</g) ?? []).length, 2);
 
   // A subagent log that cannot be read leaves the task as the main log has it; garbage is not a crash, and with no
   // launch seen to end it is not evidence that the subagent is done.

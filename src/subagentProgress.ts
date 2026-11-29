@@ -13,6 +13,11 @@ export interface SubagentProgress {
   inputTokens: number;
   /** Output tokens, as the Tokens tile's "out". */
   outputTokens: number;
+  /**
+   * Its latest request's prompt (input, cache writes and cache reads) plus that request's output: the figure Claude
+   * Code's agent list shows as "↓ N tokens", and its Agent result's totalTokens. Not a running total; 0 before any.
+   */
+  latestTokens: number;
   /** Tool calls made, its hand-back not counted. */
   toolUses: number;
   /** The latest act in a short form ("Read src/usage.ts", "Bash: npm test", "Thinking…", "Writing…"). */
@@ -28,6 +33,8 @@ const ENDS_TURN = new Set(['end_turn', 'stop_sequence', 'max_tokens']);
 const MAX_STEP = 80;
 
 const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() ? v : undefined);
+/** A token count from a usage object; anything else is 0. */
+const count = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0);
 
 /** A file path as short as it can be said: relative to the run's folder when inside it, with forward slashes. */
 function shortPath(file: string, cwd: string | undefined): string {
@@ -71,6 +78,7 @@ export class ProgressTracker {
   private readonly usage = new UsageCollector();
   private readonly tools = new Set<string>();
   private step: string | undefined;
+  private latest = 0;
   private handedBack = false;
   private ended = false;
 
@@ -97,6 +105,11 @@ export class ProgressTracker {
       return;
     }
     this.usage.add(r, true);
+    // As Claude Code counts it: a message's usage once it has output, the latest replacing the one before.
+    const u = r.message.usage;
+    if (u && typeof u === 'object' && count(u.output_tokens) > 0) {
+      this.latest = count(u.input_tokens) + count(u.cache_creation_input_tokens) + count(u.cache_read_input_tokens) + count(u.output_tokens);
+    }
     const cwd = str(r.cwd);
     for (const p of r.message.content) {
       if (p?.type === 'tool_use' && typeof p.name === 'string') {
@@ -124,6 +137,7 @@ export class ProgressTracker {
     return {
       inputTokens: t ? t.input + t.cacheWrite5m + t.cacheWrite1h + t.cacheRead : 0,
       outputTokens: t?.output ?? 0,
+      latestTokens: this.latest,
       toolUses: this.tools.size,
       ...(this.step ? { step: this.step } : {}),
       finished: this.handedBack || this.ended,

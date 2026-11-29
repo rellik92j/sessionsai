@@ -98,16 +98,39 @@ test('the reader reads only what was appended, whole lines only, and starts agai
   }
 });
 
-test("the still-running notice shows a running subagent's current step", () => {
+test("the latest request's prompt plus output, as Claude Code's agent list counts \"↓ N tokens\"", () => {
+  // Checked against a real run (SA-127): the Agent result's totalTokens was its last request's prompt plus output,
+  // not a running total and not output alone.
+  assert.equal(subagentProgress(upTo(1)).latestTokens, 0, 'no request yet');
+  assert.equal(subagentProgress(upTo(2)).latestTokens, 3010 + 40);
+  assert.equal(subagentProgress(upTo(6)).latestTokens, 3205 + 30, 'the next request replaces it');
+  assert.equal(subagentProgress(log).latestTokens, 3355 + 15);
+  const other = fs.readFileSync(path.join(__dirname, 'fixtures', 'claude-code', 'subagent-latest-tokens.jsonl'), 'utf8');
+  const otherLines = other.split('\n').filter(Boolean);
+  assert.equal(subagentProgress(otherLines.slice(0, 3).join('\n')).latestTokens, 3 + 23942 + 330, 'a message logged as two lines is one request');
+  assert.equal(subagentProgress(otherLines.slice(0, 6).join('\n')).latestTokens, 27444);
+  // An API error logged as a message with no output, and a usage of a shape not known, leave it as it was.
+  assert.equal(subagentProgress(other).latestTokens, 27444);
+});
+
+test("the still-running notice shows a running subagent's current step and tokens", () => {
   const proc = { pid: 1, sessionId: 's', kind: 'interactive', status: 'idle', startedAt: 0 };
   const tasks = [
     { kind: 'agent', id: 'a1', name: 'reviewer', description: 'Review it', since: 10 },
     { kind: 'agent', id: 'a2', description: 'Wait', since: 10, waiting: true },
   ];
-  const html = renderLiveNotice([proc], undefined, tasks, new Map([['a1', 'Bash: npm <test>'], ['a2', 'Read x']]));
-  assert.match(html, /reviewer &quot;Review it&quot;<\/span>.*<span class="since live-step">· Bash: npm &lt;test&gt;<\/span>/);
-  assert.doesNotMatch(html, /Read x/, 'one waiting on its own background work shows that instead');
-  assert.doesNotMatch(renderLiveNotice([proc], undefined, tasks), /live-step/);
+  const progress = new Map([
+    ['a1', { step: 'Bash: npm <test>', tokens: 160_700 }],
+    ['a2', { step: 'Read x', tokens: 900 }],
+  ]);
+  const html = renderLiveNotice([proc], undefined, tasks, progress, 10 + 599_000);
+  const rows = [...html.matchAll(/<li class="live-task">([\s\S]*?)<\/li>/g)].map((m) => m[1]);
+  assert.match(rows[0], /reviewer &quot;Review it&quot;<\/span><span class="live-step" title="Bash: npm &lt;test&gt;">· Bash: npm &lt;test&gt;<\/span>/);
+  assert.match(rows[0], />9m 59s<\/time> · <span class="live-tokens"[^>]*>↓ 160.7k<\/span>/);
+  assert.doesNotMatch(rows[1], /Read x/, 'one waiting on its own background work shows that instead');
+  assert.match(rows[1], /waiting on its own background work/);
+  assert.match(rows[1], /↓ 900/, 'its tokens still show');
+  assert.doesNotMatch(renderLiveNotice([proc], undefined, tasks), /live-tokens|· Bash/, 'nothing read from its log yet: no step, no tokens');
 });
 
 test('the refresh debounce waits for a pause, but fires at least every maxWait while calls keep coming', (t) => {
