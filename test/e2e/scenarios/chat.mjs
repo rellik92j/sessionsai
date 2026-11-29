@@ -1073,6 +1073,41 @@ const SCENARIOS = [
     },
   },
   {
+    name: 'permission-always-allow',
+    prompt: 'E2E always allow a permission in the local settings',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, 'Run a command that needs permission, for the session.');
+      await waitEvent(ctx.s, ctx.id, 'permission-asked');
+      const button = '#chat-live .chat-permission.active button[data-perm="project"]';
+      await (await transcript(ctx)).waitForSelector(button, { timeout: 10_000 });
+      const label = await (await transcript(ctx)).$eval(button, (el) => el.textContent || '');
+      assert(/Always allow in settings\.local\.json/.test(label), `the button's label does not name the file: ${label}`);
+      const card = await liveText(ctx);
+      // Only the Bash rule Claude Code offered for localSettings, not the Accept edits mode it offered for the session.
+      assert(/Always allow saves Bash\(echo \*\) to \.claude\/settings\.local\.json\./.test(card), `the card does not show the rule it saves: ${card}`);
+      const title = await (await transcript(ctx)).$eval(button, (el) => el.getAttribute('title') || '');
+      assert(/save Bash\(echo \*\) to this project's \.claude\/settings\.local\.json/.test(title), `the button's title does not name the rule and the file: ${title}`);
+      assert(/git status/.test(title), `the button's title does not say what happens when the file is not ignored: ${title}`);
+      await click(ctx, button);
+      const answer = await waitEvent(ctx.s, ctx.id, 'permission-answered', undefined, 5_000);
+      assert(answer.behavior === 'allow', `the stand-in got "${answer.behavior}", not allow`);
+      const grants = answer.updatedPermissions ?? [];
+      assert(
+        grants.length === 1 && grants[0].type === 'addRules' && grants[0].destination === 'localSettings' && grants[0].rules?.[0]?.ruleContent === 'echo *',
+        `the grants were ${JSON.stringify(grants)}`,
+      );
+      // The stand-in, standing in for Claude Code, is the one that would write the file; the extension never does.
+      await waitEvent(ctx.s, ctx.id, 'settings-write', undefined, 5_000);
+      await waitFor('the card to say the rule was saved', async () => /Allowed and saved to \.claude\/settings\.local\.json: Bash\(echo \*\)/.test(await liveText(ctx)), 5_000);
+      // No mode switch was sent, so the picker stays on Ask me.
+      const mode = await (await transcript(ctx)).$eval('#chat-mode', (el) => el.value);
+      assert(mode === 'ask', `the picker moved to "${mode}"`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
+    },
+  },
+  {
     name: 'start-mode-setting',
     prompt: 'E2E start in the permission mode the setting names',
     async run(ctx) {

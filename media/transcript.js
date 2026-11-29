@@ -295,14 +295,20 @@
         const b = e.target.closest('button[data-notice]');
         if (b) vscode.postMessage({ command: b.dataset.notice });
       });
-      // Allow / Allow for this session / Deny on a permission card. The buttons go inactive at once; the extension
-      // redraws the card.
+      // Allow / Allow for this session / Always allow / Deny on a permission card. The buttons go inactive at once; the
+      // extension redraws the card.
       chatLive?.addEventListener('click', (e) => {
         const b = e.target.closest('button[data-perm]');
         if (!b || b.disabled) return;
         b.closest('.perm-actions')?.querySelectorAll('button').forEach((x) => (x.disabled = true));
         const perm = b.dataset.perm;
-        vscode.postMessage({ command: 'chatPermission', requestId: b.dataset.request, allow: perm === 'allow' || perm === 'session', session: perm === 'session' });
+        vscode.postMessage({
+          command: 'chatPermission',
+          requestId: b.dataset.request,
+          allow: perm === 'allow' || perm === 'session' || perm === 'project',
+          session: perm === 'session',
+          project: perm === 'project',
+        });
       });
       chatStop.addEventListener('click', () => vscode.postMessage({ command: 'chatStop' }));
       chatEnd.addEventListener('click', () => vscode.postMessage({ command: 'chatEnd' }));

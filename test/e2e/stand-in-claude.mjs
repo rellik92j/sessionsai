@@ -12,7 +12,8 @@
 //                 "slowly" in the message as well, it goes on for REPLY_LINES more lines after the answer; with
 //                 "session" as well, the request offers Claude Code's suggestions (a Bash rule, Accept edits), and
 //                 those granted for the process by Allow for this session hold until it exits
-//                 (a later "permission" turn runs without asking, and the next init reports the mode)
+//                 (a later "permission" turn runs without asking, and the next init reports the mode); a rule sent
+//                 back for localSettings (Always allow) is only noted as `settings-write`, never written to a file
 //                 "remote answers" as well, with Remote Control on: the remote side answers the request first, so it
 //                 is withdrawn (control_cancel_request) and the tool runs
 //   anything else a slow reply: REPLY_LINES lines, one every LINE_MS
