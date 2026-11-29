@@ -1172,6 +1172,31 @@ const SCENARIOS = [
     },
   },
   {
+    name: 'rc-while-finishing',
+    prompt: 'E2E /rc while the ended chat finishes',
+    async run(ctx) {
+      const typed = 'Typed after /rc, kept.';
+      const infoText = async () => (await transcript(ctx)).$eval('#chat-remote-info', (el) => (el.hidden ? '' : el.textContent || ''));
+      await endMidReply(ctx);
+      // `/rc` with nothing waiting: taken at once, so the box empties and the chat shows Remote Control turning on
+      // while the ended chat still finishes its reply.
+      await send(await transcript(ctx), '/rc');
+      await waitFor('the box to empty', async () => (await composerText(ctx)) === '', 5_000);
+      await waitFor('the chat to show Remote Control turning on', async () => /Turning on Remote Control/.test(await infoText()), 5_000);
+      assert(/Chat ended: Claude is finishing/.test(await chatState(ctx)), 'the ended chat had already stopped: the stand-in reply is too quick for this check');
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'remote-control'), 'Remote Control was asked for on the ended chat');
+      // Typed meanwhile: it stays in the box through the start.
+      await (await transcript(ctx)).fill('#composer-input', typed);
+      // The reply ends, the process exits, and a new chat starts with no message and takes Remote Control.
+      const exit = await waitEvent(ctx.s, ctx.id, 'exit', undefined, 30_000);
+      const rc = await waitEvent(ctx.s, ctx.id, 'remote-control', (e) => e.enabled === true, 15_000);
+      assert(rc.i > exit.i, 'Remote Control was asked for before the ended chat had exited');
+      await waitFor('the link', async () => (await infoText()).includes(`https://example.invalid/e2e/remote/${ctx.id}`), 5_000);
+      assert((await composerText(ctx)) === typed, `the box holds "${await composerText(ctx)}", not what was typed after /rc`);
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-start' && e.i > exit.i), 'the new chat was sent a turn');
+    },
+  },
+  {
     name: 'waiting-message-queue-button',
     prompt: 'E2E queue with the button while the ended chat finishes',
     async run(ctx) {

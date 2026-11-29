@@ -70,6 +70,12 @@ interface TranscriptTab {
    * session open in a terminal): shown last in the pending part until the next message or Remote Control request.
    */
   notice?: string;
+  /**
+   * `/rc` (or the button) asked for Remote Control while no chat process was up: set while the tab waits for an ended
+   * chat to exit and for the checks before a start, so the page shows it as turning on. Each request has its own
+   * token, and one taken away meanwhile (the tab switched session) is not acted on.
+   */
+  remoteStarting?: object;
   /** The permission mode the chat runs (or will run) in: a PermissionMode for Claude Code, a CopilotMode for Copilot CLI. */
   chatMode: string;
   /**
@@ -521,6 +527,7 @@ export class TranscriptPanels {
       tab.chatMode = kept ?? defaultChatMode(session);
       if (switched) {
         tab.notice = undefined;
+        tab.remoteStarting = undefined;
       }
       tab.run = run;
       tab.highlight = highlight;
@@ -658,10 +665,23 @@ export class TranscriptPanels {
           // `/rc` or `/remote-control` is the Remote Control button typed: Claude Code refuses it as a turn in `-p` mode.
           const rc = isClaude(tab.session) && typeof msg.text === 'string' ? remoteCommand(msg.text) : undefined;
           if (rc) {
-            // Done, the box empties; refused (messages are waiting, the session is open in a terminal), the command
-            // stays in the box and the chat says why.
-            const done = await this.chatRemote(tab, rc === 'on');
-            panel.webview.postMessage({ type: done ? 'sent' : 'sendFailed' });
+            // Taken (the box empties) as soon as it is not refused outright, so an ended chat still finishing, or a
+            // Chat Anyway prompt, shows it as turning on and leaves the box free. Refused at once (messages are
+            // waiting, or the session is open in a terminal), the command stays in the box; refused later (Chat
+            // Anyway not chosen, a terminal opened meanwhile), it comes back only to an empty box.
+            let answered = false;
+            const accepted = () => {
+              if (!answered) {
+                answered = true;
+                panel.webview.postMessage({ type: 'sent' });
+              }
+            };
+            const done = await this.chatRemote(tab, rc === 'on', accepted, msg.text.trim());
+            if (done) {
+              accepted();
+            } else if (!answered) {
+              panel.webview.postMessage({ type: 'sendFailed' });
+            }
             break;
           }
           // "Chat here": the tab stays open whatever closeTranscriptOnResume says; the reply streams in below. A message
@@ -893,13 +913,19 @@ export class TranscriptPanels {
   /**
    * The Remote Control button (or `/rc` typed): turns it on or off for the tab's chat (doc section 10). On with no
    * chat process up starts one, after the same checks as a first message, since two writers fork the log.
+   *
+   * Until that process is up the tab shows Remote Control as turning on, and the request is `accepted` at once. If the
+   * start is then refused and `text` (the `/rc` typed) is given, it goes back to the box, unless something else has
+   * been typed there meanwhile. With the session open in a terminal the tab's own notice says so, and no toast does.
    */
-  private async chatRemote(tab: TranscriptTab, on: boolean): Promise<boolean> {
+  private async chatRemote(tab: TranscriptTab, on: boolean, accepted: () => void = () => undefined, text?: string): Promise<boolean> {
     if (tab.run || tab.disposed || !isClaude(tab.session)) {
       return false;
     }
     this.clearNotice(tab);
     if (!on) {
+      // Off while it is still turning on: the start goes ahead without it.
+      tab.remoteStarting = undefined;
       tab.chat?.setRemoteControl?.(false);
       this.postChat(tab);
       return true;
@@ -911,13 +937,41 @@ export class TranscriptPanels {
       this.postChat(tab);
       return false;
     }
+    if (tab.remoteStarting) {
+      // Asked again while it is turning on: the first request carries on.
+      accepted();
+      return true;
+    }
+    const key = sessionKey(tab.session);
+    if (!tab.chat?.active && ![...this.closing.values()].some((c) => c.key === key) && this.hooks.terminalFor?.(tab.session)) {
+      // Open in a terminal, with no ended chat to wait for: refused at once, so `/rc` stays in the box.
+      tab.notice = REMOTE_TERMINAL_NOTICE;
+      this.postChat(tab);
+      return false;
+    }
     if (!tab.chat?.active) {
-      await this.closed(sessionKey(tab.session));
-      if (tab.disposed || tab.waiting || !(await this.mayStartChat(tab))) {
-        if (!tab.disposed && (tab.waiting || this.hooks.terminalFor?.(tab.session))) {
-          tab.notice = tab.waiting ? REMOTE_WAITS_NOTICE : REMOTE_TERMINAL_NOTICE;
+      const token = {};
+      tab.remoteStarting = token;
+      accepted();
+      this.postChat(tab);
+      await this.closed(key);
+      const ours = () => tab.remoteStarting === token;
+      const ok = ours() && !tab.disposed && !tab.waiting && (await this.mayStartChat(tab, false));
+      if (!ours()) {
+        // Turned off, or the tab moved to another session, meanwhile.
+        return false;
+      }
+      tab.remoteStarting = undefined;
+      if (!ok) {
+        if (!tab.disposed) {
+          if (tab.waiting || this.hooks.terminalFor?.(tab.session)) {
+            tab.notice = tab.waiting ? REMOTE_WAITS_NOTICE : REMOTE_TERMINAL_NOTICE;
+          }
+          this.postChat(tab);
+          if (text) {
+            panelPost(tab, { type: 'chatRestore', text, ifEmpty: true });
+          }
         }
-        this.postChat(tab);
         return false;
       }
     }
@@ -937,10 +991,17 @@ export class TranscriptPanels {
     }
   }
 
-  private async mayStartChat(tab: TranscriptTab): Promise<boolean> {
+  /**
+   * The checks before a chat process starts on the session. `terminalToast`: false when the caller says itself that
+   * the session is open in a terminal (Remote Control's tab notice), so the user is not told twice.
+   */
+  private async mayStartChat(tab: TranscriptTab, terminalToast = true): Promise<boolean> {
     const session = tab.session;
     const tool = SOURCES[sourceOf(session)].label;
     const terminal = this.hooks.terminalFor?.(session);
+    if (terminal && !terminalToast) {
+      return false;
+    }
     if (terminal) {
       const choice = await vscode.window.showWarningMessage(
         `This session is open in a terminal. Chatting here as well would put two ${tool} processes on one session, and they fork its log. Send your message in that terminal, or close it first.`,
@@ -1001,7 +1062,7 @@ export class TranscriptPanels {
       type: 'chatLive',
       html: chat || waiting.length || tab.notice ? renderLive(chat?.live.pieces ?? [], !!status?.busy, waiting, chatSpeaker(sourceOf(tab.session)), tab.notice) : '',
     });
-    panelPost(tab, chatStateMessage(status, tab.chatMode, waiting.length));
+    panelPost(tab, chatStateMessage(status, tab.chatMode, waiting.length, !!tab.remoteStarting));
   }
 
   /** End chat: a running reply finishes (the tab shows it), then the process exits. Resolves once it has. */
@@ -1233,7 +1294,7 @@ export class TranscriptPanels {
                 shownChat || tab.waiting?.length || tab.notice
                   ? renderLive(shownChat?.live.pieces ?? [], !!shownChat?.status.busy, tab.waiting, chatSpeaker(sourceOf(session)), tab.notice)
                   : '',
-              state: chatStateMessage(shownChat?.status, tab.chatMode, tab.waiting?.length),
+              state: chatStateMessage(shownChat?.status, tab.chatMode, tab.waiting?.length, !!tab.remoteStarting),
             }
           : undefined,
       liveNotice: run ? undefined : this.liveHtml(tab),
