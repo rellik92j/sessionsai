@@ -762,7 +762,12 @@ async function giveImages(frame, files, how = 'paste') {
   );
 }
 const thumbnails = async (ctx) => (await transcript(ctx)).$$eval('#composer-images .composer-image img', (els) => els.map((el) => el.getAttribute('src') || ''));
-const composerNote = async (ctx) => (await transcript(ctx)).$eval('#composer-note', (el) => (el.hidden ? '' : el.textContent || ''));
+/** The thumbnails of the logged prompts' images, as their src (empty while not loaded). */
+const promptThumbnails = async (ctx) =>
+  (await transcript(ctx)).$$eval('.msg.user .prompt-image', (els) => els.filter((el) => !el.closest('#chat-live')).map((el) => el.querySelector('img')?.getAttribute('src') || ''));
+/** The image open full size over the page, or null when none is. */
+const overlayImage = async (ctx) => (await transcript(ctx)).evaluate(() => document.querySelector('.image-overlay img')?.getAttribute('src') ?? null);
+const composerNote = async (ctx) =>(await transcript(ctx)).$eval('#composer-note', (el) => (el.hidden ? '' : el.textContent || ''));
 
 // ---------- the scenarios ----------
 const SCENARIOS = [
@@ -803,8 +808,24 @@ const SCENARIOS = [
       assert(JSON.stringify(start.images) === JSON.stringify([{ mediaType: 'image/png', bytes: PNG_BYTES }, { mediaType: 'image/png', bytes: PNG_BYTES }]), `Claude got ${JSON.stringify(start.images)}`);
       await waitFor('the thumbnails to clear once sent', async () => (await thumbnails(ctx)).length === 0, 5_000);
       assert((await composerText(ctx)) === '', 'the box kept the text');
-      // The log has the image blocks: the transcript shows where they were.
-      await waitFor('the prompt and its images placeholder in the logged conversation', async () => (await logged(ctx, 'What is in these pictures?')) && (await logged(ctx, '[2 images]')), 30_000);
+      // The log has the image blocks: the logged prompt shows them as thumbnails, loaded once in view.
+      await waitFor('the prompt in the logged conversation', () => logged(ctx, 'What is in these pictures?'), 30_000);
+      await waitFor('two loaded thumbnails under the logged prompt', async () => {
+        const srcs = await promptThumbnails(ctx);
+        return srcs.length === 2 && srcs.every((src) => src === `data:image/png;base64,${PNG}`);
+      }, 15_000);
+      assert(!(await logged(ctx, '[2 images]')), 'the placeholder showed beside the thumbnails');
+      // A click opens one full size over the page; Escape closes it, and so does a click on it.
+      const page = await transcript(ctx);
+      const thumbs = page.locator('.msg.user .prompt-image.loaded');
+      await thumbs.nth(0).click();
+      await waitFor('the image full size', async () => (await overlayImage(ctx)) === `data:image/png;base64,${PNG}`, 5_000);
+      await page.press('.image-overlay', 'Escape');
+      await waitFor('Escape to close the full-size image', async () => (await overlayImage(ctx)) === null, 5_000);
+      await thumbs.nth(1).click();
+      await waitFor('the second image full size', async () => (await overlayImage(ctx)) === `data:image/png;base64,${PNG}`, 5_000);
+      await page.click('.image-overlay');
+      await waitFor('a click to close the full-size image', async () => (await overlayImage(ctx)) === null, 5_000);
     },
   },
   {

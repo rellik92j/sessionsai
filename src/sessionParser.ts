@@ -113,6 +113,95 @@ export interface TranscriptEntry {
     /** A reply that reached the main session where this entry sits (an `<agent-message>`), not a launch. */
     handback?: true;
   };
+  /**
+   * On a user prompt: where each of its images sits in the log, in the order sent (Claude Code only). The bytes stay
+   * in the log; the transcript reads one when its thumbnail comes into view (readLoggedImage).
+   */
+  images?: LoggedImage[];
+}
+
+/** Where one image block of a prompt is in the session's log, without its bytes. */
+export interface LoggedImage {
+  /** The log line holding the user record, counted from 0. */
+  line: number;
+  /** The image's index in the record's `message.content`. */
+  block: number;
+  /** The record's uuid, so a rewritten log is noticed rather than read at the wrong place. */
+  uuid?: string;
+  /** As logged, e.g. `image/png`; empty when the block names none. */
+  mediaType: string;
+  /** The image's size in bytes, from its base64 length; 0 when the block has no base64 data. */
+  bytes: number;
+}
+
+/** The image types the transcript draws: the ones the API takes. Anything else keeps the placeholder. */
+export const LOGGED_IMAGE_TYPES: readonly string[] = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
+const BASE64_DATA = /^[A-Za-z0-9+/]*={0,2}$/;
+
+/** The bytes a base64 string decodes to. */
+function base64Size(data: string): number {
+  const pad = data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0;
+  return Math.max(0, Math.floor((data.length * 3) / 4) - pad);
+}
+
+/** The image blocks of a user record's content, as references. */
+function loggedImages(content: unknown, line: number, uuid: unknown): LoggedImage[] {
+  if (!Array.isArray(content)) {
+    return [];
+  }
+  const out: LoggedImage[] = [];
+  content.forEach((p, block) => {
+    if (p && p.type === 'image') {
+      const source = p.source;
+      const image: LoggedImage = {
+        line,
+        block,
+        mediaType: typeof source?.media_type === 'string' ? source.media_type : '',
+        bytes: source?.type === 'base64' && typeof source.data === 'string' ? base64Size(source.data) : 0,
+      };
+      if (typeof uuid === 'string') {
+        image.uuid = uuid;
+      }
+      out.push(image);
+    }
+  });
+  return out;
+}
+
+/**
+ * Reads one image the parser found back out of the log it parsed, as a `data:` URI, or undefined when it is not there
+ * any more (the log was rewritten, the block moved) or is not an image the transcript draws.
+ */
+export function readLoggedImage(text: string, image: LoggedImage, maxBytes = Infinity): string | undefined {
+  let start = 0;
+  for (let i = 0; i < image.line; i++) {
+    const nl = text.indexOf('\n', start);
+    if (nl === -1) {
+      return undefined;
+    }
+    start = nl + 1;
+  }
+  const end = text.indexOf('\n', start);
+  let r: any;
+  try {
+    r = JSON.parse(text.slice(start, end === -1 ? text.length : end));
+  } catch {
+    return undefined;
+  }
+  if (r?.type !== 'user' || (image.uuid !== undefined && r.uuid !== image.uuid)) {
+    return undefined;
+  }
+  const content = r.message?.content;
+  const source = Array.isArray(content) && content[image.block]?.type === 'image' ? content[image.block].source : undefined;
+  const mediaType = source?.media_type;
+  const data = source?.data;
+  if (source?.type !== 'base64' || typeof mediaType !== 'string' || !LOGGED_IMAGE_TYPES.includes(mediaType) || typeof data !== 'string') {
+    return undefined;
+  }
+  if (!data || data.length % 4 !== 0 || base64Size(data) > maxBytes || !BASE64_DATA.test(data)) {
+    return undefined;
+  }
+  return `data:${mediaType};base64,${data}`;
 }
 
 /** One subagent run, read from `<sessionId>/subagents/agent-<id>.jsonl` and the `.meta.json` beside it. */
@@ -446,19 +535,28 @@ export function joinSearchText(parts: string[]): string {
 
 /** Parsed JSONL records, skipping blank and unparseable lines. */
 export function* records(text: string): Generator<any> {
+  for (const { record } of numberedRecords(text)) {
+    yield record;
+  }
+}
+
+/** Parsed JSONL records with the line each came from (counted from 0), skipping blank and unparseable lines. */
+export function* numberedRecords(text: string): Generator<{ record: any; line: number }> {
   let start = 0;
+  let n = -1;
   while (start < text.length) {
     let end = text.indexOf('\n', start);
     if (end === -1) {
       end = text.length;
     }
+    n++;
     const line = text.slice(start, end).trim();
     start = end + 1;
     if (!line) {
       continue;
     }
     try {
-      yield JSON.parse(line);
+      yield { record: JSON.parse(line), line: n };
     } catch {
       // A partially written last line (session still running) or corrupt line; skip it.
     }
@@ -1047,7 +1145,7 @@ export function parseTranscript(text: string, options: TranscriptOptions = {}): 
   // In a subagent's own log: its SubagentHandback calls, shown as its reply, whose "delivered" results are dropped.
   const handbackCalls = new Set<string>();
 
-  for (const r of records(text)) {
+  for (const { record: r, line } of numberedRecords(text)) {
     try {
       options.onRecord?.(r);
     } catch {
@@ -1257,6 +1355,11 @@ export function parseTranscript(text: string, options: TranscriptOptions = {}): 
     const entry: TranscriptEntry = repeated ?? { role: 'user', timestamp: r.timestamp, parts };
     if (!repeated) {
       entries.push(entry);
+    }
+    // Where the images are, so the transcript can draw them when they come into view.
+    const images = c.kind === 'prompt' && c.images ? loggedImages(content, line, r.uuid) : [];
+    if (images.length && !entry.images) {
+      entry.images = images;
     }
     turn = { entry, usage: new UsageCollector(), start: parseTime(r.timestamp), tail: entries[entries.length - 1] ?? entry };
     turns.push(turn);

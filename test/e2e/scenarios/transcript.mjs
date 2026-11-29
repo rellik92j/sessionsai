@@ -122,6 +122,9 @@ const logOf = (info, build) => {
   return log.text_();
 };
 
+/** A 2x2 PNG, for the prompt images scenario. */
+const PROMPT_PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGNgYPj//w4DA4QCACVmBbUcEHyUAAAAAElFTkSuQmCC';
+
 // ---------- reading what is on the page ----------
 
 const page = (ctx) => transcript(ctx);
@@ -519,6 +522,42 @@ export default {
         await (await page(ctx)).click('#jump');
         await waitFor('the page to be back at its bottom', async () => (await fromBottom(ctx)) <= 80);
         await waitFor('the jump button to go', async () => !(await (await page(ctx)).$eval('#jump', (b) => b.classList.contains('visible'))));
+      },
+    },
+    {
+      name: 'transcript-prompt-images',
+      prompt: 'E2E transcript prompt images',
+      log: (info) => logOf(info, (log) => {
+        const image = (data) => ({ type: 'image', source: { type: 'base64', media_type: 'image/png', data } });
+        log.user(0, [{ type: 'text', text: 'E2E transcript prompt images' }, image(PROMPT_PNG)]);
+        log.text(5, `A long answer.\n\n${filler(150)}`);
+        // Pasted in the terminal: the text marks where it went. The second image's data is not base64.
+        log.user(20, [{ type: 'text', text: 'These two, [Image #2] and [Image #3]' }, image(PROMPT_PNG), image('not base64!')]);
+        log.text(25, 'Only the first one opens.');
+      }),
+      async run(ctx) {
+        await openTranscript(ctx);
+        await waitFor('the page to open at its bottom', async () => (await fromBottom(ctx)) <= 80);
+        /** Each thumbnail as the page shows it: its src once loaded, "" while not, "[image]" once it fell back. */
+        const shown = async () =>
+          (await page(ctx)).$$eval('.msg.user .prompt-images', (rows) =>
+            rows.map((row) => [...row.children].map((el) => (el.matches('.prompt-image-missing') ? el.textContent : el.querySelector('img')?.getAttribute('src') || ''))),
+          );
+        const src = `data:image/png;base64,${PROMPT_PNG}`;
+        // The images in view load; the one that cannot be read is the placeholder; the first prompt's, far above, waits.
+        await waitFor('the last prompt\'s images', async () => JSON.stringify((await shown())[1]) === JSON.stringify([src, '[image]']), 10_000);
+        assert(JSON.stringify((await shown())[0]) === JSON.stringify(['']), `the first prompt's image loaded before it was in view: ${JSON.stringify(await shown())}`);
+        assert(!(await text(ctx, '.msg.user .bubble')).some((t) => t.includes('[image]') && t.includes('E2E transcript prompt images')), 'the placeholder showed beside the thumbnail');
+        // Scrolled up to it, it loads.
+        await (await page(ctx)).evaluate(() => window.scrollTo(0, 0));
+        await waitFor('the first prompt\'s image once in view', async () => JSON.stringify((await shown())[0]) === JSON.stringify([src]), 10_000);
+        // A click opens it full size; Escape closes it.
+        await (await page(ctx)).click('.msg.user .prompt-image.loaded');
+        await waitFor('the image full size', async () => (await (await page(ctx)).evaluate(() => document.querySelector('.image-overlay img')?.getAttribute('src'))) === src, 5_000);
+        await (await page(ctx)).press('.image-overlay', 'Escape');
+        await waitFor('Escape to close it', async () => (await count(ctx, '.image-overlay')) === 0, 5_000);
+        assert((await (await page(ctx)).$$eval('.msg.user .prompt-image-missing', (els) => els.length)) === 1, 'only the unreadable image is the placeholder');
+        assert((await scrolledWebviews(ctx.page)).length === 0, `a box around a webview was left scrolled: ${JSON.stringify(await scrolledWebviews(ctx.page))}`);
       },
     },
     {

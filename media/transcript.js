@@ -1188,6 +1188,185 @@
   }
   onScroll();
 
+  // ---------- a prompt's images ----------
+
+  // The page is drawn without the images' bytes (a session can hold tens of MB of screenshots). A thumbnail asks the
+  // extension for its image, by the id it was drawn with, once it comes near the view. The images kept are capped:
+  // past the cap, the least recently shown ones not in view are let go, and asked for again if they come back.
+  const IMAGE_CACHE_CHARS = 48 * 1024 * 1024;
+  const IMAGE_CACHE_COUNT = 60;
+  /** Loaded images by id, least recently shown first: the data: URI. */
+  const imageCache = new Map();
+  let imageCacheChars = 0;
+  /** Ids asked for and not answered yet. */
+  const imagesAsked = new Set();
+  /** Ids waiting for the next request. */
+  let imagesWanted = new Set();
+  let imageRequestTimer = 0;
+  /** Thumbnails near the view now. */
+  const imagesInView = new Set();
+  // The page's own document as the root: in a webview (a frame from another origin) the margin is ignored otherwise.
+  const imageObserver =
+    typeof IntersectionObserver === 'function'
+      ? new IntersectionObserver(
+          (seen) => {
+            for (const e of seen) {
+              if (e.isIntersecting) {
+                imagesInView.add(e.target);
+                showImage(e.target);
+              } else {
+                imagesInView.delete(e.target);
+              }
+            }
+          },
+          { root: document, rootMargin: '300px 0px' },
+        )
+      : null;
+
+  /** Every thumbnail watched, so ones a live update redrew can be let go. */
+  const imagesWatched = new Set();
+
+  /** Starts watching thumbnails drawn since the last call (the page, or blocks a live update redrew). */
+  function watchImages() {
+    for (const thumb of imagesWatched) {
+      if (!thumb.isConnected) {
+        imagesWatched.delete(thumb);
+        imagesInView.delete(thumb);
+        imageObserver?.unobserve(thumb);
+      }
+    }
+    for (const thumb of document.querySelectorAll('.prompt-image[data-image]')) {
+      if (imagesWatched.has(thumb)) continue;
+      imagesWatched.add(thumb);
+      if (imageObserver) imageObserver.observe(thumb);
+      else showImage(thumb);
+    }
+  }
+
+  /** Draws a thumbnail from what is loaded, or asks for its image. */
+  function showImage(thumb) {
+    if (thumb.classList.contains('loaded') || !thumb.isConnected) return;
+    const id = thumb.dataset.image;
+    const src = imageCache.get(id);
+    if (src) {
+      imageCache.delete(id);
+      imageCache.set(id, src);
+      setThumb(thumb, src);
+      return;
+    }
+    if (imagesAsked.has(id)) return;
+    imagesWanted.add(id);
+    // Everything that came into view at once goes in one request, so the log is read once for them.
+    if (!imageRequestTimer) {
+      imageRequestTimer = setTimeout(() => {
+        imageRequestTimer = 0;
+        const ids = [...imagesWanted];
+        imagesWanted = new Set();
+        ids.forEach((i) => imagesAsked.add(i));
+        // The extension answers at most 48 ids per request.
+        for (let i = 0; i < ids.length; i += 48) vscode.postMessage({ command: 'loadImages', ids: ids.slice(i, i + 48) });
+      }, 30);
+    }
+  }
+
+  function setThumb(thumb, src) {
+    const img = document.createElement('img');
+    img.alt = thumb.getAttribute('aria-label') || 'Image';
+    img.addEventListener('error', () => setMissing(thumb), { once: true });
+    img.src = src;
+    thumb.replaceChildren(img);
+    thumb.classList.add('loaded');
+  }
+
+  /** An image that cannot be shown: the "[image]" placeholder in its place, as before thumbnails. */
+  function setMissing(thumb) {
+    const span = document.createElement('span');
+    span.className = 'prompt-image-missing';
+    span.textContent = '[image]';
+    imagesWatched.delete(thumb);
+    imagesInView.delete(thumb);
+    imageObserver?.unobserve(thumb);
+    thumb.replaceWith(span);
+  }
+
+  /** Lets go of the least recently shown images past the cap, except ones in view. */
+  function trimImages() {
+    for (const [id, src] of imageCache) {
+      if (imageCache.size <= IMAGE_CACHE_COUNT && imageCacheChars <= IMAGE_CACHE_CHARS) break;
+      const thumbs = Array.from(document.querySelectorAll('.prompt-image.loaded')).filter((t) => t.dataset.image === id);
+      if (thumbs.some((t) => imagesInView.has(t))) continue;
+      imageCache.delete(id);
+      imageCacheChars -= src.length;
+      for (const t of thumbs) {
+        t.classList.remove('loaded');
+        t.replaceChildren();
+      }
+    }
+  }
+
+  window.addEventListener('message', (e) => {
+    if (e.data?.type !== 'images' || !Array.isArray(e.data.images)) return;
+    for (const { id, src } of e.data.images) {
+      if (typeof id !== 'string') continue;
+      imagesAsked.delete(id);
+      const thumbs = Array.from(document.querySelectorAll('.prompt-image[data-image]')).filter((t) => t.dataset.image === id);
+      if (typeof src !== 'string' || !src.startsWith('data:image/')) {
+        thumbs.forEach(setMissing);
+        continue;
+      }
+      if (!imageCache.has(id)) imageCacheChars += src.length;
+      imageCache.delete(id);
+      imageCache.set(id, src);
+      thumbs.forEach((t) => {
+        if (!t.classList.contains('loaded')) setThumb(t, src);
+      });
+    }
+    trimImages();
+  });
+
+  // A click on a thumbnail opens its image full size over the page; Escape or a click closes it.
+  let imageOverlay = null;
+  function closeImage() {
+    if (!imageOverlay) return;
+    const { box, from } = imageOverlay;
+    imageOverlay = null;
+    box.remove();
+    if (from.isConnected) from.focus();
+  }
+  document.addEventListener('click', (e) => {
+    const thumb = e.target instanceof Element ? e.target.closest('.prompt-image.loaded') : null;
+    const img = thumb?.querySelector('img');
+    if (!img) return;
+    e.preventDefault();
+    closeImage();
+    const box = document.createElement('div');
+    box.className = 'image-overlay';
+    box.setAttribute('role', 'dialog');
+    box.setAttribute('aria-label', `${thumb.getAttribute('aria-label')?.replace(/, open full size$/, '') || 'Image'}, full size. Escape or a click closes it.`);
+    box.tabIndex = -1;
+    const full = document.createElement('img');
+    full.alt = img.alt;
+    full.src = img.src;
+    box.appendChild(full);
+    box.addEventListener('click', closeImage);
+    document.body.appendChild(box);
+    imageOverlay = { box, from: thumb };
+    box.focus();
+  });
+  // In the capture phase, so the find bar and the menus do not take the same Escape.
+  document.addEventListener(
+    'keydown',
+    (e) => {
+      if (imageOverlay && e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        closeImage();
+      }
+    },
+    true,
+  );
+  watchImages();
+
   // ---------- live updates ----------
 
   // The session's log grew while the tab was open. Only what changed is redrawn, in place, so the scroll position,
@@ -1207,6 +1386,7 @@
   function applyUpdate(u) {
     const following = fromBottom() <= AT_BOTTOM;
     const added = u.patch ? patchBlocks(u.patch) : 0;
+    if (u.patch) watchImages();
 
     setText('.hero h1', u.title);
     setText('.topbar-title > span:last-child', u.title);

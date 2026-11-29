@@ -652,3 +652,11 @@ compress) was answered correctly at $0.0026. Claude Code re-encoded it before se
    `[Image #n]` from the terminal. A prompt of images alone is now a prompt of its own, titled by that placeholder;
    it used to be skipped, folding its reply into the turn before. The `isMeta` companion record is skipped, as every
    `isMeta` record without a known payload is.
+7. **Thumbnails (SA-110).** The parser keeps, on each prompt entry, where its image blocks are (`images`: log line,
+   block index, the record's uuid, media type and size), never their bytes. The transcript draws a thumbnail per image
+   in place of the placeholder, with no data; the page asks for an image (`loadImages`, by the `line.block` id it was
+   drawn with) once its thumbnail is near the view, and the extension reads that line of the log the tab was drawn
+   from (`readLoggedImage`), checks the uuid, the type and the base64, and sends a `data:` URI back. It reads nothing
+   else: an id the page was not drawn with gets no image. An image that cannot be read (log rewritten, block gone,
+   another type, over 20 MB) shows `[image]`. The page keeps at most 60 images or 48 M characters of them, letting
+   go of the least recently shown ones out of view first.
