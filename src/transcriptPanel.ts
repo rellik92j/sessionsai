@@ -15,6 +15,7 @@ import {
   isPermissionMode,
   MAX_IMAGE_BYTES,
   MAX_IMAGES,
+  MAX_MESSAGE_IMAGE_BYTES,
   RECENT_WRITE_MS,
   remoteCommand,
   resolveClaudeExecutable,
@@ -2523,7 +2524,7 @@ function composerData(session: SessionInfo, o: HtmlOptions) {
       tool: SOURCES[own].label,
       assistant: chatSpeaker(own).name,
       // Pasted or dropped images go with the message to Claude Code only (docs/dev/copilot-chat.md says why not Copilot).
-      images: own === 'claude' ? { types: CHAT_IMAGE_TYPES, maxBytes: MAX_IMAGE_BYTES, max: MAX_IMAGES } : null,
+      images: own === 'claude' ? { types: CHAT_IMAGE_TYPES, maxBytes: MAX_IMAGE_BYTES, max: MAX_IMAGES, maxTotalBytes: MAX_MESSAGE_IMAGE_BYTES } : null,
     },
     context: fill >= CONTEXT_WARN ? Math.round(fill * 100) : 0,
     // When the prompt cache lapses (ms since epoch); 0 when unknown, as for sources without usage.

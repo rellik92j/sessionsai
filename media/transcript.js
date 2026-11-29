@@ -340,7 +340,11 @@
     let images = [];
     /** Images still being read from the clipboard or the drop. */
     let reading = 0;
-    const mb = (n) => `${Math.round((n / 1024 / 1024) * 10) / 10} MB`;
+    /** The bytes of the images still being read. */
+    let readingBytes = 0;
+    /** The bytes of the images waiting to go, all together. */
+    const imageBytes = () => images.reduce((n, im) => n + im.size, 0);
+    const mb =(n) => `${Math.round((n / 1024 / 1024) * 10) / 10} MB`;
 
     function note(text) {
       noteBox.textContent = text || '';
@@ -385,16 +389,23 @@
           refused = `A message can take up to ${can.max} images.`;
           break;
         }
+        if (imageBytes() + readingBytes + f.size > can.maxTotalBytes) {
+          refused = `That image would take this message's images past ${mb(can.maxTotalBytes)} in all. Send these first, or remove some.`;
+          continue;
+        }
         reading++;
+        readingBytes += f.size;
         const reader = new FileReader();
         reader.onload = () => {
           reading--;
+          readingBytes -= f.size;
           const url = String(reader.result);
           images.push({ mediaType: f.type, data: url.slice(url.indexOf(',') + 1), size: f.size });
           renderImages();
         };
         reader.onerror = () => {
           reading--;
+          readingBytes -= f.size;
           note('An image could not be read.');
         };
         reader.readAsDataURL(f);
@@ -451,6 +462,11 @@
       const max = chat && chat.images ? chat.images.max : 0;
       if (images.length > max) {
         note(`A message can take up to ${max} images. Remove ${images.length - max} to send.`);
+        return;
+      }
+      const maxTotal = chat && chat.images ? chat.images.maxTotalBytes : 0;
+      if (images.length && imageBytes() > maxTotal) {
+        note(`This message's images come to ${mb(imageBytes())}; one message takes up to ${mb(maxTotal)}. Remove some to send.`);
         return;
       }
       sending = true;
@@ -562,7 +578,7 @@
         if (e.data.text) input.value = input.value.trim() ? `${e.data.text}\n\n${input.value}` : e.data.text;
         saveDraft();
         if (Array.isArray(e.data.images) && e.data.images.length) {
-          const back = e.data.images.map((im) => ({ mediaType: im.mediaType, data: im.data, size: Math.floor((im.data.length * 3) / 4) }));
+          const back = e.data.images.map((im) => ({ mediaType: im.mediaType, data: im.data, size: (im.data.length / 4) * 3 - (im.data.match(/=*$/)[0].length) }));
           images = [...back, ...images];
           renderImages();
         }

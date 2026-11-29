@@ -139,6 +139,15 @@ export const CHAT_IMAGE_TYPES: readonly string[] = ['image/png', 'image/jpeg', '
 export const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 /** The most images one message takes. */
 export const MAX_IMAGES = 8;
+/** The most image bytes one message takes, all its images together. */
+export const MAX_MESSAGE_IMAGE_BYTES = 25 * 1024 * 1024;
+
+/**
+ * Base64 characters with at most two `=` of padding at the end. With a length that is a multiple of 4 (checked too),
+ * that is base64 as FileReader writes it. A flat character class, since a grouped pattern overflows the regex
+ * engine's stack on a 10 MB image.
+ */
+const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
 
 /** The decoded size of base64 `data`, in bytes. */
 export function base64Bytes(data: string): number {
@@ -161,18 +170,25 @@ export function chatImages(raw: unknown): ChatImage[] | string {
     return `A message can take up to ${MAX_IMAGES} images.`;
   }
   const images: ChatImage[] = [];
+  let total = 0;
   for (const r of raw) {
     const o = obj(r);
     const mediaType = str(o?.mediaType);
     const data = str(o?.data);
-    if (!mediaType || !data || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) {
+    // Whole groups of four only: a length that is not a multiple of 4 is not base64 the CLI can decode.
+    if (!mediaType || !data || data.length % 4 !== 0 || !BASE64.test(data)) {
       return 'An image could not be read.';
     }
     if (!CHAT_IMAGE_TYPES.includes(mediaType)) {
       return `${mediaType} images cannot be sent: only PNG, JPEG, GIF and WebP.`;
     }
-    if (base64Bytes(data) > MAX_IMAGE_BYTES) {
+    const bytes = base64Bytes(data);
+    if (bytes > MAX_IMAGE_BYTES) {
       return `An image is larger than ${MAX_IMAGE_BYTES / 1024 / 1024} MB.`;
+    }
+    total += bytes;
+    if (total > MAX_MESSAGE_IMAGE_BYTES) {
+      return `A message's images can add up to ${MAX_MESSAGE_IMAGE_BYTES / 1024 / 1024} MB at most.`;
     }
     images.push({ mediaType, data });
   }

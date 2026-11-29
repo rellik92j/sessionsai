@@ -895,7 +895,7 @@ test('Copilot CLI and VS Code Chat sessions: source chips, filters, search, tran
     // A Claude Code box takes them, within its limits; one the extension's own check refuses is not sent.
     await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${shared}` });
     const claudeBox = JSON.parse(/data-composer="([^"]*)"/.exec(state.panels[0].webview.html)[1].replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>'));
-    assert.deepEqual(claudeBox.chat.images, { types: ['image/png', 'image/jpeg', 'image/gif', 'image/webp'], maxBytes: 10 * 1024 * 1024, max: 8 });
+    assert.deepEqual(claudeBox.chat.images, { types: ['image/png', 'image/jpeg', 'image/gif', 'image/webp'], maxBytes: 10 * 1024 * 1024, max: 8, maxTotalBytes: 25 * 1024 * 1024 });
     state.panelPosts.length = 0;
     await state.panels[0].onMessage({ command: 'chatSend', text: 'look', images: [{ mediaType: 'image/bmp', data: 'AAAA' }] });
     assert.deepEqual(state.panelPosts.map((m) => m.type), ['sendFailed']);

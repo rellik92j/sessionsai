@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { EventEmitter } = require('node:events');
-const { base64Bytes, chatImages, ClaudeChat, LiveChat, MAX_IMAGE_BYTES, MAX_IMAGES, userLine } = require('../out/claudeChat');
+const { base64Bytes, chatImages, ClaudeChat, LiveChat, MAX_IMAGE_BYTES, MAX_IMAGES, MAX_MESSAGE_IMAGE_BYTES, userLine } = require('../out/claudeChat');
 const { renderLive } = require('../out/chatView');
 const { parseSession, parseTranscript } = require('../out/sessionParser');
 
@@ -54,18 +54,45 @@ test('the images the page sends are checked: type, size, count and base64', () =
   assert.equal(base64Bytes(atLimit), MAX_IMAGE_BYTES);
   assert.equal(chatImages([{ mediaType: 'image/png', data: atLimit }]).length, 1);
   assert.match(chatImages([{ mediaType: 'image/png', data: `${whole}AAAA` }]), /larger than 10 MB/);
+  // Base64 comes in whole groups of four, with `=` only as the last group's padding.
+  for (const bad of ['AAAAA', 'AAA', 'AAAA=', 'A===', 'AA=A', '=AAA', 'AAAA AAAA', 'AA-_']) {
+    assert.match(chatImages([{ mediaType: 'image/png', data: bad }]), /could not be read/, JSON.stringify(bad));
+  }
+  for (const good of ['AAAA', 'AA==', 'AAA=', 'AAAAAA==', 'ab+/']) {
+    assert.equal(chatImages([{ mediaType: 'image/png', data: good }]).length, 1, good);
+  }
   assert.equal(base64Bytes('AA=='), 1);
   assert.equal(base64Bytes('AAA='), 2);
   assert.equal(base64Bytes(PNG), Buffer.from(PNG, 'base64').length);
 });
 
-function fakeChat() {
+/** Base64 of exactly `n` bytes. */
+const ofBytes = (n) => `${'A'.repeat(Math.floor(n / 3) * 4)}${['', 'AA==', 'AAA='][n % 3]}`;
+
+test("a message's images may add up to 25 MB, and not a byte more", () => {
+  const MB = 1024 * 1024;
+  assert.equal(MAX_MESSAGE_IMAGE_BYTES, 25 * MB);
+  const ten = { mediaType: 'image/png', data: ofBytes(10 * MB) };
+  const five = { mediaType: 'image/png', data: ofBytes(5 * MB) };
+  const fiveAndOne = { mediaType: 'image/png', data: ofBytes(5 * MB + 1) };
+  assert.equal(base64Bytes(five.data), 5 * MB);
+  assert.equal(base64Bytes(fiveAndOne.data), 5 * MB + 1);
+  // Each image is within its own 10 MB; together they are at the cap, then one byte past it.
+  assert.equal(chatImages([ten, ten, five]).length, 3);
+  assert.match(chatImages([ten, ten, fiveAndOne]), /add up to 25 MB at most/);
+  // The cap counts every image, in any order, and small ones too.
+  assert.match(chatImages([five, ten, ten, { mediaType: 'image/png', data: ofBytes(1) }]), /add up to 25 MB/);
+  assert.equal(chatImages(Array(5).fill(five)).length, 5);
+  assert.match(chatImages([...Array(5).fill(five), { mediaType: 'image/png', data: ofBytes(1) }]), /add up to 25 MB/);
+});
+
+function fakeChat(launch = () => ({ exe: '/bin/claude', cwd: '/work/demo' })) {
   const spawns = [];
   const unsent = [];
   const chat = new ClaudeChat({
     sessionId: 'sess-0001',
     mode: 'ask',
-    launch: () => ({ exe: '/bin/claude', cwd: '/work/demo' }),
+    launch,
     spawn: () => {
       const child = new EventEmitter();
       child.written = [];
@@ -106,6 +133,41 @@ test('the chat sends a message with images, takes images alone, and gives queued
   chat.interrupt();
   assert.deepEqual(unsent, [{ texts: ['Look at these', 'And this text'], images: [image, image] }]);
   assert.equal(child.users().length, 1, 'neither was written');
+});
+
+test('End chat during a turn gives the queued messages back, images and all; the running one is not sent twice', async () => {
+  const { chat, spawns, unsent } = fakeChat();
+  chat.send('Running now', [image]);
+  await tick();
+  chat.send('Waiting', [image, image]);
+  chat.send('Also waiting');
+  const ended = chat.end(10);
+  assert.deepEqual(unsent, [{ texts: ['Waiting', 'Also waiting'], images: [image, image] }]);
+  assert.equal(spawns[0].users().length, 1, 'only the running message was written');
+  assert.ok(!chat.live.pieces.some((p) => p.kind === 'user' && p.queued), 'the queued bubbles went');
+  spawns[0].say({ type: 'result', subtype: 'success', is_error: false, result: 'ok' });
+  await ended;
+  assert.equal(unsent.length, 1, 'nothing more came back once the turn ended');
+});
+
+test('a start that fails gives the message and its images back to the box', async () => {
+  // Claude Code cannot be found: nothing is spawned.
+  const notFound = fakeChat(() => ({ error: 'Claude Code was not found.' }));
+  notFound.chat.send('Look', [image]);
+  await tick();
+  assert.equal(notFound.spawns.length, 0);
+  assert.deepEqual(notFound.unsent, [{ texts: ['Look'], images: [image] }]);
+  assert.ok(!notFound.chat.live.pieces.some((p) => p.kind === 'user'), 'its bubble went');
+  assert.ok(notFound.chat.live.pieces.some((p) => p.kind === 'notice' && /not found/.test(p.text)));
+
+  // Spawned, then an error (ENOENT) before a word from it: the written message never reached it.
+  const broken = fakeChat();
+  broken.chat.send('', [image, image]);
+  await tick();
+  assert.equal(broken.spawns[0].users().length, 1);
+  broken.spawns[0].emit('error', new Error('spawn ENOENT'));
+  assert.deepEqual(broken.unsent, [{ texts: [''], images: [image, image] }]);
+  assert.ok(broken.chat.live.pieces.some((p) => p.kind === 'notice' && /Could not start Claude Code: spawn ENOENT/.test(p.text)));
 });
 
 test('the live bubble says how many images went, and leaves once the log records the message', () => {

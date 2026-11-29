@@ -630,11 +630,16 @@ compress) was answered correctly at $0.0026. Claude Code re-encoded it before se
    adds a thumbnail with a remove button; the message then goes as text and image blocks (`userLine` in
    `src/claudeChat.ts`), or as image blocks alone when nothing was typed. Without images the line is the plain string,
    as before. Copilot CLI is refused with a note in the box (`docs/dev/copilot-chat.md`).
-2. **Limits:** PNG, JPEG, GIF and WebP (what the API takes), at most 10 MB each and 8 per message. Claude Code copes
-   with larger images by scaling them, so the limit is for the extension's own path: the bytes cross the webview's
-   message channel and stdin in base64, and 10 MB is well above any screenshot. An image over the limit, of another
-   type, or past the eighth is refused in the box with a note saying why, and is not added; the rest of the message is
-   untouched. The extension checks again what the page sends (`chatImages`) and refuses the whole message if it fails,
+2. **Limits:** PNG, JPEG, GIF and WebP (what the API takes), at most 10 MB each, 8 per message, and 25 MB for all of
+   a message's images together. Claude Code copes with larger images by scaling them, so the limits are for the
+   extension's own path: the bytes cross the webview's message channel and stdin in base64 (a third larger again), and
+   one message is one stdin line. 10 MB is well above any screenshot, and the 25 MB total keeps a full message to about
+   35 MB of base64 rather than the 107 MB eight 10 MB images would make; a message that large was never tried against
+   the CLI. An image over a limit, of another type, or past the eighth is refused in the box with a note saying why,
+   and is not added; the rest of the message is untouched. Send checks the count and the total again, since messages
+   taken back unsent can bring more back to the box than one message takes. The extension checks what the page sends
+   once more (`chatImages`): the type, each size, the count, the total, and that the data is base64 (its characters,
+   `=` only as end padding, and a length that is a multiple of 4). It refuses the whole message if any check fails,
    since the page's checks are not a guarantee.
 3. **Drag and drop needs Shift.** VS Code hands a file drag over a webview to the editor area (so a drop opens the
    file) unless Shift is held, and then the view never sees it. With Shift held the drop reaches the box.

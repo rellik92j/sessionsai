@@ -735,9 +735,15 @@ async function giveImages(frame, files, how = 'paste') {
     ({ files, how }) => {
       const dt = new DataTransfer();
       for (const f of files) {
-        const bin = atob(f.data);
-        const bytes = new Uint8Array(bin.length);
-        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        // `bytes` instead of `data`: that many zero bytes, made here rather than sent across.
+        let bytes;
+        if (f.bytes) {
+          bytes = new Uint8Array(f.bytes);
+        } else {
+          const bin = atob(f.data);
+          bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        }
         dt.items.add(new File([bytes], f.name, { type: f.type }));
       }
       if (how === 'paste') {
@@ -766,6 +772,15 @@ const SCENARIOS = [
     async run(ctx) {
       const frame = await openTranscript(ctx);
       await chatHere(frame);
+      // Three of 9 MB: each is under 10 MB, but the third would take the message past 25 MB, so it is refused with a
+      // note. Both others are removed again before going on.
+      const big = (name) => ({ name, type: 'image/png', bytes: 9 * 1024 * 1024 });
+      await giveImages(frame, [big('big1.png'), big('big2.png'), big('big3.png')]);
+      await waitFor('two big thumbnails', async () => (await thumbnails(ctx)).length === 2, 10_000);
+      assert(/past 25 MB in all/.test(await composerNote(ctx)), `the note says "${await composerNote(ctx)}"`);
+      await frame.click('#composer-images button[data-remove-image="0"]');
+      await frame.click('#composer-images button[data-remove-image="0"]');
+      await waitFor('no thumbnails', async () => (await thumbnails(ctx)).length === 0, 5_000);
       // Two pasted, one dropped: three thumbnails.
       await giveImages(frame, [
         { name: 'a.png', type: 'image/png', data: PNG },
