@@ -1447,6 +1447,37 @@ const SCENARIOS = [
     },
   },
   {
+    name: 'clear-refused',
+    prompt: 'E2E /clear in Chat here',
+    async run(ctx) {
+      const notice = async () => (await transcript(ctx)).$eval('#chat-live', (el) => el.querySelector('.tab-notice')?.textContent || '');
+      const button = '#chat-live .tab-notice button[data-notice="continueInNewSession"]';
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      // `/clear` with no chat running (SA-115): Claude Code would move the chat to a new session this tab does not
+      // show, so it is not sent. It stays in the box, the tab says why, and no chat process starts.
+      await send(frame, '/clear');
+      await waitFor('the notice that /clear is not sent', async () => /\/clear isn't sent from here/.test(await notice()), 5_000);
+      assert((await composerText(ctx)) === '/clear', `the box holds "${await composerText(ctx)}", not /clear`);
+      assert(await (await transcript(ctx)).$eval(button, (b) => b.textContent.trim() === 'Continue in new session'), 'the notice has no Continue in new session button');
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'start'), '/clear started a chat process');
+      // A message goes as usual, and takes the notice away.
+      await send(await transcript(ctx), 'Hello after the refused clear.');
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
+      await waitFor('the notice to go', async () => !(await notice()), 5_000);
+      // `/reset`, an alias, with the chat running: refused the same way, and the running chat is not sent it.
+      await send(await transcript(ctx), '/reset');
+      await waitFor('the notice for /reset', async () => /\/clear isn't sent from here/.test(await notice()), 5_000);
+      assert((await composerText(ctx)) === '/reset', `the box holds "${await composerText(ctx)}", not /reset`);
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-start' && /^\/(clear|reset|new)/.test(e.text)), 'a /clear command went to Claude as a turn');
+      // The notice's button is Continue in new session: a new session starts in a terminal, named after this one.
+      const since = events(ctx.s).at(-1).i + 1;
+      await (await transcript(ctx)).click(button);
+      const term = await waitFor('the terminal stub to be run', () => events(ctx.s).find((e) => e.event === 'terminal-resume' && e.i >= since), 20_000);
+      assert(term.argv[0] === '--name' && term.argv[1] === `Continued: ${ctx.title}`, `the terminal did not continue the session: ${JSON.stringify(term.argv.slice(0, 2))}`);
+    },
+  },
+  {
     name: 'waiting-message-queue-button',
     prompt: 'E2E queue with the button while the ended chat finishes',
     async run(ctx) {
