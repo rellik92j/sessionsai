@@ -144,35 +144,38 @@ const timeOf = (r: any): number | undefined => {
  * Collects the usage of every API request in a session. Claude Code logs one line per content block, each repeating
  * the message's usage, so requests are keyed by message id.
  *
- * A request is timed from when it was sent, because the prompt cache's lifetime runs from the start of the request
- * that wrote or read it (docs/dev/keep-alive.md, section 6). Each block is logged only once it has finished
- * streaming, so even the first block lands after the request began: by seconds usually, by minutes after a long
- * thinking block. The send time is taken from the last timestamped main-thread record written before the reply's
- * first block (`sent()`): the `api-request` record where Claude Code writes one, otherwise the prompt, tool result,
- * attachment or local command that went out with the request.
+ * A request is timed from when it was sent (docs/dev/keep-alive.md, section 6). The cache entry is written after the
+ * request reaches the API and before its first output token, so the send time is the earliest the real write can be:
+ * timing from it can only make the shown expiry and keep-warm's ping early, never late. Each block is logged only
+ * once it has finished streaming, so even the first block lands after the request began: by seconds usually, by
+ * minutes after a long thinking block. The send time is taken from the main-thread records written before the
+ * reply's first block (`sent()`): the `api-request` record where Claude Code writes one, otherwise the latest prompt,
+ * tool result, attachment or local command that went out with the request.
  */
 export class UsageCollector {
   private readonly requests = new Map<string, Request>();
   private effort: string | undefined;
-  /** Times of the main-thread records logged since the last new reply, which the next new reply is timed from. */
-  private pending: number[] = [];
+  /** The main-thread records logged since the last new reply, which the next new reply is timed from. */
+  private pending: { t: number; apiRequest: boolean }[] = [];
 
   /**
    * Notes a main-thread record other than a reply (`api-request`, a `user` prompt or tool result, an `attachment`, a
-   * `system` record); one without a timestamp is ignored. The next new reply is timed from the latest of them that
-   * is not stamped after its first block.
+   * `system` record); one without a timestamp is ignored. The next new reply is timed from them (`sentTime`).
    */
   sent(r: any): void {
     const t = timeOf(r);
     if (t !== undefined) {
-      this.pending.push(t);
+      this.pending.push({ t, apiRequest: r.type === 'api-request' });
     }
   }
 
   /**
-   * When a main-thread reply whose first block was logged at `first` was sent: the latest record logged before it
-   * and stamped no later than it. Records Claude Code writes on the side while a reply streams (`file-history-delta`,
-   * `pr-link`, `queue-operation`) can be stamped after the first block; they are passed over.
+   * When a main-thread reply whose first block was logged at `first` was sent. Only records stamped no later than
+   * the first block, and at most MAX_FIRST_BLOCK_WAIT_MS before it, qualify. Of those, the latest `api-request` is
+   * taken; without one, the latest other record. Records Claude Code writes on the side while a reply streams
+   * (`file-history-delta`, `pr-link`, `queue-operation`, some attachments) can be stamped after the `api-request` or
+   * after the first block, so they never win over an `api-request`, and those stamped after the first block never
+   * qualify at all.
    */
   private sentTime(first: number | undefined): number | undefined {
     const pending = this.pending;
@@ -180,13 +183,19 @@ export class UsageCollector {
     if (first === undefined) {
       return undefined;
     }
-    let sent: number | undefined;
-    for (const t of pending) {
-      if (t <= first && first - t <= MAX_FIRST_BLOCK_WAIT_MS && (sent === undefined || t > sent)) {
-        sent = t;
+    let api: number | undefined;
+    let other: number | undefined;
+    for (const { t, apiRequest } of pending) {
+      if (t > first || first - t > MAX_FIRST_BLOCK_WAIT_MS) {
+        continue;
+      }
+      if (apiRequest) {
+        api = api === undefined ? t : Math.max(api, t);
+      } else {
+        other = other === undefined ? t : Math.max(other, t);
       }
     }
-    return sent ?? first;
+    return api ?? other ?? first;
   }
 
   /** Adds an assistant record; `subagent` for sidechain records and subagent logs. */

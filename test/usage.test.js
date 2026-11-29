@@ -113,15 +113,18 @@ test('older models have a 200K window unless the log shows more; unknown models 
 });
 
 // Two replies whose blocks span minutes: each block is logged as it finishes, so the first one lands after the request
-// was sent (2 and 2.5 minutes after, behind long thinking blocks). The cache's lifetime runs from the send. A
-// file-history-delta logged before the second reply is stamped after its first block, as such side records can be.
+// was sent (2 and 2.5 minutes after, behind long thinking blocks). The request is timed from the send. Before the
+// second reply, two side records: a queue-operation stamped after its api-request but before its first block, and a
+// file-history-delta stamped after its first block, as such records can be.
 const LONG_REPLY = fs.readFileSync(path.join(__dirname, 'fixtures', 'claude-code', 'long-reply-blocks.jsonl'), 'utf8');
+const SIDE_RECORD = '"type":"queue-operation","operation":"enqueue","timestamp":"2026-10-07T10:05:20.000Z"';
 const at = (iso) => Date.parse(iso);
 
 test('cache: the last request is timed from its api-request record, not from its first or last block', () => {
   const s = parseSession(LONG_REPLY, 'f', 'p', 'id').usage;
   assert.equal(s.requests, 2);
-  // The second reply's api-request, not its first block (10:07:30) or last block (10:09:00).
+  // The second reply's api-request, not the later queue-operation (10:05:20), its first block (10:07:30) or its last
+  // block (10:09:00).
   assert.deepEqual(s.cache, { lastRequest: at('2026-10-07T10:05:00.250Z'), ttlMs: 300_000 });
   // The tile, the top-bar timer and keep-warm all read this one value, so they agree on the expiry: 10:10:00.250.
   const st = sessionCacheState({ usage: s });
@@ -131,9 +134,13 @@ test('cache: the last request is timed from its api-request record, not from its
 });
 
 test('cache: without api-request records, a reply is timed from the record before its first block', () => {
-  // Older Claude Code writes no api-request: the tool result that went out with the request marks its send.
+  // Older Claude Code writes no api-request: the latest record before the first block marks the send. That is the
+  // queue-operation here, the best the log offers without an api-request.
   const older = LONG_REPLY.split('\n').filter((l) => !l.includes('"type":"api-request"')).join('\n');
-  assert.deepEqual(parseSession(older, 'f', 'p', 'id').usage.cache, { lastRequest: at('2026-10-07T10:05:00.200Z'), ttlMs: 300_000 });
+  assert.deepEqual(parseSession(older, 'f', 'p', 'id').usage.cache, { lastRequest: at('2026-10-07T10:05:20.000Z'), ttlMs: 300_000 });
+  // Without that side record, the tool result that went out with the request.
+  const noSide = older.split('\n').filter((l) => !l.includes(SIDE_RECORD)).join('\n');
+  assert.deepEqual(parseSession(noSide, 'f', 'p', 'id').usage.cache, { lastRequest: at('2026-10-07T10:05:00.200Z'), ttlMs: 300_000 });
   // The first reply alone: from the attachment sent with the prompt, not from its thinking block at 10:02.
   const first = older.split('\n').slice(0, 9).join('\n');
   assert.deepEqual(parseSession(first, 'f', 'p', 'id').usage.cache, { lastRequest: at('2026-10-07T10:00:00.020Z'), ttlMs: 300_000 });
