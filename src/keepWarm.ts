@@ -66,6 +66,14 @@ export const WARM_READ_SHARE = 0.9;
 export const SHARED_PREFIX = 'keepWarm.pings.';
 export const sharedKey = (sessionId: string): string => SHARED_PREFIX + sessionId;
 
+/**
+ * Where a window that stops records that its claims on a session, up to then, are void (KeepWarm.halt). A key of its
+ * own per window and session, so the write cannot overwrite anything another window wrote: a write to the session's
+ * record from a view that is behind could drop the winner's ping record there.
+ */
+export const RELEASED_PREFIX = 'keepWarm.released.';
+export const releasedKey = (sessionId: string, windowId: string): string => `${RELEASED_PREFIX}${sessionId}.${windowId}`;
+
 /** Shared records older than this are dropped: their cache has expired whatever the TTL. */
 const SHARED_KEEP_MS = 2 * 60 * 60_000;
 
@@ -296,6 +304,8 @@ interface Entry extends KeptWarm {
   pingNow?: boolean;
   /** Waiting on another window's live claim, looking again every SETTLE_MS (waitOnClaim), so the wait is logged once. */
   waitingOnClaim?: boolean;
+  /** This window gave way in claim() and left its claim in the shared record to go stale; halt() voids it. */
+  claimLeft?: boolean;
 }
 
 export interface StartOptions {
@@ -457,6 +467,12 @@ export class KeepWarm {
     if (e.pinging) {
       // Take back this window's claim, so another window does not wait on a ping nobody will finish recording.
       void this.dropClaim(e.sessionId);
+    } else if (e.claimLeft) {
+      // The claim left behind when this window gave way would hold the other window off for minutes after this one has
+      // gone (its retry skips on it, and near the end it waits on it). Taking it out of the record could overwrite a
+      // ping record this view has not received yet, so this window voids its claims under a key only it writes.
+      e.claimLeft = false;
+      void this.deps.shared.update(releasedKey(e.sessionId, this.deps.windowId), now);
     }
     this.deps.log(`keep-warm ${e.sessionId}: stopped (${reason}): ${e.stopped.message} Spent ${usd(e.spent)} on ${e.pings.length} ping(s).`);
     this.changed(e);
@@ -499,20 +515,40 @@ export class KeepWarm {
     return out.at !== undefined || out.claims ? out : undefined;
   }
 
+  /** The session's shared record, without the claims their windows have since voided by stopping (halt()). */
   private sharedPing(sessionId: string): SharedPing | undefined {
-    return this.cleanShared(this.deps.shared.get(sharedKey(sessionId)), this.deps.now());
+    const r = this.cleanShared(this.deps.shared.get(sharedKey(sessionId)), this.deps.now());
+    if (!r?.claims) {
+      return r;
+    }
+    for (const [w, at] of Object.entries(r.claims)) {
+      const released = this.deps.shared.get<unknown>(releasedKey(sessionId, w));
+      if (typeof released === 'number' && at < released) {
+        delete r.claims[w];
+      }
+    }
+    if (!Object.keys(r.claims).length) {
+      delete r.claims;
+    }
+    return r.at !== undefined || r.claims ? r : undefined;
   }
 
   /**
    * Drops other sessions' records that have nothing left in them (SHARED_KEEP_MS for a ping, a few minutes for a
    * claim), so stopped sessions do not leave keys behind for good. A record written since, that this window's view
-   * has not caught up with, is at worst a claim the other window writes again (claim()).
+   * has not caught up with, is at worst a claim the other window writes again (claim()). A window's note that it
+   * stopped is dropped once every claim it could void has gone stale anyway.
    */
   private pruneShared(sessionId: string, now: number): void {
     const keys = this.deps.shared.keys?.() ?? [];
     for (const k of keys) {
       if (k.startsWith(SHARED_PREFIX) && k !== sharedKey(sessionId) && !this.cleanShared(this.deps.shared.get(k), now)) {
         void this.deps.shared.update(k, undefined);
+      } else if (k.startsWith(RELEASED_PREFIX)) {
+        const at = this.deps.shared.get<unknown>(k);
+        if (typeof at !== 'number' || now - at >= PING_TIMEOUT_MS + COORD_MS) {
+          void this.deps.shared.update(k, undefined);
+        }
       }
     }
   }
@@ -563,6 +599,8 @@ export class KeepWarm {
   private async claim(e: Entry, at: number): Promise<boolean> {
     const me = this.deps.windowId;
     e.pinging = true;
+    // This claim replaces any left behind, and is taken back once the ping is over.
+    e.claimLeft = false;
     await this.putClaim(e.sessionId, at);
     for (let round = 1; ; round++) {
       await this.wait(e, SETTLE_MS);
@@ -576,7 +614,9 @@ export class KeepWarm {
         // The other window's ping is the refresh pingNow asked for.
         e.pingNow = false;
         // The claim is left to go stale rather than taken back: a write now, from a view the winner's ping record
-        // has not reached yet, could overwrite that record in the other windows.
+        // has not reached yet, could overwrite that record in the other windows. If this window stops before it goes
+        // stale, halt() voids it.
+        e.claimLeft = true;
         const now = this.deps.now();
         e.lastSkip = { at: now, why: 'another window is refreshing it' };
         this.deps.log(`keep-warm ${e.sessionId}: skipped a refresh: another window claimed it first`);

@@ -7,7 +7,9 @@ const { EventEmitter } = require('events');
 const {
   KeepWarm,
   sharedKey,
+  releasedKey,
   SHARED_PREFIX,
+  PING_TIMEOUT_MS,
   RETRY_JITTER_MS,
   RETRY_MS,
   COORD_MS,
@@ -843,6 +845,44 @@ test("a live claim that ends with no ping: the window waiting on it stops as exp
   assert.equal(b.spawns.length, 0);
 });
 
+test("a window that gave way and then stopped does not hold the other window's retry off with the claim it left", async () => {
+  // SA-95. B gives way to A and leaves its claim in the record to go stale. B is then stopped, A's ping fails, and
+  // A's retry 30 s later found B's claim still live: it skipped, then waited on it to the end and stopped as expired,
+  // with nobody refreshing the cache and time left to do it.
+  // The views are 100 ms late, so both windows claim the same refresh and B gives way inside claim(). (With one
+  // instant store, B would see A's claim before claiming and never leave one.)
+  for (const mode of ['crossing', 'lastWins']) {
+    for (const how of ['stop', 'dispose']) {
+      const where = `${mode}, B ${how === 'stop' ? 'stopped' : 'closed'}`;
+      const clock = fakeClock();
+      const net = delayedShared(clock, 100, mode);
+      const base = T0 - 30_000;
+      const st = { lastRequest: base, ttlMs: TTL_5M, model: 'claude-haiku-test', contextTokens: 52_440 };
+      const a = setup({ clock, shared: net.view(), st, windowId: 'win-A', plan: (n) => (n === 0 ? { events: failedResult } : {}) });
+      const b = setup({ clock, shared: net.view(), st, windowId: 'win-B' });
+      a.kw.start('s');
+      b.kw.start('s');
+      const due = base + 3 * MIN;
+      await clock.to(due + C);
+      assert.equal(a.spawns.length, 1, where);
+      assert.equal(a.kw.get('s').pings[0].ok, false, `${where}: A's ping failed`);
+      assert.ok(b.logs.some((l) => /another window claimed it first/.test(l)), `${where}: B claimed, then gave way`);
+      assert.equal(b.spawns.length, 0, where);
+      if (how === 'stop') b.kw.stop('s');
+      else b.kw.dispose();
+      // A retries 30 s after its failed ping, and its claim takes COORD_MS.
+      await clock.to(due + C + RETRY_MS + C);
+      assert.equal(a.spawns.length, 2, `${where}: A retries`);
+      assert.ok(!a.logs.some((l) => /skipped a refresh: another window/.test(l)), `${where}: A did not skip on B's claim`);
+      await clock.to(due + C + RETRY_MS + C + 1000);
+      const k = a.kw.get('s');
+      assert.equal(k.active, true, `${where}: stopped ${k.stopped?.reason}`);
+      assert.equal(k.lastPing, due + C + RETRY_MS + C, `${where}: the retry refreshed the cache`);
+      assert.equal(b.spawns.length, 0, where);
+    }
+  }
+});
+
 test("5-minute TTL, the first ping fails and the views are 2 s late: the window that gave way steps in, and the session stays warm", async () => {
   // The PR #111 re-review's second case. The window that gave way came back after its last moment to ping, so when the
   // other window's ping failed, both stopped: one as failed, the other as expired, and nothing kept the session warm.
@@ -898,9 +938,12 @@ test("starting drops other sessions' records that have nothing left in them, and
   shared.update(sharedKey('stale-claim'), { claims: { 'win-Z': T0 - 10 * MIN } });
   shared.update(sharedKey('fresh'), { window: 'win-Z', at: T0 - 30 * MIN });
   shared.update('someOther.setting', { at: 1 });
+  // A stopped window's note that its claims are void: kept while a claim it voids could still be live.
+  shared.update(releasedKey('fresh', 'win-Z'), T0 - MIN);
+  shared.update(releasedKey('old', 'win-Z'), T0 - PING_TIMEOUT_MS - COORD_MS);
   kw.start('s');
   await settle();
-  assert.deepEqual(shared.keys().sort(), [sharedKey('fresh'), 'someOther.setting'].sort());
+  assert.deepEqual(shared.keys().sort(), [sharedKey('fresh'), releasedKey('fresh', 'win-Z'), 'someOther.setting'].sort());
   assert.ok(sharedKey('s').startsWith(SHARED_PREFIX));
 });
 
