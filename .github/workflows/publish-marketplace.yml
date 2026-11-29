@@ -34,6 +34,11 @@ jobs:
     if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    # actions: read lets the job token read the marketplace environment's protection rules; GitHub lists that
+    # endpoint under the Actions permission. Job permissions replace the workflow's, so contents: read is repeated.
+    permissions:
+      contents: read
+      actions: read
     defaults:
       run:
         shell: bash
