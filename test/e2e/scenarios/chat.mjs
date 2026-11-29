@@ -1027,6 +1027,58 @@ const SCENARIOS = [
     },
   },
   {
+    // Claude's questions (AskUserQuestion, SA-114): a card with each question's options, a multi-select and Other.
+    name: 'ask-question-answer',
+    prompt: 'E2E answer Claude questions',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, 'Ask me a question before you start.');
+      await waitEvent(ctx.s, ctx.id, 'question-asked');
+      const card = '#chat-live .chat-ask.active';
+      const submit = `${card} button[data-ask="submit"]`;
+      const page = await transcript(ctx);
+      await page.waitForSelector(submit, { timeout: 10_000 });
+      const text = await page.$eval(card, (el) => el.textContent || '');
+      for (const want of ['Claude has 2 questions for you', 'Which colour should the label be?', 'A cool label', 'Which fruits go in the bowl?', 'Pick any that apply', 'Other']) {
+        assert(text.includes(want), `the question card does not show "${want}": ${text.slice(0, 300)}`);
+      }
+      assert(!(await page.$(`${card} button[data-perm="allow"]`)), 'the question card has a plain Allow, which sends no answers');
+      const enabled = async () => (await transcript(ctx)).$eval(submit, (b) => !b.disabled);
+      assert(!(await enabled()), 'Send answers was enabled before any question was answered');
+      await click(ctx, `${card} .ask-q[data-q="0"] input[data-ask-option][value="1"]`);
+      assert(!(await enabled()), 'Send answers was enabled with the fruit question unanswered');
+      await click(ctx, `${card} .ask-q[data-q="1"] input[data-ask-option][value="0"]`);
+      // Typing under Other picks Other, so the typed fruit goes too.
+      await (await transcript(ctx)).fill(`${card} .ask-q[data-q="1"] input[data-ask-text]`, 'Plums');
+      await waitFor('Send answers to be enabled once every question has an answer', enabled, 5_000);
+      await click(ctx, submit);
+      const answer = await waitEvent(ctx.s, ctx.id, 'question-answered', undefined, 5_000);
+      assert(answer.behavior === 'allow', `the stand-in got "${answer.behavior}", not allow`);
+      const want = { 'Which colour should the label be?': 'Blue', 'Which fruits go in the bowl?': 'Apple, Plums' };
+      assert(JSON.stringify(answer.answers) === JSON.stringify(want), `the stand-in got the answers ${JSON.stringify(answer.answers)}`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
+      await waitFor("Claude's reply with the answers in the logged conversation", () => logged(ctx, 'Which fruits go in the bowl? Apple, Plums.'), 15_000);
+    },
+  },
+  {
+    name: 'ask-question-skip',
+    prompt: 'E2E skip Claude questions',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, 'Ask me a question before you start.');
+      await waitEvent(ctx.s, ctx.id, 'question-asked');
+      await (await transcript(ctx)).waitForSelector('#chat-live .chat-ask.active button[data-ask="skip"]', { timeout: 10_000 });
+      await click(ctx, '#chat-live .chat-ask.active button[data-ask="skip"]');
+      const answer = await waitEvent(ctx.s, ctx.id, 'question-answered', undefined, 5_000);
+      assert(answer.behavior === 'deny', `the stand-in got "${answer.behavior}", not deny`);
+      assert(/not to answer/i.test(answer.message ?? ''), `the skip message was "${answer.message}"`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
+      await waitFor('the reply after Skip in the logged conversation', () => logged(ctx, 'carrying on without them'), 15_000);
+    },
+  },
+  {
     name: 'permission-allow-for-session',
     prompt: 'E2E allow a permission for the session',
     async run(ctx) {

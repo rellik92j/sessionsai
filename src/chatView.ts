@@ -2,11 +2,13 @@
 // No VS Code imports here, so it can be unit-tested with plain Node.
 
 import {
+  AskQuestion,
   ChatMessage,
   ChatStatus,
   LivePiece,
   LOCAL_SETTINGS_FILE,
   LocalRuleGrant,
+  MAX_ANSWER_CHARS,
   MODE_NAMES,
   PERMISSION_MODES,
   PermissionMode,
@@ -195,6 +197,9 @@ const grantsText = (grants: SessionGrant[]) => grants.map(describeGrant).join(';
  * offers an allow rule for the project's settings.local.json (doc section 6a).
  */
 function renderPermission(p: PermissionPiece, active: boolean): string {
+  if (p.questions) {
+    return renderQuestions(p, p.questions, active);
+  }
   const plan = p.toolName === 'ExitPlanMode';
   const head = plan
     ? '<i class="codicon codicon-checklist"></i><span>Claude has a plan and asks to start on it</span>'
@@ -243,6 +248,58 @@ function renderPermission(p: PermissionPiece, active: boolean): string {
     foot = `<div class="perm-outcome denied"><i class="codicon codicon-circle-slash"></i><span>${plan ? 'Plan not approved' : 'Denied'}${p.why ? `. ${escapeHtml(p.why)}` : ''}</span></div>`;
   }
   return `<div class="chat-permission ${p.state}${active ? ' active' : ''}" data-request="${rid}" role="group" aria-label="${plan ? 'Plan approval' : `Permission for ${escapeHtml(p.toolName)}`}"><div class="perm-head">${head}</div>${desc}${blocked}${body}${foot}</div>`;
+}
+
+/**
+ * A question card (AskUserQuestion, doc section 13): each question with its options as radio buttons, or check boxes
+ * when several may be picked, and an "Other" choice with a text box. Send answers stays disabled until every question
+ * has an answer (the page checks); Skip declines the call. Once answered, it shows each question with the answer sent.
+ */
+function renderQuestions(p: PermissionPiece, questions: readonly AskQuestion[], active: boolean): string {
+  const rid = escapeHtml(p.requestId);
+  const head = `<i class="codicon codicon-question"></i><span>Claude has ${questions.length === 1 ? 'a question' : `${questions.length} questions`} for you</span>`;
+  const legend = (q: AskQuestion) =>
+    `${q.header ? `<span class="ask-header">${escapeHtml(q.header)}</span>` : ''}<span class="ask-question">${escapeHtml(q.question)}</span>`;
+  let body: string;
+  let foot: string;
+  if (p.state === 'pending') {
+    const off = active ? '' : ' disabled';
+    body = questions
+      .map((q, i) => {
+        const type = q.multiSelect ? 'checkbox' : 'radio';
+        const name = `ask-${rid}-${i}`;
+        const options = q.options
+          .map(
+            (o, j) =>
+              `<label class="ask-option"><input type="${type}" name="${name}" value="${j}" data-ask-option${off}><span class="ask-text"><span class="ask-label">${escapeHtml(o.label)}</span>${o.description ? `<span class="ask-desc">${escapeHtml(o.description)}</span>` : ''}</span></label>`,
+          )
+          .join('');
+        const other =
+          `<div class="ask-option ask-other"><label><input type="${type}" name="${name}" value="other" data-ask-other${off}><span class="ask-label">Other</span></label>` +
+          `<input type="text" class="ask-other-text" data-ask-text maxlength="${MAX_ANSWER_CHARS}" placeholder="Type your own answer" aria-label="Your own answer: ${escapeHtml(q.question)}"${off}></div>`;
+        const hint = q.multiSelect ? '<div class="perm-sub">Pick any that apply.</div>' : '';
+        return `<fieldset class="ask-q" data-q="${i}"><legend>${legend(q)}</legend>${hint}${options}${other}</fieldset>`;
+      })
+      .join('');
+    foot = active
+      ? `<div class="perm-actions"><button class="btn primary" data-ask="submit" data-request="${rid}" disabled title="Send your answers to Claude. Every question needs an answer first."><i class="codicon codicon-send"></i><span>Send answers</span></button><button class="btn" data-ask="skip" data-request="${rid}" title="Answer nothing: Claude carries on without the answers"><i class="codicon codicon-close"></i><span>Skip</span></button></div>`
+      : '<div class="perm-outcome waiting"><i class="codicon codicon-history"></i><span>Waiting: answer the request above first.</span></div>';
+  } else {
+    const answers = p.answers ?? {};
+    body = questions
+      .map((q) => {
+        const a = answers[q.question];
+        return `<div class="ask-answered"><div>${legend(q)}</div>${a !== undefined ? `<div class="ask-reply">${escapeHtml(a)}</div>` : ''}</div>`;
+      })
+      .join('');
+    foot =
+      p.state === 'allowed'
+        ? '<div class="perm-outcome allowed"><i class="codicon codicon-check"></i><span>Answers sent</span></div>'
+        : p.state === 'cancelled'
+          ? `<div class="perm-outcome cancelled"><i class="codicon codicon-remote"></i><span>${escapeHtml(p.why ?? 'Answered elsewhere.')}</span></div>`
+          : `<div class="perm-outcome denied"><i class="codicon codicon-circle-slash"></i><span>Not answered${p.why ? `. ${escapeHtml(p.why)}` : ''}</span></div>`;
+  }
+  return `<div class="chat-permission chat-ask ${p.state}${active ? ' active' : ''}" data-request="${rid}" role="group" aria-label="Questions from Claude"><div class="perm-head">${head}</div>${body}${foot}</div>`;
 }
 
 function renderPiece(p: LivePiece, activeRequest?: string): string {

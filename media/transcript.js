@@ -279,8 +279,70 @@
     function renderLive(html) {
       if (!chatLive) return;
       const following = document.documentElement.scrollHeight - (window.scrollY + window.innerHeight) <= 80;
+      // A question card being answered is drawn again whenever the chat changes: what was picked and typed stays.
+      const kept = askKeep();
       chatLive.innerHTML = html;
+      askRestore(kept);
       if (following) window.scrollTo(0, document.documentElement.scrollHeight);
+    }
+
+    /** One input of an open question card: its card, question and choice (or `text` for the Other box). */
+    function askKey(input) {
+      const card = input.closest('.chat-ask');
+      const q = input.closest('.ask-q');
+      return card && q ? `${card.dataset.request}|${q.dataset.q}|${input.type === 'text' ? 'text' : input.value}` : undefined;
+    }
+
+    function askKeep() {
+      const inputs = new Map();
+      chatLive.querySelectorAll('.chat-ask.active input').forEach((i) => {
+        const key = askKey(i);
+        if (key) inputs.set(key, i.type === 'text' ? i.value : i.checked);
+      });
+      const f = document.activeElement;
+      const focus = f && chatLive.contains(f) && f.matches('.chat-ask input') ? { key: askKey(f), start: f.selectionStart, end: f.selectionEnd } : undefined;
+      return { inputs, focus };
+    }
+
+    function askRestore(kept) {
+      if (!kept.inputs.size) return;
+      chatLive.querySelectorAll('.chat-ask.active input').forEach((i) => {
+        const v = kept.inputs.get(askKey(i));
+        if (v === undefined) return;
+        if (i.type === 'text') i.value = v;
+        else i.checked = v;
+        if (kept.focus && kept.focus.key === askKey(i)) {
+          i.focus();
+          if (i.type === 'text' && kept.focus.start != null) i.setSelectionRange(kept.focus.start, kept.focus.end);
+        }
+      });
+      chatLive.querySelectorAll('.chat-ask.active').forEach(askUpdate);
+    }
+
+    /** What a question card's inputs say, one entry per question: the options picked, and the Other text when chosen. */
+    function askPicks(card) {
+      return [...card.querySelectorAll('.ask-q')].map((q) => {
+        const options = [...q.querySelectorAll('input[data-ask-option]:checked')].map((i) => Number(i.value));
+        const text = (q.querySelector('input[data-ask-text]')?.value || '').trim();
+        return q.querySelector('input[data-ask-other]')?.checked && text ? { options, other: text } : { options };
+      });
+    }
+
+    /** Send answers is enabled once every question has an answer. */
+    function askUpdate(card) {
+      const b = card.querySelector('button[data-ask="submit"]');
+      if (!b || b.dataset.sent) return;
+      const picks = askPicks(card);
+      b.disabled = !picks.length || !picks.every((p) => p.options.length || p.other);
+    }
+
+    function askSend(card, how) {
+      const b = card.querySelector(`button[data-ask="${how}"]`);
+      if (!b || b.disabled) return;
+      card.querySelectorAll('.perm-actions button, input').forEach((x) => (x.disabled = true));
+      b.dataset.sent = '1';
+      if (how === 'submit') vscode.postMessage({ command: 'chatAnswer', requestId: card.dataset.request, picks: askPicks(card) });
+      else vscode.postMessage({ command: 'chatPermission', requestId: card.dataset.request, allow: false });
     }
 
     if (chat && chatMode) {
@@ -309,6 +371,29 @@
           session: perm === 'session',
           project: perm === 'project',
         });
+      });
+      // Claude's questions (AskUserQuestion): typing under Other picks Other; Enter there sends once every question
+      // has an answer; Send answers and Skip go to the extension, which redraws the card.
+      const askChanged = (e) => {
+        const card = e.target.closest('.chat-ask.active');
+        if (!card) return;
+        if (e.target.matches('input[data-ask-text]') && e.target.value.trim()) {
+          const other = e.target.closest('.ask-other')?.querySelector('input[data-ask-other]');
+          if (other) other.checked = true;
+        }
+        askUpdate(card);
+      };
+      chatLive?.addEventListener('input', askChanged);
+      chatLive?.addEventListener('change', askChanged);
+      chatLive?.addEventListener('keydown', (e) => {
+        if (e.key !== 'Enter' || e.isComposing || !e.target.matches('.chat-ask.active input[data-ask-text]')) return;
+        e.preventDefault();
+        askSend(e.target.closest('.chat-ask'), 'submit');
+      });
+      chatLive?.addEventListener('click', (e) => {
+        const b = e.target.closest('button[data-ask]');
+        const card = b?.closest('.chat-ask.active');
+        if (card) askSend(card, b.dataset.ask);
       });
       chatStop.addEventListener('click', () => vscode.postMessage({ command: 'chatStop' }));
       chatEnd.addEventListener('click', () => vscode.postMessage({ command: 'chatEnd' }));

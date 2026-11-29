@@ -8,7 +8,11 @@ const {
   chatArgs,
   ClaudeChat,
   allowLine,
+  ASK_SKIP_MESSAGE,
+  askQuestions,
   DENY_MESSAGE,
+  MAX_ANSWER_CHARS,
+  questionAnswers,
   denyLine,
   ENDED_DENY_MESSAGE,
   LiveChat,
@@ -695,6 +699,163 @@ test('plan mode: ExitPlanMode shows the plan with Approve plan and Keep planning
     );
     assert.match(renderLive(live.pieces, true), approve ? /Plan approved/ : /Plan not approved/);
   }
+});
+
+// ---------- Claude's questions: AskUserQuestion (SA-114) ----------
+
+const ASK_COLOUR = 'Which colour should the label be?';
+const ASK_FRUIT = 'Which fruits go in the bowl?';
+
+/** The ask-user-question fixture applied up to its control_request: one question card waiting. */
+function askCard() {
+  const events = readStream('ask-user-question.jsonl');
+  const at = events.findIndex((e) => e.type === 'control_request');
+  const live = new LiveChat();
+  live.addUser('Set up the label and the bowl.', false);
+  for (const ev of events.slice(0, at + 1)) {
+    assert.equal(live.apply(ev).reply, undefined, 'a question waits for the user, never an automatic answer');
+  }
+  return { live, events, rest: events.slice(at + 1) };
+}
+
+test('AskUserQuestion shows a question card with each question, its options, multi-select and Other', () => {
+  const { live } = askCard();
+  const [card] = live.pendingPermissions();
+  assert.equal(card.toolName, 'AskUserQuestion');
+  assert.deepEqual(card.questions, [
+    { question: ASK_COLOUR, header: 'Colour', options: [{ label: 'Red', description: 'Label is red' }, { label: 'Blue', description: 'Label is blue' }], multiSelect: false },
+    {
+      question: ASK_FRUIT,
+      header: 'Fruit',
+      options: [
+        { label: 'Apple', description: 'Put apple in the bowl' },
+        { label: 'Banana', description: 'Put banana in the bowl' },
+        { label: 'Cherry', description: 'Put cherry in the bowl' },
+      ],
+      multiSelect: true,
+    },
+  ]);
+  const html = renderLive(live.pieces, true);
+  assert.match(html, /Claude has 2 questions for you/);
+  assert.doesNotMatch(html, /Claude wants to use/, 'not the generic permission card');
+  assert.doesNotMatch(html, /&quot;questions&quot;/, 'no raw JSON');
+  assert.equal((html.match(/type="radio"/g) ?? []).length, 3, 'Red, Blue and Other');
+  assert.equal((html.match(/type="checkbox"/g) ?? []).length, 4, 'Apple, Banana, Cherry and Other');
+  assert.equal((html.match(/data-ask-text/g) ?? []).length, 2, 'an Other box per question');
+  assert.match(html, /<span class="ask-header">Colour<\/span><span class="ask-question">Which colour should the label be\?<\/span>/);
+  assert.match(html, /Put cherry in the bowl/);
+  assert.match(html, /Pick any that apply/);
+  assert.match(html, /data-ask="submit" data-request="req-ask" disabled/, 'Send answers waits for an answer to every question');
+  assert.match(html, /data-ask="skip" data-request="req-ask"/);
+  assert.doesNotMatch(html, /data-perm="allow"/, 'no plain Allow, which would send no answers');
+});
+
+test('Send answers allows the call with the questions and the answers keyed by question text, as Claude Code takes them', () => {
+  const { live, rest } = askCard();
+  const [card] = live.pendingPermissions();
+  // A plain Allow would tell Claude "The user did not answer the questions." (doc section 13): it is refused.
+  assert.equal(live.answer('req-ask', true), undefined);
+  assert.equal(live.answer('req-ask', true, 'session'), undefined);
+  assert.equal(live.answerQuestionsLine('other-request', [{ options: [0] }, { options: [0] }]), undefined);
+  const line = live.answerQuestionsLine('req-ask', [{ options: [0] }, { options: [1, 0] }]);
+  // The reply line as the real CLI took it (and echoed it back) in the fixture.
+  const echoed = rest.find((e) => e.type === 'control_response');
+  assert.deepEqual(JSON.parse(line), echoed);
+  assert.deepEqual(JSON.parse(line).response.response.updatedInput.questions, card.input.questions, 'the questions go back unchanged');
+  assert.equal(live.answerQuestionsLine('req-ask', [{ options: [0] }, { options: [0] }]), undefined, 'already answered');
+  let html = renderLive(live.pieces, true);
+  assert.match(html, /Answers sent/);
+  assert.match(html, /<div class="ask-reply">Apple, Banana<\/div>/);
+  assert.doesNotMatch(html, /data-ask=/);
+
+  // The rest of the turn: the echoed control_response names no request of the chat's, the tool result lands, and
+  // Claude's reply shows it got the answers.
+  let end;
+  for (const ev of rest) {
+    const r = live.apply(ev);
+    assert.equal(r.reply, undefined);
+    if (r.turnEnd) end = r.turnEnd;
+  }
+  assert.equal(end.isError, false);
+  assert.deepEqual(live.pieces.filter((p) => p.kind === 'tool').map((t) => [t.name, t.status]), [['AskUserQuestion', 'ok']]);
+  html = renderLive(live.pieces, false);
+  assert.match(html, /A red label, and apples and bananas in the bowl\./);
+});
+
+test('question answers: Other text, joined multi-select labels, and picks that do not answer every question are refused', () => {
+  const { live } = askCard();
+  const questions = live.pendingPermissions()[0].questions;
+  assert.deepEqual(questionAnswers(questions, [{ options: [], other: '  Green, please ' }, { options: [2], other: 'Plums' }]), {
+    [ASK_COLOUR]: 'Green, please',
+    [ASK_FRUIT]: 'Cherry, Plums',
+  });
+  for (const bad of [
+    undefined,
+    'Red',
+    [{ options: [0] }],
+    [{ options: [0] }, { options: [] }],
+    [{ options: [0, 1] }, { options: [0] }],
+    [{ options: [0], other: 'Green' }, { options: [0] }],
+    [{ options: [2] }, { options: [0] }],
+    [{ options: [-1] }, { options: [0] }],
+    [{ options: ['0'] }, { options: [0] }],
+    [{ options: [0] }, { options: [1, 1] }],
+    [{ options: [], other: '   ' }, { options: [0] }],
+    [{ options: [], other: 'x'.repeat(MAX_ANSWER_CHARS + 1) }, { options: [0] }],
+    [null, { options: [0] }],
+  ]) {
+    assert.equal(questionAnswers(questions, bad), undefined, JSON.stringify(bad)?.slice(0, 60));
+    assert.equal(live.answerQuestionsLine('req-ask', bad), undefined);
+  }
+  assert.equal(live.pendingPermissions().length, 1, 'still waiting after answers that did not fit');
+});
+
+test('Skip declines the questions with a message Claude carries on from; Stop and an ended chat close the card too', () => {
+  const { live } = askCard();
+  const deny = JSON.parse(live.answer('req-ask', false));
+  assert.deepEqual(deny.response.response, { behavior: 'deny', message: ASK_SKIP_MESSAGE });
+  assert.match(renderLive(live.pieces, true), /Not answered/);
+  // The tool result the CLI gives for a deny is that message as an error: shown as declined, not failed.
+  live.apply({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_Q1', is_error: true, content: ASK_SKIP_MESSAGE }] }, session_id: 'sess-0010', uuid: 'q-user-x' });
+  assert.equal(live.pieces.find((p) => p.kind === 'tool').status, 'denied');
+
+  const stopped = askCard().live;
+  const [line] = stopped.denyPending(STOP_DENY_MESSAGE, 'Stopped before it was answered.');
+  assert.equal(JSON.parse(line).response.response.behavior, 'deny');
+  assert.match(renderLive(stopped.pieces, false), /Not answered\. Stopped before it was answered\./);
+});
+
+test('AskUserQuestion with no question the card can show falls back to the plain card; decline-prompts declines it', () => {
+  assert.equal(askQuestions({ questions: [{ question: 'Pick one', options: [] }, { question: '', options: [{ label: 'A' }] }, { options: [{ label: 'A' }] }, 'junk'] }), undefined);
+  assert.equal(askQuestions(undefined), undefined);
+  assert.deepEqual(askQuestions({ questions: [{ question: 'Pick one', options: [{ label: '' }, { label: 'A', description: '' }, 7], multiSelect: 'yes' }] }), [
+    { question: 'Pick one', options: [{ label: 'A' }], multiSelect: false },
+  ]);
+  const live = new LiveChat();
+  live.apply({ type: 'control_request', request_id: 'r-odd', request: { subtype: 'can_use_tool', tool_name: 'AskUserQuestion', input: { questions: 'none' }, tool_use_id: 'toolu_odd' } });
+  const [card] = live.pendingPermissions();
+  assert.equal(card.questions, undefined);
+  assert.match(renderLive(live.pieces, true), /Claude wants to use <strong>AskUserQuestion<\/strong>/);
+
+  const declining = new LiveChat();
+  declining.decline = DENY_MESSAGE;
+  const r = declining.apply(readStream('ask-user-question.jsonl').find((e) => e.type === 'control_request'));
+  assert.deepEqual(JSON.parse(r.reply), JSON.parse(denyLine('req-ask')));
+  assert.match(renderLive(declining.pieces, true), /Declined Claude&#39;s questions|Declined Claude's questions/);
+});
+
+test('ClaudeChat.answerQuestions writes the answers to stdin; answers that do not fit write nothing', async () => {
+  const { chat, spawns } = makeChat();
+  chat.send('Set up the label and the bowl.');
+  await tick();
+  const { child } = spawns[0];
+  child.say(readStream('ask-user-question.jsonl').find((e) => e.type === 'control_request'));
+  assert.equal(chat.status.awaiting, 1);
+  assert.equal(chat.answerQuestions('req-ask', [{ options: [0] }]), false);
+  assert.deepEqual(child.controls(), []);
+  assert.equal(chat.answerQuestions('req-ask', [{ options: [1] }, { options: [], other: 'Figs' }]), true);
+  assert.deepEqual(child.controls().map((c) => c.response.response.updatedInput.answers), [{ [ASK_COLOUR]: 'Blue', [ASK_FRUIT]: 'Figs' }]);
+  assert.ok(!chat.status.awaiting, 'nothing left waiting');
 });
 
 test('"Allow for this session" sends the suggestions scoped to the process, never to a settings file', () => {

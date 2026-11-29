@@ -78,8 +78,85 @@ export const PLAN_DENY_MESSAGE = 'The user did not approve the plan yet. Stay in
 export const STOP_DENY_MESSAGE = 'Not approved: the user stopped the turn before answering. They can approve it in a later turn.';
 /** A card still open (or a request arriving) after the chat was ended: the tab closed, End chat, or the window closing. */
 export const ENDED_DENY_MESSAGE = 'Not approved: the chat was closed before the user answered. They can approve it in a later turn.';
+/** Skip on a question card (AskUserQuestion): Claude carries on without the answers. */
+export const ASK_SKIP_MESSAGE = 'The user chose not to answer these questions. Carry on without the answers, or ask again in plain text if you need them.';
 
-const OWN_DENY_MESSAGES = new Set([DENY_MESSAGE, USER_DENY_MESSAGE, PLAN_DENY_MESSAGE, STOP_DENY_MESSAGE, ENDED_DENY_MESSAGE]);
+const OWN_DENY_MESSAGES = new Set([DENY_MESSAGE, USER_DENY_MESSAGE, PLAN_DENY_MESSAGE, STOP_DENY_MESSAGE, ENDED_DENY_MESSAGE, ASK_SKIP_MESSAGE]);
+
+// ---------- Claude's questions (AskUserQuestion, doc section 13) ----------
+
+/** The tool Claude asks the user questions with. Its request is answered with the answers, not a plain allow. */
+export const ASK_TOOL = 'AskUserQuestion';
+
+/** The longest answer typed under "Other" that the chat sends. */
+export const MAX_ANSWER_CHARS = 2000;
+
+/** One question of an AskUserQuestion call, as its card shows it. */
+export interface AskQuestion {
+  /** The question's text: Claude Code keys the answer by it. */
+  question: string;
+  /** A short label Claude gives the question ("Colour"). */
+  header?: string;
+  options: { label: string; description?: string }[];
+  /** More than one option may be picked; the answer is the labels joined with ", ". */
+  multiSelect: boolean;
+}
+
+/**
+ * The questions of an AskUserQuestion request's input, or undefined when it has none the card can show. A question
+ * without text or options is left out; an option without a label is too.
+ */
+export function askQuestions(input: unknown): AskQuestion[] | undefined {
+  const list = obj(input)?.questions;
+  const out: AskQuestion[] = [];
+  for (const raw of Array.isArray(list) ? list : []) {
+    const q = obj(raw);
+    const question = str(q?.question)?.trim();
+    const options = (Array.isArray(q?.options) ? q.options : [])
+      .map((o) => obj(o))
+      .filter((o): o is Record<string, unknown> => !!str(o?.label)?.trim())
+      .map((o) => (str(o.description)?.trim() ? { label: str(o.label) as string, description: str(o.description) as string } : { label: str(o.label) as string }));
+    if (!q || !question || !options.length) {
+      continue;
+    }
+    const header = str(q.header)?.trim();
+    out.push({ question: str(q.question) as string, ...(header ? { header } : {}), options, multiSelect: q.multiSelect === true });
+  }
+  return out.length ? out : undefined;
+}
+
+/**
+ * The answers to send for the page's picks, one per question in order, keyed by the question's text as Claude Code
+ * expects (`updatedInput.answers`, doc section 13): the option's label, the labels joined with ", " for a multi-select
+ * question, and the text typed under "Other" in place of (or, multi-select, after) them. Undefined unless every question
+ * has an answer: a single-choice question exactly one, an option index that exists, and "Other" text at most
+ * MAX_ANSWER_CHARS long.
+ */
+export function questionAnswers(questions: readonly AskQuestion[], picks: unknown): Record<string, string> | undefined {
+  // `picks` is what the page sent, one `{ options: number[], other?: string }` per question: checked, never trusted.
+  if (!Array.isArray(picks) || picks.length !== questions.length) {
+    return undefined;
+  }
+  const answers: Record<string, string> = {};
+  for (let i = 0; i < questions.length; i++) {
+    const q = questions[i];
+    const pick = obj(picks[i]);
+    const indexes = Array.isArray(pick?.options) ? pick.options : [];
+    if (!indexes.every((n) => Number.isInteger(n) && n >= 0 && n < q.options.length) || new Set(indexes).size !== indexes.length) {
+      return undefined;
+    }
+    const other = typeof pick?.other === 'string' ? pick.other.trim() : '';
+    if (other.length > MAX_ANSWER_CHARS) {
+      return undefined;
+    }
+    const parts = [...(indexes as number[]).slice().sort((a, b) => a - b).map((n) => q.options[n].label), ...(other ? [other] : [])];
+    if (!parts.length || (!q.multiSelect && parts.length !== 1)) {
+      return undefined;
+    }
+    answers[q.question] = parts.join(', ');
+  }
+  return answers;
+}
 
 /** The command line of the chat process (doc section 9). */
 export function chatArgs(sessionId: string, mode: PermissionMode): string[] {
@@ -576,6 +653,10 @@ export interface PermissionPiece {
   grants?: SessionGrant[];
   /** What "Always allow" has Claude Code save to the project's settings.local.json. None: no such button. */
   saveRules?: LocalRuleGrant[];
+  /** An AskUserQuestion request's questions: the card asks them, and is answered with the answers (doc section 13). */
+  questions?: AskQuestion[];
+  /** The answers sent, by question text. */
+  answers?: Record<string, string>;
   /** `cancelled`: Claude Code withdrew the request (`control_cancel_request`), answered on the Remote Control side. */
   state: 'pending' | 'allowed' | 'denied' | 'cancelled';
   /** Allowed with its grants, for the rest of the process. */
@@ -700,6 +781,11 @@ export class LiveChat {
     if (!card || card.requestId !== requestId) {
       return undefined;
     }
+    if (allow && card.questions) {
+      // Allowed with no answers, Claude hears "The user did not answer the questions." (doc section 13): a question
+      // card is answered with answerQuestionsLine, or skipped.
+      return undefined;
+    }
     if (allow) {
       const how = scope === true ? 'session' : scope === false ? 'once' : scope;
       card.state = 'allowed';
@@ -713,7 +799,26 @@ export class LiveChat {
         cliMode: setMode ? setMode.mode : card.toolName === 'ExitPlanMode' ? 'default' : undefined,
       };
     }
-    return { line: this.denyCard(card, card.toolName === 'ExitPlanMode' ? PLAN_DENY_MESSAGE : USER_DENY_MESSAGE) };
+    return { line: this.denyCard(card, card.toolName === 'ExitPlanMode' ? PLAN_DENY_MESSAGE : card.questions ? ASK_SKIP_MESSAGE : USER_DENY_MESSAGE) };
+  }
+
+  /**
+   * The user's answers on a question card (AskUserQuestion): the reply line, which allows the call with the questions
+   * and the answers as `updatedInput` (doc section 13). Undefined when the card is not the one waiting, has no
+   * questions, or `picks` does not answer every question (questionAnswers).
+   */
+  answerQuestionsLine(requestId: string, picks: unknown): string | undefined {
+    const card = this.pendingPermissions()[0];
+    if (!card || card.requestId !== requestId || !card.questions) {
+      return undefined;
+    }
+    const answers = questionAnswers(card.questions, picks);
+    if (!answers) {
+      return undefined;
+    }
+    card.state = 'allowed';
+    card.answers = answers;
+    return allowLine(card.requestId, { ...card.input, answers });
   }
 
   /** answerLine's reply line alone. */
@@ -981,6 +1086,8 @@ export class LiveChat {
     const grants = sessionGrants(request.permission_suggestions);
     // A plan is approved once, so its card never offers to save a rule (it has no suggestions anyway).
     const saveRules = name === 'ExitPlanMode' ? [] : localRuleGrants(request.permission_suggestions);
+    // Questions with none the card can show fall back to the plain card, which shows the input as it came.
+    const questions = name === ASK_TOOL ? askQuestions(request.input) : undefined;
     this.pieces.push({
       kind: 'permission',
       id: this.nextId++,
@@ -992,6 +1099,7 @@ export class LiveChat {
       blockedPath: str(request.blocked_path),
       grants: grants.length ? grants : undefined,
       saveRules: saveRules.length ? saveRules : undefined,
+      questions,
       state: 'pending',
     });
     return { changed: true };
@@ -1017,7 +1125,7 @@ export class LiveChat {
     if (tool && tool.kind === 'tool') {
       tool.status = 'denied';
     }
-    const what = name === 'ExitPlanMode' ? 'the plan' : (name ?? 'a tool');
+    const what = name === 'ExitPlanMode' ? 'the plan' : name === ASK_TOOL ? "Claude's questions" : (name ?? 'a tool');
     const text =
       by === 'mode'
         ? `Declined ${what}: the chat is set to decline what needs approval. Pick "Ask me" in the permission mode to approve it here.`
@@ -1198,6 +1306,11 @@ export interface SessionChat {
    * "Always allow"; false when nothing was waiting on it.
    */
   answer(requestId: string, allow: boolean, scope?: AllowScope | boolean): boolean;
+  /**
+   * The user's answers on a question card (AskUserQuestion), as the page sent them; false when nothing was waiting on
+   * it or they do not answer every question. Only a CLI that asks such questions implements this.
+   */
+  answerQuestions?(requestId: string, picks: unknown): boolean;
   /** Stop: ends the running turn; messages still waiting go back to the message box. */
   interrupt(): void;
   setMode(mode: string): void;
@@ -1419,6 +1532,20 @@ export class ClaudeChat implements SessionChat {
     if (answered.cliMode) {
       this.followCliMode(answered.cliMode);
     }
+    this.opts.onChange();
+    return true;
+  }
+
+  /**
+   * The user answered Claude's questions (AskUserQuestion): the call is allowed with the answers, which Claude gets as
+   * its tool result (doc section 13). Skip goes through answer() as a deny.
+   */
+  answerQuestions(requestId: string, picks: unknown): boolean {
+    const line = this.live.answerQuestionsLine(requestId, picks);
+    if (!line) {
+      return false;
+    }
+    this.write(line);
     this.opts.onChange();
     return true;
   }

@@ -8,6 +8,9 @@
 // by SESSIONSAI_E2E_EVENTS, which the harness reads to check what the process saw.
 //
 // Scripts, picked by the first matching word in the user's message:
+//   "question"    Claude asks two questions with AskUserQuestion (one choice of two, and fruits where any may be
+//                 picked), and the reply repeats the answers it got (`question-answered` notes them), or says they
+//                 were skipped
 //   "permission"  a Bash call that asks for permission (can_use_tool); the reply depends on Allow or Deny, and with
 //                 "slowly" in the message as well, it goes on for REPLY_LINES more lines after the answer; with
 //                 "session" as well, the request offers Claude Code's suggestions (a Bash rule, Accept edits), and
@@ -442,6 +445,77 @@ async function permissionReply(started, n, slowly, offer, remoteAnswers) {
   note('turn-end', { how: 'completed' });
 }
 
+/** The questions a "question" turn asks (AskUserQuestion), in Claude Code's shape (doc section 13). */
+const QUESTIONS = [
+  { question: 'Which colour should the label be?', header: 'Colour', options: [{ label: 'Red', description: 'A warm label' }, { label: 'Blue', description: 'A cool label' }], multiSelect: false },
+  {
+    question: 'Which fruits go in the bowl?',
+    header: 'Fruit',
+    options: [
+      { label: 'Apple', description: 'Crisp' },
+      { label: 'Banana', description: 'Soft' },
+      { label: 'Cherry', description: 'Small' },
+    ],
+    multiSelect: true,
+  },
+];
+
+/**
+ * A "question" turn: Claude asks QUESTIONS with AskUserQuestion and waits. Allowed with `updatedInput.answers`, the tool
+ * result carries them, as Claude Code's does, and the reply repeats them; allowed without, the result says the user did
+ * not answer; denied, it is the deny message as an error.
+ */
+async function questionReply(started, n) {
+  const messageId = `msg_e2e_${n}a`;
+  const toolUseId = `toolu_e2e_${n}`;
+  const requestId = `req-e2e-${n}`;
+  const input = { questions: QUESTIONS };
+  stream({ type: 'message_start', message: { id: messageId, role: 'assistant', model: MODEL, content: [] } }, messageId);
+  stream({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: toolUseId, name: 'AskUserQuestion', input: {} } }, messageId);
+  finishBlock(messageId, { type: 'tool_use', id: toolUseId, name: 'AskUserQuestion', input }, 'tool_use');
+  stream({ type: 'content_block_stop', index: 0 }, messageId);
+  stream({ type: 'message_stop' }, messageId);
+  const answer = new Promise((resolve) => (turn.answer = { requestId, resolve }));
+  out({
+    type: 'control_request',
+    request_id: requestId,
+    request: { subtype: 'can_use_tool', tool_name: 'AskUserQuestion', display_name: 'AskUserQuestion', input, tool_use_id: toolUseId, requires_user_interaction: true },
+  });
+  note('question-asked', { requestId });
+  const response = await answer;
+  turn.answer = undefined;
+  if (!response) {
+    return interrupted(started, messageId, '');
+  }
+  const answers = response.behavior === 'allow' ? (response.updatedInput?.answers ?? {}) : undefined;
+  note('question-answered', { behavior: response.behavior, answers, message: response.message });
+  const given = Object.entries(answers ?? {});
+  const toolResult = !answers
+    ? { type: 'tool_result', tool_use_id: toolUseId, content: String(response.message ?? 'Denied.'), is_error: true }
+    : given.length
+      ? { type: 'tool_result', tool_use_id: toolUseId, content: `Your questions have been answered: ${given.map(([q, a]) => `"${q}"="${a}"`).join(', ')}. You can now continue with these answers in mind.` }
+      : { type: 'tool_result', tool_use_id: toolUseId, content: 'The user did not answer the questions.' };
+  const useResult = answers ? { questions: QUESTIONS, answers } : `Error: ${response.message}`;
+  const uuid = logRecord({ type: 'user', message: { role: 'user', content: [toolResult] }, toolUseResult: useResult, sourceToolAssistantUUID: lastUuid });
+  out({ type: 'user', message: { role: 'user', content: [toolResult] }, parent_tool_use_id: null, session_id: sessionId, uuid, timestamp: now(), tool_use_result: useResult });
+  const second = `msg_e2e_${n}b`;
+  stream({ type: 'message_start', message: { id: second, role: 'assistant', model: MODEL, content: [] } }, second);
+  const lines = !answers
+    ? ['You skipped the questions,', 'so I am carrying on without them.']
+    : given.length
+      ? ['Thanks for the answers:', given.map(([q, a]) => `${q} ${a}.`).join(' ')]
+      : ['You did not answer the questions.'];
+  const { text, cut } = await streamText(second, 0, lines);
+  if (cut) {
+    return interrupted(started, second, text);
+  }
+  finishBlock(second, { type: 'text', text }, 'end_turn');
+  stream({ type: 'content_block_stop', index: 0 }, second);
+  stream({ type: 'message_stop' }, second);
+  result(started, true);
+  note('turn-end', { how: 'completed' });
+}
+
 async function runTurn(text, blocks) {
   const n = ++turnSeq;
   const started = Date.now();
@@ -456,7 +530,9 @@ async function runTurn(text, blocks) {
   const uuid = logRecord({ type: 'user', message: { role: 'user', content }, promptId: randomUUID(), permissionMode, origin: { kind: 'human' } });
   await sleep(150);
   out({ type: 'user', message: { role: 'user', content }, session_id: sessionId, parent_tool_use_id: null, uuid, timestamp: now(), isReplay: true });
-  if (/permission/i.test(text)) {
+  if (/question/i.test(text)) {
+    await questionReply(started, n);
+  } else if (/permission/i.test(text)) {
     await permissionReply(started, n, /slowly/i.test(text), /session/i.test(text), /remote answers/i.test(text));
   } else {
     await slowReply(started, n, /limits/i.test(text));

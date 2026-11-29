@@ -1187,6 +1187,42 @@ body.has-composer .fab { bottom: calc(var(--composer-h, 110px) + 12px); }
 .perm-outcome { display: flex; align-items: center; gap: 6px; margin-top: 8px; color: var(--muted); }
 .perm-outcome.allowed .codicon { color: var(--vscode-testing-iconPassed, var(--vscode-charts-green, #388a34)); }
 .perm-outcome.denied .codicon { color: var(--red); }
+/* Claude's questions (AskUserQuestion): each question with its options, an Other box, and the answers once sent. */
+.ask-q { margin: 9px 0 0; padding: 0; border: 0; min-width: 0; }
+.ask-q legend { padding: 0; margin-bottom: 4px; }
+.ask-header {
+  display: inline-block;
+  margin-right: 7px;
+  padding: 0 6px;
+  border-radius: 4px;
+  background: var(--subtle-2);
+  color: var(--muted);
+  font-size: 11.5px;
+}
+.ask-question { font-weight: 600; }
+.ask-option { display: flex; align-items: flex-start; gap: 7px; margin: 3px 0; padding: 4px 6px; border-radius: 5px; cursor: pointer; }
+.ask-option:hover { background: var(--subtle-2); }
+.ask-option input[type='radio'],
+.ask-option input[type='checkbox'] { flex: none; margin: 2px 0 0; accent-color: var(--vscode-focusBorder); }
+.ask-text { display: flex; flex-direction: column; min-width: 0; }
+.ask-desc { color: var(--muted); }
+.ask-other { align-items: center; flex-wrap: wrap; cursor: default; }
+.ask-other label { display: flex; align-items: center; gap: 7px; cursor: pointer; }
+.ask-other-text {
+  flex: 1 1 200px;
+  min-width: 0;
+  padding: 3px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--vscode-input-border, var(--hairline));
+  background: var(--vscode-input-background);
+  color: var(--vscode-input-foreground);
+  font: inherit;
+}
+.ask-other-text:focus { outline: 1px solid var(--vscode-focusBorder); outline-offset: -1px; }
+.chat-ask input:disabled,
+.chat-ask input:disabled + .ask-label { cursor: default; opacity: 0.6; }
+.ask-answered { margin-top: 7px; }
+.ask-reply { margin-top: 2px; padding-left: 10px; border-left: 2px solid var(--hairline); white-space: pre-wrap; word-break: break-word; }
 
 .chat-typing { display: inline-flex; gap: 4px; padding: 8px 0; }
 .chat-typing span {
