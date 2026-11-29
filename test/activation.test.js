@@ -1604,7 +1604,11 @@ test("a prompt's images: thumbnails with no bytes in the page, each image sent w
     const text = fs.readFileSync(log, 'utf8');
     fs.writeFileSync(log, text.replace('a1000000-0000-4000-8000-000000000011', 'a1000000-0000-4000-8000-0000000000ff'));
     assert.deepEqual(await ask(['4.0', '6.1']), [{ id: '4.0' }, { id: '6.1', src: `data:image/png;base64,${PNG}` }]);
+    // Rewritten with a line more at the top: every image's bytes moved, so none is read at the old place.
+    fs.writeFileSync(log, '{"type":"summary","summary":"Rewritten"}\n' + text);
+    assert.deepEqual(await ask(['1.1', '6.1']), [{ id: '1.1' }, { id: '6.1' }]);
     fs.writeFileSync(log, text);
+    assert.deepEqual(await ask(['6.1']), [{ id: '6.1', src: `data:image/png;base64,${PNG}` }]);
 
     // A prompt with an image arrives while the tab is open: the update draws its thumbnail, and it can be asked for.
     const next = JSON.parse(text.trimEnd().split('\n')[6]);
