@@ -530,10 +530,10 @@ async function activateWithSidebar(state) {
   };
   try {
     delete require.cache[bundle];
-    // A test that sets state.memento gets a globalState kept in it.
+    // A test that sets state.memento gets a globalState kept in it. `state.mementoUpdate` replaces its writes.
     const globalState = state.memento && {
       get: (k) => state.memento[k],
-      update: async (k, v) => (v === undefined ? delete state.memento[k] : (state.memento[k] = v)),
+      update: state.mementoUpdate ?? (async (k, v) => (v === undefined ? delete state.memento[k] : (state.memento[k] = v))),
       keys: () => Object.keys(state.memento),
     };
     require(bundle).activate({ subscriptions: [], extensionUri: vscode.Uri.file(extDir), ...(globalState ? { globalState } : {}) });
@@ -3475,5 +3475,41 @@ test("keep-warm from the transcript: the cache tile's and timer's menu, start an
     assert.deepEqual(state.errors, []);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('window close waits at most 3 s for a keep-warm globalState write that never settles', async () => {
+  // SA-100. Only the ping's exit was bounded: a hung write (the stop note other windows read) held window close until
+  // VS Code's own shutdown limit. The writes now share the ping's 3 s limit.
+  const projectsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-keep-warm-close-'));
+  try {
+    const writes = [];
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(projectsDir, 'none'), vscodeUserDir: path.join(projectsDir, 'none') },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      // A stale stop note, which activation drops: that keep-warm write never settles.
+      memento: { 'keepWarm.released.old-session.old-window': Date.now() - 3_600_000 },
+      mementoUpdate: (k) => (writes.push(k), k.startsWith('keepWarm.') ? new Promise(() => {}) : Promise.resolve()),
+    };
+    await activateWithSidebar(state);
+    assert.deepEqual(writes, ['keepWarm.released.old-session.old-window'], 'a keep-warm write is pending');
+    const started = Date.now();
+    const closed = await Promise.race([
+      require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js'))
+        .deactivate()
+        .then(() => true),
+      new Promise((r) => setTimeout(() => r(false), 6_000)),
+    ]);
+    const took = Date.now() - started;
+    assert.ok(closed, 'window close finished despite the hung write');
+    assert.ok(took >= 2_500 && took < 4_500, `waited for the write up to the limit (${took} ms)`);
+    assert.deepEqual(state.errors, []);
+  } finally {
+    fs.rmSync(projectsDir, { recursive: true, force: true });
   }
 });
