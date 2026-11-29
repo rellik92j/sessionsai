@@ -485,7 +485,7 @@ A stream-json process never receives that payload, but it has two sources of the
 ### `rate_limit_event`
 
 ```json
-{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1790000000,"rateLimitType":"five_hour","overageStatus":"rejected","overageDisabledReason":"out_of_credits","isUsingOverage":false,"unifiedWindows":{"five_hour":{"utilization":0.03,"resetsAt":1790000000,"status":"allowed"},"seven_day":{"utilization":0,"resetsAt":1790500000,"status":"allowed"}}},"uuid":"<uuid>","session_id":"<session-id>"}
+{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1790000000,"rateLimitType":"five_hour","overageStatus":"rejected","overageDisabledReason":"out_of_credits","isUsingOverage":false,"unifiedWindows":{"five_hour":{"utilization":0.12,"resetsAt":1790000000,"status":"allowed"},"seven_day":{"utilization":0.34,"resetsAt":1790500000,"status":"allowed"}}},"uuid":"<uuid>","session_id":"<session-id>"}
 ```
 
 - **Windows:** `unifiedWindows` holds one entry per window: `five_hour` and `seven_day` here. Each has `utilization`
@@ -502,14 +502,14 @@ A stream-json process never receives that payload, but it has two sources of the
 
 The `init` event lists a capability `get_usage_detached_v1`, and the CLI takes a control request for its `/usage`
 data. It works **with no user turn and no `--resume`**: in a process started with no session, this was answered in
-about 0.6 s, no session log was written, and closing stdin then let the process exit with code 0.
+under a second, no session log was written, and closing stdin then let the process exit with code 0.
 
 ```json
 {"type":"control_request","request_id":"usage-1","request":{"subtype":"get_usage","skip_behaviors":true}}
 ```
 
 ```json
-{"type":"control_response","response":{"subtype":"success","request_id":"usage-1","response":{"session":{"total_cost_usd":0,"…":"…"},"subscription_type":"<plan>","rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":4,"resets_at":"2026-11-29T05:00:00.000000+00:00","limit_dollars":null,"…":"…"},"seven_day":{"utilization":0,"resets_at":"2026-11-30T18:00:00.000000+00:00","…":"…"},"seven_day_opus":null,"seven_day_sonnet":null,"…":"…","limits":[{"kind":"session","group":"session","percent":4,"severity":"normal","resets_at":"…","is_active":true},{"kind":"weekly_all","group":"weekly","percent":0,"…":"…"}],"model_scoped":[{"display_name":"<model>","utilization":0,"resets_at":"…"}],"extra_usage":{"…":"…"}},"behaviors":null}}}
+{"type":"control_response","response":{"subtype":"success","request_id":"usage-1","response":{"session":{"total_cost_usd":0,"…":"…"},"subscription_type":"<plan>","rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":12,"resets_at":"2026-09-21T14:13:20.000000+00:00","limit_dollars":null,"…":"…"},"seven_day":{"utilization":34,"resets_at":"2026-09-27T09:06:40.000000+00:00","…":"…"},"seven_day_opus":null,"seven_day_sonnet":null,"…":"…","limits":[{"kind":"session","group":"session","percent":12,"severity":"normal","resets_at":"…","is_active":true},{"kind":"weekly_all","group":"weekly","percent":34,"…":"…"}],"model_scoped":[{"display_name":"<model>","utilization":0,"resets_at":"…"}],"extra_usage":{"…":"…"}},"behaviors":null}}}
 ```
 
 - Here **`utilization` is a percentage, 0 to 100**, and `resets_at` is an ISO date. That differs from the event.

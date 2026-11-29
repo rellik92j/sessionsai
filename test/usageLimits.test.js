@@ -45,8 +45,8 @@ test('a get_usage reply gives the same windows: used % as sent, reset from the I
   assert.deepEqual(l, {
     at: NOW,
     windows: [
-      { id: 'five_hour', usedPct: 61, resetsAt: Date.parse('2026-11-29T05:00:00Z') },
-      { id: 'seven_day', usedPct: 9, resetsAt: Date.parse('2026-11-30T18:00:00Z') },
+      { id: 'five_hour', usedPct: 61, resetsAt: Date.parse('2027-01-01T00:00:00Z') },
+      { id: 'seven_day', usedPct: 9, resetsAt: Date.parse('2027-01-07T00:00:00Z') },
     ],
   });
   assert.equal(limitsFromUsageReply(lines[5].response.response, NOW), undefined, 'rate_limits_available: false');
@@ -71,7 +71,7 @@ test('merging: the newer figures win, windows the newer ones leave out are kept 
   // An older read never replaces a newer one.
   assert.equal(mergeLimits(merged, full, NOW + 2000), merged);
   // After the 5-hour reset, the kept 5-hour figure no longer holds.
-  const later = Date.parse('2026-11-29T06:00:00Z');
+  const later = Date.parse('2027-01-01T01:00:00Z');
   const after = mergeLimits(full, { at: later, windows: [{ id: 'seven_day_sonnet', usedPct: 1 }] }, later);
   assert.deepEqual(after.windows.map((w) => w.id), ['seven_day', 'seven_day_sonnet']);
 });
