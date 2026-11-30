@@ -2102,6 +2102,60 @@ const SCENARIOS = [
     },
   },
   {
+    name: 'slash-menu-details',
+    prompt: 'E2E the / menu descriptions and aliases',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      // The process answers the chat's initialize (SA-142) before the turn's init, so the list has the details.
+      await send(frame, 'Hello before the slash menu details.');
+      await waitEvent(ctx.s, ctx.id, 'initialize', () => true, 20_000);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 20_000);
+      const since = eventMark(ctx);
+      const f = await transcript(ctx);
+      const row = (name) =>
+        f.$$eval(
+          '#slash-menu .slash-item',
+          (els, name) => {
+            const el = els.find((e) => e.querySelector('.slash-name')?.textContent === name);
+            const t = (sel) => el?.querySelector(sel)?.textContent ?? null;
+            return el ? { note: t('.slash-note'), hint: t('.slash-hint'), alias: t('.slash-alias'), kind: t('.slash-kind'), title: el.getAttribute('title') } : null;
+          },
+          name,
+        );
+      await f.click('#composer-input');
+      // Each row shows Claude Code's description and argument hint; the tooltip names the aliases.
+      await ctx.page.keyboard.type('/e2e-c');
+      await waitFor('the row to show its description', async () => (await row('/e2e-command'))?.note === 'Synthetic command that greets someone. (project)', 5_000);
+      const cmd = await row('/e2e-command');
+      assert(cmd.hint === '<name>', `the argument hint is ${JSON.stringify(cmd.hint)}`);
+      assert(cmd.kind === 'command' && cmd.alias === null, `the row: ${JSON.stringify(cmd)}`);
+      assert(/Also: \/greet/.test(cmd.title || ''), `the tooltip does not name the alias: ${JSON.stringify(cmd.title)}`);
+      // A row with an empty hint shows none; a terminal command keeps its note in the tooltip beside the description.
+      await f.fill('#composer-input', '');
+      await ctx.page.keyboard.type('/co');
+      await waitFor('the menu to open for /co', async () => !!(await row('/color')), 5_000);
+      const color = await row('/color');
+      assert(color.note === 'Set the prompt bar color for this session' && /terminal command/.test(color.title || ''), `the terminal row: ${JSON.stringify(color)}`);
+      assert((await row('/context')).hint === null, 'an empty argument hint is shown');
+      // Typing an alias finds its command, and says which alias matched.
+      await f.fill('#composer-input', '');
+      await ctx.page.keyboard.type('/gre');
+      await waitFor('the alias to find its command', async () => JSON.stringify((await slashRows(ctx)).map((r) => r.name)) === JSON.stringify(['/e2e-command']), 5_000);
+      assert((await row('/e2e-command')).alias === '/greet', 'the row does not show the alias it was found by');
+      // Enter or Tab on a part-typed alias puts the command's own name in the box, with nothing sent.
+      await ctx.page.keyboard.press('Tab');
+      await waitFor('Tab to pick', async () => (await composerText(ctx)) === '/e2e-command ', 3_000);
+      assert(!events(ctx.s, ctx.id).some((e) => e.i >= since && e.event === 'turn-start'), 'picking from the menu sent something');
+      // An alias typed out in full goes with one Enter, as typed.
+      await f.fill('#composer-input', '/greet');
+      await waitFor('the menu to open for /greet', () => slashOpen(ctx), 3_000);
+      await f.press('#composer-input', 'Enter');
+      await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.i >= since && e.text === '/greet', 15_000);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.i >= since && e.how === 'completed', 20_000);
+    },
+  },
+  {
     name: 'new-session-chat-sidebar',
     prompt: 'E2E new session in a chat tab from the sidebar',
     async run(ctx) {

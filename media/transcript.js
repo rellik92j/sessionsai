@@ -877,22 +877,42 @@
       return m && input.selectionStart === v.length && input.selectionEnd === v.length ? m[1].toLowerCase() : null;
     }
 
+    /** The command's aliases (other names Claude Code takes for it), lower case. */
+    const slashAliases = (c) => (Array.isArray(c.aliases) ? c.aliases.map((a) => String(a).toLowerCase()) : []);
+
+    /** The alias of `c` the word finds it by, when its name does not: typed out in full, else the first it starts. */
+    function slashAliasHit(c, q) {
+      if (!q || c.name.toLowerCase().startsWith(q)) return null;
+      const all = slashAliases(c);
+      const i = all.indexOf(q) >= 0 ? all.indexOf(q) : all.findIndex((a) => a.startsWith(q));
+      return i >= 0 ? c.aliases[i] : null;
+    }
+
+    /** The word is the command's name or one of its aliases, typed out in full: Enter sends it as typed. */
+    const slashTypedInFull = (c, q) => !!c && (c.name.toLowerCase() === q || slashAliases(c).includes(q));
+
     /**
-     * The name typed out in full first, then names that start with the word, then names that contain it, each in the
-     * order given. The full name leads so that Enter sends it even when a longer name with the same start is listed
-     * ahead of it (a project skill `context-loader` before the built-in `context`).
+     * The name typed out in full first, then an alias typed out in full, then names that start with the word, then
+     * aliases that do, then names that contain it, each in the order given. The full name leads so that Enter sends it
+     * even when a longer name with the same start is listed ahead of it (a project skill `context-loader` before the
+     * built-in `context`).
      */
     function slashMatches(q) {
       const exact = [];
+      const exactAlias = [];
       const starts = [];
+      const aliasStarts = [];
       const within = [];
       for (const c of slashCommands) {
         const n = c.name.toLowerCase();
+        const aliases = slashAliases(c);
         if (n === q) exact.push(c);
+        else if (q && aliases.includes(q)) exactAlias.push(c);
         else if (n.startsWith(q)) starts.push(c);
+        else if (q && aliases.some((a) => a.startsWith(q))) aliasStarts.push(c);
         else if (n.includes(q)) within.push(c);
       }
-      return [...exact, ...starts, ...within];
+      return [...exact, ...exactAlias, ...starts, ...aliasStarts, ...within];
     }
 
     function closeSlash() {
@@ -923,9 +943,20 @@
       slashBox.innerHTML = slashRows
         .map((c, i) => {
           const kind = c.terminal ? 'terminal' : SLASH_KIND[c.kind] || '';
+          // The row shows Claude Code's description when there is one (else Chat here's note), and the tooltip all of
+          // it: the description in full, the note, and the other names.
+          const text = c.description || c.note || '';
+          const alias = slashAliasHit(c, q);
+          const others = Array.isArray(c.aliases) && c.aliases.length ? `Also: ${c.aliases.map((a) => `/${a}`).join(', ')}` : '';
+          const title = [c.description, c.note, others].filter(Boolean).join('\n');
           return (
-            `<div role="option" id="slash-opt-${i}" class="slash-item${i === slashActive ? ' active' : ''}${c.terminal ? ' terminal' : ''}" aria-selected="${i === slashActive}" data-slash="${i}"${c.note ? ` title="${esc(c.note)}"` : ''}>` +
-            `<span class="slash-name">/${esc(c.name)}</span>${c.note ? `<span class="slash-note">${esc(c.note)}</span>` : ''}${kind ? `<span class="slash-kind">${esc(kind)}</span>` : ''}</div>`
+            `<div role="option" id="slash-opt-${i}" class="slash-item${i === slashActive ? ' active' : ''}${c.terminal ? ' terminal' : ''}" aria-selected="${i === slashActive}" data-slash="${i}"${title ? ` title="${esc(title)}"` : ''}>` +
+            `<span class="slash-name">/${esc(c.name)}</span>` +
+            (alias ? `<span class="slash-alias">/${esc(alias)}</span>` : '') +
+            (c.argumentHint ? `<span class="slash-hint">${esc(c.argumentHint)}</span>` : '') +
+            (text ? `<span class="slash-note">${esc(text)}</span>` : '') +
+            (kind ? `<span class="slash-kind">${esc(kind)}</span>` : '') +
+            `</div>`
           );
         })
         .join('');
@@ -958,8 +989,9 @@
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         slashActive = (slashActive + (e.key === 'ArrowDown' ? 1 : -1) + slashRows.length) % slashRows.length;
         renderSlash();
-      } else if (e.key === 'Enter' && !e.shiftKey && slashRows[slashActive]?.name.toLowerCase() === slashQuery) {
-        // The command is typed out in full and picked: Enter sends it, as it would with no list.
+      } else if (e.key === 'Enter' && !e.shiftKey && slashTypedInFull(slashRows[slashActive], slashQuery)) {
+        // The command (or one of its aliases) is typed out in full and picked: Enter sends it as typed, as it would
+        // with no list.
         closeSlash();
         return false;
       } else if ((e.key === 'Enter' && !e.shiftKey) || (e.key === 'Tab' && !e.shiftKey)) {

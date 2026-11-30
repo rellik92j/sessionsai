@@ -1151,7 +1151,48 @@ the reply.
    and `/remote-control`, `/clear`, `/reset` and `/new`), then Claude Code's names in its order, each tagged skill or
    command, and those in `terminal_slash_commands` tagged terminal ("may not work here"). Picking one puts `/name ` in
    the box and sends nothing. A command typed out in full still goes with one Enter.
-4. **Not used:** `initialize`. It would add descriptions and work before the first turn, but the chat sends no
-   handshake today, and the stored list already covers the first message of a later chat. With nothing stored yet, the
-   menu has Chat here's own commands until the first turn's `init` comes. Copilot CLI tabs have no menu: Copilot
-   reports no list, and Chat here handles no command there.
+4. **Before SA-142, not used:** `initialize`. With nothing stored yet, the menu has Chat here's own commands until
+   the first turn's `init` comes. Copilot CLI tabs have no menu: Copilot reports no list, and Chat here handles no
+   command there.
+
+### The `initialize` reply, probed again (SA-142)
+
+Tested on 2026-11-29 against the same `2.1.332`, the native `claude.exe` on Windows 11, `haiku`,
+`--setting-sources project`, with the chat's own flags (`-p`, stream-json both ways, `--verbose`,
+`--replay-user-messages`, `--permission-prompt-tool stdio`, `--permission-mode default`), in a throwaway folder with the
+same project skill and command as above. Four throwaway runs of one turn each; the driver, the folder and its
+sessions' logs were deleted afterwards.
+
+- **The request** is `{"type":"control_request","request_id":"…","request":{"subtype":"initialize"}}`, with nothing
+  else in `request`. The SDK's own fields (hooks, MCP servers, a system prompt) are all optional.
+- **Its reply** is `control_response` / `success` with a `response` of these keys: `commands`, `agents`,
+  `output_style`, `available_output_styles`, `user_output_styles_dir`, `models`, `account`, `pid`,
+  `claude_code_version`, `current_permission_mode`, `remote_control_available` and a dozen more flags,
+  `session_state`, `capabilities`.
+- **Each entry of `commands`** has `name`, `description` (always a string; a project one ends in ` (project)`; the
+  longest built-in ran to 1,436 characters) and `argumentHint` (a string, `""` when it takes nothing). Some have
+  `aliases` (`clear`: `["reset","new"]`, `code-review`: `["review"]`, `usage`: `["cost","stats"]`, `config`:
+  `["settings"]`) and `builtin: true`; a folder's own skills and commands have neither.
+- **The same names as `init`**, in the same order: 57 here, none in one and not the other.
+- **Timing.** Written ahead of the first user line, it was answered about 0.5 s after the start, before the turn's
+  `init` (0.7 s), and the turn's `result` came at 1.7 s, against 1.6 s in a run that sent it only after the `init`.
+  Written after the turn's `init` came, it was answered at once, mid-turn. Sent twice, both were answered, the second with the same
+  list: no "already initialized" error.
+- **Nothing else changes.** After it, a tool call still came as a `can_use_tool` request on stdout (section 6), and
+  the deny the driver sent ended it as before.
+
+What the chat does with it (`askCommandDetails` and `initializeReply` in `src/claudeChat.ts`, `detailsFromInitialize`
+and `withDetails` in `src/slashCommands.ts`):
+
+1. Only a chat that shows the menu (it has `onCommands`) sends `initialize`, once per process, as the process starts,
+   with the message right behind it. Nothing waits for the reply.
+2. The reply's details (the description on one line, cut to 300 characters; the argument hint; the aliases that are
+   plain names) go with every `init` list that process reports. A reply after the `init` sends that list again.
+3. A refusal (`subtype: "error"`), a reply without a `commands` array, or no reply at all (an older CLI) leaves the
+   lists names only, as before. A process that writes only that reply and dies still gives the message back to the
+   box: the reply does not count as having heard from it.
+4. The details are stored with the list per folder. A list stored before SA-142 has none and loads as names only.
+5. The menu row shows the description (else Chat here's own note) and the argument hint; the tooltip has the full
+   description, the terminal note and the aliases. Typing an alias finds its command, after the names typed out in
+   full and before the names that start with the word, and the row shows which alias matched. An alias typed out in
+   full goes with one Enter, as typed.
