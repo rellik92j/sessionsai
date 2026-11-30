@@ -1425,7 +1425,7 @@
     if (on) {
       el.dataset.cmd = 'keepWarmMenu';
       const tile = el.classList.contains('stat');
-      el.title = tile ? `${el.dataset.baseTitle} Click to keep it warm, or to stop.` : `${el.dataset.baseTitle}: click to keep it warm, or to stop`;
+      el.title = `${el.dataset.baseTitle}${tile ? '' : '.'} Click to keep it warm, or to stop.`;
       if (tile) {
         el.setAttribute('role', 'button');
         el.tabIndex = 0;
@@ -1457,6 +1457,24 @@
     const kept = !!kw?.active && warm;
     const status = kept ? kw.state : undefined;
     const lead = Number(el.dataset.keepWarm) || 0;
+    if (cacheShort) {
+      cacheShort.classList.toggle('warm', warm);
+      cacheShort.classList.toggle('kept', kept);
+      const text =
+        status === 'waiting'
+          ? 'cache waiting on another window'
+          : status === 'watching'
+            ? 'cache refresh failed, watching'
+            : kept
+              ? `kept warm · ${duration(left)} left`
+              : warm
+                ? `cache ${duration(left)} left`
+                : 'cache expired';
+      cacheShort.querySelector('[data-cache-short]').textContent = text;
+      // The title holds the whole text, which a narrow top bar cuts short; offerKeepWarm adds the click to it.
+      cacheShort.dataset.baseTitle = text[0].toUpperCase() + text.slice(1);
+      if (!cacheShort.hasAttribute('data-keep-warm')) cacheShort.title = cacheShort.dataset.baseTitle;
+    }
     for (const t of [cacheTile, cacheShort]) if (t) offerKeepWarm(t, !!kw?.active || left > lead);
     if (cacheTile) {
       cacheTile.classList.toggle('warm', warm);
@@ -1487,20 +1505,6 @@
         note.textContent = kw?.note ? kw.note.text : '';
         note.className = `keep-warm-note${kw?.note ? ` ${kw.note.tone}` : ''}`;
       }
-    }
-    if (cacheShort) {
-      cacheShort.classList.toggle('warm', warm);
-      cacheShort.classList.toggle('kept', kept);
-      cacheShort.querySelector('[data-cache-short]').textContent =
-        status === 'waiting'
-          ? 'cache waiting on another window'
-          : status === 'watching'
-            ? 'cache refresh failed, watching'
-            : kept
-              ? `kept warm · ${duration(left)} left`
-              : warm
-                ? `cache ${duration(left)} left`
-                : 'cache expired';
     }
   }
   updateCache();
@@ -1666,6 +1670,47 @@
       if (e.target instanceof Element && e.target.closest('[data-cmd]')) return;
       window.scrollTo({ top: 0, behavior: 'smooth' });
     });
+  }
+
+  // When the bar's figures don't all fit beside the Tool calls switch (a narrow editor, Session details open), the last
+  // ones are cut short with an ellipsis, each in turn, rather than the bar cutting the last one off mid-character. Each
+  // keeps its icon and a character or two; their titles hold the whole values. Should even that not fit, the last
+  // figures are left out altogether.
+  const stripStats = document.querySelector('.strip-stats');
+  if (stripStats) {
+    const fitStrip = () => {
+      const figures = [...stripStats.children];
+      for (const f of figures) {
+        f.style.maxWidth = '';
+        f.style.display = '';
+      }
+      const shown = figures.filter((f) => f.getClientRects().length);
+      if (!shown.length) return;
+      // Sizes are drawn with the page's zoom in them, and a max-width is set without it: this converts.
+      const scale = stripStats.getBoundingClientRect().width / parseFloat(getComputedStyle(stripStats).width) || 1;
+      const overBy = () => (shown[shown.length - 1].getBoundingClientRect().right - stripStats.getBoundingClientRect().right) / scale;
+      let over = overBy();
+      for (let i = shown.length - 1; i >= 0 && over > 0; i--) {
+        const f = shown[i];
+        const text = f.lastElementChild;
+        if (!text || text === f.firstElementChild) continue;
+        const width = f.getBoundingClientRect().width / scale;
+        // What it keeps: the icon, the gap and about two characters.
+        const least = width - text.getBoundingClientRect().width / scale + 2 * parseFloat(getComputedStyle(f).fontSize);
+        const to = Math.max(least, Math.floor(width - over));
+        if (to >= width) continue;
+        f.style.maxWidth = `${to}px`;
+        over -= width - to;
+      }
+      // Half a pixel spare for rounding, since this hides a whole figure.
+      while (shown.length > 1 && overBy() > 0.5) shown.pop().style.display = 'none';
+    };
+    new ResizeObserver(fitStrip).observe(stripStats);
+    // A live update redraws the figures, and the cache timer's text changes as it counts down.
+    new MutationObserver(fitStrip).observe(stripStats, { childList: true, subtree: true, characterData: true });
+    afterZoom.push(fitStrip);
+    document.fonts?.ready.then(fitStrip);
+    fitStrip();
   }
 
   // ---------- search highlights (when opened from a search) ----------

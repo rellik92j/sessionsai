@@ -113,8 +113,11 @@ body.scrolled .topbar-title { opacity: 1; transform: none; }
   overflow: hidden;
   cursor: pointer;
 }
-.strip-stats > span { display: inline-flex; align-items: center; gap: 5px; font-variant-numeric: tabular-nums; }
-.strip-stats .codicon { font-size: 13px; }
+.strip-stats > span { display: inline-flex; align-items: center; gap: 5px; flex: none; min-width: 0; font-variant-numeric: tabular-nums; }
+.strip-stats .codicon { font-size: 13px; flex: none; }
+/* A figure the bar has no room for is cut short with an ellipsis, last figure first (fitStrip in transcript.js); its
+   title holds the whole value. */
+.strip-stats > span > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .strip-stats .warn { color: var(--vscode-charts-yellow, #cca700); }
 .strip-stats .cache.warm { color: var(--green); }
 .strip-stats:hover { color: var(--vscode-foreground); }

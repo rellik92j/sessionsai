@@ -31,6 +31,8 @@ While a Claude Code transcript is open and in view, the figures refresh by thems
 
 When you scroll down into the conversation, a one-line version of the stats stays in the bar at the top, with the 5-hour figure and the switch for showing tool calls. Click it to go back to the top.
 
+In a narrow editor, for example with Session details open, the figures that don't fit are shortened with an ellipsis, starting from the last one (the tokens). Hover a figure to see its full value. In a very narrow editor, the last figures are left out, and the switch for showing tool calls always stays in the bar.
+
 ### Keep the header in view
 
 To keep the full header in view instead, click the pin button in the top bar, next to the Session details button. The title, chips, stats tiles and Plan usage then stay under the top bar while the conversation scrolls beneath them, and a prompt you jump to from Session details lands just below them. Click the pin again to let the header scroll away. Pinning applies to every transcript tab and is remembered for next time (`claudeSessions.pinTranscriptHeader`).
