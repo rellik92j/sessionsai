@@ -53,6 +53,30 @@ here tab whenever the log was read in that gap.
 {"type":"user","message":{"role":"user","content":"Say ok."},"session_id":"<session-id>","parent_tool_use_id":null,"uuid":"<uuid>","timestamp":"…","isReplay":true}
 ```
 
+**A line written during a tool call does reach Claude mid-turn (SA-135).** Probed again on 2026-11-29 with Claude
+Code `2.1.332` (the version above, still the installed one), `haiku`, a new throwaway session per run, and
+`--replay-user-messages`. Whether a second line joins the running turn depends on what the turn is doing when it
+arrives. The earlier probe only covered a reply with no tool call in it.
+
+- **While a tool call runs, the line joins the turn.** The first prompt ran `sleep 15` through Bash, and the second
+  line was written 3 s into the sleep. When the tool result came back, the CLI added the line to the turn's next API
+  call, and one reply answered both prompts. There was a single `result` (`result_index` 0, `num_turns` 2,
+  `queued_turn_count` 0). The line's `isReplay` echo came straight after the `tool_result` event, not when the line
+  was written. The log records it as it does a prompt typed mid-turn in the terminal: a `queue-operation` `enqueue`
+  when it is written, then after the tool result an `attachment` of type `queued_command` (`prompt`, `commandMode:
+  "prompt"`, `source_uuid` = the echo's `uuid`, `delivery_id`, `rowSource: "local"`, the enqueue `timestamp`, and no
+  `origin`), then a `queue-operation` `remove`. No `user` record is written for it. `parseQueuedPrompt` in
+  `src/sessionParser.ts` already reads that attachment as a prompt.
+- **While the reply is only text, the line is a turn of its own.** Written while the first reply streamed, it ran
+  after that turn's `result`, with its own `system`/`init` and its own `result` (`result_index` 1). This is the case
+  the earlier probe saw.
+- **An interrupt does not give the line back.** With a line written during the tool call, the interrupt's reply said
+  `still_queued: []`. The turn ended as interrupted, and the queued line then ran as the next turn anyway.
+
+So a line written mid-turn reaches Claude at the next tool-result boundary inside the turn if there is one, and
+after the `result` otherwise. Writing a queued message early would get it to Claude sooner during tool work. Once it
+is written, neither the chat nor an interrupt can take it back.
+
 ## 2. The stdout events
 
 Every stdout line is one JSON object with a `type`. Every type below except `control_response` carries
