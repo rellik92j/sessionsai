@@ -2,7 +2,7 @@
 
 The sidebar also lists your [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli) sessions and your VS Code Chat (GitHub Copilot Chat) conversations, next to your Claude Code sessions. Each card has a badge naming its tool. You can [search](sidebar-and-search.md#search) all of them and read any of them as a [transcript](transcripts.md).
 
-![Session cards with cost, context and prompt cache badges, under the source chips](../images/cards.png)
+![A GitHub Copilot CLI session read as a transcript, with Claude Code, Copilot CLI and VS Code Chat sessions in the sidebar](../images/copilot.png)
 
 ## Source chips
 

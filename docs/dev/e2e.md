@@ -223,6 +223,11 @@ carry it, but writes nothing until the first message. That message creates
 before the turn's `init` names the id, as Claude Code does, and the turn then plays as above. A scenario finds the id in
 the `session` of the first `start` event after its own mark.
 
+Two environment variables change what it shows, and only the screenshot script ([screenshots.md](screenshots.md)) sets
+them: `SESSIONSAI_E2E_MODEL` replaces `claude-stand-in` as the model when no `--model` is given, and
+`SESSIONSAI_E2E_PERMISSION_INPUT` (a JSON object with `command` and `description`) replaces the Bash call the
+`permission` script asks about. The scenarios set neither, so they see the stand-in as described here.
+
 A session whose log contains `no auto mode` (put it in the scenario's `prompt`) plays a Claude Code that does not
 offer Auto: started with `--permission-mode auto`, it runs in `default`, its `init` reports `default`, and it records
 `mode-refused`.

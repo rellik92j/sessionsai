@@ -1,6 +1,6 @@
 # Continuing sessions
 
-![Continue in New Session with Tool or Model: choosing Claude Code, GitHub Copilot CLI or VS Code Chat for the new session](../images/continue.png)
+![Continue in New Session with Tool or Model: choosing Claude Code CLI, Claude Code Chat, GitHub Copilot CLI or VS Code Chat for the new session](../images/continue.png)
 
 You'll find these actions on each card in the sidebar (hover it, or right-click it) and at the top of each transcript. This page describes how they work for Claude Code sessions; [Copilot CLI and VS Code Chat sessions](copilot-and-vscode-chat.md#resume-and-continue) work much the same way.
 
@@ -67,7 +67,7 @@ All three are in a card's right-click menu and in the ⌄ next to **Continue in 
 
 ## Reply from the transcript
 
-![The message box at the bottom of a transcript, with its menu open: send to this session or a new one, in Claude Code, Copilot CLI or VS Code Chat](../images/reply.png)
+![The message box at the bottom of a transcript, with its menu open: send to this session or a new one, in Chat here, the Claude Code CLI or chat, Copilot CLI or VS Code Chat](../images/reply.png)
 
 At the bottom of every transcript there's a message box. Type what you want next and press Enter (Shift+Enter adds a line). The line under the box always says what will happen.
 

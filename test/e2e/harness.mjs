@@ -256,13 +256,17 @@ export async function vscodeExecutable() {
   return withCacheLock(cachePath, () => downloadAndUnzipVSCode({ cachePath, version: process.env.E2E_VSCODE_VERSION || 'stable' }));
 }
 
-/** Starts the isolated VS Code on the sandbox's work folder and waits for the workbench. */
-export async function launch(s) {
+/**
+ * Starts the isolated VS Code on the sandbox's work folder and waits for the workbench. `args` adds command-line
+ * switches; the screenshot script (docs/dev/screenshots.md) passes `--force-device-scale-factor`, the scenarios none.
+ */
+export async function launch(s, { args = [] } = {}) {
   const { _electron } = await import('playwright-core');
   const exe = await vscodeExecutable();
   const app = await _electron.launch({
     executablePath: exe,
     args: [
+      ...args,
       s.work,
       `--extensionDevelopmentPath=${ROOT}`,
       `--extensionDevelopmentPath=${CLAUDE_CODE_STUB}`,

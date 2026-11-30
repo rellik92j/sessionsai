@@ -8,6 +8,7 @@ This page is for working on SessionsAI itself. To use it, see the [README](READM
 npm install
 npm test          # compile, bundle and run unit tests (plus a smoke test against your real ~/.claude/projects)
 npm run test:e2e  # drive the chat in a real VS Code window (local only; see docs/dev/e2e.md)
+npm run screenshots  # retake the README and guide screenshots over sample sessions (see docs/dev/screenshots.md)
 npm run package   # build releases/sessionsai-<version>.vsix
 ```
 
@@ -81,12 +82,14 @@ See [`docs/dev/e2e.md`](docs/dev/e2e.md) for how it stays isolated, the stand-in
 - [`copilot-chat.md`](docs/dev/copilot-chat.md): Copilot CLI's JSON output, stdin prompts and tool allowances.
 - [`keep-alive.md`](docs/dev/keep-alive.md): keeping a session's prompt cache warm.
 - [`e2e.md`](docs/dev/e2e.md): the end-to-end tests.
+- [`screenshots.md`](docs/dev/screenshots.md): retaking the screenshots in `docs/images/`.
 - [`release.md`](docs/dev/release.md): publishing a release to the Marketplace.
 
 `scripts/` holds developer scripts, not part of the extension: they are not bundled or packaged.
 
 - `check-package.mjs` checks what the `.vsix` would contain (see below).
 - `sync-prices.mjs` refreshes `src/prices.json`.
+- `screenshots.mjs` retakes the screenshots in `docs/images/` over the sample sessions `screenshots/sample-sessions.mjs` writes (see [`screenshots.md`](docs/dev/screenshots.md)).
 - `trial-claude-stream.mjs` and `trial-keep-warm.mjs` are the trial drivers behind `claude-stream-json.md` and `keep-alive.md`. They call the real `claude` CLI.
 - `prepare-keep-warm-check.mjs`, `keep-session-warm.mjs` and `show-session-cache.mjs` are for the manual cache checks in `keep-alive.md`. `keep-session-warm.mjs` calls the real `claude` CLI.
 

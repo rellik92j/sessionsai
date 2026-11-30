@@ -12,7 +12,7 @@ The [user guide](docs/guide/README.md) covers every feature in detail.
 
 ### Browse and search every session
 
-![Searching sessions, with the matching passage shown under each card](docs/images/search.png)
+![Searching sessions for "rate limit": the matching passage under each card, and the first result open at its match](docs/images/search.png)
 
 The sidebar shows a card for each session: its title, your latest prompt, when it happened, its git branch, what it cost and how many prompts it has. Group cards by project or by date, or show only the folders open in this window. Press `/` to search the whole conversation, not just the titles, with filters such as `"exact phrase"`, `-word`, `file:auth.ts` or `has:pr`. Right-click a file in the Explorer and choose **Search Sessions for This File** to find the sessions that worked on it.
 
@@ -20,7 +20,7 @@ The sidebar shows a card for each session: its title, your latest prompt, when i
 
 ### Read a session as a chat
 
-![A transcript with an expanded edit diff, a table and a code block](docs/images/transcript.png)
+![A transcript with an edit expanded to its diff, and Claude's reply below it with a table](docs/images/transcript.png)
 
 Click a session to open its transcript: your prompts on the right, Claude's replies on the left, with markdown, tables and code you can copy. Tool calls are compact rows you can expand, file edits show as diffs, and subagents open as runs of their own. The **Session details** panel lists the files changed, commits, pull requests, skills and every prompt. An open transcript keeps up as the session goes on.
 
@@ -28,7 +28,7 @@ Click a session to open its transcript: your prompts on the right, Claude's repl
 
 ### See what a session used and cost
 
-![Usage stats above a transcript: context, prompt cache, cost and tokens, with the cost breakdown expanded](docs/images/stats.png)
+![Usage stats above a transcript: context, prompt cache, cost and tokens, the cost breakdown expanded, and Plan usage with the 5-hour and weekly limits](docs/images/stats.png)
 
 The top of each transcript shows what Claude Code's status line shows while a session runs: how full the context is, whether the prompt cache is still warm, the cost at Claude API prices and the tokens used. **Plan usage** shows your 5-hour and weekly limits. If you'll come back to a session later, **Keep warm** stops its prompt cache from expiring meanwhile, so resuming stays cheap.
 
@@ -36,7 +36,7 @@ The top of each transcript shows what Claude Code's status line shows while a se
 
 ### See all your sessions at a glance
 
-![The overview: totals, cost per day split by model, projects, models and recent sessions](docs/images/overview-page.png)
+![The Overview for the last 30 days: totals, cost per day split by model, and the projects and models by cost](docs/images/overview-page.png)
 
 Click the dashboard button at the top of the sidebar to open the Overview. For a week, a month or all time it shows your total cost, sessions and prompts, a chart of cost per day split by model or project, and your most recent or most expensive sessions.
 
@@ -44,7 +44,7 @@ Click the dashboard button at the top of the sidebar to open the Overview. For a
 
 ### Pick up where you left off
 
-![Continue in New Session with Tool or Model: choosing Claude Code, GitHub Copilot CLI or VS Code Chat for the new session](docs/images/continue.png)
+![Continue in New Session with Tool or Model: choosing Claude Code CLI, Claude Code Chat, GitHub Copilot CLI or VS Code Chat for the new session](docs/images/continue.png)
 
 **Resume** (▶) opens the session in a terminal beside your editor. **Continue in New Session** (⮕) starts a fresh one with a handoff of where the old one stopped, for when a session has grown too long. You can continue in another tool, model or agent, too. Or type in the message box at the bottom of a transcript, and your message goes to that session, or to a new one when that is cheaper.
 
@@ -52,7 +52,7 @@ Click the dashboard button at the top of the sidebar to open the Overview. For a
 
 ### Chat in the transcript tab
 
-![The message box at the bottom of a transcript, with its menu open](docs/images/reply.png)
+![Chat here in a transcript tab: Claude asks to run a command, and the card offers Allow, Deny and Deny with note](docs/images/chat-here.png)
 
 With **Chat here**, you talk to a Claude Code session in its transcript tab, with no terminal. The reply streams in, and you can queue messages, stop a turn, paste images and switch the model. Permission requests, plans and Claude's questions come as cards you answer in the tab. A notification tells you when a reply is done. **New Session, Chat Here** starts a brand-new session the same way.
 
@@ -60,7 +60,7 @@ With **Chat here**, you talk to a Claude Code session in its transcript tab, wit
 
 ### GitHub Copilot CLI and VS Code Chat sessions too
 
-![Session cards with cost, context and prompt cache badges, under the source chips](docs/images/cards.png)
+![A GitHub Copilot CLI session read as a transcript, with Claude Code, Copilot CLI and VS Code Chat sessions in the sidebar](docs/images/copilot.png)
 
 Your GitHub Copilot CLI sessions and VS Code Chat conversations are listed next to your Claude Code sessions, with a badge naming the tool. One search covers them all, and the source chips under the search box show one tool at a time. You can read, resume and continue them as well, and chat with a Copilot CLI session in its tab.
 

@@ -6,7 +6,7 @@ The usage and cost figures are for Claude Code sessions only. Copilot logs recor
 
 ## What a session used and cost
 
-![Usage stats above a transcript: context, prompt cache, cost and tokens, with the cost breakdown expanded](../images/stats.png)
+![Usage stats above a transcript: context, prompt cache, cost and tokens, the cost breakdown expanded, and Plan usage with the 5-hour and weekly limits](../images/stats.png)
 
 The top of each transcript shows the numbers Claude Code's status line shows while a session runs, so you can check them for any session, long after it ended:
 
@@ -54,6 +54,8 @@ If you'll come back to a Claude Code session later, you can keep its prompt cach
 
 ### Start it
 
+![The Keep Prompt Cache Warm menu over a transcript: each duration with the refreshes it takes and what they cost, and what a cold resume would cost](../images/keep-warm.png)
+
 Click the **Prompt cache** tile, or the cache countdown in the bar at the top, while the cache is still warm, and pick **Keep warm for 30 min**, **1 hour**, **4 hours** or **until I stop**. Each choice shows about how many refreshes it takes and what they cost, next to what a cold resume would cost. You can also find **Keep prompt cache warm…** at the end of the ⌄ menu next to **Continue in new session**.
 
 The menu opens with your usual duration already selected, so pressing Enter starts it. That's 1 hour unless you change `claudeSessions.keepWarm.defaultDuration`.
@@ -90,7 +92,7 @@ It's offered only for Claude Code sessions whose cache is still warm: a refresh 
 
 ## The Overview
 
-![The overview: totals, cost per day split by model, projects, models and recent sessions](../images/overview-page.png)
+![The Overview for the last 30 days: totals, cost per day split by model, and the projects and models by cost](../images/overview-page.png)
 
 Click the dashboard button at the top of the sidebar, or run **SessionsAI: Open Overview**, to open a summary in an editor tab. For the current week (from Monday) or month, the last 7, 30 or 90 days, or all time, it shows:
 

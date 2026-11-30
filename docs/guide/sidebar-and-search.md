@@ -2,7 +2,7 @@
 
 Click the **SessionsAI** icon in the Activity Bar to open the sidebar. It lists every session on your machine, across every project, and refreshes on its own as sessions change. Everything follows your VS Code color theme.
 
-![Searching sessions, with the matching passage shown under each card](../images/search.png)
+![Searching sessions for "rate limit": the matching passage under each card, and the first result open at its match](../images/search.png)
 
 ## Session cards
 
