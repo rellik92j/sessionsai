@@ -289,7 +289,10 @@ session in the default project folder whose log has a particular shape; use `see
 `sidebar` area seeds two projects and a Copilot CLI session). Seeded sessions show beside every other area's, so the
 `sidebar` scenarios find theirs by id and ignore every other card, those that count them first set the source chips to
 Claude Code alone (see `claudeSessions.sources` above), and a scenario that changes shared state (grouping,
-filters, the search box, tabs) puts it back, so the next one starts clean.
+filters, the search box, tabs) puts it back, so the next one starts clean. What `seed(s)` writes is there for every
+area in a full run, but not in a run of one area or `--only`, so a file that changes another area's flow (an agent,
+which adds an agent step to New Session, Chat Here) is written by the scenarios that need it while they run, not seeded
+(see `withAgents` in the `resume` area).
 
 Scenario names stay unique across areas, since `--only` and the failure screenshots use them. Session ids are numbered
 over every area, so a scenario's session does not change with the areas chosen. An id written by an area's `seed`
@@ -415,8 +418,12 @@ not count it.
 | `sidebar-keep-warm-palette-and-status-bar` | Keep Session's Prompt Cache Warm… from the palette lists the warm Claude Code sessions (the scenario's and the seeded warm one, each with "cache …m left") but not a cold or a Copilot CLI one. It keeps both warm (30 min, until I stop), and the status bar reads "2 kept warm, $0.00". Clicking the status bar lists both, with "until … · $0.00 of $1.00 this run" and "until you stop · …", and Stop all ("2 kept warm, $0.00"). Picking one stops it. Stop Keeping Sessions Warm from the palette opens the same list, and Stop all ends the rest and removes the item. No claude process starts. |
 
 Area `resume`, `test/e2e/scenarios/resume.mjs`: resuming, continuing and starting sessions, on the harness's plain
-two-record sessions, one per scenario. `seed` adds a project agent (`e2e-reviewer`) and a user agent (`e2e-planner`) for
-the pickers' agent step, and a Claude Code session whose log file name has a `&` for `resume-shell-id-refused`. Each scenario reads the terminal stub's `argv` and `cwd` (or the Claude Code stub's
+two-record sessions, one per scenario. `seed` adds a Claude Code session whose log file name has a `&` for
+`resume-shell-id-refused`. The scenarios whose agent step lists agents (`continue-with-model-sidebar-menu`,
+`send-with-model-effort-and-agent`, `new-session-palette`) are wrapped in `withAgents`, which writes a project agent
+(`e2e-reviewer`) and a user agent (`e2e-planner`) as the scenario starts and removes them when it ends. They are not
+seeded for the whole run: with any agent on disk, New Session, Chat Here asks for one first, and the `chat` area's
+new-session scenarios do not expect that step. Each scenario reads the terminal stub's `argv` and `cwd` (or the Claude Code stub's
 `claude-code-open`) recorded since its own action. The pickers are the workbench's quick picks, clicked by their exact
 labels (`choose`, `typeIn`, `cancelStep` in the module). Resume Session and the Continue commands are hidden from the
 command palette (`when: false` in `package.json`), so the palette's entries here are New Claude Code Session… and
