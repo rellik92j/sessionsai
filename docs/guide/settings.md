@@ -1,0 +1,53 @@
+# Settings
+
+Every SessionsAI setting starts with `claudeSessions.`. Open them with **File > Preferences > Settings** and search for **SessionsAI**, or edit your `settings.json`.
+
+## The sidebar
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `claudeSessions.sources` | all three | Tools whose sessions a new window shows: `claude`, `copilot-cli`, `vscode-chat`. The source chips change this for the current window only. |
+| `claudeSessions.groupBy` | `project` | Group sessions by `project` or `date`. |
+| `claudeSessions.currentWorkspaceOnly` | `false` | Only show sessions from the open workspace folders. |
+| `claudeSessions.hideEmptySessions` | `true` | Hide sessions with no prompts or replies. |
+
+## Where the session logs are
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `claudeSessions.projectsDir` | `""` | Folder with Claude Code's session logs. Empty means `$CLAUDE_CONFIG_DIR/projects` or `~/.claude/projects`. |
+| `claudeSessions.copilotDir` | `""` | GitHub Copilot CLI's folder. Empty means `$COPILOT_HOME` or `~/.copilot`. |
+| `claudeSessions.vscodeUserDir` | `""` | VS Code's user data folder, for chats. Empty means the default folders of VS Code and VS Code Insiders. |
+
+## Resuming and continuing
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `claudeSessions.claudeCommand` | `claude` | Command used to launch Claude Code when resuming or continuing. Chat here needs the `claude` executable itself, not an npm `.cmd` shim. |
+| `claudeSessions.copilotCommand` | `copilot` | Command used to launch GitHub Copilot CLI, both when resuming or continuing in a terminal and for Chat here. |
+| `claudeSessions.terminalLocation` | `editor` | Open CLI terminals as an `editor` tab or in the bottom `panel`. |
+
+## Chat here
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `claudeSessions.chatPermissionMode` | `ask` | The permission mode Chat here starts a Claude Code chat in: `ask` (Ask me), `acceptEdits`, `plan`, `auto` or `deny` (Decline prompts). It applies to chats started after you change it; the picker still changes the mode of a running chat. |
+| `claudeSessions.chatNotifications` | `true` | Notify when a Chat here reply finishes or a permission, plan or question card is waiting, while its transcript tab isn't the active tab of a focused window. The notification's **Show** button brings the tab back. |
+
+## Keep warm
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `claudeSessions.keepWarm.spendCapUsd` | `1` | The most, in US dollars at Claude API prices, that one run of **Keep prompt cache warm** may spend on refreshes for a session. Each start counts from $0, and each window counts its own refreshes. |
+| `claudeSessions.keepWarm.defaultDuration` | `1h` | The duration that's already selected when the **Keep prompt cache warm** menu opens, so Enter starts it: `30m`, `1h`, `4h` or `untilStopped`. |
+
+## Transcripts
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `claudeSessions.showThinking` | `false` | Show Claude's thinking blocks in transcripts. |
+| `claudeSessions.transcriptLineWidth` | `full` | How wide transcript text gets: `full` (the whole column), `comfortable` (about 95 characters) or `narrow` (about 75). Code and tool output always use the full column. |
+| `claudeSessions.pinTranscriptHeader` | `false` | Keep a transcript's header (title, chips, stats and plan usage) in view while you scroll. The pin button in a transcript's top bar turns it on and off. |
+| `claudeSessions.transcriptZoom` | `100` | How big everything in a transcript tab is drawn, in percent, from 70 to 200. Ctrl+scroll in a transcript changes it. |
+| `claudeSessions.reuseTranscriptTab` | `true` | Reuse one preview tab for transcripts. When off, every transcript gets its own tab. |
+| `claudeSessions.closeTranscriptOnResume` | `true` | Close a transcript tab when you resume, continue or open its session from it. |

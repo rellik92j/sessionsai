@@ -1,0 +1,110 @@
+# The sidebar and search
+
+Click the **SessionsAI** icon in the Activity Bar to open the sidebar. It lists every session on your machine, across every project, and refreshes on its own as sessions change. Everything follows your VS Code color theme.
+
+![Searching sessions, with the matching passage shown under each card](../images/search.png)
+
+## Session cards
+
+Each session gets a card with:
+
+- its title and your latest prompt;
+- when it happened (hover for the full date and time);
+- the git branch;
+- the agent it ran as, for a session started with `claude --agent` (also shown in its transcript and on the Overview);
+- how many prompts it has (hover to see how many messages came from other Claude sessions);
+- badges for subagents and pull requests (click the pull request badge to open it);
+- what it cost, plus a couple of [usage badges](usage-and-cost.md#usage-on-the-sidebar-cards) when they're worth knowing about.
+
+A pulsing green dot marks sessions that were active in the last few minutes.
+
+A Claude Code session that is open in another Claude Code process right now, such as a terminal, gets a **Live in a terminal · idle** or **· working** tag. The wording follows where it runs. Its transcript then shows [a notice above the message box](transcripts.md#sessions-that-are-still-running) with what is still running in it.
+
+### Agent-team sessions
+
+Sessions from an agent team often all carry the agent's name (several called "Project Lead", say). When a session's name is its agent's name and it has received a message from another Claude session, its title adds what it was about, as **Project Lead — *topic***. The topic is Claude Code's own title for the session, or else its first prompt, or else the first message it received. A session with no prompt or title of its own, only a message from another session, is titled with the sender's name and that message.
+
+## Grouping and filters
+
+- **Projects** groups sessions by folder, and each project gets its own colored avatar. **Recent** groups them by date (Today, Yesterday, Previous 7 Days, and so on). Click a group's header to collapse it.
+- **Workspace** shows only the sessions started in the folders you have open in this window.
+- **Source chips** under the search box filter by tool (Claude Code, Copilot CLI, VS Code Chat). See [Copilot CLI and VS Code Chat](copilot-and-vscode-chat.md#source-chips).
+
+The sidebar's `…` menu has the same choices: **Group by Project**, **Group by Date**, **Show Only Current Workspace** and **Show All Projects**. They set `claudeSessions.groupBy` and `claudeSessions.currentWorkspaceOnly`, so the choice holds for new windows too.
+
+## Buttons at the top of the sidebar
+
+| Button | What it does |
+| --- | --- |
+| **+** | **New Claude Code Session…**: start a blank session in a terminal. See [Continuing sessions](continuing-sessions.md#start-a-new-session). |
+| Speech bubble | **New Session, Chat Here (Claude Code)**: start a blank session in a SessionsAI tab. See [Chat here](chat-here.md#start-a-new-session-here). |
+| Dashboard | **Open Overview**. See [the Overview](usage-and-cost.md#the-overview). |
+| Search | **Focus Session Search**: put the cursor in the search box. |
+| Refresh | **Refresh**: read the session logs again. |
+
+## Acting on a session
+
+Hover a card for quick actions: resume, continue in a new session, open in Claude Code chat, read the transcript, or copy the session ID.
+
+Right-click a card for everything:
+
+| Entry | What it does |
+| --- | --- |
+| **Resume Session** | Resume it in a terminal. See [Continuing sessions](continuing-sessions.md#resume). |
+| **Continue in New Session** | Start a fresh session with a handoff of where this one stopped. |
+| **Continue in New Session with Tool or Model…** | The same, in a tool, model, effort or agent you pick. |
+| **Open in Claude Code Chat** | Claude Code sessions, when the Claude Code extension is installed. |
+| **Open Transcript** | Read it in the shared preview tab. |
+| **Open Transcript in New Tab** | Read it in a tab of its own. |
+| **Open Pull Request** | Sessions that opened a pull request. |
+| **Keep Prompt Cache Warm…** / **Stop Keeping Warm** | Claude Code sessions whose cache is still warm. See [Keep warm](usage-and-cost.md#keep-the-prompt-cache-warm). |
+| **Rename Session…** | Claude Code sessions. See below. |
+| **Open Raw Log** | Open the session's log file in an editor. |
+| **Copy Session ID** | |
+| **Copy Resume Command** | Not for VS Code Chat sessions. See [Copy and reveal](continuing-sessions.md#copy-the-resume-command-or-the-log). |
+| **Copy Log Path** / **Reveal Log in File Explorer** | |
+
+Right-click a project's header for **Open Project Folder in New Window**.
+
+### Rename a session
+
+Rename a Claude Code session from its right-click menu or the pencil in its transcript. It's the same as `/rename` inside Claude Code, so the new name shows up there and in the Claude Code extension too.
+
+## Search
+
+Press `/` to search. The search covers the card details and the full conversation: your prompts, Claude's replies, messages from other Claude sessions, and the paths of files Claude's tools read or edited, but not tool output. When a session matches inside its conversation, its card shows the matching passage.
+
+Opening a transcript from a search highlights your search words and starts at the first match. See [Transcripts](transcripts.md#search-in-a-transcript).
+
+Click the **?** in the search box for a list of the filters below. Click one to add it to the search.
+
+| Type | To find |
+| --- | --- |
+| `auth bug` | sessions containing both words, anywhere, in any case |
+| `"race condition"` | the exact phrase |
+| `-flaky` or `-"some phrase"` | sessions that *don't* contain it |
+| `redis OR postgres` | sessions containing either word |
+| `source:copilot` or `-source:chat` | sessions from one tool, or all but one (`claude`, `copilot`, `chat`) |
+| `file:auth.ts` | Claude Code sessions that changed a file whose path contains `auth.ts` (`file:src/auth` works too) |
+| `skill:ship` | Claude Code sessions that loaded a skill whose name contains `ship` |
+| `has:commits`, `has:pr`, `has:edits` | Claude Code sessions that made a commit, opened a pull request or changed files; `-has:…` for the opposite |
+
+### Find the sessions that worked on a file
+
+Right-click a file in the Explorer, or right-click its editor tab, and choose **Search Sessions for This File**. The sidebar opens with the file name in the search box. **SessionsAI: Search Sessions for This File** in the Command Palette searches for the file in the active editor.
+
+### From the Command Palette
+
+**SessionsAI: Search Sessions…** opens the same search in a box at the top of the window, transcripts included, with the same filters. Enter opens the transcript of the session you pick, and the ▶ button on a row resumes it.
+
+## Keyboard
+
+| Key | Action |
+| --- | --- |
+| `/` | Focus search |
+| Enter (in the search box) | Open the first matching session |
+| Esc (in the search box) | Clear the search |
+| ↑ / ↓ | Move between sessions |
+| ← / → | Collapse or expand a group |
+| Enter | Open transcript |
+| Ctrl+Enter (Cmd+Enter on macOS) | Resume |

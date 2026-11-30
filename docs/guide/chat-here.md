@@ -1,0 +1,205 @@
+# Chat here
+
+![The message box at the bottom of a transcript, with its menu open](../images/reply.png)
+
+For a Claude Code session, the message box at the bottom of the transcript starts on **Chat here**: you talk to the session in its transcript tab, which stays open. Claude Code runs in the background (`claude -p --resume`, no terminal), your message shows at once, and the reply streams in below the transcript until the session log records it. Further messages go to the same Claude Code process.
+
+To send somewhere else instead (a terminal, another tool or a new session), use the ⌃ next to **Send**. See [Reply from the transcript](continuing-sessions.md#reply-from-the-transcript).
+
+A GitHub Copilot CLI session has Chat here too, with some differences. See [Chat with a Copilot CLI session](#chat-with-a-copilot-cli-session).
+
+## What it needs
+
+Chat here needs the `claude` executable itself: `claude.exe` on Windows, from the PATH or `~/.local/bin`, or `claudeSessions.claudeCommand` set to its path. An npm `.cmd` shim is not run.
+
+Two Claude Code processes on one session fork its log, so:
+
+- Chat here refuses while the session is open in one of SessionsAI's terminals, and asks first when something else wrote its log in the last few seconds.
+- **Resume** (or sending to the CLI, or **Open in Claude Code Chat**) asks to end the chat first. While Claude is still replying in the chat, it offers to **wait for the reply** (a notification shows the wait, which you can cancel; the session opens once the reply is in) or to **stop it now**.
+
+## Queued messages and Send now
+
+A message typed while Claude is working is queued and sent when the turn ends. Each queued message has two buttons next to its **queued** pill:
+
+- **Edit** takes it out of the queue and puts it back in the message box, with its images, so you can change it and send it again.
+- **Remove** drops it.
+
+Either way the running turn carries on and the other queued messages keep their places.
+
+Unlike Claude Code in the terminal, where a message typed mid-turn reaches Claude once the running tool calls finish, a queued message here waits for the whole turn to end, so you can still change it.
+
+If you'd rather Claude see it sooner, press **Send now** (the paper-plane button) on that message while Claude is working. It goes to Claude Code at once:
+
+- If a tool call is running, Claude reads the message when that tool finishes, inside the same turn, and one reply answers both.
+- If Claude is only writing text, the message runs as its own turn as soon as the reply ends, ahead of the other queued messages.
+
+A sent message shows **sent, reaches Claude after the running tool** and has no Edit or Remove any more, because Claude Code can't give it back. **Stop** doesn't bring it back either: the running turn stops and the sent message runs next. Once Claude has read it, the transcript shows it once, marked **sent mid-turn** when it joined the running turn. Send now is for Claude Code sessions only.
+
+## Stop and End chat
+
+**Stop** interrupts the running turn without ending the chat. **End chat** closes the Claude Code process, as closing the tab does.
+
+If Claude is still replying when you end the chat or close the tab, the reply is not cut off: it finishes and is saved to the session, and then the process exits. Messages still queued come back to the message box instead of being sent. Until then the tab shows the reply finishing, and **Stop** still interrupts it.
+
+A message you send meanwhile isn't lost or refused. It shows below the transcript with a **waits for the previous reply to finish** pill, the Send button reads **Queue**, and once the reply is saved and the old process has exited, the message starts a new chat. If that new chat can't start (the session is open in a terminal now, say), the message returns to the box. **Resume**, **Open in Claude Code Chat** or sending to the CLI also put waiting messages back in the box, so they don't take the session straight back.
+
+Closing the tab sends nothing. Closing the window gives a running reply a moment to finish, then interrupts it.
+
+## Permission modes and cards
+
+The bar above the box picks the permission mode: **Ask me** (the default), Accept edits, Plan, Auto, or **Decline prompts**. To start every chat in another mode, for example Auto, set `claudeSessions.chatPermissionMode`. If Claude Code does not take a mode (Auto where your Claude Code version or account does not offer it, say), the chat tells you and the picker shows the mode Claude Code runs in.
+
+Changing between Ask me and Decline prompts takes effect at once; changing to any other mode restarts Claude Code between turns.
+
+### Permission cards
+
+In every mode but Decline prompts, a tool call that needs approval shows a card in the tab naming the tool and what it would do (the command, or the file with a preview of its content or diff), with **Allow** and **Deny**.
+
+- **Allow** lets it run this once.
+- **Deny** declines it, and Claude carries on without it.
+- **Deny with note…** tells Claude why, or what to do instead: type in the box that opens and press Enter (or the box's **Deny**). Claude gets your note with the denial and can change course. Escape or **Cancel** closes the box without answering.
+
+When Claude asks for several at once, the cards are answered in order.
+
+### Allow for this session
+
+When Claude Code offers a standing permission for the request, the card also has **Allow for this session**. It lets the call run and grants what the card lists (for example every call of a tool, or access to a folder) for as long as this chat runs, so you aren't asked again. The grant ends when you close the tab, press **End chat** or change the permission mode, and nothing is written to your settings files.
+
+### Always allow in settings.local.json
+
+When Claude Code offers to remember a rule for the project (for a command such as `git tag`, say), the card also has **Always allow in settings.local.json** and shows the exact rule it would save, such as `Bash(git tag *)`. It lets the call run and has Claude Code save the rule to the project's `.claude/settings.local.json`, so neither this chat, later chats in that folder, nor Claude Code in the terminal asks for it again. To take it back, remove the rule from that file.
+
+The file is meant for you alone and is normally kept out of git. If your project does not ignore it, it shows up in `git status`, so add `.claude/settings.local.json` to your `.gitignore` before you commit.
+
+### Plans and questions
+
+In Plan mode the plan itself comes as a card, with **Approve plan** and **Keep planning**, and **Keep planning with note…** to tell Claude what to change in the plan.
+
+When Claude asks you questions before it goes on (its AskUserQuestion tool, common when planning), they come as a card too, in every mode but Decline prompts: each question with its choices, check boxes where more than one may be picked, and **Other** with a box for your own answer. **Send answers** sends them once every question has one, and Claude carries on with them; **Skip** answers nothing and Claude carries on without.
+
+### Cards nobody can answer
+
+A card still open is denied if you press **Stop**, end the chat or close the tab, and closed if Claude Code exits, so a turn never waits on a card nobody can answer.
+
+### Decline prompts
+
+Decline prompts declines everything that needs approval without asking, with a note in the tab.
+
+## Model
+
+Next to the permission mode, the bar shows the model the chat runs on: the session's own model until you pick another, and once a chat runs, the one Claude Code reports (hover it for the full model name). Pick **Opus**, **Sonnet**, **Haiku** or **Fable** (each the latest of its family) to switch.
+
+The change applies from your next message, without restarting Claude Code; picked while Claude is replying, it takes effect once that reply is done. Every chat the tab starts afterwards, after **End chat** say, runs on the model you picked too. If Claude Code can't switch (your account doesn't offer that model, for example), the chat says so and stays on the model it had.
+
+The pick belongs to the tab: it doesn't change your Claude Code settings, and keeping a session's cache warm still uses the session's own model.
+
+## Notifications
+
+You don't have to watch the tab while Claude works. When a reply finishes, or a permission, plan or question card is waiting for your answer, and the chat's transcript tab isn't the active tab of a focused VS Code window (you switched to another file or tab, or to another app), a notification says so and names the session. Its **Show** button brings the tab back, or reopens the transcript if you closed the tab meanwhile.
+
+Each reply and each card is notified once, nothing is notified while you're looking at the tab, and a turn you stopped yourself isn't notified. A GitHub Copilot CLI chat notifies when its reply finishes, too.
+
+To turn this off, set `claudeSessions.chatNotifications` to `false`.
+
+## Images
+
+Paste a screenshot or other image into the message box (Ctrl+V, or Cmd+V on macOS), or drag an image file onto the box while holding **Shift**. Without Shift, VS Code opens a dropped file in the editor instead. Each image shows as a thumbnail above the box, with an **×** to remove it, and goes to Claude with your next message. You can also send images with no text.
+
+The box takes PNG, JPEG, GIF and WebP images, up to 10 MB each, 8 per message, and 25 MB for all of a message's images together. Anything else is not added, and a line above the box says why.
+
+Images go with **Chat here** only: pick it in the ⌃ menu next to **Send** to send them. Your message's bubble says how many images went with it, and once the session log has the message the transcript shows them as thumbnails under it.
+
+If a message is taken back unsent (with **Stop**, say), its images return to the box with its text. Unsent text survives a reload of the window, but unsent images do not, so paste them again after a reload.
+
+## Quote in reply
+
+Select text anywhere in the conversation, or in a reply that is still streaming in, and a **Quote in reply** button shows under it. It puts the passage in the message box as a quote (each line starting with `> `) where your cursor was, with an empty line after it for your answer. Nothing is sent until you press Enter.
+
+It works the same in a GitHub Copilot CLI chat. Transcripts with no Chat here, such as VS Code Chat sessions, don't offer it.
+
+## Remote Control
+
+**Remote Control** in the bar lets you carry on the chat from claude.ai or the Claude app. Press it, or type `/rc` or `/remote-control` in the message box, and Claude Code gives a link for the session. A line under the bar then says that Remote Control is on, shows the link with **Copy link**, and has **Turn off**. You don't need to send a message first: if no chat is running, Remote Control starts one.
+
+Anyone who has the link can send messages in this chat and answer its permission requests, so share it only with yourself and turn it off when you're done. A permission request answered on the other side closes its card in the tab, marked **Answered through Remote Control**.
+
+Remote Control needs a chat running in the tab. While a message is still waiting for an ended chat to stop, or while the session is open in a terminal, `/rc` stays in the message box and the tab says why. When it is a terminal that has the session, that note has a **Show Terminal** button that takes you to it. Type `/rc` while an ended chat is still finishing its reply and the line under the bar says Remote Control is turning on; it comes on once that chat has stopped, and you can type your next message meanwhile.
+
+Turn it off with the button, **Turn off**, or `/rc off`. It also goes off when you press **End chat** or close the tab, or when Claude Code exits. If Claude Code refuses to turn it on (for example because your organization does not allow it), the tab shows the reason. Changing to a permission mode that restarts Claude Code turns it on again in the new process.
+
+## Start a new session here
+
+**New Session, Chat Here (Claude Code)** (the speech-bubble button at the top of the sidebar, next to +, or the Command Palette) opens a tab for a brand-new Claude Code session, so you don't have to start it in a terminal first.
+
+It starts in your workspace folder; with several folders open you pick one, and with none you choose a folder. If the folder's `.claude/agents/` or your `~/.claude/agents/` has agents, you then pick which one the session starts as (passed as `claude --agent <name>`), or **Default** for none. The tab shows the agent you picked, and the session keeps it for every later message. With no agents there is no such step.
+
+The tab is empty, with the message box on Chat here and the permission picker set as for any chat: whatever mode you pick before the first message is the mode Claude Code starts in. The model picker shows **Default** (whatever your Claude Code settings say) until you pick a model, and a model picked before the first message is the one the session starts on.
+
+Nothing runs until you send that first message, so closing the tab before then leaves no process and no session behind. The first message starts Claude Code in the background as Chat here does for an existing session. Once Claude Code has started the session, the tab becomes its transcript, named after your first prompt, and the session shows in the sidebar by itself. Until then the tab has no Resume, Continue or Remote Control, since there is no session yet to act on; they appear once it has started.
+
+This is for Claude Code only. **New Claude Code Session…** (+) still starts one in a terminal, with a model, effort and agent of your choice. See [Continuing sessions](continuing-sessions.md#start-a-new-session).
+
+## Claude's to-do list
+
+When Claude keeps a to-do list while it works (its TodoWrite or task tools), the list shows in a panel just above the chat bar, so it stays in view at the bottom of the tab while the conversation scrolls. Its top line says how many items are done and what Claude is on now, and each item shows whether it is done, in progress or not started. The list changes as Claude updates it, during the reply.
+
+Click the top line to fold the list away to that one line, and again to bring it back; it stays folded in that tab. The panel hides when there is no list, and once every item is done and the reply is over.
+
+Recent Claude Code versions only offer these tools for some models and accounts, so many chats never show a list.
+
+## Hooks
+
+When one of your Claude Code hooks runs during a chat and blocks something (a `PreToolUse` hook that refuses a command, say), a small line in the reply names the hook and gives its reason, for example "PreToolUse:Bash hook blocked this: …". The blocked tool call shows as declined, not failed, both while the reply runs and in the transcript once it is in the session log.
+
+The transcript does the same for sessions run in a terminal: a call a `PreToolUse` hook refused shows as declined, and the Session details panel does not count it as a failure.
+
+- A hook that fails without blocking gets a line with its exit code and error.
+- A hook that runs fine and prints something gets a quieter line.
+- A hook that prints nothing shows nothing.
+
+Lines for blocked and failed hooks stay until your next message, so you can still see why something stopped after Claude has replied.
+
+Hook lines need Claude Code 2.1.89 or later; with an older Claude Code the chat works as before, just without them.
+
+## /clear
+
+`/clear` isn't sent from Chat here. In Claude Code it starts a new session, and the tab would go on showing this one, so `/clear` (and its other names, `/reset` and `/new`) stays in the message box and the tab says why. To start afresh, use **Continue in new session**, from the button on that note or the top bar.
+
+## Slash commands and skills: the / menu
+
+Type `/` at the start of an empty message box to see what can follow it: first the commands Chat here handles itself (`/rc`, `/clear` and their other names), then the slash commands and skills Claude Code lists for this folder, your project's own included, each marked as a skill or a command.
+
+Each row shows Claude Code's short description of the command and what it takes after its name, such as `<name>`; hover a row for the full description and the command's other names. Keep typing to narrow the list. Typing one of a command's other names, such as `/review` for `/code-review`, finds it too.
+
+Use the arrow keys and Enter or Tab, or click, to put a command in the box, ready for anything you want to add after it; nothing is sent until you send it. Escape closes the list. A command, or one of its other names, that you have typed out in full goes with one Enter, as before.
+
+- With an older Claude Code that does not report descriptions, the list shows names only.
+- Claude Code reports its list when a chat sends a message, so until a chat has run in a folder the list has only Chat here's own commands. After that it is remembered for the folder, also in new windows.
+- Commands Claude Code marks as terminal commands are marked "terminal": some still work here, and the others say so in the reply.
+- Copilot CLI sessions have no list.
+
+## Chat with a Copilot CLI session
+
+A GitHub Copilot CLI session's message box starts on **Chat here** as well. Copilot CLI has no long-lived chat mode, so each message runs one `copilot --resume=<id> --output-format json` process in the session's folder, with your message on its standard input, so quotes, line breaks, `%`, `$` and backticks arrive as typed, whatever their length. Every message continues the same session and its log.
+
+The reply streams into the tab; one message typed while Copilot is working is queued for the next turn. **Edit** and **Remove** on a queued message work as they do for Claude Code. **Stop** ends the running turn's process. Between turns no process holds the session, so Resume works without ending anything.
+
+Images can't be sent to a Copilot CLI session from here: pasting or dropping one shows a note in the box, and only Claude Code sessions take them.
+
+`/clear` is sent like any other message. Copilot CLI doesn't run it as a command here, so it goes to the model, which may clear its own context and carry on in the same session (sometimes by redoing your last request). The tab stays on that session either way.
+
+### What Copilot may do
+
+Copilot CLI cannot ask for approval in this mode, so the bar picks what it may do up front:
+
+- **Read only** (the default): reading and searching files in the session's folder, nothing else.
+- **Allow edits** (`--allow-tool=write`): file edits too, still no shell commands.
+- **Allow all tools** (`--allow-all-tools`): shell commands too; paths stay limited to the session's folder.
+
+A tool call the mode does not allow is declined, with a note in the tab naming the mode that would let it run. A change applies from the next message.
+
+### What it needs
+
+Chat here runs `copilot` (`copilot.exe` on Windows) from the PATH, or `claudeSessions.copilotCommand`. An npm `.cmd` shim is run through cmd.exe, which is safe here because the message is not on its command line.
+
+The same guards as for Claude Code apply: Chat here refuses while the session is open in one of SessionsAI's terminals, and asks first when something else wrote its log in the last few seconds.

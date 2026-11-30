@@ -1,0 +1,107 @@
+# Transcripts
+
+Click a session in the sidebar to open its transcript. Your prompts are on the right and Claude's replies are on the left, with markdown, tables and syntax-highlighted code that you can copy.
+
+![A transcript with an expanded edit diff, a table and a code block](../images/transcript.png)
+
+## Reading a session
+
+- Each tool call is a compact row with a ✓ or ✗. Click it to see the input and output. File edits show as a red/green diff.
+- Hide tool calls to read just the conversation, or jump straight to the latest message.
+- Each prompt shows what Claude's reply to it cost at API prices and how long it took, beside the prompt and in the Session details prompt list, with a bar against the costliest one.
+- Claude's thinking blocks are hidden unless you turn on `claudeSessions.showThinking`.
+- `claudeSessions.transcriptLineWidth` sets how wide text gets: `full` (the whole column), `comfortable` (about 95 characters) or `narrow` (about 75). Code and tool output always use the full column.
+
+### Images
+
+Images in your prompts show as thumbnails under the prompt, in the order you sent them, whether you sent them with [Chat here](chat-here.md#images) or pasted them into `claude` in a terminal. Click a thumbnail to open the image full size; press Escape or click to close it. Thumbnails load as you scroll to them, so a session full of screenshots still opens quickly.
+
+An image that can't be shown (one the session log no longer has, or a type other than PNG, JPEG, GIF or WebP) shows as **[image]**. This works for Claude Code sessions; Copilot CLI and VS Code Chat sessions don't show images.
+
+### Messages sent mid-turn
+
+A message you sent while Claude was still working shows where Claude read it, marked **sent mid-turn**. Its cost stays with the prompt Claude was answering.
+
+### Messages from other sessions
+
+A message another Claude session sent to this one (from an agent team, for example) shows as a **session message** card on the left: the sender's name and initials, the time, and the message itself. It appears where Claude read it, whether it arrived between turns or while Claude was working, and one that Claude Code logged twice shows once.
+
+These messages aren't counted as prompts. On the session's sidebar card, the message count includes them (hover it to see how many came from other sessions), and search finds their text.
+
+### Subagents
+
+Subagents show as their own green speaker with the prompt Claude gave them and their reply. One that ran in the background shows twice: where Claude started it, and where its reply reached Claude, so you can see what Claude was doing in between and what it did with the reply.
+
+Click **Open run** on a subagent, or its row under Subagents in **Session details**, to read its whole run read-only: every tool call, command and message. A run's top bar has **Back to session**, **Reload**, a button to copy the agent ID and one to open the subagent's raw log.
+
+### Two processes on one session
+
+If two Claude Code processes write to the same session at once, its log forks into two branches. Each reply stays under the prompt it answers, and a reply that was logged after the other branch went on is marked **other branch**. When the other branch's real answer arrives, the placeholder reply ("No response requested.") that closed that turn is hidden.
+
+## Search in a transcript
+
+If you opened the transcript from a [search](sidebar-and-search.md#search), your search words are highlighted and it starts at the first match. Step through matches with F3 / Shift+F3, and press Esc to clear them.
+
+## Session details
+
+The **Session details** panel (the sidebar button at the top right) lists what the session did:
+
+- files changed;
+- commits (click one for its diff);
+- pull requests;
+- its to-do list as it left it;
+- skills and slash commands;
+- subagents;
+- MCP servers;
+- web lookups;
+- files read;
+- tool calls, with failures;
+- every prompt, so you can jump between them.
+
+Each subagent's row shows how many tool calls it made and the tokens it used (counted the same way as the **Tokens** tile). While a subagent is running, its row also shows what it is doing now, such as `Bash: npm test` or `Thinking…`, and keeps up as it works; the same step appears beside it in the [notice above the message box](#sessions-that-are-still-running). When it finishes, the step goes and the totals stay.
+
+Hover a changed file to compare it with how it was before the session (the last commit before the session started, against the file now), see only the session's own edits, or find the other sessions that changed it. Click a skill to find the other sessions that used it.
+
+## The top bar
+
+Besides **Resume**, **Continue in new session** and its ⌄ menu (see [Continuing sessions](continuing-sessions.md)), and **Open in chat** for a Claude Code session when the Claude Code extension is installed, the top bar has:
+
+- the pencil, to [rename](sidebar-and-search.md#rename-a-session) a Claude Code session;
+- **Reload**;
+- a button to copy the session ID;
+- a button to open the raw session log;
+- the pin, to [keep the header in view](usage-and-cost.md#keep-the-header-in-view);
+- the **Session details** button.
+
+## An open transcript keeps up with its session
+
+When the session's log grows (you're talking to Claude in a terminal, say, or in another chat), new messages and results appear in the tab as they arrive, without moving your scroll position, losing a half-typed message or collapsing what you expanded. If you're at the bottom, the tab follows along. If you've scrolled up, the jump-to-latest button gets a dot and reads "New messages below" until you reach the bottom.
+
+A subagent's **Open run** tab updates the same way while that run is still writing.
+
+### Sessions that are still running
+
+A Claude Code session that is open in another Claude Code process right now, such as a terminal, is tagged **Live in a terminal · idle** or **· working** on its sidebar card (the wording follows where it runs). Its transcript then shows a notice above the message box that says so and lists the subagents and background shells still running in it.
+
+A chat you run in the tab with **Chat here** gets the same notice (**Still running in this chat**) while work it started is still going.
+
+Each subagent or shell is one line, like Claude Code's own agent list:
+
+- its name;
+- for a subagent, what it is doing now (hover for the whole step);
+- how long it has been running (hover for when it started);
+- for a subagent, its tokens as Claude Code counts them (`↓ 27.4k`, the size of its latest request).
+
+Click **Open run** beside a subagent in the notice to open its run, even after the place where Claude started it has scrolled far up.
+
+## Tabs
+
+Transcripts open in a single preview tab that the next one replaces, so tabs don't pile up. Double-click a session, click **Keep open**, or choose **Open Transcript in New Tab** from its right-click menu to give it a tab of its own. To give every transcript its own tab, turn off `claudeSessions.reuseTranscriptTab`.
+
+When you resume, continue or open a session in Claude Code chat from its transcript, the tab closes so the session takes its place. To keep it open, turn off `claudeSessions.closeTranscriptOnResume`.
+
+## Zoom a transcript without zooming VS Code
+
+Hold Ctrl (Cmd on macOS) and scroll, or pinch on a trackpad, to make everything in the tab bigger or smaller, from 70% to 200%. Ctrl+0 (Cmd+0) puts it back to 100%. Every transcript tab uses the same size, and it's remembered for next time (`claudeSessions.transcriptZoom`).
+
+With a transcript in front, **SessionsAI: Zoom In Transcript**, **Zoom Out Transcript** and **Reset Transcript Zoom** in the Command Palette change its size from the keyboard. You can give them shortcuts of your own in Keyboard Shortcuts.
