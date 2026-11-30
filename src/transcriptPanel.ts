@@ -147,8 +147,9 @@ interface TranscriptTab {
    * A new Claude Code session not started yet (New Session, Chat Here): `session` is a stand-in (draftSession) with no
    * log, and no process runs until the first message. `sessionId` is set once that process's `init` names the session;
    * the tab then takes the session from the model (adopt) and is that session's tab from there on.
+   * `agent`, when one was picked, is the Claude Code agent the session starts as (`--agent` on its first process).
    */
-  draft?: { cwd: string; sessionId?: string };
+  draft?: { cwd: string; sessionId?: string; agent?: string };
   /** The stand-in's key, for the first page drawn after adopt, so the page carries over what was typed in its box. */
   adoptedFrom?: string;
 }
@@ -1066,10 +1067,11 @@ export class TranscriptPanels {
    * process and no session behind. That message starts `claude` with Chat here's flags and no `--resume` (chatArgs);
    * once its `init` names the session and the model has read its log, the tab becomes that session's own (adopt).
    * A tab of its own, never the preview tab, so opening a transcript meanwhile does not take it over.
+   * `agent` is the Claude Code agent picked for it, if any (chatArgs passes it as `--agent`).
    */
-  async openNew(cwd: string): Promise<void> {
-    const tab = this.create(draftSession(cwd), [], false);
-    tab.draft = { cwd };
+  async openNew(cwd: string, agent?: string): Promise<void> {
+    const tab = this.create({ ...draftSession(cwd), agent }, [], false);
+    tab.draft = { cwd, agent };
     await this.render(tab);
   }
 
@@ -1578,6 +1580,8 @@ export class TranscriptPanels {
               mode: isPermissionMode(mode) ? mode : 'ask',
               // A new session's tab included: the model picked before the first message applies from the first turn.
               model: tab.chatModel,
+              // The agent a new session starts as; a resumed one keeps the agent it started as.
+              agent: tab.draft?.agent,
               launch: () => chatLaunch(tab.session, !!tab.draft),
               spawn: spawnChat,
               onLimits: (limits) => this.gotLimits(limits),
@@ -3283,13 +3287,14 @@ function renderSide(sections: string): string {
 </aside>`;
 }
 
-/** A new session's header chips: the folder it starts in, and that it has not started yet. */
+/** A new session's header chips: the folder it starts in, the agent it starts as (if any), and that it has not started yet. */
 function renderDraftChips(session: SessionInfo): string {
   const proj = projectPath(session);
   return [
     `<span class="chip" title="${escapeHtml(proj || NO_FOLDER)}"><i class="codicon codicon-folder"></i>${escapeHtml(projectName(proj))}</span>`,
+    session.agent ? `<span class="chip agent" title="Agent the session starts as (claude --agent)"><i class="codicon codicon-hubot"></i>${escapeHtml(session.agent)}</span>` : '',
     '<span class="chip" title="Claude Code starts when you send the first message"><i class="codicon codicon-circle-large"></i>Not started</span>',
-  ].join('');
+  ].filter(Boolean).join('');
 }
 
 /** The header chips: folder, branch, dates, prompts, model, PR; for a subagent run, its agent and the parent session. */

@@ -696,15 +696,22 @@ export function activate(context: vscode.ExtensionContext): void {
    * New Session (Chat Here): a Claude Code session started in a transcript tab rather than a terminal. The folder is
    * the workspace's when it has one, picked when it has several, and chosen in a dialog when none is open. The tab
    * starts nothing until its first message (TranscriptPanels.openNew). Copilot CLI is not offered: the command and
-   * its button say Claude Code. True when a tab opened.
+   * its button say Claude Code. When the folder or the user's agents folder has Claude Code agents, the agent the
+   * session starts as is picked next (Default is none); with none, there is no such step. True when a tab opened.
    */
   const newChatSession = async (): Promise<boolean> => {
+    const title = 'New Claude Code Session, Chat Here';
     const folders = (vscode.workspace.workspaceFolders ?? []).filter((f) => f.uri.scheme === 'file');
-    const cwd = folders.length === 1 ? folders[0].uri.fsPath : await pickFolder('New Claude Code Session, Chat Here');
+    const cwd = folders.length === 1 ? folders[0].uri.fsPath : await pickFolder(title);
     if (!cwd) {
       return false;
     }
-    await transcripts.openNew(cwd);
+    const agents = await agentsIn(cwd);
+    const agent = agents.length ? await pickAgent(agents, `${title}: agent`, 'whatever your Claude Code settings say', false) : {};
+    if (!agent) {
+      return false;
+    }
+    await transcripts.openNew(cwd, agent.name);
     return true;
   };
 
@@ -1221,9 +1228,10 @@ async function pickOverrides(
 /**
  * The agent step: Default (no agent), the agents found, and a typed name. `{ name: undefined }` is the default;
  * undefined is cancelled. An empty or cancelled name box goes back to the list. A name that isn't an agent is left
- * to Claude Code, which stops with "--agent 'x' not found" and lists the ones it has.
+ * to Claude Code, which stops with "--agent 'x' not found" and lists the ones it has. Without `typed` (Chat here, whose
+ * print mode ignores an unknown agent rather than refusing it), only the agents found are offered.
  */
-async function pickAgent(agents: AgentInfo[], title: string, settings: string): Promise<{ name?: string } | undefined> {
+async function pickAgent(agents: AgentInfo[], title: string, settings: string, typed = true): Promise<{ name?: string } | undefined> {
   const picks: ValuePick[] = [
     { label: '$(settings-gear) Default (no agent)', description: settings },
     ...agents.map((a) => ({
@@ -1232,7 +1240,7 @@ async function pickAgent(agents: AgentInfo[], title: string, settings: string): 
       detail: a.description && (a.description.length > 200 ? `${a.description.slice(0, 199)}…` : a.description),
       value: a.name,
     })),
-    { label: '$(edit) Enter an agent name…', description: 'any agent Claude Code knows, as for claude --agent', value: OTHER_AGENT },
+    ...(typed ? [{ label: '$(edit) Enter an agent name…', description: 'any agent Claude Code knows, as for claude --agent', value: OTHER_AGENT }] : []),
   ];
   for (;;) {
     const picked = await vscode.window.showQuickPick(picks, {

@@ -87,6 +87,13 @@ test('a new session starts with the same flags as Chat here, minus --resume (doc
   }
 });
 
+test('an agent is passed as --agent to a new session only: a resumed one keeps the agent it started as', () => {
+  const fresh = chatArgs(undefined, 'ask', 'opus', 'planner');
+  assert.equal(fresh[fresh.indexOf('--agent') + 1], 'planner');
+  assert.ok(!chatArgs('sess-0001', 'ask', 'opus', 'planner').includes('--agent'));
+  assert.ok(!chatArgs(undefined, 'ask').includes('--agent'));
+});
+
 test('a prompt logged before its replay leaves the pending part at that log read, and its replay then names no other bubble', () => {
   const live = new LiveChat();
   const rec = (uuid, content, at, extra = {}) => JSON.stringify({ type: 'user', message: { role: 'user', content }, uuid, timestamp: new Date(at).toISOString(), ...extra });
