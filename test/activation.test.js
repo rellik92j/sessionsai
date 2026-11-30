@@ -2565,6 +2565,137 @@ setInterval(() => {}, 1000);
   }
 });
 
+test('New Session, Chat Here: with agents found, the agent is picked and the first process starts with --agent; with none, no agent step', async () => {
+  const fixtures = path.join(__dirname, 'fixtures', 'claude-agents');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-new-agent-'));
+  const projectsDir = path.join(root, 'claude');
+  const repo = path.join(root, 'repo');
+  const bare = path.join(root, 'bare');
+  const configDir = path.join(root, 'config');
+  const NEW_ID = '5b5b5b5b-1111-4222-8333-944455556666';
+  const log = path.join(projectsDir, 'C--repo', `${NEW_ID}.jsonl`);
+  // Writes each prompt and reply to the new session's log, recording the agent as Claude Code does (an agent-setting record).
+  const standIn = path.join(root, 'stand-in.js');
+  fs.writeFileSync(
+    standIn,
+    `const fs = require('fs');
+const path = require('path');
+const log = ${JSON.stringify(log)};
+const cwd = ${JSON.stringify(repo)};
+const id = ${JSON.stringify(NEW_ID)};
+let buf = '';
+let n = 0;
+const out = (e) => process.stdout.write(JSON.stringify(e) + '\\n');
+process.stdin.on('data', (d) => {
+  buf += d;
+  let i;
+  while ((i = buf.indexOf('\\n')) >= 0) {
+    const line = buf.slice(0, i);
+    buf = buf.slice(i + 1);
+    if (!line.includes('"type":"user"')) continue;
+    const text = JSON.parse(line).message.content;
+    n++;
+    fs.mkdirSync(path.dirname(log), { recursive: true });
+    const at = new Date().toISOString();
+    fs.appendFileSync(log, JSON.stringify({ type: 'agent-setting', agentSetting: 'planner', sessionId: id }) + '\\n');
+    fs.appendFileSync(log, JSON.stringify({ type: 'user', message: { role: 'user', content: text }, cwd, sessionId: id, uuid: 'au-' + n + process.pid, timestamp: at }) + '\\n');
+    out({ type: 'system', subtype: 'init', session_id: id, model: 'claude-stand-in', permissionMode: 'default', cwd });
+    out({ type: 'user', message: { role: 'user', content: text }, session_id: id, uuid: 'au-' + n + process.pid, isReplay: true });
+    fs.appendFileSync(log, JSON.stringify({ type: 'assistant', message: { id: 'am-' + n + process.pid, role: 'assistant', content: [{ type: 'text', text: 'Reply.' }] }, cwd, sessionId: id, uuid: 'aa-' + n + process.pid, timestamp: at }) + '\\n');
+    out({ type: 'result', subtype: 'success', is_error: false, result: 'ok', duration_ms: 5, session_id: id });
+  }
+});
+process.stdin.on('end', () => setTimeout(() => process.exit(0), 50));
+setInterval(() => {}, 1000);
+`,
+  );
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const spawned = [];
+  cp.spawn = (exe, args, opts) => {
+    if (exe !== process.execPath || !args.includes('--input-format')) {
+      return realSpawn(exe, args, opts);
+    }
+    const child = realSpawn(process.execPath, [standIn], opts);
+    spawned.push(Object.assign(child, { args, cwd: opts?.cwd }));
+    return child;
+  };
+  const savedConfigDir = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = configDir;
+  try {
+    fs.cpSync(path.join(fixtures, 'project'), path.join(repo, '.claude', 'agents'), { recursive: true });
+    fs.mkdirSync(bare);
+    fs.mkdirSync(projectsDir);
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none'), claudeCommand: process.execPath },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    const { vscode } = await activateWithSidebar(state);
+    const folder = (p) => ({ name: path.basename(p), uri: { ...vscode.Uri.file(p), scheme: 'file' } });
+
+    // A folder with no agents, and none in the user's folder: no agent step.
+    vscode.workspace.workspaceFolders = [folder(bare)];
+    state.pick = () => assert.fail('no agent step without agents');
+    assert.equal(await state.commands['claudeSessions.newChatSession'](), true);
+    await waitFor(() => state.panels[0]?.webview.html.includes('id="composer"'), 'the agentless tab to be drawn');
+    assert.ok(!state.panels[0].webview.html.includes('chip agent'), 'no agent chip');
+    state.panels[0].dispose();
+
+    // The project's agents are offered, with Default first and no typed name; cancelling opens nothing.
+    vscode.workspace.workspaceFolders = [folder(repo)];
+    let offered;
+    let pickTitle;
+    state.pick = (items, options) => ((offered = items), (pickTitle = options?.title), undefined);
+    assert.equal(await state.commands['claudeSessions.newChatSession'](), false);
+    assert.equal(state.panels.length, 1);
+    assert.match(pickTitle, /: agent$/);
+    assert.match(offered[0].label, /Default \(no agent\)/);
+    assert.deepEqual(offered.slice(1).map((p) => p.value), ['planner', 'ship-it']);
+    assert.ok(!offered.some((p) => /Enter an agent name/.test(p.label)), 'no typed name: print mode ignores an unknown agent');
+
+    // Picking one: the tab shows it, and the first process starts with --agent.
+    state.pick = (items) => items.find((p) => p.value === 'planner');
+    assert.equal(await state.commands['claudeSessions.newChatSession'](), true);
+    const panel = state.panels[1];
+    await waitFor(() => panel.webview.html.includes('id="composer"'), 'the new tab to be drawn');
+    assert.match(panel.webview.html, /class="chip agent"[^>]*><i class="codicon codicon-hubot"><\/i>planner</);
+    state.panelPosts.length = 0;
+    await panel.onMessage({ command: 'chatSend', text: 'Plan it' });
+    await waitFor(() => spawned.length === 1, 'the chat process to start');
+    assert.ok(!spawned[0].args.includes('--resume'));
+    assert.equal(spawned[0].args[spawned[0].args.indexOf('--agent') + 1], 'planner');
+    // Once adopted, the session's own log names the agent, so the chip stays.
+    await waitFor(() => panel.webview.html.includes(`data-session="claude:${NEW_ID}"`), 'the tab to take the new session');
+    assert.match(panel.webview.html, /class="chip agent"[^>]*><i class="codicon codicon-hubot"><\/i>planner</);
+
+    // A restart resumes the session, which keeps its agent, so --agent is not passed again.
+    await waitFor(() => state.panelPosts.some((m) => m.type === 'chatState' && m.busy === false), 'the first turn to end');
+    await panel.onMessage({ command: 'chatMode', mode: 'plan' });
+    await waitFor(() => spawned[0].exitCode !== null, 'the first process to exit for the new mode');
+    await panel.onMessage({ command: 'chatSend', text: 'More', permissionMode: 'plan' });
+    await waitFor(() => spawned.length === 2, 'the restarted process');
+    assert.equal(spawned[1].args[spawned[1].args.indexOf('--resume') + 1], NEW_ID);
+    assert.ok(!spawned[1].args.includes('--agent'), spawned[1].args.join(' '));
+    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
+    assert.deepEqual(state.errors, []);
+  } finally {
+    cp.spawn = realSpawn;
+    if (savedConfigDir === undefined) {
+      delete process.env.CLAUDE_CONFIG_DIR;
+    } else {
+      process.env.CLAUDE_CONFIG_DIR = savedConfigDir;
+    }
+    await stopStandInsAndRemove(root, spawned);
+  }
+});
+
 /**
  * Claude Code logs a turn's prompt as the turn starts, but replays it (with its uuid) only just before the first
  * assistant message (doc section 1), and the reply's own record may come only when the reply ends. A log read in

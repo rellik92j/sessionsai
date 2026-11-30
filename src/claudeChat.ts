@@ -204,9 +204,11 @@ export function setModelLine(requestId: string, model: string): string {
 /**
  * The command line of the chat process (doc section 9). With no `sessionId` it is a new session's (doc section 15): the
  * same flags with `--resume` left out, so the first message starts the session and its `init` names it. `model`, when
- * the user picked one, is passed as `--model` for both, so it applies from the first turn (doc section 16).
+ * the user picked one, is passed as `--model` for both, so it applies from the first turn (doc section 16). `agent` is
+ * passed as `--agent` for a new session only: Claude Code ignores it alongside `--resume` (see claudeResumeArgs), and
+ * the session keeps the agent it started as. In print mode an agent Claude Code doesn't know is ignored, not refused.
  */
-export function chatArgs(sessionId: string | undefined, mode: PermissionMode, model?: string): string[] {
+export function chatArgs(sessionId: string | undefined, mode: PermissionMode, model?: string, agent?: string): string[] {
   return [
     '-p',
     ...(sessionId === undefined ? [] : ['--resume', sessionId]),
@@ -223,6 +225,7 @@ export function chatArgs(sessionId: string | undefined, mode: PermissionMode, mo
     '--permission-mode',
     cliPermissionMode(mode),
     ...(model ? ['--model', model] : []),
+    ...(agent && sessionId === undefined ? ['--agent', agent] : []),
   ];
 }
 
@@ -1413,6 +1416,8 @@ export interface ChatOptions {
   mode: PermissionMode;
   /** The model the user picked (`--model` on every start); none leaves it to Claude Code, and no `--model` is passed. */
   model?: string;
+  /** The Claude Code agent a new session starts as: `--agent` on its first process only (chatArgs). */
+  agent?: string;
   spawn: Spawner;
   /** The live pieces or the status changed. */
   onChange: () => void;
@@ -2011,7 +2016,7 @@ export class ClaudeChat implements SessionChat {
       return false;
     }
     this.backToPicked();
-    const args = [...chatArgs(this.sessionId, this.mode, this.pickedModel), ...(this.opts.extraArgs ?? [])];
+    const args = [...chatArgs(this.sessionId, this.mode, this.pickedModel, this.opts.agent), ...(this.opts.extraArgs ?? [])];
     // The new process starts on the picked model, so nothing picked before is still to be sent or answered.
     this.modelAfterTurn = undefined;
     this.modelRequests.clear();
