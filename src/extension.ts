@@ -1,5 +1,5 @@
 import { execFile } from 'child_process';
-import { existsSync, statSync } from 'fs';
+import { appendFileSync, existsSync, statSync } from 'fs';
 import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
@@ -90,6 +90,52 @@ function refusesUnsafeId(session: SessionInfo): boolean {
     vscode.window.showErrorMessage(unsafe);
   }
   return !!unsafe;
+}
+
+/** True when the session's log is still on disk; otherwise false, after saying so. Copy Log Path and Reveal Log use it. */
+function logExists(session: SessionInfo): boolean {
+  if (session.filePath && existsSync(session.filePath)) {
+    return true;
+  }
+  vscode.window.showWarningMessage(`This session's log is no longer there${session.filePath ? ` (${session.filePath})` : ''}.`);
+  return false;
+}
+
+/**
+ * End-to-end tests only (docs/dev/e2e.md): a file Reveal Log appends a `reveal-log` line to instead of opening the
+ * system's file manager, which the test window cannot see or close. Unset for every user.
+ */
+const REVEAL_STAND_IN_ENV = 'SESSIONSAI_E2E_REVEAL';
+
+/** Shows the file selected in the system's file manager (Explorer, Finder, or the desktop's own). */
+async function revealInOS(file: string): Promise<void> {
+  const record = process.env[REVEAL_STAND_IN_ENV];
+  if (record) {
+    appendFileSync(record, JSON.stringify({ t: Date.now(), event: 'reveal-log', file }) + '\n');
+    return;
+  }
+  await vscode.commands.executeCommand('revealFileInOS', vscode.Uri.file(file));
+}
+
+/**
+ * The transcript's ⌄ menu entries after the tools (SA-122): copy the resume command (a CLI session only), copy the
+ * log's path and show the log in the file manager (while the log is on disk). Each value is the command it runs.
+ */
+type SessionCopyCommand = 'copyResumeCommand' | 'copyLogPath' | 'revealLog';
+
+function sessionCopyPicks(session: SessionInfo): { label: string; description?: string; value: SessionCopyCommand }[] {
+  const hasLog = !!session.filePath && existsSync(session.filePath);
+  return [
+    ...(sourceOf(session) === 'vscode-chat'
+      ? []
+      : [{ label: '$(terminal) Copy resume command', description: resumeCommand(session), value: 'copyResumeCommand' as const }]),
+    ...(hasLog
+      ? [
+          { label: '$(copy) Copy log path', description: path.basename(session.filePath), value: 'copyLogPath' as const },
+          { label: '$(folder-opened) Reveal log in file explorer', value: 'revealLog' as const },
+        ]
+      : []),
+  ];
 }
 
 /**
@@ -983,12 +1029,16 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
     vscode.commands.registerCommand('claudeSessions.continueInNewSession', withSession((s) => continueInNewSession(s))),
     // From a transcript's ⌄ (`from` is 'transcript'), the picker also offers keep-warm, for a Claude Code session whose
-    // cache can still be kept warm.
+    // cache can still be kept warm, and Copy Resume Command, Copy Log Path and Reveal Log.
     vscode.commands.registerCommand('claudeSessions.continueInNewSessionWithModel', (arg: unknown, from?: unknown) =>
       withSession(async (s) => {
-        const choice = await pickContinuation(s, from === 'transcript' && transcripts.canKeepWarm(s));
+        const choice = await pickContinuation(s, from === 'transcript' && transcripts.canKeepWarm(s), from === 'transcript');
         if (choice === 'keepWarm') {
           await transcripts.keepWarmMenu(s);
+          return false;
+        }
+        if (typeof choice === 'string') {
+          await vscode.commands.executeCommand(`claudeSessions.${choice}`, s);
           return false;
         }
         return !!choice && continueInNewSession(s, choice.overrides, choice.target);
@@ -1034,6 +1084,20 @@ export function activate(context: vscode.ExtensionContext): void {
       }),
     ),
     vscode.commands.registerCommand(
+      'claudeSessions.copyLogPath',
+      withSession(async (s) => {
+        if (!logExists(s)) {
+          return;
+        }
+        await vscode.env.clipboard.writeText(s.filePath);
+        vscode.window.setStatusBarMessage(`Copied log path ${s.filePath}`, 3000);
+      }),
+    ),
+    vscode.commands.registerCommand(
+      'claudeSessions.revealLog',
+      withSession((s) => logExists(s) && revealInOS(s.filePath)),
+    ),
+    vscode.commands.registerCommand(
       'claudeSessions.openPr',
       withSession((s) => s.prUrl && vscode.env.openExternal(vscode.Uri.parse(s.prUrl))),
     ),
@@ -1068,9 +1132,14 @@ const IN_INPUT_BOX = 'with the handoff in the input box, to send when you are re
  * Undefined when any step is cancelled.
  * The chats have their own model pickers, so they take no overrides. The Claude Code chat is offered, next to its CLI,
  * when the Claude Code extension is installed. With `keepWarm`, a last entry opens the keep-warm menu instead, and
- * 'keepWarm' says it was picked.
+ * 'keepWarm' says it was picked. With `copy`, the entries of sessionCopyPicks come after the tools, and the command
+ * name says which was picked.
  */
-async function pickContinuation(session: SessionInfo, keepWarm = false): Promise<{ target: ContinueTarget; overrides: Overrides } | 'keepWarm' | undefined> {
+async function pickContinuation(
+  session: SessionInfo,
+  keepWarm = false,
+  copy = false,
+): Promise<{ target: ContinueTarget; overrides: Overrides } | 'keepWarm' | SessionCopyCommand | undefined> {
   const title = 'Continue in New Session';
   const own = sourceOf(session);
   const claudeChat = !!vscode.extensions.getExtension(CLAUDE_CODE_EXTENSION);
@@ -1100,10 +1169,20 @@ async function pickContinuation(session: SessionInfo, keepWarm = false): Promise
     label: '$(watch) Keep prompt cache warm…',
     description: 'keep this session warm instead, to resume it later',
   };
-  const picks = keepWarm ? [...tools, keepWarmPick] : tools;
+  // From the transcript's ⌄ only: the copy and reveal entries, set apart from the tools by a line.
+  const copyPicks = copy ? sessionCopyPicks(session) : [];
+  const picks: ValuePick<ContinueTarget>[] = [
+    ...tools,
+    ...(copyPicks.length ? [{ label: '', kind: vscode.QuickPickItemKind.Separator }, ...copyPicks.map((p) => ({ ...p, value: undefined, copy: p.value }))] : []),
+    ...(keepWarm ? [keepWarmPick] : []),
+  ];
   const tool = await vscode.window.showQuickPick(picks, { title: `${title}: tool`, placeHolder: 'Where the new session runs' });
   if (tool === keepWarmPick) {
     return 'keepWarm';
+  }
+  const copied = (tool as { copy?: SessionCopyCommand } | undefined)?.copy;
+  if (copied) {
+    return copied;
   }
   if (!tool?.value) {
     return undefined;

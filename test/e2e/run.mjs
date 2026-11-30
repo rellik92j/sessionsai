@@ -111,7 +111,7 @@ try {
   ({ app, page } = await launch(s));
   for (const sc of chosen) {
     const started = Date.now();
-    const ctx = { page, s, id: sc.id, title: sc.title, fixtures: sc.fixtures };
+    const ctx = { page, app, s, id: sc.id, title: sc.title, fixtures: sc.fixtures };
     try {
       await Promise.race([
         // Each scenario starts on an empty editor area, whatever the one before left open (see resetWorkbench). The reset

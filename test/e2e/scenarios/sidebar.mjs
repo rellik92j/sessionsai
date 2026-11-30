@@ -10,7 +10,7 @@
 
 import { mkdirSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { assert, clickMenuItem, events, frameWith, openCommandPalette, projectDirName, scrolledWebviews, sidebar, transcript, waitFor } from '../harness.mjs';
+import { assert, clickMenuItem, copied, events, frameWith, logPath, openCommandPalette, projectDirName, scrolledWebviews, sidebar, transcript, waitFor } from '../harness.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const MIN = 60_000;
@@ -998,6 +998,31 @@ const scenarios = [
             await pick(page, KEPT_WARM_TITLE, 'Stop all').catch(() => undefined);
           }
         }
+      },
+    },
+    {
+      name: 'sidebar-copy-and-reveal-log',
+      prompt: 'E2E sidebar copy and reveal the log',
+      async run(ctx) {
+        const { page } = ctx;
+        const frame = await sidebar(ctx);
+        const labels = await cardMenu(page, frame, ctx.id);
+        const at = labels.indexOf('Copy Session ID');
+        assert(
+          at >= 0 && JSON.stringify(labels.slice(at, at + 4)) === JSON.stringify(['Copy Session ID', 'Copy Resume Command', 'Copy Log Path', 'Reveal Log in File Explorer']),
+          `the card's menu: ${labels.join(' | ')}`,
+        );
+        const resume = await copied(ctx, () => cardMenuPick(page, frame, ctx.id, 'Copy Resume Command'), 'the resume command');
+        assert(resume.startsWith(`cd "${ctx.s.work}" && `) && resume.endsWith(`--resume ${ctx.id}`), `copied ${JSON.stringify(resume)}`);
+        const log = logPath(ctx.s, ctx.id);
+        const file = await copied(ctx, () => cardMenuPick(page, frame, ctx.id, 'Copy Log Path'), 'the log path');
+        assert(file === log, `copied ${JSON.stringify(file)}, not the log ${log}`);
+        const before = events(ctx.s).length;
+        await cardMenuPick(page, frame, ctx.id, 'Reveal Log in File Explorer');
+        const shown = await waitFor('Reveal Log to show the log', () => events(ctx.s).slice(before).find((e) => e.event === 'reveal-log'), 10_000);
+        assert(shown.file === log, `revealed ${shown.file}, not ${log}`);
+        assert(events(ctx.s).slice(before).filter((e) => e.event === 'reveal-log').length === 1, 'Reveal Log ran more than once');
+        assert(!events(ctx.s, ctx.id).some((e) => e.event === 'terminal-resume' || e.event === 'start'), 'something was started for the session');
       },
     },
 ];
