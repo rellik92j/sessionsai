@@ -4,7 +4,7 @@ All notable changes to SessionsAI (published as Claude Sessions before 0.4.0) ar
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 Numbers in parentheses are the pull requests that made each change. Each version heading links to its GitHub release, which has the release notes and the `.vsix` for installing that version with **Install from VSIX…**.
 
-## [0.4.17](https://github.com/rellik92j/sessionsai/releases/tag/v0.4.17) - 2026-11-29
+## [0.4.17](https://github.com/rellik92j/sessionsai/releases/tag/v0.4.17) - 2026-11-30
 
 ### Added
 - **Edit or remove a queued message.** In Chat here, a message typed while Claude or Copilot is working has **Edit** and **Remove** next to its **queued** pill. **Edit** puts it back in the message box, images included, so you can change it and send it again; **Remove** drops it. The running turn carries on and the other queued messages keep their places. (#170)
