@@ -79,6 +79,17 @@ function resumeCommand(session: SessionInfo): string {
 }
 
 /**
+ * What Copy Resume Command puts on the clipboard, and what the transcript's ⌄ menu shows beside it: the resume command
+ * after a `cd` to the session's folder. The folder's drive letter is upper-cased on Windows: cmd.exe keeps
+ * `cd "c:\..."` as typed, so `claude` would look up the wrong key in ~/.claude.json (see launchFolder). The terminal
+ * launches need no such step: VS Code upper-cases a terminal's cwd drive letter itself before it starts the shell.
+ */
+function copyableResumeCommand(session: SessionInfo): string {
+  const cwd = launchFolder(projectPath(session));
+  return cwd ? `cd "${cwd}" && ${resumeCommand(session)}` : resumeCommand(session);
+}
+
+/**
  * True, after saying why, when the session is a CLI one (Claude Code or Copilot CLI) whose id must not be typed into a
  * shell (see unsafeClaudeSessionId and unsafeCopilotSessionId). Resume, Send to it in a terminal and Copy Resume Command
  * all put the id on a command line. VS Code chats have no command line, so they are never refused.
@@ -129,7 +140,7 @@ function sessionCopyPicks(session: SessionInfo): { label: string; description?: 
   return [
     ...(sourceOf(session) === 'vscode-chat'
       ? []
-      : [{ label: '$(terminal) Copy resume command', description: resumeCommand(session), value: 'copyResumeCommand' as const }]),
+      : [{ label: '$(terminal) Copy resume command', description: copyableResumeCommand(session), value: 'copyResumeCommand' as const }]),
     ...(hasLog
       ? [
           { label: '$(copy) Copy log path', description: path.basename(session.filePath), value: 'copyLogPath' as const },
@@ -1079,11 +1090,7 @@ export function activate(context: vscode.ExtensionContext): void {
         if (refusesUnsafeId(s)) {
           return;
         }
-        // Upper-cased drive letter: cmd.exe keeps `cd "c:\..."` as typed, so `claude` would look up the wrong key in
-        // ~/.claude.json (see launchFolder). The terminal launches need no such step: VS Code upper-cases a terminal's
-        // cwd drive letter itself before it starts the shell.
-        const cwd = launchFolder(projectPath(s));
-        await vscode.env.clipboard.writeText(cwd ? `cd "${cwd}" && ${resumeCommand(s)}` : resumeCommand(s));
+        await vscode.env.clipboard.writeText(copyableResumeCommand(s));
         vscode.window.setStatusBarMessage('Copied resume command', 3000);
       }),
     ),
