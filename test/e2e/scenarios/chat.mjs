@@ -1149,6 +1149,43 @@ const SCENARIOS = [
     },
   },
   {
+    // Deny with note (SA-118): the note box opens under the buttons, Cancel closes it, and Enter sends the deny with
+    // the typed note, which reaches Claude as the deny message.
+    name: 'permission-deny-with-note',
+    prompt: 'E2E deny a permission with a note',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, 'Run a command that needs permission.');
+      await waitEvent(ctx.s, ctx.id, 'permission-asked');
+      const card = '#chat-live .chat-permission.active';
+      const open = `${card} button[data-deny-note="open"]`;
+      const box = `${card} .perm-note`;
+      const text = `${box} input[data-deny-text]`;
+      await (await transcript(ctx)).waitForSelector(open, { timeout: 10_000 });
+      const shown = async () => (await transcript(ctx)).$eval(box, (el) => !el.hidden);
+      assert(!(await shown()), 'the note box was open before Deny with note was pressed');
+      await click(ctx, open);
+      await waitFor('the note box to open', shown, 5_000);
+      await click(ctx, `${box} button[data-deny-note="cancel"]`);
+      await waitFor('Cancel to close the note box', async () => !(await shown()), 5_000);
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'permission-answered'), 'Cancel answered the request');
+      await click(ctx, open);
+      await waitFor('the note box to open again', shown, 5_000);
+      const sendEnabled = async () => (await transcript(ctx)).$eval(`${box} button[data-deny-note="send"]`, (b) => !b.disabled);
+      assert(!(await sendEnabled()), 'the note Deny was enabled with nothing typed');
+      await (await transcript(ctx)).fill(text, 'Use the scratch folder instead.');
+      await waitFor('the note Deny to be enabled once a note is typed', sendEnabled, 5_000);
+      await (await transcript(ctx)).press(text, 'Enter');
+      const answer = await waitEvent(ctx.s, ctx.id, 'permission-answered', undefined, 5_000);
+      assert(answer.behavior === 'deny', `the stand-in got "${answer.behavior}", not deny`);
+      assert(answer.message === 'The user declined this tool call and said: Use the scratch folder instead.', `the deny message was "${answer.message}"`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
+      assert(logText(ctx.s, ctx.id).includes('said: Use the scratch folder instead.'), 'the note is not in the logged tool result');
+      await waitFor('the reply after the deny in the logged conversation', () => logged(ctx, 'carrying on without it'), 15_000);
+    },
+  },
+  {
     // Claude's questions (AskUserQuestion, SA-114): a card with each question's options, a multi-select and Other.
     name: 'ask-question-answer',
     prompt: 'E2E answer Claude questions',

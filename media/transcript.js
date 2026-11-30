@@ -306,8 +306,10 @@
       const following = document.documentElement.scrollHeight - (window.scrollY + window.innerHeight) <= 80;
       // A question card being answered is drawn again whenever the chat changes: what was picked and typed stays.
       const kept = askKeep();
+      const noted = noteKeep();
       chatLive.innerHTML = html;
       askRestore(kept);
+      noteRestore(noted);
       if (following) window.scrollTo(0, document.documentElement.scrollHeight);
     }
 
@@ -370,6 +372,68 @@
       else vscode.postMessage({ command: 'chatPermission', requestId: card.dataset.request, allow: false });
     }
 
+    // ---------- Deny with note on a permission card (SA-118) ----------
+
+    /** The open note box of the waiting card, what is typed in it and whether it has the focus, kept across redraws. */
+    function noteKeep() {
+      const box = chatLive.querySelector('.chat-permission.active .perm-note:not([hidden])');
+      const i = box?.querySelector('input[data-deny-text]');
+      if (!box || !i) return undefined;
+      const focused = document.activeElement === i;
+      return { request: box.closest('.chat-permission').dataset.request, value: i.value, focused, start: i.selectionStart, end: i.selectionEnd };
+    }
+
+    function noteRestore(kept) {
+      if (!kept) return;
+      const card = [...chatLive.querySelectorAll('.chat-permission.active')].find((c) => c.dataset.request === kept.request);
+      if (!card) return;
+      const i = noteOpen(card, false);
+      if (!i) return;
+      i.value = kept.value;
+      noteUpdate(card);
+      if (kept.focused) {
+        i.focus();
+        if (kept.start != null) i.setSelectionRange(kept.start, kept.end);
+      }
+    }
+
+    /** Opens the card's note box; its text input, focused when `focus`. */
+    function noteOpen(card, focus) {
+      const box = card.querySelector('.perm-note');
+      const i = box?.querySelector('input[data-deny-text]');
+      if (!box || !i) return undefined;
+      box.hidden = false;
+      if (focus) i.focus();
+      return i;
+    }
+
+    function noteClose(card) {
+      const box = card.querySelector('.perm-note');
+      if (!box) return;
+      box.hidden = true;
+      const i = box.querySelector('input[data-deny-text]');
+      if (i) i.value = '';
+      noteUpdate(card);
+      card.querySelector('button[data-deny-note="open"]')?.focus();
+    }
+
+    /** The note's send button is enabled once something is typed. */
+    function noteUpdate(card) {
+      const b = card.querySelector('button[data-deny-note="send"]');
+      const i = card.querySelector('input[data-deny-text]');
+      if (b && i && !b.dataset.sent) b.disabled = !i.value.trim();
+    }
+
+    function noteSend(card) {
+      const b = card.querySelector('button[data-deny-note="send"]');
+      const i = card.querySelector('input[data-deny-text]');
+      const note = (i?.value || '').trim();
+      if (!b || b.disabled || !note) return;
+      card.querySelectorAll('.perm-actions button, .perm-note button, .perm-note input').forEach((x) => (x.disabled = true));
+      b.dataset.sent = '1';
+      vscode.postMessage({ command: 'chatDenyNote', requestId: card.dataset.request, note });
+    }
+
     if (chat && chatMode) {
       chatMode.innerHTML = chat.modes.map((m) => `<option value="${esc(m.id)}" title="${esc(m.title)}">${esc(m.label)}</option>`).join('');
       chatMode.value = chat.mode;
@@ -396,6 +460,32 @@
           session: perm === 'session',
           project: perm === 'project',
         });
+      });
+      // Deny with note: the button opens the note box; Enter or its Deny sends the deny with the note, Escape or Cancel
+      // closes it. The extension redraws the card once it is answered.
+      chatLive?.addEventListener('click', (e) => {
+        const b = e.target.closest('button[data-deny-note]');
+        const card = b?.closest('.chat-permission.active');
+        if (!card || b.disabled) return;
+        if (b.dataset.denyNote === 'open') noteOpen(card, true);
+        else if (b.dataset.denyNote === 'cancel') noteClose(card);
+        else noteSend(card);
+      });
+      chatLive?.addEventListener('input', (e) => {
+        const card = e.target.matches('input[data-deny-text]') && e.target.closest('.chat-permission.active');
+        if (card) noteUpdate(card);
+      });
+      chatLive?.addEventListener('keydown', (e) => {
+        if (e.isComposing || !e.target.matches('.chat-permission.active input[data-deny-text]')) return;
+        const card = e.target.closest('.chat-permission');
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          noteSend(card);
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          noteClose(card);
+        }
       });
       // Claude's questions (AskUserQuestion): typing under Other picks Other; Enter there sends once every question
       // has an answer; Send answers and Skip go to the extension, which redraws the card.

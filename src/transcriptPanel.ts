@@ -1350,6 +1350,15 @@ export class TranscriptPanels {
           }
           break;
         }
+        case 'chatDenyNote': {
+          // Deny with note on a permission card (SA-118): Claude gets the note with the deny. A card that is no longer
+          // the open one changes nothing; it is drawn again so its buttons come back.
+          const chat = tab.chat ?? tab.ending;
+          if (typeof msg.requestId === 'string' && !chat?.denyWithNote?.(msg.requestId, msg.note)) {
+            this.postChat(tab);
+          }
+          break;
+        }
         case 'copyId':
         case 'openRawFile':
         case 'openPr':

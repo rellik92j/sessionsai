@@ -11,7 +11,11 @@ const {
   ASK_SKIP_MESSAGE,
   askQuestions,
   DENY_MESSAGE,
+  denyNoteMessage,
   MAX_ANSWER_CHARS,
+  MAX_DENY_NOTE_CHARS,
+  PLAN_DENY_NOTE_PREFIX,
+  USER_DENY_NOTE_PREFIX,
   questionAnswers,
   denyLine,
   ENDED_DENY_MESSAGE,
@@ -819,6 +823,87 @@ test('plan mode: ExitPlanMode shows the plan with Approve plan and Keep planning
     );
     assert.match(renderLive(live.pieces, true), approve ? /Plan approved/ : /Plan not approved/);
   }
+});
+
+// ---------- Deny with note (SA-118) ----------
+
+/** The permissions fixture applied up to its first tool result: two cards waiting, req-b1 then req-e1. */
+function twoCards() {
+  const events = readStream('permissions.jsonl');
+  const live = new LiveChat();
+  live.addUser('Make the out folder and fix the typo in notes.txt.', false);
+  const firstResult = events.findIndex((e) => e.type === 'user' && Array.isArray(e.message.content) && e.message.content[0]?.type === 'tool_result');
+  for (const ev of events.slice(0, firstResult)) {
+    assert.equal(live.apply(ev).reply, undefined);
+  }
+  return live;
+}
+
+test('Deny with note: the typed note reaches Claude in the deny message; plain Deny is unchanged', () => {
+  const live = twoCards();
+  let html = renderLive(live.pieces, true);
+  assert.equal((html.match(/data-deny-note="open"/g) ?? []).length, 1, 'only the waiting card offers Deny with note');
+  assert.match(html, /data-deny-note="open" data-request="req-b1"[\s\S]*Deny with note…/);
+  assert.match(html, /<div class="perm-note" hidden>[\s\S]*data-deny-text maxlength="2000"/, 'the note box starts closed');
+
+  // Out of order, or for a card that is not waiting: nothing is sent.
+  assert.equal(live.denyWithNoteLine('req-e1', 'no'), undefined);
+  assert.equal(live.denyWithNoteLine('nope', 'no'), undefined);
+
+  const line = live.denyWithNoteLine('req-b1', '  Put it under build/ instead.\n');
+  assert.equal(line, denyLine('req-b1', 'The user declined this tool call and said: Put it under build/ instead.'));
+  assert.deepEqual(JSON.parse(line).response, {
+    subtype: 'success',
+    request_id: 'req-b1',
+    response: { behavior: 'deny', message: `${USER_DENY_NOTE_PREFIX}Put it under build/ instead.` },
+  });
+  assert.equal(live.denyWithNoteLine('req-b1', 'again'), undefined, 'already answered');
+  html = renderLive(live.pieces, true);
+  assert.match(html, /perm-outcome denied[\s\S]*Denied[\s\S]*You said: Put it under build\/ instead\./);
+  assert.equal(live.pieces.find((p) => p.kind === 'tool' && p.toolUseId === 'toolu_B1').status, 'denied');
+
+  // Plain Deny on the next card: the fixed message, as before, and no note shown.
+  const deny = JSON.parse(live.answer('req-e1', false));
+  assert.deepEqual(deny.response.response, { behavior: 'deny', message: USER_DENY_MESSAGE });
+  assert.equal(live.pieces.filter((p) => p.kind === 'permission' && p.note).length, 1);
+});
+
+test('Deny with note: an empty note denies as plain Deny; a long one is cut; its tool result counts as denied', () => {
+  for (const note of ['', '   \n ', undefined, 42]) {
+    const live = twoCards();
+    assert.deepEqual(JSON.parse(live.denyWithNoteLine('req-b1', note)).response.response, { behavior: 'deny', message: USER_DENY_MESSAGE });
+    assert.equal(live.pieces.find((p) => p.kind === 'permission').note, undefined);
+  }
+  const live = twoCards();
+  const message = JSON.parse(live.denyWithNoteLine('req-b1', 'x'.repeat(MAX_DENY_NOTE_CHARS + 50))).response.response.message;
+  assert.equal(message, USER_DENY_NOTE_PREFIX + 'x'.repeat(MAX_DENY_NOTE_CHARS));
+
+  // A tool result carrying a note-deny message is the extension's own deny, not a failure.
+  const other = new LiveChat();
+  other.addUser('go', false);
+  other.apply({ type: 'assistant', message: { id: 'm-n', role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_N1', name: 'Bash', input: { command: 'ls' } }] }, uuid: 'n-1' });
+  other.apply({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_N1', is_error: true, content: `${USER_DENY_NOTE_PREFIX}not now` }] }, uuid: 'n-2' });
+  const tool = other.pieces.find((p) => p.kind === 'tool');
+  assert.ok(tool, 'the tool call is shown');
+  assert.equal(tool.status, 'denied');
+
+  // A question card has Skip, not Deny with note.
+  const { live: asked } = askCard();
+  assert.doesNotMatch(renderLive(asked.pieces, true), /data-deny-note/);
+  assert.equal(asked.denyWithNoteLine(asked.pendingPermissions()[0].requestId, 'x'), undefined);
+});
+
+test('Deny with note on a plan card: Keep planning with note sends the note in the plan deny', () => {
+  const live = new LiveChat();
+  live.addUser('Plan a greeting module.', false);
+  for (const ev of readStream('plan.jsonl')) {
+    live.apply(ev);
+  }
+  assert.match(renderLive(live.pieces, true), /data-deny-note="open" data-request="req-plan"[\s\S]*Keep planning with note…/);
+  const reply = JSON.parse(live.denyWithNoteLine('req-plan', 'Add a test for the empty name.'));
+  assert.deepEqual(reply.response.response, { behavior: 'deny', message: denyNoteMessage('Add a test for the empty name.', true) });
+  assert.ok(reply.response.response.message.startsWith(PLAN_DENY_NOTE_PREFIX));
+  assert.match(renderLive(live.pieces, true), /Plan not approved[\s\S]*You said: Add a test for the empty name\./);
 });
 
 // ---------- Claude's questions: AskUserQuestion (SA-114) ----------

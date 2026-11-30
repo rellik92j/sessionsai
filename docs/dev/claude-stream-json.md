@@ -229,6 +229,13 @@ Both were tested and worked: an allowed Write created the file and the result's 
 listed one denial. A denial by the host emits no `system`/`permission_denied` event; the error tool result and
 `permission_denials` are the record of it.
 
+A deny whose `message` carries the user's own words reaches the model the same way (checked again for SA-118, Claude
+Code 2.1.332, `--model haiku`, in a throwaway session deleted afterwards). With `message` set to "The user declined this
+tool call and said: name the file greeting.txt instead", the stdout `user` event and the log both held a
+`tool_result` with `is_error: true` and exactly that text as `content` (the log's `toolUseResult` is the same text
+with `Error: ` in front). The model quoted it and retried the Write as `greeting.txt`. Deny with note on a card sends
+this shape; plain Deny keeps its fixed message.
+
 The process blocks on the request until it is answered, so the extension must answer every `can_use_tool` (or
 interrupt the turn) or the chat hangs. `permission_suggestions` are the "always allow" options the terminal offers.
 Replying with them is section 6a.

@@ -9,6 +9,7 @@ import {
   LOCAL_SETTINGS_FILE,
   LocalRuleGrant,
   MAX_ANSWER_CHARS,
+  MAX_DENY_NOTE_CHARS,
   MODE_NAMES,
   PERMISSION_MODES,
   PermissionMode,
@@ -191,6 +192,22 @@ export function describeGrant(g: SessionGrant): string {
 
 const grantsText = (grants: SessionGrant[]) => grants.map(describeGrant).join('; ');
 
+/** Deny with note on a card's button row: opens the note box below it (SA-118). */
+function denyNoteButton(rid: string, plan: boolean): string {
+  const title = plan ? 'Keep planning, and tell Claude what to change in the plan' : 'Decline it, and tell Claude why or what to do instead';
+  return `<button class="btn" data-deny-note="open" data-request="${rid}" title="${title}"><i class="codicon codicon-comment"></i><span>${plan ? 'Keep planning with note…' : 'Deny with note…'}</span></button>`;
+}
+
+/** The note box Deny with note opens: hidden until then. Enter or its button sends the deny with the note, Escape closes it. */
+function denyNoteBox(rid: string, plan: boolean): string {
+  const label = plan ? 'What Claude should change in the plan' : 'Why you deny it, for Claude';
+  return (
+    `<div class="perm-note" hidden><input type="text" class="perm-note-text" data-deny-text maxlength="${MAX_DENY_NOTE_CHARS}" placeholder="${plan ? 'What should change in the plan?' : 'Why, or what to do instead?'}" aria-label="${label}">` +
+    `<button class="btn" data-deny-note="send" data-request="${rid}" disabled title="${plan ? 'Keep planning: Claude gets your note' : 'Decline it: Claude gets your note'}"><i class="codicon codicon-send"></i><span>${plan ? 'Keep planning' : 'Deny'}</span></button>` +
+    `<button class="btn" data-deny-note="cancel" data-request="${rid}" title="Close the note without answering"><span>Cancel</span></button></div>`
+  );
+}
+
 /**
  * A permission card: what Claude wants to run, with Allow and Deny while it is the one waiting (`active`), and Allow
  * for this session when the request offers grants Claude Code keeps for the running process, and Always allow when it
@@ -229,7 +246,7 @@ function renderPermission(p: PermissionPiece, active: boolean): string {
       (grants ? `<div class="perm-sub perm-grants">For this session: ${escapeHtml(grants)}.</div>` : '') +
       (saves ? `<div class="perm-sub perm-save">Always allow saves <code>${escapeHtml(saves)}</code> to ${LOCAL_SETTINGS_FILE}.</div>` : '');
     foot = active
-      ? `<div class="perm-actions"><button class="btn primary" data-perm="allow" data-request="${rid}" title="${plan ? 'Approve the plan: Claude starts on it' : 'Let it run this once'}"><i class="codicon codicon-check"></i><span>${plan ? 'Approve plan' : 'Allow'}</span></button>${session}${always}<button class="btn" data-perm="deny" data-request="${rid}" title="${plan ? 'Keep planning: Claude waits for your feedback' : 'Decline it: Claude carries on without it'}"><i class="codicon codicon-close"></i><span>${plan ? 'Keep planning' : 'Deny'}</span></button></div>${subs}`
+      ? `<div class="perm-actions"><button class="btn primary" data-perm="allow" data-request="${rid}" title="${plan ? 'Approve the plan: Claude starts on it' : 'Let it run this once'}"><i class="codicon codicon-check"></i><span>${plan ? 'Approve plan' : 'Allow'}</span></button>${session}${always}<button class="btn" data-perm="deny" data-request="${rid}" title="${plan ? 'Keep planning: Claude waits for your feedback' : 'Decline it: Claude carries on without it'}"><i class="codicon codicon-close"></i><span>${plan ? 'Keep planning' : 'Deny'}</span></button>${denyNoteButton(rid, plan)}</div>${denyNoteBox(rid, plan)}${subs}`
       : '<div class="perm-outcome waiting"><i class="codicon codicon-history"></i><span>Waiting: answer the request above first.</span></div>';
   } else if (p.state === 'cancelled') {
     // Withdrawn by Claude Code: the Remote Control side answered it first. What it answered shows in the transcript.
@@ -245,7 +262,8 @@ function renderPermission(p: PermissionPiece, active: boolean): string {
     const icon = p.forSession ? 'check-all' : p.saved ? 'save' : 'check';
     foot = `<div class="perm-outcome allowed"><i class="codicon codicon-${icon}"></i><span>${escapeHtml(what)}</span></div>`;
   } else {
-    foot = `<div class="perm-outcome denied"><i class="codicon codicon-circle-slash"></i><span>${plan ? 'Plan not approved' : 'Denied'}${p.why ? `. ${escapeHtml(p.why)}` : ''}</span></div>`;
+    const note = p.note ? `<div class="perm-sub perm-note-sent">You said: ${escapeHtml(p.note)}</div>` : '';
+    foot = `<div class="perm-outcome denied"><i class="codicon codicon-circle-slash"></i><span>${plan ? 'Plan not approved' : 'Denied'}${p.why ? `. ${escapeHtml(p.why)}` : ''}</span></div>${note}`;
   }
   return `<div class="chat-permission ${p.state}${active ? ' active' : ''}" data-request="${rid}" role="group" aria-label="${plan ? 'Plan approval' : `Permission for ${escapeHtml(p.toolName)}`}"><div class="perm-head">${head}</div>${desc}${blocked}${body}${foot}</div>`;
 }

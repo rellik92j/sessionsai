@@ -1188,6 +1188,23 @@ body.has-composer .fab { bottom: calc(var(--composer-h, 110px) + 12px); }
 .perm-outcome { display: flex; align-items: center; gap: 6px; margin-top: 8px; color: var(--muted); }
 .perm-outcome.allowed .codicon { color: var(--vscode-testing-iconPassed, var(--vscode-charts-green, #388a34)); }
 .perm-outcome.denied .codicon { color: var(--red); }
+/* Deny with note: the note box opens under the card's buttons (SA-118). */
+.perm-note { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
+.perm-note[hidden] { display: none; }
+.perm-note .btn:disabled { opacity: 0.5; cursor: default; }
+.perm-note-text {
+  flex: 1 1 240px;
+  min-width: 0;
+  padding: 3px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--vscode-input-border, var(--hairline));
+  background: var(--vscode-input-background);
+  color: var(--vscode-input-foreground);
+  font: inherit;
+}
+.perm-note-text:focus { outline: 1px solid var(--vscode-focusBorder); outline-offset: -1px; }
+.perm-note-text:disabled { opacity: 0.6; }
+.perm-note-sent { white-space: pre-wrap; word-break: break-word; }
 /* Claude's questions (AskUserQuestion): each question with its options, an Other box, and the answers once sent. */
 .ask-q { margin: 9px 0 0; padding: 0; border: 0; min-width: 0; }
 .ask-q legend { padding: 0; margin-bottom: 4px; }
