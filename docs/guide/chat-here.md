@@ -178,6 +178,19 @@ Use the arrow keys and Enter or Tab, or click, to put a command in the box, read
 - Commands Claude Code marks as terminal commands are marked "terminal": some still work here, and the others say so in the reply.
 - Copilot CLI sessions have no list.
 
+## @-mentions: the @ menu
+
+Type `@` at the start of the message box or after a space to mention a file or folder in the session's folder, as you would in Claude Code's terminal. A list of the folder's files and folders opens; keep typing part of a name or path to narrow it. The arrow keys and Enter or Tab, or a click, put `@path` and a space in the box; Escape closes the list. Nothing is sent until you send it. A path you have typed out in full at the end of a message goes with one Enter.
+
+Claude Code reads a mentioned file into your message itself, so Claude sees its content without having to open it; a mentioned folder comes with a list of what is in it. A path with a space in it goes in quoted, as `@"my folder/notes.txt"`. To type one by hand, start it with `@"`, since a space ends a mention that has no quote.
+
+- In a Git repository the list leaves out what `.gitignore` excludes. In any other folder it leaves out `.git` and `node_modules`.
+- The list holds up to 5,000 files and folders, the ones nearest the top of the folder first, and says so when there are more.
+- It is read when you first type `@` in a tab, and read again when you type `@` more than half a minute later, so new files show up.
+- A new session's tab (Start a new session here) lists the folder the session will start in.
+- An `@` inside a word, as in an email address, opens nothing.
+- Copilot CLI sessions have no @ menu. Copilot CLI doesn't read a mentioned file into the message the way Claude Code does, so the list would offer less than it seems to.
+
 ## Chat with a Copilot CLI session
 
 A GitHub Copilot CLI session's message box starts on **Chat here** as well. Copilot CLI has no long-lived chat mode, so each message runs one `copilot --resume=<id> --output-format json` process in the session's folder, with your message on its standard input, so quotes, line breaks, `%`, `$` and backticks arrive as typed, whatever their length. Every message continues the same session and its log.

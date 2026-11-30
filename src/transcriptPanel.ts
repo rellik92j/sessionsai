@@ -30,6 +30,7 @@ import { attentionMessage, chatAttention, ChatSeen } from './chatNotify';
 import { chatModes, chatSpeaker, chatStateMessage, liveTodos, NoticeButton, renderLive, renderTodos } from './chatView';
 import { COPILOT_EXECUTABLE, CopilotChat, DEFAULT_COPILOT_MODE, isCopilotMode } from './copilotChat';
 import { killTurnTree, turnSpawnOptions } from './copilotProcess';
+import { listMentionFiles } from './fileMentions';
 import { escapeHtml, formatDateTime, formatTokens, formatUsd } from './format';
 import { collectInsights, editsAsDiff, FileTouch, SessionInsights, TodoStatus, TodoTracker, todoTracker } from './insights';
 import { cacheExpiry, COORD_MS, DEFAULT_SPEND_CAP_USD, KeepWarm, KeptWarm, MIN_LEFT_MS, lastWarmed, SessionCacheState, sessionCacheState, SharedState } from './keepWarm';
@@ -1259,6 +1260,16 @@ export class TranscriptPanels {
         this.setFocused(tab, msg.focused === true);
         return;
       }
+      if (msg?.command === 'mentionFiles') {
+        // The `@` menu's list (SA-124): the session's folder, listed when the page asks, never per keystroke.
+        if (!tab.run && isClaude(tab.session)) {
+          const list = await listMentionFiles(projectPath(tab.session));
+          if (!tab.disposed) {
+            panelPost(tab, { type: 'mentionFiles', ...list });
+          }
+        }
+        return;
+      }
       if (msg?.command === 'loadImages') {
         // Thumbnails that came into view. Read from the log the page was drawn from, by the ids drawn, never by a path.
         const shown = tab.images;
@@ -2191,6 +2202,7 @@ export class TranscriptPanels {
       codiconCss: webview.asWebviewUri(vscode.Uri.joinPath(this.codiconsUri, 'codicon.css')).toString(),
       css: webview.asWebviewUri(vscode.Uri.joinPath(this.mediaUri, 'transcript.css')).toString(),
       js: webview.asWebviewUri(vscode.Uri.joinPath(this.mediaUri, 'transcript.js')).toString(),
+      mentionsJs: webview.asWebviewUri(vscode.Uri.joinPath(this.mediaUri, 'mentions.js')).toString(),
     };
     const parts = pageParts(session, entries, options);
     const shown = tab.shown;
@@ -2701,6 +2713,8 @@ interface HtmlOptions {
   codiconCss: string;
   css: string;
   js: string;
+  /** media/mentions.js, which transcript.js uses for the `@` menu; the page loads it first. */
+  mentionsJs?: string;
 }
 
 const CLAUDE_MARK = `<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><g stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M12 3.5v17M3.5 12h17M6 6l12 12M18 6L6 18"/></g></svg>`;
@@ -3058,6 +3072,8 @@ function composerData(session: SessionInfo, o: HtmlOptions) {
       todos: o.chat.todos ?? '',
       // The `/` menu's rows (slashCommands.ts): empty offers no menu.
       commands: o.chat.commands ?? [],
+      // The `@` menu of the folder's files (SA-124): Claude Code only, which reads a mentioned file in itself.
+      mentions: own === 'claude' || undefined,
       // Who works in the background, and who replies, for the message box's and the chat bar's wording.
       tool: SOURCES[own].label,
       assistant: chatSpeaker(own).name,
@@ -3110,6 +3126,7 @@ function renderComposer(session: SessionInfo, o: HtmlOptions): string {
     </div>
     <div class="composer-menu" id="composer-menu" role="menu" hidden></div>
     ${o.chat ? '<div class="composer-menu slash-menu" id="slash-menu" role="listbox" aria-label="Slash commands and skills" hidden></div>' : ''}
+    ${o.chat && !copilot ? '<div class="composer-menu slash-menu mention-menu" id="mention-menu" role="listbox" aria-label="Files and folders to mention" hidden></div>' : ''}
   </div>
   <div class="composer-status" id="composer-status" aria-live="polite"></div>
 </footer>`;
@@ -3632,7 +3649,7 @@ ${o.chat && !sub ? '<section class="chat-live" id="chat-live" aria-label="Chat i
 ${sub ? '' : renderComposer(session, o)}
 ${renderSide(parts.side)}
 <button class="fab" id="jump" title="Jump to latest"><i class="codicon codicon-arrow-down"></i></button>
-<script nonce="${nonce}" src="${o.js}"></script>
+${o.mentionsJs ? `<script nonce="${nonce}" src="${o.mentionsJs}"></script>\n` : ''}<script nonce="${nonce}" src="${o.js}"></script>
 </body>
 </html>`;
 }

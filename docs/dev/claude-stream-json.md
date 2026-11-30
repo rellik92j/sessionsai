@@ -1212,3 +1212,55 @@ and `withDetails` in `src/slashCommands.ts`):
    description, the terminal note and the aliases. Typing an alias finds its command, after the names typed out in
    full and before the names that start with the word, and the row shows which alias matched. An alias typed out in
    full goes with one Enter, as typed.
+
+## 19. `@path` mentions in a user turn
+
+Finding for SA-124, tested on 2026-11-30 against the same `2.1.332`, the native `claude.exe` on Windows 11, `haiku`,
+`--setting-sources project --strict-mcp-config`, the chat's stream-json flags (`--verbose --replay-user-messages`),
+`--permission-mode dontAsk` and `--disallowedTools "Read Bash Glob Grep"`, so Claude could not open a file itself. A
+throwaway folder held `notes.txt` and `my folder/secret file.txt`, each with a different codeword. Three new sessions
+of one turn each; their logs, the folder and the driver's files were deleted afterwards.
+
+**A user turn on stdin expands `@path` as the interactive CLI does.** The turn's text is sent as typed:
+
+```json
+{"type":"user","message":{"role":"user","content":"What codeword does @notes.txt give? …"},"parent_tool_use_id":null,"session_id":""}
+```
+
+| Mention | What happened |
+|---|---|
+| `@notes.txt` (relative, no quote) | Answered with the file's codeword, with no tool call. |
+| `@"my folder/secret file.txt"` (double quotes, `/` on Windows) | The same. |
+| `@"my folder"` (a folder) | Claude listed what is in it. |
+| `@missing.txt` | Nothing attached; the text stays as typed and Claude said it could not see it. |
+
+**What the log gets.** The user record keeps the text as typed (with `@…`). Right after it comes an `attachment`
+record per mention, as Claude Code's other attachments are logged:
+
+```json
+{"type":"attachment","attachment":{"type":"file","filename":"<folder>\\notes.txt","content":{"type":"text","file":{"filePath":"<folder>\\notes.txt","content":"<the file's text>","numLines":2,"startLine":1,"totalLines":2}},"displayPath":"notes.txt"},"uuid":"<uuid>","…":"…"}
+{"type":"attachment","attachment":{"type":"directory","path":"<folder>\\my folder","content":"secret file.txt","displayPath":"my folder"},"uuid":"<uuid>","…":"…"}
+```
+
+What the model is sent is a synthetic Read call and its result as `<system-reminder>`s ahead of the turn (seen in the
+`api-request-blob` records), for a folder an `ls`. The `isReplay` echo on stdout is the text as typed. The transcript
+parser already skips `attachment` records it has no use for, so a mentioned file's content is not drawn twice.
+
+**Copilot CLI** (1.0.117, the same check on its piped stdin, a throwaway session deleted afterwards) is different:
+`@notes.txt` became an entry in the `user.message` record's `attachments` (`type: "file"`, a path and a line count,
+not the content), and the model, with its `view` tool denied, said it could not see the file. The quoted
+`@"my folder/secret file.txt"` was not recognised at all. See `copilot-chat.md`.
+
+### What the chat does with this (SA-124)
+
+1. **The menu.** `@` at the start of the box or after whitespace, in a Claude Code Chat here tab (a new session's
+   tab too), opens a list of the session folder's files and folders (`#mention-menu`). Picking one puts `@path ` in
+   the box, or `@"path" ` when the path has whitespace; a folder goes by its name, without a trailing `/`. The text
+   handling is `media/mentions.js`, which the page loads before `transcript.js` and the unit tests require.
+2. **The list.** `listMentionFiles` in `src/fileMentions.ts`: `git ls-files --cached --others --exclude-standard -z`
+   in the folder (so `.gitignore` holds), plus the folders those files are in; outside a repository, or if git
+   fails, a breadth-first walk that skips `.git` and `node_modules`. Shallowest first, at most 5,000 entries, in about
+   3 s. A folder that is missing gives an empty list and no menu.
+3. **When.** The page asks (`mentionFiles`) when an `@` is typed and its list is missing or more than 30 s old;
+   filtering is in the page, so no keystroke waits on the disk.
+4. **Copilot CLI tabs have no menu**, for the reasons above.

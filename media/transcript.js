@@ -1026,13 +1026,159 @@
       input.addEventListener('mouseup', renderSlash);
     }
 
+    // ---------- the @ menu (Chat here, Claude Code) ----------
+
+    // An `@` at the start of the box or after a space opens a list of the files and folders in the session's folder,
+    // which Claude Code reads in when the message names one (SA-124). It works like the / menu: typing filters, the
+    // arrows move, Enter or Tab puts `@path ` in the box (nothing is sent), Escape closes it. The extension lists the
+    // folder when the page asks, at most once in MENTION_FRESH_MS, so typing never waits on the disk. The text handling
+    // is media/mentions.js.
+    const mentionBox = document.getElementById('mention-menu');
+    const mentions = window.SessionsMentions;
+    const MENTION_FRESH_MS = 30_000;
+    /** The folder's list as the extension last sent it, with when it came; null until then. */
+    let mentionList = null;
+    let mentionAsked = 0;
+    let mentionRows = [];
+    let mentionActive = 0;
+    let mentionQuery = null;
+    /** Where the `@` Escape closed the list at: it stays closed while the cursor is still in that mention. */
+    let mentionDismissed = -1;
+
+    /** The mention the cursor is at the end of (`{ start, query }`), when the box offers the menu; else null. */
+    function mentionTyped() {
+      if (!mentionBox || !mentions || target !== 'here' || !(chat && chat.mentions)) return null;
+      if (input.selectionStart !== input.selectionEnd) return null;
+      return mentions.mentionAt(input.value, input.selectionStart);
+    }
+
+    /** Asks the extension for the folder's list, unless one came (or was asked for) in the last MENTION_FRESH_MS. */
+    function askMentions() {
+      const now = Date.now();
+      if (now - mentionAsked < MENTION_FRESH_MS || (mentionList && now - mentionList.at < MENTION_FRESH_MS)) return;
+      mentionAsked = now;
+      vscode.postMessage({ command: 'mentionFiles' });
+    }
+
+    function closeMention() {
+      if (!mentionBox || mentionBox.hidden) return;
+      mentionBox.hidden = true;
+      mentionBox.innerHTML = '';
+      mentionRows = [];
+      input.setAttribute('aria-expanded', 'false');
+      input.setAttribute('aria-controls', 'slash-menu');
+      input.removeAttribute('aria-activedescendant');
+    }
+
+    function renderMention() {
+      const m = mentionTyped();
+      if (!m) mentionDismissed = -1;
+      if (!m || m.start === mentionDismissed || document.activeElement !== input) {
+        mentionQuery = null;
+        closeMention();
+        return;
+      }
+      askMentions();
+      if (m.query !== mentionQuery) mentionActive = 0;
+      mentionQuery = m.query;
+      const ranked = mentionList ? mentions.rankMentions(mentionList.entries, m.query) : { rows: [], more: 0 };
+      mentionRows = ranked.rows;
+      if (!mentionRows.length) {
+        closeMention();
+        return;
+      }
+      mentionActive = Math.min(mentionActive, mentionRows.length - 1);
+      const more = ranked.more
+        ? `${ranked.more} more: type more of the name or path.`
+        : mentionList.truncated
+          ? `Only the first ${mentionList.entries.length.toLocaleString()} files and folders are listed.`
+          : '';
+      mentionBox.innerHTML =
+        mentionRows
+          .map((p, i) => {
+            const dir = p.endsWith('/');
+            const bare = dir ? p.slice(0, -1) : p;
+            const cut = bare.lastIndexOf('/');
+            return (
+              `<div role="option" id="mention-opt-${i}" class="slash-item${i === mentionActive ? ' active' : ''}" aria-selected="${i === mentionActive}" data-mention="${i}" data-path="${esc(p)}" title="${esc(p)}">` +
+              `<i class="codicon codicon-${dir ? 'folder' : 'file'}"></i>` +
+              `<span class="slash-name">${esc(bare.slice(cut + 1))}${dir ? '/' : ''}</span>` +
+              (cut >= 0 ? `<span class="slash-note">${esc(bare.slice(0, cut + 1))}</span>` : '') +
+              `</div>`
+            );
+          })
+          .join('') + (more ? `<div class="mention-more">${esc(more)}</div>` : '');
+      mentionBox.hidden = false;
+      input.setAttribute('aria-controls', 'mention-menu');
+      input.setAttribute('aria-expanded', 'true');
+      input.setAttribute('aria-activedescendant', `mention-opt-${mentionActive}`);
+      // The list's own scroll only, as for the / menu.
+      const row = mentionBox.children[mentionActive];
+      if (row) {
+        if (row.offsetTop < mentionBox.scrollTop) mentionBox.scrollTop = row.offsetTop;
+        else if (row.offsetTop + row.offsetHeight > mentionBox.scrollTop + mentionBox.clientHeight) mentionBox.scrollTop = row.offsetTop + row.offsetHeight - mentionBox.clientHeight;
+      }
+    }
+
+    /** Puts the picked path's mention and a space in place of what was typed after the `@`; nothing is sent. */
+    function pickMention(i) {
+      const p = mentionRows[i];
+      const m = mentionTyped();
+      if (!p || !m) return;
+      const done = mentions.insertMention(input.value, m.start, input.selectionStart, p);
+      input.value = done.text;
+      input.focus();
+      input.setSelectionRange(done.cursor, done.cursor);
+      closeMention();
+      saveDraft();
+      grow();
+    }
+
+    /** A key in the box while the list is open: true when the list took it. */
+    function mentionKey(e) {
+      if (!mentionBox || mentionBox.hidden || e.isComposing || e.altKey || e.ctrlKey || e.metaKey) return false;
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        mentionActive = (mentionActive + (e.key === 'ArrowDown' ? 1 : -1) + mentionRows.length) % mentionRows.length;
+        renderMention();
+      } else if (e.key === 'Enter' && !e.shiftKey && mentions.typedInFull(mentionRows[mentionActive], mentionQuery)) {
+        // The path is typed out in full (a message that ends with a mention): Enter sends, as it would with no list.
+        closeMention();
+        return false;
+      } else if ((e.key === 'Enter' || e.key === 'Tab') && !e.shiftKey) {
+        pickMention(mentionActive);
+      } else if (e.key === 'Escape') {
+        mentionDismissed = mentionTyped()?.start ?? -1;
+        closeMention();
+        e.stopPropagation();
+      } else {
+        return false;
+      }
+      e.preventDefault();
+      return true;
+    }
+
+    if (mentionBox) {
+      mentionBox.addEventListener('mousedown', (e) => e.preventDefault());
+      mentionBox.addEventListener('click', (e) => {
+        const row = e.target.closest('[data-mention]');
+        if (row) pickMention(Number(row.dataset.mention));
+      });
+      input.addEventListener('focus', renderMention);
+      input.addEventListener('blur', closeMention);
+      input.addEventListener('keyup', (e) => {
+        if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') renderMention();
+      });
+      input.addEventListener('mouseup', renderMention);
+    }
+
     input.addEventListener('input', () => {
       grow();
       saveDraft();
       renderSlash();
+      renderMention();
     });
     input.addEventListener('keydown', (e) => {
-      if (slashKey(e)) return;
+      if (slashKey(e) || mentionKey(e)) return;
       if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
         e.preventDefault();
         send(false);
@@ -1068,6 +1214,10 @@
         // Claude Code listed its commands anew (a turn's init): the open list follows.
         slashCommands = e.data.commands;
         renderSlash();
+      } else if (e.data?.type === 'mentionFiles' && Array.isArray(e.data.entries)) {
+        // The folder's list for the @ menu, asked for when an `@` was typed: an open (or waiting) list follows it.
+        mentionList = { entries: e.data.entries.filter((p) => typeof p === 'string'), truncated: !!e.data.truncated, at: Date.now() };
+        renderMention();
       } else if (e.data?.type === 'chatRestore' && (e.data.text || e.data.images)) {
         // Messages that never reached Claude (Stop, or Claude Code would not start) come back to the box, with their
         // images. A refused `/rc` (ifEmpty) comes back only if nothing has been typed since; the chat says why.

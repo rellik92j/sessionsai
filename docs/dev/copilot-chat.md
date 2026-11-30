@@ -93,6 +93,20 @@ bubble and counts as no prompt, and `session.context_cleared` is skipped like an
 behind the turn keeps waiting with its "waits" pill and its Edit and Remove (SA-134). `/reset` and `/new` were not
 tried, nor whether Copilot CLI rolls over by itself when the context fills.
 
+## `@path` mentions: no menu (SA-124)
+
+Checked against GitHub Copilot CLI 1.0.117 on 2026-11-30, a new throwaway session in a throwaway folder holding
+`notes.txt` and `my folder/secret file.txt`, both deleted afterwards. The prompt on stdin asked for both files' content
+with `@notes.txt` and `@"my folder/secret file.txt"`, with `--deny-tool=view --deny-tool=shell`.
+
+- `@notes.txt` was recognised: the `user.message` record got `"attachments":[{"type":"file","path":"<folder>\\notes.txt","displayName":"@notes.txt","taggedFilesEntry":"* <folder>\\notes.txt (2 lines)"}]`.
+  That entry names the file and its length, not its content, and the model (`auto`) answered that it could not see
+  the file, with `view` denied. With `view` allowed (the Read only mode) it could read it as it reads any file.
+- `@"my folder/secret file.txt"` was not recognised: no attachment, and the text went as typed.
+
+So Chat here offers the `@` menu in Claude Code tabs only (claude-stream-json.md section 19). A mention typed by hand
+still goes to Copilot as typed.
+
 ## Permissions
 
 In this mode Copilot CLI cannot ask. A tool call no rule allows is declined at once: the log records
