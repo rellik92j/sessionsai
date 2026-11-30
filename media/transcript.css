@@ -1149,8 +1149,23 @@ body.has-composer .fab { bottom: calc(var(--composer-h, 110px) + 12px); }
   color: var(--vscode-menu-selectionForeground, inherit);
 }
 .slash-name { font-family: var(--vscode-editor-font-family, monospace); flex: none; }
+/* The alias the typed word found the row by, and what the command takes after its name (Claude Code's argument hint). */
+.slash-alias { flex: none; font-family: var(--vscode-editor-font-family, monospace); font-size: 11.5px; color: var(--muted); }
+.slash-alias::before { content: 'alias '; font-family: var(--vscode-font-family, sans-serif); }
+.slash-hint {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 40%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 11.5px;
+  color: var(--muted);
+}
 .slash-note { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--muted); font-size: 11.5px; }
-.slash-item.active .slash-note { color: inherit; opacity: 0.85; }
+.slash-item.active .slash-note,
+.slash-item.active .slash-alias,
+.slash-item.active .slash-hint { color: inherit; opacity: 0.85; }
 .slash-kind { margin-left: auto; flex: none; font-size: 11px; color: var(--muted); }
 .slash-item.active .slash-kind { color: inherit; opacity: 0.85; }
 .slash-item.terminal .slash-name { opacity: 0.75; }

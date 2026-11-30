@@ -6,7 +6,19 @@ const fs = require('fs');
 const path = require('path');
 const { EventEmitter } = require('events');
 const { ClaudeChat, LiveChat } = require('../out/claudeChat');
-const { commandsFromInit, loadReported, MAX_FOLDERS, normalizeReported, sameReported, slashMenu, storedNewest, storeReported } = require('../out/slashCommands');
+const {
+  commandsFromInit,
+  detailsFromInitialize,
+  loadReported,
+  MAX_DESCRIPTION,
+  MAX_FOLDERS,
+  normalizeReported,
+  sameReported,
+  slashMenu,
+  storedNewest,
+  storeReported,
+  withDetails,
+} = require('../out/slashCommands');
 
 const stream = (name) =>
   fs
@@ -125,4 +137,210 @@ test('a chat hands each init’s list to onCommands', async () => {
   await new Promise((r) => setImmediate(r));
   assert.deepEqual(got, [commandsFromInit(inits[0])], 'only the init that has a list');
   await chat.stopNow(10);
+});
+
+// SA-142: the `initialize` reply's descriptions, argument hints and aliases (doc section 18).
+const detailEvents = stream('slash-command-details.jsonl');
+const initializeReply = detailEvents[0];
+const detailInit = detailEvents.find((e) => e.type === 'system' && e.subtype === 'init');
+
+test('initialize: each command’s description, argument hint and aliases; empty and odd fields and entries skipped', () => {
+  const d = detailsFromInitialize(initializeReply.response.response);
+  assert.deepEqual(d['hello-cmd'], { description: 'A synthetic command for the fixture. (project)', argumentHint: '<name>' });
+  assert.deepEqual(d['demo-skill'], { description: 'A synthetic skill for the fixture. (project)' }, 'an empty argument hint is none');
+  assert.deepEqual(d.clear.aliases, ['reset', 'new']);
+  assert.deepEqual(d['code-review'].aliases, ['review']);
+  assert.ok(d['code-review'].description.length <= MAX_DESCRIPTION && d['code-review'].description.length > MAX_DESCRIPTION - 5, 'a long description is cut');
+  assert.ok(d['code-review'].description.endsWith('…'));
+  assert.equal(d.model.aliases, undefined, 'its own name, a number and a name with a space are not aliases');
+  assert.equal(d['demo-plugin:lint'].description, 'A synthetic plugin skill, on two lines. (plugin)', 'one line, trimmed');
+  assert.equal(d['odd-fields'], undefined, 'fields of another type: nothing to keep');
+  assert.equal(d['bad name'], undefined);
+  assert.equal(Object.keys(d).length, 10);
+  assert.equal(detailsFromInitialize(undefined), undefined);
+  assert.equal(detailsFromInitialize({ commands: 'compact' }), undefined, 'another shape');
+  assert.equal(detailsFromInitialize({ models: [] }), undefined, 'no command list');
+  assert.deepEqual(detailsFromInitialize({ commands: [{ name: 'constructor' }, { name: 'compact', description: 'x' }] }), { compact: { description: 'x' } });
+});
+
+test('the menu rows carry the description, argument hint and aliases; aliases Chat here handles itself are left out', () => {
+  const reported = withDetails(commandsFromInit(detailInit), detailsFromInitialize(initializeReply.response.response));
+  const menu = slashMenu('claude', reported);
+  const by = Object.fromEntries(menu.map((c) => [c.name, c]));
+  assert.deepEqual(menu.map((c) => c.name), ['rc', 'remote-control', 'clear', 'reset', 'new', 'demo-skill', 'hello-cmd', 'code-review', 'compact', 'context', 'color', 'focus', 'model', 'demo-plugin:lint']);
+  assert.equal(by['hello-cmd'].description, 'A synthetic command for the fixture. (project)');
+  assert.equal(by['hello-cmd'].argumentHint, '<name>');
+  assert.deepEqual(by['code-review'].aliases, ['review']);
+  assert.equal(by['code-review'].kind, 'skill');
+  assert.equal(by.clear.kind, 'chat', 'still Chat here’s own row');
+  assert.equal(by.clear.description, undefined);
+  assert.equal(by.color.terminal, true);
+  assert.match(by.color.note, /terminal/, 'the terminal note stays beside the description');
+  assert.equal(by.color.description, 'Set the prompt bar color for this session');
+  assert.equal(by.context.argumentHint, undefined);
+  // A Claude Code alias that is one of Chat here's own names is not repeated.
+  const own = slashMenu('claude', withDetails({ commands: ['restart'], skills: [], terminal: [] }, { restart: { aliases: ['new', 'again'] } }));
+  assert.deepEqual(own.at(-1).aliases, ['again']);
+  // With no details (an older CLI, a refused initialize), the rows are names only, as before.
+  assert.deepEqual(slashMenu('claude', commandsFromInit(detailInit)).find((c) => c.name === 'hello-cmd'), { name: 'hello-cmd', kind: 'command' });
+});
+
+test('details only for listed names; stored with the list, read back the same, and lists stored without them still load', () => {
+  const plain = commandsFromInit(detailInit);
+  const details = detailsFromInitialize(initializeReply.response.response);
+  const full = withDetails(plain, details);
+  assert.equal(full.details['odd-fields'], undefined);
+  assert.deepEqual(Object.keys(full.details), ['demo-skill', 'hello-cmd', 'code-review', 'clear', 'compact', 'context', 'color', 'focus', 'model', 'demo-plugin:lint']);
+  assert.deepEqual(withDetails(plain, undefined), plain, 'no details: the list as it was');
+  assert.equal('details' in withDetails(plain, {}), false);
+  assert.equal(withDetails({ commands: ['hello-cmd'], skills: [], terminal: [] }, { other: { description: 'x' } }).details, undefined, 'none for unlisted names');
+  // Through storage (JSON in globalState) and back: the same, so the next identical report stores nothing.
+  const stored = JSON.parse(JSON.stringify(storeReported(undefined, '/work/demo', full)));
+  assert.deepEqual(loadReported(stored, '/work/demo'), full);
+  assert.ok(sameReported(loadReported(stored, '/work/demo'), full));
+  assert.ok(storedNewest(stored, '/work/demo', full));
+  assert.ok(!storedNewest(stored, '/work/demo', plain), 'details gone is a change');
+  // A list stored by a build before SA-142 has no details: it loads as names only.
+  const old = { '/work/old': { commands: ['compact', 'hello-cmd'], skills: [], terminal: [] } };
+  assert.deepEqual(loadReported(old, '/work/old'), { commands: ['compact', 'hello-cmd'], skills: [], terminal: [] });
+  // Details of another shape are dropped; the names stay.
+  for (const bad of ['junk', [1, 2], 42, { 'hello-cmd': 'text' }, { 'hello-cmd': { description: 3 } }]) {
+    assert.deepEqual(normalizeReported({ commands: ['hello-cmd'], skills: [], terminal: [], details: bad }), { commands: ['hello-cmd'], skills: [], terminal: [] }, JSON.stringify(bad));
+  }
+});
+
+/** A ClaudeChat on a fake process; each spawn's `lines` has every line the chat wrote to its stdin, parsed. */
+function fakeChat(extra = {}) {
+  const spawns = [];
+  const spawn = (exe, args) => {
+    const child = new EventEmitter();
+    const lines = [];
+    child.stdin = Object.assign(new EventEmitter(), {
+      write: (l) => {
+        lines.push(JSON.parse(l));
+        return true;
+      },
+      end: () => setImmediate(() => child.emit('exit', 0, null)),
+    });
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.kill = () => setImmediate(() => child.emit('exit', null, 'SIGTERM'));
+    spawns.push({ args, child, lines });
+    return child;
+  };
+  const got = [];
+  const unsent = [];
+  const chat = new ClaudeChat({
+    sessionId: 'sess-slash-0002',
+    mode: 'ask',
+    launch: () => ({ exe: '/bin/claude', cwd: '/work/demo' }),
+    spawn,
+    onChange: () => {},
+    onUnsent: (t) => unsent.push(...t),
+    log: () => {},
+    onCommands: (c) => got.push(c),
+    ...extra,
+  });
+  const emit = async (i, evs) => {
+    spawns[i].child.stdout.emit('data', Buffer.from(evs.map((e) => JSON.stringify(e)).join('\n') + '\n'));
+    await tick();
+  };
+  return { chat, spawns, got, unsent, emit };
+}
+
+const tick = () => new Promise((r) => setImmediate(r));
+/** The fixture's reply, answering the request id the chat sent. */
+const replyTo = (id, ev = initializeReply) => ({ ...ev, response: { ...ev.response, request_id: id } });
+
+test('a chat sends initialize as the process starts, ahead of the message, and the init’s list carries its details', async () => {
+  const { chat, spawns, got, emit } = fakeChat();
+  chat.send('hi');
+  await tick();
+  const [first, second] = spawns[0].lines;
+  assert.equal(first.type, 'control_request');
+  assert.equal(first.request.subtype, 'initialize');
+  assert.deepEqual(Object.keys(first.request), ['subtype'], 'nothing in it but the subtype');
+  assert.equal(second.type, 'user', 'the message is not held back for the reply');
+  await emit(0, [replyTo(first.request_id), ...detailEvents.slice(1, 4)]);
+  assert.equal(got.length, 1);
+  assert.deepEqual(got[0], withDetails(commandsFromInit(detailInit), detailsFromInitialize(initializeReply.response.response)));
+  assert.equal(got[0].details['hello-cmd'].argumentHint, '<name>');
+  // The next turn's init repeats the list: it still has the details.
+  chat.send('again');
+  await tick();
+  await emit(0, detailEvents.slice(1, 4));
+  assert.deepEqual(got[1], got[0]);
+  await chat.stopNow(10);
+});
+
+test('a reply after the init sends the list again with details; a refused or odd reply leaves names only', async () => {
+  {
+    const { chat, spawns, got, emit } = fakeChat();
+    chat.send('hi');
+    await tick();
+    const id = spawns[0].lines[0].request_id;
+    await emit(0, [detailInit]);
+    assert.deepEqual(got, [commandsFromInit(detailInit)], 'names only until the reply');
+    await emit(0, [replyTo(id)]);
+    assert.equal(got.length, 2);
+    assert.equal(got[1].details.clear.aliases[0], 'reset');
+    // A second copy of the reply is not the chat's any more: nothing more is sent.
+    await emit(0, [replyTo(id)]);
+    assert.equal(got.length, 2);
+    await chat.stopNow(10);
+  }
+  {
+    const { chat, spawns, got, emit } = fakeChat();
+    chat.send('hi');
+    await tick();
+    const id = spawns[0].lines[0].request_id;
+    await emit(0, [replyTo(id, detailEvents[4]), detailInit]);
+    assert.deepEqual(got, [commandsFromInit(detailInit)], 'refused: names only');
+    await chat.stopNow(10);
+  }
+  {
+    const { chat, spawns, got, emit } = fakeChat();
+    chat.send('hi');
+    await tick();
+    const id = spawns[0].lines[0].request_id;
+    await emit(0, [{ type: 'control_response', response: { subtype: 'success', request_id: id, response: { models: [] } } }, detailInit]);
+    assert.deepEqual(got, [commandsFromInit(detailInit)], 'no command list in the reply: names only');
+    await chat.stopNow(10);
+  }
+});
+
+test('no initialize without a menu to fill, and a process that dies after only that reply gives the message back', async () => {
+  {
+    const { chat, spawns } = fakeChat({ onCommands: undefined });
+    chat.send('hi');
+    await tick();
+    assert.deepEqual(spawns[0].lines.map((l) => l.type), ['user']);
+    await chat.stopNow(10);
+  }
+  {
+    const { chat, spawns, unsent, emit } = fakeChat();
+    chat.send('lost message');
+    await tick();
+    await emit(0, [replyTo(spawns[0].lines[0].request_id)]);
+    spawns[0].child.emit('exit', 1, null);
+    await tick();
+    assert.deepEqual(unsent, ['lost message']);
+  }
+  {
+    // A new process asks again, and the last one's details do not carry over to its init.
+    const { chat, spawns, got, emit } = fakeChat();
+    chat.send('hi');
+    await tick();
+    await emit(0, [replyTo(spawns[0].lines[0].request_id), ...detailEvents.slice(1, 4)]);
+    spawns[0].child.emit('exit', 1, null);
+    await tick();
+    chat.send('again');
+    await tick();
+    assert.equal(spawns.length, 2);
+    assert.equal(spawns[1].lines[0].request.subtype, 'initialize');
+    assert.notEqual(spawns[1].lines[0].request_id, spawns[0].lines[0].request_id);
+    await emit(1, [detailInit]);
+    assert.deepEqual(got.at(-1), commandsFromInit(detailInit), 'no reply yet from this process: names only');
+    await chat.stopNow(10);
+  }
 });

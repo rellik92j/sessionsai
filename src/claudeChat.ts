@@ -4,7 +4,7 @@
 
 import * as path from 'path';
 import { toolHint } from './sessionParser';
-import { commandsFromInit, ReportedCommands } from './slashCommands';
+import { CommandDetail, commandsFromInit, detailsFromInitialize, initializeLine, ReportedCommands, withDetails } from './slashCommands';
 import { limitsFromRateLimitEvent, limitsFromUsageReply, UsageLimits, usageRequestLine } from './usageLimits';
 
 /**
@@ -1691,7 +1691,11 @@ export interface ChatOptions {
    * asks for them after a turn ends, at most once every USAGE_ASK_MS, since the event comes only when they change.
    */
   onLimits?: (limits: UsageLimits) => void;
-  /** The slash commands and skills a turn's `init` listed (doc section 18), for the message box's `/` menu. */
+  /**
+   * The slash commands and skills a turn's `init` listed (doc section 18), for the message box's `/` menu. When set,
+   * each process is also sent `initialize` as it starts, and the lists carry the descriptions, argument hints and
+   * aliases its reply gave; without a reply (an older CLI, a refusal) they are names only.
+   */
   onCommands?: (commands: ReportedCommands) => void;
   /** EARLY_TURN_WAIT_MS, shorter in tests. */
   earlyTurnWaitMs?: number;
@@ -1834,7 +1838,10 @@ export class ClaudeChat implements SessionChat {
   private hookEventsRefused = false;
   private lastTurn?: ChatStatus['lastTurn'];
   private requestSeq = 0;
-  /** The message of the running turn, and whether the process has said anything since it was sent. */
+  /**
+   * The message of the running turn, and whether the process has written a whole line since it was sent, the reply to
+   * the chat's `initialize` aside.
+   */
   private inFlight?: ChatMessage;
   private heard = false;
   /** When this chat last heard from its process; its own writes to the log are not another writer's. */
@@ -1871,6 +1878,12 @@ export class ClaudeChat implements SessionChat {
   private remoteOff?: { id: string; timer: ReturnType<typeof setTimeout>; go: () => void };
   /** The chat's own `get_usage` requests waiting for their reply. */
   private usageRequests = new Set<string>();
+  /** The running process's `initialize` request, until its reply comes (SA-142). */
+  private initializeRequest?: string;
+  /** What the running process's `initialize` reply said about each command. */
+  private commandDetails?: Record<string, CommandDetail>;
+  /** The list the running process's last `init` gave, for a reply that comes after it. */
+  private initCommands?: ReportedCommands;
   /** When the chat last asked for the usage limits (0: never). */
   private usageAskedAt = 0;
   /** The model the user picked: every new process starts on it (`--model`), and a running one is switched to it. */
@@ -2409,6 +2422,43 @@ export class ClaudeChat implements SessionChat {
       }
     });
     child.on('exit', (code, signal) => this.onExit(child, code, signal));
+    this.askCommandDetails();
+    return true;
+  }
+
+  /**
+   * Sends `initialize` to a process just started, for the `/` menu's descriptions (doc section 18). Nothing waits for
+   * the reply: the message goes right after it, and Claude Code answered it before the turn's `init` in the probe.
+   */
+  private askCommandDetails(): void {
+    this.commandDetails = undefined;
+    this.initCommands = undefined;
+    this.initializeRequest = undefined;
+    if (!this.opts.onCommands) {
+      return;
+    }
+    this.initializeRequest = `initialize-${++this.requestSeq}`;
+    this.write(initializeLine(this.initializeRequest));
+  }
+
+  /**
+   * A reply to the chat's `initialize`; true when `reply` was it. A refusal, or a reply without a command list (an
+   * older CLI), leaves the menu names only. A reply after the turn's `init` sends that list again, with the details.
+   */
+  private initializeReply(reply: ControlReply): boolean {
+    if (reply.requestId !== this.initializeRequest) {
+      return false;
+    }
+    this.initializeRequest = undefined;
+    const details = reply.ok ? detailsFromInitialize(reply.response) : undefined;
+    if (!details) {
+      this.opts.log(reply.ok ? 'initialize: no command list in the reply; the / menu has names only.' : `initialize refused: ${reply.error}`);
+      return true;
+    }
+    this.commandDetails = details;
+    if (this.initCommands) {
+      this.opts.onCommands?.(withDetails(this.initCommands, details));
+    }
     return true;
   }
 
@@ -2526,7 +2576,6 @@ export class ClaudeChat implements SessionChat {
 
   private onStdout(chunk: string): void {
     this.lastActivity = Date.now();
-    this.heard = true;
     this.stdout += chunk;
     let nl: number;
     let changed = false;
@@ -2541,11 +2590,17 @@ export class ClaudeChat implements SessionChat {
         ev = JSON.parse(line);
       } catch {
         // Not a JSON line (a stray diagnostic): one bad line must not stop the chat.
+        this.heard = true;
         this.opts.log(`stdout (not JSON): ${line.slice(0, 200)}`);
         continue;
       }
       const r = this.live.apply(ev);
       changed ||= r.changed;
+      if (!(r.control && this.initializeReply(r.control))) {
+        // Any line but the `initialize` reply means the process got as far as the message: that reply comes before
+        // it is read, so a process that dies after only that reply gives the message back.
+        this.heard = true;
+      }
       if (r.control && this.remoteReply(r.control)) {
         changed = true;
       }
@@ -2587,7 +2642,8 @@ export class ClaudeChat implements SessionChat {
         }
         this.opts.onInit?.(r.init);
         if (r.init.commands) {
-          this.opts.onCommands?.(r.init.commands);
+          this.initCommands = r.init.commands;
+          this.opts.onCommands?.(withDetails(r.init.commands, this.commandDetails));
         }
       }
       if (this.sessionId === undefined && r.init?.sessionId && !unsafeClaudeSessionId(r.init.sessionId)) {

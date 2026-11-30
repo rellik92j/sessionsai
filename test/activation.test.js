@@ -3481,9 +3481,9 @@ setInterval(() => {}, 1000);
   const answers = (child) => {
     const file = path.join(root, `stdin-${child.pid}.log`);
     const lines = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
-    // The chat's own get_usage request after a turn (SA-83) is not an answer.
+    // The chat's own get_usage request after a turn (SA-83), and its initialize as a process starts (SA-142), are not answers.
     return lines
-      .filter((m) => m.type !== 'user' && m.request?.subtype !== 'get_usage')
+      .filter((m) => m.type !== 'user' && m.request?.subtype !== 'get_usage' && m.request?.subtype !== 'initialize')
       .map((m) => (m.type === 'control_request' ? m.request.subtype : `${m.response.request_id}:${m.response.response.behavior}:${m.response.response.message ?? ''}`));
   };
   try {

@@ -35,7 +35,8 @@
 // An interrupt control request stops either script where it is, as Claude Code does.
 // A session whose log has "no auto mode" in it (its synthetic first prompt) refuses --permission-mode auto: it runs
 // in default and its init reports default.
-// Every init lists the same slash commands and skills (SLASH_COMMANDS), for the message box's `/` menu.
+// Every init lists the same slash commands and skills (SLASH_COMMANDS), for the message box's `/` menu, and the
+// `initialize` control request is answered with their descriptions, argument hints and aliases (COMMAND_DETAILS).
 
 import { appendFileSync, readdirSync, readFileSync, existsSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
@@ -53,6 +54,17 @@ const VERSION = '2.1.332';
 const SLASH_COMMANDS = ['e2e-skill-notes', 'e2e-skill', 'e2e-command', 'compact', 'context', 'clear', 'color'];
 const SKILLS = ['e2e-skill-notes', 'e2e-skill'];
 const TERMINAL_COMMANDS = ['color'];
+// What the `initialize` control reply says about each of them (section 18, SA-142): synthetic text, real shape.
+// `e2e-command` has an alias that no name starts with, so typing it finds the command by its alias alone.
+const COMMAND_DETAILS = {
+  'e2e-skill-notes': { description: 'Synthetic notes skill for the e2e run. (project)', argumentHint: '' },
+  'e2e-skill': { description: 'Synthetic skill for the e2e run. (project)', argumentHint: '' },
+  'e2e-command': { description: 'Synthetic command that greets someone. (project)', argumentHint: '<name>', aliases: ['greet'] },
+  compact: { description: 'Free up context by summarizing the conversation so far', argumentHint: '<optional custom summarization instructions>', builtin: true },
+  context: { description: 'Show current context usage', argumentHint: '', builtin: true },
+  clear: { description: 'Start a new session with empty context', argumentHint: '[name]', aliases: ['reset', 'new'], builtin: true },
+  color: { description: 'Set the prompt bar color for this session', argumentHint: '<color|default>', builtin: true },
+};
 
 const args = process.argv.slice(2);
 // Started with no --resume (and no --no-session-persistence, which is Check now below), it is a new session's first
@@ -780,6 +792,11 @@ function onLine(line) {
       turn.interrupted = true;
       turn.answer?.resolve(undefined);
     }
+  } else if (msg.type === 'control_request' && msg.request?.subtype === 'initialize') {
+    // Answered at once, before any turn's init, as Claude Code does (section 18).
+    note('initialize');
+    const commands = SLASH_COMMANDS.map((name) => ({ name, ...COMMAND_DETAILS[name] }));
+    out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { commands, agents: [], models: [], claude_code_version: VERSION } } });
   } else if (msg.type === 'control_request' && msg.request?.subtype === 'get_usage') {
     usageReply(msg.request_id);
   } else if (msg.type === 'control_request' && msg.request?.subtype === 'remote_control') {

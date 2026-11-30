@@ -1,6 +1,17 @@
 // The `/` menu in Chat here's message box (SA-120): Claude Code's slash commands and skills, as its `system`/`init`
-// reports them (docs/dev/claude-stream-json.md section 18), and the commands Chat here handles itself.
+// reports them, with the descriptions, argument hints and aliases its `initialize` reply adds (SA-142;
+// docs/dev/claude-stream-json.md section 18), and the commands Chat here handles itself.
 // No VS Code imports here, so it can be unit-tested with plain Node.
+
+/** What the `initialize` reply says about one command, beyond its name. Every field may be missing. */
+export interface CommandDetail {
+  /** `description`, cut to MAX_DESCRIPTION. */
+  description?: string;
+  /** `argumentHint`, such as `<name>` or `[low|medium|high]`. */
+  argumentHint?: string;
+  /** `aliases`: other names Claude Code takes for it, without the slash. */
+  aliases?: string[];
+}
 
 /** What one `init` says Claude Code takes after a `/`: names only, without the slash. */
 export interface ReportedCommands {
@@ -10,6 +21,11 @@ export interface ReportedCommands {
   skills: string[];
   /** `terminal_slash_commands`: commands Claude Code marks as the terminal's; some still work here, some do not. */
   terminal: string[];
+  /**
+   * From the process's `initialize` reply, by name, for names in `commands` only. Missing on an older CLI, a refused
+   * request, before the reply came, and in lists stored by builds before SA-142.
+   */
+  details?: Record<string, CommandDetail>;
 }
 
 /** One row of the menu. */
@@ -18,10 +34,16 @@ export interface SlashCommand {
   name: string;
   /** `chat`: Chat here handles it and does not send it; `skill` or `command`: Claude Code runs it. */
   kind: 'chat' | 'skill' | 'command';
-  /** Why to pick it, or what to know first; the row shows it. */
+  /** Why to pick it, or what to know first; the row shows it when there is no description. */
   note?: string;
   /** Claude Code lists it as a terminal command, so it may not work over a chat from here. */
   terminal?: boolean;
+  /** Claude Code's description of it; the row shows it. */
+  description?: string;
+  /** What it takes after the name, as Claude Code writes it. */
+  argumentHint?: string;
+  /** Other names Claude Code takes for it: typing one finds this row. */
+  aliases?: string[];
 }
 
 /**
@@ -32,8 +54,15 @@ const NAME = /^[A-Za-z0-9][\w.:-]{0,79}$/;
 /** At most this many names are kept from one list, so an odd `init` cannot flood the page. */
 const MAX_NAMES = 500;
 
-/** The valid names in `v` when it is an array, deduplicated, in order; undefined when it is not an array. */
-function names(v: unknown): string[] | undefined {
+/** A description is cut to this many characters: the row shows one line of it, its tooltip the rest. */
+export const MAX_DESCRIPTION = 300;
+/** An argument hint longer than this is cut too (Claude Code's own run to about 90). */
+const MAX_HINT = 120;
+/** At most this many aliases are kept for one command. */
+const MAX_ALIASES = 10;
+
+/** The valid names in `v` when it is an array, deduplicated, in order, at most `max`; undefined when it is not an array. */
+function names(v: unknown, max = MAX_NAMES): string[] | undefined {
   if (!Array.isArray(v)) {
     return undefined;
   }
@@ -43,12 +72,98 @@ function names(v: unknown): string[] | undefined {
     if (typeof n === 'string' && NAME.test(n) && !seen.has(n.toLowerCase())) {
       seen.add(n.toLowerCase());
       out.push(n);
-      if (out.length >= MAX_NAMES) {
+      if (out.length >= max) {
         break;
       }
     }
   }
   return out;
+}
+
+/** `v` on one line, trimmed and cut to `max` characters (the last one an ellipsis); undefined when it is no text. */
+function text(v: unknown, max: number): string | undefined {
+  if (typeof v !== 'string') {
+    return undefined;
+  }
+  const t = v.replace(/\s+/g, ' ').trim();
+  if (!t) {
+    return undefined;
+  }
+  return t.length > max ? `${t.slice(0, max - 1).trimEnd()}…` : t;
+}
+
+/** One command's details, from the reply or from storage: only the fields that are there and of the right type. */
+function detail(v: unknown, name: string): CommandDetail | undefined {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) {
+    return undefined;
+  }
+  const o = v as Record<string, unknown>;
+  const description = text(o.description, MAX_DESCRIPTION);
+  const argumentHint = text(o.argumentHint, MAX_HINT);
+  const aliases = names(o.aliases, MAX_ALIASES)?.filter((a) => a.toLowerCase() !== name.toLowerCase());
+  const out: CommandDetail = {
+    ...(description ? { description } : {}),
+    ...(argumentHint ? { argumentHint } : {}),
+    ...(aliases?.length ? { aliases } : {}),
+  };
+  return Object.keys(out).length ? out : undefined;
+}
+
+/** `details[name]` when it is the object's own (a command may be called `constructor`). */
+function own<T>(details: Record<string, T> | undefined, name: string): T | undefined {
+  return details && Object.prototype.hasOwnProperty.call(details, name) ? details[name] : undefined;
+}
+
+/**
+ * The `initialize` control request, with nothing in it but its subtype (doc section 18). Sent as a process starts, it
+ * changes nothing about how the process runs; its reply lists each command's description, argument hint and aliases.
+ */
+export function initializeLine(requestId: string): string {
+  return JSON.stringify({ type: 'control_request', request_id: requestId, request: { subtype: 'initialize' } }) + '\n';
+}
+
+/**
+ * Each command's details from an `initialize` control reply's `response` (`{commands: [{name, description,
+ * argumentHint, aliases?, builtin?}, …], …}`), by name; undefined when it has no `commands` array (another shape, or
+ * an older CLI). Entries without a valid name, and fields of another type, are skipped.
+ */
+export function detailsFromInitialize(response: unknown): Record<string, CommandDetail> | undefined {
+  const list = response && typeof response === 'object' ? (response as Record<string, unknown>).commands : undefined;
+  if (!Array.isArray(list)) {
+    return undefined;
+  }
+  const out: Record<string, CommandDetail> = {};
+  let count = 0;
+  for (const c of list) {
+    const name = c && typeof c === 'object' ? (c as Record<string, unknown>).name : undefined;
+    if (typeof name !== 'string' || !NAME.test(name) || own(out, name)) {
+      continue;
+    }
+    const d = detail(c, name);
+    if (d) {
+      out[name] = d;
+      if (++count >= MAX_NAMES) {
+        break;
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * `reported` with the details of the names it lists, in its order (`init` and `initialize` list the same names);
+ * as it is when there are none. Built the way normalizeReported reads it back, so sameReported holds after storage.
+ */
+export function withDetails(reported: ReportedCommands, details: Record<string, CommandDetail> | undefined): ReportedCommands {
+  const picked: Record<string, CommandDetail> = {};
+  for (const name of reported.commands) {
+    const d = detail(own(details, name), name);
+    if (d) {
+      picked[name] = d;
+    }
+  }
+  const { commands, skills, terminal } = reported;
+  return Object.keys(picked).length ? { commands, skills, terminal, details: picked } : { commands, skills, terminal };
 }
 
 /**
@@ -63,14 +178,21 @@ export function commandsFromInit(ev: Record<string, unknown>): ReportedCommands 
   return { commands, skills: names(ev.skills) ?? [], terminal: names(ev.terminal_slash_commands) ?? [] };
 }
 
-/** The same lists, read back from storage: undefined unless it has the shape commandsFromInit makes. */
+/**
+ * The same lists, read back from storage: undefined unless it has the shape commandsFromInit makes. `details` is
+ * optional (lists stored before SA-142 have none), and one of another shape is dropped without losing the names.
+ */
 export function normalizeReported(v: unknown): ReportedCommands | undefined {
   if (!v || typeof v !== 'object') {
     return undefined;
   }
   const o = v as Record<string, unknown>;
   const commands = names(o.commands);
-  return commands ? { commands, skills: names(o.skills) ?? [], terminal: names(o.terminal) ?? [] } : undefined;
+  if (!commands) {
+    return undefined;
+  }
+  const details = o.details && typeof o.details === 'object' && !Array.isArray(o.details) ? (o.details as Record<string, CommandDetail>) : undefined;
+  return withDetails({ commands, skills: names(o.skills) ?? [], terminal: names(o.terminal) ?? [] }, details);
 }
 
 /** Whether two lists are the same, so an `init` that repeats the last one (every turn has one) changes nothing. */
@@ -107,10 +229,16 @@ export function slashMenu(source: string, reported?: ReportedCommands): SlashCom
     if (local.has(key)) {
       continue;
     }
+    const d = own(reported?.details, name);
+    // An alias Chat here handles itself (`/reset` for `/clear`) is its own row already.
+    const aliases = d?.aliases?.filter((a) => !local.has(a.toLowerCase()));
     rest.push({
       name,
       kind: skills.has(key) ? 'skill' : 'command',
       ...(terminal.has(key) ? { terminal: true, note: 'Claude Code lists this as a terminal command: it may not work here' } : {}),
+      ...(d?.description ? { description: d.description } : {}),
+      ...(d?.argumentHint ? { argumentHint: d.argumentHint } : {}),
+      ...(aliases?.length ? { aliases } : {}),
     });
   }
   return [...CLAUDE_LOCAL, ...rest];
