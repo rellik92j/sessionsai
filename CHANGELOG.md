@@ -4,6 +4,25 @@ All notable changes to SessionsAI (published as Claude Sessions before 0.4.0) ar
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 Numbers in parentheses are the pull requests that made each change. Each version heading links to its GitHub release, which has the release notes and the `.vsix` for installing that version with **Install from VSIX…**.
 
+## [0.4.17](https://github.com/rellik92j/sessionsai/releases/tag/v0.4.17) - 2026-11-29
+
+### Added
+- **Edit or remove a queued message.** In Chat here, a message typed while Claude or Copilot is working has **Edit** and **Remove** next to its **queued** pill. **Edit** puts it back in the message box, images included, so you can change it and send it again; **Remove** drops it. The running turn carries on and the other queued messages keep their places. (#170)
+- **Send now.** In a Claude Code chat, a queued message also has **Send now** (the paper plane) while Claude is working. It goes to Claude Code at once: if a tool call is running, Claude reads it when that tool finishes and one reply answers both; otherwise it runs as its own turn as soon as the reply ends, ahead of the other queued messages. The bubble then reads **sent, reaches Claude after the running tool**, and the transcript shows it once, marked **sent mid-turn** when it joined the running turn. Images sent this way show in the transcript too. (#181, #182)
+- **A / menu of slash commands and skills.** Type `/` at the start of an empty Chat here box to list the commands Chat here handles itself (`/rc`, `/clear` and their other names), then the slash commands and skills Claude Code reports for the folder, your project's own first. Each row shows the command's description and what it takes after its name; hover for the full description and its other names, which you can also type to find it. Keep typing to narrow the list, and use the arrow keys with Enter or Tab, or click, to put a command in the box. Nothing is sent until you send it, and a command typed out in full still goes with one Enter. The list is remembered per folder once a chat has run there. (#180, #183)
+- **Claude's to-do list in Chat here.** When Claude keeps a to-do list while it works, it shows in a panel above the chat bar with "N of M done" and the item in progress, and updates during the reply. Click its top line to fold it. Recent Claude Code versions offer the to-do tools only for some models and accounts, so many chats show no list. (#177)
+- **Hook notices in Chat here.** When one of your Claude Code hooks blocks something during a chat, a small line in the reply names the hook and its reason, such as "PreToolUse:Bash hook blocked this: …", and stays until your next message. A hook that fails gets a line with its exit code and error, and one that runs fine and prints something gets a quieter line. Needs Claude Code 2.1.89 or later; an older one chats as before, without the lines. (#177)
+- **Quote in reply.** Select text in a transcript's conversation, or in a reply still streaming in, and click **Quote in reply** to put it in the message box as a quote, with an empty line after it for your answer. Offered wherever the tab has Chat here. (#171, #178)
+- **Copy Log Path and Reveal Log in File Explorer.** A sidebar card's right-click menu gains **Copy Log Path** and **Reveal Log in File Explorer**. The ⌄ next to **Continue in new session** in a transcript now lists **Copy resume command** (showing the exact line it copies), **Copy log path** and **Reveal log in file explorer**. (#171, #178)
+
+### Changed
+- **A tool call a hook refused shows as declined.** In any Claude Code transcript, including sessions run in a terminal, a call a `PreToolUse` hook refused shows as **Declined by a hook**, not Failed, and the Session details panel no longer counts it as a failure. (#179)
+
+### Fixed
+- **Chat here keeps the project's MCP servers on Windows.** A Chat here session started from a workspace folder ran in a folder with a lowercase drive letter, so Claude Code didn't find the project's MCP servers, trust and allowed tools. It now starts with the drive letter in upper case. (#168)
+- **Copy Resume Command uses an uppercase drive letter on Windows**, so the copied line pasted into cmd.exe finds the project's Claude Code settings too. (#174)
+- **A queued Copilot CLI message no longer vanishes when Copilot clears its context.** When a Copilot CLI turn clears its context (after `/clear`, say), a message waiting behind it now keeps its **queued** pill and stays in the tab, and **Edit** and **Remove** go on working for the other queued messages. (#175)
+
 ## [0.4.16](https://github.com/rellik92j/sessionsai/releases/tag/v0.4.16) - 2026-11-29
 
 ### Added
