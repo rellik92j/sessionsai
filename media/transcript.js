@@ -689,7 +689,7 @@
         return true;
       }
       if (target !== 'here') {
-        note('Images go only with Chat here. Pick Chat here in the ⌄ menu to send them.');
+        note('Images go only with Chat here. Pick Chat here in the ⌃ menu next to Send to send them.');
         return true;
       }
       let refused = '';
@@ -772,7 +772,7 @@
       const text = input.value.trim();
       if ((!text && !images.length) || sending) return;
       if (images.length && target !== 'here') {
-        note('Images go only with Chat here. Remove them, or pick Chat here in the ⌄ menu.');
+        note('Images go only with Chat here. Remove them, or pick Chat here in the ⌃ menu next to Send.');
         return;
       }
       // Messages taken back unsent can bring more back to the box than one message takes.
