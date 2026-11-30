@@ -111,6 +111,21 @@ test('orphan tool results and string arguments', () => {
   assert.deepEqual(t[1], { role: 'tool', timestamp: '2026-10-01T10:00:00.000Z', parts: [{ kind: 'tool_result', text: 'loose', isError: false }] });
 });
 
+test('a /clear turn and its context rollover (SA-129): one prompt, the empty rollover message is not shown', () => {
+  // The chat's stdout carries the log's records under the same ids, so the stream fixture stands in for the log here.
+  const text = fs.readFileSync(path.join(__dirname, 'fixtures', 'copilot-stream', 'clear.jsonl'), 'utf8');
+  const t = parseCopilotTranscript(text);
+  assert.deepEqual(t.map((e) => e.role), ['user', 'assistant']);
+  assert.equal(t[0].parts[0].text, '/clear');
+  const a = t[1].parts;
+  assert.deepEqual(a.map((p) => p.kind === 'tool_use' ? p.name : p.text), ['new_context', 'session_artifacts', 'new_context', 'apple']);
+  assert.equal(a[0].result.isError, true);
+  assert.equal(a[2].result.isError, false);
+  const s = parseCopilotSession(text, 'f', 'c0c0c0c0-0000-4000-8000-000000000129');
+  assert.equal(s.promptCount, 1);
+  assert.equal(s.lastPrompt, '/clear');
+});
+
 test('search text is capped', () => {
   const big = 'x'.repeat(150_000);
   const s = parseCopilotSession(jsonl(ev('user.message', { content: big }), ev('assistant.message', { content: big })), 'f', 'x');

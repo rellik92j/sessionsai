@@ -161,6 +161,28 @@ test('a call declined for want of approval is marked declined and says which mod
   assert.match(notes[0].text, /^Declined powershell: .*"Allow all tools" lets it run/);
 });
 
+test('a /clear turn (SA-129): sent as a message, it stays in the same session; the context rollover reads without trouble', () => {
+  // Copilot CLI does not run /clear in this mode: the model got it as text and called its own new_context tool, which
+  // clears the context window inside the same session (docs/dev/copilot-chat.md). The rollover's user.message has no
+  // content and the session.context_cleared record is one the chat does not use.
+  const live = new CopilotLive();
+  live.addUser('/clear', false);
+  live.markSent();
+  for (const e of parsed('clear.jsonl')) live.applyCopilot(e);
+  const user = live.pieces.filter((p) => p.kind === 'user');
+  assert.equal(user.length, 1);
+  assert.equal(user[0].uuid, 'ev-0103');
+  const tools = live.pieces.filter((p) => p.kind === 'tool');
+  assert.deepEqual(tools.map((t) => [t.name, t.status]), [['new_context', 'failed'], ['session_artifacts', 'ok'], ['new_context', 'ok']]);
+  const text = live.pieces.filter((p) => p.kind === 'text');
+  assert.deepEqual(text.map((t) => [t.text, t.uuid]), [['apple', 'ev-0124']]);
+  assert.ok(!live.pieces.some((p) => p.kind === 'notice'));
+  // The log holds the same records; once read, nothing is left over.
+  live.endTurn();
+  live.forget(fixture('clear.jsonl').join('\n'));
+  assert.deepEqual(live.pieces, []);
+});
+
 test('unknown records, missing fields and garbage are skipped without throwing', () => {
   const live = new CopilotLive();
   for (const v of [null, 1, 'x', [], {}, { type: 'assistant.message' }, { type: 'assistant.message', data: { toolRequests: [null, 1, {}] } }, { type: 'tool.execution_complete', data: {} }, { type: 'x.y', data: { a: 1 } }]) {

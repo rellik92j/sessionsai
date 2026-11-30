@@ -66,6 +66,31 @@ session refuses a pasted or dropped image with a note in the box, and sends noth
 Sending them would also need the image written to a file first, which the chat does not do today. Until a run with a
 model that takes images shows it working, the box says plainly that only Claude Code sessions take images.
 
+## `/clear`: sent as a message, same session (SA-129)
+
+Checked against GitHub Copilot CLI 1.0.117 on 2026-11-29, in a throwaway folder and session, deleted afterwards. The
+session's first turn was "Reply with only the word apple."; the second was `/clear`, sent the way the chat sends a
+message; the third asked, without tools, for the first message of the conversation.
+
+- **Copilot CLI does not run `/clear` as a command here.** The `user.message` record's `content` was `"/clear\n"`, and
+  its `transformedContent` had `/clear` as plain prompt text, so it went to the model like any other message.
+- **The model may then clear its own context.** The session's model was `auto`, which picked `mai-code-2-flash`. It
+  called its `new_context` tool ("Start a new context"), which failed with `checkpoint.md is absent for this agent;
+  write it before requesting rollover`. It then wrote that checkpoint with `session_artifacts` and called `new_context`
+  again, which worked: a `session.context_cleared` record (`messagesCleared: 10`, plus an `initialMessage`), then a
+  second `user.message` with empty `content`, `"source": "session-memory-rollover"` and `"delivery": "queued"`, whose
+  `transformedContent` tells the model to continue in a fresh context window and lists the latest user messages. The
+  model answered that message by doing the first turn's task again: it replied "apple". The turn cost 3 premium
+  requests. Another model, or the same one another time, may just answer the text.
+- **The session does not change.** All of it went to the same `events.jsonl`, the `result` line named the same
+  `sessionId`, and the next `--resume` of that id worked. Its reply quoted the first message correctly, from the
+  list the rollover message carried.
+
+So `/clear` does not leave the tab out of step with the session, as it would for Claude Code (claude-stream-json.md
+section 13), and Chat here sends it. Both readers take the turn as it is: the empty rollover `user.message` shows no
+bubble and counts as no prompt, and `session.context_cleared` is skipped like any record the chat does not use
+(`test/fixtures/copilot-stream/clear.jsonl`). `/reset` and `/new` were not tried.
+
 ## Permissions
 
 In this mode Copilot CLI cannot ask. A tool call no rule allows is declined at once: the log records
