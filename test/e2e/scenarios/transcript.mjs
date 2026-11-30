@@ -1177,6 +1177,34 @@ export default {
           const input = document.getElementById('composer-input');
           input.setSelectionRange(input.value.length, input.value.length);
         });
+        // Text selected outside the conversation offers nothing: the header, the top bar, the side panel (opened first),
+        // and a selection that starts in the conversation but ends in the header. A selection made in script is enough,
+        // since it is the page's own selection that decides.
+        await frame.click('#side-toggle');
+        await frame.waitForSelector('#side-body', { state: 'visible' });
+        const selectOutside = (selector, from) => frame.evaluate(([sel, start]) => {
+          const el = document.querySelector(sel);
+          const s = window.getSelection();
+          if (start) {
+            const reply = document.querySelector('.conversation .msg.assistant .md p');
+            s.setBaseAndExtent(reply.firstChild, 0, el, el.childNodes.length);
+          } else {
+            s.selectAllChildren(el);
+          }
+          return s.toString().trim().length;
+        }, [selector, from]);
+        for (const [what, selector, from] of [
+          ['the header', '.hero', false],
+          ['the top bar title', '.topbar-title', false],
+          ['the side panel', '.side-head', false],
+          ['a selection running from a reply into the header', '.hero', true],
+        ]) {
+          assert((await selectOutside(selector, from)) > 0, `nothing is selected in ${what}`);
+          await new Promise((r) => setTimeout(r, 300));
+          assert(!(await button()).shown, `Quote in reply shows for text selected in ${what}`);
+        }
+        await frame.evaluate(() => window.getSelection().removeAllRanges());
+        await frame.click('#side-close');
         // A reply selected with the mouse, from the start of its first line to the end of its second: the button shows,
         // inside the window.
         const lines = (await page(ctx)).locator('.conversation .msg.assistant .md', { hasText: 'Quotable first line.' }).first().locator('p');

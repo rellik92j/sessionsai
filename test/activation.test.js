@@ -813,6 +813,13 @@ test('a Claude Code session id a shell could act on is refused by Resume, Copy R
   }
 });
 
+test('Copy Log Path and Reveal Log are hidden from the command palette, as they need a session to act on (SA-138)', () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'package.json'), 'utf8'));
+  const palette = (cmd) => pkg.contributes.menus.commandPalette.find((m) => m.command === cmd)?.when;
+  assert.equal(palette('claudeSessions.copyLogPath'), 'false');
+  assert.equal(palette('claudeSessions.revealLog'), 'false');
+});
+
 test('Copy Log Path, Reveal Log and Copy Resume Command, from the sidebar and from the transcript ⌄ menu (SA-122)', async () => {
   const fixtures = path.join(__dirname, 'fixtures');
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-copy-log-'));
@@ -871,7 +878,9 @@ test('Copy Log Path, Reveal Log and Copy Resume Command, from the sidebar and fr
       items.slice(sep + 1).map((i) => i.label),
       ['$(terminal) Copy resume command', '$(copy) Copy log path', '$(folder-opened) Reveal log in file explorer'],
     );
-    assert.match(copied.pop(), /claude --resume copy-0001$/);
+    const resumeLine = copied.pop();
+    assert.match(resumeLine, /^cd ".+" && claude --resume copy-0001$/);
+    assert.equal(items.find((i) => i.label === '$(terminal) Copy resume command').description, resumeLine, 'the menu describes what is copied');
     assert.deepEqual(state.terminals, [], 'nothing was continued');
     await menuOf('claude:copy-0001', '$(copy) Copy log path');
     assert.equal(copied.pop(), claudeLog);
