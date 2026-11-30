@@ -89,7 +89,9 @@ message; the third asked, without tools, for the first message of the conversati
 So `/clear` does not leave the tab out of step with the session, as it would for Claude Code (claude-stream-json.md
 section 13), and Chat here sends it. Both readers take the turn as it is: the empty rollover `user.message` shows no
 bubble and counts as no prompt, and `session.context_cleared` is skipped like any record the chat does not use
-(`test/fixtures/copilot-stream/clear.jsonl`). `/reset` and `/new` were not tried.
+(`test/fixtures/copilot-stream/clear.jsonl`). The live tab gives that record's id to no bubble, so a message queued
+behind the turn keeps waiting with its "waits" pill and its Edit and Remove (SA-134). `/reset` and `/new` were not
+tried, nor whether Copilot CLI rolls over by itself when the context fills.
 
 ## Permissions
 

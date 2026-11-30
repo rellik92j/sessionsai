@@ -183,6 +183,34 @@ test('a /clear turn (SA-129): sent as a message, it stays in the same session; t
   assert.deepEqual(live.pieces, []);
 });
 
+test('a message queued behind a turn that rolls its context over stays queued until its own turn takes it (SA-134)', () => {
+  // The rollover's user.message (empty content, a `source`) used to hand its id to the queued bubble: it lost its
+  // "waits" pill and the next log read removed it while the message was still waiting.
+  const live = new CopilotLive();
+  live.addUser('/clear', false);
+  live.markSent();
+  const events = parsed('clear.jsonl');
+  const rollover = events.findIndex((e) => e.type === 'user.message' && e.data.source);
+  assert.ok(rollover > 0, 'the fixture has the rollover record');
+  events.slice(0, rollover).forEach((e) => live.applyCopilot(e));
+  live.addUser('next message', true);
+  events.slice(rollover).forEach((e) => live.applyCopilot(e));
+  const queued = live.pieces.find((p) => p.kind === 'user' && p.text === 'next message');
+  assert.ok(queued.queued && !queued.uuid);
+  assert.match(renderLive(live.pieces, true, [], COPILOT_SPEAKER), /next message/);
+  // The log read after the turn takes the turn's records, the rollover's included, and leaves the waiting message.
+  live.endTurn();
+  live.forget(fixture('clear.jsonl').join('\n'));
+  assert.deepEqual(live.pieces.map((p) => [p.kind, p.text, !!p.queued]), [['user', 'next message', true]]);
+  // Its own turn: sent, then its own user.message, then the log has it.
+  live.markSent();
+  assert.ok(!queued.queued);
+  live.applyCopilot({ type: 'user.message', data: { content: 'next message' }, id: 'ev-0200' });
+  assert.equal(queued.uuid, 'ev-0200');
+  live.forget(JSON.stringify({ type: 'user.message', data: { content: 'next message' }, id: 'ev-0200' }));
+  assert.deepEqual(live.pieces, []);
+});
+
 test('unknown records, missing fields and garbage are skipped without throwing', () => {
   const live = new CopilotLive();
   for (const v of [null, 1, 'x', [], {}, { type: 'assistant.message' }, { type: 'assistant.message', data: { toolRequests: [null, 1, {}] } }, { type: 'tool.execution_complete', data: {} }, { type: 'x.y', data: { a: 1 } }]) {
@@ -310,6 +338,35 @@ test('one queued message is taken out while the turn runs on; the next turn is t
   assert.equal(spawns.length, 2);
   assert.equal(spawns[1].child.stdinText, 'keep me');
   assert.equal(chat.takeQueued(id('keep me')), undefined, 'sent since');
+});
+
+test('after a context rollover, Edit and Remove on the queued messages still take the right one (SA-134)', async () => {
+  const { chat, spawns, logs } = makeChat();
+  chat.send('/clear');
+  chat.send('one');
+  chat.send('two');
+  chat.send('three');
+  spawns[0].child.say(...fixture('clear.jsonl'));
+  const id = (text) => chat.live.pieces.find((p) => p.kind === 'user' && p.text === text).id;
+  assert.deepEqual(chat.live.pieces.filter((p) => p.kind === 'user' && p.queued).map((p) => p.text), ['one', 'two', 'three']);
+  assert.deepEqual(chat.takeQueued(id('two')), { text: 'two' });
+  assert.deepEqual(chat.takeQueued(id('one')), { text: 'one' });
+  assert.equal(chat.status.queued, 1);
+  assert.ok(!logs.some((l) => /took nothing/.test(l)));
+  spawns[0].child.exit(0);
+  assert.equal(spawns[1].child.stdinText, 'three');
+});
+
+test('when the queued bubbles and the queue disagree, Edit/Remove takes nothing and says so in the log (SA-134)', async () => {
+  const { chat, logs } = makeChat();
+  chat.send('running');
+  chat.send('one');
+  chat.send('two');
+  const one = chat.live.pieces.find((p) => p.kind === 'user' && p.text === 'one');
+  one.queued = undefined; // as the rollover record used to leave it
+  assert.equal(chat.takeQueued(chat.live.pieces.find((p) => p.text === 'two').id), undefined);
+  assert.equal(chat.status.queued, 2);
+  assert.ok(logs.some((l) => /^Edit\/Remove on a queued message took nothing: 1 queued in the tab, 2 in the queue\.$/.test(l)), logs.join('\n'));
 });
 
 test('Stop kills the running turn, marks it stopped, and gives back what was waiting', async () => {

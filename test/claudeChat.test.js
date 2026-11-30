@@ -724,9 +724,12 @@ test('a queued bubble has Edit and Remove, by its id; a sent one has neither (SA
   assert.match(html, new RegExp(`data-queued="remove" data-id="${two.id}"`));
   assert.doesNotMatch(html, new RegExp(`data-id="${running.id}"`));
   // Its place among the waiting, and its bubble goes; the queue it is told of must match, or nothing is taken.
-  assert.equal(live.takeQueued(two.id, 3), -1, 'a queue of another length: not taken');
+  const logged = [];
+  assert.equal(live.takeQueued(two.id, 3, (l) => logged.push(l)), -1, 'a queue of another length: not taken');
+  assert.deepEqual(logged, ['Edit/Remove on a queued message took nothing: 2 queued in the tab, 3 in the queue.'], 'and not silently');
   assert.equal(live.pieces.length, 3);
-  assert.equal(live.takeQueued(running.id, 2), -1, 'not queued');
+  assert.equal(live.takeQueued(running.id, 2, (l) => logged.push(l)), -1, 'not queued');
+  assert.equal(logged.length, 1, 'one not waiting is no disagreement');
   assert.equal(live.takeQueued(two.id, 2), 1);
   assert.deepEqual(live.pieces.map((p) => p.text), ['Running', 'Waiting one']);
   assert.equal(live.takeQueued(two.id, 1), -1, 'already gone');

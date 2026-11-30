@@ -129,10 +129,14 @@ export class CopilotLive extends LiveChat {
     const id = str(ev.id);
     switch (ev.type) {
       case 'user.message': {
-        const p = this.pieces.find((x) => x.kind === 'user' && !x.uuid);
+        // A message the CLI writes for itself (the empty one with a `source` after a context rollover, SA-134) is
+        // nobody's bubble. A queued bubble is never the one taken: only the running turn's message is on its way.
+        if (str(d.source) && !str(d.content)) {
+          return false;
+        }
+        const p = this.pieces.find((x) => x.kind === 'user' && !x.uuid && !x.queued);
         if (p && p.kind === 'user' && id) {
           p.uuid = id;
-          p.queued = undefined;
           return true;
         }
         return false;
@@ -469,7 +473,7 @@ export class CopilotChat implements SessionChat {
 
   /** One waiting message out of the queue (SA-117); the running turn, and the other messages, carry on as they were. */
   takeQueued(id: number): ChatMessage | undefined {
-    const at = this.live.takeQueued(id, this.queue.length);
+    const at = this.live.takeQueued(id, this.queue.length, this.opts.log);
     if (at < 0) {
       return undefined;
     }
