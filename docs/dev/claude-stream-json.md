@@ -36,17 +36,21 @@ on in the same session, with the conversation context intact. The process stays 
 the last `result`, close stdin and it exits with code 0 in under half a second.
 
 **Typing while Claude works is fine.** A second user line written while a turn is running is queued, not dropped and
-not an error. It runs as its own turn after the first, with its own `result` (`result_index` 0, then 1). Closing
-stdin straight after writing it still lets the queued turn run. The first turn's `result` said `queued_turn_count: 0`
-even though a turn was waiting, so do not rely on that field to know whether more is coming.
+not an error. When the turn is only streaming text, it runs as its own turn after the first, with its own `result`
+(`result_index` 0, then 1). When the turn is in a tool call, the line joins the running turn instead and one reply
+answers both (see the SA-135 paragraph below). Closing stdin straight after writing it still lets the queued turn
+run. The first turn's `result` said `queued_turn_count: 0` even though a turn was waiting, so do not rely on that
+field to know whether more is coming.
 
-**A line written mid-turn does not reach Claude mid-turn.** In the terminal, a prompt typed while Claude works reaches
-it once the running tool calls finish, inside the same turn (the log records it as a `queued_command` attachment). The
-probe above found nothing like that in stream-json: the second line ran as a turn of its own after the first, with its
-own `result`. So writing a queued message to stdin early would not get it to Claude any sooner, and once written it
-could no longer be edited or removed. The chat therefore keeps messages typed during a turn in its own queue and writes
-the next one after the `result` (SA-117 lets the user edit or remove each one while it waits). This was not probed
-again on a newer CLI: a version that delivers stdin lines mid-turn would make earlier sending worth a look.
+**The chat keeps its own queue (SA-117).** In the terminal, a prompt typed while Claude works reaches it once the
+running tool calls finish, inside the same turn (the log records it as a `queued_command` attachment). Stream-json does
+the same only while a tool call runs. During a text-only reply, the first probe found the second line running as a
+turn of its own after the first, so writing a queued message to stdin early gets it to Claude no sooner than waiting
+would. Once a line is written, the user can no longer edit or remove it, and an interrupt does not give it back (SA-135
+below). The chat therefore keeps messages typed during a turn in its own queue and writes the next one after the
+`result` (SA-117 lets the user edit or remove each one while it waits). The cost is that a message typed during a long
+tool call waits for the turn to end, though stream-json would have delivered it at the next tool result. SA-136 plans a
+per-message "Send now" on queued bubbles, with queuing staying the default, for the user who wants that.
 
 `--replay-user-messages` echoes each user line back on stdout with `"isReplay":true` and the `uuid` the CLI gave it
 in the session log. The echo comes late, just before the first assistant message, so show the user's bubble
@@ -83,7 +87,8 @@ arrives. The earlier probe only covered a reply with no tool call in it.
 
 So a line written mid-turn reaches Claude at the next tool-result boundary inside the turn if there is one, and
 after the `result` otherwise. Writing a queued message early would get it to Claude sooner during tool work. Once it
-is written, neither the chat nor an interrupt can take it back.
+is written, neither the chat nor an interrupt can take it back, which is why the chat holds its queue itself (above).
+Both probes used Claude Code `2.1.332`; a newer CLI that delivers lines differently would need probing again.
 
 ## 2. The stdout events
 
