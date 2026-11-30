@@ -853,8 +853,8 @@ wait for before it, and the log is already on disk when it comes.
    a dialog when none is open. The tab holds a stand-in session (`draftSession`, id `new-…`, no log) and starts nothing.
    Closing it before the first message leaves no process and no file.
 2. **The first message** starts `chatArgs(undefined, mode)`: the same flags as Chat here with `--resume` left out, the
-   permission mode the picker shows included, so it applies from the first turn. A flag that must apply from the first
-   turn of both a new and a resumed session (a model, SA-119) belongs in `chatArgs` too.
+   permission mode the picker shows included, so it applies from the first turn. So is the model picked in the tab
+   (`--model`, section 16).
 3. **The first `init` that names a session** gives the chat its id (`ChatOptions.onSessionId`, called once). Every later
    process of that chat, after a permission-mode change or End chat, resumes that id; it never starts a second session.
    An id a shell could act on (`unsafeClaudeSessionId`) is not taken. A resumed chat is never told an id, so a `/clear`
@@ -868,3 +868,72 @@ wait for before it, and the log is already on disk when it comes.
    alone would have no session to name. `/clear` stays too, with a note that the session is new already.
 6. **Copilot CLI** is not offered: the command says Claude Code. **New Claude Code Session…** (a terminal, with a model,
    effort and agent) is unchanged.
+
+## 16. The model: `--model`, `init`, and the `set_model` control request
+
+Finding for SA-119, tested on 2026-11-29 against the same `2.1.332`, the native `claude.exe` on Windows 11, with the
+chat's own flags (`--replay-user-messages --permission-prompt-tool stdio --permission-mode default`) plus
+`--setting-sources project --strict-mcp-config`, in a fresh throwaway folder: one process started with `--model haiku`,
+then two `--resume`d ones. The session and its project folder were deleted afterwards. Model names below are as this
+account saw them.
+
+**How it is reported.** `--model` takes an alias (`opus`, `sonnet`, `haiku`, `fable`) or a full name, and every turn's
+`init` reports the full name the process runs on (`"model":"claude-haiku-5-5"` for `--model haiku`), as does each
+`assistant` event's `message.model`. Nothing reports it before the first turn: `init` comes only with a turn (section 2).
+
+**It can change mid-process, with no restart.** The CLI takes a control request:
+
+```json
+{"type":"control_request","request_id":"model-1","request":{"subtype":"set_model","model":"sonnet"}}
+```
+
+```json
+{"type":"control_response","response":{"subtype":"success","request_id":"model-1","response":{"model":"claude-sonnet-5-5"}}}
+```
+
+- The reply names the full name the alias resolved to. It came at once, between turns, with no API call.
+- **The next turn runs on it:** its `init` and its `assistant` events said `claude-sonnet-5-5`, in the same process, and
+  `model_usage_since_last_result` was keyed by it.
+- **Before the first turn works too:** sent to a `--resume`d process before any user line, the reply came and the first
+  `init` then reported the new model.
+- **An unknown model is refused**, and the process stays on its model:
+
+  ```json
+  {"type":"control_response","response":{"subtype":"error","request_id":"model-3","error":"Model 'no-such-model' not found","error_code":"not_found","model":"claude-sonnet-5-5"}}
+  ```
+
+- **No `model`** (`{"subtype":"set_model"}`) switches to the account's default (`claude-opus-5-5` here) and logs it as
+  `/model default`.
+- A successful switch also comes back on stdout as a `user` event with no `isReplay` and the text
+  `<local-command-stdout>Set model to \`sonnet (claude-sonnet-5-5)\`</local-command-stdout>`. The chat skips it as any
+  user event that is neither a replay nor a tool result.
+
+**What the log gets.** As for `/model` typed in the terminal: an `isMeta` caveat record, a command record
+(`<command-name>/model</command-name>` … `<command-args>sonnet</command-args>`) and its `<local-command-stdout>`.
+The transcript shows the command as the prompt `/model sonnet`, the caveat and the stdout are noise (as for any local
+command), and the next turn's `attachment` record of type `model` names the new model. No settings file was written.
+
+**On resume.** A `--resume`d process with no `--model`, after the switch above, came up on the session's last model
+(`haiku`), not the default. That was with `--setting-sources project`; with the user's settings loaded, a `model` set
+there may win instead, which was not tried. So the chat never relies on it: a model the user picked goes on every
+process it starts as `--model`.
+
+**Not tried:** `set_model` sent halfway through a turn, so the chat never sends one then.
+
+### What the chat does with this (SA-119)
+
+1. **A model picker** sits next to the permission-mode picker in the chat bar of a Claude Code session (not Copilot
+   CLI). It offers the four aliases, as **New Claude Code Session…** does, plus the model the session runs on when that
+   is a full name: before a chat, the session's from its log; once a chat runs, what its last `init` or `set_model`
+   reply reported. Until something is picked it shows that model. A new session's tab, with no model known yet, shows a
+   **Default** entry that cannot be picked back. The tooltip names the full name the process last reported.
+2. **Picking a model** passes it as `--model` to every process the tab starts (`chatArgs`), so a new session's tab
+   applies it from the first turn (section 15), and a process restarted for a permission-mode change or after End chat
+   keeps it. A running process is switched with `set_model`: at once between turns, or once the running turn's
+   `result` is in (before the next queued message is written), never halfway through a turn. Nothing restarts.
+3. **A refusal** puts the pick back to what it was and says why in the chat ("Claude Code did not switch to …"), and
+   the tab's next chat does not start on the refused model.
+4. A model is checked before it goes on a command line (`isChatModel`: letters, digits and `._:[]-`, not starting
+   with `-`, at most 100 characters), though the chat runs with no shell.
+5. **Keep-warm is unchanged:** its one-shot ping runs with no `--model` and stops if `init` reports another model than
+   the log's (keep-alive doc), so a model picked in a chat never reaches it.

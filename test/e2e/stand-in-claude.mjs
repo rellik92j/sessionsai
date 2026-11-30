@@ -26,6 +26,8 @@
 // Started with no --resume and --no-session-persistence ("Check now"), it only answers get_usage; see below.
 // A remote_control control request turns Remote Control on or off (docs/dev/claude-stream-json.md section 10), with a
 // synthetic link on example.invalid; it never connects anywhere.
+// `--model` and the set_model control request pick the model init and the assistant records report: an alias resolves
+// to claude-<alias>-stand-in, a name with "unknown" in it is refused, and with neither it is claude-stand-in.
 // "lingering" in a message (either script) makes the process wait LINGER_MS after its last turn ends and stdin has
 // closed, before it exits: a window in which the reply is over but the process is still there.
 // An interrupt control request stops either script where it is, as Claude Code does.
@@ -51,6 +53,13 @@ const newSession = !args.includes('--resume') && !args.includes('--no-session-pe
 const sessionId = newSession ? randomUUID() : args[args.indexOf('--resume') + 1];
 // A `setMode` grant (Allow for this session) changes it for the rest of the process, as Claude Code does.
 let permissionMode = args.includes('--permission-mode') ? args[args.indexOf('--permission-mode') + 1] : 'default';
+/**
+ * The full name an alias resolves to, as Claude Code resolves `sonnet` to `claude-sonnet-…` (doc section 16): a stand-in
+ * name per family, and a name with `unknown` in it is refused, as Claude Code refuses a model it does not have.
+ */
+const resolveModel = (m) => (/^(opus|sonnet|haiku|fable)$/.test(m) ? `claude-${m}-stand-in` : /unknown/.test(m) ? undefined : m);
+/** The model each turn runs on: `--model` resolved, else MODEL; a `set_model` control request changes it from the next turn. */
+let model = (args.includes('--model') && resolveModel(args[args.indexOf('--model') + 1])) || MODEL;
 /** `Bash(<rule>)` allow rules granted for this process by Allow for this session. */
 const sessionRules = new Set();
 /** What a "session" request offers: Claude Code's own suggestion shapes (doc section 6a). */
@@ -190,7 +199,7 @@ function logRecord(rec) {
 }
 
 function assistantMessage(id, content, stopReason) {
-  return { model: MODEL, id, type: 'message', role: 'assistant', content, stop_reason: stopReason, stop_sequence: null, usage: { input_tokens: 3, output_tokens: 20 } };
+  return { model, id, type: 'message', role: 'assistant', content, stop_reason: stopReason, stop_sequence: null, usage: { input_tokens: 3, output_tokens: 20 } };
 }
 
 /** Logs a finished assistant block and emits its `assistant` event with the same uuid. */
@@ -304,7 +313,7 @@ function result(started, ok) {
           session_id: sessionId,
           duration_ms: durationMs,
           total_cost_usd: 0.5,
-          model_usage_since_last_result: { [MODEL]: { inputTokens: 3, outputTokens: 20, costUSD: 0.0012 } },
+          model_usage_since_last_result: { [model]: { inputTokens: 3, outputTokens: 20, costUSD: 0.0012 } },
           permission_denials: [],
         }
       : {
@@ -319,7 +328,7 @@ function result(started, ok) {
           total_cost_usd: 0.5,
           permission_denials: [],
           errors: ['[ede_diagnostic] result_type=user last_content_type=text stop_reason=null'],
-          model_usage_since_last_result: { [MODEL]: { inputTokens: 3, outputTokens: 8, costUSD: 0.0004 } },
+          model_usage_since_last_result: { [model]: { inputTokens: 3, outputTokens: 8, costUSD: 0.0004 } },
         },
   );
 }
@@ -353,7 +362,7 @@ function interrupted(started, messageId, partial) {
 
 async function slowReply(started, n, limits = false) {
   const messageId = `msg_e2e_${n}a`;
-  stream({ type: 'message_start', message: { id: messageId, role: 'assistant', model: MODEL, content: [] } }, messageId);
+  stream({ type: 'message_start', message: { id: messageId, role: 'assistant', model, content: [] } }, messageId);
   const lines = Array.from({ length: REPLY_LINES }, (_, i) => (i === REPLY_LINES - 1 ? `Line ${i + 1} of the stand-in reply. Done.` : `Line ${i + 1} of the stand-in reply.`));
   const { text, cut } = await streamText(messageId, 0, lines);
   if (cut) {
@@ -374,7 +383,7 @@ async function permissionReply(started, n, slowly, offer, remoteAnswers) {
   const toolUseId = `toolu_e2e_${n}`;
   const requestId = `req-e2e-${n}`;
   const input = { command: 'echo stand-in', description: 'Print a word' };
-  stream({ type: 'message_start', message: { id: messageId, role: 'assistant', model: MODEL, content: [] } }, messageId);
+  stream({ type: 'message_start', message: { id: messageId, role: 'assistant', model, content: [] } }, messageId);
   stream({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: toolUseId, name: 'Bash', input: {} } }, messageId);
   finishBlock(messageId, { type: 'tool_use', id: toolUseId, name: 'Bash', input }, 'tool_use');
   stream({ type: 'content_block_stop', index: 0 }, messageId);
@@ -444,7 +453,7 @@ async function permissionReply(started, n, slowly, offer, remoteAnswers) {
   const uuid = logRecord({ type: 'user', message: { role: 'user', content: [toolResult] }, sourceToolAssistantUUID: lastUuid });
   out({ type: 'user', message: { role: 'user', content: [toolResult] }, parent_tool_use_id: null, session_id: sessionId, uuid, timestamp: now() });
   const second = `msg_e2e_${n}b`;
-  stream({ type: 'message_start', message: { id: second, role: 'assistant', model: MODEL, content: [] } }, second);
+  stream({ type: 'message_start', message: { id: second, role: 'assistant', model, content: [] } }, second);
   const lines = allowed ? ['The command ran', 'and printed the word stand-in.'] : ['The command was declined,', 'so I am carrying on without it.'];
   if (slowly) {
     // Long enough after the answer for a scenario to act while the reply is still going.
@@ -486,7 +495,7 @@ async function questionReply(started, n) {
   const toolUseId = `toolu_e2e_${n}`;
   const requestId = `req-e2e-${n}`;
   const input = { questions: QUESTIONS };
-  stream({ type: 'message_start', message: { id: messageId, role: 'assistant', model: MODEL, content: [] } }, messageId);
+  stream({ type: 'message_start', message: { id: messageId, role: 'assistant', model, content: [] } }, messageId);
   stream({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: toolUseId, name: 'AskUserQuestion', input: {} } }, messageId);
   finishBlock(messageId, { type: 'tool_use', id: toolUseId, name: 'AskUserQuestion', input }, 'tool_use');
   stream({ type: 'content_block_stop', index: 0 }, messageId);
@@ -515,7 +524,7 @@ async function questionReply(started, n) {
   const uuid = logRecord({ type: 'user', message: { role: 'user', content: [toolResult] }, toolUseResult: useResult, sourceToolAssistantUUID: lastUuid });
   out({ type: 'user', message: { role: 'user', content: [toolResult] }, parent_tool_use_id: null, session_id: sessionId, uuid, timestamp: now(), tool_use_result: useResult });
   const second = `msg_e2e_${n}b`;
-  stream({ type: 'message_start', message: { id: second, role: 'assistant', model: MODEL, content: [] } }, second);
+  stream({ type: 'message_start', message: { id: second, role: 'assistant', model, content: [] } }, second);
   const lines = !answers
     ? ['You skipped the questions,', 'so I am carrying on without them.']
     : given.length
@@ -543,7 +552,7 @@ async function runTurn(text, blocks) {
     lingering = true;
   }
   ensureLog();
-  out({ type: 'system', subtype: 'init', session_id: sessionId, model: MODEL, permissionMode, tools: ['Bash', 'Edit', 'Read', 'Write'], claude_code_version: VERSION, cwd });
+  out({ type: 'system', subtype: 'init', session_id: sessionId, model, permissionMode, tools: ['Bash', 'Edit', 'Read', 'Write'], claude_code_version: VERSION, cwd });
   const uuid = logRecord({ type: 'user', message: { role: 'user', content }, promptId: randomUUID(), permissionMode, origin: { kind: 'human' } });
   await sleep(150);
   out({ type: 'user', message: { role: 'user', content }, session_id: sessionId, parent_tool_use_id: null, uuid, timestamp: now(), isReplay: true });
@@ -609,6 +618,17 @@ function onLine(line) {
     usageReply(msg.request_id);
   } else if (msg.type === 'control_request' && msg.request?.subtype === 'remote_control') {
     remoteControl(msg.request_id, msg.request.enabled === true);
+  } else if (msg.type === 'control_request' && msg.request?.subtype === 'set_model') {
+    // The reply shapes Claude Code gives (doc section 16): the resolved name, or an error naming the model kept.
+    const asked = String(msg.request.model ?? '');
+    const resolved = resolveModel(asked);
+    note('model-set', { model: asked, resolved: resolved ?? null, busy: !!turn });
+    if (resolved) {
+      model = resolved;
+      out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { model } } });
+    } else {
+      out({ type: 'control_response', response: { subtype: 'error', request_id: msg.request_id, error: `Model '${asked}' not found`, error_code: 'not_found', model } });
+    }
   } else if (msg.type === 'control_response') {
     const r = msg.response;
     if (cancelled.has(r?.request_id)) {

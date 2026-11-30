@@ -158,12 +158,38 @@ export function questionAnswers(questions: readonly AskQuestion[], picks: unknow
   return answers;
 }
 
+// ---------- the model (doc section 16) ----------
+
+/**
+ * The models the chat's model picker offers, as `claude --model` and the `set_model` control request take them: each
+ * alias is the latest model of its family, so the list does not go stale. The picker also shows the model the session
+ * runs on when that is not one of these (a full name, from `init` or the log).
+ */
+export const CHAT_MODELS: readonly { id: string; label: string }[] = [
+  { id: 'opus', label: 'Opus' },
+  { id: 'sonnet', label: 'Sonnet' },
+  { id: 'haiku', label: 'Haiku' },
+  { id: 'fable', label: 'Fable' },
+];
+
+/**
+ * Whether `v` can be passed as a model: an alias or a full name (`claude-opus-5-5`, `claude-opus-5-5[1m]`, a provider's
+ * `us.anthropic.…:0`). The chat passes it as an argument with no shell, but a value from the page is checked anyway, and
+ * one that starts with `-` would read as a flag.
+ */
+export const isChatModel = (v: unknown): v is string => typeof v === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:[\]-]{0,99}$/.test(v);
+
+/** Switches the running process to `model` from its next turn (doc section 16); the reply names the model it resolved. */
+export function setModelLine(requestId: string, model: string): string {
+  return JSON.stringify({ type: 'control_request', request_id: requestId, request: { subtype: 'set_model', model } }) + '\n';
+}
+
 /**
  * The command line of the chat process (doc section 9). With no `sessionId` it is a new session's (doc section 15): the
- * same flags with `--resume` left out, so the first message starts the session and its `init` names it. A flag that
- * applies from the first turn (a model, SA-119) goes here, for both.
+ * same flags with `--resume` left out, so the first message starts the session and its `init` names it. `model`, when
+ * the user picked one, is passed as `--model` for both, so it applies from the first turn (doc section 16).
  */
-export function chatArgs(sessionId: string | undefined, mode: PermissionMode): string[] {
+export function chatArgs(sessionId: string | undefined, mode: PermissionMode, model?: string): string[] {
   return [
     '-p',
     ...(sessionId === undefined ? [] : ['--resume', sessionId]),
@@ -179,6 +205,7 @@ export function chatArgs(sessionId: string | undefined, mode: PermissionMode): s
     'stdio',
     '--permission-mode',
     cliPermissionMode(mode),
+    ...(model ? ['--model', model] : []),
   ];
 }
 
@@ -1346,6 +1373,8 @@ export interface ChatOptions {
   /** Where to start the process: the executable and the session's folder, or why it cannot start. Asked at each start. */
   launch: () => { exe: string; cwd?: string } | { error: string };
   mode: PermissionMode;
+  /** The model the user picked (`--model` on every start); none leaves it to Claude Code, and no `--model` is passed. */
+  model?: string;
   spawn: Spawner;
   /** The live pieces or the status changed. */
   onChange: () => void;
@@ -1399,6 +1428,10 @@ export interface ChatStatus {
   lastTurn?: { cost?: number; durationMs?: number; error?: boolean; interrupted?: boolean };
   /** Remote Control on the process (Claude Code only). */
   remote?: RemoteState;
+  /** What the model picker shows (Claude Code only): the model picked, else the one the process last reported. */
+  model?: string;
+  /** The full name of the model the process last reported, by `init` or a `set_model` reply. */
+  modelId?: string;
 }
 
 /**
@@ -1431,6 +1464,8 @@ export interface SessionChat {
   /** Stop: ends the running turn; messages still waiting go back to the message box. */
   interrupt(): void;
   setMode(mode: string): void;
+  /** A new model, from the next turn. Only a CLI whose model can be picked here (Claude Code) implements this. */
+  setModel?(model: string): void;
   /** Turns Remote Control on (starting the process if none is up) or off. Only a CLI that has it implements this. */
   setRemoteControl?(on: boolean): void;
   /** Ends the chat and lets a running turn finish. Resolves once its process has exited. */
@@ -1519,6 +1554,14 @@ export class ClaudeChat implements SessionChat {
   private usageRequests = new Set<string>();
   /** When the chat last asked for the usage limits (0: never). */
   private usageAskedAt = 0;
+  /** The model the user picked: every new process starts on it (`--model`), and a running one is switched to it. */
+  private pickedModel?: string;
+  /** The model the running process last reported, by `init` or a `set_model` reply. Kept after it exits, for the picker. */
+  private reportedModel?: string;
+  /** A model picked during a turn: `set_model` goes once the turn has ended (doc section 16). `before`: the pick then. */
+  private modelAfterTurn?: { before?: string };
+  /** The chat's own `set_model` requests waiting for their reply, by request id: the model asked for, and the pick before. */
+  private modelRequests = new Map<string, { model: string; before?: string }>();
 
   /** The session the next process resumes; undefined until a new session's first `init` names it. */
   private sessionId: string | undefined;
@@ -1527,6 +1570,7 @@ export class ClaudeChat implements SessionChat {
     this.sessionId = opts.sessionId;
     this.mode = opts.mode;
     this.picked = opts.mode;
+    this.pickedModel = isChatModel(opts.model) ? opts.model : undefined;
     this.live.decline = opts.mode === 'deny' ? DENY_MESSAGE : undefined;
     this.live.declineAlways = opts.declineAll;
   }
@@ -1541,7 +1585,72 @@ export class ClaudeChat implements SessionChat {
       finishing: (this.disposed && this.busy && !!this.child) || undefined,
       lastTurn: this.lastTurn,
       remote: { ...this.remote },
+      model: this.pickedModel ?? this.reportedModel,
+      modelId: this.reportedModel,
     };
+  }
+
+  /**
+   * A new model (doc section 16). A running process is switched with the `set_model` control request: at once between
+   * turns, or once the running turn has ended, so a turn never changes model halfway. It applies from the next turn,
+   * with no restart. Every later process starts with `--model` for it. A refusal (an unknown model) puts the pick
+   * back and says why.
+   */
+  setModel(model: string): void {
+    if (this.disposed || !isChatModel(model) || model === this.pickedModel) {
+      return;
+    }
+    const before = this.pickedModel;
+    this.pickedModel = model;
+    this.opts.log(`Model: ${model}${before ? ` (was ${before})` : ''}.`);
+    if (this.child && !this.closing) {
+      if (this.busy) {
+        // Picked twice in one turn: a refusal goes back to the pick before the first.
+        this.modelAfterTurn ??= { before };
+      } else {
+        this.sendModel(before);
+      }
+    }
+    this.opts.onChange();
+  }
+
+  /** The model picked (setModel, or `model` at the start), after any refusal put it back. */
+  get chosenModel(): string | undefined {
+    return this.pickedModel;
+  }
+
+  private sendModel(before: string | undefined): void {
+    this.modelAfterTurn = undefined;
+    const model = this.pickedModel;
+    if (!model) {
+      return;
+    }
+    const id = `model-${++this.requestSeq}`;
+    this.modelRequests.set(id, { model, before });
+    this.write(setModelLine(id, model));
+  }
+
+  /** A reply to one of the chat's own `set_model` requests; true when the chat changed. Others are not its. */
+  private modelReply(c: ControlReply): boolean {
+    const asked = this.modelRequests.get(c.requestId);
+    if (!asked) {
+      return false;
+    }
+    this.modelRequests.delete(c.requestId);
+    const resolved = str(c.response?.model);
+    if (c.ok) {
+      this.opts.log(`Claude Code switched to ${resolved ?? asked.model}.`);
+      this.reportedModel = resolved ?? this.reportedModel;
+      return true;
+    }
+    this.opts.log(`Claude Code did not switch to ${asked.model}: ${c.error}`);
+    if (this.pickedModel === asked.model) {
+      this.pickedModel = asked.before;
+    }
+    const now = this.pickedModel ?? this.reportedModel;
+    const why = (c.error ?? '').replace(/\.?\s*$/, '.');
+    this.live.notice(`Claude Code did not switch to ${asked.model}: ${why}${now ? ` It stays on ${now}.` : ''}`, 'error');
+    return true;
   }
 
   /**
@@ -1848,7 +1957,10 @@ export class ClaudeChat implements SessionChat {
       return false;
     }
     this.backToPicked();
-    const args = [...chatArgs(this.sessionId, this.mode), ...(this.opts.extraArgs ?? [])];
+    const args = [...chatArgs(this.sessionId, this.mode, this.pickedModel), ...(this.opts.extraArgs ?? [])];
+    // The new process starts on the picked model, so nothing picked before is still to be sent or answered.
+    this.modelAfterTurn = undefined;
+    this.modelRequests.clear();
     this.opts.log(`Starting: ${where.exe} ${args.join(' ')}${where.cwd ? ` (in ${where.cwd})` : ''}`);
     let child: ChatChild;
     try {
@@ -1977,6 +2089,9 @@ export class ClaudeChat implements SessionChat {
       if (r.control && this.remoteReply(r.control)) {
         changed = true;
       }
+      if (r.control && this.modelReply(r.control)) {
+        changed = true;
+      }
       if (r.control && this.usageRequests.delete(r.control.requestId)) {
         // A refusal, or an account without plan limits, leaves the figures as they were.
         const limits = r.control.ok ? limitsFromUsageReply(r.control.response) : undefined;
@@ -2001,6 +2116,10 @@ export class ClaudeChat implements SessionChat {
       }
       if (r.init) {
         this.initModel = r.init.model ?? this.initModel;
+        if (r.init.model && r.init.model !== this.reportedModel) {
+          this.reportedModel = r.init.model;
+          changed = true;
+        }
         this.opts.onInit?.(r.init);
       }
       if (this.sessionId === undefined && r.init?.sessionId && !unsafeClaudeSessionId(r.init.sessionId)) {
@@ -2053,8 +2172,12 @@ export class ClaudeChat implements SessionChat {
     // An ended chat's last turn is in: now its stdin closes.
     this.letGo?.();
     if (this.restartAfterTurn) {
+      // The new process starts on the picked model (start), so no set_model goes to this one.
       this.restartAfterTurn = false;
       void this.close();
+    } else if (this.modelAfterTurn && this.child && !this.closing && !this.disposed) {
+      // Before the next queued message, so that one runs on the new model.
+      this.sendModel(this.modelAfterTurn.before);
     }
     void this.pump();
   }
