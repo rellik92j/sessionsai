@@ -9,6 +9,7 @@ import { unsafeClaudeSessionId } from './claudeChat';
 import { unsafeCopilotSessionId } from './copilotChat';
 import { formatRelative, isInside } from './format';
 import { buildHandoff, collectHandoffFacts, collectTranscriptFacts } from './handoff';
+import { launchFolder } from './launchFolder';
 import { liveLabel, LiveSessions, liveWarning, readRunningTasks, registryDirFor, tasksOf } from './liveSessions';
 import { GroupBy, projectName, projectPath, SessionModel, workspaceFolderPaths } from './model';
 import { isEmptyQuery, parseQuery } from './query';
@@ -1078,7 +1079,10 @@ export function activate(context: vscode.ExtensionContext): void {
         if (refusesUnsafeId(s)) {
           return;
         }
-        const cwd = projectPath(s);
+        // Upper-cased drive letter: cmd.exe keeps `cd "c:\..."` as typed, so `claude` would look up the wrong key in
+        // ~/.claude.json (see launchFolder). The terminal launches need no such step: VS Code upper-cases a terminal's
+        // cwd drive letter itself before it starts the shell.
+        const cwd = launchFolder(projectPath(s));
         await vscode.env.clipboard.writeText(cwd ? `cd "${cwd}" && ${resumeCommand(s)}` : resumeCommand(s));
         vscode.window.setStatusBarMessage('Copied resume command', 3000);
       }),

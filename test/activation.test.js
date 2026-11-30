@@ -741,6 +741,29 @@ test('the --agent agent is a label on the sidebar card, the transcript header an
   }
 });
 
+test('Copy Resume Command upper-cases a lowercase drive letter on Windows', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-copy-drive-'));
+  const projectsDir = path.join(root, 'claude');
+  const noSources = path.join(root, 'none');
+  try {
+    // cmd.exe keeps `cd "c:\..."` as typed, and Claude Code keys ~/.claude.json by that folder, case-sensitively.
+    const loggedCwd = 'c:\\work\\demo';
+    writeSession(path.join(projectsDir, 'c--work-demo'), 'drive-0001', [
+      { type: 'user', message: { content: 'A session logged with a lowercase drive letter' }, cwd: loggedCwd, timestamp: '2026-11-19T09:00:00.000Z' },
+    ]);
+    const state = { projectsDir, config: { copilotDir: noSources, vscodeUserDir: noSources }, providers: {}, commands: {}, panels: [], panelPosts: [], errors: [], terminals: [] };
+    const { vscode } = await activateWithSidebar(state);
+    const copied = [];
+    vscode.env.clipboard.writeText = async (t) => copied.push(t);
+    await state.commands['claudeSessions.copyResumeCommand']({ sessionKey: 'claude:drive-0001' });
+    const folder = process.platform === 'win32' ? 'C:\\work\\demo' : loggedCwd;
+    assert.deepEqual(copied, [`cd "${folder}" && claude --resume drive-0001`]);
+    assert.deepEqual(state.errors, []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('a Claude Code session id a shell could act on is refused by Resume, Copy Resume Command and Send to the CLI', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-shell-id-'));
   const projectsDir = path.join(root, 'claude');
