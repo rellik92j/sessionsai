@@ -19,6 +19,7 @@ import {
   MAX_IMAGE_BYTES,
   MAX_IMAGES,
   MAX_MESSAGE_IMAGE_BYTES,
+  PermissionPiece,
   RECENT_WRITE_MS,
   remoteCommand,
   resolveClaudeExecutable,
@@ -51,6 +52,8 @@ import { launchFolder } from './launchFolder';
 import { fixImageRanges, readLoggedImages } from './loggedImages';
 import { renderMarkdown } from './markdown';
 import { projectName, projectPath, SessionModel } from './model';
+import { PermissionDiffs } from './permissionDiff';
+import { diffFile } from './proposedEdit';
 import { imagesLabel, LoggedImage, LOGGED_IMAGE_TYPES, parseTranscript, SessionInfo, SubagentRun, TranscriptEntry, TranscriptPart, TurnStats } from './sessionParser';
 import { findSubagentRun, readSubagentRuns } from './sessionStore';
 import { loadReported, ReportedCommands, sameReported, SlashCommand, slashMenu, storedNewest, storeReported } from './slashCommands';
@@ -385,6 +388,13 @@ export interface ChatHooks {
   shared?: SharedState;
   /** This window, to tell its keep-warm records from other windows'; new on every launch. Random when not given. */
   windowId?: string;
+  /** Where Edit, then allow keeps its editable copies of Claude's proposals (SA-123). A temp folder when not given. */
+  editsFolder?: string;
+}
+
+/** A chat's permission cards still waiting, oldest first: only the first can be answered. */
+function pendingCards(chat: SessionChat | undefined): PermissionPiece[] {
+  return (chat?.live.pieces ?? []).filter((p): p is PermissionPiece => p.kind === 'permission' && p.state === 'pending');
 }
 
 /** The spend cap for one run of keep-warm on one session (claudeSessions.keepWarm.spendCapUsd), in USD. */
@@ -521,6 +531,8 @@ export class TranscriptPanels {
    * takes the keyboard when its page loads only if this has not changed since the tab opened (see create).
    */
   private focusMoves = 0;
+  /** The diff editors permission cards opened (View diff, Edit, then allow; SA-123), by tab. */
+  private readonly diffs: PermissionDiffs<TranscriptTab>;
 
   constructor(
     private readonly extensionUri: vscode.Uri,
@@ -531,6 +543,8 @@ export class TranscriptPanels {
     private readonly hooks: ChatHooks = {},
   ) {
     this.keepWarm = this.makeKeepWarm();
+    // An editable diff closed without answering: its card offers Edit, then allow again.
+    this.diffs = new PermissionDiffs<TranscriptTab>(hooks.editsFolder, (tab) => this.postChat(tab));
     // The look holds nothing open by itself: dispose() stops it with the window.
     this.usageLookTimer.unref?.();
     // The model re-reads changed logs (debounced) and then fires; each open tab whose log changed follows along.
@@ -1226,6 +1240,7 @@ export class TranscriptPanels {
       // Closing the tab ends its chat: stdin closed, killed if it will not exit.
       clearTimeout(tab.liveTimer);
       void this.retire(tab);
+      void this.diffs.closeAll(tab);
       if (this.preview === tab) {
         this.preview = undefined;
       } else if (this.pinned.get(tabKey(tab.session, tab.run)) === tab) {
@@ -1491,6 +1506,9 @@ export class TranscriptPanels {
           }
           break;
         }
+        case 'chatDiff':
+          await this.cardDiff(tab, msg.requestId, msg.action);
+          break;
         case 'copyId':
         case 'openRawFile':
         case 'openPr':
@@ -1909,10 +1927,38 @@ export class TranscriptPanels {
     const waiting = tab.waiting ?? [];
     panelPost(tab, {
       type: 'chatLive',
-      html: chat || waiting.length || tab.notice ? renderLive(chat?.live.pieces ?? [], !!status?.busy, waiting, chatSpeaker(sourceOf(tab.session)), tab.notice, noticeButton(tab.notice), !!status?.sendNow) : '',
+      html: chat || waiting.length || tab.notice ? renderLive(chat?.live.pieces ?? [], !!status?.busy, waiting, chatSpeaker(sourceOf(tab.session)), tab.notice, noticeButton(tab.notice), !!status?.sendNow, (rid) => this.diffs.state(tab, rid)) : '',
       todos: chatTodos(tab),
     });
+    // A card answered any way (or gone with its chat) takes its diff editors with it (SA-123).
+    void this.diffs.settle(tab, new Set(pendingCards(chat).map((c) => c.requestId)));
     panelPost(tab, chatStateMessage(status, tab.chatMode, waiting.length, !!tab.remoteStarting, shownModel(tab)));
+  }
+
+  /**
+   * View diff, Edit, then allow, or Allow with my edits on a permission card (SA-123). Only the waiting card (the
+   * oldest open one) acts, as for Allow; for any other, or an Allow with my edits that cannot be sent, the card is drawn
+   * again so its buttons come back.
+   */
+  private async cardDiff(tab: TranscriptTab, requestId: unknown, action: unknown): Promise<void> {
+    const chat = tab.chat ?? tab.ending;
+    const card = pendingCards(chat)[0];
+    if (!chat || !card || card.requestId !== requestId) {
+      this.postChat(tab);
+      return;
+    }
+    if (action === 'allow') {
+      const input = await this.diffs.editedInput(tab, card.requestId);
+      if (!input || !chat.allowEdited?.(card.requestId, input)) {
+        this.postChat(tab);
+      }
+      return;
+    }
+    const file = diffFile(card.toolName, card.input);
+    if (file && (action === 'view' || action === 'edit')) {
+      await this.diffs.open(tab, card, resolveSessionPath(tab.session, file), action === 'edit');
+    }
+    this.postChat(tab);
   }
 
   /** End chat: a running reply finishes (the tab shows it), then the process exits. Resolves once it has. */
@@ -2031,6 +2077,7 @@ export class TranscriptPanels {
     }
     clearInterval(this.usageLookTimer);
     this.usageChecker.dispose();
+    this.diffs.dispose();
     // Keep-warm stops with the window: a running ping is stopped, and the notes other windows read are written (and
     // waited for here, so they land before the host goes). The writes and the ping's exit share one limit, so a write
     // that never settles cannot hold window close either.
@@ -2181,7 +2228,7 @@ export class TranscriptPanels {
               mode: tab.chatMode,
               live:
                 shownChat || tab.waiting?.length || tab.notice
-                  ? renderLive(shownChat?.live.pieces ?? [], !!shownChat?.status.busy, tab.waiting, chatSpeaker(sourceOf(session)), tab.notice, noticeButton(tab.notice), !!shownChat?.status.sendNow)
+                  ? renderLive(shownChat?.live.pieces ?? [], !!shownChat?.status.busy, tab.waiting, chatSpeaker(sourceOf(session)), tab.notice, noticeButton(tab.notice), !!shownChat?.status.sendNow, (rid) => this.diffs.state(tab, rid))
                   : '',
               state: chatStateMessage(shownChat?.status, tab.chatMode, tab.waiting?.length, !!tab.remoteStarting, shownModel(tab)),
               todos: chatTodos(tab),

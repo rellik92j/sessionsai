@@ -208,6 +208,8 @@ export function activate(context: vscode.ExtensionContext): void {
     // Keep-warm's pings and claims, shared with the other windows.
     shared: context.globalState,
     windowId: vscode.env.sessionId,
+    // Edit, then allow's editable copies of Claude's proposals: the extension's own folder, outside every workspace.
+    editsFolder: context.globalStorageUri && path.join(context.globalStorageUri.fsPath, 'proposed-edits'),
   });
   disposeChats = () => transcripts.dispose();
   const overview = new OverviewPanel(context.extensionUri, model);

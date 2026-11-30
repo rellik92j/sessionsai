@@ -1,0 +1,219 @@
+// View diff and Edit, then allow on a Chat here permission card (SA-123): the diff editors a card opens, the editable
+// copy of Claude's proposal behind Edit, then allow, and closing both once the card is answered.
+
+import * as fs from 'fs/promises';
+import * as os from 'os';
+import * as path from 'path';
+import { randomUUID } from 'crypto';
+import * as vscode from 'vscode';
+import type { PermissionPiece } from './claudeChat';
+import type { CardDiffState } from './chatView';
+import { diffFile, editedInput, proposedContent, type Proposal } from './proposedEdit';
+
+const SCHEME = 'sessionsai-proposed';
+
+/** One card's diffs: the file as it was when first opened, Claude's proposal, and the editable copy if there is one. */
+interface CardDiff {
+  file: string;
+  toolName: string;
+  input: Record<string, unknown>;
+  current: string | undefined;
+  proposal: Proposal;
+  left: vscode.Uri;
+  right: vscode.Uri;
+  /** Edit, then allow: the editable copy of the proposal, a file of the extension's own. */
+  edit?: vscode.Uri;
+}
+
+const sameUri = (a: unknown, b: vscode.Uri) => !!a && String(a) === String(b);
+
+/** The diff editors' URIs of a tab (`input`), if any: a text tab's file, or a diff tab's two sides. */
+function tabUris(input: unknown): unknown[] {
+  if (!input || typeof input !== 'object') {
+    return [];
+  }
+  const i = input as { uri?: unknown; original?: unknown; modified?: unknown };
+  return [i.uri, i.original, i.modified].filter(Boolean);
+}
+
+/**
+ * The cards' diffs, by the owner (a transcript tab) and the card's request id. The file is read once, when a card's
+ * first diff opens, so the left side, the proposal and the input sent by Allow with my edits all start from the same
+ * text. `changed` is called when what a card shows changes without the chat doing anything: its editable diff closed.
+ */
+export class PermissionDiffs<Owner extends object> implements vscode.Disposable {
+  private readonly cards = new Map<Owner, Map<string, CardDiff>>();
+  /** The read-only sides, by the id in their URI's query. */
+  private readonly texts = new Map<string, string>();
+  private readonly subscriptions: vscode.Disposable[] = [];
+
+  constructor(
+    /** Where the editable copies go: a folder of the extension's own, outside any workspace. */
+    private readonly folder: string = path.join(os.tmpdir(), 'sessionsai-proposed-edits'),
+    private readonly changed: (owner: Owner) => void = () => undefined,
+  ) {
+    this.subscriptions.push(
+      vscode.workspace.registerTextDocumentContentProvider(SCHEME, { provideTextDocumentContent: (uri) => this.texts.get(uri.query) ?? '' }),
+    );
+    // Closing an editable diff without answering drops the edits: the copy is deleted and the card offers Edit, then
+    // allow again. Closing a read-only one changes nothing.
+    const tabs = vscode.window.tabGroups;
+    if (tabs?.onDidChangeTabs) {
+      this.subscriptions.push(tabs.onDidChangeTabs((e) => void this.tabsClosed(e.closed.map((t) => t.input))));
+    }
+  }
+
+  /** What the card shows of its diffs. */
+  state(owner: Owner, requestId: string): CardDiffState | undefined {
+    const d = this.cards.get(owner)?.get(requestId);
+    return d ? { editing: !!d.edit, problem: d.proposal.problem } : undefined;
+  }
+
+  /**
+   * View diff (`edit` false) or Edit, then allow (`edit` true) on `card`, whose file is `file` (absolute): opens the
+   * diff of the file now against it with the change, read-only or with the right side editable. Opening one already
+   * open brings it to the front, edits kept. False for a card with no diff.
+   */
+  async open(owner: Owner, card: PermissionPiece, file: string, edit: boolean): Promise<boolean> {
+    if (!diffFile(card.toolName, card.input)) {
+      return false;
+    }
+    let mine = this.cards.get(owner);
+    let d = mine?.get(card.requestId);
+    if (!d) {
+      const current = await fs.readFile(file, 'utf8').then(
+        (t) => t,
+        () => undefined,
+      );
+      const proposal = proposedContent(card.toolName, card.input, current);
+      if (!proposal) {
+        return false;
+      }
+      const side = (text: string) => {
+        const id = randomUUID();
+        this.texts.set(id, text);
+        // The path keeps the file's name, so the diff gets its language and the tab its name.
+        return vscode.Uri.from({ scheme: SCHEME, path: `/${path.basename(file)}`, query: id });
+      };
+      d = { file, toolName: card.toolName, input: card.input, current, proposal, left: side(current ?? ''), right: side(proposal.content) };
+      if (!mine) {
+        this.cards.set(owner, (mine = new Map()));
+      }
+      mine.set(card.requestId, d);
+    }
+    const name = path.basename(file);
+    const now = d.current === undefined ? `${name} (new file)` : `${name} (now)`;
+    if (!edit) {
+      await vscode.commands.executeCommand('vscode.diff', d.left, d.right, `${now} ↔ Claude's proposal`, { preview: false, viewColumn: vscode.ViewColumn.Beside });
+    } else {
+      if (!d.edit) {
+        const copy = path.join(this.folder, randomUUID().slice(0, 8), name);
+        await fs.mkdir(path.dirname(copy), { recursive: true });
+        await fs.writeFile(copy, d.proposal.content, 'utf8');
+        d.edit = vscode.Uri.file(copy);
+      }
+      await vscode.commands.executeCommand('vscode.diff', d.left, d.edit, `${now} ↔ your edit of Claude's proposal`, { preview: false, viewColumn: vscode.ViewColumn.Beside });
+    }
+    // Answered while the diff opened: what it opened goes too.
+    if (!this.kept(owner, card.requestId, d)) {
+      await this.closeDiff(d);
+    }
+    return true;
+  }
+
+  /**
+   * The input Allow with my edits sends: the call with the editable side's text now, saved or not (editedInput).
+   * Undefined when the card has no editable diff open.
+   */
+  async editedInput(owner: Owner, requestId: string): Promise<Record<string, unknown> | undefined> {
+    const d = this.cards.get(owner)?.get(requestId);
+    if (!d?.edit) {
+      return undefined;
+    }
+    const doc = vscode.workspace.textDocuments?.find((t) => sameUri(t.uri, d.edit!));
+    const text = doc ? doc.getText() : await fs.readFile(d.edit.fsPath, 'utf8').catch(() => undefined);
+    return text === undefined ? undefined : editedInput(d.toolName, d.input, d.current, d.proposal.content, text);
+  }
+
+  /** Closes the diffs of every card of `owner` but those in `open` (the cards still waiting), and forgets them. */
+  async settle(owner: Owner, open: ReadonlySet<string>): Promise<void> {
+    const mine = this.cards.get(owner);
+    for (const id of [...(mine?.keys() ?? [])]) {
+      if (!open.has(id)) {
+        await this.close(owner, id);
+      }
+    }
+  }
+
+  /** Closes every diff of `owner` (its tab closed). */
+  closeAll(owner: Owner): Promise<void> {
+    return this.settle(owner, new Set());
+  }
+
+  private async close(owner: Owner, requestId: string): Promise<void> {
+    const mine = this.cards.get(owner);
+    const d = mine?.get(requestId);
+    if (!mine || !d) {
+      return;
+    }
+    mine.delete(requestId);
+    if (!mine.size) {
+      this.cards.delete(owner);
+    }
+    await this.closeDiff(d);
+  }
+
+  /** Whether `d` is still a card's: settle may have let it go while a diff was opening. */
+  private kept(owner: Owner, requestId: string, d: CardDiff): boolean {
+    return this.cards.get(owner)?.get(requestId) === d;
+  }
+
+  private async closeDiff(d: CardDiff): Promise<void> {
+    const uris = [d.left, d.right, ...(d.edit ? [d.edit] : [])];
+    // Edits not saved would have VS Code ask whether to save a file that is about to go: they are saved first, quietly.
+    const doc = d.edit && vscode.workspace.textDocuments?.find((t) => sameUri(t.uri, d.edit!));
+    if (doc?.isDirty) {
+      await doc.save().then(
+        () => undefined,
+        () => undefined,
+      );
+    }
+    const tabs = vscode.window.tabGroups;
+    const mineTabs = tabs?.all.flatMap((g) => g.tabs).filter((t) => tabUris(t.input).some((u) => uris.some((x) => sameUri(u, x)))) ?? [];
+    if (mineTabs.length) {
+      await Promise.resolve(tabs.close(mineTabs, true)).catch(() => undefined);
+    }
+    this.texts.delete(d.left.query);
+    this.texts.delete(d.right.query);
+    if (d.edit) {
+      await fs.rm(path.dirname(d.edit.fsPath), { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+
+  /** Tabs closed by the user: an editable diff no longer open drops its copy, and its card goes back to Edit, then allow. */
+  private async tabsClosed(inputs: readonly unknown[]): Promise<void> {
+    const closed = inputs.flatMap(tabUris);
+    for (const [owner, mine] of this.cards) {
+      for (const d of mine.values()) {
+        const copy = d.edit;
+        if (!copy || !closed.some((u) => sameUri(u, copy)) || this.stillOpen(copy)) {
+          continue;
+        }
+        d.edit = undefined;
+        await fs.rm(path.dirname(copy.fsPath), { recursive: true, force: true }).catch(() => undefined);
+        this.changed(owner);
+      }
+    }
+  }
+
+  private stillOpen(uri: vscode.Uri): boolean {
+    return !!vscode.window.tabGroups?.all.some((g) => g.tabs.some((t) => tabUris(t.input).some((u) => sameUri(u, uri))));
+  }
+
+  dispose(): void {
+    for (const owner of [...this.cards.keys()]) {
+      void this.closeAll(owner);
+    }
+    this.subscriptions.forEach((s) => s.dispose());
+  }
+}

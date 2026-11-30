@@ -300,7 +300,7 @@ this shape; plain Deny keeps its fixed message.
 
 The process blocks on the request until it is answered, so the extension must answer every `can_use_tool` (or
 interrupt the turn) or the chat hangs. `permission_suggestions` are the "always allow" options the terminal offers.
-Replying with them is section 6a.
+Replying with them is section 6a. Replying with an edited `updatedInput` is section 6b.
 
 **So the permission-card task can go ahead.**
 
@@ -397,6 +397,38 @@ exact rule (`Always allow saves Bash(git tag *) to .claude/settings.local.json.`
 file and says what happens when the file is not ignored. Clicking it sends only those suggestions, as Claude Code
 offered them, and the card then says "Allowed and saved to .claude/settings.local.json: Bash(git tag *)". The
 extension never writes the file: Claude Code does, as it does for the terminal's "don't ask again".
+
+## 6b. Allowing with an edited `updatedInput`
+
+Finding for SA-123, tested on 2026-11-30 against Claude Code `2.1.332`, `--model haiku`, `--setting-sources project`,
+`--permission-prompt-tool stdio --permission-mode default`, in a throwaway folder and session (both deleted
+afterwards). An Edit (`old_string` "helo world" asked to become "goodbye world") was allowed with `new_string` changed to
+"farewell world", and a Write of a new file was allowed with `content` changed.
+
+**The tool runs with the edited input.** The file got "farewell world", and the new file the edited content.
+
+**Claude is told that the input was changed, not how.** The tool results, as the model gets them:
+
+```json
+{"type":"tool_result","tool_use_id":"toolu_…","content":"The file <path> has been updated successfully.  The user modified your proposed changes before accepting them. ."}
+{"type":"tool_result","tool_use_id":"toolu_…","content":"File created successfully at: <path> The user modified your proposed content before accepting it."}
+```
+
+The `tool_use_result` (the log's `toolUseResult`) has `userModified: true` and what was applied: for the Edit,
+`oldString`, `newString` (the edited one), `originalFile`, `structuredPatch` and `contentNotInModelContext: true`; for
+the Write, `type: "create"` and `content` (the edited one). Asked afterwards, without tools, whether either change came
+out differently from what it asked for, the model said both had been modified "though neither says how", and that it
+would have to read the files to know.
+
+**The log keeps the proposal.** The assistant record's `tool_use` input is still what Claude asked for ("goodbye
+world"); only the tool result's `toolUseResult` has what was written.
+
+**What the chat does with this (SA-123):** an Edit, MultiEdit or Write card has **View diff**, a read-only diff of the
+file against it with the change, and **Edit, then allow**, the same diff with the right side editable (a copy in the
+extension's storage folder). **Allow with my edits** then allows the call with that text as `updatedInput`: `content`
+for a Write; for an Edit, one edit whose `old_string` is the smallest span of the file (as the diff showed it) that
+covers every change and occurs once in it. A MultiEdit gets the same edit as its only entry in `edits`, since the reply
+goes to the tool that asked. Text the same as the proposal sends the input unchanged.
 
 ## 7. How `--permission-mode` combines with the above
 

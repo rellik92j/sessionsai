@@ -564,6 +564,14 @@
           project: perm === 'project',
         });
       });
+      // View diff / Edit, then allow / Allow with my edits on an Edit or Write card (SA-123): the extension opens the diff
+      // or answers, and redraws the card. Allow with my edits answers it, so the card's buttons go inactive at once.
+      chatLive?.addEventListener('click', (e) => {
+        const b = e.target.closest('button[data-perm-diff]');
+        if (!b || b.disabled) return;
+        if (b.dataset.permDiff === 'allow') b.closest('.chat-permission')?.querySelectorAll('.perm-actions button').forEach((x) => (x.disabled = true));
+        vscode.postMessage({ command: 'chatDiff', requestId: b.dataset.request, action: b.dataset.permDiff });
+      });
       // Deny with note: the button opens the note box; Enter or its Deny sends the deny with the note, Escape or Cancel
       // closes it. The extension redraws the card once it is answered.
       chatLive?.addEventListener('click', (e) => {

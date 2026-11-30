@@ -1340,6 +1340,9 @@ body.has-composer .fab { bottom: calc(var(--composer-h, 110px) + 12px); }
 .perm-note-text:focus { outline: 1px solid var(--vscode-focusBorder); outline-offset: -1px; }
 .perm-note-text:disabled { opacity: 0.6; }
 .perm-note-sent { white-space: pre-wrap; word-break: break-word; }
+/* View diff and Edit, then allow on an Edit or Write card (SA-123), and why the change won't apply as proposed. */
+.perm-diff-problem { display: flex; align-items: flex-start; gap: 6px; color: var(--vscode-editorWarning-foreground, var(--muted)); }
+.perm-diff-problem .codicon { flex: none; margin-top: 2px; }
 /* Claude's questions (AskUserQuestion): each question with its options, an Other box, and the answers once sent. */
 .ask-q { margin: 9px 0 0; padding: 0; border: 0; min-width: 0; }
 .ask-q legend { padding: 0; margin-bottom: 4px; }

@@ -70,7 +70,12 @@ function fakeVscode(state) {
   });
   return {
     EventEmitter,
-    Uri: { file: uri, joinPath: (b, ...p) => uri(path.join(b.fsPath, ...p)), parse: uri },
+    Uri: {
+      file: uri,
+      joinPath: (b, ...p) => uri(path.join(b.fsPath, ...p)),
+      parse: uri,
+      from: (c) => ({ ...c, fsPath: c.path, toString: () => `${c.scheme}:${c.path}?${c.query ?? ''}` }),
+    },
     ThemeIcon: class {
       constructor(id) {
         this.id = id;
@@ -123,7 +128,12 @@ function fakeVscode(state) {
         return disposable;
       },
       onDidChangeWorkspaceFolders: () => disposable,
-      registerTextDocumentContentProvider: () => disposable,
+      // Providers are kept by scheme, so a test can read a virtual document the extension serves.
+      registerTextDocumentContentProvider: (scheme, provider) => (((state.contentProviders ??= {})[scheme] = provider), disposable),
+      // The open documents a test lists in state.textDocuments.
+      get textDocuments() {
+        return state.textDocuments ?? [];
+      },
     },
     window: {
       registerWebviewViewProvider: (id, provider) => ((state.providers[id] = provider), disposable),
@@ -207,6 +217,10 @@ function fakeVscode(state) {
       },
       // Tests answer input boxes the same way, with state.input.
       showInputBox: async (options) => state.input?.(options),
+      // Editor tabs, only where a test sets state.tabGroups (a fake with `all`, `close` and `onDidChangeTabs`).
+      get tabGroups() {
+        return state.tabGroups;
+      },
     },
     commands: {
       registerCommand: (id, f) => ((state.commands[id] = f), disposable),
@@ -681,7 +695,12 @@ async function activateWithSidebar(state) {
       update: state.mementoUpdate ?? (async (k, v) => (v === undefined ? delete state.memento[k] : (state.memento[k] = v))),
       keys: () => Object.keys(state.memento),
     };
-    require(bundle).activate({ subscriptions: [], extensionUri: vscode.Uri.file(extDir), ...(globalState ? { globalState } : {}) });
+    require(bundle).activate({
+      subscriptions: [],
+      extensionUri: vscode.Uri.file(extDir),
+      ...(globalState ? { globalState } : {}),
+      ...(state.globalStorage ? { globalStorageUri: vscode.Uri.file(state.globalStorage) } : {}),
+    });
   } finally {
     Module._load = originalLoad;
   }
@@ -3639,6 +3658,189 @@ setInterval(() => {}, 1000);
     assert.equal(answers(child).length, 8, 'the reply was let finish, not interrupted');
     await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
     assert.ok(spawned.every((c) => !alive(c)));
+    assert.deepEqual(state.errors, []);
+  } finally {
+    cp.spawn = realSpawn;
+    await stopStandInsAndRemove(root, spawned);
+  }
+});
+
+test('Chat here: View diff and Edit, then allow on an Edit card open diffs, send the edited input, and close with the card (SA-123)', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-chat-'));
+  const projectsDir = path.join(root, 'claude');
+  const repo = path.join(root, 'repo');
+  const storage = path.join(root, 'storage');
+  const ID = '7e7e7e7e-1111-4222-8333-944455556666';
+  const log = path.join(projectsDir, 'C--repo', `${ID}.jsonl`);
+  const notes = path.join(repo, 'notes.txt');
+  // A stand-in that asks to Edit notes.txt (`edit`, or `edit nowhere` for an old_string not in it) and ends the turn
+  // once the request is answered, recording every stdin line.
+  const standIn = path.join(root, 'stand-in.js');
+  fs.writeFileSync(
+    standIn,
+    `const fs = require('fs');
+const stdinLog = ${JSON.stringify(root)} + '/stdin-' + process.pid + '.log';
+let buf = '';
+let seq = 0;
+let open = null;
+const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+process.stdin.on('data', (d) => {
+  buf += d;
+  let i;
+  while ((i = buf.indexOf('\\n')) >= 0) {
+    const line = buf.slice(0, i);
+    buf = buf.slice(i + 1);
+    fs.appendFileSync(stdinLog, line + '\\n');
+    const msg = JSON.parse(line);
+    if (msg.type === 'user') {
+      open = 'e' + ++seq;
+      const old = /nowhere/.test(msg.message.content) ? 'nowhere' : 'helo';
+      out({ type: 'control_request', request_id: open, request: { subtype: 'can_use_tool', tool_name: 'Edit', input: { file_path: ${JSON.stringify(notes)}, old_string: old, new_string: 'hello' }, description: 'Edit notes.txt', tool_use_id: 'toolu_' + open } });
+    } else if (msg.type === 'control_response' && msg.response.request_id === open) {
+      open = null;
+      out({ type: 'result', subtype: 'success', is_error: false, result: 'ok', duration_ms: 5 });
+    }
+  }
+});
+process.stdin.on('end', () => setTimeout(() => process.exit(0), 100));
+setInterval(() => {}, 1000);
+`,
+  );
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const spawned = [];
+  cp.spawn = (exe, args, opts) => {
+    if (exe !== process.execPath || !args.includes('--input-format')) {
+      return realSpawn(exe, args, opts);
+    }
+    const child = realSpawn(process.execPath, [standIn], opts);
+    spawned.push(child);
+    return child;
+  };
+  const replies = (child) => {
+    const file = path.join(root, `stdin-${child.pid}.log`);
+    return (fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []).filter((m) => m.type === 'control_response');
+  };
+  // Editor tabs: vscode.diff opens one, close() and a test's own close fire onDidChangeTabs.
+  const tabs = [];
+  const tabListeners = [];
+  const closeTabs = (gone) => {
+    for (const t of gone) tabs.splice(tabs.indexOf(t), 1);
+    tabListeners.forEach((f) => f({ opened: [], closed: gone, changed: [] }));
+  };
+  const diffs = [];
+  try {
+    fs.mkdirSync(repo);
+    fs.writeFileSync(notes, 'alpha\nhelo world\nomega\n');
+    writeSession(path.dirname(log), ID, [
+      { type: 'user', message: { content: 'Start the diff test' }, cwd: repo, uuid: 'd-1', timestamp: new Date().toISOString() },
+      { type: 'assistant', message: { id: 'm1', content: [{ type: 'text', text: 'Ready.' }] }, uuid: 'd-2', timestamp: new Date().toISOString() },
+    ]);
+    const old = new Date(Date.now() - 60_000);
+    fs.utimesSync(log, old, old);
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none'), claudeCommand: process.execPath },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+      globalStorage: storage,
+      tabGroups: {
+        get all() {
+          return [{ tabs }];
+        },
+        close: async (gone) => (closeTabs([...gone]), true),
+        onDidChangeTabs: (f) => (tabListeners.push(f), { dispose() {} }),
+      },
+    };
+    await activateWithSidebar(state);
+    state.commands['vscode.diff'] = async (left, right, title) => {
+      diffs.push({ left, right, title });
+      tabs.push({ input: { original: left, modified: right } });
+    };
+    const content = (uri) => (uri.scheme === 'sessionsai-proposed' ? state.contentProviders['sessionsai-proposed'].provideTextDocumentContent(uri) : fs.readFileSync(uri.fsPath, 'utf8'));
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ID}` });
+    const panel = state.panels[0];
+    const lastLive = () => state.panelPosts.filter((m) => m.type === 'chatLive').at(-1)?.html ?? '';
+    const diff = (requestId, action) => panel.onMessage({ command: 'chatDiff', requestId, action });
+
+    // 1. View diff: the file now against the file with the change, read-only, titled with the file's name.
+    await panel.onMessage({ command: 'chatSend', text: 'edit please' });
+    await waitFor(() => /data-perm-diff="view" data-request="e1"/.test(lastLive()), 'an Edit card with View diff');
+    const child = spawned[0];
+    assert.match(lastLive(), /data-perm-diff="edit" data-request="e1"[\s\S]*Edit, then allow/);
+    await diff('e2', 'view');
+    assert.equal(diffs.length, 0, 'a card that is not waiting opens nothing');
+    await diff('e1', 'view');
+    assert.equal(diffs.length, 1);
+    assert.equal(diffs[0].title, "notes.txt (now) ↔ Claude's proposal");
+    assert.equal(content(diffs[0].left), 'alpha\nhelo world\nomega\n');
+    assert.equal(content(diffs[0].right), 'alpha\nhello world\nomega\n');
+
+    // 2. Edit, then allow: the right side is a file of the extension's own, in its storage folder; the card then offers
+    // Allow with my edits, which sends the text as it stands, saved or not.
+    await diff('e1', 'edit');
+    assert.equal(diffs.length, 2);
+    const copy = diffs[1].right.fsPath;
+    assert.ok(copy.startsWith(path.join(storage, 'proposed-edits')), copy);
+    assert.equal(path.basename(copy), 'notes.txt');
+    assert.equal(content(diffs[1].right), 'alpha\nhello world\nomega\n');
+    assert.match(diffs[1].title, /notes\.txt \(now\) ↔ your edit/);
+    assert.match(lastLive(), /data-perm-diff="allow" data-request="e1"[\s\S]*Allow with my edits/);
+    let saved = false;
+    state.textDocuments = [{ uri: diffs[1].right, isDirty: true, getText: () => 'alpha\nhello, world\nomega\n', save: async () => ((saved = true), true) }];
+    await diff('e1', 'allow');
+    await waitFor(() => replies(child).length === 1, 'the allow with the edited input');
+    assert.deepEqual(replies(child)[0].response.response, {
+      behavior: 'allow',
+      updatedInput: { file_path: notes, old_string: 'o ', new_string: 'lo, ' },
+    });
+    await waitFor(() => tabs.length === 0, 'both diffs to close once the card is answered');
+    assert.ok(saved, 'unsaved edits were saved first, so closing asks nothing');
+    await waitFor(() => !fs.existsSync(path.dirname(copy)), 'the editable copy to be deleted');
+    assert.match(lastLive(), /Allowed with your edits/);
+    assert.equal(fs.readFileSync(notes, 'utf8'), 'alpha\nhelo world\nomega\n', 'the extension never writes the file itself');
+    state.textDocuments = [];
+
+    // 3. Closing the editable diff without answering drops the copy, and the card offers Edit, then allow again. Deny
+    // then closes the read-only diff.
+    await waitFor(() => !/data-perm-diff/.test(lastLive()), 'the answered card without diff buttons');
+    await panel.onMessage({ command: 'chatSend', text: 'edit again' });
+    await waitFor(() => /data-perm-diff="edit" data-request="e2"/.test(lastLive()), 'the next Edit card');
+    await diff('e2', 'edit');
+    const second = diffs.at(-1).right.fsPath;
+    assert.ok(fs.existsSync(second));
+    closeTabs([...tabs]);
+    await waitFor(() => !fs.existsSync(path.dirname(second)), 'the copy to go with its tab');
+    await waitFor(() => /data-perm-diff="edit" data-request="e2"/.test(lastLive()) && !/data-perm-diff="allow"/.test(lastLive()), 'Edit, then allow again');
+    assert.equal(replies(child).length, 1, 'closing the diff answered nothing');
+    await diff('e2', 'allow');
+    assert.equal(replies(child).length, 1, 'Allow with my edits with no editable diff open sends nothing');
+    await diff('e2', 'view');
+    assert.equal(tabs.length, 1);
+    await panel.onMessage({ command: 'chatPermission', requestId: 'e2', allow: false });
+    await waitFor(() => replies(child).length === 2, 'the deny');
+    assert.equal(replies(child)[1].response.response.behavior, 'deny');
+    await waitFor(() => tabs.length === 0, 'Deny to close the diff');
+
+    // 4. An edit whose text is not in the file still opens, and the card says it won't apply as proposed. Plain Allow
+    // sends the input unchanged and closes the diff.
+    await panel.onMessage({ command: 'chatSend', text: 'edit nowhere' });
+    await waitFor(() => /data-perm-diff="view" data-request="e3"/.test(lastLive()), 'an Edit card that will not apply');
+    await diff('e3', 'view');
+    assert.equal(content(diffs.at(-1).right), 'alpha\nhelo world\nomega\n', 'the right side is the file unchanged');
+    await waitFor(() => /won't apply as proposed: the text it replaces is not in the file\./.test(lastLive()), 'the card to say it will not apply');
+    await panel.onMessage({ command: 'chatPermission', requestId: 'e3', allow: true });
+    await waitFor(() => replies(child).length === 3, 'the allow');
+    assert.deepEqual(replies(child)[2].response.response.updatedInput, { file_path: notes, old_string: 'nowhere', new_string: 'hello' });
+    await waitFor(() => tabs.length === 0, 'Allow to close the diff');
+
+    panel.dispose();
+    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
     assert.deepEqual(state.errors, []);
   } finally {
     cp.spawn = realSpawn;

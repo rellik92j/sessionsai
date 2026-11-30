@@ -772,6 +772,8 @@ export interface PermissionPiece {
   forSession?: boolean;
   /** Allowed with its `saveRules`, which Claude Code saves to the project's settings.local.json. */
   saved?: boolean;
+  /** Allowed with the user's own version of the change (Edit, then allow; SA-123), not the input as asked. */
+  edited?: boolean;
   /** Why a card was denied without the user pressing Deny: Stop, the chat closing, the process exiting. */
   why?: string;
   /** The note the user denied it with (Deny with note), which Claude got with the deny. */
@@ -1032,6 +1034,21 @@ export class LiveChat {
     }
     card.note = text;
     return this.denyCard(card, denyNoteMessage(text, plan));
+  }
+
+  /**
+   * Allow with my edits (SA-123): the reply line that allows the call once with `input`, the user's version of it, as
+   * `updatedInput`. Claude's tool result then says the user changed it, not how (doc section 6b). Undefined when the
+   * card is not the one waiting, or is a question or plan card.
+   */
+  allowEditedLine(requestId: string, input: Record<string, unknown>): string | undefined {
+    const card = this.pendingPermissions()[0];
+    if (!card || card.requestId !== requestId || card.questions || card.toolName === 'ExitPlanMode') {
+      return undefined;
+    }
+    card.state = 'allowed';
+    card.edited = input !== card.input || undefined;
+    return allowLine(card.requestId, input);
   }
 
   /** answerLine's reply line alone. */
@@ -1766,6 +1783,11 @@ export interface SessionChat {
    * was waiting on it. Only a CLI whose cards take a deny message implements this.
    */
   denyWithNote?(requestId: string, note: unknown): boolean;
+  /**
+   * Allow with my edits on an Edit, MultiEdit or Write card (SA-123): allows it once with `input`, the user's version of
+   * the call; false when nothing was waiting on it. Only a CLI whose cards take an `updatedInput` implements this.
+   */
+  allowEdited?(requestId: string, input: Record<string, unknown>): boolean;
   /** Stop: ends the running turn; messages still waiting go back to the message box. */
   interrupt(): void;
   /**
@@ -2126,6 +2148,17 @@ export class ClaudeChat implements SessionChat {
   /** Deny with note: the oldest open card is denied with the user's note, so Claude can change course (SA-118). */
   denyWithNote(requestId: string, note: unknown): boolean {
     const line = this.live.denyWithNoteLine(requestId, note);
+    if (!line) {
+      return false;
+    }
+    this.write(line);
+    this.opts.onChange();
+    return true;
+  }
+
+  /** Allow with my edits: the oldest open card is allowed once with the user's version of its input (SA-123). */
+  allowEdited(requestId: string, input: Record<string, unknown>): boolean {
+    const line = this.live.allowEditedLine(requestId, input);
     if (!line) {
       return false;
     }
