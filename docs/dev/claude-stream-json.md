@@ -1083,3 +1083,66 @@ The `TaskCreate` result's `tool_use_result` is `{"task":{"id":"1","subject":…}
    again: a log read can land after the log records it but before stdout's `assistant` event gives the live piece the
    uuid it is dropped by. The panel is hidden when there is no list, and once every item is
    done and the turn is over. Copilot CLI tabs have no panel.
+
+## 18. Slash commands and skills: `init` and `initialize`
+
+Finding for SA-120, tested on 2026-11-29 against the same `2.1.332`, the native `claude.exe` on Windows 11, `haiku`,
+`--setting-sources project`, in a throwaway folder with one project skill (`.claude/skills/demo-skill/SKILL.md`) and one
+project command (`.claude/commands/hello-cmd.md`, with an `argument-hint`). One throwaway session, resumed twice; its
+log and project folder, the folder and the driver's logs were deleted afterwards.
+
+### What lists them
+
+**`system`/`init`** (every turn, section 2) has three lists of names, without the slash:
+
+```json
+{"type":"system","subtype":"init","slash_commands":["demo-skill","hello-cmd","code-review","clear","compact","context","color","focus","model","__remote-workflow","…"],"terminal_slash_commands":["doctor","color","focus","reload-plugins"],"skills":["demo-skill","code-review","…"],"agents":["general-purpose","Explore","…"],"plugins":[{"name":"…","path":"builtin","source":"…"}],"…":"…"}
+```
+
+- `slash_commands` is everything the process takes after a `/`: the folder's skills and commands first, then the
+  built-in skills and commands (56 names here). Aliases are not listed (`clear`, not `reset` or `new`). `remote-control`
+  is not in it (section 10), and a few names are internal (`__remote-workflow`).
+- `skills` is the subset that are skills; `agents` are subagents, not commands.
+- `terminal_slash_commands` names commands Claude Code marks as the terminal's. It does not mean "refused here":
+  `/color red` and `/reload-plugins` worked as turns, `/focus` answered "/focus isn't available here yet", and `doctor`
+  ran as a skill.
+- There are no descriptions or argument hints in `init`.
+
+**The `initialize` control request** (`{"type":"control_request","request_id":"…","request":{"subtype":"initialize"}}`,
+which the chat does not send, section 6) answers with the same commands and more about each:
+
+```json
+{"type":"control_response","response":{"subtype":"success","request_id":"…","response":{"commands":[{"name":"hello-cmd","description":"A synthetic command for the probe. (project)","argumentHint":"<name>"},{"name":"clear","description":"…","argumentHint":"[name]","aliases":["reset","new"],"builtin":true},"…"],"agents":["…"],"models":["…"],"…":"…"}}}
+```
+
+It came before the turn's `init`, with every name `init`'s `slash_commands` had and none it lacked.
+
+### Sent as a turn
+
+| Typed | What came back |
+|---|---|
+| `/color red`, `/context`, `/model`, `/reload-plugins` | Handled locally: one synthetic `assistant` text (`Session color set to: red`, a context table, the model and usage), a `result` with `num_turns: 0` |
+| `/compact` | A `system`/`compact_boundary`, the summary as a `user` event, `<local-command-stdout>Compacted </local-command-stdout>`, then the `result` |
+| `/hello-cmd Bob` (a project command) | An ordinary turn: the command's text, with `$ARGUMENTS` filled in, went to the model |
+| `/focus` | `/focus isn't available here yet` |
+| `/rc` | `/rc isn't available in this environment.`, with `local_command_outcome` `unavailable_headless` (section 10) |
+
+So a command from `slash_commands` sent as an ordinary user turn mostly works, and the few that do not say so in
+the reply.
+
+### What the chat does with this (SA-120)
+
+1. **The list.** `commandsFromInit` in `src/slashCommands.ts` keeps `slash_commands`, `skills` and
+   `terminal_slash_commands` from each `init`. It skips anything that is not a plain name, internal ones (`__…`)
+   included. An `init` without a `slash_commands` array (an older CLI) gives none and changes nothing.
+2. **By folder.** A project's own commands come from its folder, so the extension keeps the newest list per folder,
+   in memory and in globalState (at most 30 folders). A tab drawn later, also in the next window, starts with it.
+   Every turn's `init` repeats the list, and only a change is sent to the open tabs of that folder.
+3. **The menu.** `/` at the start of an empty box in Chat here opens it: first what Chat here handles itself (`/rc`
+   and `/remote-control`, `/clear`, `/reset` and `/new`), then Claude Code's names in its order, each tagged skill or
+   command, and those in `terminal_slash_commands` tagged terminal ("may not work here"). Picking one puts `/name ` in
+   the box and sends nothing. A command typed out in full still goes with one Enter.
+4. **Not used:** `initialize`. It would add descriptions and work before the first turn, but the chat sends no
+   handshake today, and the stored list already covers the first message of a later chat. With nothing stored yet, the
+   menu has Chat here's own commands until the first turn's `init` comes. Copilot CLI tabs have no menu: Copilot
+   reports no list, and Chat here handles no command there.

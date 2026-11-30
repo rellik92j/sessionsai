@@ -75,6 +75,11 @@ async function midReply(ctx) {
 
 const WAITING_PILL = 'waits for the previous reply to finish';
 const composerText = async (ctx) => (await transcript(ctx)).$eval('#composer-input', (el) => el.value);
+/** Whether the message box's `/` menu is showing; its rows (`/name` and the kind tag); the active row's name. */
+const slashOpen = async (ctx) => (await transcript(ctx)).$eval('#slash-menu', (el) => !el.hidden);
+const slashRows = async (ctx) =>
+  (await transcript(ctx)).$$eval('#slash-menu .slash-item', (els) => els.map((el) => ({ name: el.querySelector('.slash-name')?.textContent || '', kind: el.querySelector('.slash-kind')?.textContent || '' })));
+const slashActive = async (ctx) => (await transcript(ctx)).$eval('#slash-menu', (el) => el.querySelector('.slash-item.active .slash-name')?.textContent || '');
 const sendLabel = async (ctx) => (await transcript(ctx)).$eval('#composer-send span', (el) => el.textContent || '');
 /** The text of each message in the pending part marked as waiting for the ended chat. */
 const waitingShown = async (ctx) => (await transcript(ctx)).$$eval('#chat-live .chat-pending.waiting', (els) => els.map((el) => el.textContent || ''));
@@ -1934,6 +1939,89 @@ const SCENARIOS = [
       await (await transcript(ctx)).click(button);
       const term = await waitFor('the terminal stub to be run', () => events(ctx.s).find((e) => e.event === 'terminal-resume' && e.i >= since), 20_000);
       assert(term.argv[0] === '--name' && term.argv[1] === `Continued: ${ctx.title}`, `the terminal did not continue the session: ${JSON.stringify(term.argv.slice(0, 2))}`);
+    },
+  },
+  {
+    name: 'slash-menu-keyboard',
+    prompt: 'E2E the / menu with the keyboard',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      // A turn first, so its init has listed the stand-in's commands (whatever an earlier scenario left stored).
+      await send(frame, 'Hello before the slash menu.');
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 20_000);
+      const since = eventMark(ctx);
+      const f = await transcript(ctx);
+      await f.click('#composer-input');
+      // `/` in the empty box opens the list: Chat here's own commands first, then the stand-in's, marked.
+      await ctx.page.keyboard.type('/');
+      await waitFor('the / menu to open', () => slashOpen(ctx), 5_000);
+      const all = await slashRows(ctx);
+      assert(all[0].name === '/rc' && all.some((r) => r.name === '/clear' && r.kind === 'Chat here'), `Chat here's own commands are not first: ${JSON.stringify(all.slice(0, 3))}`);
+      assert(all.filter((r) => r.name === '/clear').length === 1, 'clear is listed twice');
+      assert(all.some((r) => r.name === '/e2e-skill' && r.kind === 'skill'), `the stand-in's skill is missing or not marked: ${JSON.stringify(all)}`);
+      assert(all.some((r) => r.name === '/e2e-command' && r.kind === 'command'), 'the stand-in command is missing');
+      assert(all.some((r) => r.name === '/color' && r.kind === 'terminal'), 'the terminal command is not marked');
+      assert(await f.$eval('#composer-input', (el) => document.activeElement === el && el.getAttribute('aria-expanded') === 'true'), 'the box lost the keyboard, or does not say the list is open');
+      // Typing filters, by the start of the name.
+      await ctx.page.keyboard.type('e2e');
+      await waitFor('the list to filter', async () => JSON.stringify((await slashRows(ctx)).map((r) => r.name)) === JSON.stringify(['/e2e-skill', '/e2e-command']), 5_000);
+      assert((await slashActive(ctx)) === '/e2e-skill', 'the first row is not the active one');
+      // The arrows move (and wrap); Enter puts the command in the box, with nothing sent.
+      await ctx.page.keyboard.press('ArrowDown');
+      await waitFor('ArrowDown to move', async () => (await slashActive(ctx)) === '/e2e-command', 3_000);
+      await ctx.page.keyboard.press('ArrowDown');
+      await waitFor('ArrowDown to wrap', async () => (await slashActive(ctx)) === '/e2e-skill', 3_000);
+      await ctx.page.keyboard.press('ArrowUp');
+      await waitFor('ArrowUp to move', async () => (await slashActive(ctx)) === '/e2e-command', 3_000);
+      assert(await f.$eval('#composer-input', (el) => el.getAttribute('aria-activedescendant') === document.querySelector('#slash-menu .slash-item.active')?.id), 'aria-activedescendant does not name the active row');
+      await ctx.page.keyboard.press('Enter');
+      await waitFor('the menu to close on Enter', async () => !(await slashOpen(ctx)), 3_000);
+      assert((await composerText(ctx)) === '/e2e-command ', `the box holds "${await composerText(ctx)}", not "/e2e-command "`);
+      // Escape closes it, and it stays closed while the same `/word` is typed on.
+      await f.fill('#composer-input', '');
+      await ctx.page.keyboard.type('/co');
+      await waitFor('the menu to open for /co', () => slashOpen(ctx), 3_000);
+      await ctx.page.keyboard.press('Escape');
+      await waitFor('Escape to close the menu', async () => !(await slashOpen(ctx)), 3_000);
+      assert((await composerText(ctx)) === '/co', 'Escape changed the box');
+      await ctx.page.keyboard.type('m');
+      await new Promise((r) => setTimeout(r, 300));
+      assert(!(await slashOpen(ctx)), 'the menu opened again after Escape');
+      // A new `/` opens it again; Tab picks too.
+      await f.fill('#composer-input', '');
+      await ctx.page.keyboard.type('/cont');
+      await waitFor('the menu to open for /cont', async () => (await slashActive(ctx)) === '/context', 3_000);
+      await ctx.page.keyboard.press('Tab');
+      await waitFor('Tab to pick', async () => (await composerText(ctx)) === '/context ', 3_000);
+      assert(!(await slashOpen(ctx)), 'the menu stayed open after Tab');
+      assert(!events(ctx.s, ctx.id).some((e) => e.i >= since && e.event === 'turn-start'), 'picking from the menu sent something');
+      await f.fill('#composer-input', '');
+    },
+  },
+  {
+    name: 'slash-menu-click',
+    prompt: 'E2E the / menu with the mouse',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, 'Hello before clicking in the slash menu.');
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 20_000);
+      const since = eventMark(ctx);
+      const f = await transcript(ctx);
+      await f.click('#composer-input');
+      await ctx.page.keyboard.type('/comp');
+      await waitFor('the menu to show /compact', async () => (await slashRows(ctx)).some((r) => r.name === '/compact'), 5_000);
+      await f.click('#slash-menu .slash-item:has(.slash-name:text-is("/compact"))');
+      await waitFor('the click to pick /compact', async () => (await composerText(ctx)) === '/compact ', 3_000);
+      assert(!(await slashOpen(ctx)), 'the menu stayed open after the click');
+      assert(await f.$eval('#composer-input', (el) => document.activeElement === el), 'the box lost the keyboard to the click');
+      // A command typed out in full goes with one Enter, as before there was a menu.
+      await f.fill('#composer-input', '/e2e-skill');
+      await waitFor('the menu to open for /e2e-skill', () => slashOpen(ctx), 3_000);
+      await f.press('#composer-input', 'Enter');
+      await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.i >= since && e.text === '/e2e-skill', 15_000);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.i >= since && e.how === 'completed', 20_000);
     },
   },
   {

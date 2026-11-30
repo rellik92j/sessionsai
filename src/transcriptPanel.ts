@@ -52,6 +52,7 @@ import { renderMarkdown } from './markdown';
 import { projectName, projectPath, SessionModel } from './model';
 import { imagesLabel, LoggedImage, LOGGED_IMAGE_TYPES, parseTranscript, SessionInfo, SubagentRun, TranscriptEntry, TranscriptPart, TurnStats } from './sessionParser';
 import { findSubagentRun, readSubagentRuns } from './sessionStore';
+import { loadReported, ReportedCommands, sameReported, SlashCommand, slashMenu, storeReported } from './slashCommands';
 import { debounceWithMaxWait, progressCounts, SubagentProgress, SubagentProgressReader } from './subagentProgress';
 import { parseTranscriptAndTasks } from './transcripts';
 import { diffBlocks, logSignature } from './transcriptUpdate';
@@ -374,6 +375,8 @@ export interface ChatHooks {
   live?: LiveSessions;
   /** Where the plan's usage limits last read are kept, so another window and the next start show them too. */
   limits?: { load(): unknown; save(limits: UsageLimits): void };
+  /** Where the slash commands Claude Code last listed are kept, by folder, so the `/` menu has them before a chat runs. */
+  commands?: { load(): unknown; save(stored: Record<string, ReportedCommands>): void };
   /**
    * Where keep-warm records its pings and claims, so two windows do not both refresh one session: globalState. Kept in
    * memory, for this window alone, when not given.
@@ -492,6 +495,8 @@ export class TranscriptPanels {
   private zoomSaved = this.zoom;
   /** The plan's usage limits as last read by any chat in this window. */
   private usageLimits?: UsageLimits;
+  /** The slash commands a chat in this window last saw Claude Code list, by folder (commandsFolder). */
+  private readonly slashCommands = new Map<string, ReportedCommands>();
   /** "Check now" on the Plan usage line: one short CLI process at a time, started by a click or by autoCheckLimits. */
   private readonly usageChecker = new UsageChecker({ launch: usageCheckLaunch, spawn: spawnChat, log: (line) => logChat(line) });
   /** When a usage check was last started, by a click or by itself (or skipped for want of Claude Code). */
@@ -871,6 +876,43 @@ export class TranscriptPanels {
       // Not stored: the open tabs still show them.
     }
     this.postLimits({ type: 'limits', limits: limitsView(merged) });
+  }
+
+  /** What Claude Code last listed after a `/` in the session's folder: from a chat in this window, or from storage. */
+  private reportedCommands(session: SessionInfo): ReportedCommands | undefined {
+    const folder = commandsFolder(session);
+    if (!folder) {
+      return undefined;
+    }
+    const own = this.slashCommands.get(folder);
+    if (own) {
+      return own;
+    }
+    try {
+      return loadReported(this.hooks.commands?.load(), folder);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** A chat's `init` listed the slash commands: kept, stored, and sent to every shown tab of a session in that folder. */
+  private gotCommands(tab: TranscriptTab, reported: ReportedCommands): void {
+    const folder = commandsFolder(tab.session);
+    if (!folder || sameReported(this.reportedCommands(tab.session), reported)) {
+      return;
+    }
+    this.slashCommands.set(folder, reported);
+    try {
+      this.hooks.commands?.save(storeReported(this.hooks.commands.load(), folder, reported));
+    } catch {
+      // Not stored: this window's tabs still have them.
+    }
+    const msg = { type: 'chatCommands', commands: slashMenu('claude', reported) };
+    for (const t of this.tabs()) {
+      if (!t.run && t.shown && isClaude(t.session) && commandsFolder(t.session) === folder) {
+        panelPost(t, msg);
+      }
+    }
   }
 
   /** Sends `msg` to every tab that shows the Plan usage line: a Claude Code session's own tab. */
@@ -1624,6 +1666,7 @@ export class TranscriptPanels {
               launch: () => chatLaunch(tab.session, !!tab.draft),
               spawn: spawnChat,
               onLimits: (limits) => this.gotLimits(limits),
+              onCommands: (commands) => this.gotCommands(tab, commands),
             });
     }
     // The shared preview tab would otherwise be taken over by the next transcript opened.
@@ -2115,6 +2158,7 @@ export class TranscriptPanels {
                   : '',
               state: chatStateMessage(shownChat?.status, tab.chatMode, tab.waiting?.length, !!tab.remoteStarting, shownModel(tab)),
               todos: chatTodos(tab),
+              commands: slashMenu(sourceOf(session), isClaude(session) ? this.reportedCommands(session) : undefined),
             }
           : undefined,
       liveNotice: run ? undefined : this.liveHtml(tab),
@@ -2293,6 +2337,19 @@ function spawnChat(exe: string, args: string[], cwd: string | undefined) {
     return spawn(process.execPath, [standIn, ...args], { cwd, shell: false, windowsHide: true, stdio: 'pipe', env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } });
   }
   return spawn(exe, args, { cwd, shell: false, windowsHide: true, stdio: 'pipe' });
+}
+
+/**
+ * The folder the `/` menu's lists are kept under: where the chat runs, since a project's own commands and skills come
+ * from there. Case and a trailing separator are dropped on Windows, where neither names another folder.
+ */
+function commandsFolder(session: SessionInfo): string | undefined {
+  const folder = projectPath(session);
+  if (!folder) {
+    return undefined;
+  }
+  const n = path.normalize(folder).replace(/[\\/]+$/, '');
+  return process.platform === 'win32' ? n.toLowerCase() : n;
 }
 
 /** Where the chat process starts: claude.exe (never a shell shim) in the session's own folder, or why it cannot. */
@@ -2592,7 +2649,7 @@ interface HtmlOptions {
    * Offer "Chat here" (a Claude Code session's own tab): the permission mode, and the chat's pending part and state
    * as they stand.
    */
-  chat?: { mode: string; live: string; state: ReturnType<typeof chatStateMessage>; todos?: string };
+  chat?: { mode: string; live: string; state: ReturnType<typeof chatStateMessage>; todos?: string; commands?: SlashCommand[] };
   /** The notice above the message box that the session is live in another process (renderLiveNotice); empty for none. */
   liveNotice?: string;
   /**
@@ -2983,6 +3040,8 @@ function composerData(session: SessionInfo, o: HtmlOptions) {
       state: o.chat.state,
       // Claude's to-do list (Claude Code only), for the panel above the chat bar; empty hides it.
       todos: o.chat.todos ?? '',
+      // The `/` menu's rows (slashCommands.ts): empty offers no menu.
+      commands: o.chat.commands ?? [],
       // Who works in the background, and who replies, for the message box's and the chat bar's wording.
       tool: SOURCES[own].label,
       assistant: chatSpeaker(own).name,
@@ -3034,6 +3093,7 @@ function renderComposer(session: SessionInfo, o: HtmlOptions): string {
       <button class="icon-btn" id="composer-more" title="Where to send" aria-haspopup="menu" aria-expanded="false" aria-controls="composer-menu"${o.draft ? ' hidden' : ''}><i class="codicon codicon-chevron-up"></i></button>
     </div>
     <div class="composer-menu" id="composer-menu" role="menu" hidden></div>
+    ${o.chat ? '<div class="composer-menu slash-menu" id="slash-menu" role="listbox" aria-label="Slash commands and skills" hidden></div>' : ''}
   </div>
   <div class="composer-status" id="composer-status" aria-live="polite"></div>
 </footer>`;

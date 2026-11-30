@@ -30,6 +30,8 @@ const LIVE_MS = 3 * 60 * 1000;
 const LIVE_POLL_MS = 10_000;
 /** Where the plan usage limits a chat last read are kept (globalState), so every window and the next start show them. */
 const USAGE_LIMITS_KEY = 'usageLimits';
+/** Where the slash commands Claude Code last listed are kept, by folder (globalState), for the `/` menu in Chat here. */
+const SLASH_COMMANDS_KEY = 'slashCommands';
 
 function config() {
   return vscode.workspace.getConfiguration(CONFIG);
@@ -198,6 +200,10 @@ export function activate(context: vscode.ExtensionContext): void {
     limits: {
       load: () => context.globalState?.get(USAGE_LIMITS_KEY),
       save: (limits) => void context.globalState?.update(USAGE_LIMITS_KEY, limits),
+    },
+    commands: {
+      load: () => context.globalState?.get(SLASH_COMMANDS_KEY),
+      save: (stored) => void context.globalState?.update(SLASH_COMMANDS_KEY, stored),
     },
     // Keep-warm's pings and claims, shared with the other windows.
     shared: context.globalState,

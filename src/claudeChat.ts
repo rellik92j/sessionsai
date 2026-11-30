@@ -4,6 +4,7 @@
 
 import * as path from 'path';
 import { toolHint } from './sessionParser';
+import { commandsFromInit, ReportedCommands } from './slashCommands';
 import { limitsFromRateLimitEvent, limitsFromUsageReply, UsageLimits, usageRequestLine } from './usageLimits';
 
 /**
@@ -854,7 +855,7 @@ export interface TurnEnd {
 export interface ApplyResult {
   reply?: string;
   turnEnd?: TurnEnd;
-  init?: { permissionMode?: string; model?: string; sessionId?: string };
+  init?: { permissionMode?: string; model?: string; sessionId?: string; commands?: ReportedCommands };
   /** A main-thread `assistant` event's usage: what that API request read from and wrote to the prompt cache. */
   request?: RequestUsage;
   /** The process answered one of the chat's own control requests (`control_response`). */
@@ -1141,7 +1142,11 @@ export class LiveChat {
       case 'system': {
         if (ev.subtype === 'init') {
           const sessionId = str(ev.session_id);
-          return { changed: false, init: { permissionMode: str(ev.permissionMode), model: str(ev.model), ...(sessionId ? { sessionId } : {}) } };
+          const commands = commandsFromInit(ev);
+          return {
+            changed: false,
+            init: { permissionMode: str(ev.permissionMode), model: str(ev.model), ...(sessionId ? { sessionId } : {}), ...(commands ? { commands } : {}) },
+          };
         }
         if (ev.subtype === 'permission_denied') {
           return { changed: this.denied(str(ev.tool_use_id), str(ev.tool_name), str(ev.decision_reason) ?? str(ev.message)) };
@@ -1590,6 +1595,8 @@ export interface ChatOptions {
    * asks for them after a turn ends, at most once every USAGE_ASK_MS, since the event comes only when they change.
    */
   onLimits?: (limits: UsageLimits) => void;
+  /** The slash commands and skills a turn's `init` listed (doc section 18), for the message box's `/` menu. */
+  onCommands?: (commands: ReportedCommands) => void;
 }
 
 /** One finished turn, for onTurnEnd. */
@@ -2389,6 +2396,9 @@ export class ClaudeChat implements SessionChat {
           changed = true;
         }
         this.opts.onInit?.(r.init);
+        if (r.init.commands) {
+          this.opts.onCommands?.(r.init.commands);
+        }
       }
       if (this.sessionId === undefined && r.init?.sessionId && !unsafeClaudeSessionId(r.init.sessionId)) {
         // A new session's first init names it (doc section 15): a restart from here on resumes it, never starts another.
