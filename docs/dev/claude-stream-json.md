@@ -56,7 +56,8 @@ now while a turn runs (`sendNow` in `src/claudeChat.ts`): that message leaves th
 and its bubble loses Edit and Remove. The chat then reads the two outcomes below by the line's replay. If the replay
 comes before the `result` (after a `tool_result`), the turn took the line in, and the one `result` ends both. If no
 replay has come by the `result`, the line runs as the next turn, so the chat stays busy and writes nothing queued until
-that turn's `result`. If no `init` follows within 10 s, the chat takes the line as answered. A log read matches a sent
+that turn's `result`. If no `init` follows within 10 s, the chat takes the line as answered and drops its bubble at
+once, so the next queued message's replay cannot land on it (SA-143); a late replay of the line names no bubble. A log read matches a sent
 bubble to the `queued_command` attachment by its `source_uuid` (`claimLogged`, `forget`), so the prompt shows once.
 Stop gives back the messages still queued but not a sent one, which runs next. A process that exits before taking it
 in hands it back to the box.
@@ -88,6 +89,21 @@ arrives. The earlier probe only covered a reply with no tool call in it.
   "prompt"`, `source_uuid` = the echo's `uuid`, `delivery_id`, `rowSource: "local"`, the enqueue `timestamp`, and no
   `origin`), then a `queue-operation` `remove`. No `user` record is written for it. `parseQueuedPrompt` in
   `src/sessionParser.ts` already reads that attachment as a prompt.
+- **A line with an image is logged as its block list (SA-143).** Probed on 2026-11-29 with the same `2.1.332`,
+  `haiku` and a throwaway session: the first prompt ran `sleep 12`, and 3 s in a line went in whose `content` was a
+  text block and a base64 PNG block. It joined the turn as above, and its replay carried both blocks. In the log, the
+  `queued_command` attachment's `prompt` is that list as written, not a string, and the record also has
+  `"renderedRole":"system"`. The `enqueue` before it has no `content`, and the `remove` after it has the text only
+  (`reason: "absorbed_mid_turn"`, `commandUuid` = the replay's `uuid`, `deliveryId`):
+
+  ```json
+  {"type":"queue-operation","operation":"enqueue","timestamp":"…","sessionId":"<session-id>"}
+  {"parentUuid":"<tool-result-uuid>","isSidechain":false,"attachment":{"type":"queued_command","prompt":[{"type":"text","text":"Also, what colour is this?"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"…"}}],"source_uuid":"<replay-uuid>","delivery_id":"<id>","commandMode":"prompt","rowSource":"local","timestamp":"…"},"type":"attachment","uuid":"<uuid>","renderedRole":"system",…}
+  {"type":"queue-operation","operation":"remove","timestamp":"…","content":"Also, what colour is this?","reason":"absorbed_mid_turn","commandUuid":"<replay-uuid>","deliveryId":"<id>",…}
+  ```
+
+  The parser reads the text and images of a block-list `prompt` as it does a user record's, and the transcript
+  draws the images from the attachment's line (fixture `test/fixtures/claude-code/send-now-image.jsonl`).
 - **While the reply is only text, the line is a turn of its own.** Written while the first reply streamed, it ran
   after that turn's `result`, with its own `system`/`init` and its own `result` (`result_index` 1). This is the case
   the earlier probe saw.

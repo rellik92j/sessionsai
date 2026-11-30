@@ -194,10 +194,10 @@ export function imageFromLogLine(lineText: string, image: LoggedImage, maxBytes 
   } catch {
     return undefined;
   }
-  if (r?.type !== 'user' || (image.uuid !== undefined && r.uuid !== image.uuid)) {
+  const content = imageContent(r);
+  if (content === undefined || (image.uuid !== undefined && r.uuid !== image.uuid)) {
     return undefined;
   }
-  const content = r.message?.content;
   const source = Array.isArray(content) && content[image.block]?.type === 'image' ? content[image.block].source : undefined;
   const mediaType = source?.media_type;
   const data = source?.data;
@@ -506,15 +506,31 @@ export class HandbackDeliveries {
  * gets a user record of its own. Task notifications, peer messages and hand-backs share the shape and are not prompts.
  */
 export function parseQueuedPrompt(r: any): string | undefined {
+  return queuedPrompt(r)?.text;
+}
+
+/**
+ * parseQueuedPrompt's prompt, with how many images it carries. A line written to stream-json with image blocks is
+ * logged with `prompt` as that block list, text and images, not as a string (Claude Code 2.1.332, SA-143).
+ */
+function queuedPrompt(r: any): { text: string; images?: number } | undefined {
   const a = r?.type === 'attachment' && !r.isMeta ? r.attachment : undefined;
-  if (!a || a.type !== 'queued_command' || a.commandMode !== 'prompt' || a.isMeta || typeof a.prompt !== 'string') {
+  if (!a || a.type !== 'queued_command' || a.commandMode !== 'prompt' || a.isMeta || (typeof a.prompt !== 'string' && !Array.isArray(a.prompt))) {
     return undefined;
   }
   if (a.origin != null && a.origin?.kind !== 'human') {
     return undefined;
   }
   const c = classifyUserContent(a.prompt);
-  return c.kind === 'prompt' ? c.text : undefined;
+  return c.kind === 'prompt' ? c : undefined;
+}
+
+/** The content a record's images are in: a user record's message, or a prompt queued mid-turn as a block list. */
+function imageContent(r: any): unknown {
+  if (r?.type === 'user') {
+    return r.message?.content;
+  }
+  return r?.type === 'attachment' && r.attachment?.type === 'queued_command' ? r.attachment.prompt : undefined;
 }
 
 export function oneLine(text: string, max = MAX_TITLE): string {
@@ -1311,9 +1327,25 @@ export function parseTranscript(text: string, options: TranscriptOptions = {}): 
       }
       // A prompt typed mid-turn: shown where Claude took it in. The running turn goes on, so its cost stays with
       // the prompt that started it.
-      const queued = parseQueuedPrompt(r);
+      const queued = queuedPrompt(r);
       if (queued) {
-        const entry: TranscriptEntry = { role: 'user', timestamp: r.timestamp ?? r.attachment?.timestamp, parts: [{ kind: 'text', text: queued }], queued: true };
+        const parts: TranscriptPart[] = [{ kind: 'text', text: queued.text }];
+        // Its images, as for a typed prompt's: a placeholder, and where they are so the transcript can draw them.
+        if (queued.images && queued.text !== imagesLabel(queued.images) && !marksImages(queued.text)) {
+          parts.push({ kind: 'text', text: imagesLabel(queued.images) });
+        }
+        const entry: TranscriptEntry = { role: 'user', timestamp: r.timestamp ?? r.attachment?.timestamp, parts, queued: true };
+        if (queued.images) {
+          const where = () => {
+            const offset = byteAt(lineStart);
+            return { offset, length: byteAt(lineEnd) - offset };
+          };
+          let at: { offset: number; length: number } | undefined;
+          const images = loggedImages(r.attachment.prompt, line, () => (at ??= where()), r.uuid);
+          if (images.length) {
+            entry.images = images;
+          }
+        }
         place(entry, owner);
         queuedEntries.push(entry);
         continue;
