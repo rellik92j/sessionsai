@@ -541,6 +541,90 @@ async function questionReply(started, n) {
   note('turn-end', { how: 'completed' });
 }
 
+/** How long a "todo" turn waits after each TodoWrite, so a scenario can see each list. */
+const TODO_STEP_MS = 1500;
+
+/** One tool call and its result, logged and on stdout as Claude Code sends them. */
+function toolCall(messageId, toolUseId, name, input, toolResult, extra = {}) {
+  stream({ type: 'message_start', message: { id: messageId, role: 'assistant', model, content: [] } }, messageId);
+  stream({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: toolUseId, name, input: {} } }, messageId);
+  finishBlock(messageId, { type: 'tool_use', id: toolUseId, name, input, caller: { type: 'direct' } }, 'tool_use');
+  stream({ type: 'content_block_stop', index: 0 }, messageId);
+  stream({ type: 'message_stop' }, messageId);
+  return () => {
+    const uuid = logRecord({ type: 'user', message: { role: 'user', content: [toolResult] }, ...(extra.log ?? {}), sourceToolAssistantUUID: lastUuid });
+    out({ type: 'user', message: { role: 'user', content: [toolResult] }, parent_tool_use_id: null, session_id: sessionId, uuid, timestamp: now(), ...(extra.out ?? {}) });
+  };
+}
+
+/** A closing text block and the turn's result. */
+async function closingText(started, messageId, lines) {
+  stream({ type: 'message_start', message: { id: messageId, role: 'assistant', model, content: [] } }, messageId);
+  const { text, cut } = await streamText(messageId, 0, lines);
+  if (cut) {
+    return interrupted(started, messageId, text);
+  }
+  finishBlock(messageId, { type: 'text', text }, 'end_turn');
+  stream({ type: 'content_block_stop', index: 0 }, messageId);
+  stream({ type: 'message_stop' }, messageId);
+  result(started, true);
+  note('turn-end', { how: 'completed' });
+}
+
+/**
+ * A "todo" turn: three TodoWrite calls in Claude Code's shape (doc section 17), TODO_STEP_MS apart: three steps with the
+ * first in progress, then the first done and the second in progress, then all done. Then a short reply.
+ */
+async function todoReply(started, n) {
+  const steps = [
+    ['in_progress', 'pending', 'pending'],
+    ['completed', 'in_progress', 'pending'],
+    ['completed', 'completed', 'completed'],
+  ];
+  const names = ['Read the notes', 'Write the summary', 'Check the summary'];
+  let before = [];
+  for (const [k, statuses] of steps.entries()) {
+    if (turn.interrupted) {
+      return interrupted(started, `msg_e2e_${n}t${k}`, '');
+    }
+    const todos = names.map((content, i) => ({ content, status: statuses[i], activeForm: content.replace(/^(\w+)/, '$1ing') }));
+    const content = 'Todos have been modified successfully. Ensure that you continue to use the todo list to track your progress. Please proceed with the current tasks if applicable';
+    const useResult = { oldTodos: before, newTodos: todos };
+    const toolUseId = `toolu_e2e_${n}_t${k}`;
+    toolCall(`msg_e2e_${n}t${k}`, toolUseId, 'TodoWrite', { todos }, { type: 'tool_result', tool_use_id: toolUseId, content }, { log: { toolUseResult: useResult }, out: { tool_use_result: useResult } })();
+    note('todo-write', { step: k + 1 });
+    before = todos;
+    await sleep(TODO_STEP_MS);
+  }
+  return closingText(started, `msg_e2e_${n}z`, ['All three steps are done.']);
+}
+
+/**
+ * A "hook" turn: a Bash call that a PreToolUse hook blocks with exit code 2, as Claude Code reports it with
+ * --include-hook-events (doc section 17): hook_started, hook_response, then the error tool result. Without the flag the
+ * hook still blocks, but no hook event is sent.
+ */
+async function hookReply(started, n) {
+  const toolUseId = `toolu_e2e_${n}`;
+  const reason = 'Shell commands are blocked in this folder by the stand-in hook';
+  const finish = toolCall(
+    `msg_e2e_${n}a`,
+    toolUseId,
+    'Bash',
+    { command: 'ls', description: 'List files' },
+    { type: 'tool_result', content: `PreToolUse:Bash hook error: [stand-in-hook]: ${reason}`, is_error: true, tool_use_id: toolUseId },
+    { out: { tool_result_meta: [{ id: toolUseId, non_execution_kind: 'permission-rule', permission_decision: { decision: 'reject', source: 'hook', reason_type: 'hook' } }] } },
+  );
+  if (args.includes('--include-hook-events')) {
+    const hookId = randomUUID();
+    out({ type: 'system', subtype: 'hook_started', hook_id: hookId, hook_name: 'PreToolUse:Bash', hook_event: 'PreToolUse', uuid: randomUUID(), session_id: sessionId });
+    out({ type: 'system', subtype: 'hook_response', hook_id: hookId, hook_name: 'PreToolUse:Bash', hook_event: 'PreToolUse', output: reason, stdout: '', stderr: reason, exit_code: 2, outcome: 'error', uuid: randomUUID(), session_id: sessionId });
+  }
+  note('hook-blocked', { events: args.includes('--include-hook-events') });
+  finish();
+  return closingText(started, `msg_e2e_${n}b`, ['A hook blocked the command,', 'so I could not list the files.']);
+}
+
 async function runTurn(text, blocks) {
   const n = ++turnSeq;
   const started = Date.now();
@@ -560,6 +644,10 @@ async function runTurn(text, blocks) {
     await questionReply(started, n);
   } else if (/permission/i.test(text)) {
     await permissionReply(started, n, /slowly/i.test(text), /session/i.test(text), /remote answers/i.test(text));
+  } else if (/\btodo\b/i.test(text)) {
+    await todoReply(started, n);
+  } else if (/\bhook\b/i.test(text)) {
+    await hookReply(started, n);
   } else {
     await slowReply(started, n, /limits/i.test(text));
   }

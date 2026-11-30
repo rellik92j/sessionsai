@@ -19,8 +19,9 @@ import {
   SessionGrant,
 } from './claudeChat';
 import { COPILOT_MODES, CopilotMode } from './copilotChat';
-import type { SessionSource } from './sessionParser';
+import { shortArgs, type SessionSource } from './sessionParser';
 import { escapeHtml, formatUsd } from './format';
+import { Todo, TodoStatus, TodoTracker } from './insights';
 import { renderMarkdown } from './markdown';
 
 const CLAUDE_MARK = `<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><g stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M12 3.5v17M3.5 12h17M6 6l12 12M18 6L6 18"/></g></svg>`;
@@ -331,6 +332,11 @@ function renderPiece(p: LivePiece, activeRequest?: string): string {
       return `<div class="chat-tool${p.status === 'denied' ? ' denied' : ''}"><i class="codicon codicon-tools tool-icon"></i><span class="tool-name">${escapeHtml(p.name)}</span><span class="tool-hint">${escapeHtml(p.hint ?? '')}</span><i class="codicon codicon-${s.icon} status ${s.cls}" title="${s.title}"></i></div>`;
     }
     case 'notice':
+      if (p.hook) {
+        // Small, and not an alert: the reply goes on around it. A block names the hook, so the user knows where to look.
+        const icon = p.hook.outcome === 'blocked' ? 'circle-slash' : p.hook.outcome === 'failed' ? 'warning' : 'zap';
+        return `<div class="chat-hook ${p.hook.outcome}" role="status" title="${escapeHtml(`A ${p.hook.name} hook from your Claude Code settings`)}"><i class="codicon codicon-${icon}"></i><span>${escapeHtml(p.text)}</span></div>`;
+      }
       return `<div class="chat-notice ${p.tone}" role="${p.tone === 'error' ? 'alert' : 'status'}"><i class="codicon codicon-${p.tone === 'error' ? 'error' : 'info'}"></i><span>${escapeHtml(p.text)}</span></div>`;
     case 'permission':
       return renderPermission(p, p.requestId === activeRequest);
@@ -407,6 +413,58 @@ export function renderLive(
     out.push(`<div class="chat-notice info tab-notice" role="status"><i class="codicon codicon-info"></i><div class="notice-body"><span>${escapeHtml(notice)}</span>${button}</div></div>`);
   }
   return out.join('');
+}
+
+/**
+ * Claude's to-do list as it stands now: the list the log leaves (`base`, todoTracker), carried on through the chat's
+ * calls the log does not have yet. A TodoWrite replaces the list, TaskCreate and TaskUpdate change one item (doc
+ * section 17). A call still streaming in has no whole input yet, and a failed or declined one changed nothing. A call
+ * the log already has is skipped: a log read can land after the log records the call but before stdout's `assistant`
+ * event gives the live piece the uuid forget() drops it by, and a TaskCreate counted twice would show twice.
+ */
+export function liveTodos(base: TodoTracker | undefined, pieces: readonly LivePiece[]): Todo[] {
+  const todos = base ? base.clone() : new TodoTracker();
+  for (const p of pieces) {
+    if (p.kind !== 'tool' || p.streaming || p.status === 'failed' || p.status === 'denied' || (p.toolUseId && todos.has(p.toolUseId))) {
+      continue;
+    }
+    let input: unknown;
+    try {
+      input = JSON.parse(p.input);
+    } catch {
+      continue;
+    }
+    todos.add({ kind: 'tool_use', id: p.toolUseId, name: p.name, input: p.input, args: shortArgs(input), result: p.result !== undefined ? { text: p.result, isError: false } : undefined });
+  }
+  return todos.todos;
+}
+
+const TODO_ICON: Record<TodoStatus, { icon: string; label: string }> = {
+  done: { icon: 'pass-filled', label: 'Done' },
+  active: { icon: 'circle-large-filled', label: 'In progress' },
+  pending: { icon: 'circle-large-outline', label: 'Not started' },
+};
+
+/**
+ * The to-do panel above the message box: its head (how many are done, and what Claude is on now), which folds the list
+ * away, then the list. Empty, so the panel hides, when there is no list, and when every item is done once the turn is
+ * over: a finished list has nothing more to follow.
+ */
+export function renderTodos(todos: readonly Todo[], busy: boolean): string {
+  if (!todos.length || (!busy && todos.every((t) => t.status === 'done'))) {
+    return '';
+  }
+  const done = todos.filter((t) => t.status === 'done').length;
+  const now = todos.find((t) => t.status === 'active');
+  const head =
+    `<button class="todos-head" data-todos="toggle" aria-expanded="true" aria-controls="chat-todos-list" title="Show or hide Claude's to-do list">` +
+    `<i class="codicon codicon-checklist"></i><span class="todos-title">To-dos</span><span class="todos-progress">${done} of ${todos.length} done</span>` +
+    (now ? `<span class="todos-now">${escapeHtml(now.text)}</span>` : '') +
+    `<i class="codicon codicon-chevron-down todos-chevron"></i></button>`;
+  const items = todos
+    .map((t) => `<li class="todo ${t.status}"><i class="codicon codicon-${TODO_ICON[t.status].icon}" title="${TODO_ICON[t.status].label}"></i><span>${escapeHtml(t.text)}</span></li>`)
+    .join('');
+  return `${head}<ol class="todos-list" id="chat-todos-list">${items}</ol>`;
 }
 
 /** A button on the tab's own notice: `command` is the message the page sends when it is pressed. */

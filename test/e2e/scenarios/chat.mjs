@@ -1034,6 +1034,112 @@ const SCENARIOS = [
     },
   },
   {
+    name: 'todo-panel',
+    prompt: 'E2E follow the to-do list',
+    async run(ctx) {
+      /** The to-do panel above the chat bar as the page shows it. */
+      const panel = async () =>
+        (await transcript(ctx)).evaluate(() => {
+          const el = document.getElementById('chat-todos');
+          const list = el?.querySelector('.todos-list');
+          return el
+            ? {
+                hidden: el.hidden || getComputedStyle(el).display === 'none',
+                folded: el.classList.contains('folded'),
+                listShown: !!list && getComputedStyle(list).display !== 'none',
+                head: el.querySelector('.todos-head')?.textContent || '',
+                items: [...el.querySelectorAll('.todos-list li')].map((li) => `${li.className.replace('todo ', '')}: ${li.textContent}`),
+              }
+            : null;
+        });
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      const before = await panel();
+      assert(before && before.hidden, `the to-do panel showed before there was a list: ${JSON.stringify(before)}`);
+      await send(frame, 'Work through a todo list.');
+      await waitFor('the first list in the panel', async () => {
+        const p = await panel();
+        return !p.hidden && /0 of 3 done/.test(p.head);
+      }, 20_000);
+      let p = await panel();
+      assert(/Read the notes/.test(p.head), `the head says "${p.head}", not what Claude is on`);
+      assert(
+        JSON.stringify(p.items) === JSON.stringify(['active: Read the notes', 'pending: Write the summary', 'pending: Check the summary']),
+        `the list is ${JSON.stringify(p.items)}`,
+      );
+      // Folded, it stays folded through the next update, which redraws the page (a tool call in the log).
+      await click(ctx, '#chat-todos .todos-head');
+      await waitFor('the list to fold away', async () => {
+        const q = await panel();
+        return q.folded && !q.listShown && !q.hidden;
+      }, 5_000);
+      await waitFor('the second list', async () => /1 of 3 done/.test((await panel()).head), 15_000);
+      p = await panel();
+      assert(p.folded && !p.listShown, `the update unfolded the list: ${JSON.stringify(p)}`);
+      assert(/Write the summary/.test(p.head), `the head says "${p.head}"`);
+      await click(ctx, '#chat-todos .todos-head');
+      await waitFor('the list to unfold', async () => (await panel()).listShown, 5_000);
+      p = await panel();
+      assert(p.items[0] === 'done: Read the notes' && p.items[1] === 'active: Write the summary', `the list is ${JSON.stringify(p.items)}`);
+      // All done: shown while the turn runs, then hidden once it is over.
+      await waitFor('every item done', async () => /3 of 3 done/.test((await panel()).head), 15_000);
+      await waitFor('the finished list to hide once the turn is over', async () => (await panel()).hidden, 20_000);
+      assert(/^Ready/.test(await chatState(ctx)), `the chat bar says "${await chatState(ctx)}"`);
+      assert(events(ctx.s, ctx.id).filter((e) => e.event === 'todo-write').length === 3, 'the stand-in did not write three lists');
+    },
+  },
+  {
+    name: 'hook-blocked',
+    prompt: 'E2E a hook blocks a command',
+    async run(ctx) {
+      const NOTICE = 'PreToolUse:Bash hook blocked this: Shell commands are blocked in this folder by the stand-in hook';
+      const hookLine = async () => (await transcript(ctx)).evaluate(() => document.querySelector('#chat-live .chat-hook.blocked')?.textContent || '');
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      // The live Bash row shows as declined only until the next log read drops it (the log has the call by then, as a
+      // failed one), so the page watches for it from before the message is sent rather than polling for it.
+      const declined = (await transcript(ctx))
+        .evaluate(
+          () =>
+            new Promise((resolve) => {
+              const look = () => {
+                const row = [...document.querySelectorAll('#chat-live .chat-tool')].find((r) => r.querySelector('.tool-name')?.textContent === 'Bash');
+                return row && row.classList.contains('denied') ? row.querySelector('.status')?.getAttribute('title') : undefined;
+              };
+              const seen = new MutationObserver(() => {
+                const title = look();
+                if (title) {
+                  seen.disconnect();
+                  resolve(title);
+                }
+              });
+              seen.observe(document.body, { childList: true, subtree: true });
+              setTimeout(() => {
+                seen.disconnect();
+                resolve('never shown');
+              }, 30_000);
+            }),
+        )
+        .catch((err) => `the page was rebuilt before it showed: ${err.message}`);
+      await send(frame, 'List the files, which the hook stops.');
+      const start = await waitEvent(ctx.s, ctx.id, 'start');
+      assert(start.args.includes('--include-hook-events'), `the stand-in was started with ${JSON.stringify(start.args)}`);
+      const blocked = await waitEvent(ctx.s, ctx.id, 'hook-blocked');
+      assert(blocked.events, 'the stand-in sent no hook events');
+      await waitFor('the hook notice in the chat', async () => (await hookLine()) === NOTICE, 15_000);
+      // The call the hook refused is declined, not failed.
+      const title = await declined;
+      assert(title === 'Declined', `the refused Bash call's row: ${title}`);
+      // A small hook line, not an alert.
+      const role = await (await transcript(ctx)).evaluate(() => document.querySelector('#chat-live .chat-hook.blocked')?.getAttribute('role'));
+      assert(role === 'status', `the notice's role is ${role}`);
+      // It outlives the turn, so the reason is still there once Claude has replied.
+      await waitFor('the reply in the logged conversation', () => logged(ctx, 'so I could not list the files.'), 20_000);
+      await waitFor('the chat to be ready again', async () => /^Ready/.test(await chatState(ctx)));
+      assert((await hookLine()) === NOTICE, 'the hook notice went with the turn');
+    },
+  },
+  {
     name: 'usage-limits',
     prompt: 'E2E plan usage limits',
     async run(ctx) {
