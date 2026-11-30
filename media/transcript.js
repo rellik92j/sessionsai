@@ -185,6 +185,8 @@
     const chat = cfg.chat;
     const chatBar = document.getElementById('chat-bar');
     const chatMode = document.getElementById('chat-mode');
+    const chatModel = document.getElementById('chat-model');
+    const chatModelLabel = document.getElementById('chat-model-label');
     const chatState = document.getElementById('chat-state');
     const chatStop = document.getElementById('chat-stop');
     const chatEnd = document.getElementById('chat-end');
@@ -240,6 +242,7 @@
       const s = chatStatus || {};
       chatBar.hidden = !(target === 'here' || s.running || s.busy || s.waiting);
       if (chatMode.value !== s.mode) chatMode.value = s.mode;
+      renderModel(s);
       const yours = s.waiting > 1 ? `Your ${s.waiting} messages start` : 'Your message starts';
       const who = chat.assistant || 'Claude';
       chatState.textContent = s.finishing
@@ -266,6 +269,30 @@
         : s.finishing || s.waiting
           ? 'Queue this message: it starts a new chat once the ended one has finished its reply (Enter)'
           : 'Queue this message: it goes when the running turn ends (Enter)';
+    }
+
+    /**
+     * The model picker (Claude Code only): the aliases, and the model the session runs on when it is none of them (a
+     * full name, from init or the log), added as it first shows. With no model known yet (a new session before its
+     * first reply), "Default", which cannot be picked back once another is.
+     */
+    function renderModel(s) {
+      if (!chatModel) return;
+      const value = s.model || '';
+      if (![...chatModel.options].some((o) => o.value === value)) {
+        const o = document.createElement('option');
+        o.value = value;
+        o.textContent = value || 'Default';
+        if (!value) {
+          o.disabled = true;
+          o.title = 'Whatever your Claude Code settings say';
+        }
+        chatModel.insertBefore(o, chatModel.firstChild);
+      }
+      if (chatModel.value !== value) chatModel.value = value;
+      chatModelLabel.title =
+        `Model for Claude Code in this chat${s.modelId ? `: now ${s.modelId}` : ''}. ` +
+        'A change applies from the next message, with no restart, and every chat this tab starts later uses it too.';
     }
 
     /**
@@ -441,6 +468,13 @@
         vscode.postMessage({ command: 'chatMode', mode: chatMode.value });
         describe();
       });
+      if (chatModel && chat.models) {
+        chatModel.innerHTML = chat.models.map((m) => `<option value="${esc(m.id)}" title="${esc(`${m.id}: the latest ${m.label} model`)}">${esc(m.label)}</option>`).join('');
+        renderModel(chatStatus || {});
+        chatModel.addEventListener('change', () => {
+          if (chatModel.value) vscode.postMessage({ command: 'chatModel', model: chatModel.value });
+        });
+      }
       // A button on the tab's own notice (Show Terminal): the extension acts on it.
       chatLive?.addEventListener('click', (e) => {
         const b = e.target.closest('button[data-notice]');

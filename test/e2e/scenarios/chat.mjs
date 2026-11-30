@@ -13,6 +13,8 @@ const LAST_LINE = 'Line 12 of the stand-in reply. Done.';
 // looks the frame up again rather than holding on to one.
 const liveText = async (ctx) => (await transcript(ctx)).$eval('#chat-live', (el) => el.textContent || '');
 const pickerMode = async (ctx) => (await transcript(ctx)).$eval('#chat-mode', (el) => el.value);
+const pickerModel = async (ctx) => (await transcript(ctx)).$eval('#chat-model', (el) => el.value);
+const modelTitle = async (ctx) => (await transcript(ctx)).$eval('#chat-model-label', (el) => el.title || '');
 
 /**
  * Sets (or with undefined removes) one `claudeSessions.*` user setting in the sandbox's settings.json, and returns
@@ -1764,6 +1766,76 @@ const SCENARIOS = [
       await new Promise((r) => setTimeout(r, 3_000));
       assert(!events(ctx.s).some((e) => e.i >= since && e.event === 'start'), 'closing the unsent tab started a claude process');
       assert(JSON.stringify(claudeLogs(ctx)) === JSON.stringify(sessionFiles), 'closing the unsent tab left a session log behind');
+    },
+  },
+  {
+    name: 'model-picker',
+    prompt: 'E2E pick the model in Chat here',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      // Before any chat: the session's own model from its log, then the aliases.
+      const options = await frame.$$eval('#chat-model option', (os) => os.map((o) => o.value));
+      assert(JSON.stringify(options) === JSON.stringify(['claude-stand-in', 'opus', 'sonnet', 'haiku', 'fable']), `the picker offers ${JSON.stringify(options)}`);
+      assert((await pickerModel(ctx)) === 'claude-stand-in', `the picker shows ${await pickerModel(ctx)}, not the log's model`);
+      await send(frame, 'Say hello on the model it has.');
+      const start = await waitEvent(ctx.s, ctx.id, 'start', undefined, 10_000);
+      assert(!start.args.includes('--model'), `nothing picked, yet started with ${start.args.join(' ')}`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
+      // Between turns: the running process is switched at once, with no restart, and the next turn runs on it.
+      await (await transcript(ctx)).selectOption('#chat-model', 'sonnet');
+      const set = await waitEvent(ctx.s, ctx.id, 'model-set', undefined, 5_000);
+      assert(set.model === 'sonnet' && !set.busy, `set_model ${JSON.stringify(set)}`);
+      await waitFor('the picker tooltip to name the resolved model', async () => /now claude-sonnet-stand-in/.test(await modelTitle(ctx)), 5_000);
+      await send(await transcript(ctx), 'Say hello on Sonnet.');
+      await waitFor('the second turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 2, 20_000);
+      await waitFor('the reply on Sonnet in the log', () => logText(ctx.s, ctx.id).includes('"model":"claude-sonnet-stand-in"'), 10_000);
+      assert((await pickerModel(ctx)) === 'sonnet', `the picker says ${await pickerModel(ctx)} after the turn`);
+      // During a turn: set_model waits for the turn to end.
+      await send(await transcript(ctx), 'A third reply, picked over.');
+      await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => /third reply/.test(e.text), 10_000);
+      await (await transcript(ctx)).selectOption('#chat-model', 'haiku');
+      const late = await waitEvent(ctx.s, ctx.id, 'model-set', (e) => e.model === 'haiku', 20_000);
+      const third = events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end')[2];
+      assert(third && !late.busy && late.i > third.i, 'set_model reached the process halfway through the turn');
+      assert(events(ctx.s, ctx.id).filter((e) => e.event === 'start').length === 1, 'picking a model restarted Claude Code');
+      // End chat: the next chat starts on the picked model.
+      await waitFor('the chat to be ready', async () => /^Ready/.test(await chatState(ctx)), 10_000);
+      await click(ctx, '#chat-end');
+      await waitEvent(ctx.s, ctx.id, 'exit', undefined, 10_000);
+      await send(await transcript(ctx), 'Back after End chat.');
+      const again = await waitFor('a second claude process', () => events(ctx.s, ctx.id).filter((e) => e.event === 'start')[1], 15_000);
+      assert(again.args[again.args.indexOf('--model') + 1] === 'haiku', `the next chat started with ${again.args.join(' ')}`);
+      await waitFor('the fourth turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 4, 20_000);
+      assert((await pickerModel(ctx)) === 'haiku', `the picker says ${await pickerModel(ctx)} in the new chat`);
+    },
+  },
+  {
+    name: 'new-session-chat-model',
+    prompt: 'E2E new session in a chat tab on a picked model',
+    async run(ctx) {
+      const since = eventMark(ctx);
+      await openCommandPalette(ctx.page);
+      await ctx.page.keyboard.type(NEW_CHAT_TITLE);
+      const row = ctx.page.locator('.quick-input-list .monaco-list-row', { hasText: NEW_CHAT_TITLE }).first();
+      await row.waitFor({ state: 'visible', timeout: 10_000 });
+      await row.click();
+      const frame = await newSessionTab(ctx);
+      // No model known yet: Default, which cannot be picked back.
+      assert((await frame.$eval('#chat-model', (el) => el.value)) === '', 'a new session shows a model before any is known');
+      assert(await frame.$eval('#chat-model option[value=""]', (o) => o.disabled && o.textContent === 'Default'), 'no disabled Default entry');
+      await frame.selectOption('#chat-model', 'haiku');
+      const text = 'Start a new session on Haiku.';
+      await send(frame, text);
+      const start = await waitFor('a claude process with no --resume', () => events(ctx.s).find((e) => e.i >= since && e.event === 'start'), 15_000);
+      assert(!start.args.includes('--resume'), `started with --resume: ${start.args.join(' ')}`);
+      assert(start.args[start.args.indexOf('--model') + 1] === 'haiku', `the first turn did not start on haiku: ${start.args.join(' ')}`);
+      assert(!events(ctx.s, start.session).some((e) => e.event === 'model-set'), 'a set_model for a process started on the model');
+      const made = { ...ctx, id: start.session, title: text };
+      await waitFor('the tab to become the new session', () => frameWith(ctx.page, `body[data-session="claude:${made.id}"] #composer`, 'the new session tab', 1_000).then(Boolean, () => false), 20_000, 300);
+      await waitFor('the first reply on Haiku in the log', () => logText(ctx.s, made.id).includes('"model":"claude-haiku-stand-in"'), 20_000);
+      await waitFor('the chat to be ready', async () => /^Ready/.test(await chatState(made)), 20_000);
+      assert((await pickerModel(made)) === 'haiku', `the picker says ${await pickerModel(made)} once the tab is the session's`);
     },
   },
   {

@@ -11,7 +11,9 @@ import {
   ChatImage,
   chatImages,
   ChatMessage,
+  CHAT_MODELS,
   ClaudeChat,
+  isChatModel,
   isClearCommand,
   isPermissionMode,
   MAX_IMAGE_BYTES,
@@ -112,6 +114,12 @@ interface TranscriptTab {
    * only started in comes from the setting again, so a setting changed meanwhile reaches the next session.
    */
   chatModePicked?: boolean;
+  /**
+   * The model picked in this tab's model picker (Claude Code only): every chat the tab starts passes it as `--model`,
+   * and a running one switches to it from its next turn. None: Claude Code's own choice, and the picker shows the
+   * session's model.
+   */
+  chatModel?: string;
   /** The chat's last turn and cards as last looked at, so each is notified of once (claudeSessions.chatNotifications). */
   chatSeen?: ChatSeen;
   /** Streamed text arrives many times a second; the page is redrawn at most this often. */
@@ -226,6 +234,7 @@ const SESSION_ACTIONS = new Set([
   'chatSend',
   'chatStop',
   'chatMode',
+  'chatModel',
   'chatEnd',
   'chatRemote',
   'chatPermission',
@@ -321,6 +330,13 @@ export const canChatHere = (session: SessionInfo): boolean => isClaude(session) 
 function chatModeFor(session: SessionInfo, mode: unknown): string | undefined {
   return sourceOf(session) === 'copilot-cli' ? (isCopilotMode(mode) ? mode : undefined) : isPermissionMode(mode) ? mode : undefined;
 }
+
+/**
+ * What the model picker shows (Claude Code only): what the tab's chat runs on or was switched to, else the model picked
+ * in the tab, else the session's own from its log. None when nothing says (a new session before its first reply).
+ */
+const shownModel = (tab: TranscriptTab): string | undefined =>
+  isClaude(tab.session) ? (tab.chat?.status.model ?? tab.chatModel ?? tab.session.model) : undefined;
 
 /**
  * The mode a new chat starts in: for Claude Code, the `claudeSessions.chatPermissionMode` setting ("Ask me" unless it
@@ -1029,6 +1045,8 @@ export class TranscriptPanels {
       if (switched) {
         tab.notice = undefined;
         tab.remoteStarting = undefined;
+        // A model picked for one session is not another's.
+        tab.chatModel = undefined;
       }
       tab.run = run;
       tab.highlight = highlight;
@@ -1309,6 +1327,14 @@ export class TranscriptPanels {
           }
           break;
         }
+        case 'chatModel':
+          // The model picker (Claude Code only): the next turn runs on it, in this chat and any the tab starts later.
+          if (isClaude(tab.session) && isChatModel(msg.model)) {
+            tab.chatModel = msg.model;
+            tab.chat?.setModel?.(msg.model);
+          }
+          this.postChat(tab);
+          break;
         case 'chatEnd':
           await this.endTabChat(tab);
           break;
@@ -1523,6 +1549,10 @@ export class TranscriptPanels {
       const common = {
         sessionId: session.id,
         onChange: () => {
+          // A model Claude Code refused is put back in the chat: the tab's next chat must not start on it either.
+          if (tab.chat instanceof ClaudeChat && tab.chatModel !== undefined) {
+            tab.chatModel = tab.chat.chosenModel;
+          }
           this.notifyAttention(tab);
           this.scheduleLive(tab);
         },
@@ -1546,6 +1576,8 @@ export class TranscriptPanels {
                 }
               },
               mode: isPermissionMode(mode) ? mode : 'ask',
+              // A new session's tab included: the model picked before the first message applies from the first turn.
+              model: tab.chatModel,
               launch: () => chatLaunch(tab.session, !!tab.draft),
               spawn: spawnChat,
               onLimits: (limits) => this.gotLimits(limits),
@@ -1766,7 +1798,7 @@ export class TranscriptPanels {
       type: 'chatLive',
       html: chat || waiting.length || tab.notice ? renderLive(chat?.live.pieces ?? [], !!status?.busy, waiting, chatSpeaker(sourceOf(tab.session)), tab.notice, noticeButton(tab.notice)) : '',
     });
-    panelPost(tab, chatStateMessage(status, tab.chatMode, waiting.length, !!tab.remoteStarting));
+    panelPost(tab, chatStateMessage(status, tab.chatMode, waiting.length, !!tab.remoteStarting, shownModel(tab)));
   }
 
   /** End chat: a running reply finishes (the tab shows it), then the process exits. Resolves once it has. */
@@ -2035,7 +2067,7 @@ export class TranscriptPanels {
                 shownChat || tab.waiting?.length || tab.notice
                   ? renderLive(shownChat?.live.pieces ?? [], !!shownChat?.status.busy, tab.waiting, chatSpeaker(sourceOf(session)), tab.notice, noticeButton(tab.notice))
                   : '',
-              state: chatStateMessage(shownChat?.status, tab.chatMode, tab.waiting?.length, !!tab.remoteStarting),
+              state: chatStateMessage(shownChat?.status, tab.chatMode, tab.waiting?.length, !!tab.remoteStarting, shownModel(tab)),
             }
           : undefined,
       liveNotice: run ? undefined : this.liveHtml(tab),
@@ -2879,6 +2911,8 @@ function composerData(session: SessionInfo, o: HtmlOptions) {
     chat: o.chat && {
       mode: o.chat.mode,
       modes: chatModes(own),
+      // The model picker's choices (Claude Code only); `state.model` says which one shows.
+      models: own === 'claude' ? CHAT_MODELS : null,
       live: o.chat.live,
       state: o.chat.state,
       // Who works in the background, and who replies, for the message box's and the chat bar's wording.
@@ -2909,6 +2943,7 @@ function renderComposer(session: SessionInfo, o: HtmlOptions): string {
   const chatBar = o.chat
     ? `<div class="chat-bar" id="chat-bar" hidden>
     <label class="chat-mode" title="${modeTitle}"><i class="codicon codicon-shield"></i><select id="chat-mode" aria-label="${copilot ? 'Tool permissions' : 'Permission mode'}"></select></label>
+    ${copilot ? '' : '<label class="chat-mode chat-model" id="chat-model-label"><i class="codicon codicon-hubot"></i><select id="chat-model" aria-label="Model"></select></label>'}
     <span class="chat-state" id="chat-state" aria-live="polite"></span>
     <button class="btn" id="chat-stop" title="${copilot ? 'Stop the running turn: ends its Copilot CLI process' : 'Stop the running turn'}" hidden><i class="codicon codicon-debug-stop"></i><span>Stop</span></button>
     ${copilot || o.draft ? '' : '<button class="btn" id="chat-remote" aria-pressed="false" hidden><i class="codicon codicon-remote"></i><span>Remote Control</span></button>'}

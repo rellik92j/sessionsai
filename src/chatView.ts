@@ -417,9 +417,10 @@ export interface NoticeButton {
 /**
  * The chat bar's state, as the page gets it. `waiting`: messages held until an ended chat has exited.
  * `remoteStarting`: Remote Control was asked for before a chat process was up (an ended one still finishing, or the
- * checks before a start), so it shows as turning on until that process has it.
+ * checks before a start), so it shows as turning on until that process has it. `model`: what the model picker shows,
+ * when the tab knows better than `status` (a chat still finishing after End chat keeps the model it had).
  */
-export function chatStateMessage(status: ChatStatus | undefined, mode: string, waiting = 0, remoteStarting = false) {
+export function chatStateMessage(status: ChatStatus | undefined, mode: string, waiting = 0, remoteStarting = false, model?: string) {
   const t = status?.lastTurn;
   const last = t
     ? t.interrupted
@@ -437,6 +438,9 @@ export function chatStateMessage(status: ChatStatus | undefined, mode: string, w
     finishing: !!status?.finishing,
     waiting,
     mode: status?.mode ?? mode,
+    // Claude Code only: the model picker's value, and the full name of the model the process reported, for its tooltip.
+    model: model ?? status?.model,
+    modelId: status?.modelId,
     last,
     // Remote Control (Claude Code only): off, turning on, or on with the link to show.
     remote:

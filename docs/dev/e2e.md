@@ -199,6 +199,12 @@ describes. `enabled: true` emits `bridge_state` `ready`, a `background_tasks_cha
 and appends a `bridge-session` record to the log. `enabled: false` replies with success and appends a `bridge-session`
 record with an empty `bridgeSessionId`. The link never connects anywhere.
 
+The model its `init` and assistant records report is `claude-stand-in`, unless `--model` names one. An alias (`opus`,
+`sonnet`, `haiku`, `fable`) resolves to `claude-<alias>-stand-in`, as Claude Code resolves it to a full name, and any
+other name is kept as given. A `set_model` control request (`model-set`, with `model`, `resolved` and whether a turn
+was running, `busy`) switches it from the next turn and replies with the resolved name, in the shapes section 16 of
+`claude-stream-json.md` describes. A name with `unknown` in it is refused with Claude Code's `not_found` error.
+
 Started with no `--resume` (and no `--no-session-persistence`, which is Check now), it is a new session's first process
 (New Session, Chat Here; section 15 of `claude-stream-json.md`): it makes up a session id at once, so all its events
 carry it, but writes nothing until the first message. That message creates
@@ -217,7 +223,7 @@ running turn finishes and then the process exits, as the real CLI does.
 It writes what happened to it to the events file (`SESSIONSAI_E2E_EVENTS`), one JSON line each: `start`,
 `turn-start`, `permission-asked`, `permission-answered` (with `behavior`, `message` and `updatedPermissions`),
 `permission-skipped`, `permission-cancelled`, `answer-after-cancel`, `question-asked`, `question-answered` (with
-`behavior`, `answers` and `message`), `remote-control` (`enabled`), `settings-write`,
+`behavior`, `answers` and `message`), `remote-control` (`enabled`), `model-set` (`model`, `resolved`, `busy`), `settings-write`,
 `mode-refused` (`asked`), `log-created` (`file`), `interrupt`, `turn-end`
 (`how`: `completed` or `interrupted`), `stdin-end`, `exit`. The terminal stub adds `terminal-resume` and the Claude
 Code stub `claude-code-open` and `settings`. Scenarios assert on these, because they show what the process actually saw, which the
@@ -313,6 +319,8 @@ the `copilot-` scenarios, which set `source: 'copilot-cli'`):
 | `clear-refused` | `/clear` in Chat here with no chat running: the box keeps `/clear`, a notice says it isn't sent from here and has a Continue in new session button, and no chat process starts. A message then goes as usual and takes the notice away. `/reset` with the chat running is refused the same way, and no `/clear`-like turn reaches the stand-in. The notice's button starts the terminal stub with `--name "Continued: <title>"`. |
 | `new-session-chat-sidebar` | The sidebar's New Session, Chat Here (Claude Code) button opens a tab titled New session in the one workspace folder, with no picker: no top-bar actions, no ⌄ menu, no Remote Control, the chat bar showing, and the line under the box saying the first message starts a new session. Nothing starts until a message is sent. Picking Accept edits and sending starts one stand-in with no `--resume`, `--permission-mode acceptEdits` and Chat here's other flags. Its init names the session: the tab becomes that session's (its page keyed by the new id, titled by the first prompt, with Resume and Remote Control back), the reply lands in the log, the picker still says Accept edits, the sidebar lists a card for it, and exactly one new session log exists. |
 | `new-session-chat-palette-close` | The same command from the palette, text typed but not sent, then the tab closed: no stand-in starts and no session log is written. |
+| `new-session-chat-model` | The same command from the palette: the model picker shows a disabled Default. Picking Haiku and sending starts one stand-in with no `--resume` and `--model haiku`, with no `set_model`; the first reply in the new session's log is on `claude-haiku-stand-in`, and once the tab is the session's the picker still says Haiku. |
+| `model-picker` | Before any chat the model picker shows the log's model (`claude-stand-in`) and then Opus, Sonnet, Haiku and Fable; the first chat starts with no `--model`. Picking Sonnet between turns sends `set_model` at once (the tooltip then names `claude-sonnet-stand-in`) and the next reply in the log is on it, with no restart. Haiku picked during a turn reaches the stand-in only after that turn ends. After End chat, the next chat starts with `--model haiku` and the picker says Haiku. |
 | `waiting-message-queue-button` | While the ended chat finishes, the Send button reads Queue; sending with it waits and goes to the new chat as above. |
 | `waiting-message-stop` | Stop on the finishing reply with a message waiting: the reply is interrupted and the message goes to a new chat at once: its turn starts under 2.5 s after Stop, where waiting for the rest of the reply (about 4 s) would take longer. |
 | `waiting-message-after-reply-before-exit` | The stand-in lingers after its reply ends. In that gap the bar has stopped saying "finishing"; a message sent then shows as waiting, the bar says "Your message starts a new chat once the ended one has stopped…", the Send button reads Queue, and the message goes to a new chat once the process has exited. |

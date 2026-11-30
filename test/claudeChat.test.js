@@ -2168,3 +2168,146 @@ test('usage limits: an ended chat does not ask as its last turn finishes', async
   await tick();
   assert.deepEqual(usageRequests(spawns[0].child), []);
 });
+
+// ---------- the model picker (SA-119, doc section 16) ----------
+
+const { CHAT_MODELS, isChatModel, setModelLine } = require('../out/claudeChat');
+const modelFixture = readStream('set-model.jsonl');
+const modelRequests = (child) => child.controls().filter((c) => c.type === 'control_request' && c.request.subtype === 'set_model');
+const modelReply = (ok, id) => withRequestId(modelFixture.find((e) => e.type === 'control_response' && (e.response.subtype === 'success') === ok), id);
+const [modelInit1, , , modelResult1, localStdout, , modelInit2, , , modelResult2] = modelFixture;
+const argModel = (args) => (args.includes('--model') ? args[args.indexOf('--model') + 1] : undefined);
+
+test('the model picker offers the aliases; a model is passed as --model, for a new and a resumed session alike', () => {
+  assert.deepEqual(CHAT_MODELS.map((m) => m.id), ['opus', 'sonnet', 'haiku', 'fable']);
+  for (const m of ['opus', 'claude-opus-5-5', 'claude-opus-5-5[1m]', 'us.anthropic.claude-opus-5-5-v1:0']) {
+    assert.ok(isChatModel(m), m);
+  }
+  for (const m of ['', '-p', '--model', 'a b', 'a;b', 'a&b', '"a"', 'x'.repeat(101), undefined, 7, null]) {
+    assert.ok(!isChatModel(m), String(m));
+  }
+  for (const id of ['sess-0001', undefined]) {
+    assert.equal(argModel(chatArgs(id, 'ask', 'sonnet')), 'sonnet');
+    assert.ok(!chatArgs(id, 'ask').includes('--model'), 'no pick, no --model: Claude Code decides');
+  }
+  assert.deepEqual(JSON.parse(setModelLine('model-1', 'sonnet')), { type: 'control_request', request_id: 'model-1', request: { subtype: 'set_model', model: 'sonnet' } });
+});
+
+test('a picked model applies from the first turn, also of a new session, and to every later process', async () => {
+  const fresh = makeChat({ sessionId: undefined, model: 'haiku' });
+  fresh.chat.send('first');
+  await tick();
+  assert.equal(argModel(fresh.spawns[0].args), 'haiku', 'a new session starts on the picked model');
+  assert.ok(!fresh.spawns[0].args.includes('--resume'));
+  assert.deepEqual(modelRequests(fresh.spawns[0].child), [], 'no set_model for a process started on it');
+  assert.equal(fresh.chat.status.model, 'haiku');
+
+  const { chat, spawns } = makeChat({ model: 'opus' });
+  chat.send('hi');
+  await tick();
+  assert.equal(argModel(spawns[0].args), 'opus');
+  spawns[0].child.say(result());
+  await tick();
+  // A permission-mode change restarts the process: the new one starts on the model too.
+  chat.setMode('acceptEdits');
+  await tick();
+  chat.send('again');
+  await tick();
+  await tick();
+  assert.equal(spawns.length, 2);
+  assert.equal(argModel(spawns[1].args), 'opus');
+});
+
+test('picking a model between turns switches the running process with set_model, no restart; the next init shows it', async () => {
+  const { chat, spawns } = makeChat();
+  chat.send('Say ok.');
+  await tick();
+  const { child } = spawns[0];
+  assert.ok(!spawns[0].args.includes('--model'), 'nothing picked: no --model');
+  child.say(...modelFixture.slice(0, 4));
+  await tick();
+  assert.equal(chat.status.model, 'claude-haiku-test', 'with nothing picked, the picker shows what init reported');
+  chat.setModel('sonnet');
+  const [req] = modelRequests(child);
+  assert.equal(req.request.model, 'sonnet', 'sent at once, between turns');
+  assert.equal(chat.status.model, 'sonnet');
+  // Claude Code also echoes the switch as a local-command user event: nothing the chat shows.
+  const pieces = chat.live.pieces.length;
+  child.say(localStdout, modelReply(true, req.request_id));
+  assert.equal(chat.live.pieces.length, pieces);
+  assert.equal(chat.status.modelId, 'claude-sonnet-test', 'the reply names the model it resolved');
+  chat.send('Say ok again.');
+  await tick();
+  child.say(modelInit2, modelResult2);
+  await tick();
+  assert.equal(spawns.length, 1, 'no restart');
+  assert.equal(chat.status.modelId, 'claude-sonnet-test');
+  assert.equal(chat.status.model, 'sonnet');
+  assert.equal(chatStateMessage(chat.status, 'ask').model, 'sonnet');
+  assert.equal(chatStateMessage(chat.status, 'ask').modelId, 'claude-sonnet-test');
+  assert.equal(chatStateMessage(undefined, 'ask', 0, false, 'claude-opus-test').model, 'claude-opus-test', "the tab's model with no chat");
+  // The same model again sends nothing.
+  chat.setModel('sonnet');
+  assert.equal(modelRequests(child).length, 1);
+});
+
+test('a model picked during a turn is sent once the turn ends, before the queued message', async () => {
+  const turns = [];
+  const { chat, spawns } = makeChat({ onTurnEnd: (t) => turns.push(t) });
+  chat.send('first');
+  await tick();
+  const { child } = spawns[0];
+  child.say(modelInit1);
+  chat.setModel('fable');
+  chat.setModel('sonnet');
+  chat.send('second');
+  assert.deepEqual(modelRequests(child), [], 'never halfway through a turn');
+  child.say(modelResult1);
+  await tick();
+  assert.equal(turns[0].model, 'claude-haiku-test', 'the turn that ran is reported on its own model');
+  const lines = child.written.map((l) => JSON.parse(l));
+  const sw = lines.findIndex((m) => m.type === 'control_request' && m.request.subtype === 'set_model');
+  const next = lines.findIndex((m) => m.type === 'user' && m.message.content === 'second');
+  assert.ok(sw >= 0 && next > sw, 'set_model goes before the next message');
+  assert.deepEqual(modelRequests(child).map((r) => r.request.model), ['sonnet'], 'only the last pick');
+});
+
+test('a model Claude Code refuses is put back, and the chat says why', async () => {
+  const { chat, spawns } = makeChat({ model: 'sonnet' });
+  chat.send('hi');
+  await tick();
+  const { child } = spawns[0];
+  child.say(modelInit2, result());
+  await tick();
+  chat.setModel('no-such-model');
+  const [req] = modelRequests(child);
+  child.say(modelReply(false, req.request_id));
+  assert.equal(chat.chosenModel, 'sonnet', 'the pick before');
+  assert.equal(chat.status.model, 'sonnet');
+  const notice = chat.live.pieces.find((p) => p.kind === 'notice');
+  assert.equal(notice.text, "Claude Code did not switch to no-such-model: Model 'no-such-model' not found. It stays on sonnet.");
+  assert.equal(notice.tone, 'error');
+  // A reply nobody asked for (or one already answered) changes nothing.
+  child.say(modelReply(false, req.request_id), modelReply(true, 'model-999'));
+  assert.equal(chat.live.pieces.filter((p) => p.kind === 'notice').length, 1);
+});
+
+test('a model picked with no process up goes on the next start as --model; one picked while it closes too', async () => {
+  const { chat, spawns } = makeChat();
+  chat.setModel('haiku');
+  chat.setModel('--evil');
+  assert.equal(chat.chosenModel, 'haiku', 'an unsafe value is ignored');
+  chat.send('hi');
+  await tick();
+  assert.equal(argModel(spawns[0].args), 'haiku');
+  assert.deepEqual(modelRequests(spawns[0].child), []);
+  spawns[0].child.say(result());
+  await tick();
+  chat.setMode('plan');
+  chat.setModel('opus');
+  chat.send('again');
+  await tick();
+  await tick();
+  assert.equal(argModel(spawns[1].args), 'opus');
+  assert.deepEqual(modelRequests(spawns[0].child), [], 'no set_model to a process on its way out');
+});

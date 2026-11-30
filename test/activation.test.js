@@ -565,6 +565,10 @@ test('bundled extension activates, fills the sidebar, and renders a transcript',
     assert.equal(box.chat.mode, 'ask', '"Ask me" by default');
     assert.match(state.panels[0].webview.html, /id="chat-live"/);
     assert.match(state.panels[0].webview.html, /id="chat-mode"/);
+    // The model picker (SA-119): the aliases, and the session's own model from its log until one is picked.
+    assert.match(state.panels[0].webview.html, /id="chat-model"/);
+    assert.deepEqual(box.chat.models.map((m) => m.id), ['opus', 'sonnet', 'haiku', 'fable']);
+    assert.equal(box.chat.state.model, undefined, 'no model in this log, none picked: the page shows Default');
     assert.equal(box.context, 0);
     assert.equal(typeof box.cacheExpires, 'number', 'when the prompt cache lapses, for the default');
     assert.equal(typeof box.contextTokens, 'number', 'and how big the conversation is');
@@ -883,6 +887,9 @@ test('Copilot CLI and VS Code Chat sessions: source chips, filters, search, tran
     assert.deepEqual(copilotBox.targets.map((x) => x.id).slice(0, 2), ['here', 'copilot-cli']);
     assert.equal(copilotBox.chat.mode, 'read');
     assert.deepEqual(copilotBox.chat.modes.map((m) => m.id), ['read', 'edits', 'all']);
+    // No model picker: that is Claude Code's alone.
+    assert.equal(copilotBox.chat.models, null);
+    assert.doesNotMatch(html, /id="chat-model"/);
     assert.equal(copilotBox.chat.tool, 'GitHub Copilot CLI');
     assert.equal(copilotBox.chat.assistant, 'Copilot');
     // A VS Code chat has no CLI to run here: not offered, and refused if asked for.
@@ -1908,6 +1915,14 @@ test('Chat here: refuses a second writer, shows start errors in the tab, and spa
     assert.equal(posted('chatState').at(-1).mode, 'plan');
     await panel.onMessage({ command: 'chatMode', mode: 'bypassPermissions' });
     assert.equal(posted('chatState').length, 1, 'an unknown mode is ignored');
+
+    // So can the model (SA-119): the picker shows the pick; a value that is no model is ignored.
+    assert.match(panel.webview.html, /id="chat-model"/);
+    state.panelPosts.length = 0;
+    await panel.onMessage({ command: 'chatModel', model: 'sonnet' });
+    assert.equal(posted('chatState').at(-1).model, 'sonnet');
+    await panel.onMessage({ command: 'chatModel', model: '--evil' });
+    assert.equal(posted('chatState').at(-1).model, 'sonnet', 'an unsafe model is ignored');
 
     // `/rc` is the Remote Control button, not a turn: it starts Claude Code with no message (node here, which exits at
     // once), and the box empties without the text coming back. Remote Control then says it is off.
