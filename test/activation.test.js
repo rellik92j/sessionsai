@@ -3144,13 +3144,21 @@ setInterval(() => {}, 1000);
     assert.deepEqual(stdin.find((m) => m.response?.request_id === 'q5').response.response.updatedInput.answers, { 'Which colour?': 'Green' });
     assert.ok(posted('chatLive').some((m) => /Answers sent/.test(m.html)), 'the card said the answers went');
 
+    // Deny with note (SA-118): the typed note goes to Claude in the deny message, and the card shows it.
+    await chatSend('Run 1 calls');
+    await waitFor(() => /data-deny-note="open" data-request="q6"/.test(lastLive()), 'a card with Deny with note');
+    await panel.onMessage({ command: 'chatDenyNote', requestId: 'q6', note: '  Use the scratch folder instead.  ' });
+    await waitFor(() => posted('chatState').at(-1)?.busy === false, 'the turn denied with a note to end');
+    assert.equal(answers(child)[6], 'q6:deny:The user declined this tool call and said: Use the scratch folder instead.');
+    assert.ok(posted('chatLive').some((m) => /Denied[\s\S]*You said: Use the scratch folder instead\./.test(m.html)), 'the card shows the note');
+
     // Closing the tab with a card open: denied at once, the reply finishes, and the process exits.
     await chatSend('Run 1 calls');
-    await waitFor(() => /data-request="q6"/.test(lastLive()), 'a card');
+    await waitFor(() => /data-request="q7"/.test(lastLive()), 'a card');
     panel.dispose();
     await waitFor(() => !alive(child), 'the process to exit after the tab closed');
-    assert.match(answers(child).at(-1), /^q6:deny:Not approved: the chat was closed/);
-    assert.equal(answers(child).length, 7, 'the reply was let finish, not interrupted');
+    assert.match(answers(child).at(-1), /^q7:deny:Not approved: the chat was closed/);
+    assert.equal(answers(child).length, 8, 'the reply was let finish, not interrupted');
     await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
     assert.ok(spawned.every((c) => !alive(c)));
     assert.deepEqual(state.errors, []);

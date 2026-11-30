@@ -81,7 +81,24 @@ export const ENDED_DENY_MESSAGE = 'Not approved: the chat was closed before the 
 /** Skip on a question card (AskUserQuestion): Claude carries on without the answers. */
 export const ASK_SKIP_MESSAGE = 'The user chose not to answer these questions. Carry on without the answers, or ask again in plain text if you need them.';
 
+/**
+ * Deny with note on a permission card: the user's note follows this. Claude Code hands the message to Claude verbatim
+ * as the call's error tool result, and Claude changes course from it (checked against the real CLI, SA-118).
+ */
+export const USER_DENY_NOTE_PREFIX = 'The user declined this tool call and said: ';
+/** Keep planning with note on a plan card (ExitPlanMode): the user's note follows this. */
+export const PLAN_DENY_NOTE_PREFIX = 'The user did not approve the plan yet. Stay in plan mode and revise it. They said: ';
+/** The longest note a deny with note sends. */
+export const MAX_DENY_NOTE_CHARS = 2000;
+
+/** The deny message for a card denied with the user's `note` (already trimmed, not empty). */
+export function denyNoteMessage(note: string, plan: boolean): string {
+  return (plan ? PLAN_DENY_NOTE_PREFIX : USER_DENY_NOTE_PREFIX) + note;
+}
+
 const OWN_DENY_MESSAGES = new Set([DENY_MESSAGE, USER_DENY_MESSAGE, PLAN_DENY_MESSAGE, STOP_DENY_MESSAGE, ENDED_DENY_MESSAGE, ASK_SKIP_MESSAGE]);
+const ownDenyMessage = (text: string): boolean =>
+  OWN_DENY_MESSAGES.has(text) || text.startsWith(USER_DENY_NOTE_PREFIX) || text.startsWith(PLAN_DENY_NOTE_PREFIX);
 
 // ---------- Claude's questions (AskUserQuestion, doc section 14) ----------
 
@@ -690,6 +707,8 @@ export interface PermissionPiece {
   saved?: boolean;
   /** Why a card was denied without the user pressing Deny: Stop, the chat closing, the process exiting. */
   why?: string;
+  /** The note the user denied it with (Deny with note), which Claude got with the deny. */
+  note?: string;
   expire?: boolean;
 }
 
@@ -849,6 +868,25 @@ export class LiveChat {
     card.state = 'allowed';
     card.answers = answers;
     return allowLine(card.requestId, { ...card.input, answers });
+  }
+
+  /**
+   * Deny with note on a permission or plan card: the deny reply line, with the user's note in the message Claude gets
+   * (denyNoteMessage), so it can change course. A note that is empty once trimmed denies as plain Deny does. Undefined
+   * when the card is not the one waiting, or is a question card (Skip answers those).
+   */
+  denyWithNoteLine(requestId: string, note: unknown): string | undefined {
+    const card = this.pendingPermissions()[0];
+    if (!card || card.requestId !== requestId || card.questions) {
+      return undefined;
+    }
+    const plan = card.toolName === 'ExitPlanMode';
+    const text = typeof note === 'string' ? note.trim().slice(0, MAX_DENY_NOTE_CHARS) : '';
+    if (!text) {
+      return this.denyCard(card, plan ? PLAN_DENY_MESSAGE : USER_DENY_MESSAGE);
+    }
+    card.note = text;
+    return this.denyCard(card, denyNoteMessage(text, plan));
   }
 
   /** answerLine's reply line alone. */
@@ -1088,7 +1126,7 @@ export class LiveChat {
       }
       const tool = this.pieces.find((p) => p.kind === 'tool' && p.toolUseId === str(b.tool_use_id));
       if (tool && tool.kind === 'tool' && tool.status !== 'denied') {
-        tool.status = b.is_error === true ? (OWN_DENY_MESSAGES.has(resultText(b.content)) ? 'denied' : 'failed') : 'ok';
+        tool.status = b.is_error === true ? (ownDenyMessage(resultText(b.content)) ? 'denied' : 'failed') : 'ok';
         changed = true;
       }
     }
@@ -1428,6 +1466,11 @@ export interface SessionChat {
    * it or they do not answer every question. Only a CLI that asks such questions implements this.
    */
   answerQuestions?(requestId: string, picks: unknown): boolean;
+  /**
+   * Deny with note on a permission card: denies it with the user's note in the message Claude gets; false when nothing
+   * was waiting on it. Only a CLI whose cards take a deny message implements this.
+   */
+  denyWithNote?(requestId: string, note: unknown): boolean;
   /** Stop: ends the running turn; messages still waiting go back to the message box. */
   interrupt(): void;
   setMode(mode: string): void;
@@ -1663,6 +1706,17 @@ export class ClaudeChat implements SessionChat {
    */
   answerQuestions(requestId: string, picks: unknown): boolean {
     const line = this.live.answerQuestionsLine(requestId, picks);
+    if (!line) {
+      return false;
+    }
+    this.write(line);
+    this.opts.onChange();
+    return true;
+  }
+
+  /** Deny with note: the oldest open card is denied with the user's note, so Claude can change course (SA-118). */
+  denyWithNote(requestId: string, note: unknown): boolean {
+    const line = this.live.denyWithNoteLine(requestId, note);
     if (!line) {
       return false;
     }
