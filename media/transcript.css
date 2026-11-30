@@ -619,6 +619,7 @@ body.header-pinned .topbar { box-shadow: none; background: var(--vscode-editor-b
   border-bottom: 1px solid var(--hairline);
 }
 .failed-count { color: var(--red); }
+.declined-count { font-weight: 400; }
 .tool + .tool { border-top: 1px solid var(--hairline); }
 
 .tool > summary {

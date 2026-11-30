@@ -1643,6 +1643,47 @@ test('a prompt typed while Claude was mid-turn renders as a user message marked 
   }
 });
 
+test('a logged call a PreToolUse hook refused renders as declined, not failed (SA-140)', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-hook-refused-'));
+  const projectsDir = path.join(root, 'claude');
+  const ID = '5a5a5a5a-2222-4333-8444-955566667777';
+  try {
+    fs.mkdirSync(path.join(projectsDir, 'C--repo'), { recursive: true });
+    fs.copyFileSync(path.join(__dirname, 'fixtures', 'claude-code', 'hook-blocked.jsonl'), path.join(projectsDir, 'C--repo', `${ID}.jsonl`));
+    relocate(projectsDir, 'C:\\repo', path.join(root, 'repo'));
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none') },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    await activateWithSidebar(state);
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ID}` });
+    const html = state.panels[0].webview.html;
+    const rows = [...html.matchAll(/<details class="tool([^"]*)">\s*<summary>[\s\S]*?<span class="tool-name">([^<]*)<\/span>[\s\S]*?<i class="codicon codicon-([\w-]+) status \w+" title="([^"]*)"><\/i>/g)].map((m) => [
+      m[2],
+      m[1].trim(),
+      m[3],
+      m[4],
+    ]);
+    assert.deepEqual(rows, [
+      ['Bash', 'declined', 'circle-slash', 'Declined by a hook'],
+      ['Glob', 'failed', 'error', 'Failed'],
+      ['Glob', '', 'check', 'Succeeded'],
+    ]);
+    assert.match(html, /3 tool calls <span class="failed-count">· 1 failed<\/span> <span class="declined-count">· 1 declined<\/span>/);
+    assert.match(html, /<div class="pane-label">Declined by a hook <span>1 lines<\/span><\/div><pre class="error">PreToolUse:Bash hook error: /);
+    assert.deepEqual(state.errors, []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('a message from another session that arrived mid-turn renders as a session message from its sender', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-queued-peer-'));
   const projectsDir = path.join(root, 'claude');

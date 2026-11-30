@@ -543,6 +543,8 @@ async function questionReply(started, n) {
 
 /** How long a "todo" turn waits after each TodoWrite, so a scenario can see each list. */
 const TODO_STEP_MS = 1500;
+/** How long a `slowly` hook runs: long enough for the extension to read the log while it does. */
+const HOOK_RUN_MS = 4000;
 
 /** One tool call and its result, logged and on stdout as Claude Code sends them. */
 function toolCall(messageId, toolUseId, name, input, toolResult, extra = {}) {
@@ -602,9 +604,10 @@ async function todoReply(started, n) {
 /**
  * A "hook" turn: a Bash call that a PreToolUse hook blocks with exit code 2, as Claude Code reports it with
  * --include-hook-events (doc section 17): hook_started, hook_response, then the error tool result. Without the flag the
- * hook still blocks, but no hook event is sent.
+ * hook still blocks, but no hook event is sent. With `slowly`, the hook takes HOOK_RUN_MS between hook_started and
+ * hook_response, as a real hook script does, so the extension reads the log (which has the call by then) while it runs.
  */
-async function hookReply(started, n) {
+async function hookReply(started, n, slowly) {
   const toolUseId = `toolu_e2e_${n}`;
   const reason = 'Shell commands are blocked in this folder by the stand-in hook';
   const finish = toolCall(
@@ -615,12 +618,19 @@ async function hookReply(started, n) {
     { type: 'tool_result', content: `PreToolUse:Bash hook error: [stand-in-hook]: ${reason}`, is_error: true, tool_use_id: toolUseId },
     { out: { tool_result_meta: [{ id: toolUseId, non_execution_kind: 'permission-rule', permission_decision: { decision: 'reject', source: 'hook', reason_type: 'hook' } }] } },
   );
-  if (args.includes('--include-hook-events')) {
-    const hookId = randomUUID();
+  const events = args.includes('--include-hook-events');
+  const hookId = randomUUID();
+  if (events) {
     out({ type: 'system', subtype: 'hook_started', hook_id: hookId, hook_name: 'PreToolUse:Bash', hook_event: 'PreToolUse', uuid: randomUUID(), session_id: sessionId });
+  }
+  if (slowly) {
+    note('hook-running');
+    await sleep(HOOK_RUN_MS);
+  }
+  if (events) {
     out({ type: 'system', subtype: 'hook_response', hook_id: hookId, hook_name: 'PreToolUse:Bash', hook_event: 'PreToolUse', output: reason, stdout: '', stderr: reason, exit_code: 2, outcome: 'error', uuid: randomUUID(), session_id: sessionId });
   }
-  note('hook-blocked', { events: args.includes('--include-hook-events') });
+  note('hook-blocked', { events });
   finish();
   return closingText(started, `msg_e2e_${n}b`, ['A hook blocked the command,', 'so I could not list the files.']);
 }
@@ -647,7 +657,7 @@ async function runTurn(text, blocks) {
   } else if (/\btodo\b/i.test(text)) {
     await todoReply(started, n);
   } else if (/\bhook\b/i.test(text)) {
-    await hookReply(started, n);
+    await hookReply(started, n, /slowly/i.test(text));
   } else {
     await slowReply(started, n, /limits/i.test(text));
   }
