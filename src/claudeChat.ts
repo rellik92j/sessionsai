@@ -977,10 +977,13 @@ export class LiveChat {
    * One message still waiting is taken back (Edit or Remove on its bubble, SA-117): its bubble goes, and the answer is
    * its place among the `waiting` messages of the chat's queue, or -1 when it is not waiting (sent since, or gone).
    * Queued bubbles and the queue go in step (addUser, markSent, dropQueued), so the nth queued bubble is the nth message
-   * waiting; when the two disagree in number nothing is taken, rather than the wrong message.
+   * waiting; when the two disagree in number nothing is taken, rather than the wrong message, and `log` says so.
    */
-  takeQueued(id: number, waiting: number): number {
+  takeQueued(id: number, waiting: number, log?: (line: string) => void): number {
     const queued = this.pieces.filter((p) => p.kind === 'user' && p.queued);
+    if (queued.length !== waiting) {
+      log?.(`Edit/Remove on a queued message took nothing: ${queued.length} queued in the tab, ${waiting} in the queue.`);
+    }
     const at = queued.length === waiting ? queued.findIndex((p) => p.id === id) : -1;
     if (at >= 0) {
       this.pieces = this.pieces.filter((p) => p.id !== id);
@@ -1923,7 +1926,7 @@ export class ClaudeChat implements SessionChat {
 
   /** One waiting message out of the queue (SA-117); the running turn, and the other messages, carry on as they were. */
   takeQueued(id: number): ChatMessage | undefined {
-    const at = this.live.takeQueued(id, this.queue.length);
+    const at = this.live.takeQueued(id, this.queue.length, this.opts.log);
     if (at < 0) {
       return undefined;
     }
