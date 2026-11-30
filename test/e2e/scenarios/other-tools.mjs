@@ -520,6 +520,8 @@ const scenarios = [
     async run(ctx) {
       await withEveryTool(ctx, async (side) => {
         await onlyMine(side);
+        // Earlier scenarios resume this same session on purpose, so only look at what happens from here.
+        const started = events(ctx.s, COPILOT).length;
         // A VS Code chat has a log but no command to resume it with.
         const chatMenu = await menuTitles(ctx, side, VSCHAT);
         await ctx.page.keyboard.press('Escape');
@@ -556,7 +558,7 @@ const scenarios = [
         } finally {
           await closeTab(ctx.page, COPILOT_TITLE);
         }
-        assert(!events(ctx.s, COPILOT).some((e) => e.event === 'terminal-resume' || e.event === 'start'), 'something was started for the session');
+        assert(!events(ctx.s, COPILOT).slice(started).some((e) => e.event === 'terminal-resume' || e.event === 'start'), 'something was started for the session');
       });
     },
   },
