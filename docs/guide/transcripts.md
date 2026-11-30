@@ -2,7 +2,7 @@
 
 Click a session in the sidebar to open its transcript. Your prompts are on the right and Claude's replies are on the left, with markdown, tables and syntax-highlighted code that you can copy.
 
-![A transcript with an expanded edit diff, a table and a code block](../images/transcript.png)
+![A transcript with an edit expanded to its diff, and Claude's reply with a table and a code block](../images/transcript.png)
 
 ## Reading a session
 

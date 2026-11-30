@@ -37,6 +37,9 @@
 // in default and its init reports default.
 // Every init lists the same slash commands and skills (SLASH_COMMANDS), for the message box's `/` menu, and the
 // `initialize` control request is answered with their descriptions, argument hints and aliases (COMMAND_DETAILS).
+// Two environment variables, set only by the screenshot script (docs/dev/screenshots.md), change what it shows:
+// SESSIONSAI_E2E_MODEL replaces claude-stand-in as the model with no --model, and SESSIONSAI_E2E_PERMISSION_INPUT (a
+// JSON object, `command` and `description`) replaces the Bash input the "permission" script asks about.
 
 import { appendFileSync, readdirSync, readFileSync, existsSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
@@ -46,7 +49,7 @@ const REPLY_LINES = 12;
 const LINE_MS = 450;
 // Under the extension's 3 s grace for a process whose stdin has closed, after which it kills the process.
 const LINGER_MS = 2500;
-const MODEL = 'claude-stand-in';
+const MODEL = process.env.SESSIONSAI_E2E_MODEL || 'claude-stand-in';
 const VERSION = '2.1.332';
 // What every init lists after a `/` (docs/dev/claude-stream-json.md section 18): synthetic names, real shape.
 // `e2e-skill-notes` comes ahead of `e2e-skill`, as a folder's own skills come ahead of the built-ins, so the menu has
@@ -403,7 +406,7 @@ async function permissionReply(started, n, slowly, offer, remoteAnswers) {
   const messageId = `msg_e2e_${n}a`;
   const toolUseId = `toolu_e2e_${n}`;
   const requestId = `req-e2e-${n}`;
-  const input = { command: 'echo stand-in', description: 'Print a word' };
+  const input = process.env.SESSIONSAI_E2E_PERMISSION_INPUT ? JSON.parse(process.env.SESSIONSAI_E2E_PERMISSION_INPUT) : { command: 'echo stand-in', description: 'Print a word' };
   stream({ type: 'message_start', message: { id: messageId, role: 'assistant', model, content: [] } }, messageId);
   stream({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: toolUseId, name: 'Bash', input: {} } }, messageId);
   finishBlock(messageId, { type: 'tool_use', id: toolUseId, name: 'Bash', input }, 'tool_use');

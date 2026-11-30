@@ -1,6 +1,6 @@
 # Chat here
 
-![The message box at the bottom of a transcript, with its menu open](../images/reply.png)
+![Chat here in a transcript tab: Claude asks to run a command, and the card offers Allow, Deny and Deny with note](../images/chat-here.png)
 
 For a Claude Code session, the message box at the bottom of the transcript starts on **Chat here**: you talk to the session in its transcript tab, which stays open. Claude Code runs in the background (`claude -p --resume`, no terminal), your message shows at once, and the reply streams in below the transcript until the session log records it. Further messages go to the same Claude Code process.
 
