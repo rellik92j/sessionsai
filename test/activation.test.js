@@ -2274,6 +2274,116 @@ setInterval(() => {}, 1000);
   }
 });
 
+test('Plan usage: old figures are checked by themselves while a Claude Code transcript is in view, quietly when no Claude Code is found', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-chat-'));
+  const projectsDir = path.join(root, 'claude');
+  const repo = path.join(root, 'repo');
+  const IDS = ['6f6f6f6f-1111-4222-8333-944455556666', '6f6f6f6f-2222-4222-8333-944455556666', '6f6f6f6f-3333-4222-8333-944455556666'];
+  // A stand-in for claude.exe that only answers get_usage (the check), with made-up figures.
+  const standIn = path.join(root, 'stand-in.js');
+  fs.writeFileSync(
+    standIn,
+    `let buf = '';
+const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+const reset = new Date(Date.now() + 3 * 3600_000).toISOString();
+process.stdin.on('data', (d) => {
+  buf += d;
+  let i;
+  while ((i = buf.indexOf('\\n')) >= 0) {
+    const msg = JSON.parse(buf.slice(0, i));
+    buf = buf.slice(i + 1);
+    if (msg.type === 'control_request' && msg.request.subtype === 'get_usage') {
+      out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { rate_limits_available: true, rate_limits: { five_hour: { utilization: 31, resets_at: reset } }, behaviors: null } } });
+    }
+  }
+});
+process.stdin.on('end', () => setTimeout(() => process.exit(0), 50));
+setInterval(() => {}, 1000);
+`,
+  );
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const spawned = [];
+  const calls = [];
+  cp.spawn = (exe, args, opts) => {
+    if (exe !== process.execPath || !args.includes('--input-format')) {
+      return realSpawn(exe, args, opts);
+    }
+    const child = realSpawn(process.execPath, [standIn], opts);
+    spawned.push(child);
+    calls.push({ args });
+    return child;
+  };
+  const alive = (child) => child.exitCode === null && child.signalCode === null;
+  try {
+    fs.mkdirSync(repo);
+    for (const id of IDS) {
+      writeSession(path.join(projectsDir, 'C--repo'), id, [
+        { type: 'user', message: { content: `Start the auto check test ${id.slice(9, 13)}` }, cwd: repo, uuid: `a-${id}-1`, timestamp: new Date().toISOString() },
+        { type: 'assistant', message: { id: `m-${id}`, model: 'claude-opus-5-5', content: [{ type: 'text', text: 'Ready.' }], usage: { input_tokens: 10, output_tokens: 5 } }, uuid: `a-${id}-2`, timestamp: new Date().toISOString() },
+      ]);
+    }
+    // Figures stored 20 minutes ago, older than the threshold (15 minutes).
+    const old = { at: Date.now() - 20 * 60_000, windows: [{ id: 'five_hour', usedPct: 6, resetsAt: Date.now() + 3600_000 }] };
+    const makeState = (claudeCommand) => ({
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none'), claudeCommand, reuseTranscriptTab: false },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+      memento: { usageLimits: old },
+    });
+    const bundle = path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js');
+
+    // No Claude Code found: nothing starts, and the page gets no error, each time a tab is drawn.
+    const missing = makeState(path.join(root, 'no-such-claude.exe'));
+    missing.onPanel = (p) => (p.visible = true);
+    await activateWithSidebar(missing);
+    await missing.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${IDS[0]}` });
+    await missing.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${IDS[1]}` });
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(spawned.length, 0, 'no process without Claude Code');
+    assert.deepEqual(missing.panelPosts.filter((m) => m.type === 'limitsCheck'), [], 'nothing on the Plan usage line');
+    await require(bundle).deactivate();
+    assert.deepEqual(missing.errors, []);
+
+    // A hidden tab checks nothing.
+    const state = makeState(process.execPath);
+    state.onPanel = (p) => (p.visible = false);
+    await activateWithSidebar(state);
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${IDS[0]}` });
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(spawned.length, 0, 'a hidden tab started a check');
+
+    // A tab in view does: one check, with no session, settings or MCP, as Check now.
+    state.onPanel = (p) => (p.visible = true);
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${IDS[1]}` });
+    assert.equal(spawned.length, 1, 'one check process');
+    assert.ok(!calls[0].args.some((a) => a.startsWith('--resume')), `no session: ${calls[0].args.join(' ')}`);
+    for (const flag of ['--no-session-persistence', '--strict-mcp-config', '--setting-sources']) assert.ok(calls[0].args.includes(flag), flag);
+    // The page started as checking, and a click meanwhile starts no second process.
+    assert.match(state.panels[1].webview.html, /id="limits"[^>]*data-checking="1"/);
+    await state.panels[1].onMessage({ command: 'checkLimits' });
+    assert.equal(spawned.length, 1, 'a click during the check started another');
+    await waitFor(() => state.panelPosts.some((m) => m.type === 'limitsCheck' && m.checking === false), 'the check to end');
+    assert.deepEqual(state.memento.usageLimits.windows.map((w) => w.usedPct), [31]);
+    assert.ok(Date.now() - state.memento.usageLimits.at < 10_000, 'stored as just read');
+    // Fresh now: another tab in view checks nothing.
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${IDS[2]}` });
+    assert.equal(spawned.length, 1, 'fresh figures were checked again');
+    await waitFor(() => !alive(spawned[0]), 'the check process to exit once it answered');
+    await require(bundle).deactivate();
+    assert.deepEqual(state.errors, []);
+  } finally {
+    cp.spawn = realSpawn;
+    await stopStandInsAndRemove(root, spawned);
+  }
+});
+
 test('Chat here: Resume, Send to the CLI and Open in Claude Code ask to end the chat, which holds the session until its process exits', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-chat-'));
   const projectsDir = path.join(root, 'claude');

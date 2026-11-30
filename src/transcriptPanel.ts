@@ -53,7 +53,7 @@ import { parseTranscriptAndTasks } from './transcripts';
 import { diffBlocks, logSignature } from './transcriptUpdate';
 import { canResumeIn, ContinueTarget, isClaude, NO_FOLDER, sessionKey, SessionSource, SourceInfo, SOURCES, sourceOf } from './sources';
 import { UsageSummary } from './usage';
-import { shortReason, UsageChecker } from './usageCheck';
+import { autoCheckDue, shortReason, USAGE_AUTO_LOOK_MS, UsageChecker } from './usageCheck';
 import { LimitsView, limitsView, mergeLimits, normalizeLimits, UsageLimits } from './usageLimits';
 
 type ToolPart = Extract<TranscriptPart, { kind: 'tool_use' }>;
@@ -398,8 +398,12 @@ export class TranscriptPanels {
   private zoomSaved = this.zoom;
   /** The plan's usage limits as last read by any chat in this window. */
   private usageLimits?: UsageLimits;
-  /** "Check now" on the Plan usage line: one short CLI process at a time, started only by a click. */
+  /** "Check now" on the Plan usage line: one short CLI process at a time, started by a click or by autoCheckLimits. */
   private readonly usageChecker = new UsageChecker({ launch: usageCheckLaunch, spawn: spawnChat, log: (line) => logChat(line) });
+  /** When a usage check was last started, by a click or by itself (or skipped for want of Claude Code). */
+  private usageTriedAt?: number;
+  /** Looks every USAGE_AUTO_LOOK_MS whether the figures have got old enough to check by themselves. */
+  private readonly usageLookTimer = setInterval(() => this.autoCheckLimits(), USAGE_AUTO_LOOK_MS);
   /** Keeps sessions' prompt caches warm (docs/dev/keep-alive.md section 9), started from a transcript's cache tile. */
   private readonly keepWarm: KeepWarm;
   /** Sessions keep-warm was started for in this window, by id: their logs are watched for the next turn's report. */
@@ -427,6 +431,8 @@ export class TranscriptPanels {
     private readonly hooks: ChatHooks = {},
   ) {
     this.keepWarm = this.makeKeepWarm();
+    // The look holds nothing open by itself: dispose() stops it with the window.
+    this.usageLookTimer.unref?.();
     // The model re-reads changed logs (debounced) and then fires; each open tab whose log changed follows along.
     model.onDidChange(() => {
       for (const tab of this.tabs()) {
@@ -782,18 +788,43 @@ export class TranscriptPanels {
    * that it is checking, then the new figures or why there are none; the old figures stay. A click while a check is
    * running is ignored.
    */
-  private async checkLimits(): Promise<void> {
+  private async checkLimits(auto = false): Promise<void> {
     const check = this.usageChecker.check();
     if (!check) {
       return;
     }
+    this.usageTriedAt = Date.now();
     this.postLimits({ type: 'limitsCheck', checking: true });
     const r = await check;
     if (r.ok) {
       this.gotLimits(r.limits);
     }
-    // A long reason (a stderr line, a path) is cut to fit the line; the output channel has the whole of it.
-    this.postLimits({ type: 'limitsCheck', checking: false, error: r.ok ? undefined : shortReason(r.error) });
+    // A long reason (a stderr line, a path) is cut to fit the line; the output channel has the whole of it. A check
+    // that started by itself fails quietly: the reason is only in the output channel.
+    this.postLimits({ type: 'limitsCheck', checking: false, error: r.ok || auto ? undefined : shortReason(r.error) });
+  }
+
+  /**
+   * The same check as Check now, started by itself: while a Claude Code session's transcript is in view and the
+   * newest figures are older than USAGE_AUTO_CHECK_MS (autoCheckDue). One at a time, never sooner than that after the
+   * last check, and none when no Claude Code is found (said in the output channel only).
+   */
+  private autoCheckLimits(): void {
+    if (this.usageChecker.busy || !this.tabs().some((t) => !t.disposed && !t.run && isClaude(t.session) && t.panel.visible)) {
+      return;
+    }
+    const now = Date.now();
+    if (!autoCheckDue(now, this.currentLimits()?.at, this.usageTriedAt)) {
+      return;
+    }
+    const where = usageCheckLaunch();
+    if ('error' in where) {
+      this.usageTriedAt = now;
+      logChat(`Usage check by itself skipped: ${where.error}`);
+      return;
+    }
+    logChat('Usage check by itself: the figures are old and a transcript is in view.');
+    void this.checkLimits(true);
   }
 
   /** Sends the page the notice, when it has changed since the page last got it. */
@@ -1669,6 +1700,7 @@ export class TranscriptPanels {
       clearTimeout(this.zoomTimer);
       void this.writeZoom();
     }
+    clearInterval(this.usageLookTimer);
     this.usageChecker.dispose();
     // Keep-warm stops with the window: a running ping is stopped, and the notes other windows read are written (and
     // waited for here, so they land before the host goes). The writes and the ping's exit share one limit, so a write
@@ -1793,6 +1825,10 @@ export class TranscriptPanels {
     const webview = panel.webview;
     const name = run ? subagentName(run) : '';
     panel.title = run ? `${name}: ${run.description ?? session.title}` : session.title;
+    if (!run && isClaude(session)) {
+      // Opening a transcript while the figures are old checks at once (not a minute later), so the page starts as checking.
+      this.autoCheckLimits();
+    }
     const options: HtmlOptions = {
       subagent: run ? { name, agentId: run.agentId ?? '', agentType: run.agentType, description: run.description } : undefined,
       showThinking,

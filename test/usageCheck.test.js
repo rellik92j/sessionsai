@@ -6,7 +6,7 @@ const { EventEmitter } = require('events');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { UsageChecker, USAGE_CHECK_ARGS, shortReason } = require('../out/usageCheck');
+const { UsageChecker, USAGE_CHECK_ARGS, USAGE_AUTO_CHECK_MS, autoCheckDue, shortReason } = require('../out/usageCheck');
 
 /** Every check folder these tests make goes under this one, removed at the end. */
 const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-check-test-'));
@@ -266,4 +266,33 @@ test('a long failure reason is cut to one short line for the Plan usage line', (
   assert.ok(cut.endsWith('…'));
   assert.ok(long.startsWith(cut.slice(0, -1)));
   assert.equal(shortReason('one\n  two\r\nthree'), 'one two three');
+});
+
+test('the check by itself is due once the figures are older than the threshold, and not again sooner than that', () => {
+  assert.equal(USAGE_AUTO_CHECK_MS, 15 * 60_000);
+  const MIN = 60_000;
+  const T = Date.parse('2026-11-29T10:00:00Z');
+  // A fake clock: the figures were read at T; nothing has been tried since.
+  let now = T;
+  let tried;
+  const due = () => autoCheckDue(now, T, tried);
+  now = T + 14 * MIN;
+  assert.equal(due(), false, 'not yet old');
+  now = T + 15 * MIN;
+  assert.equal(due(), true, 'old at the threshold itself');
+  // A check starts and fails (no new figures): not tried again for another threshold.
+  tried = now;
+  now += 14 * MIN;
+  assert.equal(due(), false, 'a failed check is not retried sooner');
+  now += MIN;
+  assert.equal(due(), true, 'tried again a threshold later');
+  // Check now a minute ago resets the clock, even with old figures.
+  tried = now - MIN;
+  assert.equal(due(), false);
+  // New figures from any source (a chat turn, another window): not due until they are old in turn.
+  assert.equal(autoCheckDue(now, now - MIN, undefined), false);
+  // No figures read yet: never due by itself.
+  assert.equal(autoCheckDue(now, undefined, undefined), false);
+  // A shorter threshold is honoured.
+  assert.equal(autoCheckDue(T + 2 * MIN, T, undefined, MIN), true);
 });

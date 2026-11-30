@@ -259,6 +259,7 @@ body.hero-hidden .topbar { box-shadow: none; background: var(--vscode-editor-bac
 .limit.ok { --limit: var(--green); }
 .limit.mid { --limit: var(--vscode-charts-yellow, #cca700); }
 .limit.high { --limit: var(--vscode-charts-red, #f14c4c); }
+.limit.reset { --limit: var(--vscode-descriptionForeground); }
 .limit .meter span { background: var(--limit); }
 .limit-pct { font-weight: 600; color: var(--limit); }
 .limits-age { font-size: 11.5px; }

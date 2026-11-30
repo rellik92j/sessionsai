@@ -563,8 +563,8 @@ under a second, no session log was written, and closing stdin then let the proce
 The session log has none of this: no record in it carries `rate_limit_info`, `utilization` or a reset time, and
 nothing under `~/.claude` was found that keeps the figures. So a transcript with no chat running can only show the
 last figure the extension saw, with its age, or start a short-lived `claude -p --input-format stream-json` process just
-to send `get_usage` (see above). The extension does the first on its own, and the second only when the user clicks
-**Check now** (below).
+to send `get_usage` (see above). The extension does the first on its own, and the second when the user clicks
+**Check now**, or by itself when the last figure is old and a transcript is in view (both below).
 
 ### What the transcript view already shows of the status line
 
@@ -586,15 +586,22 @@ to send `get_usage` (see above). The extension does the first on its own, and th
    each turn confirms the figures even when no event came. A failed or `rate_limits_available: false` reply is ignored.
 3. Keeps the newest figures for the whole window and across restarts, with the time they were read, and shows them in
    every Claude Code transcript: the 5-hour and weekly used % with a bar, coloured green under 50%, yellow under 80%
-   and red from 80% up, and when each resets. A window whose reset time has passed is hidden, since its figure no
-   longer holds. Figures not read in the last minute say how old they are.
+   and red from 80% up, and when each resets. A window whose reset time has passed shows as reset (`5h reset` in the
+   top bar), never its old figure, which no longer holds; that holds after a reload too, with no new figures
+   (`limitsView` marks it `reset`, and the page marks one whose reset passes while it is open). Figures not read in
+   the last minute say how old they are.
 4. Reads only the windows it knows (`five_hour`, `seven_day`, and `seven_day_<model>`), so the code-named keys are
    skipped, and treats a value that is not a number as missing.
 
 ### Check now: `get_usage` with no chat running (SA-89)
 
 The Plan usage line has a **Check now** button, and when no figures have been read it is the whole line ("Plan usage
-Check now"). Nothing checks by itself: not opening a transcript, not a timer. A click (`src/usageCheck.ts`):
+Check now"). The same check also runs by itself (SA-128) when all of these hold: a Claude Code session's transcript
+is open and visible, figures have been read (none read yet is never checked by itself), the newest figures from any
+source are older than `USAGE_AUTO_CHECK_MS` (15 minutes), and no check, by itself or Check now, started in that time.
+The window looks every `USAGE_AUTO_LOOK_MS` (a minute) and each time a transcript is drawn. Only one check runs at a
+time (`UsageChecker.busy`). With no Claude Code found it starts nothing and says so in the output channel only; a
+check by itself that fails puts no reason on the line either. A click (`src/usageCheck.ts`):
 
 1. Makes a new empty folder for this check, `fs.mkdtempSync(<os.tmpdir()>/sessionsai-usage-)`, and starts one process
    in it, with no `--resume`. It never starts in `os.tmpdir()` itself: on Linux that is `/tmp`, which every user can

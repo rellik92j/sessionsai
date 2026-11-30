@@ -1,6 +1,7 @@
 // "Check now" on the Plan usage line: one short `claude -p` process in stream-json mode, with no session, asked for
 // the plan's usage limits by a `get_usage` control request and then closed (docs/dev/claude-stream-json.md section
-// 11). Runs only when the user clicks. No VS Code imports here, so it can be unit-tested with plain Node.
+// 11). Runs when the user clicks, and by itself when the figures have got old while a transcript is in view
+// (autoCheckDue). No VS Code imports here, so it can be unit-tested with plain Node.
 
 import * as fs from 'fs';
 import * as os from 'os';
@@ -38,6 +39,27 @@ export const USAGE_CHECK_DIR_PREFIX = 'sessionsai-usage-';
 /** A failure reason longer than this is cut on the Plan usage line; the output channel keeps the whole of it. */
 export const USAGE_CHECK_REASON_MAX = 120;
 
+/**
+ * Figures read longer ago than this are checked again by themselves while a Claude Code session's transcript is in
+ * view. A check that fails, or finds no Claude Code, is not tried again by itself for this long either.
+ */
+export const USAGE_AUTO_CHECK_MS = 15 * 60_000;
+
+/** How often the window looks whether the figures have got that old (and once more each time a transcript is drawn). */
+export const USAGE_AUTO_LOOK_MS = 60_000;
+
+/**
+ * Whether to check by itself at `now`: there are figures, read at `readAt` at least `afterMs` ago, and no check (by
+ * itself or Check now) was started at `lastTry` within `afterMs`. No figures at all is not due: before the first
+ * check, nothing has been asked for, so nothing is started on its own.
+ */
+export function autoCheckDue(now: number, readAt: number | undefined, lastTry: number | undefined, afterMs = USAGE_AUTO_CHECK_MS): boolean {
+  if (readAt === undefined || now - readAt < afterMs) {
+    return false;
+  }
+  return lastTry === undefined || now - lastTry >= afterMs;
+}
+
 /** The reason as the Plan usage line shows it: on one line and at most `max` characters. */
 export function shortReason(text: string, max = USAGE_CHECK_REASON_MAX): string {
   const one = text.replace(/\s+/g, ' ').trim();
@@ -67,7 +89,7 @@ function obj(v: unknown): Record<string, unknown> | undefined {
 }
 
 /**
- * Runs one check at a time. check() while one is running is ignored (it returns undefined), so a second click starts
+ * Runs one check at a time, Check now's or one started by itself. check() while one is running is ignored (it returns undefined), so a second click starts
  * no second process. dispose() (the window is closing) kills a running check's process.
  */
 export class UsageChecker {

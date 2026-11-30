@@ -1048,7 +1048,8 @@
     return `resets ${d.toLocaleDateString([], { month: 'short', day: 'numeric' })}`;
   }
 
-  // "Check now": a click asks the extension to start one short check (doc section 11); nothing checks by itself. While
+  // "Check now": a click asks the extension to start one short check (doc section 11). The extension also starts one
+  // by itself when the figures are old, and says so with the same limitsCheck messages. While
   // it runs the button says so and takes no clicks. A failure shows its reason for a while, and the figures stay.
   let checking = limitsBox?.dataset.checking === '1';
   let checkError = '';
@@ -1074,10 +1075,10 @@
     if (!limitsBox) return;
     const strip = document.getElementById('strip-limits');
     const now = Date.now();
-    // A window whose reset has passed no longer holds the figure it had.
-    const windows = (Array.isArray(limits?.windows) ? limits.windows : []).filter(
-      (w) => typeof w?.usedPct === 'number' && !(typeof w.resetsAt === 'number' && w.resetsAt <= now),
-    );
+    const windows = (Array.isArray(limits?.windows) ? limits.windows : []).filter((w) => typeof w?.usedPct === 'number');
+    // A window whose reset has passed no longer holds the figure it had: it shows as reset, not as that figure. The
+    // extension marks one that had passed when it sent them; one that passes while the page is open is caught here.
+    const isReset = (w) => w.reset === true || (typeof w.resetsAt === 'number' && w.resetsAt <= now);
     // With no figures, the line is just the way to get some.
     limitsBox.hidden = false;
     limitsBox.classList.toggle('empty', !windows.length);
@@ -1092,6 +1093,14 @@
     limitsBox.classList.toggle('stale', age >= LIMITS_STALE_MS);
     const pct = (w) => Math.round(w.usedPct);
     const rows = windows.map((w) => {
+      if (isReset(w)) {
+        const title = `${w.label} limit: reset${typeof w.resetsAt === 'number' ? ` at ${new Date(w.resetsAt).toLocaleString()}` : ''}. The figure read before that no longer holds.`;
+        return `<span class="limit reset" data-window="${escText(w.id)}" title="${escText(title)}">
+        <span class="limit-label">${escText(w.label)}</span>
+        <span class="meter"><span data-fill="0"></span></span>
+        <span class="limit-pct">reset</span>
+      </span>`;
+      }
       const reset = typeof w.resetsAt === 'number' ? resetText(w.resetsAt) : '';
       const title = `${w.label} limit: ${pct(w)}% used${typeof w.resetsAt === 'number' ? `, resets ${new Date(w.resetsAt).toLocaleString()}` : ''}${w.status === 'rejected' ? '. Limit reached.' : ''}`;
       return `<span class="limit ${limitLevel(w.usedPct)}" data-window="${escText(w.id)}" title="${escText(title)}">
@@ -1105,9 +1114,10 @@
     applyFills(limitsBox);
     if (strip) {
       const first = windows[0];
-      strip.className = `strip-limits ${limitLevel(first.usedPct)}${limitsBox.classList.contains('stale') ? ' stale' : ''}`;
-      strip.title = `${first.label} limit: ${pct(first)}% used${fresh ? '' : `, read ${duration(age)} ago`}`;
-      strip.innerHTML = `<i class="codicon codicon-dashboard"></i>${escText(STRIP_LABELS[first.id] ?? first.label)} ${pct(first)}%`;
+      const reset = isReset(first);
+      strip.className = `strip-limits ${reset ? 'reset' : limitLevel(first.usedPct)}${limitsBox.classList.contains('stale') ? ' stale' : ''}`;
+      strip.title = reset ? `${first.label} limit: reset` : `${first.label} limit: ${pct(first)}% used${fresh ? '' : `, read ${duration(age)} ago`}`;
+      strip.innerHTML = `<i class="codicon codicon-dashboard"></i>${escText(STRIP_LABELS[first.id] ?? first.label)} ${reset ? 'reset' : `${pct(first)}%`}`;
     }
   }
   renderLimits();
