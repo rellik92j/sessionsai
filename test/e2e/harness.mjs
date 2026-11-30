@@ -536,7 +536,7 @@ export function transcript(ctx) {
   return frameWith(ctx.page, `body[data-session*="${ctx.id}"] #composer`, `the transcript of ${ctx.title}`);
 }
 
-/** Picks "Chat here" in the message box's ⌄ menu, unless it is the target already. */
+/** Picks "Chat here" in the message box's ⌃ menu, unless it is the target already. */
 export async function chatHere(frame) {
   if (await frame.$eval('#chat-bar', (el) => !el.hidden)) return;
   await frame.click('#composer-more');

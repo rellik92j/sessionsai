@@ -2167,7 +2167,7 @@ const SCENARIOS = [
       // Nothing to act on yet: no top-bar actions, Chat here the only target, no Remote Control; the tab says what the
       // first message does, and its title says it is new.
       assert(!(await frame.$('[data-cmd="resume"]')) && !(await frame.$('[data-cmd="copyId"]')), 'the new tab offers session actions');
-      assert(await frame.$eval('#composer-more', (b) => b.hidden), 'the ⌄ menu is offered with nothing else to pick');
+      assert(await frame.$eval('#composer-more', (b) => b.hidden), 'the ⌃ menu is offered with nothing else to pick');
       assert(!(await frame.$('#chat-remote')), 'Remote Control is offered before the session exists');
       assert(await frame.$eval('#chat-bar', (el) => !el.hidden), 'the chat bar is not showing');
       assert(/Your first message starts a new Claude Code session/.test(await frame.$eval('#composer-status', (el) => el.textContent || '')), 'the line under the box does not say the first message starts the session');

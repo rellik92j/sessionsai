@@ -230,7 +230,7 @@ async function setSetting(ctx, key, value) {
   await sleep(1_500);
 }
 
-/** Types `text` in the message box and picks a route in its ⌄ menu: a target, and optionally "same" or "handoff". */
+/** Types `text` in the message box and picks a route in its ⌃ menu: a target, and optionally "same" or "handoff". */
 async function routeTo(frame, text, target, mode) {
   await frame.fill('#composer-input', text);
   await menuItem(frame, `[data-target="${target}"]`);
@@ -238,7 +238,7 @@ async function routeTo(frame, text, target, mode) {
 }
 
 /**
- * Clicks an item of the message box's ⌄ menu, opening the menu first when it is closed. Choosing a target or a mode
+ * Clicks an item of the message box's ⌃ menu, opening the menu first when it is closed. Choosing a target or a mode
  * redraws the menu, and the page then closes it (the clicked button is no longer in it), so each item needs this.
  */
 async function menuItem(frame, selector) {
