@@ -33,6 +33,7 @@
 // An interrupt control request stops either script where it is, as Claude Code does.
 // A session whose log has "no auto mode" in it (its synthetic first prompt) refuses --permission-mode auto: it runs
 // in default and its init reports default.
+// Every init lists the same slash commands and skills (SLASH_COMMANDS), for the message box's `/` menu.
 
 import { appendFileSync, readdirSync, readFileSync, existsSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
@@ -44,6 +45,12 @@ const LINE_MS = 450;
 const LINGER_MS = 2500;
 const MODEL = 'claude-stand-in';
 const VERSION = '2.1.332';
+// What every init lists after a `/` (docs/dev/claude-stream-json.md section 18): synthetic names, real shape.
+// `e2e-skill-notes` comes ahead of `e2e-skill`, as a folder's own skills come ahead of the built-ins, so the menu has
+// to put a name typed out in full first for one Enter to send it.
+const SLASH_COMMANDS = ['e2e-skill-notes', 'e2e-skill', 'e2e-command', 'compact', 'context', 'clear', 'color'];
+const SKILLS = ['e2e-skill-notes', 'e2e-skill'];
+const TERMINAL_COMMANDS = ['color'];
 
 const args = process.argv.slice(2);
 // Started with no --resume (and no --no-session-persistence, which is Check now below), it is a new session's first
@@ -646,7 +653,19 @@ async function runTurn(text, blocks) {
     lingering = true;
   }
   ensureLog();
-  out({ type: 'system', subtype: 'init', session_id: sessionId, model, permissionMode, tools: ['Bash', 'Edit', 'Read', 'Write'], claude_code_version: VERSION, cwd });
+  out({
+    type: 'system',
+    subtype: 'init',
+    session_id: sessionId,
+    model,
+    permissionMode,
+    tools: ['Bash', 'Edit', 'Read', 'Write'],
+    slash_commands: SLASH_COMMANDS,
+    terminal_slash_commands: TERMINAL_COMMANDS,
+    skills: SKILLS,
+    claude_code_version: VERSION,
+    cwd,
+  });
   const uuid = logRecord({ type: 'user', message: { role: 'user', content }, promptId: randomUUID(), permissionMode, origin: { kind: 'human' } });
   await sleep(150);
   out({ type: 'user', message: { role: 'user', content }, session_id: sessionId, parent_tool_use_id: null, uuid, timestamp: now(), isReplay: true });

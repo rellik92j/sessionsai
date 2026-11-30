@@ -1132,6 +1132,29 @@ body.has-composer .fab { bottom: calc(var(--composer-h, 110px) + 12px); }
 .composer-menu button .codicon { width: 14px; }
 .composer-menu button[aria-checked='true'] .codicon-check { color: var(--vscode-focusBorder); }
 
+/* The / menu: what can follow a `/` typed at the start of the box (Chat here). The box keeps the keyboard. */
+.slash-menu { left: 0; right: 0; min-width: 0; max-height: min(18em, 50vh); overflow-y: auto; }
+.slash-item {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 4px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.slash-item:hover { background: var(--vscode-list-hoverBackground, var(--subtle-2)); }
+.slash-item.active {
+  background: var(--vscode-menu-selectionBackground, var(--vscode-list-activeSelectionBackground, var(--subtle-2)));
+  color: var(--vscode-menu-selectionForeground, inherit);
+}
+.slash-name { font-family: var(--vscode-editor-font-family, monospace); flex: none; }
+.slash-note { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--muted); font-size: 11.5px; }
+.slash-item.active .slash-note { color: inherit; opacity: 0.85; }
+.slash-kind { margin-left: auto; flex: none; font-size: 11px; color: var(--muted); }
+.slash-item.active .slash-kind { color: inherit; opacity: 0.85; }
+.slash-item.terminal .slash-name { opacity: 0.75; }
+
 /* ---------- Chat here ---------- */
 
 /* What the chat has sent and streamed, below the logged conversation until the log records it. */

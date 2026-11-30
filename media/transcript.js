@@ -852,11 +852,154 @@
       if (!menu.hidden && !e.target.closest('#composer-menu, #composer-more')) setMenu(false);
     });
 
+    // ---------- the / menu (Chat here) ----------
+
+    // A `/` at the start of an otherwise empty box opens a list of what can follow it: Chat here's own commands and the
+    // slash commands and skills Claude Code last listed in this folder (slashCommands.ts). Typing filters it; the arrow
+    // keys move, Enter or Tab puts the command in the box (nothing is sent), and Escape closes it. A command typed out
+    // in full still goes with one Enter, as before the list. The box keeps the keyboard throughout, and the list is its
+    // listbox (aria-activedescendant).
+    const slashBox = document.getElementById('slash-menu');
+    let slashCommands = (chat && chat.commands) || [];
+    let slashRows = [];
+    let slashActive = 0;
+    let slashQuery = null;
+    /** Escape closed it: it stays closed until the box no longer holds a lone `/word`. */
+    let slashDismissed = false;
+    const SLASH_KIND = { chat: 'Chat here', skill: 'skill', command: 'command' };
+
+    /** The word after the `/`, lower case, while the box holds only `/word` and the cursor is at its end; else null. */
+    function slashTyped() {
+      if (!slashBox || target !== 'here' || !slashCommands.length) return null;
+      const v = input.value;
+      const m = /^\/([^\s/]*)$/.exec(v);
+      return m && input.selectionStart === v.length && input.selectionEnd === v.length ? m[1].toLowerCase() : null;
+    }
+
+    /**
+     * The name typed out in full first, then names that start with the word, then names that contain it, each in the
+     * order given. The full name leads so that Enter sends it even when a longer name with the same start is listed
+     * ahead of it (a project skill `context-loader` before the built-in `context`).
+     */
+    function slashMatches(q) {
+      const exact = [];
+      const starts = [];
+      const within = [];
+      for (const c of slashCommands) {
+        const n = c.name.toLowerCase();
+        if (n === q) exact.push(c);
+        else if (n.startsWith(q)) starts.push(c);
+        else if (n.includes(q)) within.push(c);
+      }
+      return [...exact, ...starts, ...within];
+    }
+
+    function closeSlash() {
+      if (!slashBox || slashBox.hidden) return;
+      slashBox.hidden = true;
+      slashBox.innerHTML = '';
+      slashRows = [];
+      input.setAttribute('aria-expanded', 'false');
+      input.removeAttribute('aria-activedescendant');
+    }
+
+    function renderSlash() {
+      const q = slashTyped();
+      if (q === null) slashDismissed = false;
+      if (q === null || slashDismissed || document.activeElement !== input) {
+        slashQuery = null;
+        closeSlash();
+        return;
+      }
+      if (q !== slashQuery) slashActive = 0;
+      slashQuery = q;
+      slashRows = slashMatches(q);
+      if (!slashRows.length) {
+        closeSlash();
+        return;
+      }
+      slashActive = Math.min(slashActive, slashRows.length - 1);
+      slashBox.innerHTML = slashRows
+        .map((c, i) => {
+          const kind = c.terminal ? 'terminal' : SLASH_KIND[c.kind] || '';
+          return (
+            `<div role="option" id="slash-opt-${i}" class="slash-item${i === slashActive ? ' active' : ''}${c.terminal ? ' terminal' : ''}" aria-selected="${i === slashActive}" data-slash="${i}"${c.note ? ` title="${esc(c.note)}"` : ''}>` +
+            `<span class="slash-name">/${esc(c.name)}</span>${c.note ? `<span class="slash-note">${esc(c.note)}</span>` : ''}${kind ? `<span class="slash-kind">${esc(kind)}</span>` : ''}</div>`
+          );
+        })
+        .join('');
+      slashBox.hidden = false;
+      input.setAttribute('aria-expanded', 'true');
+      input.setAttribute('aria-activedescendant', `slash-opt-${slashActive}`);
+      // The list's own scroll only: scrollIntoView would scroll the boxes around the webview too (docs/dev/e2e.md).
+      const row = slashBox.children[slashActive];
+      if (row) {
+        if (row.offsetTop < slashBox.scrollTop) slashBox.scrollTop = row.offsetTop;
+        else if (row.offsetTop + row.offsetHeight > slashBox.scrollTop + slashBox.clientHeight) slashBox.scrollTop = row.offsetTop + row.offsetHeight - slashBox.clientHeight;
+      }
+    }
+
+    /** Puts `/name ` in the box, ready for its arguments; nothing is sent. */
+    function pickSlash(i) {
+      const c = slashRows[i];
+      if (!c) return;
+      input.value = `/${c.name} `;
+      input.focus();
+      input.setSelectionRange(input.value.length, input.value.length);
+      closeSlash();
+      saveDraft();
+      grow();
+    }
+
+    /** A key in the box while the list is open: true when the list took it. */
+    function slashKey(e) {
+      if (!slashBox || slashBox.hidden || e.isComposing || e.altKey || e.ctrlKey || e.metaKey) return false;
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        slashActive = (slashActive + (e.key === 'ArrowDown' ? 1 : -1) + slashRows.length) % slashRows.length;
+        renderSlash();
+      } else if (e.key === 'Enter' && !e.shiftKey && slashRows[slashActive]?.name.toLowerCase() === slashQuery) {
+        // The command is typed out in full and picked: Enter sends it, as it would with no list.
+        closeSlash();
+        return false;
+      } else if ((e.key === 'Enter' && !e.shiftKey) || (e.key === 'Tab' && !e.shiftKey)) {
+        pickSlash(slashActive);
+      } else if (e.key === 'Escape') {
+        slashDismissed = true;
+        closeSlash();
+        e.stopPropagation();
+      } else {
+        return false;
+      }
+      e.preventDefault();
+      return true;
+    }
+
+    if (slashBox) {
+      // The box keeps the keyboard: a press on a row picks it without blurring the box first.
+      slashBox.addEventListener('mousedown', (e) => e.preventDefault());
+      slashBox.addEventListener('click', (e) => {
+        const row = e.target.closest('[data-slash]');
+        if (row) pickSlash(Number(row.dataset.slash));
+      });
+      input.setAttribute('aria-autocomplete', 'list');
+      input.setAttribute('aria-controls', 'slash-menu');
+      input.setAttribute('aria-expanded', 'false');
+      input.addEventListener('focus', renderSlash);
+      input.addEventListener('blur', closeSlash);
+      // The cursor moved off the end of `/word` (a click, Home): the list goes.
+      input.addEventListener('keyup', (e) => {
+        if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') renderSlash();
+      });
+      input.addEventListener('mouseup', renderSlash);
+    }
+
     input.addEventListener('input', () => {
       grow();
       saveDraft();
+      renderSlash();
     });
     input.addEventListener('keydown', (e) => {
+      if (slashKey(e)) return;
       if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
         e.preventDefault();
         send(false);
@@ -888,6 +1031,10 @@
       } else if (e.data?.type === 'chatState') {
         chatStatus = e.data;
         renderChat();
+      } else if (e.data?.type === 'chatCommands' && Array.isArray(e.data.commands)) {
+        // Claude Code listed its commands anew (a turn's init): the open list follows.
+        slashCommands = e.data.commands;
+        renderSlash();
       } else if (e.data?.type === 'chatRestore' && (e.data.text || e.data.images)) {
         // Messages that never reached Claude (Stop, or Claude Code would not start) come back to the box, with their
         // images. A refused `/rc` (ifEmpty) comes back only if nothing has been typed since; the chat says why.

@@ -2463,6 +2463,109 @@ setInterval(() => {}, 1000);
   }
 });
 
+test("Chat here: the / menu offers Chat here's own commands, then what a turn's init listed, kept by folder for the next tab (SA-120)", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-chat-'));
+  const projectsDir = path.join(root, 'claude');
+  const repo = path.join(root, 'repo');
+  const ID = '7c7c7c7c-1111-4222-8333-944455556666';
+  const OTHER = '7c7c7c7c-2222-4222-8333-944455556666';
+  const log = path.join(projectsDir, 'C--repo', `${ID}.jsonl`);
+  // A stand-in whose every turn starts with an init listing the same commands and skills (doc section 18).
+  const standIn = path.join(root, 'stand-in.js');
+  fs.writeFileSync(
+    standIn,
+    `const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+let buf = '';
+process.stdin.on('data', (d) => {
+  buf += d;
+  let i;
+  while ((i = buf.indexOf('\\n')) >= 0) {
+    const msg = JSON.parse(buf.slice(0, i));
+    buf = buf.slice(i + 1);
+    if (msg.type !== 'user') continue;
+    out({ type: 'system', subtype: 'init', session_id: ${JSON.stringify(ID)}, model: 'claude-test', permissionMode: 'default', slash_commands: ['demo-skill', 'compact', 'clear', 'color'], skills: ['demo-skill'], terminal_slash_commands: ['color'] });
+    out({ type: 'result', subtype: 'success', is_error: false, result: 'ok', duration_ms: 5 });
+  }
+});
+process.stdin.on('end', () => setTimeout(() => process.exit(0), 50));
+setInterval(() => {}, 1000);
+`,
+  );
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const spawned = [];
+  cp.spawn = (exe, args, opts) => {
+    if (exe !== process.execPath || !args.includes('--input-format')) {
+      return realSpawn(exe, args, opts);
+    }
+    const child = realSpawn(process.execPath, [standIn], opts);
+    spawned.push(child);
+    return child;
+  };
+  const composer = (html) => JSON.parse(/data-composer="([^"]*)"/.exec(html)[1].replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&'));
+  try {
+    fs.mkdirSync(repo);
+    for (const id of [ID, OTHER]) {
+      writeSession(path.dirname(log), id, [
+        { type: 'user', message: { content: `Start the slash test ${id.slice(9, 13)}` }, cwd: repo, uuid: `s-${id}-1`, timestamp: new Date().toISOString() },
+        { type: 'assistant', message: { id: `m-${id}`, content: [{ type: 'text', text: 'Ready.' }] }, uuid: `s-${id}-2`, timestamp: new Date().toISOString() },
+      ]);
+      const old = new Date(Date.now() - 60_000);
+      fs.utimesSync(path.join(path.dirname(log), `${id}.jsonl`), old, old);
+    }
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none'), claudeCommand: process.execPath, reuseTranscriptTab: false },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+      memento: {},
+    };
+    await activateWithSidebar(state);
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ID}` });
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${OTHER}` });
+    const [panel, other] = state.panels;
+    // Before any chat: the list box is in the page, with Chat here's own commands only.
+    assert.match(panel.webview.html, /id="slash-menu" role="listbox"[^>]*hidden/);
+    assert.deepEqual(composer(panel.webview.html).chat.commands.map((c) => c.name), ['rc', 'remote-control', 'clear', 'reset', 'new']);
+    const posts = () => state.panelPosts.filter((m) => m.type === 'chatCommands');
+
+    await panel.onMessage({ command: 'chatSend', text: 'hello' });
+    await waitFor(() => posts().length >= 2, 'the list, in both tabs of the folder');
+    const menu = posts()[0].commands;
+    assert.deepEqual(menu.map((c) => c.name), ['rc', 'remote-control', 'clear', 'reset', 'new', 'demo-skill', 'compact', 'color']);
+    assert.equal(menu.find((c) => c.name === 'demo-skill').kind, 'skill');
+    assert.equal(menu.find((c) => c.name === 'color').terminal, true);
+    await waitFor(() => state.panelPosts.filter((m) => m.type === 'chatState').at(-1)?.busy === false, 'the turn to end');
+    // Another folder reported since (another window): this folder is no longer the newest stored.
+    const ours = Object.keys(state.memento.slashCommands)[0];
+    state.memento.slashCommands = { '/elsewhere': { commands: ['compact'], skills: [], terminal: [] }, ...state.memento.slashCommands };
+    // The next turn's init lists the same: nothing more is sent, but the folder is stored as the newest again.
+    await panel.onMessage({ command: 'chatSend', text: 'again' });
+    await waitFor(() => state.panelPosts.filter((m) => m.type === 'chatState').at(-1)?.busy === false && spawned.length === 1, 'the second turn');
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(posts().length, 2);
+    // Stored by folder, so a tab drawn later (here, or in the next window) starts with them.
+    const stored = state.memento.slashCommands;
+    assert.deepEqual(Object.keys(stored), [ours, '/elsewhere'], 'an unchanged list still moves its folder to newest');
+    assert.deepEqual(stored[ours].commands, ['demo-skill', 'compact', 'clear', 'color']);
+    other.dispose();
+    state.panels.length = 0;
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${OTHER}` });
+    assert.deepEqual(composer(state.panels[0].webview.html).chat.commands.map((c) => c.name), menu.map((c) => c.name));
+    await panel.dispose();
+    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
+    assert.deepEqual(state.errors, []);
+  } finally {
+    cp.spawn = realSpawn;
+    await stopStandInsAndRemove(root, spawned);
+  }
+});
+
 test('Plan usage: old figures are checked by themselves while a Claude Code transcript is in view, quietly when no Claude Code is found', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-chat-'));
   const projectsDir = path.join(root, 'claude');
