@@ -1179,6 +1179,64 @@ body.has-composer .fab { bottom: calc(var(--composer-h, 110px) + 12px); }
   background: var(--vscode-inputValidation-errorBackground, color-mix(in srgb, var(--red) 12%, transparent));
   border-color: var(--vscode-inputValidation-errorBorder, color-mix(in srgb, var(--red) 45%, transparent));
 }
+/* A hook's run: one small line in the reply. A block or a failure is marked, one that only said something is muted. */
+.chat-hook {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 4px 0;
+  padding: 3px 8px;
+  border-left: 2px solid var(--hairline);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--muted);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.chat-hook .codicon { flex: none; margin-top: 2px; font-size: 13px; }
+.chat-hook.blocked { color: var(--vscode-foreground); border-left-color: var(--red); background: color-mix(in srgb, var(--red) 8%, transparent); }
+.chat-hook.blocked .codicon { color: var(--red); }
+.chat-hook.failed { border-left-color: var(--vscode-charts-yellow, #cca700); }
+.chat-hook.failed .codicon { color: var(--vscode-charts-yellow, #cca700); }
+
+/* Claude's to-do list, with the message box at the bottom: a head line that folds it, and a list that scrolls when long. */
+.chat-todos {
+  margin: 0 4px 8px;
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  background: var(--vscode-editor-background);
+  font-size: 12.5px;
+}
+.chat-todos[hidden] { display: none; }
+.todos-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 5px 10px;
+  border: 0;
+  background: none;
+  color: var(--vscode-foreground);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.todos-head:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: -1px; border-radius: 8px; }
+.todos-title { font-weight: 600; flex: none; }
+.todos-progress { color: var(--muted); flex: none; }
+.todos-now { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+.todos-now::before { content: '·'; margin-right: 6px; }
+.todos-chevron { margin-left: auto; flex: none; transition: transform 0.12s; }
+.chat-todos.folded .todos-chevron { transform: rotate(-90deg); }
+.chat-todos.folded .todos-list { display: none; }
+.todos-list { list-style: none; margin: 0; padding: 0 10px 6px; max-height: 30vh; overflow-y: auto; }
+.todos-list .todo { display: flex; align-items: flex-start; gap: 6px; padding: 2px 0; }
+.todos-list .todo .codicon { flex: none; margin-top: 2px; font-size: 13px; }
+.todos-list .todo.done { color: var(--muted); text-decoration: line-through; text-decoration-color: var(--hairline); }
+.todos-list .todo.done .codicon { color: var(--green); }
+.todos-list .todo.active { font-weight: 600; }
+.todos-list .todo.active .codicon { color: var(--vscode-charts-blue, #3794ff); }
+.todos-list .todo.pending .codicon { color: var(--muted); }
 /* A permission request: what Claude wants to run, with Allow and Deny on the one waiting. */
 .chat-permission {
   margin: 8px 0;

@@ -220,6 +220,8 @@ export function chatArgs(sessionId: string | undefined, mode: PermissionMode, mo
     '--verbose',
     // Echoes each user line back with the uuid it got in the log, so the pending bubble can give way to the logged one.
     '--replay-user-messages',
+    // Hook runs come as system/hook_started and hook_response events, so a blocking hook can say why (doc section 17).
+    '--include-hook-events',
     '--permission-prompt-tool',
     'stdio',
     '--permission-mode',
@@ -700,11 +702,16 @@ export type LivePiece =
       index?: number;
       uuid?: string;
       status: 'running' | 'ok' | 'failed' | 'denied';
+      /** The start of its result's text, once it came: what a TaskCreate's id is read from (chatView's liveTodos). */
+      result?: string;
       streaming: boolean;
       expire?: boolean;
     }
-  /** Something the log does not record in this form: a declined request, a failed turn, a crash. */
-  | { kind: 'notice'; id: number; text: string; tone: 'error' | 'info'; expire?: boolean }
+  /**
+   * Something the log does not record in this form: a declined request, a failed turn, a crash. `hook`: a hook's run
+   * (doc section 17), drawn as a small hook notice rather than a plain one.
+   */
+  | { kind: 'notice'; id: number; text: string; tone: 'error' | 'info'; expire?: boolean; hook?: HookRun }
   /** A permission request waiting for (or answered by) the user: a card with Allow and Deny. */
   | PermissionPiece;
 
@@ -740,6 +747,74 @@ export interface PermissionPiece {
   /** The note the user denied it with (Deny with note), which Claude got with the deny. */
   note?: string;
   expire?: boolean;
+}
+
+/** How one hook's run ended, as the chat shows it (doc section 17). */
+export interface HookRun {
+  /** Claude Code's name for it: the hook event, with the matcher for a tool event (`PreToolUse:Bash`). */
+  name: string;
+  /**
+   * `blocked`: it stopped what it ran for (exit code 2, or a block or deny in the JSON it printed). `failed`: it went
+   * wrong without blocking (another exit code). `ran`: it ran and printed something.
+   */
+  outcome: 'blocked' | 'failed' | 'ran';
+  /** What it said: the reason in its JSON, else stderr for a block or failure and stdout otherwise. Clipped. */
+  detail?: string;
+  exitCode?: number;
+}
+
+/** The most of a hook's output a notice shows. */
+export const MAX_HOOK_DETAIL = 600;
+
+function jsonObject(text: string): Record<string, unknown> | undefined {
+  try {
+    return obj(JSON.parse(text));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * A `system`/`hook_response` event as the chat shows it, or undefined for one that ran fine and said nothing (most of
+ * them: a notice for every quiet Stop or prompt hook would bury the reply). `hook_started` is never shown: only how a
+ * run ended says anything.
+ */
+export function hookRun(ev: Record<string, unknown>): HookRun | undefined {
+  if (ev.type !== 'system' || ev.subtype !== 'hook_response') {
+    return undefined;
+  }
+  const name = str(ev.hook_name)?.trim() || str(ev.hook_event)?.trim() || 'A';
+  const exitCode = typeof ev.exit_code === 'number' ? ev.exit_code : undefined;
+  const stdout = (str(ev.stdout) ?? '').trim();
+  const stderr = (str(ev.stderr) ?? '').trim();
+  const output = (str(ev.output) ?? '').trim();
+  const clip = (s: string | undefined) => (!s ? undefined : s.length > MAX_HOOK_DETAIL ? `${s.slice(0, MAX_HOOK_DETAIL).trimEnd()}…` : s);
+  // A hook may answer in JSON on stdout with exit code 0: a block or a deny there stops things as exit code 2 does.
+  const json = stdout.startsWith('{') ? jsonObject(stdout) : undefined;
+  const specific = obj(json?.hookSpecificOutput);
+  const jsonBlocks = !!json && (json.decision === 'block' || json.continue === false || specific?.permissionDecision === 'deny');
+  if (exitCode === 2 || jsonBlocks) {
+    const reason = jsonBlocks ? (str(json?.reason) ?? str(json?.stopReason) ?? str(specific?.permissionDecisionReason) ?? str(json?.systemMessage))?.trim() : undefined;
+    return { name, outcome: 'blocked', detail: clip(reason || stderr || output), exitCode };
+  }
+  if (ev.outcome === 'error' || ev.outcome === 'cancelled' || (exitCode !== undefined && exitCode !== 0)) {
+    return { name, outcome: 'failed', detail: clip(stderr || output || stdout), exitCode };
+  }
+  const said = json ? str(json.systemMessage)?.trim() : stdout;
+  return said ? { name, outcome: 'ran', detail: clip(said), exitCode } : undefined;
+}
+
+/** A hook notice's words, which are also what a screen reader hears. */
+export function hookText(h: HookRun): string {
+  const who = `${h.name} hook`;
+  switch (h.outcome) {
+    case 'blocked':
+      return `${who} blocked this${h.detail ? `: ${h.detail}` : '.'}`;
+    case 'failed':
+      return `${who} failed${h.exitCode !== undefined ? ` (exit code ${h.exitCode})` : ''}${h.detail ? `: ${h.detail}` : '.'}`;
+    default:
+      return `${who}: ${h.detail ?? ''}`;
+  }
 }
 
 /** What a turn's `result` said. */
@@ -1047,7 +1122,10 @@ export class LiveChat {
           const state = str(ev.state);
           return state ? { changed: false, bridge: state } : none;
         }
-        // post_turn_summary, background_tasks_changed, status and the rest: nothing the chat shows.
+        if (ev.subtype === 'hook_response') {
+          return { changed: this.hook(ev) };
+        }
+        // hook_started, post_turn_summary, background_tasks_changed, status and the rest: nothing the chat shows.
         return none;
       }
       default:
@@ -1166,6 +1244,13 @@ export class LiveChat {
       return false;
     }
     const content = obj(ev.message)?.content;
+    // Calls a PreToolUse hook refused: declined, as a denied card's are, not failed (doc section 17).
+    const byHook = new Set(
+      (Array.isArray(ev.tool_result_meta) ? ev.tool_result_meta : [])
+        .map(obj)
+        .filter((m) => obj(m?.permission_decision)?.source === 'hook' && obj(m?.permission_decision)?.decision === 'reject')
+        .map((m) => str(m?.id)),
+    );
     let changed = false;
     for (const raw of Array.isArray(content) ? content : []) {
       const b = obj(raw);
@@ -1174,7 +1259,8 @@ export class LiveChat {
       }
       const tool = this.pieces.find((p) => p.kind === 'tool' && p.toolUseId === str(b.tool_use_id));
       if (tool && tool.kind === 'tool' && tool.status !== 'denied') {
-        tool.status = b.is_error === true ? (ownDenyMessage(resultText(b.content)) ? 'denied' : 'failed') : 'ok';
+        tool.status = b.is_error === true ? (ownDenyMessage(resultText(b.content)) || byHook.has(str(b.tool_use_id)) ? 'denied' : 'failed') : 'ok';
+        tool.result = resultText(b.content).slice(0, 200);
         changed = true;
       }
     }
@@ -1260,6 +1346,20 @@ export class LiveChat {
     return true;
   }
 
+  /**
+   * A hook's run, as a small notice where it happened in the reply. One that blocked or failed stays until the next
+   * message, as an error does, so the reason something stopped is still there once the turn is over; one that only said
+   * something goes with its turn (result).
+   */
+  private hook(ev: Record<string, unknown>): boolean {
+    const run = hookRun(ev);
+    if (!run) {
+      return false;
+    }
+    this.pieces.push({ kind: 'notice', id: this.nextId++, text: hookText(run), tone: run.outcome === 'ran' ? 'info' : 'error', hook: run });
+    return true;
+  }
+
   private result(ev: Record<string, unknown>): ApplyResult {
     const isError = ev.is_error === true;
     // An interrupted turn ends with an error result (`error_during_execution`, `terminal_reason: "aborted_streaming"`,
@@ -1282,7 +1382,7 @@ export class LiveChat {
         p.streaming = false;
       }
       // What never got a uuid goes at the next log read: the log has the turn by then. So do the turn's cards.
-      if (p.kind === 'permission' || (p.kind !== 'notice' && !p.uuid)) {
+      if (p.kind === 'permission' || (p.kind !== 'notice' && !p.uuid) || (p.kind === 'notice' && p.hook?.outcome === 'ran')) {
         p.expire = true;
       }
     }

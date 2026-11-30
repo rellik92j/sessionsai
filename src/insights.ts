@@ -94,12 +94,27 @@ function parseJsonArray(text: string | undefined): any[] | undefined {
 /**
  * Keeps the todo list current through the tools that write one: Claude Code's TodoWrite (the whole list each time) and
  * TaskCreate/TaskUpdate (one task at a time), Copilot CLI's update_todo (a markdown checklist) and VS Code Chat's
- * todo list tool.
+ * todo list tool. Chat here carries one on from the log through the calls still streaming in (chatView's liveTodos).
  */
-class TodoTracker {
+export class TodoTracker {
   private list: Todo[] = [];
   private readonly tasks = new Map<string, Todo>();
   private nextTask = 1;
+
+  /** A copy to carry on from, leaving this one as it is. */
+  clone(): TodoTracker {
+    const copy = new TodoTracker();
+    const items = new Map(this.list.map((t) => [t, { ...t }]));
+    copy.list = [...items.values()];
+    for (const [id, t] of this.tasks) {
+      const item = items.get(t);
+      if (item) {
+        copy.tasks.set(id, item);
+      }
+    }
+    copy.nextTask = this.nextTask;
+    return copy;
+  }
 
   add(t: ToolPart): void {
     const name = t.name.toLowerCase();
@@ -143,6 +158,22 @@ class TodoTracker {
   get todos(): Todo[] {
     return this.list.map((t) => ({ ...t }));
   }
+}
+
+/** The todo list as the log leaves it, to carry on from: the same calls collectInsights reads (not the failed ones). */
+export function todoTracker(entries: readonly TranscriptEntry[]): TodoTracker {
+  const todos = new TodoTracker();
+  for (const e of entries) {
+    if (e.role === 'user') {
+      continue;
+    }
+    for (const p of e.parts) {
+      if (p.kind === 'tool_use' && !p.result?.isError) {
+        todos.add(p);
+      }
+    }
+  }
+  return todos;
 }
 
 export function collectInsights(entries: TranscriptEntry[]): SessionInsights {

@@ -981,3 +981,89 @@ process it starts as `--model`.
    with `-`, at most 100 characters), though the chat runs with no shell.
 5. **Keep-warm is unchanged:** its one-shot ping runs with no `--model` and stops if `init` reports another model than
    the log's (keep-alive doc), so a model picked in a chat never reaches it.
+
+## 17. Hook events and the to-do list
+
+Finding for SA-121, tested on 2026-11-29 against the same `2.1.332`, the native `claude.exe` on Windows 11, `haiku`,
+with the chat's own flags plus `--include-hook-events`, `--setting-sources project` and `--strict-mcp-config`, in a
+throwaway folder whose `.claude/settings.json` set four command hooks: a `UserPromptSubmit` hook that printed a line, a
+`PreToolUse` hook on `Bash` that wrote a reason to stderr and exited with code 2, a `PostToolUse` hook on `TodoWrite`,
+and a `Stop` hook that printed a line. Four throwaway sessions; their logs, project folder and task folder were deleted afterwards.
+
+### Hook events
+
+`--include-hook-events` (stream-json output only) adds two `system` events per hook run. Without it, none are sent.
+
+```json
+{"type":"system","subtype":"hook_started","hook_id":"<uuid>","hook_name":"PreToolUse:Bash","hook_event":"PreToolUse","uuid":"<uuid>","session_id":"<session-id>"}
+{"type":"system","subtype":"hook_response","hook_id":"<uuid>","hook_name":"PreToolUse:Bash","hook_event":"PreToolUse","output":"Shell commands are blocked in this folder","stdout":"","stderr":"Shell commands are blocked in this folder","exit_code":2,"outcome":"error","uuid":"<uuid>","session_id":"<session-id>"}
+```
+
+- `hook_name` is the event, with the matcher after a colon for a tool event (`PreToolUse:Bash`); `hook_event` is the
+  event alone. `hook_id` ties the response to its start.
+- `output` is the hook's output as Claude Code took it (stdout, or stderr when that is all there was), with `stdout`
+  and `stderr` beside it, and `exit_code`. `outcome` was `success` for exit code 0 and `error` for exit code 2.
+- **Where they come:** the `UserPromptSubmit` pair before the turn's `init`; the `PreToolUse` pair right after the
+  `assistant` event with the `tool_use`, before its tool result; the `Stop` pair after the last `assistant` event and
+  before the `result`. The `PostToolUse` hook (on `TodoWrite`) never ran in a run with hook events on, so its pair
+  was not seen.
+- **A blocking `PreToolUse` hook** (exit code 2) gives the tool result as an error whose text names the hook and quotes
+  its stderr (`PreToolUse:Bash hook error: [<command>]: <stderr>`), and `tool_result_meta` says why:
+  `"permission_decision":{"decision":"reject","source":"hook","reason_type":"hook"}`, with
+  `"non_execution_kind":"permission-rule"`. The `result` lists it in `permission_denials`. Claude read the reason and
+  said in its reply that a hook had blocked the command.
+- Nothing about hooks goes to the session's log beyond the error tool result, so the log alone cannot say a hook ran.
+
+A hook that answers in JSON on stdout (`decision: "block"`, `continue: false`, or `hookSpecificOutput.permissionDecision:
+"deny"`, with exit code 0) was not tried; the chat reads those as blocks too, from the same `stdout` field.
+
+### The to-do list
+
+**In this build neither to-do tool is on by default.** With `haiku` and no settings, `init`'s `tools` listed neither
+`TodoWrite` nor `TaskCreate`, and a `ToolSearch` for them found nothing. The bundled code turns them on for some
+providers and models, and otherwise only with `CLAUDE_CODE_ENABLE_TODO_TOOLS`. With it set, the task tools came:
+`TaskCreate`, `TaskUpdate`, `TaskList` and `TaskGet`. With `CLAUDE_CODE_ENABLE_TASKS=0` as well, `TodoWrite` came
+instead. None of this machine's own session logs had a call to either, so most sessions here will never show a list.
+Older builds, other models and other providers do use them.
+
+`TodoWrite` sends the whole list each time; its result's `tool_use_result` has the list before and after:
+
+```json
+{"type":"assistant","message":{"id":"msg_…","content":[{"type":"tool_use","id":"toolu_…","name":"TodoWrite","input":{"todos":[{"content":"Count to three","status":"in_progress","activeForm":"Counting to three"},{"content":"Say hi","status":"pending","activeForm":"Saying hi"}]},"caller":{"type":"direct"}}],"…":"…"},"session_id":"<session-id>","uuid":"<uuid>"}
+{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_…","type":"tool_result","content":"Todos have been modified successfully. …"}]},"tool_use_result":{"oldTodos":[],"newTodos":["…the list…"]},"…":"…"}
+```
+
+`TaskCreate` adds one item and `TaskUpdate` changes one by id. The id comes only in the create's result:
+
+```json
+{"type":"tool_use","id":"toolu_…","name":"TaskCreate","input":{"subject":"Count to three","description":"Count to three","activeForm":"Counting to three"}}
+{"type":"tool_result","tool_use_id":"toolu_…","content":"Task #1 created successfully: Count to three"}
+{"type":"tool_use","id":"toolu_…","name":"TaskUpdate","input":{"taskId":"1","status":"in_progress"}}
+{"type":"tool_result","tool_use_id":"toolu_…","content":"Updated task #1 status"}
+```
+
+The `TaskCreate` result's `tool_use_result` is `{"task":{"id":"1","subject":…}}`, and `TaskUpdate`'s has
+`statusChange` (`from`, `to`). The task tools also keep the list on disk, one JSON file per task under
+`~/.claude/tasks/<session-id>/`; the chat does not read that folder. Statuses are `pending`, `in_progress` and
+`completed`; `TaskUpdate` also takes `deleted`.
+
+### What the chat does with this (SA-121)
+
+1. **Hook notices.** `chatArgs` passes `--include-hook-events`. Each `hook_response` is read by `hookRun` in
+   `src/claudeChat.ts`: exit code 2, or a block or deny in JSON on stdout, is **blocked**; another non-zero exit code,
+   or an `error` or `cancelled` outcome, is **failed**; exit code 0 with something printed **ran**. A hook that ran and
+   printed nothing is not shown, since a notice for every quiet `Stop` or prompt hook would bury the reply.
+   `hook_started` is never shown. The notice is one small line where it happened in the reply: "PreToolUse:Bash hook
+   blocked this: <reason>", "<name> hook failed (exit code 1): <stderr>", or "<name> hook: <stdout>", clipped to 600
+   characters. A block or a failure stays until the next message, as an error does, so the reason is still there after
+   the reply; one that only printed something goes with its turn. A call refused by a hook (`tool_result_meta` source
+   `hook`) shows as declined, not failed. An unknown or broken hook event is skipped.
+2. **The to-do panel.** Above the chat bar, with the message box (so it is pinned at the bottom and never under the
+   pinned header at the top), a Claude Code tab with a chat shows Claude's to-do list: a head line with how many items
+   are done and the one in progress, which folds the list away (the fold is kept for the tab), and the items with
+   their status. It starts from the list the session's log leaves (`todoTracker` in `src/insights.ts`, the same reading
+   as the details panel's To-dos), and carries it on through the chat's calls the log does not have yet (`liveTodos` in
+   `src/chatView.ts`), so it changes as each call arrives, before the log is read again. `TodoWrite` replaces the list;
+   `TaskCreate` and `TaskUpdate` change one item, with the create's id read from its result. A call still streaming, or
+   one that failed or was declined, changes nothing. The panel is hidden when there is no list, and once every item is
+   done and the turn is over. Copilot CLI tabs have no panel.

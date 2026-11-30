@@ -27,11 +27,11 @@ import {
   startingPermissionMode,
 } from './claudeChat';
 import { attentionMessage, chatAttention, ChatSeen } from './chatNotify';
-import { chatModes, chatSpeaker, chatStateMessage, NoticeButton, renderLive } from './chatView';
+import { chatModes, chatSpeaker, chatStateMessage, liveTodos, NoticeButton, renderLive, renderTodos } from './chatView';
 import { COPILOT_EXECUTABLE, CopilotChat, DEFAULT_COPILOT_MODE, isCopilotMode } from './copilotChat';
 import { killTurnTree, turnSpawnOptions } from './copilotProcess';
 import { escapeHtml, formatDateTime, formatTokens, formatUsd } from './format';
-import { collectInsights, editsAsDiff, FileTouch, SessionInsights, TodoStatus } from './insights';
+import { collectInsights, editsAsDiff, FileTouch, SessionInsights, TodoStatus, TodoTracker, todoTracker } from './insights';
 import { cacheExpiry, COORD_MS, DEFAULT_SPEND_CAP_USD, KeepWarm, KeptWarm, MIN_LEFT_MS, lastWarmed, SessionCacheState, sessionCacheState, SharedState } from './keepWarm';
 import {
   canStartKeepWarm,
@@ -71,6 +71,8 @@ interface TranscriptTab {
   preview: boolean;
   /** What the session did, as last rendered; the side panel's file actions look up edits here. */
   insights?: SessionInsights;
+  /** Claude's to-do list as the log last read leaves it, which the chat's to-do panel carries on from (chatTodos). */
+  todos?: TodoTracker;
   /** Set when the tab shows one of the session's subagent runs instead of the session: read-only, no resume or send. */
   run?: SubagentRun;
   /** What the page was last drawn from, so a live update can tell whether the log changed and send only what did. */
@@ -340,6 +342,18 @@ function chatModeFor(session: SessionInfo, mode: unknown): string | undefined {
  */
 const shownModel = (tab: TranscriptTab): string | undefined =>
   isClaude(tab.session) ? (tab.chat?.status.model ?? tab.chatModel ?? tab.session.model) : undefined;
+
+/**
+ * The to-do panel's contents (Claude Code's Chat here only): the list the log leaves, carried on through the calls of
+ * the running chat the log does not have yet. Empty, which hides the panel, with no chat in the tab, or no list.
+ */
+function chatTodos(tab: TranscriptTab): string {
+  const chat = tab.chat ?? tab.ending;
+  if (!chat || tab.run || !isClaude(tab.session)) {
+    return '';
+  }
+  return renderTodos(liveTodos(tab.todos, chat.live.pieces), !!chat.status.busy);
+}
 
 /**
  * The mode a new chat starts in: for Claude Code, the `claudeSessions.chatPermissionMode` setting ("Ask me" unless it
@@ -1826,6 +1840,7 @@ export class TranscriptPanels {
     panelPost(tab, {
       type: 'chatLive',
       html: chat || waiting.length || tab.notice ? renderLive(chat?.live.pieces ?? [], !!status?.busy, waiting, chatSpeaker(sourceOf(tab.session)), tab.notice, noticeButton(tab.notice)) : '',
+      todos: chatTodos(tab),
     });
     panelPost(tab, chatStateMessage(status, tab.chatMode, waiting.length, !!tab.remoteStarting, shownModel(tab)));
   }
@@ -2064,6 +2079,7 @@ export class TranscriptPanels {
       return;
     }
     const insights = collectInsights(entries);
+    tab.todos = !run && isClaude(session) ? todoTracker(entries) : undefined;
     await resolveQuietCommits(session, insights);
     if (tab.disposed && !full) {
       return;
@@ -2098,6 +2114,7 @@ export class TranscriptPanels {
                   ? renderLive(shownChat?.live.pieces ?? [], !!shownChat?.status.busy, tab.waiting, chatSpeaker(sourceOf(session)), tab.notice, noticeButton(tab.notice))
                   : '',
               state: chatStateMessage(shownChat?.status, tab.chatMode, tab.waiting?.length, !!tab.remoteStarting, shownModel(tab)),
+              todos: chatTodos(tab),
             }
           : undefined,
       liveNotice: run ? undefined : this.liveHtml(tab),
@@ -2575,7 +2592,7 @@ interface HtmlOptions {
    * Offer "Chat here" (a Claude Code session's own tab): the permission mode, and the chat's pending part and state
    * as they stand.
    */
-  chat?: { mode: string; live: string; state: ReturnType<typeof chatStateMessage> };
+  chat?: { mode: string; live: string; state: ReturnType<typeof chatStateMessage>; todos?: string };
   /** The notice above the message box that the session is live in another process (renderLiveNotice); empty for none. */
   liveNotice?: string;
   /**
@@ -2958,6 +2975,8 @@ function composerData(session: SessionInfo, o: HtmlOptions) {
       models: own === 'claude' ? CHAT_MODELS : null,
       live: o.chat.live,
       state: o.chat.state,
+      // Claude's to-do list (Claude Code only), for the panel above the chat bar; empty hides it.
+      todos: o.chat.todos ?? '',
       // Who works in the background, and who replies, for the message box's and the chat bar's wording.
       tool: SOURCES[own].label,
       assistant: chatSpeaker(own).name,
@@ -2983,8 +3002,10 @@ function renderComposer(session: SessionInfo, o: HtmlOptions): string {
   const modeTitle = copilot
     ? 'What Copilot may do in this chat. Copilot CLI cannot ask for approval here, so this grants tools up front; a change applies from the next message.'
     : 'Permission mode for Claude Code in this chat. Changing it restarts Claude Code between turns.';
+  // Claude's to-do list sits with the message box, pinned at the bottom, so it never fights the pinned header at the top.
+  const todos = o.chat && !copilot ? `<section class="chat-todos" id="chat-todos" aria-label="Claude's to-do list" hidden></section>\n  ` : '';
   const chatBar = o.chat
-    ? `<div class="chat-bar" id="chat-bar" hidden>
+    ? `${todos}<div class="chat-bar" id="chat-bar" hidden>
     <label class="chat-mode" title="${modeTitle}"><i class="codicon codicon-shield"></i><select id="chat-mode" aria-label="${copilot ? 'Tool permissions' : 'Permission mode'}"></select></label>
     ${copilot ? '' : '<label class="chat-mode chat-model" id="chat-model-label"><i class="codicon codicon-hubot"></i><select id="chat-model" aria-label="Model"></select></label>'}
     <span class="chat-state" id="chat-state" aria-live="polite"></span>

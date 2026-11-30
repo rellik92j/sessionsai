@@ -238,6 +238,11 @@
     const chatRemoteInfo = document.getElementById('chat-remote-info');
     let remoteHtml = '';
     const chatLive = document.getElementById('chat-live');
+    // Claude's to-do list (Claude Code only), above the chat bar. Folded away, it stays folded in this tab, also when
+    // the page is drawn anew (a tool call in the log does that).
+    const chatTodos = document.getElementById('chat-todos');
+    let todosHtml = '';
+    let todosFolded = !!saved.todosFolded;
     let chatStatus = chat ? chat.state : null;
     /** An expired cache only tips the default to a handoff from this many tokens of context. */
     const LARGE_CONTEXT = 100_000;
@@ -382,6 +387,18 @@
       askRestore(kept);
       noteRestore(noted);
       if (following) window.scrollTo(0, document.documentElement.scrollHeight);
+    }
+
+    /** The to-do panel: hidden when the extension sends no list, folded to its head line when the user folded it. */
+    function renderTodos(html) {
+      if (!chatTodos) return;
+      if (html !== todosHtml) {
+        todosHtml = html;
+        chatTodos.innerHTML = html;
+      }
+      chatTodos.hidden = !html;
+      chatTodos.classList.toggle('folded', todosFolded);
+      chatTodos.querySelector('[data-todos="toggle"]')?.setAttribute('aria-expanded', String(!todosFolded));
     }
 
     /** One input of an open question card: its card, question and choice (or `text` for the Other box). */
@@ -607,7 +624,15 @@
         if (b.dataset.rc === 'copy' && chatRemoteInfo.dataset.url) vscode.postMessage({ command: 'copyText', text: chatRemoteInfo.dataset.url });
         if (b.dataset.rc === 'off') vscode.postMessage({ command: 'chatRemote', on: false });
       });
+      chatTodos?.addEventListener('click', (e) => {
+        if (!e.target.closest('[data-todos="toggle"]')) return;
+        todosFolded = !todosFolded;
+        saved.todosFolded = todosFolded;
+        vscode.setState({ ...saved });
+        renderTodos(todosHtml);
+      });
       if (chatLive) chatLive.innerHTML = chat.live || '';
+      renderTodos(chat.todos || '');
     }
 
     function esc(s) {
@@ -859,6 +884,7 @@
         input.focus();
       } else if (e.data?.type === 'chatLive') {
         renderLive(e.data.html);
+        if (typeof e.data.todos === 'string') renderTodos(e.data.todos);
       } else if (e.data?.type === 'chatState') {
         chatStatus = e.data;
         renderChat();

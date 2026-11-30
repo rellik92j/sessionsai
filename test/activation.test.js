@@ -3440,6 +3440,94 @@ setInterval(() => {}, 1000);
   }
 });
 
+test("Chat here: Claude's to-do list follows the turn in the panel above the message box, and a blocking hook says why (SA-121)", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-chat-'));
+  const projectsDir = path.join(root, 'claude');
+  const repo = path.join(root, 'repo');
+  const ID = '6d6d6d6d-1111-4222-8333-944455556666';
+  const log = path.join(projectsDir, 'C--repo', `${ID}.jsonl`);
+  // A stand-in that writes a two-item TodoWrite, a blocking PreToolUse hook, then (on a timer) the list all done, then
+  // the turn's result. Nothing goes to the log, so the list comes from the stream alone.
+  const standIn = path.join(root, 'stand-in.js');
+  fs.writeFileSync(
+    standIn,
+    `const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+const todo = (id, uuid, a, b) => out({ type: 'assistant', uuid, message: { id: 'm-' + id, role: 'assistant', content: [{ type: 'tool_use', id, name: 'TodoWrite', input: { todos: [{ content: 'Read the notes', status: a, activeForm: 'Reading' }, { content: 'Write the summary', status: b, activeForm: 'Writing' }] } }] } });
+let buf = '';
+process.stdin.on('data', (d) => {
+  buf += d;
+  let i;
+  while ((i = buf.indexOf('\\n')) >= 0) {
+    const msg = JSON.parse(buf.slice(0, i));
+    buf = buf.slice(i + 1);
+    if (msg.type !== 'user') continue;
+    out({ type: 'system', subtype: 'init', session_id: ${JSON.stringify(ID)}, model: 'claude-test', permissionMode: 'default' });
+    todo('t1', 'a-1', 'in_progress', 'pending');
+    out({ type: 'system', subtype: 'hook_response', hook_id: 'h1', hook_name: 'PreToolUse:Bash', hook_event: 'PreToolUse', output: 'No shell here', stdout: '', stderr: 'No shell here', exit_code: 2, outcome: 'error' });
+    setTimeout(() => todo('t2', 'a-2', 'completed', 'completed'), 600);
+    setTimeout(() => out({ type: 'result', subtype: 'success', is_error: false, result: 'ok', duration_ms: 5 }), 1500);
+  }
+});
+process.stdin.on('end', () => setTimeout(() => process.exit(0), 100));
+setInterval(() => {}, 1000);
+`,
+  );
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const spawned = [];
+  cp.spawn = (exe, args, opts) => {
+    if (exe !== process.execPath || !args.includes('--input-format')) {
+      return realSpawn(exe, args, opts);
+    }
+    const child = realSpawn(process.execPath, [standIn], opts);
+    spawned.push(Object.assign(child, { args }));
+    return child;
+  };
+  try {
+    fs.mkdirSync(repo);
+    writeSession(path.dirname(log), ID, [
+      { type: 'user', message: { content: 'Start the to-do test' }, cwd: repo, uuid: 'd-1', timestamp: new Date().toISOString() },
+      { type: 'assistant', message: { id: 'm0', content: [{ type: 'text', text: 'Ready.' }] }, uuid: 'd-2', timestamp: new Date().toISOString() },
+    ]);
+    const old = new Date(Date.now() - 60_000);
+    fs.utimesSync(log, old, old);
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none'), claudeCommand: process.execPath },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    await activateWithSidebar(state);
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ID}` });
+    const panel = state.panels[0];
+    // The panel is in the page, hidden until there is a list; the page starts with none.
+    assert.match(panel.webview.html, /<section class="chat-todos" id="chat-todos" aria-label="Claude's to-do list" hidden><\/section>/);
+    assert.match(panel.webview.html, /&quot;todos&quot;:&quot;&quot;/);
+    const posted = (type) => state.panelPosts.filter((m) => m.type === type);
+    const lastTodos = () => posted('chatLive').at(-1)?.todos;
+    await panel.onMessage({ command: 'chatSend', text: 'Plan it' });
+    assert.ok(spawned[0].args.includes('--include-hook-events'));
+    await waitFor(() => /0 of 2 done/.test(lastTodos() ?? ''), 'the first list');
+    assert.match(lastTodos(), /todos-now">Read the notes</);
+    await waitFor(() => /PreToolUse:Bash hook blocked this: No shell here/.test(posted('chatLive').at(-1)?.html ?? ''), 'the hook notice');
+    await waitFor(() => /2 of 2 done/.test(lastTodos() ?? ''), 'the list all done, still shown while the turn runs');
+    await waitFor(() => posted('chatState').at(-1)?.busy === false, 'the turn to end');
+    await waitFor(() => lastTodos() === '', 'the finished list to hide');
+    // The block outlives its turn, until the next message.
+    assert.match(posted('chatLive').at(-1).html, /chat-hook blocked/);
+    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
+    assert.deepEqual(state.errors, []);
+  } finally {
+    cp.spawn = realSpawn;
+    await stopStandInsAndRemove(root, spawned);
+  }
+});
+
 test('Chat here notifies of a finished reply or a waiting card only while its tab is not in front, once each, and Show brings that tab back (SA-116)', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-chat-'));
   const projectsDir = path.join(root, 'claude');
