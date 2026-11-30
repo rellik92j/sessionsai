@@ -2391,6 +2391,298 @@ setInterval(() => {}, 1000);
   }
 });
 
+test('New Session, Chat Here: a tab that starts nothing until its first message, which starts claude with no --resume; the tab then becomes the session it started', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-new-'));
+  const projectsDir = path.join(root, 'claude');
+  const repo = path.join(root, 'repo');
+  const other = path.join(root, 'other');
+  const NEW_ID = '5a5a5a5a-1111-4222-8333-944455556666';
+  const log = path.join(projectsDir, 'C--repo', `${NEW_ID}.jsonl`);
+  // A stand-in for claude.exe started with no --resume: on the first user line it writes the new session's log (a
+  // bookkeeping record, then the prompt) before its init names the session, as Claude Code does (doc section 15).
+  const standIn = path.join(root, 'stand-in.js');
+  fs.writeFileSync(
+    standIn,
+    `const fs = require('fs');
+const path = require('path');
+const log = ${JSON.stringify(log)};
+const cwd = ${JSON.stringify(repo)};
+const id = ${JSON.stringify(NEW_ID)};
+let buf = '';
+let n = 0;
+const out = (e) => process.stdout.write(JSON.stringify(e) + '\\n');
+process.stdin.on('data', (d) => {
+  buf += d;
+  let i;
+  while ((i = buf.indexOf('\\n')) >= 0) {
+    const line = buf.slice(0, i);
+    buf = buf.slice(i + 1);
+    if (!line.includes('"type":"user"')) continue;
+    const text = JSON.parse(line).message.content;
+    n++;
+    fs.mkdirSync(path.dirname(log), { recursive: true });
+    if (!fs.existsSync(log)) fs.writeFileSync(log, JSON.stringify({ type: 'session-owner', sessionId: id }) + '\\n');
+    const at = new Date().toISOString();
+    fs.appendFileSync(log, JSON.stringify({ type: 'user', message: { role: 'user', content: text }, cwd, sessionId: id, uuid: 'nu-' + n, timestamp: at }) + '\\n');
+    out({ type: 'system', subtype: 'init', session_id: id, model: 'claude-stand-in', permissionMode: 'acceptEdits', cwd });
+    out({ type: 'user', message: { role: 'user', content: text }, session_id: id, uuid: 'nu-' + n, isReplay: true });
+    fs.appendFileSync(log, JSON.stringify({ type: 'assistant', message: { id: 'nm-' + n, role: 'assistant', content: [{ type: 'text', text: 'Reply ' + n + '.' }] }, cwd, sessionId: id, uuid: 'na-' + n, timestamp: at }) + '\\n');
+    out({ type: 'assistant', message: { id: 'nm-' + n, role: 'assistant', content: [{ type: 'text', text: 'Reply ' + n + '.' }] }, session_id: id, uuid: 'na-' + n });
+    out({ type: 'result', subtype: 'success', is_error: false, result: 'ok', duration_ms: 5, session_id: id });
+  }
+});
+process.stdin.on('end', () => setTimeout(() => process.exit(0), 50));
+setInterval(() => {}, 1000);
+`,
+  );
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const spawned = [];
+  cp.spawn = (exe, args, opts) => {
+    if (exe !== process.execPath || !args.includes('--input-format')) {
+      return realSpawn(exe, args, opts);
+    }
+    const child = realSpawn(process.execPath, [standIn], opts);
+    spawned.push(Object.assign(child, { args, cwd: opts?.cwd }));
+    return child;
+  };
+  try {
+    fs.mkdirSync(repo);
+    fs.mkdirSync(other);
+    fs.mkdirSync(projectsDir);
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none'), claudeCommand: process.execPath, chatPermissionMode: 'acceptEdits' },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    const { vscode, posted: sidebarPosts } = await activateWithSidebar(state);
+    const folder = (p) => ({ name: path.basename(p), uri: { ...vscode.Uri.file(p), scheme: 'file' } });
+    const sidebarIds = () => (sidebarPosts.filter((m) => m.type === 'state').pop()?.groups ?? []).flatMap((g) => g.sessions.map((s) => s.id));
+
+    // Several workspace folders: the folder is picked. Dismissing the picker opens nothing.
+    vscode.workspace.workspaceFolders = [folder(repo), folder(other)];
+    let pickTitle;
+    state.pick = (items, options) => ((pickTitle = options?.title), undefined);
+    assert.equal(await state.commands['claudeSessions.newChatSession'](), false);
+    assert.match(pickTitle, /: folder$/);
+    assert.equal(state.panels.length, 0);
+
+    // A single folder is used as it is, with no picker; the tab starts nothing, and closing it leaves nothing behind.
+    vscode.workspace.workspaceFolders = [folder(repo)];
+    state.pick = () => assert.fail('no picker for a single folder');
+    assert.equal(await state.commands['claudeSessions.newChatSession'](), true);
+    const closed = state.panels[0];
+    await waitFor(() => closed.webview.html.includes('id="composer"'), 'the new tab to be drawn');
+    closed.dispose();
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(spawned.length, 0, 'no process for a tab closed before its first message');
+    assert.deepEqual(fs.readdirSync(projectsDir), [], 'no session written');
+
+    assert.equal(await state.commands['claudeSessions.newChatSession'](), true);
+    const panel = state.panels[1];
+    await waitFor(() => panel.webview.html.includes('id="composer"'), 'the new tab to be drawn');
+    const html = panel.webview.html;
+    assert.equal(panel.title, 'New session');
+    assert.match(html, /data-session="claude:new-[0-9a-f]+"/);
+    assert.match(html, /Your first message below starts it/);
+    assert.match(html, /placeholder="Message to start a new Claude Code session"/);
+    for (const cmd of ['resume', 'continueInNewSession', 'openInClaudeCode', 'rename', 'copyId', 'openRawFile']) {
+      assert.ok(!html.includes(`data-cmd="${cmd}"`), `no ${cmd} button before the session exists`);
+    }
+    assert.ok(!html.includes('id="chat-remote"'), 'no Remote Control button before the session exists');
+    const composer = JSON.parse(html.match(/data-composer="([^"]*)"/)[1].replace(/&quot;/g, '"').replace(/&amp;/g, '&'));
+    assert.deepEqual(composer.targets.map((t) => t.id), ['here'], 'Chat here is the only target');
+    assert.equal(composer.chat.mode, 'acceptEdits', 'the permission-mode setting applies from the first turn');
+
+    // Session actions sent anyway are ignored; `/rc` and `/clear` stay in the box with a notice, and start nothing.
+    const chatSend = async (text, permissionMode = 'acceptEdits') => {
+      state.panelPosts.length = 0;
+      await panel.onMessage({ command: 'chatSend', text, permissionMode });
+      return state.panelPosts.find((m) => m.type === 'sent' || m.type === 'sendFailed')?.type;
+    };
+    await panel.onMessage({ command: 'resume' });
+    await panel.onMessage({ command: 'copyId' });
+    assert.equal(await chatSend('/rc'), 'sendFailed');
+    assert.match(state.panelPosts.find((m) => m.type === 'chatLive').html, /Remote Control can be turned on once this session has started/);
+    assert.equal(await chatSend('/clear'), 'sendFailed');
+    assert.match(state.panelPosts.find((m) => m.type === 'chatLive').html, /nothing for \/clear to clear/);
+    assert.equal(spawned.length, 0);
+    assert.deepEqual(state.terminals, []);
+
+    // The first message starts claude in the folder with Chat here's flags and no --resume.
+    assert.equal(await chatSend('Start something new'), 'sent');
+    await waitFor(() => spawned.length === 1, 'the chat process to start');
+    assert.ok(!spawned[0].args.includes('--resume'), spawned[0].args.join(' '));
+    assert.equal(spawned[0].args[spawned[0].args.indexOf('--permission-mode') + 1], 'acceptEdits');
+    assert.ok(spawned[0].args.includes('--permission-prompt-tool') && spawned[0].args.includes('--replay-user-messages'));
+    assert.equal(spawned[0].cwd, repo);
+
+    // Its init names the session: the tab becomes that session's own, and the sidebar lists it, with no refresh.
+    await waitFor(() => panel.webview.html.includes(`data-session="claude:${NEW_ID}"`), 'the tab to take the new session');
+    assert.match(panel.webview.html, /data-adopted-from="claude:new-[0-9a-f]+"/, 'the page carries the box over from the stand-in key');
+    assert.ok(panel.webview.html.includes('data-cmd="resume"'), 'the session actions are back');
+    assert.ok(panel.webview.html.includes('id="chat-remote"'), 'and so is Remote Control');
+    await waitFor(() => sidebarIds().includes(`claude:${NEW_ID}`), 'the sidebar to list the new session');
+    await waitFor(() => panel.title === 'Start something new', 'the tab to be titled by its first prompt');
+
+    // The next message goes to the same process, and a restart (another mode) resumes the new session.
+    assert.equal(await chatSend('And another thing'), 'sent');
+    await waitFor(() => fs.readFileSync(log, 'utf8').includes('And another thing'), 'the second prompt in the log');
+    assert.equal(spawned.length, 1);
+    await panel.onMessage({ command: 'chatMode', mode: 'plan' });
+    await waitFor(() => spawned[0].exitCode !== null, 'the first process to exit for the new mode');
+    assert.equal(await chatSend('In plan mode', 'plan'), 'sent');
+    await waitFor(() => spawned.length === 2, 'the restarted process');
+    const resume = spawned[1].args.indexOf('--resume');
+    assert.equal(spawned[1].args[resume + 1], NEW_ID);
+    assert.equal(spawned[1].args[spawned[1].args.indexOf('--permission-mode') + 1], 'plan');
+    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
+    assert.deepEqual(state.errors, []);
+  } finally {
+    cp.spawn = realSpawn;
+    await stopStandInsAndRemove(root, spawned);
+  }
+});
+
+/**
+ * Claude Code logs a turn's prompt as the turn starts, but replays it (with its uuid) only just before the first
+ * assistant message (doc section 1), and the reply's own record may come only when the reply ends. A log read in
+ * between used to show the prompt twice, once logged and once as the pending bubble, until the reply's end. `fresh`:
+ * the chat is a new session's (New Session, Chat Here), else a resumed one's.
+ */
+async function promptShownOnce(fresh) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-once-'));
+  const projectsDir = path.join(root, 'claude');
+  const repo = path.join(root, 'repo');
+  const ID = fresh ? '6b6b6b6b-1111-4222-8333-944455556666' : '6c6c6c6c-1111-4222-8333-944455556666';
+  const log = path.join(projectsDir, 'C--repo', `${ID}.jsonl`);
+  const go = path.join(root, 'go');
+  const release = path.join(root, 'release');
+  // Logs each prompt at once, then waits for `go` before replaying it, then for `release` before the reply.
+  const standIn = path.join(root, 'stand-in.js');
+  fs.writeFileSync(
+    standIn,
+    `const fs = require('fs');
+const path = require('path');
+const log = ${JSON.stringify(log)};
+const id = ${JSON.stringify(ID)};
+const cwd = ${JSON.stringify(repo)};
+const out = (e) => process.stdout.write(JSON.stringify(e) + '\\n');
+const wait = (file) => new Promise((r) => { const t = setInterval(() => { if (fs.existsSync(file)) { fs.unlinkSync(file); clearInterval(t); r(); } }, 15); });
+let buf = '';
+let chain = Promise.resolve();
+let n = 0;
+async function turn(text) {
+  const k = ++n + '-' + process.pid;
+  fs.mkdirSync(path.dirname(log), { recursive: true });
+  fs.appendFileSync(log, JSON.stringify({ type: 'user', message: { role: 'user', content: text }, cwd, sessionId: id, uuid: 'u-' + k, timestamp: new Date().toISOString() }) + '\\n');
+  out({ type: 'system', subtype: 'init', session_id: id, model: 'claude-stand-in', permissionMode: 'default', cwd });
+  await wait(${JSON.stringify(go)});
+  out({ type: 'user', message: { role: 'user', content: text }, session_id: id, uuid: 'u-' + k, isReplay: true });
+  await wait(${JSON.stringify(release)});
+  const message = { id: 'm-' + k, role: 'assistant', content: [{ type: 'text', text: 'Answer ' + k + '.' }] };
+  fs.appendFileSync(log, JSON.stringify({ type: 'assistant', message, cwd, sessionId: id, uuid: 'a-' + k, timestamp: new Date().toISOString() }) + '\\n');
+  out({ type: 'assistant', message, session_id: id, uuid: 'a-' + k });
+  out({ type: 'result', subtype: 'success', is_error: false, result: 'ok', duration_ms: 5, session_id: id });
+}
+process.stdin.on('data', (d) => {
+  buf += d;
+  let i;
+  while ((i = buf.indexOf('\\n')) >= 0) {
+    const line = buf.slice(0, i);
+    buf = buf.slice(i + 1);
+    if (line.includes('"type":"user"')) { const text = JSON.parse(line).message.content; chain = chain.then(() => turn(text)); }
+  }
+});
+process.stdin.on('end', () => setTimeout(() => process.exit(0), 50));
+setInterval(() => {}, 1000);
+`,
+  );
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const spawned = [];
+  cp.spawn = (exe, args, opts) => {
+    if (exe !== process.execPath || !args.includes('--input-format')) {
+      return realSpawn(exe, args, opts);
+    }
+    const child = realSpawn(process.execPath, [standIn], opts);
+    spawned.push(child);
+    return child;
+  };
+  try {
+    fs.mkdirSync(repo);
+    fs.mkdirSync(projectsDir);
+    if (!fresh) {
+      const old = new Date(Date.now() - 3_600_000).toISOString();
+      writeSession(path.dirname(log), ID, [
+        { type: 'user', message: { content: 'An older prompt' }, cwd: repo, sessionId: ID, uuid: 'o-1', timestamp: old },
+        { type: 'assistant', message: { id: 'om', content: [{ type: 'text', text: 'Older answer.' }] }, cwd: repo, sessionId: ID, uuid: 'o-2', timestamp: old },
+      ]);
+      const t = new Date(Date.now() - 60_000);
+      fs.utimesSync(log, t, t);
+    }
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none'), claudeCommand: process.execPath },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    const { vscode } = await activateWithSidebar(state);
+    vscode.workspace.workspaceFolders = [{ name: 'repo', uri: { ...vscode.Uri.file(repo), scheme: 'file' } }];
+    if (fresh) {
+      await state.commands['claudeSessions.newChatSession']();
+    } else {
+      await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ID}` });
+    }
+    const panel = state.panels[0];
+    await waitFor(() => panel.webview.html.includes('id="composer"'), 'the tab to be drawn');
+    const conversation = () => panel.webview.html.split('<main class="conversation">')[1]?.split('</main>')[0] ?? '';
+    const drawnPending = () => JSON.parse(panel.webview.html.match(/data-composer="([^"]*)"/)[1].replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')).chat.live;
+    const pendingNow = () => state.panelPosts.filter((m) => m.type === 'chatLive').at(-1)?.html ?? drawnPending();
+    const bubbles = (html, text) => (html.match(/class="msg user chat-pending"[\s\S]*?<\/div><\/div>/g) ?? []).filter((b) => b.includes(text)).length;
+    const turnOver = () => state.panelPosts.filter((m) => m.type === 'chatState').at(-1)?.busy === false;
+
+    for (const text of ['what is 1+1', 'and 2+2', 'then 3+3']) {
+      state.panelPosts.length = 0;
+      await panel.onMessage({ command: 'chatSend', text });
+      await waitFor(() => fs.existsSync(log) && fs.readFileSync(log, 'utf8').includes(text), `"${text}" in the log`);
+      // The log is read (Reload, or the watcher) after the prompt was logged and before Claude Code replays it.
+      await waitFor(() => !fresh || panel.webview.html.includes(`data-session="claude:${ID}"`), 'the new tab to take its session');
+      state.panelPosts.length = 0;
+      await panel.onMessage({ command: 'refresh' });
+      await waitFor(() => conversation().includes(text), `"${text}" in the logged conversation`);
+      assert.equal(bubbles(pendingNow(), text), 0, `"${text}" is logged, and also shown pending (before the replay)`);
+      // The replay comes; the reply is still running and has written nothing more to the log.
+      fs.writeFileSync(go, '');
+      await waitFor(() => !fs.existsSync(go), 'the replay');
+      await new Promise((r) => setTimeout(r, 200));
+      assert.equal(bubbles(pendingNow(), text), 0, `"${text}" is logged, and also shown pending (after the replay)`);
+      fs.writeFileSync(release, '');
+      await waitFor(turnOver, `the turn of "${text}" to end`);
+    }
+    assert.equal(spawned.length, 1, 'one process for every message');
+    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
+    assert.deepEqual(state.errors, []);
+  } finally {
+    cp.spawn = realSpawn;
+    await stopStandInsAndRemove(root, spawned);
+  }
+}
+
+test('Chat here: a prompt the log already shows is not shown again as pending while the reply runs (resumed session)', () => promptShownOnce(false));
+test('Chat here: a prompt the log already shows is not shown again as pending while the reply runs (new session)', () => promptShownOnce(true));
+
 test('Chat here: Resume, Send to the CLI and Open in Claude Code ask to end the chat, which holds the session until its process exits', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-chat-'));
   const projectsDir = path.join(root, 'claude');

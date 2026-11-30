@@ -99,6 +99,12 @@
         "icon": "$(add)"
       },
       {
+        "command": "claudeSessions.newChatSession",
+        "title": "New Session, Chat Here (Claude Code)",
+        "category": "SessionsAI",
+        "icon": "$(comment)"
+      },
+      {
         "command": "claudeSessions.openInClaudeCode",
         "title": "Open in Claude Code Chat",
         "category": "SessionsAI",
@@ -225,19 +231,24 @@
           "group": "navigation@0"
         },
         {
-          "command": "claudeSessions.openOverview",
+          "command": "claudeSessions.newChatSession",
           "when": "view == claudeSessions.list",
           "group": "navigation@1"
         },
         {
-          "command": "claudeSessions.focusSearch",
+          "command": "claudeSessions.openOverview",
           "when": "view == claudeSessions.list",
           "group": "navigation@2"
         },
         {
-          "command": "claudeSessions.refresh",
+          "command": "claudeSessions.focusSearch",
           "when": "view == claudeSessions.list",
           "group": "navigation@3"
+        },
+        {
+          "command": "claudeSessions.refresh",
+          "when": "view == claudeSessions.list",
+          "group": "navigation@4"
         },
         {
           "command": "claudeSessions.groupByProject",

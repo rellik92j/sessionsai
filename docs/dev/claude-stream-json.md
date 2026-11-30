@@ -17,7 +17,8 @@ claude -p --resume <session-id> --input-format stream-json --output-format strea
        --include-partial-messages --verbose [--permission-prompt-tool stdio] [--permission-mode <mode>]
 ```
 
-`-p` and `--verbose` are both required for stream-json output. Leave out `--resume` and the CLI starts a new session.
+`-p` and `--verbose` are both required for stream-json output. Leave out `--resume` and the CLI starts a new session
+(section 15).
 
 ## 1. A user turn on stdin, and several turns per process
 
@@ -41,7 +42,12 @@ even though a turn was waiting, so do not rely on that field to know whether mor
 
 `--replay-user-messages` echoes each user line back on stdout with `"isReplay":true` and the `uuid` the CLI gave it
 in the session log. The echo comes late, just before the first assistant message, so show the user's bubble
-immediately rather than waiting for it.
+immediately rather than waiting for it. The log has the prompt's record well before that, as the turn starts, and the
+reply's own record may come only when the reply ends. So a log read in between finds the prompt logged while its
+bubble has no uuid yet. The chat therefore also matches a sent bubble still without a uuid to the first user record
+with the same text logged since it was sent (`claimLogged` in `src/claudeChat.ts`). It drops the bubble at that read,
+and the later echo then names no other bubble. Before this, the prompt showed twice until the reply ended, in any Chat
+here tab whenever the log was read in that gap.
 
 ```json
 {"type":"user","message":{"role":"user","content":"Say ok."},"session_id":"<session-id>","parent_tool_use_id":null,"uuid":"<uuid>","timestamp":"…","isReplay":true}
@@ -811,3 +817,54 @@ a single choice, Other text of at most 2,000 characters) and sends nothing other
 tab deny an open question card as they do any card, and Decline prompts declines it at once. A request whose input has
 no question the card can show falls back to the ordinary permission card. What was picked and typed on an open card
 survives the card being drawn again while the chat updates.
+
+## 15. A new session: no `--resume`
+
+Finding for SA-130, tested on 2026-11-29 against the same `2.1.332`, the native `claude.exe` on Windows 11, `haiku`,
+with the chat's own flags minus `--resume` (`--replay-user-messages --permission-prompt-tool stdio --permission-mode
+default`) plus `--setting-sources project --strict-mcp-config`, in two fresh throwaway folders. Both sessions and their
+project folders were deleted afterwards.
+
+**Before the first user line, nothing happens.** In 6 s of waiting the process wrote nothing to stdout (no `init`; it
+comes with the first turn, section 2) and nothing to disk: no project folder under `~/.claude/projects/`, no `.jsonl`.
+Closing stdin then made it exit with code 0 in about 0.35 s, and still no project folder or file existed.
+
+**The first user line creates the session.** About 80 ms after it was written, `<project-dir>/<session-id>.jsonl`
+existed (its first records were bookkeeping: `session-owner`, then `derived-from`), and about 10 ms after that
+`system`/`init` came with the new `session_id`. The file name is that id, the folder is derived from the process's
+working directory as for a resumed session (section 3), and every record's `sessionId` is the same id. A `memory/`
+subfolder was also created in the project folder. From there on the stream is the same as a resumed turn's: `init`,
+`system`/`status`, the replay of the user line, `assistant`, `rate_limit_event`, `result`.
+
+```json
+{"type":"system","subtype":"init","session_id":"<new-session-id>","model":"claude-haiku-…","permissionMode":"default","…":"…"}
+```
+
+The `derived-from` record named the parent Claude Code session (`"via":"subprocess"`) because the trial ran from inside
+one; it is a bookkeeping record the parser skips either way (section 3).
+
+So the session id is known only from the first `init` (or any later event), after the first send. There is nothing to
+wait for before it, and the log is already on disk when it comes.
+
+### What the chat does with this (SA-130)
+
+1. **New Session, Chat Here (Claude Code)** (`claudeSessions.newChatSession`, in the sidebar's title bar and the command
+   palette) opens a transcript tab for a folder: the workspace's when it has one, picked when it has several, chosen in
+   a dialog when none is open. The tab holds a stand-in session (`draftSession`, id `new-…`, no log) and starts nothing.
+   Closing it before the first message leaves no process and no file.
+2. **The first message** starts `chatArgs(undefined, mode)`: the same flags as Chat here with `--resume` left out, the
+   permission mode the picker shows included, so it applies from the first turn. A flag that must apply from the first
+   turn of both a new and a resumed session (a model, SA-119) belongs in `chatArgs` too.
+3. **The first `init` that names a session** gives the chat its id (`ChatOptions.onSessionId`, called once). Every later
+   process of that chat, after a permission-mode change or End chat, resumes that id; it never starts a second session.
+   An id a shell could act on (`unsafeClaudeSessionId`) is not taken. A resumed chat is never told an id, so a `/clear`
+   that reached its process another way (section 13) does not move the tab.
+4. **The tab takes the session** once the model has read its log (it reloads at once, and tries again on every change):
+   the tab is re-keyed under the session and drawn from its log from then on, as any session's tab, titled by its first
+   prompt. The page carries over what was typed in its box (`data-adopted-from`). The sidebar lists the session from the
+   same reload, with no refresh.
+5. **Until then the tab has nothing else to offer:** no top-bar actions, Chat here as the message box's only target, and
+   no Remote Control button. `/rc` typed there stays in the box with a note, since a process started for Remote Control
+   alone would have no session to name. `/clear` stays too, with a note that the session is new already.
+6. **Copilot CLI** is not offered: the command says Claude Code. **New Claude Code Session…** (a terminal, with a model,
+   effort and agent) is unchanged.

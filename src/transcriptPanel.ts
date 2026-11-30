@@ -135,6 +135,14 @@ interface TranscriptTab {
    * image by that id when its thumbnail comes into view, and only these are read (readLoggedImages).
    */
   images?: { file: string; byId: Map<string, LoggedImage> };
+  /**
+   * A new Claude Code session not started yet (New Session, Chat Here): `session` is a stand-in (draftSession) with no
+   * log, and no process runs until the first message. `sessionId` is set once that process's `init` names the session;
+   * the tab then takes the session from the model (adopt) and is that session's tab from there on.
+   */
+  draft?: { cwd: string; sessionId?: string };
+  /** The stand-in's key, for the first page drawn after adopt, so the page carries over what was typed in its box. */
+  adoptedFrom?: string;
 }
 
 /** The most image ids one request from the page may name; the page asks for what has come into view. */
@@ -224,6 +232,23 @@ const SESSION_ACTIONS = new Set([
   'showTerminal',
 ]);
 
+/** What a new session's tab ignores until its session has started (TranscriptTab.draft). */
+const DRAFT_IGNORED = new Set([
+  'resume',
+  'continueInNewSession',
+  'continueInNewSessionWithModel',
+  'openInClaudeCode',
+  'keepWarmMenu',
+  'keepWarmStop',
+  'send',
+  'rename',
+  'copyId',
+  'openRawFile',
+  'openPr',
+  'openSubagent',
+  'showTerminal',
+]);
+
 /** `/rc` while messages wait for an ended chat: Remote Control is per process, and the new one has not started yet. */
 export const REMOTE_WAITS_NOTICE =
   'Remote Control needs a running chat here. What you sent meanwhile starts a new chat once the ended one has stopped; turn Remote Control on after that.';
@@ -252,8 +277,38 @@ const CONTINUE_NEW_BUTTON: NoticeButton = {
   icon: 'arrow-circle-right',
   title: 'Start a new Claude Code session with a handoff of where this one left off',
 };
+/** The title of a new session's tab until its first prompt gives it one. */
+export const NEW_SESSION_TITLE = 'New session';
+
+/** `/rc` in a new session's tab before its first message: there is no session for Remote Control to reach yet. */
+export const DRAFT_REMOTE_NOTICE = 'Remote Control can be turned on once this session has started. Send your first message, then turn it on.';
+
+/** `/clear` (or `/reset`, `/new`) in a new session's tab before its first message. */
+export const DRAFT_CLEAR_NOTICE = 'This is a new session already, so there is nothing for /clear to clear. Type your first message.';
+
+/**
+ * The stand-in SessionInfo of a new session's tab (TranscriptTab.draft): a Claude Code session in `cwd` with no log
+ * (`filePath` is empty) and an id of its own, `new-…`, which no Claude Code session has, so it never matches one.
+ */
+export function draftSession(cwd: string, id = `new-${randomBytes(6).toString('hex')}`): SessionInfo {
+  return {
+    id,
+    source: 'claude',
+    key: `claude:${id}`,
+    filePath: '',
+    projectDir: '',
+    cwd,
+    title: NEW_SESSION_TITLE,
+    titleSource: 'none',
+    promptCount: 0,
+    assistantCount: 0,
+    peerMessageCount: 0,
+    searchText: '',
+  };
+}
+
 /** The button the tab's notice carries, if any. */
-const noticeButton = (notice: string | undefined): NoticeButton | undefined =>
+const noticeButton =(notice: string | undefined): NoticeButton | undefined =>
   notice === REMOTE_TERMINAL_NOTICE ? SHOW_TERMINAL_BUTTON : notice === CLEAR_NOTICE ? CONTINUE_NEW_BUTTON : undefined;
 
 /** Where the message box can send: a tool, or "Chat here" in the transcript tab itself (Claude Code and Copilot CLI). */
@@ -442,7 +497,12 @@ export class TranscriptPanels {
     // The model re-reads changed logs (debounced) and then fires; each open tab whose log changed follows along.
     model.onDidChange(() => {
       for (const tab of this.tabs()) {
-        this.update(tab);
+        // A new session's tab has no log to follow until the model has the session its chat started.
+        if (tab.draft) {
+          this.adopt(tab);
+        } else {
+          this.update(tab);
+        }
       }
       // A kept-warm session's next real turn says whether it read the context from the cache.
       for (const id of this.keptWarm) {
@@ -983,6 +1043,49 @@ export class TranscriptPanels {
   }
 
   /**
+   * Opens a tab for a new Claude Code session in `cwd` (New Session, Chat Here): an empty transcript with Chat here as
+   * the message box's only target. Nothing starts until the first message, so closing the tab before it leaves no
+   * process and no session behind. That message starts `claude` with Chat here's flags and no `--resume` (chatArgs);
+   * once its `init` names the session and the model has read its log, the tab becomes that session's own (adopt).
+   * A tab of its own, never the preview tab, so opening a transcript meanwhile does not take it over.
+   */
+  async openNew(cwd: string): Promise<void> {
+    const tab = this.create(draftSession(cwd), [], false);
+    tab.draft = { cwd };
+    await this.render(tab);
+  }
+
+  /**
+   * A new session's tab takes the session its chat started, once its id is known and the model has it: re-keyed under
+   * it, and drawn from its log from here on, like any session's tab. Until then (the log not read yet), nothing changes,
+   * and the next change of the model tries again.
+   */
+  private adopt(tab: TranscriptTab): void {
+    const id = tab.draft?.sessionId;
+    const session = id && !tab.disposed ? this.model.find(`claude:${id}`) : undefined;
+    if (!session) {
+      return;
+    }
+    const from = tabKey(tab.session);
+    // A log read before its first prompt was written has only bookkeeping records, with no cwd; the folder is known.
+    const cwd = tab.draft!.cwd;
+    tab.draft = undefined;
+    tab.adoptedFrom = from;
+    if (this.pinned.get(from) === tab) {
+      this.pinned.delete(from);
+      this.pinned.set(tabKey(session), tab);
+    }
+    // An ended chat still exiting (End chat in the first reply) is filed under the stand-in's key: now it is this one's.
+    for (const [chat, c] of this.closing) {
+      if (c.key === from) {
+        this.closing.set(chat, { ...c, key: sessionKey(session) });
+      }
+    }
+    tab.session = session.cwd ? session : { ...session, cwd };
+    void this.render(tab);
+  }
+
+  /**
    * Opens one of a Claude Code session's subagent runs, by agent id, as a read-only transcript of its own log. A run
    * whose log is gone gets a message instead.
    */
@@ -1075,6 +1178,10 @@ export class TranscriptPanels {
         // A subagent run is not a session: nothing resumes, continues, sends to or renames it.
         return;
       }
+      if (tab.draft && DRAFT_IGNORED.has(msg?.command)) {
+        // A new session not started yet has no id, log or terminal to act on; its page offers none of these.
+        return;
+      }
       if (tab.run && (msg?.command === 'copyId' || msg?.command === 'openRawFile')) {
         if (msg.command === 'copyId') {
           await vscode.env.clipboard.writeText(tab.run.agentId ?? '');
@@ -1137,7 +1244,7 @@ export class TranscriptPanels {
           // `/clear` would move the chat to a new session this tab does not show (doc section 13): it stays in the box,
           // and the tab says why and offers Continue in new session.
           if (isClaude(tab.session) && typeof msg.text === 'string' && isClearCommand(msg.text)) {
-            tab.notice = CLEAR_NOTICE;
+            tab.notice = tab.draft ? DRAFT_CLEAR_NOTICE : CLEAR_NOTICE;
             this.postChat(tab);
             panel.webview.postMessage({ type: 'sendFailed' });
             break;
@@ -1420,8 +1527,17 @@ export class TranscriptPanels {
           ? new CopilotChat({ ...common, mode: isCopilotMode(mode) ? mode : DEFAULT_COPILOT_MODE, launch: () => copilotLaunch(tab.session), spawn: spawnCopilot })
           : new ClaudeChat({
               ...common,
+              // A new session's tab starts one (no --resume), or resumes the one its earlier chat started.
+              sessionId: tab.draft ? tab.draft.sessionId : session.id,
+              onSessionId: (id) => {
+                if (tab.draft && !tab.draft.sessionId) {
+                  tab.draft.sessionId = id;
+                  // Its log is on disk by now (doc section 15): the model reads it, and the tab takes it (adopt).
+                  void this.model.reload();
+                }
+              },
               mode: isPermissionMode(mode) ? mode : 'ask',
-              launch: () => chatLaunch(tab.session),
+              launch: () => chatLaunch(tab.session, !!tab.draft),
               spawn: spawnChat,
               onLimits: (limits) => this.gotLimits(limits),
             });
@@ -1446,6 +1562,13 @@ export class TranscriptPanels {
    */
   private async chatRemote(tab: TranscriptTab, on: boolean, accepted: () => void = () => undefined, text?: string): Promise<boolean> {
     if (tab.run || tab.disposed || !isClaude(tab.session)) {
+      return false;
+    }
+    if (tab.draft && on) {
+      // No session yet: a process started for Remote Control alone would have none to name (doc section 15). The button
+      // shows once the tab has its session; `/rc` typed before that stays in the box, and the tab says why.
+      tab.notice = DRAFT_REMOTE_NOTICE;
+      this.postChat(tab);
       return false;
     }
     this.clearNotice(tab);
@@ -1528,6 +1651,10 @@ export class TranscriptPanels {
    * the session is open in a terminal (Remote Control's tab notice), so the user is not told twice.
    */
   private async mayStartChat(tab: TranscriptTab, terminalToast = true): Promise<boolean> {
+    if (tab.draft) {
+      // A new session has no log, terminal or other process yet: nothing else can be writing it.
+      return true;
+    }
     const session = tab.session;
     const tool = SOURCES[sourceOf(session)].label;
     const terminal = this.hooks.terminalFor?.(session);
@@ -1659,9 +1786,11 @@ export class TranscriptPanels {
     tab.ending = chat;
     const key = sessionKey(tab.session);
     const done = end(chat).finally(() => {
+      // A new session's tab may have taken its session meanwhile (adopt), which files the chat under that key.
+      const filed = this.closing.get(chat)?.key ?? key;
       this.closing.delete(chat);
       if (chat.lastActivity) {
-        this.ownActivity.set(key, Math.max(this.ownActivity.get(key) ?? 0, chat.lastActivity));
+        this.ownActivity.set(filed, Math.max(this.ownActivity.get(filed) ?? 0, chat.lastActivity));
       }
       if (tab.ending === chat) {
         tab.ending = undefined;
@@ -1809,8 +1938,13 @@ export class TranscriptPanels {
       return;
     }
     const { panel, run } = tab;
+    // A new session's tab has no log yet: it is drawn empty, and only in full (adopt draws it from its log).
+    const draft = !!tab.draft && !run;
+    if (draft && !full) {
+      return;
+    }
     const file = run?.file ?? tab.session.filePath;
-    const sig = logSignature(await fs.stat(file).catch(() => undefined));
+    const sig = draft ? '' : logSignature(await fs.stat(file).catch(() => undefined));
     if (!full) {
       // A tab whose log did not change is left alone; so is one not drawn yet, which a full draw is on its way to.
       if (!tab.shown || tab.shown.file !== file || tab.shown.sig === sig) {
@@ -1834,7 +1968,10 @@ export class TranscriptPanels {
     let entries: TranscriptEntry[];
     let logText = '';
     try {
-      if (run?.file) {
+      if (draft) {
+        entries = [];
+        tab.tasks = undefined;
+      } else if (run?.file) {
         // The run's own log; its nested subagents, if any, show as the tool calls that started them.
         // Read as bytes, so the prompts' images can be placed in them (fixImageRanges).
         const raw = await fs.readFile(run.file);
@@ -1894,7 +2031,9 @@ export class TranscriptPanels {
           : undefined,
       liveNotice: run ? undefined : this.liveHtml(tab),
       limits: !run && isClaude(session) ? { view: limitsView(this.currentLimits()), checking: this.usageChecker.busy } : undefined,
-      keepWarm: !run && isClaude(session) ? { view: this.keepWarmViewFor(session) } : undefined,
+      keepWarm: !run && !draft && isClaude(session) ? { view: this.keepWarmViewFor(session) } : undefined,
+      draft,
+      adoptedFrom: tab.adoptedFrom,
       highlight: tab.highlight,
       preview: tab.preview,
       insights,
@@ -1910,6 +2049,8 @@ export class TranscriptPanels {
     if (full || !shown || shown.shape !== parts.shape) {
       webview.html = buildPage(session, options, parts);
       tab.pageSetAt = Date.now();
+      // Drawn once with it: the page has moved what was typed in its box to the session's own key.
+      tab.adoptedFrom = undefined;
     } else {
       webview.postMessage(liveUpdate(shown.blocks, parts));
       if (options.liveNotice !== undefined && options.liveNotice !== tab.liveHtml) {
@@ -2067,11 +2208,13 @@ function spawnChat(exe: string, args: string[], cwd: string | undefined) {
 }
 
 /** Where the chat process starts: claude.exe (never a shell shim) in the session's own folder, or why it cannot. */
-function chatLaunch(session: SessionInfo): { exe: string; cwd?: string } | { error: string } {
+function chatLaunch(session: SessionInfo, isNew = false): { exe: string; cwd?: string } | { error: string } {
   const cwd = projectPath(session);
   if (!cwd || !existsSync(cwd)) {
     return {
-      error: `The session's folder no longer exists (${cwd || 'unknown'}). Claude Code finds a session by the folder it ran in, so it cannot be resumed from here.`,
+      error: isNew
+        ? `The folder for this new session no longer exists (${cwd || 'unknown'}), so Claude Code cannot start there.`
+        : `The session's folder no longer exists (${cwd || 'unknown'}). Claude Code finds a session by the folder it ran in, so it cannot be resumed from here.`,
     };
   }
   const standIn = process.env[STAND_IN_ENV];
@@ -2372,6 +2515,13 @@ interface HtmlOptions {
    * `view`, its keep-warm as it stands; the extension sends changes as they come.
    */
   keepWarm?: { view?: KeepWarmView };
+  /**
+   * A new Claude Code session not started yet (TranscriptTab.draft): no top-bar actions, Chat here as the message box's
+   * only target, no Remote Control button, and a placeholder that says the first message starts the session.
+   */
+  draft?: boolean;
+  /** The key the page had as a new session's tab, so the box keeps what was typed there (transcript.js). */
+  adoptedFrom?: string;
   hasClaudeCode: boolean;
   cspSource: string;
   codiconCss: string;
@@ -2703,7 +2853,8 @@ function composerData(session: SessionInfo, o: HtmlOptions) {
   const own = sourceOf(session);
   const all: ContinueTarget[] = ['claude', 'claude-chat', 'copilot-cli', 'vscode-chat'];
   const tools = [own, ...all.filter((t) => t !== own)].filter((t) => t !== 'claude-chat' || o.hasClaudeCode);
-  const targets: ComposerTarget[] = o.chat ? ['here', ...tools] : tools;
+  // A new session not started yet can only be chatted with here: there is nothing to resume or hand off elsewhere.
+  const targets: ComposerTarget[] = o.chat && o.draft ? ['here'] : o.chat ? ['here', ...tools] : tools;
   const fill = session.usage?.context ? session.usage.context.tokens / session.usage.context.limit : 0;
   // "Chat here" is the default for a Claude Code or Copilot CLI session. A remembered "claude" or "copilot-cli" (the CLI
   // in a terminal) predates it, when it was the only way to send to the session, so it counts as no choice.
@@ -2724,6 +2875,8 @@ function composerData(session: SessionInfo, o: HtmlOptions) {
       // Who works in the background, and who replies, for the message box's and the chat bar's wording.
       tool: SOURCES[own].label,
       assistant: chatSpeaker(own).name,
+      // A new session's tab: the line under the box says the first message starts it.
+      draft: !!o.draft || undefined,
       // Pasted or dropped images go with the message to Claude Code only (docs/dev/copilot-chat.md says why not Copilot).
       images: own === 'claude' ? { types: CHAT_IMAGE_TYPES, maxBytes: MAX_IMAGE_BYTES, max: MAX_IMAGES, maxTotalBytes: MAX_MESSAGE_IMAGE_BYTES } : null,
     },
@@ -2749,21 +2902,22 @@ function renderComposer(session: SessionInfo, o: HtmlOptions): string {
     <label class="chat-mode" title="${modeTitle}"><i class="codicon codicon-shield"></i><select id="chat-mode" aria-label="${copilot ? 'Tool permissions' : 'Permission mode'}"></select></label>
     <span class="chat-state" id="chat-state" aria-live="polite"></span>
     <button class="btn" id="chat-stop" title="${copilot ? 'Stop the running turn: ends its Copilot CLI process' : 'Stop the running turn'}" hidden><i class="codicon codicon-debug-stop"></i><span>Stop</span></button>
-    ${copilot ? '' : '<button class="btn" id="chat-remote" aria-pressed="false" hidden><i class="codicon codicon-remote"></i><span>Remote Control</span></button>'}
+    ${copilot || o.draft ? '' : '<button class="btn" id="chat-remote" aria-pressed="false" hidden><i class="codicon codicon-remote"></i><span>Remote Control</span></button>'}
     <button class="btn" id="chat-end" title="End the chat: closes the ${tool} process behind it" hidden><i class="codicon codicon-close"></i><span>End chat</span></button>
   </div>${copilot ? '' : '\n  <div class="chat-remote" id="chat-remote-info" role="status" hidden></div>'}`
     : '';
   const notice = o.liveNotice ?? '';
+  const prompt = o.draft ? 'Message to start a new Claude Code session' : 'Message to continue this session';
   return `<footer class="composer" id="composer" data-composer="${escapeHtml(JSON.stringify(data))}">
   <div class="live-elsewhere" id="live-elsewhere" role="status"${notice ? '' : ' hidden'}>${notice}</div>
   ${chatBar}
   <div class="composer-images" id="composer-images" aria-label="Images to send with the message" hidden></div>
   <div class="composer-note" id="composer-note" role="status" hidden></div>
   <div class="composer-box">
-    <textarea id="composer-input" rows="1" placeholder="Message to continue this session" aria-label="Message to continue this session" aria-describedby="composer-status"></textarea>
+    <textarea id="composer-input" rows="1" placeholder="${prompt}" aria-label="${prompt}" aria-describedby="composer-status"></textarea>
     <div class="composer-actions">
       <button class="btn primary" id="composer-send" title="Send (Enter). Shift+Enter adds a line."><i class="codicon codicon-send"></i><span>Send</span></button>
-      <button class="icon-btn" id="composer-more" title="Where to send" aria-haspopup="menu" aria-expanded="false" aria-controls="composer-menu"><i class="codicon codicon-chevron-up"></i></button>
+      <button class="icon-btn" id="composer-more" title="Where to send" aria-haspopup="menu" aria-expanded="false" aria-controls="composer-menu"${o.draft ? ' hidden' : ''}><i class="codicon codicon-chevron-up"></i></button>
     </div>
     <div class="composer-menu" id="composer-menu" role="menu" hidden></div>
   </div>
@@ -3085,6 +3239,15 @@ function renderSide(sections: string): string {
 </aside>`;
 }
 
+/** A new session's header chips: the folder it starts in, and that it has not started yet. */
+function renderDraftChips(session: SessionInfo): string {
+  const proj = projectPath(session);
+  return [
+    `<span class="chip" title="${escapeHtml(proj || NO_FOLDER)}"><i class="codicon codicon-folder"></i>${escapeHtml(projectName(proj))}</span>`,
+    '<span class="chip" title="Claude Code starts when you send the first message"><i class="codicon codicon-circle-large"></i>Not started</span>',
+  ].join('');
+}
+
 /** The header chips: folder, branch, dates, prompts, model, PR; for a subagent run, its agent and the parent session. */
 function renderChips(session: SessionInfo, entries: TranscriptEntry[], sub: HtmlOptions['subagent']): string {
   const proj = projectPath(session);
@@ -3178,7 +3341,7 @@ export function pageParts(session: SessionInfo, entries: TranscriptEntry[], o: H
   return {
     title: sub ? `${sub.name}: ${sub.description ?? 'subagent run'}` : session.title,
     blocks: renderBlocks(session, entries, o),
-    chips: renderChips(session, entries, sub),
+    chips: o.draft ? renderDraftChips(session) : renderChips(session, entries, sub),
     heroStats: usage ? renderStats(usage, keepWarm) : '',
     strip,
     toolCount,
@@ -3206,8 +3369,11 @@ function buildPage(session: SessionInfo, o: HtmlOptions, parts: PageParts): stri
   const keepOpen = o.preview
     ? '<button class="btn" data-cmd="keepOpen" title="This tab is reused for the next transcript you open. Keep this one in its own tab."><i class="codicon codicon-pinned"></i><span>Keep open</span></button>'
     : '';
-  // A subagent run is not a session: it can be read, but not resumed, continued, sent to or renamed.
-  const actions = sub
+  // A subagent run is not a session: it can be read, but not resumed, continued, sent to or renamed. Nor is a new
+  // session before its first message: there is nothing yet to act on.
+  const actions = o.draft
+    ? ''
+    : sub
     ? `
     <button class="btn" data-cmd="openParent" title="Back to ${escapeHtml(session.title)}"><i class="codicon codicon-arrow-left"></i><span>Back to session</span></button>
     ${keepOpen}
@@ -3225,7 +3391,11 @@ function buildPage(session: SessionInfo, o: HtmlOptions, parts: PageParts): stri
     <button class="icon-btn" data-cmd="copyId" title="Copy session ID"><i class="codicon codicon-copy"></i></button>
     <button class="icon-btn" data-cmd="openRawFile" title="Open the raw session log"><i class="codicon codicon-json"></i></button>`;
   const mark = sub ? '<span class="subagent-dot"><i class="codicon codicon-hubot"></i></span>' : `<span class="${claude ? 'claude-dot' : 'source-dot'}">${assistantMark(source)}</span>`;
-  const empty = sub ? 'This subagent run has no messages.' : 'This session has no messages yet.';
+  const empty = sub
+    ? 'This subagent run has no messages.'
+    : o.draft
+      ? `A new Claude Code session in ${escapeHtml(projectName(projectPath(session)))}. Your first message below starts it; until then nothing runs.`
+      : 'This session has no messages yet.';
   // Shown while no block has anything in it; transcript.js removes it once a live update brings one.
   const placeholder = parts.blocks.some(Boolean) ? '' : `<div class="empty"><i class="codicon codicon-comment-discussion"></i><p>${empty}</p></div>`;
 
@@ -3239,7 +3409,7 @@ function buildPage(session: SessionInfo, o: HtmlOptions, parts: PageParts): stri
 <link rel="stylesheet" href="${o.css}">
 <title>${escapeHtml(title)}</title>
 </head>
-<body class="line-${o.lineWidth ?? 'full'}${sub ? ' subagent-run' : ''}" data-session="${escapeHtml((session.key || session.id || '') + (sub ? `#${sub.agentId}` : ''))}"${o.highlight?.length ? ` data-highlight="${escapeHtml(JSON.stringify(o.highlight))}"` : ''}${o.keepWarm?.view && !sub ? ` data-keep-warm-view="${escapeHtml(JSON.stringify(o.keepWarm.view))}"` : ''}>
+<body class="line-${o.lineWidth ?? 'full'}${sub ? ' subagent-run' : ''}" data-session="${escapeHtml((session.key || session.id || '') + (sub ? `#${sub.agentId}` : ''))}"${o.adoptedFrom && !sub ? ` data-adopted-from="${escapeHtml(o.adoptedFrom)}"` : ''}${o.highlight?.length ? ` data-highlight="${escapeHtml(JSON.stringify(o.highlight))}"` : ''}${o.keepWarm?.view && !sub ? ` data-keep-warm-view="${escapeHtml(JSON.stringify(o.keepWarm.view))}"` : ''}>
 <script nonce="${nonce}">document.body.style.zoom = '${zoom}'; document.body.style.setProperty('--zoom', '${zoom}');</script>
 <nav class="topbar">
   <div class="topbar-title">${mark}<span>${escapeHtml(title)}</span></div>

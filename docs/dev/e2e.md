@@ -71,6 +71,8 @@ Windows is where it has been run. The harness has a POSIX terminal stub too, but
 - **The chat's `copilot`**, for a GitHub Copilot CLI session, is `test/e2e/stand-in-copilot.mjs`, run the same way
   when `SESSIONSAI_E2E_COPILOT` names it (see `copilotLaunch` and `spawnCopilot`). Copilot CLI sessions are written to
   the sandbox's `COPILOT_HOME` (`copilotDir`), and the `sources` setting lists them only when a scenario has one.
+- **A new session's chat** (New Session, Chat Here) starts the same stand-in `claude`, with no `--resume`, in the
+  sandbox's work folder. That is the window's one workspace folder, so no folder picker shows.
 - **The terminals** Resume, Continue, Send and New Claude Code Session open run `claudeSessions.claudeCommand` (or
   `copilotCommand` for a Copilot CLI session), which the sandbox sets to a stub (`terminal-stub.mjs`, run by a copy of
   Node's own executable, since a `.cmd` file cannot take a multi-line argument). It appends a `terminal-resume` line to
@@ -197,6 +199,13 @@ describes. `enabled: true` emits `bridge_state` `ready`, a `background_tasks_cha
 and appends a `bridge-session` record to the log. `enabled: false` replies with success and appends a `bridge-session`
 record with an empty `bridgeSessionId`. The link never connects anywhere.
 
+Started with no `--resume` (and no `--no-session-persistence`, which is Check now), it is a new session's first process
+(New Session, Chat Here; section 15 of `claude-stream-json.md`): it makes up a session id at once, so all its events
+carry it, but writes nothing until the first message. That message creates
+`<CLAUDE_CONFIG_DIR>/projects/<its folder, every other character a dash>/<id>.jsonl` (`log-created`, with `file`)
+before the turn's `init` names the id, as Claude Code does, and the turn then plays as above. A scenario finds the id in
+the `session` of the first `start` event after its own mark.
+
 A session whose log contains `no auto mode` (put it in the scenario's `prompt`) plays a Claude Code that does not
 offer Auto: started with `--permission-mode auto`, it runs in `default`, its `init` reports `default`, and it records
 `mode-refused`.
@@ -209,7 +218,7 @@ It writes what happened to it to the events file (`SESSIONSAI_E2E_EVENTS`), one 
 `turn-start`, `permission-asked`, `permission-answered` (with `behavior`, `message` and `updatedPermissions`),
 `permission-skipped`, `permission-cancelled`, `answer-after-cancel`, `question-asked`, `question-answered` (with
 `behavior`, `answers` and `message`), `remote-control` (`enabled`), `settings-write`,
-`mode-refused` (`asked`), `interrupt`, `turn-end`
+`mode-refused` (`asked`), `log-created` (`file`), `interrupt`, `turn-end`
 (`how`: `completed` or `interrupted`), `stdin-end`, `exit`. The terminal stub adds `terminal-resume` and the Claude
 Code stub `claude-code-open` and `settings`. Scenarios assert on these, because they show what the process actually saw, which the
 page alone cannot.
@@ -301,6 +310,8 @@ the `copilot-` scenarios, which set `source: 'copilot-cli'`):
 | `rc-then-message-while-finishing` | End chat mid-reply, `/rc` (turning on), then a message, which waits: it still shows as turning on, nothing comes back to the box and no notice shows. A second `/rc` is taken and ignored, with no notice either. Once the process exits, one new chat gets the message and is asked for Remote Control once, and the link shows. |
 | `rc-terminal-show-terminal` | Resume Session from the sidebar, then Chat here and `/rc` in the transcript: the notice says the session is open in a terminal and has a Show Terminal button. With the keyboard in the transcript, Show Terminal gives it to the terminal and the notice stays. `exit` in the terminal closes it; Show Terminal then changes the notice to "That terminal has closed…" with no button, and no chat process starts. |
 | `clear-refused` | `/clear` in Chat here with no chat running: the box keeps `/clear`, a notice says it isn't sent from here and has a Continue in new session button, and no chat process starts. A message then goes as usual and takes the notice away. `/reset` with the chat running is refused the same way, and no `/clear`-like turn reaches the stand-in. The notice's button starts the terminal stub with `--name "Continued: <title>"`. |
+| `new-session-chat-sidebar` | The sidebar's New Session, Chat Here (Claude Code) button opens a tab titled New session in the one workspace folder, with no picker: no top-bar actions, no ⌄ menu, no Remote Control, the chat bar showing, and the line under the box saying the first message starts a new session. Nothing starts until a message is sent. Picking Accept edits and sending starts one stand-in with no `--resume`, `--permission-mode acceptEdits` and Chat here's other flags. Its init names the session: the tab becomes that session's (its page keyed by the new id, titled by the first prompt, with Resume and Remote Control back), the reply lands in the log, the picker still says Accept edits, the sidebar lists a card for it, and exactly one new session log exists. |
+| `new-session-chat-palette-close` | The same command from the palette, text typed but not sent, then the tab closed: no stand-in starts and no session log is written. |
 | `waiting-message-queue-button` | While the ended chat finishes, the Send button reads Queue; sending with it waits and goes to the new chat as above. |
 | `waiting-message-stop` | Stop on the finishing reply with a message waiting: the reply is interrupted and the message goes to a new chat at once: its turn starts under 2.5 s after Stop, where waiting for the rest of the reply (about 4 s) would take longer. |
 | `waiting-message-after-reply-before-exit` | The stand-in lingers after its reply ends. In that gap the bar has stopped saying "finishing"; a message sent then shows as waiting, the bar says "Your message starts a new chat once the ended one has stopped…", the Send button reads Queue, and the message goes to a new chat once the process has exited. |

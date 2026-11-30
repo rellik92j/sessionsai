@@ -158,12 +158,15 @@ export function questionAnswers(questions: readonly AskQuestion[], picks: unknow
   return answers;
 }
 
-/** The command line of the chat process (doc section 9). */
-export function chatArgs(sessionId: string, mode: PermissionMode): string[] {
+/**
+ * The command line of the chat process (doc section 9). With no `sessionId` it is a new session's (doc section 15): the
+ * same flags with `--resume` left out, so the first message starts the session and its `init` names it. A flag that
+ * applies from the first turn (a model, SA-119) goes here, for both.
+ */
+export function chatArgs(sessionId: string | undefined, mode: PermissionMode): string[] {
   return [
     '-p',
-    '--resume',
-    sessionId,
+    ...(sessionId === undefined ? [] : ['--resume', sessionId]),
     '--input-format',
     'stream-json',
     '--output-format',
@@ -626,7 +629,17 @@ export function resolveClaudeExecutable(command: string, env: ResolveEnv): { exe
 
 export type LivePiece =
   /** `images`: how many images went with it. */
-  | { kind: 'user'; id: number; text: string; images?: number; uuid?: string; queued?: boolean; expire?: boolean }
+  | {
+      kind: 'user';
+      id: number;
+      text: string;
+      images?: number;
+      uuid?: string;
+      queued?: boolean;
+      expire?: boolean;
+      /** When it went to the process (not while queued), so a log read can find its record before the replay names it. */
+      sentAt?: number;
+    }
   | { kind: 'text' | 'thinking'; id: number; text: string; messageId?: string; index?: number; uuid?: string; streaming: boolean; expire?: boolean }
   | {
       kind: 'tool';
@@ -694,7 +707,7 @@ export interface TurnEnd {
 export interface ApplyResult {
   reply?: string;
   turnEnd?: TurnEnd;
-  init?: { permissionMode?: string; model?: string };
+  init?: { permissionMode?: string; model?: string; sessionId?: string };
   /** A main-thread `assistant` event's usage: what that API request read from and wrote to the prompt cache. */
   request?: RequestUsage;
   /** The process answered one of the chat's own control requests (`control_response`). */
@@ -750,6 +763,11 @@ function resultText(content: unknown): string {
   }
   return Array.isArray(content) ? content.map((c) => str(obj(c)?.text) ?? '').join('\n') : '';
 }
+
+/** How much earlier than a bubble was sent its logged record may be dated and still be its (clock rounding). */
+const CLAIM_SLACK_MS = 2_000;
+/** The most log lines, from the end, a log read looks through for the records of bubbles still without a uuid. */
+const CLAIM_MAX_LINES = 2_000;
 
 /**
  * The turn as it streams in: the user's messages straight away, the reply as it arrives, and what the log will not
@@ -870,7 +888,7 @@ export class LiveChat {
     if (!queued) {
       this.pieces = this.pieces.filter((p) => p.kind !== 'notice' && !(p.kind === 'permission' && p.state !== 'pending'));
     }
-    this.pieces.push({ kind: 'user', id: this.nextId++, text, images: images || undefined, queued: queued || undefined });
+    this.pieces.push({ kind: 'user', id: this.nextId++, text, images: images || undefined, queued: queued || undefined, sentAt: queued ? undefined : Date.now() });
   }
 
   /** The oldest queued message is now on its way to Claude. */
@@ -878,6 +896,7 @@ export class LiveChat {
     const p = this.pieces.find((x) => x.kind === 'user' && x.queued);
     if (p && p.kind === 'user') {
       p.queued = undefined;
+      p.sentAt = Date.now();
     }
   }
 
@@ -932,7 +951,8 @@ export class LiveChat {
       }
       case 'system': {
         if (ev.subtype === 'init') {
-          return { changed: false, init: { permissionMode: str(ev.permissionMode), model: str(ev.model) } };
+          const sessionId = str(ev.session_id);
+          return { changed: false, init: { permissionMode: str(ev.permissionMode), model: str(ev.model), ...(sessionId ? { sessionId } : {}) } };
         }
         if (ev.subtype === 'permission_denied') {
           return { changed: this.denied(str(ev.tool_use_id), str(ev.tool_name), str(ev.decision_reason) ?? str(ev.message)) };
@@ -1047,6 +1067,10 @@ export class LiveChat {
   private user(ev: Record<string, unknown>): boolean {
     const uuid = str(ev.uuid);
     if (ev.isReplay === true) {
+      // Found in the log already (claimLogged), and maybe dropped since: it names no other bubble.
+      if (uuid && (this.logged.has(uuid) || this.pieces.some((x) => x.kind === 'user' && x.uuid === uuid))) {
+        return false;
+      }
       const p = this.pieces.find((x) => x.kind === 'user' && !x.uuid);
       if (p && p.kind === 'user' && uuid) {
         p.uuid = uuid;
@@ -1193,6 +1217,7 @@ export class LiveChat {
    * True when anything was dropped.
    */
   forget(logText: string): boolean {
+    this.claimLogged(logText);
     const before = this.pieces.length;
     this.pieces = this.pieces.filter((p) => {
       if (p.kind === 'notice') {
@@ -1204,11 +1229,85 @@ export class LiveChat {
         return p.state === 'pending' || !p.expire;
       }
       if (p.uuid) {
-        return !logText.includes(`"${this.logKey}":"${p.uuid}"`);
+        const inLog = logText.includes(`"${this.logKey}":"${p.uuid}"`);
+        if (inLog && p.kind === 'user') {
+          this.logged.add(p.uuid);
+        }
+        return !inLog;
       }
       return !p.expire;
     });
     return this.pieces.length !== before;
+  }
+
+  /**
+   * Prompts the log shows that were dropped from the pending part, by uuid, so their replay, which may come later
+   * (claimLogged), does not name another bubble.
+   */
+  protected readonly logged = new Set<string>();
+
+  /**
+   * Claude Code logs a prompt as its turn starts but replays it, with its uuid, only just before the first assistant
+   * message (doc section 1), and the reply's own record may come only as the reply ends. A log read in between showed
+   * the prompt twice, logged and pending, for the rest of the reply. So a sent bubble still without a uuid takes the
+   * uuid of the first user record logged since it was sent (CLAIM_SLACK_MS before, for clock rounding) with the same
+   * text, not taken by another; forget then drops it. Only the log's tail is read: records are appended, so the scan
+   * stops at the first record older than the oldest such bubble (or after CLAIM_MAX_LINES lines).
+   */
+  private claimLogged(logText: string): void {
+    const waiting = this.pieces.filter((p): p is Extract<LivePiece, { kind: 'user' }> => p.kind === 'user' && !p.uuid && !p.queued && p.sentAt !== undefined);
+    if (!waiting.length || this.logKey !== 'uuid') {
+      return;
+    }
+    const since = Math.min(...waiting.map((p) => p.sentAt!)) - CLAIM_SLACK_MS;
+    const taken = new Set<string>(this.logged);
+    for (const p of this.pieces) {
+      if (p.kind === 'user' && p.uuid) {
+        taken.add(p.uuid);
+      }
+    }
+    const records: { uuid: string; text: string; at: number }[] = [];
+    let end = logText.length;
+    for (let n = 0; end > 0 && n < CLAIM_MAX_LINES; n++) {
+      const start = logText.lastIndexOf('\n', end - 1) + 1;
+      const line = logText.slice(start, end).trim();
+      end = start - 1;
+      const at = Date.parse(/"timestamp":"([^"]+)"/.exec(line)?.[1] ?? '');
+      if (Number.isNaN(at)) {
+        continue;
+      }
+      if (at < since) {
+        break;
+      }
+      if (!line.includes('"user"')) {
+        continue;
+      }
+      let rec: Record<string, unknown> | undefined;
+      try {
+        rec = obj(JSON.parse(line));
+      } catch {
+        // A torn line: skipped, as everywhere.
+        continue;
+      }
+      const uuid = str(rec?.uuid);
+      if (!rec || rec.type !== 'user' || rec.isMeta === true || !uuid || taken.has(uuid)) {
+        continue;
+      }
+      const content = obj(rec.message)?.content;
+      const blocks = Array.isArray(content) ? content.map(obj) : undefined;
+      if (blocks?.some((b) => b?.type === 'tool_result')) {
+        continue;
+      }
+      const text = typeof content === 'string' ? content : (blocks ?? []).map((b) => (b?.type === 'text' ? str(b.text) ?? '' : '')).join('');
+      records.unshift({ uuid, text: text.trim(), at });
+    }
+    for (const p of waiting) {
+      const r = records.find((x) => !taken.has(x.uuid) && x.text === p.text.trim() && x.at >= p.sentAt! - CLAIM_SLACK_MS);
+      if (r) {
+        p.uuid = r.uuid;
+        taken.add(r.uuid);
+      }
+    }
   }
 
   /** A turn's notes to drop at the next log read (an interrupted or crashed turn). */
@@ -1237,7 +1336,13 @@ export interface ChatChild {
 export type Spawner = (exe: string, args: string[], cwd: string | undefined) => ChatChild;
 
 export interface ChatOptions {
-  sessionId: string;
+  /**
+   * The session to resume. Undefined for a new session (doc section 15): the first process starts without `--resume`,
+   * and once its `init` names the session (onSessionId), every later process resumes that id.
+   */
+  sessionId: string | undefined;
+  /** A new session's id, from the first `init` that names one; called once. */
+  onSessionId?: (sessionId: string) => void;
   /** Where to start the process: the executable and the session's folder, or why it cannot start. Asked at each start. */
   launch: () => { exe: string; cwd?: string } | { error: string };
   mode: PermissionMode;
@@ -1415,7 +1520,11 @@ export class ClaudeChat implements SessionChat {
   /** When the chat last asked for the usage limits (0: never). */
   private usageAskedAt = 0;
 
+  /** The session the next process resumes; undefined until a new session's first `init` names it. */
+  private sessionId: string | undefined;
+
   constructor(private readonly opts: ChatOptions) {
+    this.sessionId = opts.sessionId;
     this.mode = opts.mode;
     this.picked = opts.mode;
     this.live.decline = opts.mode === 'deny' ? DENY_MESSAGE : undefined;
@@ -1739,7 +1848,7 @@ export class ClaudeChat implements SessionChat {
       return false;
     }
     this.backToPicked();
-    const args = [...chatArgs(this.opts.sessionId, this.mode), ...(this.opts.extraArgs ?? [])];
+    const args = [...chatArgs(this.sessionId, this.mode), ...(this.opts.extraArgs ?? [])];
     this.opts.log(`Starting: ${where.exe} ${args.join(' ')}${where.cwd ? ` (in ${where.cwd})` : ''}`);
     let child: ChatChild;
     try {
@@ -1893,6 +2002,12 @@ export class ClaudeChat implements SessionChat {
       if (r.init) {
         this.initModel = r.init.model ?? this.initModel;
         this.opts.onInit?.(r.init);
+      }
+      if (this.sessionId === undefined && r.init?.sessionId && !unsafeClaudeSessionId(r.init.sessionId)) {
+        // A new session's first init names it (doc section 15): a restart from here on resumes it, never starts another.
+        this.sessionId = r.init.sessionId;
+        this.opts.log(`New session ${r.init.sessionId}.`);
+        this.opts.onSessionId?.(r.init.sessionId);
       }
       const asked = r.init?.permissionMode ? this.awaitingInitMode : undefined;
       if (r.init?.permissionMode) {

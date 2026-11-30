@@ -32,7 +32,7 @@
 // A session whose log has "no auto mode" in it (its synthetic first prompt) refuses --permission-mode auto: it runs
 // in default and its init reports default.
 
-import { appendFileSync, readdirSync, readFileSync, existsSync } from 'node:fs';
+import { appendFileSync, readdirSync, readFileSync, existsSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 
@@ -44,7 +44,11 @@ const MODEL = 'claude-stand-in';
 const VERSION = '2.1.332';
 
 const args = process.argv.slice(2);
-const sessionId = args[args.indexOf('--resume') + 1];
+// Started with no --resume (and no --no-session-persistence, which is Check now below), it is a new session's first
+// process (New Session, Chat Here; docs/dev/claude-stream-json.md section 15): its id is made up now, and its log is
+// written only once the first message comes, before that turn's init names the session, as Claude Code does.
+const newSession = !args.includes('--resume') && !args.includes('--no-session-persistence');
+const sessionId = newSession ? randomUUID() : args[args.indexOf('--resume') + 1];
 // A `setMode` grant (Allow for this session) changes it for the rest of the process, as Claude Code does.
 let permissionMode = args.includes('--permission-mode') ? args[args.indexOf('--permission-mode') + 1] : 'default';
 /** `Bash(<rule>)` allow rules granted for this process by Allow for this session. */
@@ -121,14 +125,26 @@ if (!args.includes('--resume') && args.includes('--no-session-persistence') && a
   await new Promise(() => {});
 }
 
-const logFile = findLog();
+/** A new session's log: <CLAUDE_CONFIG_DIR>/projects/<the folder, every other character a dash>/<id>.jsonl. */
+const newLog = () => path.join(process.env.CLAUDE_CONFIG_DIR ?? '', 'projects', process.cwd().replace(/[^a-zA-Z0-9]/g, '-'), `${sessionId}.jsonl`);
+const logFile = newSession ? newLog() : findLog();
 if (!sessionId || !args.includes('-p') || !logFile) {
   process.stderr.write(`stand-in claude: no session ${sessionId} under CLAUDE_CONFIG_DIR, or not started with -p\n`);
   note('refused', { args });
   process.exit(1);
 }
 
+/** A new session's log is created by its first message (ensureLog), as Claude Code creates it. */
+function ensureLog() {
+  if (newSession && !existsSync(logFile)) {
+    mkdirSync(path.dirname(logFile), { recursive: true });
+    appendFileSync(logFile, JSON.stringify({ type: 'session-owner', sessionId }) + '\n');
+    note('log-created', { file: logFile });
+  }
+}
+
 let lastUuid = (() => {
+  if (!existsSync(logFile)) return null;
   const lines = readFileSync(logFile, 'utf8').split('\n').filter((l) => l.trim());
   for (let i = lines.length - 1; i >= 0; i--) {
     try {
@@ -144,7 +160,7 @@ const cwd = process.cwd();
 
 // A session whose log says "no auto mode" plays a Claude Code that does not offer auto (an older version, or an account
 // without it): started with --permission-mode auto, it runs in default, and its init says so.
-if (permissionMode === 'auto' && readFileSync(logFile, 'utf8').includes('no auto mode')) {
+if (permissionMode === 'auto' && existsSync(logFile) && readFileSync(logFile, 'utf8').includes('no auto mode')) {
   permissionMode = 'default';
   note('mode-refused', { asked: 'auto' });
 }
@@ -526,6 +542,7 @@ async function runTurn(text, blocks) {
   if (/lingering/i.test(text)) {
     lingering = true;
   }
+  ensureLog();
   out({ type: 'system', subtype: 'init', session_id: sessionId, model: MODEL, permissionMode, tools: ['Bash', 'Edit', 'Read', 'Write'], claude_code_version: VERSION, cwd });
   const uuid = logRecord({ type: 'user', message: { role: 'user', content }, promptId: randomUUID(), permissionMode, origin: { kind: 'human' } });
   await sleep(150);

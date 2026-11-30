@@ -72,6 +72,47 @@ test('the chat process is resumed in stream-json mode with an explicit permissio
   });
 });
 
+test('a new session starts with the same flags as Chat here, minus --resume (doc section 15)', () => {
+  for (const mode of ['ask', 'acceptEdits', 'plan', 'auto', 'deny']) {
+    const resumed = chatArgs('sess-0001', mode);
+    const fresh = chatArgs(undefined, mode);
+    assert.ok(!fresh.includes('--resume'), mode);
+    assert.deepEqual(fresh, resumed.filter((a, i) => a !== '--resume' && resumed[i - 1] !== '--resume'), mode);
+    // The permission mode applies from the first turn.
+    assert.equal(fresh[fresh.indexOf('--permission-mode') + 1], resumed[resumed.indexOf('--permission-mode') + 1], mode);
+  }
+});
+
+test('a prompt logged before its replay leaves the pending part at that log read, and its replay then names no other bubble', () => {
+  const live = new LiveChat();
+  const rec = (uuid, content, at, extra = {}) => JSON.stringify({ type: 'user', message: { role: 'user', content }, uuid, timestamp: new Date(at).toISOString(), ...extra });
+  const old = Date.now() - 60_000;
+  live.addUser('ok', false);
+  live.addUser('next one', true);
+  const now = Date.now();
+  // An older prompt with the same text, a tool result and a meta record are never this bubble's.
+  const log = [
+    rec('u-old', 'ok', old),
+    rec('u-tool', [{ type: 'tool_result', tool_use_id: 't', content: 'ok' }], now + 10),
+    rec('u-meta', 'ok', now + 20, { isMeta: true }),
+    'not json "timestamp":"x" "user"',
+  ].join('\n');
+  assert.equal(live.forget(log), false, 'nothing of this turn is logged yet');
+  assert.equal(live.pieces.filter((p) => p.kind === 'user').length, 2);
+  // Its own record, logged as the turn starts: the bubble goes at once, before the replay.
+  assert.equal(live.forget(log + '\n' + rec('u-new', 'ok', now + 30) + '\n'), true);
+  assert.deepEqual(live.pieces.filter((p) => p.kind === 'user').map((p) => p.text), ['next one']);
+  // The replay that follows does not hand its uuid to the queued bubble.
+  live.apply({ type: 'user', message: { role: 'user', content: 'ok' }, uuid: 'u-new', isReplay: true });
+  assert.equal(live.pieces.find((p) => p.kind === 'user').uuid, undefined);
+  // The queued one, once sent, is matched by its own record; a text with images matches its text blocks.
+  live.markSent();
+  live.addUser('look', false, 1);
+  const later = Date.now() + 40;
+  assert.equal(live.forget([rec('u-next', 'next one', later), rec('u-img', [{ type: 'text', text: 'look' }, { type: 'image', source: {} }], later + 1)].join('\n')), true);
+  assert.deepEqual(live.pieces.filter((p) => p.kind === 'user'), []);
+});
+
 test('a session id a shell could act on is refused before it is typed into a terminal', () => {
   for (const id of ['c0c0c0c0-0000-4000-8000-000000000001', 'agent-a2222222222222222', 'abc_DEF.9-x', '1.0']) {
     assert.equal(unsafeClaudeSessionId(id), undefined, `${id} is accepted`);
@@ -98,7 +139,7 @@ test('a turn streams in, a tool request is denied with the neutral message (decl
     const t = live.pieces.find((p) => p.kind === 'text');
     if (t) texts.push(t.text);
   }
-  assert.deepEqual(init, { permissionMode: 'default', model: 'claude-haiku-test' });
+  assert.deepEqual(init, { permissionMode: 'default', model: 'claude-haiku-test', sessionId: 'sess-0001' });
   // Text grew delta by delta before the finished block replaced it.
   assert.ok(texts.includes("I'll create "));
   assert.ok(texts.includes("I'll create the file."));
@@ -313,6 +354,84 @@ test('one process takes several turns; a message typed during a turn waits for i
   assert.equal(chat.status.running, true);
   assert.deepEqual(chat.status.lastTurn, { cost: 0.01, durationMs: 1000, error: undefined, interrupted: undefined });
   assert.equal(chatStateMessage(chat.status, 'default').last, 'Last turn $0.01 · 1.0s');
+});
+
+const newSessionStream = fs
+  .readFileSync(path.join(__dirname, 'fixtures', 'claude-stream', 'new-session.jsonl'), 'utf8')
+  .split('\n')
+  .filter(Boolean)
+  .map((l) => JSON.parse(l));
+const NEW_ID = 'c0c0c0c0-0000-4000-8000-00000000new1';
+
+test('a new session: nothing starts before the first message, which starts claude with no --resume; its init names the session, and a restart resumes it', async () => {
+  const ids = [];
+  const { chat, spawns } = makeChat({ sessionId: undefined, mode: 'acceptEdits', onSessionId: (id) => ids.push(id) });
+  await tick();
+  assert.equal(spawns.length, 0, 'no process until a message is sent');
+  assert.equal(chat.active, false);
+
+  chat.send('Say ok.');
+  await tick();
+  assert.equal(spawns.length, 1);
+  const { child, args, cwd } = spawns[0];
+  assert.deepEqual(args, chatArgs(undefined, 'acceptEdits'));
+  assert.equal(cwd, '/work/demo');
+  assert.deepEqual(child.users(), ['Say ok.']);
+
+  // An unknown event type in the stream is skipped; the turn still ends.
+  child.say(...newSessionStream);
+  await tick();
+  assert.deepEqual(ids, [NEW_ID], 'told once, from the first init');
+  assert.equal(chat.status.busy, false);
+  assert.equal(chat.status.mode, 'acceptEdits', 'the picked mode held from the first turn');
+  assert.ok(chat.live.pieces.some((p) => p.kind === 'text' && p.text === 'ok'));
+
+  // Every later init names the same session: it is not reported again.
+  chat.send('again');
+  await tick();
+  child.say(newSessionStream[0], newSessionStream.at(-1));
+  await tick();
+  assert.deepEqual(ids, [NEW_ID]);
+
+  // A new permission mode restarts the process: the new one resumes the session the first one started.
+  chat.setMode('plan');
+  await tick();
+  await tick();
+  chat.send('next');
+  await tick();
+  await tick();
+  assert.equal(spawns.length, 2);
+  assert.deepEqual(spawns[1].args, chatArgs(NEW_ID, 'plan'));
+  spawns[1].child.say(result());
+  await tick();
+  await chat.end(50);
+});
+
+test('a new session whose first init names no usable id keeps starting new ones, and is never told an unsafe id', async () => {
+  const ids = [];
+  const { chat, spawns } = makeChat({ sessionId: undefined, onSessionId: (id) => ids.push(id) });
+  chat.send('one');
+  await tick();
+  const { child } = spawns[0];
+  child.say({ ...newSessionStream[0], session_id: 'x&calc' }, newSessionStream.at(-1));
+  await tick();
+  child.say({ ...newSessionStream[0], session_id: '' }, newSessionStream.at(-1));
+  await tick();
+  assert.deepEqual(ids, []);
+  await chat.end(50);
+  chat.send('ignored after end');
+  assert.equal(spawns.length, 1);
+});
+
+test('a resumed chat is never told a session id, even when init names another (the /clear case, doc section 13)', async () => {
+  const ids = [];
+  const { chat, spawns } = makeChat({ onSessionId: (id) => ids.push(id) });
+  chat.send('hi');
+  await tick();
+  spawns[0].child.say(newSessionStream[0], newSessionStream.at(-1));
+  await tick();
+  assert.deepEqual(ids, []);
+  await chat.end(50);
 });
 
 test('in the decline-prompts mode, a can_use_tool request is answered with the deny on stdin', async () => {
