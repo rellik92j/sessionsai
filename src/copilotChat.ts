@@ -5,7 +5,7 @@
 // No VS Code imports here, so it can be unit-tested with plain Node.
 
 import { toolHint } from './sessionParser';
-import { ChatChild, ChatStatus, ExecutableSpec, LiveChat, LivePiece, SessionChat } from './claudeChat';
+import { ChatChild, ChatMessage, ChatStatus, ExecutableSpec, LiveChat, LivePiece, SessionChat } from './claudeChat';
 import { GROUP_KILL_GRACE_MS } from './copilotProcess';
 
 /**
@@ -465,6 +465,17 @@ export class CopilotChat implements SessionChat {
     }
     this.kill();
     this.opts.onChange();
+  }
+
+  /** One waiting message out of the queue (SA-117); the running turn, and the other messages, carry on as they were. */
+  takeQueued(id: number): ChatMessage | undefined {
+    const at = this.live.takeQueued(id, this.queue.length);
+    if (at < 0) {
+      return undefined;
+    }
+    const [text] = this.queue.splice(at, 1);
+    this.opts.onChange();
+    return { text };
   }
 
   /** Applies from the next message: each turn is a new process with its own allowances. */

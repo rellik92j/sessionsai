@@ -378,10 +378,13 @@ export function renderLive(
   for (const p of pieces) {
     if (p.kind === 'user') {
       flush();
+      // A queued message can be taken back on its own (SA-117): Edit puts it in the message box, Remove drops it.
       const pill = p.queued
-        ? '<span class="pill" title="Sent after the running turn ends"><i class="codicon codicon-history"></i>queued</span>'
+        ? '<span class="pill" title="Sent after the running turn ends"><i class="codicon codicon-history"></i>queued</span>' +
+          `<span class="queued-actions"><button class="icon-btn" data-queued="edit" data-id="${p.id}" title="Edit: back to the message box, out of the queue" aria-label="Edit queued message"><i class="codicon codicon-edit"></i></button>` +
+          `<button class="icon-btn" data-queued="remove" data-id="${p.id}" title="Remove from the queue" aria-label="Remove queued message"><i class="codicon codicon-trash"></i></button></span>`
         : '';
-      out.push(`<div class="msg user chat-pending"><div class="msg-meta">${pill}You</div><div class="bubble">${userBody(p.text, p.images)}</div></div>`);
+      out.push(`<div class="msg user chat-pending${p.queued ? ' queued' : ''}"><div class="msg-meta">${pill}You</div><div class="bubble">${userBody(p.text, p.images)}</div></div>`);
     } else {
       reply.push(renderPiece(p, active));
     }

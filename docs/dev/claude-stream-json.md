@@ -40,6 +40,14 @@ not an error. It runs as its own turn after the first, with its own `result` (`r
 stdin straight after writing it still lets the queued turn run. The first turn's `result` said `queued_turn_count: 0`
 even though a turn was waiting, so do not rely on that field to know whether more is coming.
 
+**A line written mid-turn does not reach Claude mid-turn.** In the terminal, a prompt typed while Claude works reaches
+it once the running tool calls finish, inside the same turn (the log records it as a `queued_command` attachment). The
+probe above found nothing like that in stream-json: the second line ran as a turn of its own after the first, with its
+own `result`. So writing a queued message to stdin early would not get it to Claude any sooner, and once written it
+could no longer be edited or removed. The chat therefore keeps messages typed during a turn in its own queue and writes
+the next one after the `result` (SA-117 lets the user edit or remove each one while it waits). This was not probed
+again on a newer CLI: a version that delivers stdin lines mid-turn would make earlier sending worth a look.
+
 `--replay-user-messages` echoes each user line back on stdout with `"isReplay":true` and the `uuid` the CLI gave it
 in the session log. The echo comes late, just before the first assistant message, so show the user's bubble
 immediately rather than waiting for it. The log has the prompt's record well before that, as the turn starts, and the

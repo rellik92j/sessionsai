@@ -524,6 +524,13 @@
         const b = e.target.closest('button[data-notice]');
         if (b) vscode.postMessage({ command: b.dataset.notice });
       });
+      // Edit / Remove on a queued message (SA-117): it leaves the queue; Edit brings it back to the box (chatRestore).
+      chatLive?.addEventListener('click', (e) => {
+        const b = e.target.closest('button[data-queued]');
+        if (!b || b.disabled) return;
+        b.closest('.queued-actions')?.querySelectorAll('button').forEach((x) => (x.disabled = true));
+        vscode.postMessage({ command: 'chatQueued', action: b.dataset.queued, id: Number(b.dataset.id) });
+      });
       // Allow / Allow for this session / Always allow / Deny on a permission card. The buttons go inactive at once; the
       // extension redraws the card.
       chatLive?.addEventListener('click', (e) => {
@@ -867,6 +874,8 @@
           renderImages();
         }
         grow();
+        // Edit on a queued message: the box is where it is edited now.
+        if (e.data.focus) input.focus();
       } else if (e.data?.type === 'promoted') {
         // Chatting keeps this tab, so it is no longer the shared preview tab.
         document.querySelector('[data-cmd="keepOpen"]')?.remove();

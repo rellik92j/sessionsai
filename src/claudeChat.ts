@@ -973,6 +973,21 @@ export class LiveChat {
     this.pieces = this.pieces.filter((p) => !(p.kind === 'user' && p.queued));
   }
 
+  /**
+   * One message still waiting is taken back (Edit or Remove on its bubble, SA-117): its bubble goes, and the answer is
+   * its place among the `waiting` messages of the chat's queue, or -1 when it is not waiting (sent since, or gone).
+   * Queued bubbles and the queue go in step (addUser, markSent, dropQueued), so the nth queued bubble is the nth message
+   * waiting; when the two disagree in number nothing is taken, rather than the wrong message.
+   */
+  takeQueued(id: number, waiting: number): number {
+    const queued = this.pieces.filter((p) => p.kind === 'user' && p.queued);
+    const at = queued.length === waiting ? queued.findIndex((p) => p.id === id) : -1;
+    if (at >= 0) {
+      this.pieces = this.pieces.filter((p) => p.id !== id);
+    }
+    return at;
+  }
+
   /** Nothing reached Claude (the process would not start): every message not yet in the log goes. */
   dropUnsent(): void {
     this.pieces = this.pieces.filter((p) => !(p.kind === 'user' && !p.uuid));
@@ -1511,6 +1526,11 @@ export interface SessionChat {
   denyWithNote?(requestId: string, note: unknown): boolean;
   /** Stop: ends the running turn; messages still waiting go back to the message box. */
   interrupt(): void;
+  /**
+   * Takes one message still waiting out of the queue, by its bubble's id (LivePiece `id`), and leaves the running turn
+   * alone: the message and its images, or undefined when it is no longer waiting. Edit and Remove on a queued bubble.
+   */
+  takeQueued(id: number): ChatMessage | undefined;
   setMode(mode: string): void;
   /** A new model, from the next turn. Only a CLI whose model can be picked here (Claude Code) implements this. */
   setModel?(model: string): void;
@@ -1899,6 +1919,17 @@ export class ClaudeChat implements SessionChat {
       this.write(interruptLine(`interrupt-${++this.requestSeq}`));
     }
     this.opts.onChange();
+  }
+
+  /** One waiting message out of the queue (SA-117); the running turn, and the other messages, carry on as they were. */
+  takeQueued(id: number): ChatMessage | undefined {
+    const at = this.live.takeQueued(id, this.queue.length);
+    if (at < 0) {
+      return undefined;
+    }
+    const [message] = this.queue.splice(at, 1);
+    this.opts.onChange();
+    return message;
   }
 
   /**
