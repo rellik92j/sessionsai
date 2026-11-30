@@ -711,6 +711,29 @@ test('the pending part shows the message at once, a typing indicator, and the re
   assert.equal(renderLive([], false), '');
 });
 
+test('a queued bubble has Edit and Remove, by its id; a sent one has neither (SA-117)', () => {
+  const live = new LiveChat();
+  live.addUser('Running', false);
+  live.addUser('Waiting one', true);
+  live.addUser('Waiting two', true);
+  const [running, one, two] = live.pieces;
+  const html = renderLive(live.pieces, true);
+  assert.equal(html.match(/data-queued="edit"/g).length, 2);
+  assert.equal(html.match(/data-queued="remove"/g).length, 2);
+  assert.match(html, new RegExp(`data-queued="edit" data-id="${one.id}"`));
+  assert.match(html, new RegExp(`data-queued="remove" data-id="${two.id}"`));
+  assert.doesNotMatch(html, new RegExp(`data-id="${running.id}"`));
+  // Its place among the waiting, and its bubble goes; the queue it is told of must match, or nothing is taken.
+  assert.equal(live.takeQueued(two.id, 3), -1, 'a queue of another length: not taken');
+  assert.equal(live.pieces.length, 3);
+  assert.equal(live.takeQueued(running.id, 2), -1, 'not queued');
+  assert.equal(live.takeQueued(two.id, 2), 1);
+  assert.deepEqual(live.pieces.map((p) => p.text), ['Running', 'Waiting one']);
+  assert.equal(live.takeQueued(two.id, 1), -1, 'already gone');
+  assert.equal(live.takeQueued(one.id, 1), 0);
+  assert.doesNotMatch(renderLive(live.pieces, true), /data-queued/);
+});
+
 test('messages waiting for an ended chat show after its finishing reply, marked as waiting (SA-32)', () => {
   const live = new LiveChat();
   live.addUser('Finish this', false);

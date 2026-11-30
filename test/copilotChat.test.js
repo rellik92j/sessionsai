@@ -292,6 +292,26 @@ test('consecutive messages continue the same session, one turn at a time; a mode
   assert.ok(!chat.live.pieces.some((p) => p.kind === 'user' && p.queued));
 });
 
+test('one queued message is taken out while the turn runs on; the next turn is the one after it (SA-117)', async () => {
+  const { chat, spawns, unsent } = makeChat();
+  chat.send('running');
+  chat.send('drop me');
+  chat.send('keep me');
+  const id = (text) => chat.live.pieces.find((p) => p.kind === 'user' && p.text === text).id;
+  assert.deepEqual(chat.takeQueued(id('drop me')), { text: 'drop me' });
+  assert.equal(chat.takeQueued(id('running')), undefined, 'the running one is not queued');
+  assert.equal(chat.status.queued, 1);
+  assert.ok(!spawns[0].child.killed, 'the running turn is not stopped');
+  assert.ok(chat.status.busy);
+  assert.deepEqual(unsent, []);
+  assert.deepEqual(chat.live.pieces.filter((p) => p.kind === 'user').map((p) => p.text), ['running', 'keep me']);
+  spawns[0].child.say(userRecord('u-1'));
+  spawns[0].child.exit(0);
+  assert.equal(spawns.length, 2);
+  assert.equal(spawns[1].child.stdinText, 'keep me');
+  assert.equal(chat.takeQueued(id('keep me')), undefined, 'sent since');
+});
+
 test('Stop kills the running turn, marks it stopped, and gives back what was waiting', async () => {
   const { chat, spawns, unsent } = makeChat();
   chat.send('long one');

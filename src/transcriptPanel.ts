@@ -235,6 +235,7 @@ const SESSION_ACTIONS = new Set([
   'rename',
   'chatSend',
   'chatStop',
+  'chatQueued',
   'chatMode',
   'chatModel',
   'chatEnd',
@@ -1328,6 +1329,17 @@ export class TranscriptPanels {
         case 'chatStop':
           (tab.chat ?? tab.ending)?.interrupt();
           break;
+        case 'chatQueued': {
+          // Edit or Remove on a queued bubble (SA-117): that one message leaves the queue and the running turn carries
+          // on. Edit puts it back in the message box, images and all. One sent meanwhile is not taken: drawn again.
+          const taken = typeof msg.id === 'number' ? tab.chat?.takeQueued(msg.id) : undefined;
+          if (taken && msg.action === 'edit') {
+            panelPost(tab, { ...restoreMessages([taken]), focus: true });
+          } else if (!taken) {
+            this.postChat(tab);
+          }
+          break;
+        }
         case 'chatMode': {
           const mode = chatModeFor(tab.session, msg.mode);
           if (mode) {

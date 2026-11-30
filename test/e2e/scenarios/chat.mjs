@@ -620,6 +620,32 @@ const COPILOT_SCENARIOS = [
     },
   },
   {
+    // Edit and Remove on queued messages (SA-117). No "edit" or "hold" in the texts: those words change the stand-in's turn.
+    name: 'copilot-queued-change-and-remove',
+    source: COPILOT,
+    prompt: 'E2E Copilot change and remove queued messages',
+    async run(ctx) {
+      const change = 'Change this one first.';
+      const drop = 'Drop this one.';
+      const keep = 'Keep this one.';
+      await queueBehindReply(ctx, [change, drop, keep]);
+      await queuedAction(ctx, change, 'edit');
+      await waitFor('the message back in the box', async () => (await composerText(ctx)) === change, 5_000);
+      await queuedAction(ctx, drop, 'remove');
+      assert((await composerText(ctx)) === change, 'Remove changed the box');
+      assert((await queuedShown(ctx)).some((t) => t.includes(keep)), 'the last queued message went too');
+      // Its turn-end says the running turn's process was not killed.
+      await turnCarriedOn(ctx, COPILOT);
+      await waitFor('the next turn to start', () => starts(ctx).length === 2, 15_000);
+      await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text === keep, 15_000);
+      await waitFor('that turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 2, 30_000);
+      await new Promise((r) => setTimeout(r, 1_000));
+      assert(starts(ctx).length === 2, `${starts(ctx).length} turns started`);
+      assert(!copilotUsers(ctx).some((t) => t === change || t === drop), 'the session log has a message taken out of the queue');
+      assert((await composerText(ctx)) === change, 'the box changed');
+    },
+  },
+  {
     name: 'copilot-stop-before-taken',
     source: COPILOT,
     prompt: 'E2E Copilot stop before the message is taken',
@@ -849,7 +875,92 @@ const overlayImage = async (ctx) => (await transcript(ctx)).evaluate(() => docum
 const composerNote = async (ctx) =>(await transcript(ctx)).$eval('#composer-note', (el) => (el.hidden ? '' : el.textContent || ''));
 
 // ---------- the scenarios ----------
+// ---------- Edit and Remove on a queued message (SA-117) ----------
+
+/** The queued bubbles in the pending part, by their text. */
+const queuedShown = async (ctx) => (await transcript(ctx)).$$eval('#chat-live .chat-pending.queued .bubble', (els) => els.map((el) => el.textContent || ''));
+
+/** Presses Edit or Remove on the queued bubble showing `text`; waits until that bubble has gone. */
+async function queuedAction(ctx, text, action) {
+  const frame = await transcript(ctx);
+  await frame.locator('#chat-live .chat-pending.queued', { hasText: text }).locator(`button[data-queued="${action}"]`).click({ timeout: 5_000 });
+  await waitFor(`"${text}" to leave the queue`, async () => !(await queuedShown(ctx)).some((t) => t.includes(text)), 5_000);
+}
+
+/** Starts the slow reply, then queues each of `texts` behind it (images on the first if given); returns once all show queued. */
+async function queueBehindReply(ctx, texts, images) {
+  const frame = await openTranscript(ctx);
+  await chatHere(frame);
+  await send(frame, 'Tell me twelve lines.');
+  await midReply(ctx);
+  for (const [i, text] of texts.entries()) {
+    const f = await transcript(ctx);
+    if (i === 0 && images) {
+      await giveImages(f, images);
+      await waitFor('the thumbnails', async () => (await thumbnails(ctx)).length === images.length, 5_000);
+    }
+    await send(f, text);
+    await waitFor(`"${text}" to show as queued`, async () => (await queuedShown(ctx)).some((t) => t.includes(text)), 5_000);
+  }
+  await waitFor('the message box to empty', async () => (await composerText(ctx)) === '' && (await thumbnails(ctx)).length === 0, 5_000);
+}
+
+/** The running turn was not touched: it ran to its end, and nothing interrupted it. */
+async function turnCarriedOn(ctx, source = 'claude') {
+  // A Copilot turn that was stopped is killed, and records no turn-end.
+  await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+  assert(!events(ctx.s, ctx.id).some((e) => e.event === 'interrupt'), 'the running turn was interrupted');
+  await waitFor('the whole reply in the log', () => logText(ctx.s, ctx.id, source).includes(LAST_LINE), 15_000);
+}
+
+const QUEUED_SCENARIOS = [
+  {
+    name: 'queued-edit',
+    prompt: 'E2E edit a queued message',
+    async run(ctx) {
+      const text = 'Look at this picture next.';
+      await queueBehindReply(ctx, [text, 'And then this.'], [{ name: 'a.png', type: 'image/png', data: PNG }]);
+      await queuedAction(ctx, text, 'edit');
+      // Back in the box with its image, and the other one still queued.
+      await waitFor('the message back in the box', async () => (await composerText(ctx)) === text, 5_000);
+      await waitFor('its image back as a thumbnail', async () => (await thumbnails(ctx)).length === 1, 5_000);
+      assert((await thumbnails(ctx))[0] === `data:image/png;base64,${PNG}`, 'the thumbnail is not its image');
+      assert(await (await transcript(ctx)).evaluate(() => document.activeElement?.id === 'composer-input'), 'the box did not take the keyboard');
+      assert((await queuedShown(ctx)).some((t) => t.includes('And then this.')), 'the other queued message went too');
+      await turnCarriedOn(ctx);
+      await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text === 'And then this.', 30_000);
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-start' && e.text === text), 'the message taken back was sent');
+      // Changed and sent again: it goes with its image.
+      const changed = 'Look at this picture, please.';
+      await send(await transcript(ctx), changed);
+      const start = await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text === changed, 30_000);
+      assert(JSON.stringify(start.images) === JSON.stringify([{ mediaType: 'image/png', bytes: PNG_BYTES }]), `Claude got ${JSON.stringify(start.images)}`);
+      assert(events(ctx.s, ctx.id).filter((e) => e.event === 'start').length === 1, 'a new chat process started');
+    },
+  },
+  {
+    name: 'queued-remove',
+    prompt: 'E2E remove a queued message',
+    async run(ctx) {
+      const drop = 'Drop this one.';
+      const keep = 'Keep this one.';
+      await queueBehindReply(ctx, [drop, keep], [{ name: 'a.png', type: 'image/png', data: PNG }]);
+      await queuedAction(ctx, drop, 'remove');
+      assert((await composerText(ctx)) === '' && (await thumbnails(ctx)).length === 0, 'Remove put something back in the box');
+      assert((await queuedShown(ctx)).some((t) => t.includes(keep)), 'the other queued message went too');
+      // The bar counts one queued now (unless the turn has just ended and sent it).
+      await waitFor('the chat bar to count one queued', async () => /working… 1 queued|^Ready|^Last turn/.test(await chatState(ctx)), 5_000);
+      assert(!/2 queued/.test(await chatState(ctx)), `the chat bar says "${await chatState(ctx)}"`);
+      await turnCarriedOn(ctx);
+      const next = await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text !== 'Tell me twelve lines.', 30_000);
+      assert(next.text === keep, `the next turn was "${next.text}"`);
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-start' && e.text === drop), 'the removed message was sent');
+    },
+  },
+];
+
 const SCENARIOS = [
+  ...QUEUED_SCENARIOS,
   {
     name: 'paste-image',
     prompt: 'E2E paste an image into Chat here',

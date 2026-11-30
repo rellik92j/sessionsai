@@ -135,6 +135,41 @@ test('the chat sends a message with images, takes images alone, and gives queued
   assert.equal(child.users().length, 1, 'neither was written');
 });
 
+test('one queued message is taken out with its images while the turn runs on; the rest go in order (SA-117)', async () => {
+  const { chat, spawns, unsent } = fakeChat();
+  chat.send('Running now');
+  await tick();
+  const child = spawns[0];
+  chat.send('First waiting', [image]);
+  chat.send('Second waiting', [image, image]);
+  chat.send('Third waiting');
+  const bubbles = () => chat.live.pieces.filter((p) => p.kind === 'user');
+  const id = (text) => bubbles().find((p) => p.text === text).id;
+
+  // Edit or Remove on the second: it comes out with both its images, and only it.
+  const taken = chat.takeQueued(id('Second waiting'));
+  assert.deepEqual(taken, { text: 'Second waiting', images: [image, image] });
+  assert.equal(chat.status.queued, 2);
+  assert.deepEqual(bubbles().map((p) => [p.text, !!p.queued]), [['Running now', false], ['First waiting', true], ['Third waiting', true]]);
+  assert.equal(chat.status.busy, true, 'the running turn carries on');
+  assert.equal(child.written.filter((l) => /interrupt/.test(l)).length, 0, 'no interrupt was sent');
+  assert.deepEqual(unsent, [], 'nothing went back to the box by itself');
+  // Already out, or never queued (the running one): nothing is taken.
+  assert.equal(chat.takeQueued(id('Running now')), undefined);
+  assert.equal(chat.takeQueued(99999), undefined);
+
+  // The turn ends: the next one is the first still waiting, then the third, with its own images.
+  child.say({ type: 'result', subtype: 'success', is_error: false, result: 'ok' });
+  await tick();
+  assert.deepEqual(child.users().slice(1), [[{ type: 'text', text: 'First waiting' }, { type: 'image', source: { type: 'base64', media_type: 'image/png', data: PNG } }]]);
+  // Sent since: no longer taken.
+  assert.equal(chat.takeQueued(id('First waiting')), undefined);
+  child.say({ type: 'result', subtype: 'success', is_error: false, result: 'ok' });
+  await tick();
+  assert.deepEqual(child.users().slice(2), ['Third waiting']);
+  assert.equal(child.users().length, 3, 'the one taken out was never written');
+});
+
 test('End chat during a turn gives the queued messages back, images and all; the running one is not sent twice', async () => {
   const { chat, spawns, unsent } = fakeChat();
   chat.send('Running now', [image]);
