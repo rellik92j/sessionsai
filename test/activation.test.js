@@ -4238,6 +4238,58 @@ test('transcript zoom: Ctrl+wheel steps and the commands reach every open tab, a
   }
 });
 
+test('pin button: it writes pinTranscriptHeader, which every transcript tab follows, and which pins the header of a page drawn later', async () => {
+  const projectsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-pin-'));
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-pin-repo-'));
+  const ts = new Date().toISOString();
+  for (const id of ['pin-a', 'pin-b']) {
+    writeSession(path.join(projectsDir, 'C--repo'), id, [{ type: 'user', message: { content: `Question ${id}` }, cwd: repo, timestamp: ts }]);
+  }
+  const none = path.join(projectsDir, 'none');
+  const state = {
+    projectsDir,
+    config: { copilotDir: none, vscodeUserDir: none, reuseTranscriptTab: false },
+    providers: {},
+    commands: {},
+    panels: [],
+    panelPosts: [],
+    errors: [],
+    terminals: [],
+    infos: [],
+    reportUpdates: true,
+  };
+  try {
+    await activateWithSidebar(state);
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: 'claude:pin-a' });
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: 'claude:pin-b' });
+    assert.equal(state.panels.length, 2);
+    const [a, b] = state.panels;
+    // Off by default: the button is there, not pressed, and the page isn't pinned.
+    assert.match(a.webview.html, /id="pin-header"[^>]*aria-pressed="false"/);
+    assert.doesNotMatch(a.webview.html, /header-pinned/);
+
+    // Pressing it in one tab writes the setting (the page has pinned itself), and every tab hears the change.
+    await a.onMessage({ command: 'pinHeader', on: true });
+    assert.deepEqual(state.updates, [['pinTranscriptHeader', true]]);
+    const pinPosts = () => state.panelPosts.filter((m) => m.type === 'pinHeader');
+    assert.deepEqual(pinPosts().map((m) => m.value), [true, true], 'both tabs follow');
+
+    // A page drawn from now on starts pinned, with the button pressed.
+    await b.onMessage({ command: 'refresh' });
+    await waitFor(() => /<body class="[^"]*header-pinned/.test(b.webview.html), 'the page to be drawn pinned');
+    assert.match(b.webview.html, /id="pin-header"[^>]*aria-pressed="true"[^>]*><i class="codicon codicon-pinned">/);
+
+    // Unpinning writes it back; anything but true counts as off.
+    await b.onMessage({ command: 'pinHeader', on: 'yes' });
+    assert.deepEqual(state.updates.at(-1), ['pinTranscriptHeader', false]);
+    assert.deepEqual(pinPosts().slice(-2).map((m) => m.value), [false, false]);
+    assert.deepEqual(state.errors, []);
+  } finally {
+    fs.rmSync(projectsDir, { recursive: true, force: true });
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
 test('transcript zoom: a transcriptZoom edit made while a zoom step waits to be written is kept, and our own write is not taken for one', async () => {
   const projectsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-zoom-edit-'));
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-zoom-edit-repo-'));

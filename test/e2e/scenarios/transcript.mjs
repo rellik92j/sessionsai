@@ -299,6 +299,7 @@ const ZOOM_PROMPT = 'E2E transcript zoom with the wheel';
 const ZOOM_TABS_PROMPT = 'E2E transcript zoom in every tab';
 const ZOOM_OTHER_PROMPT = 'E2E transcript zoom, the other tab';
 const ZOOM_STATS_PROMPT = 'E2E transcript zoom and the top bar stats';
+const PIN_PROMPT = 'E2E transcript pinned header';
 
 /** Twelve questions and answers, each answer a few paragraphs, so there is a message at the top to keep there. */
 function zoomLog(prompt) {
@@ -1024,6 +1025,60 @@ export default {
           await checkEdge('100% again');
         } finally {
           await putZoomBack(ctx);
+        }
+      },
+    },
+    {
+      name: 'transcript-pin-header',
+      prompt: PIN_PROMPT,
+      log: (info) => logOf(info, zoomLog(PIN_PROMPT)),
+      async run(ctx) {
+        /** Where the header and the bar end, and whether the compact stats show under the bar. */
+        const layout = async () =>
+          (await page(ctx)).evaluate(() => ({
+            bar: document.querySelector('.topbar').getBoundingClientRect().bottom,
+            heroTop: document.querySelector('.hero').getBoundingClientRect().top,
+            heroBottom: document.querySelector('.hero').getBoundingClientRect().bottom,
+            pinned: document.body.classList.contains('header-pinned'),
+            statsInBar: document.body.classList.contains('hero-hidden'),
+            pressed: document.getElementById('pin-header').getAttribute('aria-pressed'),
+          }));
+        const toEnd = async () => (await page(ctx)).evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+        try {
+          await openTranscript(ctx);
+          let l = await layout();
+          assert(!l.pinned && l.pressed === 'false', `the header should start unpinned: ${JSON.stringify(l)}`);
+
+          // Pinned, the header stays right under the bar at the end of the page, and the compact stats stay hidden.
+          await (await page(ctx)).click('#pin-header');
+          await waitFor('the header to pin', async () => (await layout()).pinned && (await layout()).pressed === 'true', 3_000);
+          await toEnd();
+          await waitFor('the header to sit right under the top bar at the end of the page', async () => {
+            l = await layout();
+            return Math.abs(l.heroTop - l.bar) <= 2 && l.heroBottom > l.bar + 100 && !l.statsInBar;
+          }, 3_000).catch(() => assert(false, `the pinned header should sit under the bar with the stats out of it: ${JSON.stringify(l)}`));
+
+          // A prompt jumped to from the details panel lands just below the pinned header, not under it.
+          if (!(await (await page(ctx)).$eval('body', (b) => b.classList.contains('side-open')))) await (await page(ctx)).click('#side-toggle');
+          await waitFor('the details panel to open', async () => (await page(ctx)).isVisible('#side-body'));
+          const row = 'details[data-section="prompts"] .side-row.prompt >> nth=3';
+          const target = await (await page(ctx)).$$eval('details[data-section="prompts"] .side-row.prompt', (as) => as[3].dataset.jump);
+          await (await page(ctx)).click(row);
+          let top;
+          await waitFor(`the page to scroll ${target} just below the pinned header`, async () => {
+            l = await layout();
+            top = await (await page(ctx)).$eval(`#${target}`, (m) => m.getBoundingClientRect().top);
+            return top >= l.heroBottom - 1 && top - l.heroBottom < 40;
+          }, 3_000).catch(() => assert(false, `${target} should start just below the header's bottom (${l.heroBottom}), at ${top}`));
+
+          // Unpinned again, the header scrolls away and the stats move into the bar as before.
+          await (await page(ctx)).click('#pin-header');
+          await waitFor('the header to unpin', async () => !(await layout()).pinned && (await layout()).pressed === 'false', 3_000);
+          await toEnd();
+          await waitFor('the stats to move into the top bar once the header scrolls away', async () => (await layout()).statsInBar, 3_000);
+        } finally {
+          // The setting is shared by every tab and kept: leave it off for the scenarios after this one.
+          if ((await layout().catch(() => ({}))).pinned) await (await page(ctx)).click('#pin-header');
         }
       },
     },

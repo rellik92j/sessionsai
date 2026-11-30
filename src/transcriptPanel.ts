@@ -929,6 +929,14 @@ export class TranscriptPanels {
    * Opens the transcript; `highlight` words are marked and the page opens at the first match.
    * `keepOpen` opens it in (or turns the preview into) a regular tab instead of the preview tab.
    */
+  /** Applies a changed pinTranscriptHeader setting to the open tabs without rebuilding them. */
+  applyPinHeader(): void {
+    const value = pinHeaderSetting();
+    for (const tab of this.tabs()) {
+      tab.panel.webview.postMessage({ type: 'pinHeader', value });
+    }
+  }
+
   /** Applies a changed transcriptLineWidth setting to the open tabs without rebuilding them. */
   applyLineWidth(): void {
     const value = lineWidthSetting();
@@ -1437,6 +1445,10 @@ export class TranscriptPanels {
           await this.model.reload();
           tab.session = this.model.find(sessionKey(tab.session)) ?? tab.session;
           this.render(tab);
+          break;
+        case 'pinHeader':
+          // Every tab follows the setting (applyPinHeader); this one has already changed itself.
+          await vscode.workspace.getConfiguration('claudeSessions').update('pinTranscriptHeader', msg.on === true, vscode.ConfigurationTarget.Global);
           break;
         case 'keepOpen':
           if (tab.preview) {
@@ -2056,6 +2068,7 @@ export class TranscriptPanels {
       subagent: run ? { name, agentId: run.agentId ?? '', agentType: run.agentType, description: run.description } : undefined,
       showThinking,
       lineWidth: lineWidthSetting(),
+      pinHeader: pinHeaderSetting(),
       zoom: this.zoom,
       composerTarget: this.composerTarget(sourceOf(session)),
       // A rebuilt page starts with the chat as it stands, since a message posted while it loads can be lost.
@@ -2485,6 +2498,17 @@ function showCommit(session: SessionInfo, hash: string): void {
   });
 }
 
+/** The claudeSessions.pinTranscriptHeader setting: the header stays under the top bar while the page scrolls. */
+export function pinHeaderSetting(): boolean {
+  return vscode.workspace.getConfiguration('claudeSessions').get<boolean>('pinTranscriptHeader', false) === true;
+}
+
+/** The top bar's pin button; transcript.js swaps its icon, title and aria-pressed when it is pressed. */
+export function renderPinButton(pinned: boolean): string {
+  const title = pinned ? 'Unpin the session info, so it scrolls away with the page' : 'Pin the session info (title, chips, stats and plan usage) under the top bar';
+  return `<button class="icon-btn" id="pin-header" title="${title}" aria-pressed="${pinned}"><i class="codicon codicon-${pinned ? 'pinned' : 'pin'}"></i></button>`;
+}
+
 /** The claudeSessions.transcriptLineWidth setting. */
 export type LineWidth = 'full' | 'comfortable' | 'narrow';
 
@@ -2524,6 +2548,8 @@ interface HtmlOptions {
   subagentProgress?: Map<string, RowProgress>;
   /** How wide prose gets; full when omitted. */
   lineWidth?: LineWidth;
+  /** The header (title, chips, stats, plan usage) stays under the top bar while the page scrolls (pinTranscriptHeader). */
+  pinHeader?: boolean;
   /** The transcript's zoom level in percent; 100 when omitted. */
   zoom?: number;
   /** The tool last chosen in a message box for this kind of session; the session's own tool when omitted. */
@@ -3453,11 +3479,12 @@ function buildPage(session: SessionInfo, o: HtmlOptions, parts: PageParts): stri
 <link rel="stylesheet" href="${o.css}">
 <title>${escapeHtml(title)}</title>
 </head>
-<body class="line-${o.lineWidth ?? 'full'}${sub ? ' subagent-run' : ''}" data-session="${escapeHtml((session.key || session.id || '') + (sub ? `#${sub.agentId}` : ''))}"${o.adoptedFrom && !sub ? ` data-adopted-from="${escapeHtml(o.adoptedFrom)}"` : ''}${o.highlight?.length ? ` data-highlight="${escapeHtml(JSON.stringify(o.highlight))}"` : ''}${o.keepWarm?.view && !sub ? ` data-keep-warm-view="${escapeHtml(JSON.stringify(o.keepWarm.view))}"` : ''}>
+<body class="line-${o.lineWidth ?? 'full'}${o.pinHeader ? ' header-pinned' : ''}${sub ? ' subagent-run' : ''}" data-session="${escapeHtml((session.key || session.id || '') + (sub ? `#${sub.agentId}` : ''))}"${o.adoptedFrom && !sub ? ` data-adopted-from="${escapeHtml(o.adoptedFrom)}"` : ''}${o.highlight?.length ? ` data-highlight="${escapeHtml(JSON.stringify(o.highlight))}"` : ''}${o.keepWarm?.view && !sub ? ` data-keep-warm-view="${escapeHtml(JSON.stringify(o.keepWarm.view))}"` : ''}>
 <script nonce="${nonce}">document.body.style.zoom = '${zoom}'; document.body.style.setProperty('--zoom', '${zoom}');</script>
 <nav class="topbar">
   <div class="topbar-title">${mark}<span>${escapeHtml(title)}</span></div>
   <div class="topbar-actions">${actions}
+    ${renderPinButton(!!o.pinHeader)}
     <button class="icon-btn" id="side-toggle" title="Session details" aria-controls="side" aria-expanded="false"><i class="codicon codicon-layout-sidebar-right"></i></button>
   </div>
   ${renderStatsStrip(parts.strip, toolCount, !!o.limits)}

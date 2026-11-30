@@ -15,6 +15,12 @@
     return Number(document.body.style.zoom) || 1;
   }
 
+  /** Where the header ends when the pin button has pinned it, in the window's pixels; 0 when it isn't pinned. */
+  function pinnedBottom() {
+    if (!document.body.classList.contains('header-pinned')) return 0;
+    return document.querySelector('.hero')?.getBoundingClientRect().bottom ?? 0;
+  }
+
   /** How far a box must scroll so [start, end] sits at `block` ('start', 'center' or 'nearest') of [viewStart, viewEnd]. */
   function alignBy(start, end, viewStart, viewEnd, block) {
     if (block === 'start') return start - viewStart;
@@ -45,8 +51,11 @@
       if (scrollsX) box.scrollLeft += alignBy(r.left, r.right, left, left + box.clientWidth * scale, 'nearest') / scale;
     }
     const r = el.getBoundingClientRect();
-    const margin = block === 'start' ? (parseFloat(getComputedStyle(el).scrollMarginTop) || 0) * zoomFactor() : 0;
-    const dy = alignBy(r.top - margin, r.bottom, 0, window.innerHeight, block);
+    // A pinned header covers the top of the window: the view starts below it, with a small gap instead of the margin
+    // that clears the top bar alone.
+    const top = pinnedBottom();
+    const margin = block !== 'start' ? 0 : top ? 12 : (parseFloat(getComputedStyle(el).scrollMarginTop) || 0) * zoomFactor();
+    const dy = alignBy(r.top - margin, r.bottom, top, window.innerHeight, block);
     if (Math.abs(dy) >= 1) window.scrollBy({ top: dy, behavior });
   }
 
@@ -110,6 +119,41 @@
     }
     saved.seen = { key, count: msgs.length };
     vscode.setState({ ...saved });
+  }
+
+  // The pin button keeps the header under the top bar (the pinTranscriptHeader setting, the same in every tab). The
+  // header sticks at the bar's height, kept in --bar-h, which a zoom, a resize or the bar's buttons wrapping can change.
+  {
+    const bar = document.querySelector('.topbar');
+    const pin = document.getElementById('pin-header');
+    if (bar) {
+      const barHeight = () => document.body.style.setProperty('--bar-h', `${bar.offsetHeight}px`);
+      new ResizeObserver(barHeight).observe(bar);
+      barHeight();
+    }
+    const setPinned = (on) => {
+      document.body.classList.toggle('header-pinned', on);
+      if (pin) {
+        pin.setAttribute('aria-pressed', String(on));
+        pin.title = on
+          ? 'Unpin the session info, so it scrolls away with the page'
+          : 'Pin the session info (title, chips, stats and plan usage) under the top bar';
+        const icon = pin.querySelector('.codicon');
+        icon?.classList.toggle('codicon-pinned', on);
+        icon?.classList.toggle('codicon-pin', !on);
+      }
+      // The compact stats under the bar show only while the header is out of view, which pinning changes without a
+      // scroll; their check runs on resize too.
+      window.dispatchEvent(new Event('resize'));
+    };
+    pin?.addEventListener('click', () => {
+      const on = !document.body.classList.contains('header-pinned');
+      setPinned(on);
+      vscode.postMessage({ command: 'pinHeader', on });
+    });
+    window.addEventListener('message', (e) => {
+      if (e.data?.type === 'pinHeader') setPinned(e.data.value === true);
+    });
   }
 
   // The transcriptLineWidth setting, changed while the tab is open.
@@ -987,8 +1031,8 @@
     zoomBadgeTimer = setTimeout(() => zoomBadge.classList.remove('visible'), 1200);
   }
 
-  /** Where the reading area starts: the bottom of the sticky top bar. */
-  const readingTop = () => document.querySelector('.topbar')?.getBoundingClientRect().bottom ?? 0;
+  /** Where the reading area starts: the bottom of the sticky top bar, or of the header when it is pinned below it. */
+  const readingTop = () => Math.max(document.querySelector('.topbar')?.getBoundingClientRect().bottom ?? 0, pinnedBottom());
 
   /** The message at the top of the reading area, under the top bar. */
   function topMessage() {

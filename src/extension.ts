@@ -382,6 +382,9 @@ export function activate(context: vscode.ExtensionContext): void {
       if (e.affectsConfiguration(`${CONFIG}.transcriptLineWidth`)) {
         transcripts.applyLineWidth();
       }
+      if (e.affectsConfiguration(`${CONFIG}.pinTranscriptHeader`)) {
+        transcripts.applyPinHeader();
+      }
       if (e.affectsConfiguration(`${CONFIG}.transcriptZoom`)) {
         transcripts.applyZoomSetting();
       }

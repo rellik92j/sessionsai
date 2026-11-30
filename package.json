@@ -581,6 +581,11 @@
           "default": "full",
           "description": "How wide paragraphs, lists and headings in transcripts can get. Code blocks, tables and tool output always use the full column."
         },
+        "claudeSessions.pinTranscriptHeader": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "Keep a transcript's header (its title, chips, stats tiles and plan usage) under the top bar while you scroll, instead of letting it scroll away. The pin button in a transcript's top bar turns this on and off for every transcript tab."
+        },
         "claudeSessions.transcriptZoom": {
           "type": "number",
           "default": 100,

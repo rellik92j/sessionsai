@@ -80,6 +80,8 @@ Under the stats, **Plan usage** shows how much of your plan's limits you've used
 
 When you scroll down into the conversation, a one-line version of the stats stays in the bar at the top, with the 5-hour figure and the switch for showing tool calls. Click it to go back to the top.
 
+To keep the full header in view instead, click the pin button in the top bar, next to the Session details button. The title, chips, stats tiles and Plan usage then stay under the top bar while the conversation scrolls beneath them, and a prompt you jump to from Session details lands just below them. Click the pin again to let the header scroll away. Pinning applies to every transcript tab and is remembered for next time.
+
 #### Keep the prompt cache warm
 
 If you'll come back to a Claude Code session later, you can keep its prompt cache from expiring in the meantime, so resuming reads the conversation from the cache instead of paying to write all of it again. Click the **Prompt cache** tile, or the cache countdown in the bar at the top, while the cache is still warm, and pick **Keep warm for 30 min**, **1 hour**, **4 hours** or **until I stop**. Each choice shows about how many refreshes it takes and what they cost, next to what a cold resume would cost. You can also find **Keep prompt cache warm…** at the end of the ⌄ menu next to **Continue in new session**.
@@ -251,6 +253,7 @@ The **SessionsAI: Search Sessions…** command in the Command Palette searches t
 | `claudeSessions.keepWarm.defaultDuration` | `1h` | The duration that's already selected when the **Keep prompt cache warm** menu opens, so Enter starts it: `30m`, `1h`, `4h` or `untilStopped`. |
 | `claudeSessions.showThinking` | `false` | Show Claude's thinking blocks in transcripts. |
 | `claudeSessions.transcriptLineWidth` | `full` | How wide transcript text gets: `full` (the whole column), `comfortable` (about 95 characters) or `narrow` (about 75). Code and tool output always use the full column. |
+| `claudeSessions.pinTranscriptHeader` | `false` | Keep a transcript's header (title, chips, stats and plan usage) in view while you scroll. The pin button in a transcript's top bar turns it on and off. |
 | `claudeSessions.transcriptZoom` | `100` | How big everything in a transcript tab is drawn, in percent, from 70 to 200. Ctrl+scroll in a transcript changes it. |
 | `claudeSessions.reuseTranscriptTab` | `true` | Reuse one preview tab for transcripts. When off, every transcript gets its own tab. |
 | `claudeSessions.closeTranscriptOnResume` | `true` | Close a transcript tab when you resume, continue or open its session from it. |

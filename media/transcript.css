@@ -121,6 +121,7 @@ body.scrolled .topbar-title { opacity: 1; transform: none; }
 .topbar-stats .switch { margin-top: 0; flex: none; }
 body.hero-hidden .topbar-stats { opacity: 1; pointer-events: auto; transform: none; }
 body.hero-hidden .topbar { box-shadow: none; background: var(--vscode-editor-background); }
+#pin-header[aria-pressed="true"] { color: var(--vscode-focusBorder, var(--accent)); }
 
 .btn {
   display: inline-flex;
@@ -175,6 +176,23 @@ body.hero-hidden .topbar { box-shadow: none; background: var(--vscode-editor-bac
   padding-bottom: 18px;
   border-bottom: 1px solid var(--hairline);
 }
+/* Pinned (the top bar's pin button, pinTranscriptHeader): the header stays under the top bar while the page scrolls.
+   transcript.js keeps --bar-h at the bar's height. Its background reaches the window's edges (the spread shadow,
+   clipped to its own top and bottom), so the conversation doesn't show beside it. A tall header scrolls in itself
+   rather than filling the tab. */
+body.header-pinned .hero {
+  position: sticky;
+  top: var(--bar-h, 44px);
+  z-index: 9;
+  max-height: 60vh;
+  overflow-y: auto;
+  background: var(--vscode-editor-background);
+  box-shadow: 0 0 0 100vmax var(--vscode-editor-background);
+  clip-path: inset(0 -100vmax);
+}
+/* The header shows the title itself, and the bar's shadow would fall across it. */
+body.header-pinned .topbar-title { opacity: 0; }
+body.header-pinned .topbar { box-shadow: none; background: var(--vscode-editor-background); }
 .hero h1 {
   margin: 0 0 12px;
   font-size: 1.75em;
