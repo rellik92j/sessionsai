@@ -2,9 +2,9 @@
 // while an ended chat finishes, and what Resume and Open in Claude Code Chat do while a chat is replying or the
 // session is live in another Claude Code process. See docs/dev/e2e.md for how to add a scenario.
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { assert, chatHere, click, events, frameWith, logPath, logText, logged, modal, openTranscript, send, sidebar, sidebarMenu, tab, transcript, waitEvent, waitFor } from '../harness.mjs';
+import { assert, chatHere, click, events, frameWith, logPath, logText, logged, modal, openCommandPalette, openTranscript, send, sidebar, sidebarMenu, tab, transcript, waitEvent, waitFor } from '../harness.mjs';
 
 const FIRST_LINE = 'Line 2 of the stand-in reply.';
 const LAST_LINE = 'Line 12 of the stand-in reply. Done.';
@@ -41,6 +41,22 @@ async function startedMode(ctx) {
   return start.args[start.args.lastIndexOf('--permission-mode') + 1];
 }
 const chatState = async (ctx) => (await transcript(ctx)).$eval('#chat-state', (el) => el.textContent || '');
+
+// ---------- a new session in a chat tab (New Session, Chat Here) ----------
+
+const NEW_CHAT_TITLE = 'New Session, Chat Here (Claude Code)';
+/** The position in the events file now, so a scenario sees only what came after it. */
+const eventMark = (ctx) => (events(ctx.s).at(-1)?.i ?? -1) + 1;
+/** Every Claude Code session log in the sandbox, sorted. */
+const claudeLogs = (ctx) => {
+  const projects = path.join(ctx.s.claudeConfig, 'projects');
+  return readdirSync(projects, { recursive: true })
+    .map(String)
+    .filter((f) => f.endsWith('.jsonl') && !f.includes('subagents'))
+    .sort();
+};
+/** The tab of a new session not started yet: its page's session key is the stand-in's, `claude:new-…`. */
+const newSessionTab = (ctx) => frameWith(ctx.page, 'body[data-session^="claude:new-"] #composer', 'the new session tab');
 
 /** Waits until part of the reply has streamed into the pending part, and the turn is still running. */
 async function midReply(ctx) {
@@ -1601,6 +1617,74 @@ const SCENARIOS = [
       await (await transcript(ctx)).click(button);
       const term = await waitFor('the terminal stub to be run', () => events(ctx.s).find((e) => e.event === 'terminal-resume' && e.i >= since), 20_000);
       assert(term.argv[0] === '--name' && term.argv[1] === `Continued: ${ctx.title}`, `the terminal did not continue the session: ${JSON.stringify(term.argv.slice(0, 2))}`);
+    },
+  },
+  {
+    name: 'new-session-chat-sidebar',
+    prompt: 'E2E new session in a chat tab from the sidebar',
+    async run(ctx) {
+      const since = eventMark(ctx);
+      const sessionFiles = claudeLogs(ctx);
+      await sidebar(ctx);
+      await ctx.page.locator(`.part.sidebar .action-label[aria-label^="${NEW_CHAT_TITLE}"]`).first().click();
+      const frame = await newSessionTab(ctx);
+      // Nothing to act on yet: no top-bar actions, Chat here the only target, no Remote Control; the tab says what the
+      // first message does, and its title says it is new.
+      assert(!(await frame.$('[data-cmd="resume"]')) && !(await frame.$('[data-cmd="copyId"]')), 'the new tab offers session actions');
+      assert(await frame.$eval('#composer-more', (b) => b.hidden), 'the ⌄ menu is offered with nothing else to pick');
+      assert(!(await frame.$('#chat-remote')), 'Remote Control is offered before the session exists');
+      assert(await frame.$eval('#chat-bar', (el) => !el.hidden), 'the chat bar is not showing');
+      assert(/Your first message starts a new Claude Code session/.test(await frame.$eval('#composer-status', (el) => el.textContent || '')), 'the line under the box does not say the first message starts the session');
+      assert((await ctx.page.locator('.tabs-container .tab', { hasText: 'New session' }).count()) === 1, 'no tab titled New session');
+      // The permission mode picked before the first message is the one Claude Code starts in.
+      await frame.selectOption('#chat-mode', 'acceptEdits');
+      await new Promise((r) => setTimeout(r, 1_500));
+      assert(!events(ctx.s).some((e) => e.i >= since && e.event === 'start'), 'a claude process started before the first message');
+      const text = 'Start a brand-new session and tell me twelve lines.';
+      await send(frame, text);
+      const start = await waitFor('a claude process with no --resume', () => events(ctx.s).find((e) => e.i >= since && e.event === 'start'), 15_000);
+      assert(!start.args.includes('--resume'), `started with --resume: ${start.args.join(' ')}`);
+      assert(start.args[start.args.lastIndexOf('--permission-mode') + 1] === 'acceptEdits', `started in ${start.args[start.args.lastIndexOf('--permission-mode') + 1]}, not acceptEdits`);
+      for (const flag of ['--replay-user-messages', '--permission-prompt-tool', '--include-partial-messages']) {
+        assert(start.args.includes(flag), `started without ${flag}`);
+      }
+      // Its init names the session: the tab becomes that session's own, titled by the first prompt, the reply lands in
+      // its log, and the sidebar lists it with no refresh.
+      const made = { ...ctx, id: start.session, title: text };
+      await waitFor('the tab to become the new session', () => frameWith(ctx.page, `body[data-session="claude:${made.id}"] #composer`, 'the new session tab', 1_000).then(Boolean, () => false), 20_000, 300);
+      await waitFor('the finished reply in the logged conversation', () => logged(made, LAST_LINE), 30_000);
+      await waitFor('the chat to be ready again', async () => /^Ready/.test(await chatState(made)));
+      assert((await pickerMode(made)) === 'acceptEdits', `the picker says ${await pickerMode(made)} after the first turn`);
+      await waitFor('the tab to be titled by the first prompt', async () => (await tab(made).count()) === 1, 10_000);
+      assert(await (await transcript(made)).$('[data-cmd="resume"]'), 'the session actions did not come back');
+      assert(await (await transcript(made)).$('#chat-remote'), 'Remote Control did not come back');
+      await sidebar(made);
+      const added = claudeLogs(ctx).filter((f) => !sessionFiles.includes(f));
+      assert(added.length === 1 && added[0].endsWith(`${made.id}.jsonl`), `expected one new session log, found ${JSON.stringify(added)}`);
+      assert(events(ctx.s, made.id).filter((e) => e.event === 'start').length === 1, 'more than one claude process for the new session');
+    },
+  },
+  {
+    name: 'new-session-chat-palette-close',
+    prompt: 'E2E new session in a chat tab from the palette, closed unsent',
+    async run(ctx) {
+      const since = eventMark(ctx);
+      const sessionFiles = claudeLogs(ctx);
+      await openCommandPalette(ctx.page);
+      await ctx.page.keyboard.type(NEW_CHAT_TITLE);
+      const row = ctx.page.locator('.quick-input-list .monaco-list-row', { hasText: NEW_CHAT_TITLE }).first();
+      await row.waitFor({ state: 'visible', timeout: 10_000 });
+      await row.click();
+      const frame = await newSessionTab(ctx);
+      await frame.fill('#composer-input', 'Typed but never sent.');
+      const t = ctx.page.locator('.tabs-container .tab', { hasText: 'New session' }).first();
+      await t.hover();
+      await t.locator('.tab-actions .action-label').first().click();
+      await waitFor('the new session tab to close', async () => (await t.count()) === 0, 5_000);
+      // A new claude would record `start` within about a second; give it longer than that to show up.
+      await new Promise((r) => setTimeout(r, 3_000));
+      assert(!events(ctx.s).some((e) => e.i >= since && e.event === 'start'), 'closing the unsent tab started a claude process');
+      assert(JSON.stringify(claudeLogs(ctx)) === JSON.stringify(sessionFiles), 'closing the unsent tab left a session log behind');
     },
   },
   {

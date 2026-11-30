@@ -158,12 +158,15 @@ export function questionAnswers(questions: readonly AskQuestion[], picks: unknow
   return answers;
 }
 
-/** The command line of the chat process (doc section 9). */
-export function chatArgs(sessionId: string, mode: PermissionMode): string[] {
+/**
+ * The command line of the chat process (doc section 9). With no `sessionId` it is a new session's (doc section 15): the
+ * same flags with `--resume` left out, so the first message starts the session and its `init` names it. A flag that
+ * applies from the first turn (a model, SA-119) goes here, for both.
+ */
+export function chatArgs(sessionId: string | undefined, mode: PermissionMode): string[] {
   return [
     '-p',
-    '--resume',
-    sessionId,
+    ...(sessionId === undefined ? [] : ['--resume', sessionId]),
     '--input-format',
     'stream-json',
     '--output-format',
@@ -694,7 +697,7 @@ export interface TurnEnd {
 export interface ApplyResult {
   reply?: string;
   turnEnd?: TurnEnd;
-  init?: { permissionMode?: string; model?: string };
+  init?: { permissionMode?: string; model?: string; sessionId?: string };
   /** A main-thread `assistant` event's usage: what that API request read from and wrote to the prompt cache. */
   request?: RequestUsage;
   /** The process answered one of the chat's own control requests (`control_response`). */
@@ -932,7 +935,8 @@ export class LiveChat {
       }
       case 'system': {
         if (ev.subtype === 'init') {
-          return { changed: false, init: { permissionMode: str(ev.permissionMode), model: str(ev.model) } };
+          const sessionId = str(ev.session_id);
+          return { changed: false, init: { permissionMode: str(ev.permissionMode), model: str(ev.model), ...(sessionId ? { sessionId } : {}) } };
         }
         if (ev.subtype === 'permission_denied') {
           return { changed: this.denied(str(ev.tool_use_id), str(ev.tool_name), str(ev.decision_reason) ?? str(ev.message)) };
@@ -1237,7 +1241,13 @@ export interface ChatChild {
 export type Spawner = (exe: string, args: string[], cwd: string | undefined) => ChatChild;
 
 export interface ChatOptions {
-  sessionId: string;
+  /**
+   * The session to resume. Undefined for a new session (doc section 15): the first process starts without `--resume`,
+   * and once its `init` names the session (onSessionId), every later process resumes that id.
+   */
+  sessionId: string | undefined;
+  /** A new session's id, from the first `init` that names one; called once. */
+  onSessionId?: (sessionId: string) => void;
   /** Where to start the process: the executable and the session's folder, or why it cannot start. Asked at each start. */
   launch: () => { exe: string; cwd?: string } | { error: string };
   mode: PermissionMode;
@@ -1415,7 +1425,11 @@ export class ClaudeChat implements SessionChat {
   /** When the chat last asked for the usage limits (0: never). */
   private usageAskedAt = 0;
 
+  /** The session the next process resumes; undefined until a new session's first `init` names it. */
+  private sessionId: string | undefined;
+
   constructor(private readonly opts: ChatOptions) {
+    this.sessionId = opts.sessionId;
     this.mode = opts.mode;
     this.picked = opts.mode;
     this.live.decline = opts.mode === 'deny' ? DENY_MESSAGE : undefined;
@@ -1739,7 +1753,7 @@ export class ClaudeChat implements SessionChat {
       return false;
     }
     this.backToPicked();
-    const args = [...chatArgs(this.opts.sessionId, this.mode), ...(this.opts.extraArgs ?? [])];
+    const args = [...chatArgs(this.sessionId, this.mode), ...(this.opts.extraArgs ?? [])];
     this.opts.log(`Starting: ${where.exe} ${args.join(' ')}${where.cwd ? ` (in ${where.cwd})` : ''}`);
     let child: ChatChild;
     try {
@@ -1893,6 +1907,12 @@ export class ClaudeChat implements SessionChat {
       if (r.init) {
         this.initModel = r.init.model ?? this.initModel;
         this.opts.onInit?.(r.init);
+      }
+      if (this.sessionId === undefined && r.init?.sessionId && !unsafeClaudeSessionId(r.init.sessionId)) {
+        // A new session's first init names it (doc section 15): a restart from here on resumes it, never starts another.
+        this.sessionId = r.init.sessionId;
+        this.opts.log(`New session ${r.init.sessionId}.`);
+        this.opts.onSessionId?.(r.init.sessionId);
       }
       const asked = r.init?.permissionMode ? this.awaitingInitMode : undefined;
       if (r.init?.permissionMode) {

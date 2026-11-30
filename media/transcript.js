@@ -217,7 +217,8 @@
         const picked = chat && chatMode ? chat.modes.find((m) => m.id === chatMode.value) : null;
         const approval = (picked && picked.note) || 'tools that need approval ask you here first.';
         const tool = (chat && chat.tool) || 'Claude Code';
-        status.innerHTML = `<i class="codicon codicon-${t.icon}"></i><span>${esc(`Chats with this session in this tab. ${tool} runs in the background; ${approval}`)}</span>${why ? `<span class="why">${esc(why)}</span>` : ''}`;
+        const what = chat && chat.draft ? `Your first message starts a new ${tool} session in this folder, and you chat with it in this tab.` : 'Chats with this session in this tab.';
+        status.innerHTML = `<i class="codicon codicon-${t.icon}"></i><span>${esc(`${what} ${tool} runs in the background; ${approval}`)}</span>${why ? `<span class="why">${esc(why)}</span>` : ''}`;
         renderChat();
         return;
       }
@@ -706,6 +707,14 @@
 
     // The cache can lapse while the tab is open, which changes the default.
     setInterval(describe, 30_000);
+    // A new session's tab that has just taken its session: what was typed in its box moves to the session's key.
+    const from = document.body.dataset.adoptedFrom;
+    if (from && from !== key) {
+      if (drafts[from] && !drafts[key]) drafts[key] = drafts[from];
+      delete drafts[from];
+      saved.drafts = drafts;
+      vscode.setState({ ...saved });
+    }
     input.value = drafts[key] || '';
     document.body.classList.add('has-composer');
     describe();
