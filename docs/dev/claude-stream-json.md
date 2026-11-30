@@ -49,8 +49,17 @@ turn of its own after the first, so writing a queued message to stdin early gets
 would. Once a line is written, the user can no longer edit or remove it, and an interrupt does not give it back (SA-135
 below). The chat therefore keeps messages typed during a turn in its own queue and writes the next one after the
 `result` (SA-117 lets the user edit or remove each one while it waits). The cost is that a message typed during a long
-tool call waits for the turn to end, though stream-json would have delivered it at the next tool result. SA-136 plans a
-per-message "Send now" on queued bubbles, with queuing staying the default, for the user who wants that.
+tool call waits for the turn to end, though stream-json would have delivered it at the next tool result.
+
+**Send now writes one early, on the user's say (SA-136).** Queuing stays the default. Each queued bubble also has Send
+now while a turn runs (`sendNow` in `src/claudeChat.ts`): that message leaves the chat's queue and goes to stdin at once,
+and its bubble loses Edit and Remove. The chat then reads the two outcomes below by the line's replay. If the replay
+comes before the `result` (after a `tool_result`), the turn took the line in, and the one `result` ends both. If no
+replay has come by the `result`, the line runs as the next turn, so the chat stays busy and writes nothing queued until
+that turn's `result`. If no `init` follows within 10 s, the chat takes the line as answered. A log read matches a sent
+bubble to the `queued_command` attachment by its `source_uuid` (`claimLogged`, `forget`), so the prompt shows once.
+Stop gives back the messages still queued but not a sent one, which runs next. A process that exits before taking it
+in hands it back to the box.
 
 `--replay-user-messages` echoes each user line back on stdout with `"isReplay":true` and the `uuid` the CLI gave it
 in the session log. The echo comes late, just before the first assistant message, so show the user's bubble

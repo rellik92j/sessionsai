@@ -19,6 +19,8 @@
 //                 back for localSettings (Always allow) is only noted as `settings-write`, never written to a file
 //                 "remote answers" as well, with Remote Control on: the remote side answers the request first, so it
 //                 is withdrawn (control_cancel_request) and the tool runs
+//   "long tool"   a Bash call that runs LONG_TOOL_MS; a user line written while it runs joins the turn at the tool
+//                 result (a queued_command attachment and a late replay), and one reply and one result answer all
 //   anything else a slow reply: REPLY_LINES lines, one every LINE_MS
 //   "limits"      a slow reply that also sends a rate_limit_event (doc section 11) before its result: 42% of the
 //                 5-hour window in the first such turn, 86% in later ones, and 12% of the weekly window
@@ -566,6 +568,42 @@ function toolCall(messageId, toolUseId, name, input, toolResult, extra = {}) {
   };
 }
 
+/** How long a "long tool" turn's Bash call runs: time for a scenario to press Send now while it does. */
+const LONG_TOOL_MS = 5000;
+
+/**
+ * A "long tool" turn: a Bash call that runs LONG_TOOL_MS. A user line written while it runs joins the turn, as Claude
+ * Code 2.1.332 takes it (docs/dev/claude-stream-json.md section 1): a `queue-operation` `enqueue` when it is written
+ * (onLine), then, after the tool result, a `queued_command` attachment whose `source_uuid` is the uuid of the line's
+ * replay, which comes next, and a `queue-operation` `remove`. One reply answers every prompt and one result ends the turn.
+ * Interrupted while the tool runs, the lines it took in run as the next turns anyway.
+ */
+async function longToolReply(started, n) {
+  const toolUseId = `toolu_e2e_${n}`;
+  const finish = toolCall(`msg_e2e_${n}a`, toolUseId, 'Bash', { command: 'sleep 5', description: 'Wait a while' }, { type: 'tool_result', tool_use_id: toolUseId, content: '', is_error: false });
+  turn.joined = [];
+  turn.toolRunning = true;
+  note('tool-running');
+  for (let waited = 0; waited < LONG_TOOL_MS && !turn.interrupted; waited += 100) {
+    await sleep(100);
+  }
+  turn.toolRunning = false;
+  if (turn.interrupted) {
+    queue.unshift(...turn.joined.map((j) => ({ text: j.text, content: j.content })));
+    return interrupted(started, `msg_e2e_${n}a`, '');
+  }
+  finish();
+  for (const j of turn.joined) {
+    const deliveryId = randomUUID();
+    logRecord({ type: 'attachment', attachment: { type: 'queued_command', prompt: j.content ?? j.text, source_uuid: j.uuid, delivery_id: deliveryId, commandMode: 'prompt', timestamp: j.at, rowSource: 'local' } });
+    out({ type: 'user', message: { role: 'user', content: j.content ?? j.text }, session_id: sessionId, parent_tool_use_id: null, uuid: j.uuid, timestamp: now(), isReplay: true });
+    appendFileSync(logFile, JSON.stringify({ type: 'queue-operation', operation: 'remove', timestamp: now(), sessionId, content: j.text, reason: 'absorbed_mid_turn', commandUuid: j.uuid, deliveryId }) + '\n');
+    note('joined-turn', { text: j.text });
+  }
+  const lines = ['The long tool call finished.', ...turn.joined.map((j) => `You also said: ${j.text}`)];
+  return closingText(started, `msg_e2e_${n}b`, lines);
+}
+
 /** A closing text block and the turn's result. */
 async function closingText(started, messageId, lines) {
   stream({ type: 'message_start', message: { id: messageId, role: 'assistant', model, content: [] } }, messageId);
@@ -673,6 +711,8 @@ async function runTurn(text, blocks) {
     await questionReply(started, n);
   } else if (/permission/i.test(text)) {
     await permissionReply(started, n, /slowly/i.test(text), /session/i.test(text), /remote answers/i.test(text));
+  } else if (/\blong tool\b/i.test(text)) {
+    await longToolReply(started, n);
   } else if (/\btodo\b/i.test(text)) {
     await todoReply(started, n);
   } else if (/\bhook\b/i.test(text)) {
@@ -722,7 +762,16 @@ function onLine(line) {
   if (msg.type === 'user') {
     const c = msg.message?.content;
     // Blocks (a message with images) are logged and replayed as they came, as Claude Code does; the text drives the turn.
-    queue.push({ text: typeof c === 'string' ? c : Array.isArray(c) ? c.map((b) => b?.text ?? '').join('') : '', content: Array.isArray(c) ? c : undefined });
+    const text = typeof c === 'string' ? c : Array.isArray(c) ? c.map((b) => b?.text ?? '').join('') : '';
+    if (turn?.toolRunning) {
+      // Written while a tool call runs: it joins the running turn at the tool result (longToolReply).
+      const at = now();
+      appendFileSync(logFile, JSON.stringify({ type: 'queue-operation', operation: 'enqueue', timestamp: at, sessionId, content: text }) + '\n');
+      turn.joined.push({ text, content: Array.isArray(c) ? c : undefined, uuid: randomUUID(), at });
+      note('enqueued-mid-turn', { text });
+      return;
+    }
+    queue.push({ text, content: Array.isArray(c) ? c : undefined });
     void pump();
   } else if (msg.type === 'control_request' && msg.request?.subtype === 'interrupt') {
     note('interrupt');

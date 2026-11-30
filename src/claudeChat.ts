@@ -709,6 +709,12 @@ export type LivePiece =
       images?: number;
       uuid?: string;
       queued?: boolean;
+      /**
+       * Sent with Send now while a turn ran (SA-136): written to the process at once, out of the chat's queue. Claude Code
+       * takes it into the running turn at the next tool result, or runs it as a turn of its own after the `result` (doc
+       * section 1). It can no longer be edited or removed. Until it has a uuid, Claude has not taken it in yet.
+       */
+      early?: boolean;
       expire?: boolean;
       /** When it went to the process (not while queued), so a log read can find its record before the replay names it. */
       sentAt?: number;
@@ -1084,15 +1090,62 @@ export class LiveChat {
    * waiting; when the two disagree in number nothing is taken, rather than the wrong message, and `log` says so.
    */
   takeQueued(id: number, waiting: number, log?: (line: string) => void): number {
-    const queued = this.pieces.filter((p) => p.kind === 'user' && p.queued);
-    if (queued.length !== waiting) {
-      log?.(`Edit/Remove on a queued message took nothing: ${queued.length} queued in the tab, ${waiting} in the queue.`);
-    }
-    const at = queued.length === waiting ? queued.findIndex((p) => p.id === id) : -1;
+    const at = this.queuedIndex(id, waiting, 'Edit/Remove', log);
     if (at >= 0) {
       this.pieces = this.pieces.filter((p) => p.id !== id);
     }
     return at;
+  }
+
+  /**
+   * Send now on a queued bubble (SA-136): as takeQueued, but the bubble stays where it is, marked `early` and no longer
+   * queued, since its message is about to be written to the process. The answer is its place in the queue, or -1.
+   */
+  sendEarly(id: number, waiting: number, log?: (line: string) => void): number {
+    const at = this.queuedIndex(id, waiting, 'Send now', log);
+    const p = at >= 0 ? this.pieces.find((x) => x.id === id) : undefined;
+    if (p && p.kind === 'user') {
+      p.queued = undefined;
+      p.early = true;
+      p.sentAt = Date.now();
+    }
+    return at;
+  }
+
+  private queuedIndex(id: number, waiting: number, what: string, log?: (line: string) => void): number {
+    const queued = this.pieces.filter((p) => p.kind === 'user' && p.queued);
+    if (queued.length !== waiting) {
+      log?.(`${what} on a queued message took nothing: ${queued.length} queued in the tab, ${waiting} in the queue.`);
+    }
+    return queued.length === waiting ? queued.findIndex((p) => p.id === id) : -1;
+  }
+
+  /** The ids of messages sent with Send now that Claude has not taken in yet (no uuid): they are still to run. */
+  pendingEarly(): number[] {
+    return this.pieces.filter((p) => p.kind === 'user' && p.early && !p.uuid).map((p) => p.id);
+  }
+
+  /**
+   * Messages sent with Send now that never reached Claude (the process died first) are taken back: their bubbles go,
+   * and the answer is their ids, so the chat can hand the messages back to the box.
+   */
+  dropEarly(): number[] {
+    const ids = this.pendingEarly();
+    this.pieces = this.pieces.filter((p) => !ids.includes(p.id));
+    return ids;
+  }
+
+  /**
+   * No turn came for messages sent with Send now: Claude Code took them in after all, without a replay naming them.
+   * They count as delivered, and go at the next log read, which has them by then.
+   */
+  settleEarly(): void {
+    for (const p of this.pieces) {
+      if (p.kind === 'user' && p.early && !p.uuid) {
+        p.early = undefined;
+        p.expire = true;
+      }
+    }
   }
 
   /** Nothing reached Claude (the process would not start): every message not yet in the log goes. */
@@ -1268,7 +1321,8 @@ export class LiveChat {
       if (uuid && (this.logged.has(uuid) || this.pieces.some((x) => x.kind === 'user' && x.uuid === uuid))) {
         return false;
       }
-      const p = this.pieces.find((x) => x.kind === 'user' && !x.uuid);
+      // A sent bubble first: one sent with Send now may stand behind a message still queued (SA-136).
+      const p = this.pieces.find((x) => x.kind === 'user' && !x.uuid && !x.queued) ?? this.pieces.find((x) => x.kind === 'user' && !x.uuid);
       if (p && p.kind === 'user' && uuid) {
         p.uuid = uuid;
         p.queued = undefined;
@@ -1419,10 +1473,14 @@ export class LiveChat {
         p.expire = true;
       }
     }
-    // A user message still waiting stays: it is the next turn.
     for (const p of this.pieces) {
-      if (p.kind === 'user' && p.queued) {
+      if (p.kind === 'user' && (p.queued || (p.early && !p.uuid))) {
+        // A user message still waiting stays: it is the next turn. So does one sent with Send now that this turn did not
+        // take in: Claude Code runs it next (doc section 1).
         p.expire = undefined;
+      } else if (p.kind === 'user' && p.early) {
+        // One this turn took in goes at the next log read, which has it as a queued command, whatever uuid that names.
+        p.expire = true;
       }
     }
     if (end.isError && end.error) {
@@ -1448,11 +1506,15 @@ export class LiveChat {
         return p.state === 'pending' || !p.expire;
       }
       if (p.uuid) {
-        const inLog = logText.includes(`"${this.logKey}":"${p.uuid}"`);
-        if (inLog && p.kind === 'user') {
+        // A message sent with Send now that the turn took in is logged as a queued command whose `source_uuid` is the
+        // uuid its replay named (doc section 1), with no user record of its own.
+        const early = p.kind === 'user' && p.early === true;
+        const inLog = logText.includes(`"${this.logKey}":"${p.uuid}"`) || (early && logText.includes(`"source_uuid":"${p.uuid}"`));
+        const gone = inLog || (early && !!p.expire);
+        if (gone && p.kind === 'user') {
           this.logged.add(p.uuid);
         }
-        return !inLog;
+        return !gone;
       }
       return !p.expire;
     });
@@ -1485,7 +1547,13 @@ export class LiveChat {
         taken.add(p.uuid);
       }
     }
-    const records: { uuid: string; text: string; at: number }[] = [];
+    // `queued`: a queued command, which only a message sent with Send now can be (SA-136): one the turn took in has no
+    // user record (doc section 1). Its uuid is the replay's, `source_uuid`, so that replay names no other bubble.
+    const records: { uuid: string; text: string; at: number; queued?: boolean }[] = [];
+    const textOf = (content: unknown) => {
+      const blocks = Array.isArray(content) ? content.map(obj) : undefined;
+      return typeof content === 'string' ? content : (blocks ?? []).map((b) => (b?.type === 'text' ? str(b.text) ?? '' : '')).join('');
+    };
     let end = logText.length;
     for (let n = 0; end > 0 && n < CLAIM_MAX_LINES; n++) {
       const start = logText.lastIndexOf('\n', end - 1) + 1;
@@ -1498,7 +1566,7 @@ export class LiveChat {
       if (at < since) {
         break;
       }
-      if (!line.includes('"user"')) {
+      if (!line.includes('"user"') && !line.includes('"queued_command"')) {
         continue;
       }
       let rec: Record<string, unknown> | undefined;
@@ -1508,20 +1576,26 @@ export class LiveChat {
         // A torn line: skipped, as everywhere.
         continue;
       }
+      const a = rec?.type === 'attachment' ? obj(rec.attachment) : undefined;
+      if (a && a.type === 'queued_command' && a.commandMode === 'prompt' && a.isMeta !== true && rec?.isMeta !== true && (a.origin == null || obj(a.origin)?.kind === 'human')) {
+        const uuid = str(a.source_uuid) ?? str(rec?.uuid);
+        if (uuid && !taken.has(uuid)) {
+          records.unshift({ uuid, text: textOf(a.prompt).trim(), at, queued: true });
+        }
+        continue;
+      }
       const uuid = str(rec?.uuid);
       if (!rec || rec.type !== 'user' || rec.isMeta === true || !uuid || taken.has(uuid)) {
         continue;
       }
       const content = obj(rec.message)?.content;
-      const blocks = Array.isArray(content) ? content.map(obj) : undefined;
-      if (blocks?.some((b) => b?.type === 'tool_result')) {
+      if (Array.isArray(content) && content.some((b) => obj(b)?.type === 'tool_result')) {
         continue;
       }
-      const text = typeof content === 'string' ? content : (blocks ?? []).map((b) => (b?.type === 'text' ? str(b.text) ?? '' : '')).join('');
-      records.unshift({ uuid, text: text.trim(), at });
+      records.unshift({ uuid, text: textOf(content).trim(), at });
     }
     for (const p of waiting) {
-      const r = records.find((x) => !taken.has(x.uuid) && x.text === p.text.trim() && x.at >= p.sentAt! - CLAIM_SLACK_MS);
+      const r = records.find((x) => !taken.has(x.uuid) && (!x.queued || p.early) && x.text === p.text.trim() && x.at >= p.sentAt! - CLAIM_SLACK_MS);
       if (r) {
         p.uuid = r.uuid;
         taken.add(r.uuid);
@@ -1532,7 +1606,7 @@ export class LiveChat {
   /** A turn's notes to drop at the next log read (an interrupted or crashed turn). */
   expireAll(): void {
     for (const p of this.pieces) {
-      if (p.kind !== 'notice' && !(p.kind === 'user' && p.queued) && !(p.kind === 'permission' && p.state === 'pending')) {
+      if (p.kind !== 'notice' && !(p.kind === 'user' && (p.queued || (p.early && !p.uuid))) && !(p.kind === 'permission' && p.state === 'pending')) {
         p.expire = true;
       }
     }
@@ -1597,6 +1671,8 @@ export interface ChatOptions {
   onLimits?: (limits: UsageLimits) => void;
   /** The slash commands and skills a turn's `init` listed (doc section 18), for the message box's `/` menu. */
   onCommands?: (commands: ReportedCommands) => void;
+  /** EARLY_TURN_WAIT_MS, shorter in tests. */
+  earlyTurnWaitMs?: number;
 }
 
 /** One finished turn, for onTurnEnd. */
@@ -1614,6 +1690,8 @@ export interface ChatStatus {
   busy: boolean;
   /** Messages waiting for the running turn to end. */
   queued: number;
+  /** Send now is offered on queued messages (Claude Code only, while a turn runs; SA-136). */
+  sendNow?: boolean;
   /** Permission cards waiting for the user's answer: the turn is held until they are answered. */
   awaiting?: number;
   /** The permission mode: a PermissionMode for Claude Code, a CopilotMode (copilotChat.ts) for Copilot CLI. */
@@ -1669,6 +1747,12 @@ export interface SessionChat {
    * alone: the message and its images, or undefined when it is no longer waiting. Edit and Remove on a queued bubble.
    */
   takeQueued(id: number): ChatMessage | undefined;
+  /**
+   * Send now on a queued bubble (SA-136): that message leaves the queue and goes to the running process at once; false
+   * when it is no longer waiting or Send now is not offered (status.sendNow). Only a CLI that keeps one process across
+   * turns (Claude Code) implements this.
+   */
+  sendNow?(id: number): boolean;
   setMode(mode: string): void;
   /** A new model, from the next turn. Only a CLI whose model can be picked here (Claude Code) implements this. */
   setModel?(model: string): void;
@@ -1695,11 +1779,16 @@ const TURN_GRACE_MS = 1500;
 const REMOTE_OFF_WAIT_MS = 1000;
 /** After a turn, the chat asks for the usage limits only if it last asked longer ago than this. */
 export const USAGE_ASK_MS = 30_000;
+/**
+ * After a `result` with a message sent with Send now still not taken in, how long the chat waits for the `init` of the
+ * turn Claude Code runs for it (doc section 1: it starts straight after) before it takes the turn as over.
+ */
+export const EARLY_TURN_WAIT_MS = 10_000;
 
 /**
  * One chat: a `claude` process kept between turns, the messages waiting for it, and what the tab shows meanwhile.
  * Messages go one turn at a time; one typed during a turn waits here (shown as queued) until the turn's `result`, so a
- * mode change can restart the process between turns. Stop sends the interrupt control request and never kills; the
+ * mode change can restart the process between turns. Send now (sendNow) writes one of them early, on the user's say. Stop sends the interrupt control request and never kills; the
  * process is killed only when it will not exit after its stdin closes.
  *
  * Ending the chat during a turn lets the turn finish: stdin stays open until its `result` (so tool requests are still
@@ -1773,6 +1862,16 @@ export class ClaudeChat implements SessionChat {
 
   /** The session the next process resumes; undefined until a new session's first `init` names it. */
   private sessionId: string | undefined;
+  /**
+   * Messages sent with Send now (SA-136), by bubble id, until Claude has taken them in: handed back to the box if the
+   * process dies first. Stop leaves them be, since Claude Code keeps a line once written (doc section 1).
+   */
+  private early = new Map<number, ChatMessage>();
+  /**
+   * Set between a turn's `result` and the `init` of the turn Claude Code then runs for a message sent with Send now that
+   * the turn did not take in. If no `init` comes within EARLY_TURN_WAIT_MS, the turn is over after all (earlyTurnMissed).
+   */
+  private earlyWait?: ReturnType<typeof setTimeout>;
 
   constructor(private readonly opts: ChatOptions) {
     this.sessionId = opts.sessionId;
@@ -1788,6 +1887,7 @@ export class ClaudeChat implements SessionChat {
       running: !!this.child && !this.closing,
       busy: this.busy,
       queued: this.queue.length,
+      sendNow: this.canSendNow || undefined,
       awaiting: this.live.pendingPermissions().length || undefined,
       mode: this.mode,
       finishing: (this.disposed && this.busy && !!this.child) || undefined,
@@ -2045,7 +2145,9 @@ export class ClaudeChat implements SessionChat {
 
   /**
    * Stops the running turn with the interrupt control request; messages still waiting go back to the message box. Open
-   * permission cards are denied first, since the turn is blocked on them.
+   * permission cards are denied first, since the turn is blocked on them. A message sent with Send now stays where it
+   * is: Claude Code keeps a line once written and runs it as the next turn (doc section 1), so it is neither given back
+   * nor dropped.
    */
   interrupt(): void {
     const dropped = this.queue.splice(0);
@@ -2070,6 +2172,59 @@ export class ClaudeChat implements SessionChat {
     const [message] = this.queue.splice(at, 1);
     this.opts.onChange();
     return message;
+  }
+
+  /** Send now is offered: a turn runs in a process that stays, and no restart is due after it. */
+  private get canSendNow(): boolean {
+    return this.busy && !!this.child && !this.closing && !this.disposed && !this.restartAfterTurn;
+  }
+
+  /**
+   * Send now on a queued bubble (SA-136): the message leaves the queue, the others keep their order, and it is written to
+   * the process at once. Claude Code takes it into the running turn at the next tool result, or, when no tool call
+   * comes, runs it as a turn of its own after this one's `result` (doc section 1). Once written it cannot be taken back,
+   * so its bubble loses Edit and Remove, and Stop does not give it back either.
+   */
+  sendNow(id: number): boolean {
+    if (!this.canSendNow) {
+      return false;
+    }
+    const at = this.live.sendEarly(id, this.queue.length, this.opts.log);
+    if (at < 0) {
+      return false;
+    }
+    const [message] = this.queue.splice(at, 1);
+    this.early.set(id, message);
+    this.opts.log(`Send now: a queued message went to the running turn (${this.queue.length} still queued).`);
+    this.write(userLine(message.text, message.images));
+    this.opts.onChange();
+    return true;
+  }
+
+  /** The messages sent with Send now that Claude has not taken in; those it has are forgotten. */
+  private pendingEarly(): number[] {
+    const pending = this.live.pendingEarly();
+    for (const id of [...this.early.keys()]) {
+      if (!pending.includes(id)) {
+        this.early.delete(id);
+      }
+    }
+    return pending;
+  }
+
+  /** The process is gone with messages sent with Send now never taken in: their bubbles go, and the messages come back. */
+  private takeBackEarly(): ChatMessage[] {
+    this.pendingEarly();
+    const messages = this.live.dropEarly().flatMap((id) => this.early.get(id) ?? []);
+    this.early.clear();
+    return messages;
+  }
+
+  private stopEarlyWait(): void {
+    if (this.earlyWait) {
+      clearTimeout(this.earlyWait);
+      this.earlyWait = undefined;
+    }
   }
 
   /**
@@ -2239,10 +2394,11 @@ export class ClaudeChat implements SessionChat {
   private failStart(message: string, prefix = true): void {
     const text = prefix ? `Could not start Claude Code: ${message}` : message;
     this.opts.log(text);
-    const unsent = [...(this.inFlight !== undefined && !this.heard ? [this.inFlight] : []), ...this.queue];
+    const unsent = [...(this.inFlight !== undefined && !this.heard ? [this.inFlight] : []), ...this.takeBackEarly(), ...this.queue];
     this.busy = false;
     this.inFlight = undefined;
     this.queue = [];
+    this.stopEarlyWait();
     this.remoteOffNow();
     this.live.dropUnsent();
     this.live.notice(text, 'error');
@@ -2268,6 +2424,13 @@ export class ClaudeChat implements SessionChat {
       return;
     }
     this.child = undefined;
+    // Messages sent with Send now that it never took in went with it: they come back to the box (SA-136).
+    this.giveBack(this.takeBackEarly());
+    if (this.earlyWait) {
+      // It exited between a turn's result and the turn it owed a message sent with Send now (End chat now, say).
+      this.stopEarlyWait();
+      this.busy = false;
+    }
     // What the process switched itself to ended with it.
     this.backToPicked();
     // A card still open can no longer be answered: nothing hangs on it, and it says why.
@@ -2389,6 +2552,11 @@ export class ClaudeChat implements SessionChat {
         this.requests = new Map();
         changed = true;
       }
+      if (r.init && this.earlyWait) {
+        // The turn Claude Code runs for a message sent with Send now: the chat was kept busy for it (turnEnded).
+        this.stopEarlyWait();
+        this.requests = new Map();
+      }
       if (r.init) {
         this.initModel = r.init.model ?? this.initModel;
         if (r.init.model && r.init.model !== this.reportedModel) {
@@ -2439,13 +2607,43 @@ export class ClaudeChat implements SessionChat {
     }
   }
 
+  /**
+   * A `result`. One result may answer two prompts, when the turn took in a message sent with Send now (SA-136): the
+   * cost and the report are the turn's, once. A message sent with Send now that the turn did not take in runs as the
+   * next turn (doc section 1), so the chat stays busy for it, and nothing queued is written before its `result`.
+   */
   private turnEnded(end: TurnEnd): void {
-    this.busy = false;
     this.inFlight = undefined;
     this.lastTurn = { cost: end.cost, durationMs: end.durationMs, error: end.isError || undefined, interrupted: end.interrupted || undefined };
     const requests = [...this.requests.values()];
     this.requests = new Map();
     this.opts.onTurnEnd?.({ ...end, model: this.initModel, requests });
+    if (this.child && this.pendingEarly().length) {
+      this.opts.log('A message sent with Send now was not taken into the turn: it runs as the next one.');
+      this.stopEarlyWait();
+      this.earlyWait = setTimeout(() => this.earlyTurnMissed(), this.opts.earlyTurnWaitMs ?? EARLY_TURN_WAIT_MS);
+      this.earlyWait.unref?.();
+      return;
+    }
+    this.afterTurn();
+  }
+
+  /** No turn came for the messages sent with Send now: Claude Code took them in after all, and the chat is idle. */
+  private earlyTurnMissed(): void {
+    this.earlyWait = undefined;
+    if (!this.busy) {
+      return;
+    }
+    this.opts.log('No turn started for the message sent with Send now: taking it as answered.');
+    this.live.settleEarly();
+    this.early.clear();
+    this.afterTurn();
+    this.opts.onChange();
+  }
+
+  /** The chat is between turns: an ended chat closes, a restart or a model switch goes, and the next queued message is sent. */
+  private afterTurn(): void {
+    this.busy = false;
     this.askUsage();
     // An ended chat's last turn is in: now its stdin closes.
     this.letGo?.();

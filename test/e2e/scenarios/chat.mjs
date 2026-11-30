@@ -962,7 +962,76 @@ const QUEUED_SCENARIOS = [
       assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-start' && e.text === drop), 'the removed message was sent');
     },
   },
+  {
+    // Send now (SA-136) during a text-only reply: it loses Edit and Remove, and runs as its own turn after the reply.
+    name: 'send-now-hides-edit-remove',
+    prompt: 'E2E send a queued message now during a reply',
+    async run(ctx) {
+      const early = 'Send this one early.';
+      const after = 'Then this one.';
+      await queueBehindReply(ctx, [early, after]);
+      assert(JSON.stringify(await queuedButtons(ctx, early)) === '["send","edit","remove"]', `the queued bubble has ${JSON.stringify(await queuedButtons(ctx, early))}`);
+      const tip = await (await transcript(ctx)).locator('#chat-live .chat-pending.queued', { hasText: early }).locator('button[data-queued="send"]').getAttribute('title');
+      assert(/If no tool call is running, it runs as its own turn once this reply ends/.test(tip ?? ''), `Send now's tooltip is "${tip}"`);
+      await queuedAction(ctx, early, 'send');
+      // Sent: marked so, with no buttons; the one still queued keeps all three.
+      await waitFor('the sent bubble', async () => (await sentNowShown(ctx)).some((t) => t.includes(early) && t.includes('sent, reaches Claude after the running tool')), 5_000);
+      assert((await queuedButtons(ctx, early)).length === 0, `the sent bubble still has ${JSON.stringify(await queuedButtons(ctx, early))}`);
+      assert(JSON.stringify(await queuedButtons(ctx, after)) === '["send","edit","remove"]', `the queued one has ${JSON.stringify(await queuedButtons(ctx, after))}`);
+      await waitFor('the chat bar to count one queued', async () => /working… 1 queued/.test(await chatState(ctx)), 5_000);
+      // The reply carries on; the sent message is the next turn, ahead of the one still queued, in the same process.
+      await turnCarriedOn(ctx);
+      await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text === after, 40_000);
+      const turns = events(ctx.s, ctx.id).filter((e) => e.event === 'turn-start').map((e) => e.text);
+      assert(JSON.stringify(turns) === JSON.stringify(['Tell me twelve lines.', early, after]), `the turns were ${JSON.stringify(turns)}`);
+      assert(events(ctx.s, ctx.id).filter((e) => e.event === 'start').length === 1, 'a new chat process started');
+      await waitFor('the sent message to show once', async () => (await userBubbles(ctx, early)) === 1, 10_000);
+    },
+  },
+  {
+    // Send now (SA-136) during a tool call: the message joins the running turn, one reply answers both, and it shows once.
+    name: 'send-now-during-tool-call',
+    prompt: 'E2E send a queued message now during a tool call',
+    async run(ctx) {
+      const prompt = 'Run a long tool call, please.';
+      const now = 'Also say how long it took.';
+      const after = 'And list the files after.';
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, prompt);
+      await waitEvent(ctx.s, ctx.id, 'tool-running', undefined, 15_000);
+      for (const text of [now, after]) {
+        await send(await transcript(ctx), text);
+        await waitFor(`"${text}" to show as queued`, async () => (await queuedShown(ctx)).some((t) => t.includes(text)), 5_000);
+      }
+      await queuedAction(ctx, now, 'send');
+      await waitEvent(ctx.s, ctx.id, 'enqueued-mid-turn', (e) => e.text === now, 5_000);
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'joined-turn'), 'the tool call had already finished: the stand-in tool is too quick for this check');
+      assert((await queuedShown(ctx)).some((t) => t.includes(after)), 'the other queued message went too');
+      // Taken in at the tool result: one reply to both, one turn.
+      await waitEvent(ctx.s, ctx.id, 'joined-turn', (e) => e.text === now, 15_000);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+      await waitFor('the reply to both in the log', () => logText(ctx.s, ctx.id).includes(`You also said: ${now}`), 15_000);
+      const start = await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text === after, 30_000);
+      const turns = events(ctx.s, ctx.id).filter((e) => e.event === 'turn-start').map((e) => e.text);
+      assert(JSON.stringify(turns) === JSON.stringify([prompt, after]), `the turns were ${JSON.stringify(turns)}: the sent message should not be one`);
+      assert(events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end' && e.i < start.i).length === 1, 'more than one result before the next queued message');
+      // Shown once, where the log has it, marked as sent mid-turn; not also as a pending bubble.
+      await waitFor('the sent message to show once, from the log', async () => (await userBubbles(ctx, now)) === 1 && !(await liveText(ctx)).includes(now), 15_000);
+      const pill = await (await transcript(ctx)).evaluate((t) => [...document.querySelectorAll('.msg.user:not(.chat-pending)')].find((m) => (m.textContent || '').includes(t))?.textContent || '', now);
+      assert(/sent mid-turn/.test(pill), `the logged message should carry the "sent mid-turn" pill: "${pill}"`);
+    },
+  },
 ];
+
+/** The text of each bubble sent with Send now and not taken in yet. */
+const sentNowShown = async (ctx) => (await transcript(ctx)).$$eval('#chat-live .chat-pending.sent-now', (els) => els.map((el) => el.textContent || ''));
+/** The Send now / Edit / Remove buttons on the pending bubble showing `text`, by their `data-queued`. */
+const queuedButtons = async (ctx, text) =>
+  (await transcript(ctx)).evaluate((t) => {
+    const m = [...document.querySelectorAll('#chat-live .chat-pending')].find((el) => (el.querySelector('.bubble')?.textContent || '').includes(t));
+    return m ? [...m.querySelectorAll('button[data-queued]')].map((b) => b.dataset.queued) : [];
+  }, text);
 
 const SCENARIOS = [
   ...QUEUED_SCENARIOS,

@@ -354,6 +354,13 @@ function userBody(text: string, images = 0): string {
   return md + chip;
 }
 
+/** Send now's tooltip: when the message reaches Claude (doc section 1), and that it cannot be taken back. */
+export const SEND_NOW_TITLE =
+  'Send now: Claude gets it when the running tool call finishes, inside this turn. If no tool call is running, it runs as its own turn once this reply ends. Once sent it cannot be edited or removed, and Stop does not bring it back.';
+/** The sent bubble's pill tooltip. */
+const SENT_NOW_TITLE =
+  'Sent to Claude Code. Claude reads it when the running tool call finishes, or, with no tool call running, as its own turn after this reply.';
+
 /**
  * The pending part of the conversation: the user's messages (marked queued while they wait), then Claude's reply as it
  * streams in, with what the log will not show (declined tools, errors). While Claude has said nothing yet, a typing
@@ -367,6 +374,8 @@ export function renderLive(
   speaker: ChatSpeaker = CLAUDE_SPEAKER,
   notice?: string,
   noticeButton?: NoticeButton,
+  /** Queued bubbles offer Send now (status.sendNow: Claude Code, while a turn runs; SA-136). */
+  sendNow = false,
 ): string {
   const out: string[] = [];
   let reply: string[] = [];
@@ -384,13 +393,20 @@ export function renderLive(
   for (const p of pieces) {
     if (p.kind === 'user') {
       flush();
-      // A queued message can be taken back on its own (SA-117): Edit puts it in the message box, Remove drops it.
+      // A queued message can be taken back on its own (SA-117): Edit puts it in the message box, Remove drops it. Send
+      // now (SA-136) writes it to Claude Code at once; from then on it can be neither, so the sent bubble has no buttons.
       const pill = p.queued
         ? '<span class="pill" title="Sent after the running turn ends"><i class="codicon codicon-history"></i>queued</span>' +
-          `<span class="queued-actions"><button class="icon-btn" data-queued="edit" data-id="${p.id}" title="Edit: back to the message box, out of the queue" aria-label="Edit queued message"><i class="codicon codicon-edit"></i></button>` +
+          '<span class="queued-actions">' +
+          (sendNow
+            ? `<button class="icon-btn" data-queued="send" data-id="${p.id}" title="${escapeHtml(SEND_NOW_TITLE)}" aria-label="Send queued message now"><i class="codicon codicon-send"></i></button>`
+            : '') +
+          `<button class="icon-btn" data-queued="edit" data-id="${p.id}" title="Edit: back to the message box, out of the queue" aria-label="Edit queued message"><i class="codicon codicon-edit"></i></button>` +
           `<button class="icon-btn" data-queued="remove" data-id="${p.id}" title="Remove from the queue" aria-label="Remove queued message"><i class="codicon codicon-trash"></i></button></span>`
-        : '';
-      out.push(`<div class="msg user chat-pending${p.queued ? ' queued' : ''}"><div class="msg-meta">${pill}You</div><div class="bubble">${userBody(p.text, p.images)}</div></div>`);
+        : p.early && !p.uuid
+          ? `<span class="pill sent-now" title="${escapeHtml(SENT_NOW_TITLE)}"><i class="codicon codicon-send"></i>sent, reaches Claude after the running tool</span>`
+          : '';
+      out.push(`<div class="msg user chat-pending${p.queued ? ' queued' : p.early && !p.uuid ? ' sent-now' : ''}"><div class="msg-meta">${pill}You</div><div class="bubble">${userBody(p.text, p.images)}</div></div>`);
     } else {
       reply.push(renderPiece(p, active));
     }
