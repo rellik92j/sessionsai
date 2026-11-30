@@ -1057,7 +1057,17 @@ The `TaskCreate` result's `tool_use_result` is `{"task":{"id":"1","subject":…}
    blocked this: <reason>", "<name> hook failed (exit code 1): <stderr>", or "<name> hook: <stdout>", clipped to 600
    characters. A block or a failure stays until the next message, as an error does, so the reason is still there after
    the reply; one that only printed something goes with its turn. A call refused by a hook (`tool_result_meta` source
-   `hook`) shows as declined, not failed. An unknown or broken hook event is skipped.
+   `hook`) shows as declined, not failed. An unknown or broken hook event is skipped. A blocked or failed line goes
+   when the next message is sent, also one sent from the queue, so queued turns do not pile them up; a keep-warm
+   ping's error is never a hook line.
+
+   **Older CLIs.** `--include-hook-events` first appears in Claude Code 2.1.89 (reviewer's check of the npm tarballs:
+   absent in 1.0.109 through 2.1.87, present from 2.1.89); every other flag the chat passes is in 1.0.109. An older CLI
+   exits 1 at once with `error: unknown option '--include-hook-events'` on stderr, before it reads stdin. The chat
+   (and so keep-warm's one-shot run) then remembers that executable for the window's life, starts it again without the
+   flag, and sends the same message, so nothing is handed back and no error shows; the chat just has no hook notices.
+   Should the stderr line come only after the exit, the message is handed back once with the exit notice, and the
+   next start leaves the flag out.
 2. **The to-do panel.** Above the chat bar, with the message box (so it is pinned at the bottom and never under the
    pinned header at the top), a Claude Code tab with a chat shows Claude's to-do list: a head line with how many items
    are done and the one in progress, which folds the list away (the fold is kept for the tab), and the items with
@@ -1065,5 +1075,7 @@ The `TaskCreate` result's `tool_use_result` is `{"task":{"id":"1","subject":…}
    as the details panel's To-dos), and carries it on through the chat's calls the log does not have yet (`liveTodos` in
    `src/chatView.ts`), so it changes as each call arrives, before the log is read again. `TodoWrite` replaces the list;
    `TaskCreate` and `TaskUpdate` change one item, with the create's id read from its result. A call still streaming, or
-   one that failed or was declined, changes nothing. The panel is hidden when there is no list, and once every item is
+   one that failed or was declined, changes nothing, and a call the log already has (by `tool_use` id) is not counted
+   again: a log read can land after the log records it but before stdout's `assistant` event gives the live piece the
+   uuid it is dropped by. The panel is hidden when there is no list, and once every item is
    done and the turn is over. Copilot CLI tabs have no panel.

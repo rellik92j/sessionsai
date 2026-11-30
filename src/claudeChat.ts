@@ -201,14 +201,37 @@ export function setModelLine(requestId: string, model: string): string {
   return JSON.stringify({ type: 'control_request', request_id: requestId, request: { subtype: 'set_model', model } }) + '\n';
 }
 
+/** The flag that asks for hook events (doc section 17). Claude Code has it from 2.1.89; every other chat flag is older. */
+export const HOOK_EVENTS_FLAG = '--include-hook-events';
+
+/**
+ * The executables that refused HOOK_EVENTS_FLAG, for this window's life: their chats start without it, so they run as
+ * before, with no hook notices. An older CLI exits 1 at once with `error: unknown option '--include-hook-events'`
+ * (its option parser takes no unknown option), before it reads stdin; the chat then starts it again without the flag
+ * and sends the same message (ClaudeChat's onExit). Keyed by the resolved path, so updating Claude Code to one that
+ * has it takes a window reload, and a second install on another path is asked on its own.
+ */
+const noHookEvents = new Set<string>();
+
+/** Whether a chat process's stderr says it does not know HOOK_EVENTS_FLAG. */
+export function hookEventsRefused(stderr: readonly string[]): boolean {
+  return stderr.some((l) => /unknown option\b.*--include-hook-events/i.test(l));
+}
+
+/** Tests only: forgets which executables refused HOOK_EVENTS_FLAG. */
+export function resetHookEventsSupport(): void {
+  noHookEvents.clear();
+}
+
 /**
  * The command line of the chat process (doc section 9). With no `sessionId` it is a new session's (doc section 15): the
  * same flags with `--resume` left out, so the first message starts the session and its `init` names it. `model`, when
  * the user picked one, is passed as `--model` for both, so it applies from the first turn (doc section 16). `agent` is
  * passed as `--agent` for a new session only: Claude Code ignores it alongside `--resume` (see claudeResumeArgs), and
  * the session keeps the agent it started as. In print mode an agent Claude Code doesn't know is ignored, not refused.
+ * `hookEvents` false leaves out `--include-hook-events`, for a CLI older than 2.1.89 that refuses it (hookEventsRefused).
  */
-export function chatArgs(sessionId: string | undefined, mode: PermissionMode, model?: string, agent?: string): string[] {
+export function chatArgs(sessionId: string | undefined, mode: PermissionMode, model?: string, agent?: string, hookEvents = true): string[] {
   return [
     '-p',
     ...(sessionId === undefined ? [] : ['--resume', sessionId]),
@@ -221,7 +244,7 @@ export function chatArgs(sessionId: string | undefined, mode: PermissionMode, mo
     // Echoes each user line back with the uuid it got in the log, so the pending bubble can give way to the logged one.
     '--replay-user-messages',
     // Hook runs come as system/hook_started and hook_response events, so a blocking hook can say why (doc section 17).
-    '--include-hook-events',
+    ...(hookEvents ? [HOOK_EVENTS_FLAG] : []),
     '--permission-prompt-tool',
     'stdio',
     '--permission-mode',
@@ -1034,8 +1057,13 @@ export class LiveChat {
     this.pieces.push({ kind: 'user', id: this.nextId++, text, images: images || undefined, queued: queued || undefined, sentAt: queued ? undefined : Date.now() });
   }
 
-  /** The oldest queued message is now on its way to Claude. */
+  /**
+   * The oldest queued message is now on its way to Claude. The turns before it are over, so their hook notices go: a
+   * blocked or failed hook line stays until the next message (hook), and a message sent from the queue is that one too,
+   * or every queued turn's blocks would pile up. Other notices stay, as addUser(queued) leaves them.
+   */
   markSent(): void {
+    this.pieces = this.pieces.filter((x) => !(x.kind === 'notice' && x.hook));
     const p = this.pieces.find((x) => x.kind === 'user' && x.queued);
     if (p && p.kind === 'user') {
       p.queued = undefined;
@@ -1684,6 +1712,8 @@ export class ClaudeChat implements SessionChat {
   private disposed = false;
   private stdout = '';
   private stderrTail: string[] = [];
+  /** The running process said on stderr that it does not know HOOK_EVENTS_FLAG (startWithoutHookEvents). */
+  private hookEventsRefused = false;
   private lastTurn?: ChatStatus['lastTurn'];
   private requestSeq = 0;
   /** The message of the running turn, and whether the process has said anything since it was sent. */
@@ -2150,7 +2180,10 @@ export class ClaudeChat implements SessionChat {
       return false;
     }
     this.backToPicked();
-    const args = [...chatArgs(this.sessionId, this.mode, this.pickedModel, this.opts.agent), ...(this.opts.extraArgs ?? [])];
+    const exe = where.exe;
+    const hookEvents = !noHookEvents.has(exe);
+    const args = [...chatArgs(this.sessionId, this.mode, this.pickedModel, this.opts.agent, hookEvents), ...(this.opts.extraArgs ?? [])];
+    this.hookEventsRefused = false;
     // The new process starts on the picked model, so nothing picked before is still to be sent or answered.
     this.modelAfterTurn = undefined;
     this.modelRequests.clear();
@@ -2174,7 +2207,15 @@ export class ClaudeChat implements SessionChat {
     child.stderr?.on('data', (chunk) => {
       const text = String(chunk);
       this.opts.log(`stderr: ${text.trimEnd()}`);
-      this.stderrTail = [...this.stderrTail, ...text.split(/\r?\n/).filter((l) => l.trim())].slice(-5);
+      const lines = text.split(/\r?\n/).filter((l) => l.trim());
+      this.stderrTail = [...this.stderrTail, ...lines].slice(-5);
+      if (hookEvents && hookEventsRefused(lines)) {
+        // Every later start of this executable leaves the flag out, even if this one's exit was already handled.
+        noHookEvents.add(exe);
+        if (this.child === child) {
+          this.hookEventsRefused = true;
+        }
+      }
     });
     child.on('error', (err) => {
       // ENOENT and the like arrive here, after spawn() returned.
@@ -2225,6 +2266,10 @@ export class ClaudeChat implements SessionChat {
     // A card still open can no longer be answered: nothing hangs on it, and it says why.
     this.live.abandonPending('Claude Code exited before it was answered.');
     const expected = !!this.closing || this.disposed;
+    if (!expected && this.hookEventsRefused && this.startWithoutHookEvents()) {
+      this.opts.onChange();
+      return;
+    }
     // Remote Control ended with the process. A restart the chat made turns it on again in the next one (close).
     const remoteWasOn = this.remote.state !== 'off';
     const restartRemote = expected && !this.disposed && this.remoteWanted;
@@ -2255,6 +2300,36 @@ export class ClaudeChat implements SessionChat {
       this.giveBack(unsent);
     }
     this.opts.onChange();
+  }
+
+  /**
+   * The process just exited because it does not know HOOK_EVENTS_FLAG (a Claude Code older than 2.1.89). It refused the
+   * flag before reading stdin, so nothing was sent: a new process starts without the flag and gets the same message,
+   * and Remote Control is asked for again if it was on its way. The chat goes on as it did before hook notices; none
+   * show. False when there was nothing to start it for (no message in flight, no Remote Control), or the message may
+   * have been read after all: the exit is then handled as any other, and the next start leaves the flag out anyway.
+   */
+  private startWithoutHookEvents(): boolean {
+    this.hookEventsRefused = false;
+    const resend = this.busy && this.inFlight !== undefined && !this.heard ? this.inFlight : undefined;
+    const remote = this.remoteWanted && this.remote.state !== 'off';
+    if ((this.busy && !resend) || (!resend && !remote)) {
+      return false;
+    }
+    this.opts.log(`This Claude Code does not know ${HOOK_EVENTS_FLAG} (it came in 2.1.89): starting it again without it. Hook notices will not show.`);
+    this.remoteOffNow();
+    if (!this.start()) {
+      // failStart has handed the message back and said why.
+      return true;
+    }
+    if (resend) {
+      this.write(userLine(resend.text, resend.images));
+    }
+    if (remote) {
+      this.remoteWanted = true;
+      this.sendRemote(true);
+    }
+    return true;
   }
 
   private onStdout(chunk: string): void {
@@ -2568,7 +2643,8 @@ export function runOneShot(o: OneShotOptions): Promise<OneShotResult> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let model: string | undefined;
     const lastError = (): string | undefined => {
-      const notes = chat.live.pieces.filter((p): p is Extract<LivePiece, { kind: 'notice' }> => p.kind === 'notice' && p.tone === 'error');
+      // A hook's blocked or failed line is error-toned too, but it is not why the run ended: the exit's own notice is.
+      const notes = chat.live.pieces.filter((p): p is Extract<LivePiece, { kind: 'notice' }> => p.kind === 'notice' && p.tone === 'error' && !p.hook);
       return notes[notes.length - 1]?.text;
     };
     // The window is closing: the process gets as long to exit as the chats get then, not a stopped run's 3 s.

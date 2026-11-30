@@ -418,12 +418,14 @@ export function renderLive(
 /**
  * Claude's to-do list as it stands now: the list the log leaves (`base`, todoTracker), carried on through the chat's
  * calls the log does not have yet. A TodoWrite replaces the list, TaskCreate and TaskUpdate change one item (doc
- * section 17). A call still streaming in has no whole input yet, and a failed or declined one changed nothing.
+ * section 17). A call still streaming in has no whole input yet, and a failed or declined one changed nothing. A call
+ * the log already has is skipped: a log read can land after the log records the call but before stdout's `assistant`
+ * event gives the live piece the uuid forget() drops it by, and a TaskCreate counted twice would show twice.
  */
 export function liveTodos(base: TodoTracker | undefined, pieces: readonly LivePiece[]): Todo[] {
   const todos = base ? base.clone() : new TodoTracker();
   for (const p of pieces) {
-    if (p.kind !== 'tool' || p.streaming || p.status === 'failed' || p.status === 'denied') {
+    if (p.kind !== 'tool' || p.streaming || p.status === 'failed' || p.status === 'denied' || (p.toolUseId && todos.has(p.toolUseId))) {
       continue;
     }
     let input: unknown;

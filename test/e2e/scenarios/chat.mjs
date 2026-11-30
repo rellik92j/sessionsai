@@ -1096,12 +1096,40 @@ const SCENARIOS = [
       const hookLine = async () => (await transcript(ctx)).evaluate(() => document.querySelector('#chat-live .chat-hook.blocked')?.textContent || '');
       const frame = await openTranscript(ctx);
       await chatHere(frame);
+      // The live Bash row shows as declined only until the next log read drops it (the log has the call by then, as a
+      // failed one), so the page watches for it from before the message is sent rather than polling for it.
+      const declined = (await transcript(ctx))
+        .evaluate(
+          () =>
+            new Promise((resolve) => {
+              const look = () => {
+                const row = [...document.querySelectorAll('#chat-live .chat-tool')].find((r) => r.querySelector('.tool-name')?.textContent === 'Bash');
+                return row && row.classList.contains('denied') ? row.querySelector('.status')?.getAttribute('title') : undefined;
+              };
+              const seen = new MutationObserver(() => {
+                const title = look();
+                if (title) {
+                  seen.disconnect();
+                  resolve(title);
+                }
+              });
+              seen.observe(document.body, { childList: true, subtree: true });
+              setTimeout(() => {
+                seen.disconnect();
+                resolve('never shown');
+              }, 30_000);
+            }),
+        )
+        .catch((err) => `the page was rebuilt before it showed: ${err.message}`);
       await send(frame, 'List the files, which the hook stops.');
       const start = await waitEvent(ctx.s, ctx.id, 'start');
       assert(start.args.includes('--include-hook-events'), `the stand-in was started with ${JSON.stringify(start.args)}`);
       const blocked = await waitEvent(ctx.s, ctx.id, 'hook-blocked');
       assert(blocked.events, 'the stand-in sent no hook events');
       await waitFor('the hook notice in the chat', async () => (await hookLine()) === NOTICE, 15_000);
+      // The call the hook refused is declined, not failed.
+      const title = await declined;
+      assert(title === 'Declined', `the refused Bash call's row: ${title}`);
       // A small hook line, not an alert.
       const role = await (await transcript(ctx)).evaluate(() => document.querySelector('#chat-live .chat-hook.blocked')?.getAttribute('role'));
       assert(role === 'status', `the notice's role is ${role}`);
