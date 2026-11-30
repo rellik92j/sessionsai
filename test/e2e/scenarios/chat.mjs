@@ -965,6 +965,21 @@ const SCENARIOS = [
         assert(s.five.level === level, `at ${usedPct} the label reads ${text} but the colour is "${s.five.level}", not "${level}"`);
         assert(new RegExp(`\\b${level}\\b`).test(s.strip?.level ?? ''), `at ${usedPct} the top bar item is "${s.strip?.level}", not "${level}"`);
       }
+      // A 5-hour window whose reset time has passed shows as reset, in both places, never its old 86%; the weekly
+      // window, not reset yet, keeps its figure. Posted again on each poll, as above.
+      const reset = async () => {
+        const page = await transcript(ctx);
+        await page.evaluate(() => {
+          const now = Date.now();
+          window.postMessage({ type: 'limits', limits: { at: now - 4 * 3600_000, windows: [{ id: 'five_hour', label: '5-hour', usedPct: 86, resetsAt: now - 60_000, reset: false }, { id: 'seven_day', label: 'Weekly', usedPct: 12, resetsAt: now + 3 * 86_400_000, reset: false }] } }, '*');
+        });
+        return shown(ctx);
+      };
+      await waitFor('the passed 5-hour window to show as reset', async () => (await reset()).five?.pct === 'reset', 5_000);
+      s = await shown(ctx);
+      assert(s.five.level === 'reset' && s.five.bar === '0%' && !s.five.reset, `the reset 5-hour window: ${JSON.stringify(s.five)}`);
+      assert(s.strip?.text === '5h reset', `the top bar reads "${s.strip?.text}"`);
+      assert(s.week?.pct === '12%', `the weekly window reads ${JSON.stringify(s.week)}`);
     },
   },
   {

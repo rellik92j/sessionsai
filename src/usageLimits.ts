@@ -65,14 +65,23 @@ export function windowLabel(id: string): string {
   return model ? `Weekly ${model[0].toUpperCase()}${model.slice(1)}` : id;
 }
 
-/** The usage limits as the transcript page gets them: each window with its label. */
+/**
+ * The usage limits as the transcript page gets them: each window with its label, and `reset` once its reset time has
+ * passed by `now`. A reset window's figure is from before the reset, so the page shows it as reset, not as that figure.
+ * The page also marks a window reset itself when its reset time passes while it is open.
+ */
 export interface LimitsView {
   at: number;
-  windows: (LimitWindow & { label: string })[];
+  windows: (LimitWindow & { label: string; reset: boolean })[];
 }
 
-export function limitsView(limits: UsageLimits | undefined): LimitsView | undefined {
-  return limits && { at: limits.at, windows: limits.windows.map((w) => ({ ...w, label: windowLabel(w.id) })) };
+/** The window's reset time has passed by `now`: the figure read before it no longer holds. */
+export function isReset(w: LimitWindow, now = Date.now()): boolean {
+  return w.resetsAt !== undefined && w.resetsAt <= now;
+}
+
+export function limitsView(limits: UsageLimits | undefined, now = Date.now()): LimitsView | undefined {
+  return limits && { at: limits.at, windows: limits.windows.map((w) => ({ ...w, label: windowLabel(w.id), reset: isReset(w, now) })) };
 }
 
 /**
@@ -136,7 +145,7 @@ export function mergeLimits(prev: UsageLimits | undefined, next: UsageLimits, no
     return prev;
   }
   const ids = new Set(next.windows.map((w) => w.id));
-  const kept = (prev?.windows ?? []).filter((w) => !ids.has(w.id) && !(w.resetsAt !== undefined && w.resetsAt <= now));
+  const kept = (prev?.windows ?? []).filter((w) => !ids.has(w.id) && !isReset(w, now));
   return { at: next.at, windows: sorted([...next.windows, ...kept]) };
 }
 

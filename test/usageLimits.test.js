@@ -93,3 +93,16 @@ test('the page gets each window with its label', () => {
   assert.deepEqual(v.windows.map((w) => w.label), ['5-hour', 'Weekly']);
   assert.equal(limitsView(undefined), undefined);
 });
+
+test('a window whose reset has passed is marked reset, even read back with no new figures', () => {
+  // Stored before the 5-hour reset (1795000000 s), read back after it: the weekly one still holds.
+  const stored = normalizeLimits(JSON.parse(JSON.stringify(limitsFromRateLimitEvent(lines[0], 1795000000 * 1000 - 3 * 3600_000))));
+  const before = limitsView(stored, 1795000000 * 1000 - 1);
+  assert.deepEqual(before.windows.map((w) => [w.id, w.reset]), [['five_hour', false], ['seven_day', false]]);
+  // At the reset time itself it counts as reset, and the weekly window is untouched.
+  const at = limitsView(stored, 1795000000 * 1000);
+  assert.deepEqual(at.windows.map((w) => [w.id, w.reset, w.usedPct]), [['five_hour', true, 42], ['seven_day', false, 7]]);
+  assert.equal(at.at, stored.at, 'the read time is the one stored, not the time of the view');
+  // A window with no reset time is never marked reset.
+  assert.equal(limitsView({ at: 0, windows: [{ id: 'five_hour', usedPct: 5 }] }, Date.parse('2030-01-01')).windows[0].reset, false);
+});
