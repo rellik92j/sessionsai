@@ -46,6 +46,7 @@ import {
   usd,
 } from './keepWarmView';
 import { LiveProcess, LiveSessions, LiveTaskProgress, liveWarning, readRunningTasks, renderLiveNotice, RunningTask, settleWaitingFromDisk, tasksOf } from './liveSessions';
+import { launchFolder } from './launchFolder';
 import { fixImageRanges, readLoggedImages } from './loggedImages';
 import { renderMarkdown } from './markdown';
 import { projectName, projectPath, SessionModel } from './model';
@@ -2267,7 +2268,7 @@ function spawnChat(exe: string, args: string[], cwd: string | undefined) {
 
 /** Where the chat process starts: claude.exe (never a shell shim) in the session's own folder, or why it cannot. */
 function chatLaunch(session: SessionInfo, isNew = false): { exe: string; cwd?: string } | { error: string } {
-  const cwd = projectPath(session);
+  const cwd = launchFolder(projectPath(session));
   if (!cwd || !existsSync(cwd)) {
     return {
       error: isNew
@@ -2337,7 +2338,7 @@ function spawnCopilot(exe: string, args: string[], cwd: string | undefined, shel
 
 /** Where a Copilot CLI turn starts: copilot (an executable, or a .cmd shim) in the session's own folder, or why not. */
 function copilotLaunch(session: SessionInfo): { exe: string; cwd?: string; shell?: boolean } | { error: string } {
-  const cwd = projectPath(session);
+  const cwd = launchFolder(projectPath(session));
   if (!cwd || !existsSync(cwd)) {
     return {
       error: `The session's folder no longer exists (${cwd || 'unknown'}). Copilot CLI would run in another folder, with access to other files, so Chat here does not start it.`,
