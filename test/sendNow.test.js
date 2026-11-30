@@ -9,7 +9,7 @@ const { EventEmitter } = require('node:events');
 const { ClaudeChat, LiveChat } = require('../out/claudeChat');
 const { CopilotChat } = require('../out/copilotChat');
 const { renderLive, chatStateMessage, SEND_NOW_TITLE } = require('../out/chatView');
-const { parseSession, parseTranscript } = require('../out/sessionParser');
+const { parseSession, parseTranscript, imageFromLogLine } = require('../out/sessionParser');
 
 const lines = (...parts) =>
   fs
@@ -272,6 +272,77 @@ test('no turn comes for a sent message after the result: the chat takes it as an
   assert.deepEqual(child.users(), [FIRST, SECOND, THIRD]);
   chat.live.forget('');
   assert.equal(bubble(chat, SECOND), undefined, 'it goes at the next log read');
+});
+
+test('when the wait for a sent message gives up, its bubble goes at once and the next message keeps its own replay (SA-143)', async () => {
+  const { chat, child } = await running({ earlyTurnWaitMs: 20 });
+  child.say(...toolStream.slice(0, 7));
+  chat.sendNow(bubble(chat, SECOND).id);
+  child.say(toolStream[7], ...toolStream.slice(9));
+  await tick();
+  await wait(60);
+  assert.deepEqual(child.users(), [FIRST, SECOND, THIRD], 'the next queued message went');
+  assert.equal(bubble(chat, SECOND), undefined, 'gone before any log read');
+  // The next message's replay names its own bubble, not the one taken as answered.
+  const thirdUuid = '5e4d0001-0000-4000-8000-000000000044';
+  chat.live.apply({ ...toolStream[8], message: { role: 'user', content: THIRD }, uuid: thirdUuid });
+  assert.equal(bubble(chat, THIRD).uuid, thirdUuid);
+  assert.equal(users(chat).filter((p) => p.text === THIRD).length, 1);
+});
+
+test('a late replay of a sent message taken as answered names no other bubble', () => {
+  const l = new LiveChat();
+  l.addUser(FIRST, false);
+  l.addUser(SECOND, true);
+  l.addUser(THIRD, true);
+  l.apply(toolStream[1]);
+  l.sendEarly(l.pieces[1].id, 2);
+  l.settleEarly();
+  assert.deepEqual(
+    l.pieces.filter((p) => p.kind === 'user').map((p) => p.text),
+    [FIRST, THIRD],
+  );
+  l.takeQueued(l.pieces[1].id, 1);
+  l.addUser(THIRD, false);
+  // SECOND's replay comes after all: it is not THIRD's.
+  l.apply({ ...toolStream[8], message: { role: 'user', content: SECOND } });
+  assert.equal(l.pieces.find((p) => p.text === THIRD).uuid, undefined);
+  l.apply({ ...toolStream[8], message: { role: 'user', content: THIRD }, uuid: 'u-third' });
+  assert.equal(l.pieces.find((p) => p.text === THIRD).uuid, 'u-third');
+});
+
+test('a Send now message with an image is logged as a block list and shows once, with its image (real 2.1.332 shapes)', () => {
+  const IMG_LOG = lines('claude-code', 'send-now-image.jsonl');
+  const ASKED = 'Also, what colour is this swatch?';
+  const text = IMG_LOG.join('\n') + '\n';
+  const t = parseTranscript(text);
+  const prompts = t.filter((e) => e.role === 'user');
+  assert.deepEqual(
+    prompts.map((e) => e.parts.map((p) => p.text)),
+    [[FIRST], [ASKED, '[image]']],
+  );
+  assert.equal(prompts[1].queued, true);
+  assert.equal(prompts[1].images.length, 1);
+  const [image] = prompts[1].images;
+  assert.equal(image.mediaType, 'image/png');
+  assert.match(imageFromLogLine(IMG_LOG[image.line], image), /^data:image\/png;base64,iVBOR/);
+  assert.equal(Buffer.from(text, 'utf8').subarray(image.offset, image.offset + image.length).toString('utf8'), IMG_LOG[image.line]);
+  assert.equal(t.filter((e) => e.turn).length, 1);
+  const s = parseSession(text, 'f', 'p', 'id');
+  assert.equal(s.promptCount, 2);
+  assert.equal(s.searchText.split(ASKED).length - 1, 1);
+
+  // The live bubble: matched to the queued command at the log read, so the prompt shows once.
+  const l = new LiveChat();
+  const base = Date.parse(JSON.parse(IMG_LOG[0]).timestamp);
+  const now = Date.now();
+  const shifted = IMG_LOG.map((x) => x.replace(/"timestamp":"([^"]+)"/g, (_, ts) => `"timestamp":"${new Date(now + Date.parse(ts) - base).toISOString()}"`)).join('\n') + '\n';
+  l.addUser(FIRST, false);
+  l.addUser(ASKED, true, 1);
+  l.apply({ type: 'user', message: { role: 'user', content: FIRST }, uuid: '5e4d0021-0000-4000-8000-000000000001', isReplay: true });
+  l.sendEarly(l.pieces[1].id, 1);
+  l.forget(shifted);
+  assert.deepEqual(l.pieces.filter((p) => p.kind === 'user'), []);
 });
 
 test('a process that dies with a Send now message not taken in hands it back; a mode change due after the turn offers no Send now', async () => {

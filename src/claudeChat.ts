@@ -922,6 +922,16 @@ function resultText(content: unknown): string {
 const CLAIM_SLACK_MS = 2_000;
 /** The most log lines, from the end, a log read looks through for the records of bubbles still without a uuid. */
 const CLAIM_MAX_LINES = 2_000;
+/** The most texts of Send now messages taken as answered (settleEarly) kept for a late replay. */
+const MAX_SETTLED = 8;
+
+/** A user message's text: a string, or its text blocks joined, leaving out its images. */
+function promptText(content: unknown): string {
+  if (typeof content === 'string') {
+    return content;
+  }
+  return Array.isArray(content) ? content.map((b) => obj(b)).map((b) => (b?.type === 'text' ? str(b.text) ?? '' : '')).join('') : '';
+}
 
 /**
  * The turn as it streams in: the user's messages straight away, the reply as it arrives, and what the log will not
@@ -1137,16 +1147,23 @@ export class LiveChat {
 
   /**
    * No turn came for messages sent with Send now: Claude Code took them in after all, without a replay naming them.
-   * They count as delivered, and go at the next log read, which has them by then.
+   * They count as delivered, and their bubbles go now (SA-143). Kept until the next log read, such a bubble, with no
+   * uuid, was the first one the next queued message's replay could land on, and that message then showed twice until
+   * its turn ended. Their texts are kept for a while, so a late replay of one of them names no other bubble.
    */
   settleEarly(): void {
+    const ids = this.pendingEarly();
     for (const p of this.pieces) {
-      if (p.kind === 'user' && p.early && !p.uuid) {
-        p.early = undefined;
-        p.expire = true;
+      if (p.kind === 'user' && ids.includes(p.id)) {
+        this.settled.push(p.text.trim());
       }
     }
+    this.settled.splice(0, Math.max(0, this.settled.length - MAX_SETTLED));
+    this.pieces = this.pieces.filter((p) => !ids.includes(p.id));
   }
+
+  /** The texts of messages settleEarly took as answered with no replay seen: one that comes late is not another's. */
+  private settled: string[] = [];
 
   /** Nothing reached Claude (the process would not start): every message not yet in the log goes. */
   dropUnsent(): void {
@@ -1321,6 +1338,13 @@ export class LiveChat {
       if (uuid && (this.logged.has(uuid) || this.pieces.some((x) => x.kind === 'user' && x.uuid === uuid))) {
         return false;
       }
+      // The late replay of a message sent with Send now already taken as answered (settleEarly): its bubble is gone.
+      const late = uuid ? this.settled.indexOf(promptText(obj(ev.message)?.content).trim()) : -1;
+      if (late >= 0) {
+        this.settled.splice(late, 1);
+        this.logged.add(uuid!);
+        return false;
+      }
       // A sent bubble first: one sent with Send now may stand behind a message still queued (SA-136).
       const p = this.pieces.find((x) => x.kind === 'user' && !x.uuid && !x.queued) ?? this.pieces.find((x) => x.kind === 'user' && !x.uuid);
       if (p && p.kind === 'user' && uuid) {
@@ -1464,6 +1488,8 @@ export class LiveChat {
     };
     // Claude Code is no longer waiting on a card still open (an interrupted turn): it can no longer be answered.
     this.abandonPending('The turn ended before it was answered.');
+    // A late replay of a message taken as answered comes, if at all, before the next turn ends.
+    this.settled = [];
     for (const p of this.pieces) {
       if ('streaming' in p) {
         p.streaming = false;
@@ -1550,10 +1576,6 @@ export class LiveChat {
     // `queued`: a queued command, which only a message sent with Send now can be (SA-136): one the turn took in has no
     // user record (doc section 1). Its uuid is the replay's, `source_uuid`, so that replay names no other bubble.
     const records: { uuid: string; text: string; at: number; queued?: boolean }[] = [];
-    const textOf = (content: unknown) => {
-      const blocks = Array.isArray(content) ? content.map(obj) : undefined;
-      return typeof content === 'string' ? content : (blocks ?? []).map((b) => (b?.type === 'text' ? str(b.text) ?? '' : '')).join('');
-    };
     let end = logText.length;
     for (let n = 0; end > 0 && n < CLAIM_MAX_LINES; n++) {
       const start = logText.lastIndexOf('\n', end - 1) + 1;
@@ -1580,7 +1602,7 @@ export class LiveChat {
       if (a && a.type === 'queued_command' && a.commandMode === 'prompt' && a.isMeta !== true && rec?.isMeta !== true && (a.origin == null || obj(a.origin)?.kind === 'human')) {
         const uuid = str(a.source_uuid) ?? str(rec?.uuid);
         if (uuid && !taken.has(uuid)) {
-          records.unshift({ uuid, text: textOf(a.prompt).trim(), at, queued: true });
+          records.unshift({ uuid, text: promptText(a.prompt).trim(), at, queued: true });
         }
         continue;
       }
@@ -1592,7 +1614,7 @@ export class LiveChat {
       if (Array.isArray(content) && content.some((b) => obj(b)?.type === 'tool_result')) {
         continue;
       }
-      records.unshift({ uuid, text: textOf(content).trim(), at });
+      records.unshift({ uuid, text: promptText(content).trim(), at });
     }
     for (const p of waiting) {
       const r = records.find((x) => !taken.has(x.uuid) && (!x.queued || p.early) && x.text === p.text.trim() && x.at >= p.sentAt! - CLAIM_SLACK_MS);
