@@ -147,7 +147,14 @@ function fakeVscode(state) {
       },
       showErrorMessage: (m) => state.errors.push(m),
       showWarningMessage: async () => undefined,
-      showInformationMessage: async (m) => (state.infos?.push(m), undefined),
+      // state.infoPick, when set, answers a notification's buttons (a function of the text and the buttons).
+      showInformationMessage: async (m, ...items) => (state.infos?.push(m), state.infoPick?.(m, items)),
+      // Focused unless a test sets state.windowFocused to false.
+      state: {
+        get focused() {
+          return state.windowFocused !== false;
+        },
+      },
       // A progress notification: kept in state.progress; state.cancelProgress cancels it as soon as it shows.
       withProgress: (options, task) => {
         const listeners = [];
@@ -2854,6 +2861,174 @@ setInterval(() => {}, 1000);
     assert.equal(answers(child).length, 7, 'the reply was let finish, not interrupted');
     await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
     assert.ok(spawned.every((c) => !alive(c)));
+    assert.deepEqual(state.errors, []);
+  } finally {
+    cp.spawn = realSpawn;
+    await stopStandInsAndRemove(root, spawned);
+  }
+});
+
+test('Chat here notifies of a finished reply or a waiting card only while its tab is not in front, once each, and Show brings that tab back (SA-116)', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-chat-'));
+  const projectsDir = path.join(root, 'claude');
+  const repo = path.join(root, 'repo');
+  const ID = '7e7e7e7e-1111-4222-8333-944455556666';
+  const OTHER = '7e7e7e7e-2222-4222-8333-944455556666';
+  // A stand-in for claude.exe: a message naming "a call" asks permission for one Bash call and holds the turn until it
+  // is answered (or interrupted); a message naming "a plan" asks to approve a plan; any other message ends at once.
+  const standIn = path.join(root, 'stand-in.js');
+  fs.writeFileSync(
+    standIn,
+    `let buf = '';
+let seq = 0;
+let open = null;
+const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+const result = (extra) => out({ type: 'result', subtype: 'success', is_error: false, result: 'ok', duration_ms: 5, ...extra });
+process.stdin.on('data', (d) => {
+  buf += d;
+  let i;
+  while ((i = buf.indexOf('\\n')) >= 0) {
+    const msg = JSON.parse(buf.slice(0, i));
+    buf = buf.slice(i + 1);
+    if (msg.type === 'user') {
+      const tool = /a call/.test(msg.message.content) ? 'Bash' : /a plan/.test(msg.message.content) ? 'ExitPlanMode' : undefined;
+      if (tool) {
+        open = 'q' + ++seq;
+        out({ type: 'control_request', request_id: open, request: { subtype: 'can_use_tool', tool_name: tool, input: tool === 'Bash' ? { command: 'echo ' + open } : { plan: 'Do it' }, tool_use_id: 'toolu_' + open } });
+      } else {
+        result();
+      }
+    } else if (msg.type === 'control_response' && open === msg.response.request_id && msg.response.response.behavior === 'allow') {
+      open = null;
+      result();
+    } else if (msg.type === 'control_request' && msg.request.subtype === 'interrupt' && open) {
+      open = null;
+      result({ subtype: 'error_during_execution', is_error: true, terminal_reason: 'aborted_streaming' });
+    }
+  }
+});
+process.stdin.on('end', () => setTimeout(() => process.exit(0), 100));
+setInterval(() => {}, 1000);
+`,
+  );
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const spawned = [];
+  cp.spawn = (exe, args, opts) => {
+    if (exe !== process.execPath || !args.includes('--input-format')) {
+      return realSpawn(exe, args, opts);
+    }
+    const child = realSpawn(process.execPath, [standIn], opts);
+    spawned.push(child);
+    return child;
+  };
+  try {
+    fs.mkdirSync(repo);
+    const dir = path.join(projectsDir, 'C--repo');
+    for (const [id, text] of [
+      [ID, 'Notify me about this'],
+      [OTHER, 'Another session'],
+    ]) {
+      writeSession(dir, id, [
+        { type: 'user', message: { content: text }, cwd: repo, uuid: `${id}-1`, timestamp: new Date().toISOString() },
+        { type: 'assistant', message: { id: 'm1', content: [{ type: 'text', text: 'Ready.' }] }, uuid: `${id}-2`, timestamp: new Date().toISOString() },
+      ]);
+      const old = new Date(Date.now() - 60_000);
+      fs.utimesSync(path.join(dir, `${id}.jsonl`), old, old);
+    }
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none'), claudeCommand: process.execPath },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    await activateWithSidebar(state);
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ID}` });
+    const panel = state.panels[0];
+    Object.assign(panel, { active: true, viewColumn: 1 });
+    const reveals = [];
+    panel.reveal = (...args) => reveals.push(args);
+    const posted = (type) => state.panelPosts.filter((m) => m.type === type);
+    const lastLive = () => posted('chatLive').at(-1)?.html ?? '';
+    const idle = (what) => waitFor(() => posted('chatState').at(-1)?.busy === false, what);
+    const chatSend = async (text) => {
+      state.panelPosts.length = 0;
+      await panel.onMessage({ command: 'chatSend', text });
+      assert.ok(posted('sent').length, `sent: ${text}`);
+    };
+    const answer = (requestId) => panel.onMessage({ command: 'chatPermission', requestId, allow: true });
+    const settle = () => new Promise((r) => setTimeout(r, 150));
+
+    // In front (the active tab of a focused window): nothing is notified, a card nor the end of the turn.
+    await chatSend('Make a call');
+    await waitFor(() => /data-request="q1"/.test(lastLive()), 'the first card');
+    await answer('q1');
+    await idle('the first turn to end');
+    await settle();
+    assert.deepEqual(state.infos, [], 'nothing notified while the tab is in front');
+
+    // Another tab active: the card is notified once, however often the chat changes meanwhile, and so is the end.
+    panel.active = false;
+    await chatSend('Make a call again');
+    await waitFor(() => /data-request="q2"/.test(lastLive()), 'the second card');
+    await settle();
+    assert.deepEqual(state.infos, ['Claude wants to use Bash in "Notify me about this".']);
+    await answer('q2');
+    await idle('the second turn to end');
+    await settle();
+    assert.deepEqual(state.infos.slice(1), ['Claude finished replying in "Notify me about this".'], 'the card is not notified again');
+
+    // A card that came while the tab was in front is not notified once the reader looks away.
+    panel.active = true;
+    await chatSend('Make a call once more');
+    await waitFor(() => /data-request="q3"/.test(lastLive()), 'the third card');
+    panel.active = false;
+    state.infos.length = 0;
+    await answer('q3');
+    await idle('the third turn to end');
+    await settle();
+    assert.deepEqual(state.infos, ['Claude finished replying in "Notify me about this".'], 'only the turn, which ended out of view');
+
+    // The tab is active but the window is not focused: a plan card is notified, and its Show brings this tab back,
+    // with the keyboard, while another session's tab was opened meanwhile.
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${OTHER}` });
+    assert.equal(state.panels.length, 2, 'the chat keeps its own tab');
+    const other = state.panels[1];
+    const otherReveals = [];
+    other.reveal = (...args) => otherReveals.push(args);
+    panel.active = true;
+    state.windowFocused = false;
+    state.infos.length = 0;
+    state.infoPick = (m, items) => (/plan/.test(m) ? items[0] : undefined);
+    await chatSend('Write a plan');
+    await waitFor(() => /data-request="q4"/.test(lastLive()), 'the plan card');
+    await settle();
+    assert.deepEqual(state.infos, ['Claude has a plan for you to approve in "Notify me about this".']);
+    assert.deepEqual(reveals, [[1, false]], 'Show revealed the chat tab and focused it');
+    assert.deepEqual(otherReveals, [], 'not the other tab');
+    state.infoPick = undefined;
+
+    // Stop: the stopped turn is not notified.
+    await panel.onMessage({ command: 'chatStop' });
+    await idle('the stopped turn to end');
+    await settle();
+    assert.equal(state.infos.length, 1, 'a stopped turn is not news');
+
+    // claudeSessions.chatNotifications off: nothing, however far out of view.
+    state.config.chatNotifications = false;
+    await chatSend('Make a call, quietly');
+    await waitFor(() => /data-request="q5"/.test(lastLive()), 'the quiet card');
+    await answer('q5');
+    await idle('the quiet turn to end');
+    await settle();
+    assert.equal(state.infos.length, 1, 'the setting turns it off');
+
+    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
     assert.deepEqual(state.errors, []);
   } finally {
     cp.spawn = realSpawn;

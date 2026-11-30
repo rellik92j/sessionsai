@@ -4,7 +4,7 @@
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { assert, chatHere, click, events, frameWith, logPath, logText, logged, modal, openTranscript, send, sidebar, sidebarMenu, tab, transcript, waitEvent, waitFor } from '../harness.mjs';
+import { assert, chatHere, click, events, frameWith, logPath, logText, logged, modal, openCommandPalette, openTranscript, send, sidebar, sidebarMenu, tab, transcript, waitEvent, waitFor } from '../harness.mjs';
 
 const FIRST_LINE = 'Line 2 of the stand-in reply.';
 const LAST_LINE = 'Line 12 of the stand-in reply. Done.';
@@ -1098,6 +1098,36 @@ const SCENARIOS = [
       assert(/declined/i.test(answer.message ?? ''), `the deny message was "${answer.message}"`);
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
       await waitFor('the reply after Deny in the logged conversation', () => logged(ctx, 'carrying on without it'), 15_000);
+    },
+  },
+  {
+    // A notification when the reply finishes out of view, with Show to bring the tab back (SA-116); none for a card
+    // that came up while the tab was in front.
+    name: 'notify-reply-finished',
+    prompt: 'E2E notify when the reply finishes',
+    async run(ctx) {
+      const toasts = () => ctx.page.locator('.notifications-toasts .notification-toast');
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, 'Run a command that needs permission, slowly.');
+      await waitEvent(ctx.s, ctx.id, 'permission-asked');
+      await (await transcript(ctx)).waitForSelector('#chat-live .chat-permission.active button[data-perm="allow"]', { timeout: 10_000 });
+      await new Promise((r) => setTimeout(r, 1000));
+      assert(!/wants to use/.test(await toastText(ctx)), 'a card shown in the tab in front was notified');
+      await click(ctx, '#chat-live button[data-perm="allow"]');
+      await waitEvent(ctx.s, ctx.id, 'permission-answered', undefined, 5_000);
+      // Another editor in front while the reply goes on.
+      await openCommandPalette(ctx.page);
+      await ctx.page.keyboard.type('File: New Untitled Text File');
+      await new Promise((r) => setTimeout(r, 400));
+      await ctx.page.keyboard.press('Enter');
+      await waitFor('the transcript tab to go to the back', async () => (await ctx.page.locator('.tabs-container .tab.active', { hasText: ctx.title }).count()) === 0, 10_000);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 20_000);
+      await waitFor('the notification that the reply finished', async () => /finished replying in "E2E notify when the reply finishes"/.test(await toastText(ctx)), 10_000);
+      assert(!/wants to use/.test(await toastText(ctx)), 'the card was notified once the tab went to the back');
+      await toasts().filter({ hasText: 'finished replying' }).locator('.monaco-button', { hasText: 'Show' }).first().click();
+      await waitFor('Show to bring the transcript tab to the front', async () => (await ctx.page.locator('.tabs-container .tab.active', { hasText: ctx.title }).count()) === 1, 10_000);
+      await waitFor('the notification to close', async () => !/finished replying/.test(await toastText(ctx)), 5_000);
     },
   },
   {

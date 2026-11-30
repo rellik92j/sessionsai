@@ -24,6 +24,7 @@ import {
   SessionChat,
   startingPermissionMode,
 } from './claudeChat';
+import { attentionMessage, chatAttention, ChatSeen } from './chatNotify';
 import { chatModes, chatSpeaker, chatStateMessage, NoticeButton, renderLive } from './chatView';
 import { COPILOT_EXECUTABLE, CopilotChat, DEFAULT_COPILOT_MODE, isCopilotMode } from './copilotChat';
 import { killTurnTree, turnSpawnOptions } from './copilotProcess';
@@ -111,6 +112,8 @@ interface TranscriptTab {
    * only started in comes from the setting again, so a setting changed meanwhile reaches the next session.
    */
   chatModePicked?: boolean;
+  /** The chat's last turn and cards as last looked at, so each is notified of once (claudeSessions.chatNotifications). */
+  chatSeen?: ChatSeen;
   /** Streamed text arrives many times a second; the page is redrawn at most this often. */
   liveTimer?: NodeJS.Timeout;
   /** The background subagents and shells the log has no end for, as last read. */
@@ -188,6 +191,9 @@ const RUN_UPDATE_MAX_WAIT = 1500;
 
 /** How often the pending part of a chat is redrawn while a reply streams in. */
 const LIVE_REDRAW_MS = 60;
+
+/** The button on a Chat here notification (chatNotify.ts) that brings its tab back. */
+const SHOW_CHAT_TAB = 'Show';
 
 /**
  * A new tab takes the keyboard when its first page loads only if that happens this soon after the page was set. The
@@ -1400,7 +1406,10 @@ export class TranscriptPanels {
     if (!tab.chat) {
       const common = {
         sessionId: session.id,
-        onChange: () => this.scheduleLive(tab),
+        onChange: () => {
+          this.notifyAttention(tab);
+          this.scheduleLive(tab);
+        },
         // After the page has heard "sent" (which empties the box) for the message that started this.
         onUnsent: (texts: string[], images?: ChatImage[]) => setTimeout(() => panelPost(tab, restoreMessage(texts, images)), 0),
         log: (line: string) => logChat(`${session.id.slice(0, 8)} ${line}`),
@@ -1571,6 +1580,42 @@ export class TranscriptPanels {
       tab.liveTimer = undefined;
       this.postChat(tab);
     }, LIVE_REDRAW_MS);
+  }
+
+  /**
+   * A turn of the tab's chat that ended, or a card now waiting for an answer: a notification says so, with Show to
+   * bring the tab back, unless the tab is in front (the active tab of a focused window) or
+   * claudeSessions.chatNotifications is off. Each turn and card is told about once (chatAttention), and one that came
+   * while the tab was in front is not told about later.
+   */
+  private notifyAttention(tab: TranscriptTab): void {
+    const chat = tab.chat ?? tab.ending;
+    if (!chat || tab.disposed || tab.run) {
+      return;
+    }
+    const { seen, events } = chatAttention(tab.chatSeen, chat, chat.status, chat.live.pieces);
+    tab.chatSeen = seen;
+    if (!events.length || (tab.panel.active && vscode.window.state.focused)) {
+      return;
+    }
+    if (!vscode.workspace.getConfiguration('claudeSessions').get<boolean>('chatNotifications', true)) {
+      return;
+    }
+    const session = tab.session;
+    const speaker = chatSpeaker(sourceOf(session)).name;
+    for (const e of events) {
+      void Promise.resolve(vscode.window.showInformationMessage(attentionMessage(e, speaker, session.title), SHOW_CHAT_TAB)).then((pick) => {
+        if (pick !== SHOW_CHAT_TAB) {
+          return;
+        }
+        if (!tab.disposed) {
+          tab.panel.reveal(tab.panel.viewColumn, false);
+        } else {
+          // The tab was closed meanwhile: the session's transcript opens again, in a tab of its own.
+          void this.open(this.model.find(sessionKey(session)) ?? session, [], true);
+        }
+      });
+    }
   }
 
   /** Sends the page the chat's pending messages and its state. */
