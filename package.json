@@ -522,6 +522,11 @@
           "default": "ask",
           "markdownDescription": "The permission mode a **Chat here** chat with a Claude Code session starts in, shown in the picker above the message box. Changing the mode in the picker during a chat does not change this setting. A change here applies to chats started afterwards; an open chat keeps its mode. Claude Code's own `permissions.defaultMode` is not used by Chat here. If Claude Code does not take the mode (for example Auto where it is not available), the chat says so and the picker shows the mode Claude Code runs in."
         },
+        "claudeSessions.chatNotifications": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Show a notification when a **Chat here** reply finishes, or when a permission, plan or question card is waiting for you, while its transcript tab is not the active tab of a focused window. The notification's **Show** button brings the tab back. A turn you stopped yourself is not notified."
+        },
         "claudeSessions.keepWarm.spendCapUsd": {
           "type": "number",
           "default": 1,
