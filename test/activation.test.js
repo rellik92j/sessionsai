@@ -3732,6 +3732,20 @@ setInterval(() => {}, 1000);
   try {
     fs.mkdirSync(repo);
     fs.writeFileSync(notes, 'alpha\nhelo world\nomega\n');
+    // Copies an earlier window left behind: one two days old goes on activation, one an hour old (another window's,
+    // perhaps still open) stays.
+    const staleCopy = path.join(storage, 'proposed-edits', 'stale001', 'old.txt');
+    const recentCopy = path.join(storage, 'proposed-edits', 'recent01', 'new.txt');
+    for (const [file, age] of [
+      [staleCopy, 2 * 24 * 3600_000],
+      [recentCopy, 3600_000],
+    ]) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, 'left behind\n');
+      const t = new Date(Date.now() - age);
+      fs.utimesSync(file, t, t);
+      fs.utimesSync(path.dirname(file), t, t);
+    }
     writeSession(path.dirname(log), ID, [
       { type: 'user', message: { content: 'Start the diff test' }, cwd: repo, uuid: 'd-1', timestamp: new Date().toISOString() },
       { type: 'assistant', message: { id: 'm1', content: [{ type: 'text', text: 'Ready.' }] }, uuid: 'd-2', timestamp: new Date().toISOString() },
@@ -3758,6 +3772,8 @@ setInterval(() => {}, 1000);
       },
     };
     await activateWithSidebar(state);
+    await waitFor(() => !fs.existsSync(path.dirname(staleCopy)), 'the stale copy to be cleared on activation');
+    assert.ok(fs.existsSync(recentCopy), 'a recent copy stays: other windows share the folder');
     state.commands['vscode.diff'] = async (left, right, title) => {
       diffs.push({ left, right, title });
       tabs.push({ input: { original: left, modified: right } });
@@ -3797,7 +3813,7 @@ setInterval(() => {}, 1000);
     await waitFor(() => replies(child).length === 1, 'the allow with the edited input');
     assert.deepEqual(replies(child)[0].response.response, {
       behavior: 'allow',
-      updatedInput: { file_path: notes, old_string: 'o ', new_string: 'lo, ' },
+      updatedInput: { file_path: notes, old_string: 'helo world\n', new_string: 'hello, world\n' },
     });
     await waitFor(() => tabs.length === 0, 'both diffs to close once the card is answered');
     assert.ok(saved, 'unsaved edits were saved first, so closing asks nothing');
@@ -3827,16 +3843,29 @@ setInterval(() => {}, 1000);
     assert.equal(replies(child)[1].response.response.behavior, 'deny');
     await waitFor(() => tabs.length === 0, 'Deny to close the diff');
 
-    // 4. An edit whose text is not in the file still opens, and the card says it won't apply as proposed. Plain Allow
+    // 4. The right side edited back to the file as it is: nothing to change, so Allow with my edits denies, telling
+    // Claude the user kept the file, and the card says so.
+    await panel.onMessage({ command: 'chatSend', text: 'edit to revert' });
+    await waitFor(() => /data-perm-diff="edit" data-request="e3"/.test(lastLive()), 'the third Edit card');
+    await diff('e3', 'edit');
+    state.textDocuments = [{ uri: diffs.at(-1).right, isDirty: true, getText: () => 'alpha\r\nhelo world\r\nomega\r\n', save: async () => true }];
+    await diff('e3', 'allow');
+    await waitFor(() => replies(child).length === 3, 'the deny for a file kept as it is');
+    assert.deepEqual(replies(child)[2].response.response, { behavior: 'deny', message: 'The user reviewed the change and kept the file as it is.' });
+    await waitFor(() => /Denied\. You kept the file as it is/.test(lastLive()), 'the card to say the file was kept');
+    await waitFor(() => tabs.length === 0, 'the diff to close');
+    state.textDocuments = [];
+
+    // 5. An edit whose text is not in the file still opens, and the card says it won't apply as proposed. Plain Allow
     // sends the input unchanged and closes the diff.
     await panel.onMessage({ command: 'chatSend', text: 'edit nowhere' });
-    await waitFor(() => /data-perm-diff="view" data-request="e3"/.test(lastLive()), 'an Edit card that will not apply');
-    await diff('e3', 'view');
+    await waitFor(() => /data-perm-diff="view" data-request="e4"/.test(lastLive()), 'an Edit card that will not apply');
+    await diff('e4', 'view');
     assert.equal(content(diffs.at(-1).right), 'alpha\nhelo world\nomega\n', 'the right side is the file unchanged');
     await waitFor(() => /won't apply as proposed: the text it replaces is not in the file\./.test(lastLive()), 'the card to say it will not apply');
-    await panel.onMessage({ command: 'chatPermission', requestId: 'e3', allow: true });
-    await waitFor(() => replies(child).length === 3, 'the allow');
-    assert.deepEqual(replies(child)[2].response.response.updatedInput, { file_path: notes, old_string: 'nowhere', new_string: 'hello' });
+    await panel.onMessage({ command: 'chatPermission', requestId: 'e4', allow: true });
+    await waitFor(() => replies(child).length === 4, 'the allow');
+    assert.deepEqual(replies(child)[3].response.response.updatedInput, { file_path: notes, old_string: 'nowhere', new_string: 'hello' });
     await waitFor(() => tabs.length === 0, 'Allow to close the diff');
 
     panel.dispose();

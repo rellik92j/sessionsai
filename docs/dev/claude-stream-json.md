@@ -423,12 +423,22 @@ would have to read the files to know.
 **The log keeps the proposal.** The assistant record's `tool_use` input is still what Claude asked for ("goodbye
 world"); only the tool result's `toolUseResult` has what was written.
 
+**Trailing whitespace survives.** Claude Code's binary has a normaliser in `normalizeToolInput` that trims trailing
+whitespace from each line of an Edit's `new_string` (all files but `.md`/`.mdx`). Tested again on 2026-11-30 against `2.1.333` (same
+flags plus `--no-session-persistence`, throwaway folder deleted afterwards): three Edits, on a `.ts`, a `.txt` and a
+`.md` file, were allowed with an `updatedInput` whose `new_string` ended one line with spaces the user had added
+(`"const a = 11;  \n"`) and kept a line that already ended with spaces in the file. All three files were written with
+every trailing space, and `toolUseResult.newString` had them too. So that trimming does not touch `updatedInput`.
+
 **What the chat does with this (SA-123):** an Edit, MultiEdit or Write card has **View diff**, a read-only diff of the
 file against it with the change, and **Edit, then allow**, the same diff with the right side editable (a copy in the
 extension's storage folder). **Allow with my edits** then allows the call with that text as `updatedInput`: `content`
-for a Write; for an Edit, one edit whose `old_string` is the smallest span of the file (as the diff showed it) that
-covers every change and occurs once in it. A MultiEdit gets the same edit as its only entry in `edits`, since the reply
-goes to the tool that asked. Text the same as the proposal sends the input unchanged.
+for a Write; for an Edit, one edit whose `old_string` is the fewest whole lines of the file (as the diff showed it),
+each with its `\n`, that cover every change and occur once in it. Whole lines read as code in Claude's tool row and
+never split a character. A MultiEdit gets the same edit as its only entry in `edits`, since the reply goes to the tool
+that asked. Text the same as the proposal sends the input unchanged. Text the same as the file now (an Edit or MultiEdit
+edited back) would be an `old_string` equal to its `new_string`, which Edit rejects, so the card is denied instead with
+"The user reviewed the change and kept the file as it is."
 
 ## 7. How `--permission-mode` combines with the above
 

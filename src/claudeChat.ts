@@ -3,6 +3,7 @@
 // No VS Code imports here, so it can be unit-tested with plain Node.
 
 import * as path from 'path';
+import { KEPT_MESSAGE, type EditedAnswer } from './proposedEdit';
 import { toolHint } from './sessionParser';
 import { CommandDetail, commandsFromInit, detailsFromInitialize, initializeLine, ReportedCommands, withDetails } from './slashCommands';
 import { limitsFromRateLimitEvent, limitsFromUsageReply, UsageLimits, usageRequestLine } from './usageLimits';
@@ -1051,6 +1052,20 @@ export class LiveChat {
     return allowLine(card.requestId, input);
   }
 
+  /**
+   * Allow with my edits on an Edit or MultiEdit the user edited back to the file as it is (SA-123): nothing to change,
+   * so the deny reply line, telling Claude the user kept the file (KEPT_MESSAGE), and the card says so. Undefined as for
+   * allowEditedLine.
+   */
+  keptFileLine(requestId: string): string | undefined {
+    const card = this.pendingPermissions()[0];
+    if (!card || card.requestId !== requestId || card.questions || card.toolName === 'ExitPlanMode') {
+      return undefined;
+    }
+    card.why = 'You kept the file as it is';
+    return this.denyCard(card, KEPT_MESSAGE);
+  }
+
   /** answerLine's reply line alone. */
   answer(requestId: string, allow: boolean, scope: AllowScope | boolean = 'once'): string | undefined {
     return this.answerLine(requestId, allow, scope)?.line;
@@ -1784,10 +1799,11 @@ export interface SessionChat {
    */
   denyWithNote?(requestId: string, note: unknown): boolean;
   /**
-   * Allow with my edits on an Edit, MultiEdit or Write card (SA-123): allows it once with `input`, the user's version of
-   * the call; false when nothing was waiting on it. Only a CLI whose cards take an `updatedInput` implements this.
+   * Allow with my edits on an Edit, MultiEdit or Write card (SA-123): allows it once with the answer's `input`, the
+   * user's version of the call, or denies it when the user `kept` the file as it is; false when nothing was waiting on
+   * it. Only a CLI whose cards take an `updatedInput` implements this.
    */
-  allowEdited?(requestId: string, input: Record<string, unknown>): boolean;
+  allowEdited?(requestId: string, answer: EditedAnswer): boolean;
   /** Stop: ends the running turn; messages still waiting go back to the message box. */
   interrupt(): void;
   /**
@@ -2156,9 +2172,12 @@ export class ClaudeChat implements SessionChat {
     return true;
   }
 
-  /** Allow with my edits: the oldest open card is allowed once with the user's version of its input (SA-123). */
-  allowEdited(requestId: string, input: Record<string, unknown>): boolean {
-    const line = this.live.allowEditedLine(requestId, input);
+  /**
+   * Allow with my edits: the oldest open card is allowed once with the user's version of its input, or denied when the
+   * user kept the file as it is (SA-123).
+   */
+  allowEdited(requestId: string, answer: EditedAnswer): boolean {
+    const line = 'kept' in answer ? this.live.keptFileLine(requestId) : this.live.allowEditedLine(requestId, answer.input);
     if (!line) {
       return false;
     }

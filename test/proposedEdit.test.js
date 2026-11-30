@@ -4,8 +4,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
-const { DIFF_TOOLS, diffFile, editedInput, proposedContent, uniqueSpan } = require('../out/proposedEdit');
-const { allowLine, LiveChat } = require('../out/claudeChat');
+const { DIFF_TOOLS, diffFile, editedInput, KEPT_MESSAGE, proposedContent, uniqueSpan } = require('../out/proposedEdit');
+const { allowLine, denyLine, LiveChat } = require('../out/claudeChat');
 const { renderLive } = require('../out/chatView');
 
 const FILE = '/work/demo/notes.txt';
@@ -78,57 +78,82 @@ test('proposed content: Write is its content; a CRLF file is matched with LF and
 test('edited input: an edit the same as the proposal sends the original input unchanged', () => {
   const input = { file_path: FILE, old_string: 'helo', new_string: 'hello', replace_all: false };
   const proposed = proposedContent('Edit', input, NOTES).content;
-  assert.equal(editedInput('Edit', input, NOTES, proposed, proposed), input);
+  assert.equal(editedInput('Edit', input, NOTES, proposed, proposed).input, input);
   // Line ends alone do not count as an edit.
-  assert.equal(editedInput('Edit', input, NOTES, proposed, proposed.replace(/\n/g, '\r\n')), input);
+  assert.equal(editedInput('Edit', input, NOTES, proposed, proposed.replace(/\n/g, '\r\n')).input, input);
   const write = { file_path: FILE, content: 'x\n' };
-  assert.equal(editedInput('Write', write, undefined, 'x\n', 'x\n'), write);
+  assert.equal(editedInput('Write', write, undefined, 'x\n', 'x\n').input, write);
 });
 
 test('edited input: Write sends the edited text as its content', () => {
-  assert.deepEqual(editedInput('Write', { file_path: FILE, content: 'first line\n' }, undefined, 'first line\n', 'my line\n'), { file_path: FILE, content: 'my line\n' });
+  assert.deepEqual(editedInput('Write', { file_path: FILE, content: 'first line\n' }, undefined, 'first line\n', 'my line\n'), { input: { file_path: FILE, content: 'my line\n' } });
 });
 
-test('edited input: Edit sends the smallest unique span of the file that covers every change', () => {
+test('edited input: Edit sends the smallest run of whole lines of the file that covers every change and occurs once', () => {
   const input = { file_path: FILE, old_string: 'helo', new_string: 'hello', replace_all: false };
   const proposed = proposedContent('Edit', input, NOTES).content;
   const edited = 'alpha\nhello, world\nomega\n';
-  const out = editedInput('Edit', input, NOTES, proposed, edited);
-  // Against the file now, "helo" became "hello,": the changed "o" occurs four times, "o " once.
-  assert.deepEqual(out, { file_path: FILE, old_string: 'o ', new_string: 'lo, ', replace_all: false });
+  const { input: out } = editedInput('Edit', input, NOTES, proposed, edited);
+  // A change inside one line sends that line, with its "\n", not the few characters that differ.
+  assert.deepEqual(out, { file_path: FILE, old_string: 'helo world\n', new_string: 'hello, world\n', replace_all: false });
   assert.equal(applyEditInput(NOTES, out), edited);
 
-  // Changes far apart: one span covers both, and it is unique.
+  // Changes far apart: one run of lines covers both.
   const far = 'alpha\nhello world\nOMEGA\n';
-  const both = editedInput('Edit', input, NOTES, proposed, far);
+  const both = editedInput('Edit', input, NOTES, proposed, far).input;
   assert.equal(applyEditInput(NOTES, both), far);
-  assert.equal(both.old_string, 'o world\nomega');
-  assert.equal(both.new_string, 'lo world\nOMEGA');
+  assert.equal(both.old_string, 'helo world\nomega\n');
+  assert.equal(both.new_string, 'hello world\nOMEGA\n');
 
-  // A change inside a run that repeats: the span widens until it occurs once.
-  const repeats = 'x = 1;\nx = 1;\nx = 1;\n';
-  const changed = 'x = 1;\nx = 2;\nx = 1;\n';
-  const r = editedInput('Edit', { file_path: FILE, old_string: 'a', new_string: 'b' }, repeats, repeats, changed);
+  // A line the user ends with spaces keeps them: the span ends at the "\n", after them.
+  const spaced = editedInput('Edit', input, NOTES, proposed, 'alpha\nhello world  \nomega\n').input;
+  assert.equal(spaced.new_string, 'hello world  \n');
+
+  // A change on a line that repeats: the run grows a line at a time until it occurs once.
+  const repeats = 'x = 1;\nx = 1;\nx = 1;\ny = 0;\n';
+  const changed = 'x = 1;\nx = 1;\nx = 2;\ny = 0;\n';
+  const r = editedInput('Edit', { file_path: FILE, old_string: 'a', new_string: 'b' }, repeats, repeats, changed).input;
   assert.equal(applyEditInput(repeats, r), changed);
-  assert.ok(r.old_string.length <= 'x = 1;\nx = 1;\nx'.length, `a small span, not ${JSON.stringify(r.old_string)}`);
+  assert.equal(r.old_string, 'x = 1;\ny = 0;\n', 'the changed line and the unique one below it');
 
-  // A pure insertion still has a non-empty old_string.
-  const inserted = editedInput('Edit', input, NOTES, proposed, 'alpha\nNEW\nhelo world\nomega\n');
-  assert.ok(inserted.old_string.length > 0);
+  // A pure insertion still has a non-empty old_string: a whole line next to it.
+  const inserted = editedInput('Edit', input, NOTES, proposed, 'alpha\nNEW\nhelo world\nomega\n').input;
+  assert.match(inserted.old_string, /^[^\n]*\n$/, 'one whole line');
   assert.equal(applyEditInput(NOTES, inserted), 'alpha\nNEW\nhelo world\nomega\n');
+  // So does a line added at the end, after the file's last "\n", and a line added to a file with no last "\n".
+  const appended = editedInput('Edit', input, NOTES, proposed, NOTES + 'tail\n').input;
+  assert.deepEqual([appended.old_string, appended.new_string], ['omega\n', 'omega\ntail\n']);
+  const bare = 'one\ntwo';
+  const added = editedInput('Edit', input, bare, bare, 'one\ntwo\nthree').input;
+  assert.deepEqual([added.old_string, added.new_string], ['two', 'two\nthree']);
+});
+
+test('edited input: the file edited back to what it is now is kept, not an edit that changes nothing', () => {
+  const input = { file_path: FILE, old_string: 'helo', new_string: 'hello' };
+  const proposed = proposedContent('Edit', input, NOTES).content;
+  assert.deepEqual(editedInput('Edit', input, NOTES, proposed, NOTES), { kept: true });
+  assert.deepEqual(editedInput('Edit', input, NOTES, proposed, NOTES.replace(/\n/g, '\r\n')), { kept: true }, 'line ends aside');
+  const crlf = NOTES.replace(/\n/g, '\r\n');
+  assert.deepEqual(editedInput('Edit', input, crlf, proposedContent('Edit', input, crlf).content, crlf), { kept: true });
+  const multi = { file_path: FILE, edits: [{ old_string: 'helo', new_string: 'hello' }] };
+  assert.deepEqual(editedInput('MultiEdit', multi, NOTES, proposedContent('MultiEdit', multi, NOTES).content, NOTES), { kept: true });
+  // A new file edited down to nothing stays missing.
+  assert.deepEqual(editedInput('Edit', { file_path: FILE, old_string: '', new_string: 'new\n' }, undefined, 'new\n', ''), { kept: true });
+  // A Write of the file as it is does no harm, so it is sent.
+  assert.deepEqual(editedInput('Write', { file_path: FILE, content: 'x\n' }, NOTES, 'x\n', NOTES), { input: { file_path: FILE, content: NOTES } });
 });
 
 test('edited input: replace_all is turned off, and MultiEdit keeps its shape with one edit', () => {
   const text = 'a-x-b-x-c\n';
   const all = { file_path: FILE, old_string: 'x', new_string: 'y', replace_all: true };
   const proposed = proposedContent('Edit', all, text).content;
-  const out = editedInput('Edit', all, text, proposed, 'a-y-b-z-c\n');
+  const out = editedInput('Edit', all, text, proposed, 'a-y-b-z-c\n').input;
   assert.equal(out.replace_all, false);
   assert.equal(applyEditInput(text, out), 'a-y-b-z-c\n');
 
   const multi = { file_path: FILE, edits: [{ old_string: 'helo', new_string: 'hello' }, { old_string: 'omega', new_string: 'zeta' }] };
   const mp = proposedContent('MultiEdit', multi, NOTES).content;
-  const m = editedInput('MultiEdit', multi, NOTES, mp, 'alpha\nhello world\nzeta!\n');
+  const m = editedInput('MultiEdit', multi, NOTES, mp, 'alpha\nhello world\nzeta!\n').input;
   assert.deepEqual(Object.keys(m).sort(), ['edits', 'file_path']);
   assert.equal(m.edits.length, 1);
   assert.equal(applyEditInput(NOTES, m.edits[0]), 'alpha\nhello world\nzeta!\n');
@@ -136,26 +161,35 @@ test('edited input: replace_all is turned off, and MultiEdit keeps its shape wit
 
 test('edited input: a missing or empty file is written whole; a CRLF file is matched with LF', () => {
   const create = { file_path: FILE, old_string: '', new_string: 'new\n' };
-  assert.deepEqual(editedInput('Edit', create, undefined, 'new\n', 'mine\n'), { file_path: FILE, old_string: '', new_string: 'mine\n' });
-  assert.deepEqual(editedInput('Edit', create, '', 'new\n', 'mine\n'), { file_path: FILE, old_string: '', new_string: 'mine\n' });
+  assert.deepEqual(editedInput('Edit', create, undefined, 'new\n', 'mine\n'), { input: { file_path: FILE, old_string: '', new_string: 'mine\n' } });
+  assert.deepEqual(editedInput('Edit', create, '', 'new\n', 'mine\n'), { input: { file_path: FILE, old_string: '', new_string: 'mine\n' } });
 
   const crlf = 'alpha\r\nhelo world\r\nomega\r\n';
   const input = { file_path: FILE, old_string: 'helo', new_string: 'hello' };
   const proposed = proposedContent('Edit', input, crlf).content;
-  const out = editedInput('Edit', input, crlf, proposed, 'alpha\r\nhello world\r\nomega!\r\n');
+  const out = editedInput('Edit', input, crlf, proposed, 'alpha\r\nhello world\r\nomega!\r\n').input;
   assert.doesNotMatch(out.old_string + out.new_string, /\r/, 'LF line ends, as Claude Code matches them');
   assert.equal(applyEditInput(NOTES, out), 'alpha\nhello world\nomega!\n');
 });
 
-test('uniqueSpan: the smallest unique span, and on a long repetitive text it still ends', () => {
-  assert.deepEqual(uniqueSpan('abcabd', 0, 2), [0, 3], 'ab occurs twice; abc once');
-  assert.deepEqual(uniqueSpan('abcabd', 5, 5), [5, 6], 'an empty change widens to one character, d, which occurs once');
-  assert.deepEqual(uniqueSpan('abcabd', 3, 4), [2, 4], 'a and ab occur twice; ca once');
-  const long = 'ab'.repeat(5000);
-  const [a, b] = uniqueSpan(long, 5000, 5001);
-  assert.ok(a <= 5000 && b >= 5001);
+test('uniqueSpan: whole lines, the fewest that occur once, and on a long repetitive text it still ends', () => {
+  const text = 'ab\ncd\nab\nef';
+  assert.deepEqual(uniqueSpan(text, 4, 5), [3, 6], 'inside "cd": that line, which occurs once');
+  assert.deepEqual(uniqueSpan(text, 0, 1), [0, 6], '"ab\\n" occurs twice; with the line below, once');
+  assert.deepEqual(uniqueSpan(text, 3, 3), [3, 6], 'an empty change at a line start: "ab\\n" above occurs twice, "cd\\n" below once');
+  assert.deepEqual(uniqueSpan(text, 11, 11), [9, 11], 'an empty change at the very end: the last line');
+  assert.deepEqual(uniqueSpan(text, 1, 7), [0, 9], 'a change across lines: every line it touches');
+  // Never part of a character: a change to one emoji in a line sends the whole line.
+  const emoji = 'a😀b\nzz\n';
+  const [s, e] = uniqueSpan(emoji, 1, 3);
+  assert.equal(emoji.slice(s, e), 'a😀b\n');
+  const long = 'ab\n'.repeat(5000);
+  const [a, b] = uniqueSpan(long, 7500, 7501);
+  assert.ok(a <= 7500 && b >= 7501);
   const part = long.slice(a, b);
   assert.equal(long.indexOf(part), long.lastIndexOf(part));
+  assert.ok(a === 0 || long[a - 1] === '\n', 'starts at a line');
+  assert.ok(b === long.length || long[b - 1] === '\n', 'ends at a line');
 });
 
 // ---------- the card ----------
@@ -218,4 +252,15 @@ test('Allow with my edits: the waiting card is allowed once with the edited inpu
   const card = again.pendingPermissions()[0];
   assert.equal(again.allowEditedLine('req-e1', card.input), allowLine('req-e1', card.input));
   assert.match(renderLive(again.pieces, true), /perm-outcome allowed[\s\S]*<span>Allowed<\/span>/);
+});
+
+test('Allow with my edits on the file edited back to what it is: a deny saying the user kept it, and the card says so', () => {
+  const live = twoCards();
+  assert.equal(live.keptFileLine('req-e1'), undefined, 'not the waiting card');
+  live.answer('req-b1', true);
+  const line = live.keptFileLine('req-e1');
+  assert.equal(line, denyLine('req-e1', KEPT_MESSAGE));
+  assert.deepEqual(JSON.parse(line).response.response, { behavior: 'deny', message: 'The user reviewed the change and kept the file as it is.' });
+  assert.equal(live.keptFileLine('req-e1'), undefined, 'already answered');
+  assert.match(renderLive(live.pieces, true), /perm-outcome denied[\s\S]*Denied\. You kept the file as it is/);
 });

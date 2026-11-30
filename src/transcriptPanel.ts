@@ -1948,8 +1948,8 @@ export class TranscriptPanels {
       return;
     }
     if (action === 'allow') {
-      const input = await this.diffs.editedInput(tab, card.requestId);
-      if (!input || !chat.allowEdited?.(card.requestId, input)) {
+      const answer = await this.diffs.editedAnswer(tab, card.requestId);
+      if (!answer || !chat.allowEdited?.(card.requestId, answer)) {
         this.postChat(tab);
       }
       return;

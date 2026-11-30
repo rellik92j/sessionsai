@@ -8,9 +8,28 @@ import { randomUUID } from 'crypto';
 import * as vscode from 'vscode';
 import type { PermissionPiece } from './claudeChat';
 import type { CardDiffState } from './chatView';
-import { diffFile, editedInput, proposedContent, type Proposal } from './proposedEdit';
+import { diffFile, editedInput, proposedContent, type EditedAnswer, type Proposal } from './proposedEdit';
 
 const SCHEME = 'sessionsai-proposed';
+
+/** How old an editable copy left behind by an earlier window (closed or reloaded mid-edit) is before it is deleted. */
+export const STALE_COPY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Deletes the editable copies in `folder` (one subfolder each) that nothing has touched for `maxAge`: those a window
+ * closed or reloaded with an editable diff open left behind. Newer ones stay, since other windows share the folder.
+ */
+export async function clearStaleCopies(folder: string, maxAge = STALE_COPY_MS, now = Date.now()): Promise<void> {
+  const entries = await fs.readdir(folder).catch(() => [] as string[]);
+  for (const entry of entries) {
+    const dir = path.join(folder, entry);
+    const inside = await fs.readdir(dir).catch(() => [] as string[]);
+    const times = await Promise.all([dir, ...inside.map((f) => path.join(dir, f))].map((p) => fs.stat(p).then((s) => s.mtimeMs, () => now)));
+    if (now - Math.max(...times) > maxAge) {
+      await fs.rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+}
 
 /** One card's diffs: the file as it was when first opened, Claude's proposal, and the editable copy if there is one. */
 interface CardDiff {
@@ -52,6 +71,8 @@ export class PermissionDiffs<Owner extends object> implements vscode.Disposable 
     private readonly folder: string = path.join(os.tmpdir(), 'sessionsai-proposed-edits'),
     private readonly changed: (owner: Owner) => void = () => undefined,
   ) {
+    // Copies an earlier window could not delete before it went (dispose does not wait for closeAll).
+    void clearStaleCopies(folder);
     this.subscriptions.push(
       vscode.workspace.registerTextDocumentContentProvider(SCHEME, { provideTextDocumentContent: (uri) => this.texts.get(uri.query) ?? '' }),
     );
@@ -122,10 +143,10 @@ export class PermissionDiffs<Owner extends object> implements vscode.Disposable 
   }
 
   /**
-   * The input Allow with my edits sends: the call with the editable side's text now, saved or not (editedInput).
-   * Undefined when the card has no editable diff open.
+   * What Allow with my edits sends: the call with the editable side's text now, saved or not, or that the user kept the
+   * file as it is (editedInput). Undefined when the card has no editable diff open.
    */
-  async editedInput(owner: Owner, requestId: string): Promise<Record<string, unknown> | undefined> {
+  async editedAnswer(owner: Owner, requestId: string): Promise<EditedAnswer | undefined> {
     const d = this.cards.get(owner)?.get(requestId);
     if (!d?.edit) {
       return undefined;
