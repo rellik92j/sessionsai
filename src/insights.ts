@@ -236,7 +236,8 @@ export function collectInsights(entries: TranscriptEntry[]): SessionInsights {
       const name = p.name.toLowerCase();
       const failed = !!p.result?.isError;
       const tool = bump(tools, p.name, () => ({ name: p.name, count: 0, failed: 0 }));
-      if (failed) {
+      // A call a hook refused did not run (so it is left out below as a failed one is), but it did not fail either.
+      if (failed && !p.result?.declined) {
         tool.failed++;
         failedTools++;
       }

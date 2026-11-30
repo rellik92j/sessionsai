@@ -2734,19 +2734,24 @@ function lineCount(text: string): number {
 }
 
 function renderTool(p: ToolPart): string {
+  // A call a PreToolUse hook refused never ran: declined, as Chat here shows it live, not failed.
+  const declined = !!p.result?.declined;
+  const failed = !!p.result?.isError && !declined;
   const status = !p.result
     ? '<i class="codicon codicon-circle-large-outline status pending" title="No result recorded"></i>'
-    : p.result.isError
-      ? '<i class="codicon codicon-error status error" title="Failed"></i>'
-      : '<i class="codicon codicon-check status ok" title="Succeeded"></i>';
+    : declined
+      ? '<i class="codicon codicon-circle-slash status error" title="Declined by a hook"></i>'
+      : failed
+        ? '<i class="codicon codicon-error status error" title="Failed"></i>'
+        : '<i class="codicon codicon-check status ok" title="Succeeded"></i>';
   const input = p.diff
     ? `<div class="pane-label">Change</div><div class="diff"><pre class="del">${escapeHtml(p.diff.before)}</pre><pre class="add">${escapeHtml(p.diff.after)}</pre></div>`
     : `<div class="pane-label">Input</div><pre>${escapeHtml(p.input)}</pre>`;
   const output = p.result
-    ? `<div class="pane-label">${p.result.isError ? 'Error' : 'Output'} <span>${lineCount(p.result.text)} lines</span></div><pre class="${p.result.isError ? 'error' : ''}">${escapeHtml(p.result.text || '(empty)')}</pre>`
+    ? `<div class="pane-label">${declined ? 'Declined by a hook' : p.result.isError ? 'Error' : 'Output'} <span>${lineCount(p.result.text)} lines</span></div><pre class="${p.result.isError ? 'error' : ''}">${escapeHtml(p.result.text || '(empty)')}</pre>`
     : '';
   return `
-    <details class="tool${p.result?.isError ? ' failed' : ''}">
+    <details class="tool${failed ? ' failed' : declined ? ' declined' : ''}">
       <summary>
         <i class="codicon codicon-${toolIcon(p.name)} tool-icon"></i>
         <span class="tool-name">${escapeHtml(toolLabel(p.name))}</span>
@@ -2764,10 +2769,11 @@ function renderParts(parts: TranscriptPart[], role: 'assistant' | 'user' | 'peer
     if (!tools.length) {
       return;
     }
-    const failed = tools.filter((t) => t.result?.isError).length;
+    const declined = tools.filter((t) => t.result?.declined).length;
+    const failed = tools.filter((t) => t.result?.isError).length - declined;
     out.push(`
       <div class="tool-group">
-        <div class="tool-group-head"><i class="codicon codicon-tools"></i>${tools.length} tool call${tools.length === 1 ? '' : 's'}${failed ? ` <span class="failed-count">· ${failed} failed</span>` : ''}</div>
+        <div class="tool-group-head"><i class="codicon codicon-tools"></i>${tools.length} tool call${tools.length === 1 ? '' : 's'}${failed ? ` <span class="failed-count">· ${failed} failed</span>` : ''}${declined ? ` <span class="declined-count">· ${declined} declined</span>` : ''}</div>
         ${tools.map(renderTool).join('')}
       </div>`);
     tools = [];

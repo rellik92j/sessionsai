@@ -1096,8 +1096,8 @@ const SCENARIOS = [
       const hookLine = async () => (await transcript(ctx)).evaluate(() => document.querySelector('#chat-live .chat-hook.blocked')?.textContent || '');
       const frame = await openTranscript(ctx);
       await chatHere(frame);
-      // The live Bash row shows as declined only until the next log read drops it (the log has the call by then, as a
-      // failed one), so the page watches for it from before the message is sent rather than polling for it.
+      // The live Bash row shows only until the next log read drops it (the log has the call by then; hook-blocked-slowly
+      // checks the logged row), so the page watches for it from before the message is sent rather than polling for it.
       const declined = (await transcript(ctx))
         .evaluate(
           () =>
@@ -1137,6 +1137,35 @@ const SCENARIOS = [
       await waitFor('the reply in the logged conversation', () => logged(ctx, 'so I could not list the files.'), 20_000);
       await waitFor('the chat to be ready again', async () => /^Ready/.test(await chatState(ctx)));
       assert((await hookLine()) === NOTICE, 'the hook notice went with the turn');
+    },
+  },
+  {
+    name: 'hook-blocked-slowly',
+    prompt: 'E2E a slow hook blocks a command',
+    async run(ctx) {
+      /** The logged (not live) Bash row: its class and its status icon's title, or undefined while there is none. */
+      const loggedBash = async () =>
+        (await transcript(ctx)).evaluate(() => {
+          const rows = [...document.querySelectorAll('details.tool')].filter((r) => !r.closest('#chat-live') && r.querySelector('.tool-name')?.textContent === 'Bash');
+          const row = rows.at(-1);
+          return row ? { cls: row.className, title: row.querySelector('summary .status')?.getAttribute('title') } : undefined;
+        });
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, 'List the files slowly, which the hook stops.');
+      await waitEvent(ctx.s, ctx.id, 'hook-running');
+      // The log has the call while the hook still runs, so the page draws it from the log with no result yet: the
+      // read that drops the live row lands during the hook, as with a real one.
+      await waitFor('the logged Bash call while the hook runs', async () => (await loggedBash())?.title === 'No result recorded', 3_500);
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'hook-blocked'), 'the hook finished before the log was read');
+      await waitEvent(ctx.s, ctx.id, 'hook-blocked');
+      // Once the log has the refusal, the logged row reads as declined, not failed.
+      await waitFor('the logged Bash call to read as declined', async () => (await loggedBash())?.title === 'Declined by a hook', 15_000);
+      const row = await loggedBash();
+      assert(/\bdeclined\b/.test(row.cls) && !/\bfailed\b/.test(row.cls), `the logged Bash row's class is "${row.cls}"`);
+      await waitFor('the reply in the logged conversation', () => logged(ctx, 'so I could not list the files.'), 20_000);
+      await waitFor('the chat to be ready again', async () => /^Ready/.test(await chatState(ctx)));
+      assert((await loggedBash())?.title === 'Declined by a hook', 'the logged Bash row changed after the reply');
     },
   },
   {

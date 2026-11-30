@@ -69,7 +69,11 @@ export type TranscriptPart =
       args?: Record<string, string>;
       /** For edit-style tools: the replaced and replacement text. */
       diff?: { before: string; after: string };
-      result?: { text: string; isError: boolean };
+      /**
+       * `declined`: the call never ran because a PreToolUse hook refused it (`isError` is still true, as the log has
+       * it). Drawn as declined rather than failed.
+       */
+      result?: { text: string; isError: boolean; declined?: true };
     }
   | { kind: 'tool_result'; text: string; isError: boolean };
 
@@ -855,6 +859,19 @@ export function parseSession(
   return info;
 }
 
+/**
+ * The error text Claude Code gives a tool call a PreToolUse hook refused: the hook's name (the event, then the
+ * matcher after a colon), "hook error:", and its stderr (docs/dev/claude-stream-json.md section 17). The log keeps
+ * nothing else about the hook, so this text is how a logged call is known to have been refused rather than to have
+ * failed. A `<tool_use_error>` wrapper or an `Error:` prefix is allowed for, in case a build adds one.
+ */
+const HOOK_REFUSAL = /^\s*(?:<tool_use_error>)?\s*(?:Error:\s*)?PreToolUse(?::[^\n]*?)? hook error:/;
+
+/** Whether an error tool result's text says a PreToolUse hook refused the call. */
+export function isHookRefusal(text: string): boolean {
+  return HOOK_REFUSAL.test(text);
+}
+
 function stringifyToolContent(content: unknown): string {
   if (typeof content === 'string') {
     return content;
@@ -1325,7 +1342,7 @@ export function parseTranscript(text: string, options: TranscriptOptions = {}): 
         const result = { text: truncate(full), isError: !!p.is_error };
         const call = typeof p.tool_use_id === 'string' ? toolUses.get(p.tool_use_id) : undefined;
         if (call) {
-          call.result = result;
+          call.result = result.isError && isHookRefusal(full) ? { ...result, declined: true } : result;
         } else {
           orphans.push({ kind: 'tool_result', ...result });
         }

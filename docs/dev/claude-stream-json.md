@@ -1057,7 +1057,11 @@ The `TaskCreate` result's `tool_use_result` is `{"task":{"id":"1","subject":…}
    blocked this: <reason>", "<name> hook failed (exit code 1): <stderr>", or "<name> hook: <stdout>", clipped to 600
    characters. A block or a failure stays until the next message, as an error does, so the reason is still there after
    the reply; one that only printed something goes with its turn. A call refused by a hook (`tool_result_meta` source
-   `hook`) shows as declined, not failed. An unknown or broken hook event is skipped. A blocked or failed line goes
+   `hook`) shows as declined, not failed. The log keeps the call (its `assistant` record) before the hook runs, so a
+   log read during a slow hook drops the live row; the logged transcript then reads the refusal from the result
+   alone: an error tool result whose text starts with `PreToolUse[:<matcher>] hook error:` (`isHookRefusal` in
+   `src/sessionParser.ts`, SA-140) is drawn as "Declined by a hook", not failed, and the Session details panel does
+   not count it as a failure. An unknown or broken hook event is skipped. A blocked or failed line goes
    when the next message is sent, also one sent from the queue, so queued turns do not pile them up; a keep-warm
    ping's error is never a hook line.
 
