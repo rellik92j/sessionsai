@@ -1394,6 +1394,14 @@ export class TranscriptPanels {
           (tab.chat ?? tab.ending)?.interrupt();
           break;
         case 'chatQueued': {
+          if (msg.action === 'send') {
+            // Send now on a queued bubble (SA-136, Claude Code only): written to the running turn at once. One sent
+            // meanwhile, or a chat that no longer offers it, is drawn again.
+            if (!(typeof msg.id === 'number' && tab.chat?.sendNow?.(msg.id))) {
+              this.postChat(tab);
+            }
+            break;
+          }
           // Edit or Remove on a queued bubble (SA-117): that one message leaves the queue and the running turn carries
           // on. Edit puts it back in the message box, images and all. One sent meanwhile is not taken: drawn again.
           const taken = typeof msg.id === 'number' ? tab.chat?.takeQueued(msg.id) : undefined;
@@ -1890,7 +1898,7 @@ export class TranscriptPanels {
     const waiting = tab.waiting ?? [];
     panelPost(tab, {
       type: 'chatLive',
-      html: chat || waiting.length || tab.notice ? renderLive(chat?.live.pieces ?? [], !!status?.busy, waiting, chatSpeaker(sourceOf(tab.session)), tab.notice, noticeButton(tab.notice)) : '',
+      html: chat || waiting.length || tab.notice ? renderLive(chat?.live.pieces ?? [], !!status?.busy, waiting, chatSpeaker(sourceOf(tab.session)), tab.notice, noticeButton(tab.notice), !!status?.sendNow) : '',
       todos: chatTodos(tab),
     });
     panelPost(tab, chatStateMessage(status, tab.chatMode, waiting.length, !!tab.remoteStarting, shownModel(tab)));
@@ -2162,7 +2170,7 @@ export class TranscriptPanels {
               mode: tab.chatMode,
               live:
                 shownChat || tab.waiting?.length || tab.notice
-                  ? renderLive(shownChat?.live.pieces ?? [], !!shownChat?.status.busy, tab.waiting, chatSpeaker(sourceOf(session)), tab.notice, noticeButton(tab.notice))
+                  ? renderLive(shownChat?.live.pieces ?? [], !!shownChat?.status.busy, tab.waiting, chatSpeaker(sourceOf(session)), tab.notice, noticeButton(tab.notice), !!shownChat?.status.sendNow)
                   : '',
               state: chatStateMessage(shownChat?.status, tab.chatMode, tab.waiting?.length, !!tab.remoteStarting, shownModel(tab)),
               todos: chatTodos(tab),

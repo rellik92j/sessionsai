@@ -542,6 +542,7 @@
         if (b) vscode.postMessage({ command: b.dataset.notice });
       });
       // Edit / Remove on a queued message (SA-117): it leaves the queue; Edit brings it back to the box (chatRestore).
+      // Send now (SA-136, Claude Code only) writes it to the running turn; the extension redraws the bubble as sent.
       chatLive?.addEventListener('click', (e) => {
         const b = e.target.closest('button[data-queued]');
         if (!b || b.disabled) return;
