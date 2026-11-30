@@ -343,6 +343,11 @@ test('bundled extension activates, fills the sidebar, and renders a transcript',
     assert.match(html, /<div class="stat-value">\$0\.17<\/div>/);
     // The same stats, compact, in the sticky top bar, with a second tool-call switch.
     assert.match(html, /<div class="topbar-stats"><button class="strip-stats" id="to-top"[^>]*>.*claude-opus-5-5 · high.*20k \/ 1M · 2%.*\$0\.17/);
+    // Each figure's text in a span of its own, which a narrow bar cuts short, and its whole value in the title.
+    assert.match(html, /<span title="Model: claude-opus-5-5 · high"><i class="codicon codicon-sparkle"><\/i><span>claude-opus-5-5 · high<\/span><\/span>/);
+    assert.match(html, /<span title="Context window at the last request: 20k \/ 1M · 2%"><i class="codicon codicon-pie-chart"><\/i><span>20k \/ 1M · 2%<\/span><\/span>/);
+    assert.match(html, /<span title="Cost at Claude API prices: \$0\.17"><i class="codicon codicon-credit-card"><\/i><span>\$0\.17<\/span><\/span>/);
+    assert.match(html, /<span title="Tokens in and out: (\S+ in · \S+ out)"><i class="codicon codicon-symbol-numeric"><\/i><span>\1<\/span><\/span>/);
     assert.equal(html.match(/data-tools-toggle/g)?.length ?? 0, 0, 'no tool calls in this session, so no switches');
     const card = msg.groups[0].sessions[0];
     assert.ok(Math.abs(card.cost - 0.17004) < 1e-6);

@@ -140,24 +140,6 @@ async function restMouse(page) {
   await sleep(400);
 }
 
-/**
- * Drags the sash on the side bar's right edge so the side bar is `to(width)` px wide, and returns the width it was.
- * The sash is the workbench's own; the side bar keeps the width until it is dragged back.
- */
-async function sideBarWidth(page, to) {
-  const part = await box(page.locator('.part.sidebar'), 'the side bar');
-  const y = part.y + part.height / 2;
-  await page.mouse.move(part.x + part.width, y);
-  await page.mouse.down();
-  await page.mouse.move(part.x + to(part.width), y, { steps: 8 });
-  await page.mouse.up();
-  // Off the sash onto the status bar, still in the workbench, so the sash hears the mouse leave and is not left lit.
-  const status = await box(page.locator('.part.statusbar'), 'the status bar');
-  await page.mouse.move(status.x + status.width / 2, status.y + status.height / 2, { steps: 4 });
-  await sleep(600);
-  return part.width;
-}
-
 const quickInput = (page) => page.locator('.quick-input-widget');
 async function atPicker(page, title) {
   await waitFor(`the picker "${title}"`, async () => {
@@ -193,20 +175,12 @@ const SHOTS = [
       const frame = await open(ctx, ctx.sessions.main, { details: true });
       // The end of the conversation: the last prompt, its tool calls and the pull request.
       await scrollToEnd(frame);
-      // With Session details open, the top bar's figures need more room than the window leaves them. The side bar
-      // gives up what they lack, for this shot only.
-      const lack = () => frame.$eval('.topbar-stats .strip-stats', (el) => el.scrollWidth - el.clientWidth);
-      const more = await lack();
-      if (more > 0) {
-        ctx.sideBarWas = await sideBarWidth(ctx.page, (w) => w - more - 4);
-        if ((await lack()) > 0) throw new Error(`the figures in the top bar still need ${await lack()} px more`);
-      }
+      // With Session details open, the top bar is too narrow for all its figures, so it cuts the last ones short.
+      // None may be clipped.
+      const clipped = await frame.$eval('.topbar-stats .strip-stats', (el) => el.scrollWidth - el.clientWidth);
+      if (clipped > 0) throw new Error(`the top bar clips its figures by ${clipped} px`);
       await restMouse(ctx.page);
       return workbenchBox(ctx.page);
-    },
-    async after(ctx) {
-      if (ctx.sideBarWas) await sideBarWidth(ctx.page, () => ctx.sideBarWas);
-      delete ctx.sideBarWas;
     },
   },
   {

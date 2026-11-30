@@ -3210,17 +3210,23 @@ function renderStatsStrip(items: string, toolCount: number, limits: boolean): st
   return `<div class="topbar-stats"><button class="strip-stats" id="to-top" title="Back to the top">${items}</button>${limitsItem}${toggle}</div>`;
 }
 
-/** The compact stats themselves: model, context, cache, cost, tokens. `keepWarm`: the timer opens the keep-warm menu. */
+/**
+ * The compact stats themselves: model, context, cache, cost, tokens. `keepWarm`: the timer opens the keep-warm menu.
+ * Each is an icon and its text in a span of its own, which the page shortens to an ellipsis when the bar is too narrow
+ * (fitStrip in transcript.js), so each title holds the whole value. The cache's text and title are the page's.
+ */
 function stripItems(session: SessionInfo, keepWarm = false): string[] {
   const u = session.usage;
   const items: string[] = [];
+  const figure = (icon: string, label: string, value: string, cls = '') =>
+    `<span${cls ? ` class="${cls}"` : ''} title="${label}: ${value}"><i class="codicon codicon-${icon}"></i><span>${value}</span></span>`;
   if (session.model) {
-    items.push(`<span><i class="codicon codicon-sparkle"></i>${escapeHtml(session.model)}${u?.effort ? ` · ${escapeHtml(u.effort)}` : ''}</span>`);
+    items.push(figure('sparkle', 'Model', `${escapeHtml(session.model)}${u?.effort ? ` · ${escapeHtml(u.effort)}` : ''}`));
   }
   if (u?.context) {
     const fill = u.context.tokens / u.context.limit;
     items.push(
-      `<span class="${fill >= CONTEXT_WARN ? 'warn' : ''}" title="Context window at the last request"><i class="codicon codicon-pie-chart"></i>${formatTokens(u.context.tokens)} / ${formatTokens(u.context.limit)} · ${Math.round(fill * 100)}%</span>`,
+      figure('pie-chart', 'Context window at the last request', `${formatTokens(u.context.tokens)} / ${formatTokens(u.context.limit)} · ${Math.round(fill * 100)}%`, fill >= CONTEXT_WARN ? 'warn' : ''),
     );
   }
   if (u?.cache) {
@@ -3228,10 +3234,8 @@ function stripItems(session: SessionInfo, keepWarm = false): string[] {
   }
   if (u) {
     const t = u.tokens;
-    items.push(`<span title="Cost at Claude API prices"><i class="codicon codicon-credit-card"></i>${formatUsd(u.cost)}</span>`);
-    items.push(
-      `<span title="Tokens in and out"><i class="codicon codicon-symbol-numeric"></i>${formatTokens(t.input + t.cacheWrite5m + t.cacheWrite1h + t.cacheRead)} in · ${formatTokens(t.output)} out</span>`,
-    );
+    items.push(figure('credit-card', 'Cost at Claude API prices', formatUsd(u.cost)));
+    items.push(figure('symbol-numeric', 'Tokens in and out', `${formatTokens(t.input + t.cacheWrite5m + t.cacheWrite1h + t.cacheRead)} in · ${formatTokens(t.output)} out`));
   }
   return items;
 }

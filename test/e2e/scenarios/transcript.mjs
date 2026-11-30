@@ -459,6 +459,113 @@ function assertNoPing(ctx) {
   assert(!started.length, `a claude process started for the session: ${JSON.stringify(started)}`);
 }
 
+// ---------- the top bar's figures in a narrow editor ----------
+
+const NARROW_PROMPT = 'E2E transcript top bar figures in a narrow editor';
+
+/**
+ * Every figure the top bar can show: a model with an effort, the context, a warm 1-hour cache, the cost and the tokens,
+ * and a tool call, so the bar has its Tool calls switch too. The reply is tall, so the page opens with the hero out of
+ * view and the figures in the bar.
+ */
+function narrowLog(log) {
+  log.start = Date.now() - 2 * 60_000;
+  log.user(0, NARROW_PROMPT);
+  const id = log.tool(1, 'Bash', { command: 'npm test', description: 'Run the tests' });
+  log.result(2, id, 'All tests passed.');
+  log.text(3, filler(), {
+    usage: { input_tokens: 10, output_tokens: 1_200, cache_read_input_tokens: 0, cache_creation_input_tokens: 120_000, cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 120_000 } },
+  });
+}
+
+/** The VS Code window's content size, in the units the page measures in at 100%. */
+const windowSize = (ctx) => ctx.app.evaluate(({ BrowserWindow }) => {
+  const win = BrowserWindow.getAllWindows()[0];
+  const [w, h] = win.getContentSize();
+  return { w, h, maximized: win.isMaximized() };
+});
+const setWindowWidth = (ctx, w, h) =>
+  ctx.app.evaluate(({ BrowserWindow }, [w, h]) => {
+    const win = BrowserWindow.getAllWindows()[0];
+    if (win.isMaximized()) win.unmaximize();
+    win.setContentSize(Math.round(w), Math.round(h));
+  }, [w, h]);
+
+/**
+ * The room the figures have (the strip's width) and what they need to show whole: a copy of the strip, out of sight and
+ * as wide as its content, with no figure cut short.
+ */
+const stripRoom = async (ctx) =>
+  (await page(ctx)).evaluate(() => {
+    const strip = document.querySelector('.strip-stats');
+    const copy = strip.cloneNode(true);
+    copy.removeAttribute('id');
+    copy.style.cssText = 'position: absolute; visibility: hidden; flex: none; width: max-content; overflow: visible';
+    for (const f of copy.children) f.style.cssText = '';
+    strip.parentElement.append(copy);
+    const need = copy.getBoundingClientRect().width;
+    copy.remove();
+    return { room: strip.getBoundingClientRect().width, need };
+  });
+
+/** Resizes the window until the strip is `room(need)` px wide, give or take a pixel, and returns what it measured. */
+async function setRoom(ctx, room) {
+  let m = await stripRoom(ctx);
+  for (let i = 0; i < 6 && Math.abs(m.room - room(m.need)) > 1; i++) {
+    const { w, h } = await windowSize(ctx);
+    const want = room(m.need);
+    await setWindowWidth(ctx, w + want - m.room, h);
+    await waitFor('the window to take its new width', async () => Math.abs((await stripRoom(ctx)).room - m.room) > 0.5, 5_000).catch(() => undefined);
+    await new Promise((r) => setTimeout(r, 300));
+    m = await stripRoom(ctx);
+  }
+  assert(Math.abs(m.room - room(m.need)) <= 1, `the top bar's figures have ${m.room} px, not the ${room(m.need)} px asked for`);
+  return m;
+}
+
+/** The figures in the top bar as drawn: each one's text and title, and whether it shows, whole or cut short. */
+const stripView = async (ctx) =>
+  (await page(ctx)).evaluate(() => {
+    const strip = document.querySelector('.strip-stats');
+    const bar = document.querySelector('.topbar-stats');
+    const end = strip.getBoundingClientRect().right;
+    const toggle = bar.querySelector('.switch');
+    const t = toggle.getBoundingClientRect();
+    const hit = document.elementFromPoint(t.left + t.width / 2, t.top + t.height / 2);
+    return {
+      // The strip clips what overflows it: nothing may.
+      overflow: strip.scrollWidth - strip.clientWidth,
+      figures: [...strip.children].map((f) => {
+        const text = f.lastElementChild;
+        return {
+          title: f.title,
+          text: text.textContent,
+          shown: f.getClientRects().length > 0,
+          inside: f.getBoundingClientRect().right <= end + 0.5,
+          cut: text.scrollWidth > text.clientWidth,
+          ellipsis: getComputedStyle(text).textOverflow === 'ellipsis',
+        };
+      }),
+      toggleReachable: t.width > 0 && t.left >= end - 0.5 && t.right <= bar.getBoundingClientRect().right + 0.5 && !!hit && toggle.contains(hit),
+    };
+  });
+
+/** Every figure is whole, cut short with an ellipsis and its whole value in its title, or (`hiding`) left out. */
+function assertNoneClipped(view, when, { hiding = false } = {}) {
+  assert(view.overflow <= 0, `${when}, the top bar's figures overflow it by ${view.overflow} px`);
+  for (const f of view.figures) {
+    if (!f.shown) {
+      assert(hiding, `${when}, the figure "${f.text}" is left out`);
+      continue;
+    }
+    assert(f.inside, `${when}, the figure "${f.text}" runs past the end of the bar`);
+    // The cache's title starts its text with a capital.
+    if (f.cut) assert(f.ellipsis && f.title.toLowerCase().includes(f.text.toLowerCase()),`${when}, the figure "${f.text}" is cut short with no ellipsis, or its title "${f.title}" lacks the whole value`);
+  }
+  assert(view.figures[0].shown, `${when}, not even the first figure shows`);
+  assert(view.toggleReachable, `${when}, the Tool calls switch is not in the bar, or something covers it`);
+}
+
 // ---------- scenarios ----------
 
 export default {
@@ -1026,6 +1133,72 @@ export default {
           await checkEdge('100% again');
         } finally {
           await putZoomBack(ctx);
+        }
+      },
+    },
+    {
+      name: 'transcript-top-bar-figures-narrow',
+      prompt: NARROW_PROMPT,
+      log: (info) => logOf(info, narrowLog),
+      async run(ctx) {
+        const was = await windowSize(ctx);
+        try {
+          await openTranscript(ctx);
+          await waitFor(
+            'the figures in the top bar, with the cache counting down',
+            async () =>
+              (await page(ctx)).evaluate(
+                () => document.body.classList.contains('hero-hidden') && /^cache \d+m left$/.test(document.querySelector('.strip-stats .cache [data-cache-short]')?.textContent || ''),
+              ),
+            10_000,
+          );
+          const figure = (view, label) => view.figures.find((f) => f.title.startsWith(label));
+          const order = ['Model', 'Context window at the last request', 'Cache', 'Cost at Claude API prices', 'Tokens in and out'];
+
+          // Room to spare: every figure whole, as before.
+          await setRoom(ctx, (need) => need + 40);
+          let view = await stripView(ctx);
+          assert(view.figures.length === 5 && order.every((label, i) => view.figures[i].title.startsWith(label)), `the top bar's figures are ${view.figures.map((f) => f.title).join(' | ')}`);
+          assertNoneClipped(view, 'with room to spare');
+          assert(view.figures.every((f) => !f.cut), `with room to spare, a figure is cut short: ${view.figures.filter((f) => f.cut).map((f) => f.text).join(', ')}`);
+          const tokens = figure(view, 'Tokens in and out').text;
+          assert(/^\S+ in · \S+ out$/.test(tokens), `the tokens figure says "${tokens}"`);
+
+          // 60 px short: the last figure, the tokens, gives them up alone, and still ends in an ellipsis.
+          await setRoom(ctx, (need) => need - 60);
+          await waitFor('the tokens figure to be cut short', async () => figure(await stripView(ctx), 'Tokens in and out').cut, 5_000);
+          view = await stripView(ctx);
+          assertNoneClipped(view, '60 px short');
+          assert(figure(view, 'Tokens in and out').title === `Tokens in and out: ${tokens}`, `the tokens figure's title is "${figure(view, 'Tokens in and out').title}"`);
+          const cut = view.figures.filter((f) => f.cut).map((f) => f.title.split(':')[0]);
+          assert(cut.length === 1, `60 px short, more than the tokens figure is cut short: ${cut.join(', ')}`);
+
+          // 150 px short, more than the tokens and the cache can give together (each keeps its icon and a character
+          // or two; the cost is too short to give any): the context is cut short too, the model, first, stays whole,
+          // and none is clipped.
+          await setRoom(ctx, (need) => need - 150);
+          await waitFor('a third figure to be cut short', async () => (await stripView(ctx)).figures.filter((f) => f.cut).length > 2, 5_000);
+          view = await stripView(ctx);
+          assertNoneClipped(view, '150 px short');
+          const states = view.figures.map((f) => (f.cut ? 'cut' : 'whole'));
+          assert(states[0] === 'whole' && states[1] === 'cut' && states[2] === 'cut' && states[4] === 'cut', `150 px short, the figures are ${states.join(', ')}`);
+
+          // 320 px short, more than every figure cut short can give: the last ones are left out, never clipped.
+          await setRoom(ctx, (need) => need - 320);
+          await waitFor('a figure to be left out', async () => (await stripView(ctx)).figures.some((f) => !f.shown), 5_000);
+          view = await stripView(ctx);
+          assertNoneClipped(view, '320 px short', { hiding: true });
+          const shown = view.figures.map((f) => f.shown);
+          assert(shown.indexOf(false) === shown.lastIndexOf(true) + 1, `320 px short, a figure is left out before one that shows: ${shown.join(', ')}`);
+
+          // And back: whole again.
+          await setRoom(ctx, (need) => need + 40);
+          await waitFor('every figure to be whole again', async () => (await stripView(ctx)).figures.every((f) => f.shown && !f.cut), 5_000);
+          assertNoneClipped(await stripView(ctx), 'with room again');
+        } finally {
+          await setWindowWidth(ctx, was.w, was.h);
+          if (was.maximized) await ctx.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].maximize());
+          await new Promise((r) => setTimeout(r, 500));
         }
       },
     },

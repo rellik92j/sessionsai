@@ -779,7 +779,7 @@ const scenarios = [
           assert(strip.includes(part), `the top bar's figures lack "${part}": ${strip}`);
         }
         assert(/cache \d+m left/.test(strip), `the top bar does not count down the cache: ${strip}`);
-        assert((await frame.$eval('.strip-stats [title="Context window at the last request"]', (el) => el.classList.contains('warn'))) === true, 'the top bar does not warn at 85% of the context');
+        assert((await frame.$eval('.strip-stats [title^="Context window at the last request"]', (el) => el.classList.contains('warn'))) === true, 'the top bar does not warn at 85% of the context');
         // The message box says why not to simply resume.
         await waitFor('the message box to explain the context', async () => /Context is 85% full\./.test(await frame.textContent('#composer-status')));
       } finally {

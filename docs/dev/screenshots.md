@@ -46,9 +46,9 @@ helpers to open the sidebar, a transcript and a card's menu. So the same isolati
 On top of the harness's settings it sets one theme (Default Dark Modern), every tool's sessions in the sidebar, and no
 secondary side bar. Every shot is taken in one window size, 1280 by 800, at 1.5 device pixels per pixel
 (`--force-device-scale-factor`), whatever the screen. The title bar is never in a shot. The constants are at the top of
-the script; the images together should stay under about 2 MB. One shot changes the layout: in `overview.png`, Session
-details leaves the transcript's top bar too narrow for all its figures at this size, so that shot drags the side bar
-narrower by what they lack and drags it back afterwards.
+the script; the images together should stay under about 2 MB. No shot changes the workbench's layout: the side bar
+keeps its default width in every one. In `overview.png`, Session details leaves the transcript's top bar too narrow for
+all its figures at this size, so the bar cuts the last one short with an ellipsis, as it would for anyone.
 
 ## The sample sessions
 
