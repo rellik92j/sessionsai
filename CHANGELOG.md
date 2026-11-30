@@ -4,6 +4,12 @@ All notable changes to SessionsAI (published as Claude Sessions before 0.4.0) ar
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 Numbers in parentheses are the pull requests that made each change. Each version heading links to its GitHub release, which has the release notes and the `.vsix` for installing that version with **Install from VSIX…**.
 
+## [0.4.16](https://github.com/rellik92j/sessionsai/releases/tag/v0.4.16) - 2026-11-29
+
+### Added
+- **Start a Chat here session as an agent.** **New Session, Chat Here (Claude Code)** now asks which Claude Code agent the session starts as when the folder's `.claude/agents/` or your `~/.claude/agents/` has any, with **Default** for none; with no agents there is no extra step. The tab shows the agent you picked, and the session keeps it for every later message. (#165)
+- **Pin a transcript's header.** The pin button in a transcript's top bar keeps the title, chips, stats tiles and Plan usage in view while the conversation scrolls beneath them, and a prompt you jump to from Session details lands just below them. Click it again to let the header scroll away. Pinning applies to every transcript tab and is remembered, as the new `claudeSessions.pinTranscriptHeader` setting. (#166)
+
 ## [0.4.15](https://github.com/rellik92j/sessionsai/releases/tag/v0.4.15) - 2026-11-29
 
 ### Added
