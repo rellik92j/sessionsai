@@ -42,7 +42,12 @@ even though a turn was waiting, so do not rely on that field to know whether mor
 
 `--replay-user-messages` echoes each user line back on stdout with `"isReplay":true` and the `uuid` the CLI gave it
 in the session log. The echo comes late, just before the first assistant message, so show the user's bubble
-immediately rather than waiting for it.
+immediately rather than waiting for it. The log has the prompt's record well before that, as the turn starts, and the
+reply's own record may come only when the reply ends. So a log read in between finds the prompt logged while its
+bubble has no uuid yet. The chat therefore also matches a sent bubble still without a uuid to the first user record
+with the same text logged since it was sent (`claimLogged` in `src/claudeChat.ts`). It drops the bubble at that read,
+and the later echo then names no other bubble. Before this, the prompt showed twice until the reply ended, in any Chat
+here tab whenever the log was read in that gap.
 
 ```json
 {"type":"user","message":{"role":"user","content":"Say ok."},"session_id":"<session-id>","parent_tool_use_id":null,"uuid":"<uuid>","timestamp":"…","isReplay":true}

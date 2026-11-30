@@ -629,7 +629,17 @@ export function resolveClaudeExecutable(command: string, env: ResolveEnv): { exe
 
 export type LivePiece =
   /** `images`: how many images went with it. */
-  | { kind: 'user'; id: number; text: string; images?: number; uuid?: string; queued?: boolean; expire?: boolean }
+  | {
+      kind: 'user';
+      id: number;
+      text: string;
+      images?: number;
+      uuid?: string;
+      queued?: boolean;
+      expire?: boolean;
+      /** When it went to the process (not while queued), so a log read can find its record before the replay names it. */
+      sentAt?: number;
+    }
   | { kind: 'text' | 'thinking'; id: number; text: string; messageId?: string; index?: number; uuid?: string; streaming: boolean; expire?: boolean }
   | {
       kind: 'tool';
@@ -754,6 +764,11 @@ function resultText(content: unknown): string {
   return Array.isArray(content) ? content.map((c) => str(obj(c)?.text) ?? '').join('\n') : '';
 }
 
+/** How much earlier than a bubble was sent its logged record may be dated and still be its (clock rounding). */
+const CLAIM_SLACK_MS = 2_000;
+/** The most log lines, from the end, a log read looks through for the records of bubbles still without a uuid. */
+const CLAIM_MAX_LINES = 2_000;
+
 /**
  * The turn as it streams in: the user's messages straight away, the reply as it arrives, and what the log will not
  * show (a declined request, an error). A piece the log has recorded (by uuid) is dropped, since the transcript above
@@ -873,7 +888,7 @@ export class LiveChat {
     if (!queued) {
       this.pieces = this.pieces.filter((p) => p.kind !== 'notice' && !(p.kind === 'permission' && p.state !== 'pending'));
     }
-    this.pieces.push({ kind: 'user', id: this.nextId++, text, images: images || undefined, queued: queued || undefined });
+    this.pieces.push({ kind: 'user', id: this.nextId++, text, images: images || undefined, queued: queued || undefined, sentAt: queued ? undefined : Date.now() });
   }
 
   /** The oldest queued message is now on its way to Claude. */
@@ -881,6 +896,7 @@ export class LiveChat {
     const p = this.pieces.find((x) => x.kind === 'user' && x.queued);
     if (p && p.kind === 'user') {
       p.queued = undefined;
+      p.sentAt = Date.now();
     }
   }
 
@@ -1051,6 +1067,10 @@ export class LiveChat {
   private user(ev: Record<string, unknown>): boolean {
     const uuid = str(ev.uuid);
     if (ev.isReplay === true) {
+      // Found in the log already (claimLogged), and maybe dropped since: it names no other bubble.
+      if (uuid && (this.logged.has(uuid) || this.pieces.some((x) => x.kind === 'user' && x.uuid === uuid))) {
+        return false;
+      }
       const p = this.pieces.find((x) => x.kind === 'user' && !x.uuid);
       if (p && p.kind === 'user' && uuid) {
         p.uuid = uuid;
@@ -1197,6 +1217,7 @@ export class LiveChat {
    * True when anything was dropped.
    */
   forget(logText: string): boolean {
+    this.claimLogged(logText);
     const before = this.pieces.length;
     this.pieces = this.pieces.filter((p) => {
       if (p.kind === 'notice') {
@@ -1208,11 +1229,85 @@ export class LiveChat {
         return p.state === 'pending' || !p.expire;
       }
       if (p.uuid) {
-        return !logText.includes(`"${this.logKey}":"${p.uuid}"`);
+        const inLog = logText.includes(`"${this.logKey}":"${p.uuid}"`);
+        if (inLog && p.kind === 'user') {
+          this.logged.add(p.uuid);
+        }
+        return !inLog;
       }
       return !p.expire;
     });
     return this.pieces.length !== before;
+  }
+
+  /**
+   * Prompts the log shows that were dropped from the pending part, by uuid, so their replay, which may come later
+   * (claimLogged), does not name another bubble.
+   */
+  protected readonly logged = new Set<string>();
+
+  /**
+   * Claude Code logs a prompt as its turn starts but replays it, with its uuid, only just before the first assistant
+   * message (doc section 1), and the reply's own record may come only as the reply ends. A log read in between showed
+   * the prompt twice, logged and pending, for the rest of the reply. So a sent bubble still without a uuid takes the
+   * uuid of the first user record logged since it was sent (CLAIM_SLACK_MS before, for clock rounding) with the same
+   * text, not taken by another; forget then drops it. Only the log's tail is read: records are appended, so the scan
+   * stops at the first record older than the oldest such bubble (or after CLAIM_MAX_LINES lines).
+   */
+  private claimLogged(logText: string): void {
+    const waiting = this.pieces.filter((p): p is Extract<LivePiece, { kind: 'user' }> => p.kind === 'user' && !p.uuid && !p.queued && p.sentAt !== undefined);
+    if (!waiting.length || this.logKey !== 'uuid') {
+      return;
+    }
+    const since = Math.min(...waiting.map((p) => p.sentAt!)) - CLAIM_SLACK_MS;
+    const taken = new Set<string>(this.logged);
+    for (const p of this.pieces) {
+      if (p.kind === 'user' && p.uuid) {
+        taken.add(p.uuid);
+      }
+    }
+    const records: { uuid: string; text: string; at: number }[] = [];
+    let end = logText.length;
+    for (let n = 0; end > 0 && n < CLAIM_MAX_LINES; n++) {
+      const start = logText.lastIndexOf('\n', end - 1) + 1;
+      const line = logText.slice(start, end).trim();
+      end = start - 1;
+      const at = Date.parse(/"timestamp":"([^"]+)"/.exec(line)?.[1] ?? '');
+      if (Number.isNaN(at)) {
+        continue;
+      }
+      if (at < since) {
+        break;
+      }
+      if (!line.includes('"user"')) {
+        continue;
+      }
+      let rec: Record<string, unknown> | undefined;
+      try {
+        rec = obj(JSON.parse(line));
+      } catch {
+        // A torn line: skipped, as everywhere.
+        continue;
+      }
+      const uuid = str(rec?.uuid);
+      if (!rec || rec.type !== 'user' || rec.isMeta === true || !uuid || taken.has(uuid)) {
+        continue;
+      }
+      const content = obj(rec.message)?.content;
+      const blocks = Array.isArray(content) ? content.map(obj) : undefined;
+      if (blocks?.some((b) => b?.type === 'tool_result')) {
+        continue;
+      }
+      const text = typeof content === 'string' ? content : (blocks ?? []).map((b) => (b?.type === 'text' ? str(b.text) ?? '' : '')).join('');
+      records.unshift({ uuid, text: text.trim(), at });
+    }
+    for (const p of waiting) {
+      const r = records.find((x) => !taken.has(x.uuid) && x.text === p.text.trim() && x.at >= p.sentAt! - CLAIM_SLACK_MS);
+      if (r) {
+        p.uuid = r.uuid;
+        taken.add(r.uuid);
+      }
+    }
   }
 
   /** A turn's notes to drop at the next log read (an interrupted or crashed turn). */

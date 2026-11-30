@@ -83,6 +83,36 @@ test('a new session starts with the same flags as Chat here, minus --resume (doc
   }
 });
 
+test('a prompt logged before its replay leaves the pending part at that log read, and its replay then names no other bubble', () => {
+  const live = new LiveChat();
+  const rec = (uuid, content, at, extra = {}) => JSON.stringify({ type: 'user', message: { role: 'user', content }, uuid, timestamp: new Date(at).toISOString(), ...extra });
+  const old = Date.now() - 60_000;
+  live.addUser('ok', false);
+  live.addUser('next one', true);
+  const now = Date.now();
+  // An older prompt with the same text, a tool result and a meta record are never this bubble's.
+  const log = [
+    rec('u-old', 'ok', old),
+    rec('u-tool', [{ type: 'tool_result', tool_use_id: 't', content: 'ok' }], now + 10),
+    rec('u-meta', 'ok', now + 20, { isMeta: true }),
+    'not json "timestamp":"x" "user"',
+  ].join('\n');
+  assert.equal(live.forget(log), false, 'nothing of this turn is logged yet');
+  assert.equal(live.pieces.filter((p) => p.kind === 'user').length, 2);
+  // Its own record, logged as the turn starts: the bubble goes at once, before the replay.
+  assert.equal(live.forget(log + '\n' + rec('u-new', 'ok', now + 30) + '\n'), true);
+  assert.deepEqual(live.pieces.filter((p) => p.kind === 'user').map((p) => p.text), ['next one']);
+  // The replay that follows does not hand its uuid to the queued bubble.
+  live.apply({ type: 'user', message: { role: 'user', content: 'ok' }, uuid: 'u-new', isReplay: true });
+  assert.equal(live.pieces.find((p) => p.kind === 'user').uuid, undefined);
+  // The queued one, once sent, is matched by its own record; a text with images matches its text blocks.
+  live.markSent();
+  live.addUser('look', false, 1);
+  const later = Date.now() + 40;
+  assert.equal(live.forget([rec('u-next', 'next one', later), rec('u-img', [{ type: 'text', text: 'look' }, { type: 'image', source: {} }], later + 1)].join('\n')), true);
+  assert.deepEqual(live.pieces.filter((p) => p.kind === 'user'), []);
+});
+
 test('a session id a shell could act on is refused before it is typed into a terminal', () => {
   for (const id of ['c0c0c0c0-0000-4000-8000-000000000001', 'agent-a2222222222222222', 'abc_DEF.9-x', '1.0']) {
     assert.equal(unsafeClaudeSessionId(id), undefined, `${id} is accepted`);

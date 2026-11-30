@@ -55,6 +55,8 @@ const claudeLogs = (ctx) => {
     .filter((f) => f.endsWith('.jsonl') && !f.includes('subagents'))
     .sort();
 };
+/** How many of the page's user messages, logged or pending, show `text`. */
+const userBubbles = async (ctx, text) => (await transcript(ctx)).evaluate((t) => [...document.querySelectorAll('.msg.user')].filter((m) => (m.textContent || '').includes(t)).length, text);
 /** The tab of a new session not started yet: its page's session key is the stand-in's, `claude:new-…`. */
 const newSessionTab = (ctx) => frameWith(ctx.page, 'body[data-session^="claude:new-"] #composer', 'the new session tab');
 
@@ -1652,9 +1654,19 @@ const SCENARIOS = [
       // its log, and the sidebar lists it with no refresh.
       const made = { ...ctx, id: start.session, title: text };
       await waitFor('the tab to become the new session', () => frameWith(ctx.page, `body[data-session="claude:${made.id}"] #composer`, 'the new session tab', 1_000).then(Boolean, () => false), 20_000, 300);
+      await waitFor('the reply to start streaming in', async () => (await liveText(made)).includes(FIRST_LINE));
+      await waitFor('the prompt in the logged conversation', () => logged(made, text), 15_000);
+      assert((await userBubbles(made, text)) === 1, `"${text}" shows ${await userBubbles(made, text)} times during the reply`);
       await waitFor('the finished reply in the logged conversation', () => logged(made, LAST_LINE), 30_000);
       await waitFor('the chat to be ready again', async () => /^Ready/.test(await chatState(made)));
       assert((await pickerMode(made)) === 'acceptEdits', `the picker says ${await pickerMode(made)} after the first turn`);
+      // A second message, in the tab that is now the session's: shown once while its reply runs, too.
+      const second = 'And twelve more lines after that.';
+      await send(await transcript(made), second);
+      await waitFor('the second reply to start streaming in', async () => (await liveText(made)).includes(FIRST_LINE));
+      await waitFor('the second prompt in the logged conversation', () => logged(made, second), 15_000);
+      assert((await userBubbles(made, second)) === 1, `"${second}" shows ${await userBubbles(made, second)} times during the reply`);
+      await waitFor('the second turn to end', async () => /^Ready/.test(await chatState(made)), 30_000);
       await waitFor('the tab to be titled by the first prompt', async () => (await tab(made).count()) === 1, 10_000);
       assert(await (await transcript(made)).$('[data-cmd="resume"]'), 'the session actions did not come back');
       assert(await (await transcript(made)).$('#chat-remote'), 'Remote Control did not come back');

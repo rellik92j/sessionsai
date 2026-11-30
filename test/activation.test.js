@@ -2543,6 +2543,139 @@ setInterval(() => {}, 1000);
   }
 });
 
+/**
+ * Claude Code logs a turn's prompt as the turn starts, but replays it (with its uuid) only just before the first
+ * assistant message (doc section 1), and the reply's own record may come only when the reply ends. A log read in
+ * between used to show the prompt twice, once logged and once as the pending bubble, until the reply's end. `fresh`:
+ * the chat is a new session's (New Session, Chat Here), else a resumed one's.
+ */
+async function promptShownOnce(fresh) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-once-'));
+  const projectsDir = path.join(root, 'claude');
+  const repo = path.join(root, 'repo');
+  const ID = fresh ? '6b6b6b6b-1111-4222-8333-944455556666' : '6c6c6c6c-1111-4222-8333-944455556666';
+  const log = path.join(projectsDir, 'C--repo', `${ID}.jsonl`);
+  const go = path.join(root, 'go');
+  const release = path.join(root, 'release');
+  // Logs each prompt at once, then waits for `go` before replaying it, then for `release` before the reply.
+  const standIn = path.join(root, 'stand-in.js');
+  fs.writeFileSync(
+    standIn,
+    `const fs = require('fs');
+const path = require('path');
+const log = ${JSON.stringify(log)};
+const id = ${JSON.stringify(ID)};
+const cwd = ${JSON.stringify(repo)};
+const out = (e) => process.stdout.write(JSON.stringify(e) + '\\n');
+const wait = (file) => new Promise((r) => { const t = setInterval(() => { if (fs.existsSync(file)) { fs.unlinkSync(file); clearInterval(t); r(); } }, 15); });
+let buf = '';
+let chain = Promise.resolve();
+let n = 0;
+async function turn(text) {
+  const k = ++n + '-' + process.pid;
+  fs.mkdirSync(path.dirname(log), { recursive: true });
+  fs.appendFileSync(log, JSON.stringify({ type: 'user', message: { role: 'user', content: text }, cwd, sessionId: id, uuid: 'u-' + k, timestamp: new Date().toISOString() }) + '\\n');
+  out({ type: 'system', subtype: 'init', session_id: id, model: 'claude-stand-in', permissionMode: 'default', cwd });
+  await wait(${JSON.stringify(go)});
+  out({ type: 'user', message: { role: 'user', content: text }, session_id: id, uuid: 'u-' + k, isReplay: true });
+  await wait(${JSON.stringify(release)});
+  const message = { id: 'm-' + k, role: 'assistant', content: [{ type: 'text', text: 'Answer ' + k + '.' }] };
+  fs.appendFileSync(log, JSON.stringify({ type: 'assistant', message, cwd, sessionId: id, uuid: 'a-' + k, timestamp: new Date().toISOString() }) + '\\n');
+  out({ type: 'assistant', message, session_id: id, uuid: 'a-' + k });
+  out({ type: 'result', subtype: 'success', is_error: false, result: 'ok', duration_ms: 5, session_id: id });
+}
+process.stdin.on('data', (d) => {
+  buf += d;
+  let i;
+  while ((i = buf.indexOf('\\n')) >= 0) {
+    const line = buf.slice(0, i);
+    buf = buf.slice(i + 1);
+    if (line.includes('"type":"user"')) { const text = JSON.parse(line).message.content; chain = chain.then(() => turn(text)); }
+  }
+});
+process.stdin.on('end', () => setTimeout(() => process.exit(0), 50));
+setInterval(() => {}, 1000);
+`,
+  );
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const spawned = [];
+  cp.spawn = (exe, args, opts) => {
+    if (exe !== process.execPath || !args.includes('--input-format')) {
+      return realSpawn(exe, args, opts);
+    }
+    const child = realSpawn(process.execPath, [standIn], opts);
+    spawned.push(child);
+    return child;
+  };
+  try {
+    fs.mkdirSync(repo);
+    fs.mkdirSync(projectsDir);
+    if (!fresh) {
+      const old = new Date(Date.now() - 3_600_000).toISOString();
+      writeSession(path.dirname(log), ID, [
+        { type: 'user', message: { content: 'An older prompt' }, cwd: repo, sessionId: ID, uuid: 'o-1', timestamp: old },
+        { type: 'assistant', message: { id: 'om', content: [{ type: 'text', text: 'Older answer.' }] }, cwd: repo, sessionId: ID, uuid: 'o-2', timestamp: old },
+      ]);
+      const t = new Date(Date.now() - 60_000);
+      fs.utimesSync(log, t, t);
+    }
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none'), claudeCommand: process.execPath },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    const { vscode } = await activateWithSidebar(state);
+    vscode.workspace.workspaceFolders = [{ name: 'repo', uri: { ...vscode.Uri.file(repo), scheme: 'file' } }];
+    if (fresh) {
+      await state.commands['claudeSessions.newChatSession']();
+    } else {
+      await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ID}` });
+    }
+    const panel = state.panels[0];
+    await waitFor(() => panel.webview.html.includes('id="composer"'), 'the tab to be drawn');
+    const conversation = () => panel.webview.html.split('<main class="conversation">')[1]?.split('</main>')[0] ?? '';
+    const drawnPending = () => JSON.parse(panel.webview.html.match(/data-composer="([^"]*)"/)[1].replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')).chat.live;
+    const pendingNow = () => state.panelPosts.filter((m) => m.type === 'chatLive').at(-1)?.html ?? drawnPending();
+    const bubbles = (html, text) => (html.match(/class="msg user chat-pending"[\s\S]*?<\/div><\/div>/g) ?? []).filter((b) => b.includes(text)).length;
+    const turnOver = () => state.panelPosts.filter((m) => m.type === 'chatState').at(-1)?.busy === false;
+
+    for (const text of ['what is 1+1', 'and 2+2', 'then 3+3']) {
+      state.panelPosts.length = 0;
+      await panel.onMessage({ command: 'chatSend', text });
+      await waitFor(() => fs.existsSync(log) && fs.readFileSync(log, 'utf8').includes(text), `"${text}" in the log`);
+      // The log is read (Reload, or the watcher) after the prompt was logged and before Claude Code replays it.
+      await waitFor(() => !fresh || panel.webview.html.includes(`data-session="claude:${ID}"`), 'the new tab to take its session');
+      state.panelPosts.length = 0;
+      await panel.onMessage({ command: 'refresh' });
+      await waitFor(() => conversation().includes(text), `"${text}" in the logged conversation`);
+      assert.equal(bubbles(pendingNow(), text), 0, `"${text}" is logged, and also shown pending (before the replay)`);
+      // The replay comes; the reply is still running and has written nothing more to the log.
+      fs.writeFileSync(go, '');
+      await waitFor(() => !fs.existsSync(go), 'the replay');
+      await new Promise((r) => setTimeout(r, 200));
+      assert.equal(bubbles(pendingNow(), text), 0, `"${text}" is logged, and also shown pending (after the replay)`);
+      fs.writeFileSync(release, '');
+      await waitFor(turnOver, `the turn of "${text}" to end`);
+    }
+    assert.equal(spawned.length, 1, 'one process for every message');
+    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
+    assert.deepEqual(state.errors, []);
+  } finally {
+    cp.spawn = realSpawn;
+    await stopStandInsAndRemove(root, spawned);
+  }
+}
+
+test('Chat here: a prompt the log already shows is not shown again as pending while the reply runs (resumed session)', () => promptShownOnce(false));
+test('Chat here: a prompt the log already shows is not shown again as pending while the reply runs (new session)', () => promptShownOnce(true));
+
 test('Chat here: Resume, Send to the CLI and Open in Claude Code ask to end the chat, which holds the session until its process exits', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-chat-'));
   const projectsDir = path.join(root, 'claude');
