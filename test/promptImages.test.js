@@ -222,9 +222,15 @@ test('a 48-image request on a 50 MB log reads only the image lines', async (t) =
   const ms = performance.now() - started;
   fs.promises.open = open;
   assert.deepEqual(srcs, wanted.map(() => `data:image/png;base64,${image}`));
+  // The guard is on bytes read, which does not depend on how busy the machine is:
+  // exactly the 48 image lines, and so a small fraction of the log.
   assert.equal(bytesRead, wanted.reduce((n, im) => n + im.length, 0), 'only the 48 image lines are read');
+  assert.ok(bytesRead < fs.statSync(file).size / 20, `read ${bytesRead} bytes of the log`);
   t.diagnostic(`48 images from a ${(fs.statSync(file).size / 1e6).toFixed(0)} MB log in ${ms.toFixed(1)} ms, ${(bytesRead / 1e6).toFixed(2)} MB read`);
-  assert.ok(ms < 500, `took ${ms.toFixed(0)} ms`);
+  // Coarse backstop only. The read takes tens of milliseconds alone but has taken over a
+  // second when other test runs load the machine, so 5 s is far above that and still
+  // well short of anything that would read and parse the whole 50 MB log repeatedly.
+  assert.ok(ms < 5000, `took ${ms.toFixed(0)} ms`);
 });
 
 test('records and numberedRecords skip the same lines', () => {
