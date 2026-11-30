@@ -46,8 +46,10 @@ const LINGER_MS = 2500;
 const MODEL = 'claude-stand-in';
 const VERSION = '2.1.332';
 // What every init lists after a `/` (docs/dev/claude-stream-json.md section 18): synthetic names, real shape.
-const SLASH_COMMANDS = ['e2e-skill', 'e2e-command', 'compact', 'context', 'clear', 'color'];
-const SKILLS = ['e2e-skill'];
+// `e2e-skill-notes` comes ahead of `e2e-skill`, as a folder's own skills come ahead of the built-ins, so the menu has
+// to put a name typed out in full first for one Enter to send it.
+const SLASH_COMMANDS = ['e2e-skill-notes', 'e2e-skill', 'e2e-command', 'compact', 'context', 'clear', 'color'];
+const SKILLS = ['e2e-skill-notes', 'e2e-skill'];
 const TERMINAL_COMMANDS = ['color'];
 
 const args = process.argv.slice(2);

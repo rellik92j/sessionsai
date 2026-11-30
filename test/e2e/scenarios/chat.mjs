@@ -1965,13 +1965,20 @@ const SCENARIOS = [
       assert(await f.$eval('#composer-input', (el) => document.activeElement === el && el.getAttribute('aria-expanded') === 'true'), 'the box lost the keyboard, or does not say the list is open');
       // Typing filters, by the start of the name.
       await ctx.page.keyboard.type('e2e');
-      await waitFor('the list to filter', async () => JSON.stringify((await slashRows(ctx)).map((r) => r.name)) === JSON.stringify(['/e2e-skill', '/e2e-command']), 5_000);
-      assert((await slashActive(ctx)) === '/e2e-skill', 'the first row is not the active one');
+      await waitFor('the list to filter', async () => JSON.stringify((await slashRows(ctx)).map((r) => r.name)) === JSON.stringify(['/e2e-skill-notes', '/e2e-skill', '/e2e-command']), 5_000);
+      assert((await slashActive(ctx)) === '/e2e-skill-notes', 'the first row is not the active one');
+      // A name typed out in full goes first, ahead of a longer name listed before it.
+      await ctx.page.keyboard.type('-skill');
+      await waitFor('the full name to lead', async () => JSON.stringify((await slashRows(ctx)).map((r) => r.name)) === JSON.stringify(['/e2e-skill', '/e2e-skill-notes']), 3_000);
+      assert((await slashActive(ctx)) === '/e2e-skill', 'the name typed in full is not the active row');
+      for (let i = 0; i < '-skill'.length; i++) await ctx.page.keyboard.press('Backspace');
+      await waitFor('the list to widen again', async () => (await slashRows(ctx)).length === 3, 3_000);
       // The arrows move (and wrap); Enter puts the command in the box, with nothing sent.
+      await ctx.page.keyboard.press('ArrowDown');
       await ctx.page.keyboard.press('ArrowDown');
       await waitFor('ArrowDown to move', async () => (await slashActive(ctx)) === '/e2e-command', 3_000);
       await ctx.page.keyboard.press('ArrowDown');
-      await waitFor('ArrowDown to wrap', async () => (await slashActive(ctx)) === '/e2e-skill', 3_000);
+      await waitFor('ArrowDown to wrap', async () => (await slashActive(ctx)) === '/e2e-skill-notes', 3_000);
       await ctx.page.keyboard.press('ArrowUp');
       await waitFor('ArrowUp to move', async () => (await slashActive(ctx)) === '/e2e-command', 3_000);
       assert(await f.$eval('#composer-input', (el) => el.getAttribute('aria-activedescendant') === document.querySelector('#slash-menu .slash-item.active')?.id), 'aria-activedescendant does not name the active row');
@@ -2016,7 +2023,8 @@ const SCENARIOS = [
       await waitFor('the click to pick /compact', async () => (await composerText(ctx)) === '/compact ', 3_000);
       assert(!(await slashOpen(ctx)), 'the menu stayed open after the click');
       assert(await f.$eval('#composer-input', (el) => document.activeElement === el), 'the box lost the keyboard to the click');
-      // A command typed out in full goes with one Enter, as before there was a menu.
+      // A command typed out in full goes with one Enter, as before there was a menu, even with the longer
+      // `e2e-skill-notes` listed ahead of it.
       await f.fill('#composer-input', '/e2e-skill');
       await waitFor('the menu to open for /e2e-skill', () => slashOpen(ctx), 3_000);
       await f.press('#composer-input', 'Enter');

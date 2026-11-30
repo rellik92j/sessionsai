@@ -52,7 +52,7 @@ import { renderMarkdown } from './markdown';
 import { projectName, projectPath, SessionModel } from './model';
 import { imagesLabel, LoggedImage, LOGGED_IMAGE_TYPES, parseTranscript, SessionInfo, SubagentRun, TranscriptEntry, TranscriptPart, TurnStats } from './sessionParser';
 import { findSubagentRun, readSubagentRuns } from './sessionStore';
-import { loadReported, ReportedCommands, sameReported, SlashCommand, slashMenu, storeReported } from './slashCommands';
+import { loadReported, ReportedCommands, sameReported, SlashCommand, slashMenu, storedNewest, storeReported } from './slashCommands';
 import { debounceWithMaxWait, progressCounts, SubagentProgress, SubagentProgressReader } from './subagentProgress';
 import { parseTranscriptAndTasks } from './transcripts';
 import { diffBlocks, logSignature } from './transcriptUpdate';
@@ -898,14 +898,22 @@ export class TranscriptPanels {
   /** A chat's `init` listed the slash commands: kept, stored, and sent to every shown tab of a session in that folder. */
   private gotCommands(tab: TranscriptTab, reported: ReportedCommands): void {
     const folder = commandsFolder(tab.session);
-    if (!folder || sameReported(this.reportedCommands(tab.session), reported)) {
+    if (!folder) {
       return;
     }
+    const changed = !sameReported(this.reportedCommands(tab.session), reported);
     this.slashCommands.set(folder, reported);
     try {
-      this.hooks.commands?.save(storeReported(this.hooks.commands.load(), folder, reported));
+      // Stored on every report, not only a changed one, so a folder in daily use stays among the newest kept.
+      const stored = this.hooks.commands?.load();
+      if (this.hooks.commands && !storedNewest(stored, folder, reported)) {
+        this.hooks.commands.save(storeReported(stored, folder, reported));
+      }
     } catch {
       // Not stored: this window's tabs still have them.
+    }
+    if (!changed) {
+      return;
     }
     const msg = { type: 'chatCommands', commands: slashMenu('claude', reported) };
     for (const t of this.tabs()) {

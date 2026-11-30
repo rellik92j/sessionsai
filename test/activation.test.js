@@ -2541,15 +2541,18 @@ setInterval(() => {}, 1000);
     assert.equal(menu.find((c) => c.name === 'demo-skill').kind, 'skill');
     assert.equal(menu.find((c) => c.name === 'color').terminal, true);
     await waitFor(() => state.panelPosts.filter((m) => m.type === 'chatState').at(-1)?.busy === false, 'the turn to end');
-    // The next turn's init lists the same: nothing more is sent.
+    // Another folder reported since (another window): this folder is no longer the newest stored.
+    const ours = Object.keys(state.memento.slashCommands)[0];
+    state.memento.slashCommands = { '/elsewhere': { commands: ['compact'], skills: [], terminal: [] }, ...state.memento.slashCommands };
+    // The next turn's init lists the same: nothing more is sent, but the folder is stored as the newest again.
     await panel.onMessage({ command: 'chatSend', text: 'again' });
     await waitFor(() => state.panelPosts.filter((m) => m.type === 'chatState').at(-1)?.busy === false && spawned.length === 1, 'the second turn');
     await new Promise((r) => setTimeout(r, 100));
     assert.equal(posts().length, 2);
     // Stored by folder, so a tab drawn later (here, or in the next window) starts with them.
     const stored = state.memento.slashCommands;
-    assert.equal(Object.keys(stored).length, 1);
-    assert.deepEqual(Object.values(stored)[0].commands, ['demo-skill', 'compact', 'clear', 'color']);
+    assert.deepEqual(Object.keys(stored), [ours, '/elsewhere'], 'an unchanged list still moves its folder to newest');
+    assert.deepEqual(stored[ours].commands, ['demo-skill', 'compact', 'clear', 'color']);
     other.dispose();
     state.panels.length = 0;
     await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${OTHER}` });

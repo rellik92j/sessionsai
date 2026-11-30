@@ -876,16 +876,22 @@
       return m && input.selectionStart === v.length && input.selectionEnd === v.length ? m[1].toLowerCase() : null;
     }
 
-    /** Names that start with the word first, then names that contain it, each in the order given. */
+    /**
+     * The name typed out in full first, then names that start with the word, then names that contain it, each in the
+     * order given. The full name leads so that Enter sends it even when a longer name with the same start is listed
+     * ahead of it (a project skill `context-loader` before the built-in `context`).
+     */
     function slashMatches(q) {
+      const exact = [];
       const starts = [];
       const within = [];
       for (const c of slashCommands) {
         const n = c.name.toLowerCase();
-        if (n.startsWith(q)) starts.push(c);
+        if (n === q) exact.push(c);
+        else if (n.startsWith(q)) starts.push(c);
         else if (n.includes(q)) within.push(c);
       }
-      return [...starts, ...within];
+      return [...exact, ...starts, ...within];
     }
 
     function closeSlash() {

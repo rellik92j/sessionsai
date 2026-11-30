@@ -136,6 +136,11 @@ export function storeReported(stored: unknown, folder: string, reported: Reporte
   return out;
 }
 
+/** True when `folder` is already the newest stored entry and holds `reported`: storing it again would change nothing. */
+export function storedNewest(stored: unknown, folder: string, reported: ReportedCommands): boolean {
+  return !!stored && typeof stored === 'object' && Object.keys(stored)[0] === folder && sameReported(loadReported(stored, folder), reported);
+}
+
 /** The folder's stored list, if any. */
 export function loadReported(stored: unknown, folder: string): ReportedCommands | undefined {
   return stored && typeof stored === 'object' && Object.prototype.hasOwnProperty.call(stored, folder)

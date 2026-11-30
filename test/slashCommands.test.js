@@ -6,7 +6,7 @@ const fs = require('fs');
 const path = require('path');
 const { EventEmitter } = require('events');
 const { ClaudeChat, LiveChat } = require('../out/claudeChat');
-const { commandsFromInit, loadReported, MAX_FOLDERS, normalizeReported, sameReported, slashMenu, storeReported } = require('../out/slashCommands');
+const { commandsFromInit, loadReported, MAX_FOLDERS, normalizeReported, sameReported, slashMenu, storedNewest, storeReported } = require('../out/slashCommands');
 
 const stream = (name) =>
   fs
@@ -86,6 +86,12 @@ test('stored lists: by folder, newest first, at most MAX_FOLDERS, and anything m
   assert.equal(loadReported({ '/work/a': { commands: 'compact' } }, '/work/a'), undefined);
   assert.equal(loadReported({}, 'constructor'), undefined);
   assert.deepEqual(Object.keys(storeReported({ '/x': 'junk', '/y': a }, '/z', a)), ['/z', '/y']);
+  // Storing again is needed unless the folder is already newest with the same list.
+  const two = storeReported(storeReported(undefined, '/work/a', a), '/work/b', b);
+  assert.ok(storedNewest(two, '/work/b', b));
+  assert.ok(!storedNewest(two, '/work/b', a), 'newest, but another list');
+  assert.ok(!storedNewest(two, '/work/a', a), 'same list, but not newest');
+  assert.ok(!storedNewest(undefined, '/work/a', a));
   assert.equal(normalizeReported(null), undefined);
   assert.ok(sameReported(a, { ...a }));
   assert.ok(!sameReported(a, b));
