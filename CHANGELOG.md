@@ -4,6 +4,24 @@ All notable changes to SessionsAI (published as Claude Sessions before 0.4.0) ar
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 Numbers in parentheses are the pull requests that made each change. Each version heading links to its GitHub release, which has the release notes and the `.vsix` for installing that version with **Install from VSIX…**.
 
+## [0.4.15](https://github.com/rellik92j/sessionsai/releases/tag/v0.4.15) - 2026-11-29
+
+### Added
+- **Start a new Claude Code session in a chat tab.** **New Session, Chat Here (Claude Code)**, the speech-bubble button at the top of the sidebar next to +, or the command palette, opens a tab for a brand-new session in your workspace folder (you pick one when several are open, or choose a folder when none is). Nothing runs until you send the first message, so closing the tab before then leaves nothing behind. The permission mode and model picked before that message are the ones the session starts with. Once Claude Code has started the session, the tab becomes its transcript, named after your first prompt, and the session shows in the sidebar by itself. (#160)
+- **Pick the model in Chat here.** Next to the permission mode, the chat bar shows the model the chat runs on (hover it for the full name). Pick **Opus**, **Sonnet**, **Haiku** or **Fable** to switch from your next message, without restarting Claude Code; picked while Claude is replying, it applies once that reply is done. Later chats in the tab keep your pick. If Claude Code can't switch, the chat says why and stays on the model it had. (#163)
+- **Notifications from Chat here.** When a reply finishes, or a permission, plan or question card waits for your answer, while the chat's tab isn't the active tab of a focused VS Code window, a notification says so and names the session. **Show** brings the tab back, or reopens the transcript if you closed it. Each reply and card is notified once, and a turn you stopped isn't. Copilot CLI chats notify when a reply finishes too. Turn it off with the new `claudeSessions.chatNotifications` setting. (#161)
+- **Answer Claude's questions in Chat here.** When Claude asks you questions before it goes on (its AskUserQuestion tool, common when planning), they come as a card: each question with its choices, check boxes where more than one may be picked, and **Other** with a box for your own answer. **Send answers** sends them once every question has one; **Skip** lets Claude carry on without. Before, these showed as a permission card that Claude read as no answer at all. (#157)
+- **Deny with a note.** A permission card has **Deny with note…**, and a plan card **Keep planning with note…**. Type in the box that opens and press Enter: Claude gets your note with the denial and can change course in the same turn. Escape or **Cancel** closes the box without answering. (#162)
+- **Always allow, saved for the project.** When Claude Code offers to remember a rule for the project, a permission card also has **Always allow in settings.local.json** and shows the exact rule, such as `Bash(git tag *)`. Claude Code saves it to the project's `.claude/settings.local.json`, so later chats in that folder and Claude Code in the terminal don't ask again. Remove the rule from that file to take it back. If your project doesn't ignore that file, it shows in `git status`. (#154)
+
+### Changed
+- **Plan usage keeps itself current.** While a Claude Code transcript is open and in view, figures more than 15 minutes old are re-read by themselves, so working in a terminal no longer leaves them hours behind. A window whose reset time has passed shows as **reset** with an empty bar, and the top bar reads `5h reset`, instead of an old percentage. (#159)
+- **Running subagents and shells take one line each on the Live notice**, like Claude Code's own agent list: the name, the current step (hover for all of it), how long it has run (hover for when it started) and, for a subagent, its tokens as Claude Code counts them, such as `↓ 27.4k`. Long steps no longer wrap the row. This applies to both **Live in a terminal** and **Still running in this chat**. (#158)
+
+### Fixed
+- **`/clear` no longer leaves the tab behind.** Sent from Chat here, `/clear` moved the chat to a new session while the tab went on showing the old one. Now `/clear`, `/reset` and `/new` stay in the message box, and the tab's note offers **Continue in new session** to start afresh. (#156)
+- **A message you send shows once while Claude replies.** In any Chat here tab, a prompt could show twice until the reply ended. (#160)
+
 ## [0.4.14](https://github.com/rellik92j/sessionsai/releases/tag/v0.4.14) - 2026-11-29
 
 ### Added
