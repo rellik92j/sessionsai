@@ -6,12 +6,14 @@
 //
 // It runs the extension in the end-to-end harness's isolated VS Code (test/e2e/harness.mjs, docs/dev/e2e.md) over
 // sample sessions it writes into the sandbox first (scripts/screenshots/sample-sessions.mjs). Chat here talks to the
-// stand-in claude, never to a model, and the real ~/.claude, ~/.copilot and VS Code chat folders are never read.
-// SCREENSHOTS_KEEP=1 keeps the sandbox and prints where it is.
+// stand-in claude, never to a model, and the real ~/.claude, ~/.copilot and VS Code chat folders are never read. The
+// real claude and copilot CLIs cannot start at all (guardCommands). A shot that fails leaves the whole window in
+// .e2e-out/screenshots/<name>.failed.png. SCREENSHOTS_KEEP=1 keeps the sandbox and prints where it is.
 
-import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import {
+  OUT,
   ROOT,
   centreCard,
   chatHere,
@@ -138,6 +140,24 @@ async function restMouse(page) {
   await sleep(400);
 }
 
+/**
+ * Drags the sash on the side bar's right edge so the side bar is `to(width)` px wide, and returns the width it was.
+ * The sash is the workbench's own; the side bar keeps the width until it is dragged back.
+ */
+async function sideBarWidth(page, to) {
+  const part = await box(page.locator('.part.sidebar'), 'the side bar');
+  const y = part.y + part.height / 2;
+  await page.mouse.move(part.x + part.width, y);
+  await page.mouse.down();
+  await page.mouse.move(part.x + to(part.width), y, { steps: 8 });
+  await page.mouse.up();
+  // Off the sash onto the status bar, still in the workbench, so the sash hears the mouse leave and is not left lit.
+  const status = await box(page.locator('.part.statusbar'), 'the status bar');
+  await page.mouse.move(status.x + status.width / 2, status.y + status.height / 2, { steps: 4 });
+  await sleep(600);
+  return part.width;
+}
+
 const quickInput = (page) => page.locator('.quick-input-widget');
 async function atPicker(page, title) {
   await waitFor(`the picker "${title}"`, async () => {
@@ -173,20 +193,39 @@ const SHOTS = [
       const frame = await open(ctx, ctx.sessions.main, { details: true });
       // The end of the conversation: the last prompt, its tool calls and the pull request.
       await scrollToEnd(frame);
+      // With Session details open, the top bar's figures need more room than the window leaves them. The side bar
+      // gives up what they lack, for this shot only.
+      const lack = () => frame.$eval('.topbar-stats .strip-stats', (el) => el.scrollWidth - el.clientWidth);
+      const more = await lack();
+      if (more > 0) {
+        ctx.sideBarWas = await sideBarWidth(ctx.page, (w) => w - more - 4);
+        if ((await lack()) > 0) throw new Error(`the figures in the top bar still need ${await lack()} px more`);
+      }
       await restMouse(ctx.page);
       return workbenchBox(ctx.page);
+    },
+    async after(ctx) {
+      if (ctx.sideBarWas) await sideBarWidth(ctx.page, () => ctx.sideBarWas);
+      delete ctx.sideBarWas;
     },
   },
   {
     name: 'transcript',
     async take(ctx) {
       const frame = await open(ctx, ctx.sessions.main);
-      // The edit of SettingsPage.tsx, expanded to its diff, with the table and the code block below it.
+      // The edit of SettingsPage.tsx, expanded to its diff, its row just under the top bar, and the table in the reply
+      // below it. The window is not tall enough for the code block after the table as well, so the shot is the editor
+      // down to the end of the table: nothing in it is cut off.
       const row = frame.locator('details.tool', { hasText: 'SettingsPage.tsx' }).first();
       await row.locator('summary').first().click();
-      await scrollTo(frame, await row.elementHandle(), (await topbarHeight(frame)) + 8);
+      await scrollTo(frame, await row.elementHandle(), await topbarHeight(frame));
+      await sleep(300);
       await restMouse(ctx.page);
-      return workbenchBox(ctx.page);
+      const table = await box(frame.locator('.msg table', { hasText: 'What the page does' }), 'the table');
+      const composer = await box(frame.locator('#composer'), 'the message box');
+      if (table.y + table.height > composer.y) throw new Error('the table runs under the message box');
+      const editor = await box(ctx.page.locator('.part.editor'), 'the editor');
+      return around(ctx.page, [{ ...editor, height: table.y + table.height + 10 - editor.y }]);
     },
   },
   {
@@ -320,6 +359,63 @@ const SHOTS = [
   },
 ];
 
+// ---------- the real CLIs never start ----------
+
+const CLIS = ['claude', 'copilot'];
+
+/**
+ * Makes sure no shot can start the real claude or copilot, while the settings still say plain `claude` and `copilot`
+ * (so a shot of a menu that shows the resume command shows what a user would see). Chat here and Check now go to the
+ * stand-in whatever the settings say (SESSIONSAI_E2E_CLAUDE and _COPILOT, set by the harness), but Resume, Continue,
+ * Send in a terminal and New session start the command in the settings in a terminal. So:
+ *
+ * - A guard folder in the sandbox holds a `claude` and a `copilot` that write their name to a log, say they are the
+ *   screenshot script's guard, and exit 1. It is first on VS Code's PATH, which its terminals inherit.
+ * - Every other folder on that PATH that holds a program named claude or copilot is left off it, so even a lookup that
+ *   skipped the guard finds no real one.
+ * - VS Code does not read the user's login shell for its environment (--force-disable-user-env), and its terminals run
+ *   a shell that reads no profile (cmd /d, or sh), so nothing puts the real folders back.
+ *
+ * The run checks the log after every shot, and a shot during which a guard ran fails. Returns the launch switches and
+ * the terminal settings to add, and `ran()`, the names logged since it was last asked.
+ */
+function guardCommands(s) {
+  const dir = path.join(s.dir, 'guard-bin');
+  const log = path.join(s.dir, 'guard.log');
+  mkdirSync(dir, { recursive: true });
+  for (const name of CLIS) {
+    const say = `The screenshot script never starts the real ${name}. A shot tried to: see docs/dev/screenshots.md.`;
+    if (process.platform === 'win32') {
+      // No %*: the arguments (a whole handoff, say) never reach cmd's parser.
+      writeFileSync(path.join(dir, `${name}.cmd`), `@echo off\r\n>>"${log}" echo ${name}\r\necho ${say} 1>&2\r\nexit /b 1\r\n`);
+    } else {
+      writeFileSync(path.join(dir, name), `#!/bin/sh\necho ${name} >> '${log}'\necho '${say}' >&2\nexit 1\n`, { mode: 0o755 });
+    }
+  }
+  const exts = process.platform === 'win32' ? ['', ...(process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';'), '.ps1'] : [''];
+  const holdsCli = (d) => CLIS.some((n) => exts.some((e) => statSync(path.join(d, n + e), { throwIfNoEntry: false })?.isFile()));
+  const dirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  const kept = dirs.filter((d) => !holdsCli(d));
+  // On Windows this sets the existing Path, whatever its case; the harness passes this process's environment on.
+  process.env.PATH = [dir, ...kept].join(path.delimiter);
+  const shell = process.platform === 'win32' ? { path: process.env.ComSpec || 'C:\\Windows\\System32\\cmd.exe', args: ['/d'] } : { path: '/bin/sh', args: [] };
+  const where = { win32: 'windows', darwin: 'osx' }[process.platform] || 'linux';
+  return {
+    left: dirs.length - kept.length,
+    args: ['--force-disable-user-env'],
+    settings: {
+      [`terminal.integrated.profiles.${where}`]: { Screenshots: shell },
+      [`terminal.integrated.defaultProfile.${where}`]: 'Screenshots',
+    },
+    ran() {
+      if (!existsSync(log)) return [];
+      const names = readFileSync(log, 'utf8').split(/\s+/).filter(Boolean);
+      rmSync(log, { force: true });
+      return [...new Set(names)];
+    },
+  };
+}
+
 // ---------- the run ----------
 
 const args = parseArgs(process.argv.slice(2));
@@ -330,9 +426,13 @@ if (unknown.length) {
 }
 const chosen = SHOTS.filter((sh) => !args.only.length || args.only.includes(sh.name));
 mkdirSync(args.dir, { recursive: true });
+// Where a failed shot's picture of the whole window goes: never next to the images, since it can show the sandbox's
+// real temp path (and the user name in it). .e2e-out is gitignored.
+const failedDir = path.join(OUT, 'screenshots');
 
 const now = Date.now();
 const s = makeSandbox([]);
+const guard = guardCommands(s);
 const sessions = writeSampleSessions(s, now);
 // The folder the Chat here session runs in: it has to exist, so it is the sandbox's work folder, the one the window
 // has open (whose group in the sidebar starts open, so its card can be clicked).
@@ -346,10 +446,11 @@ Object.assign(settings, {
   'workbench.layoutControl.enabled': false,
   'window.commandCenter': false,
   'claudeSessions.sources': ['claude', 'copilot-cli', 'vscode-chat'],
-  // The harness points these at its terminal stub in the sandbox, whose path would show in "Copy resume command". No
-  // shot runs either, so they are the defaults again.
+  // The harness points these at its terminal stub in the sandbox, whose path would show beside Copy Resume Command.
+  // Plain names instead, which reach only the guards (guardCommands).
   'claudeSessions.claudeCommand': 'claude',
   'claudeSessions.copilotCommand': 'copilot',
+  ...guard.settings,
 });
 writeFileSync(settingsFile, JSON.stringify(settings, null, 2));
 // What the stand-in claude shows in the Chat here shot: a real model name and a plausible command (stand-in-claude.mjs).
@@ -357,11 +458,12 @@ process.env.SESSIONSAI_E2E_MODEL = 'claude-opus-5-5';
 process.env.SESSIONSAI_E2E_PERMISSION_INPUT = JSON.stringify({ command: 'git tag v2.4.0 && git push origin v2.4.0', description: 'Tag the release and push the tag' });
 console.log(`Sandbox: ${s.dir}`);
 console.log(`Sample sessions: ${sessions.counts.claude} Claude Code, ${sessions.counts.copilot} Copilot CLI, ${sessions.counts.vscodeChat} VS Code Chat`);
+console.log(`Guards for claude and copilot first on PATH; ${guard.left} folder(s) holding either left off it`);
 
 let app;
 let failed = 0;
 try {
-  ({ app } = await launch(s, { args: [`--force-device-scale-factor=${SCALE}`] }));
+  ({ app } = await launch(s, { args: [`--force-device-scale-factor=${SCALE}`, ...guard.args] }));
   const page = await app.firstWindow();
   // The window starts at whatever size VS Code picks. It is set to the one size every shot uses, and set again with the
   // difference taken off while it is out: at a fractional scale the window can come out a pixel or two larger. Within
@@ -385,21 +487,34 @@ try {
   await sleep(1500);
   const ctx = { app, page, s, sessions, now, chatFolder };
   for (const shot of chosen) {
+    const file = path.join(args.dir, `${shot.name}.png`);
+    let taken = false;
     try {
       await resetWorkbench(page);
       const clip = await shot.take(ctx);
       await unscrollWebviews(page);
-      const file = path.join(args.dir, `${shot.name}.png`);
       await page.screenshot({ path: file, clip });
+      taken = true;
       console.log(`ok   ${shot.name}.png  ${Math.round(clip.width * SCALE)}x${Math.round(clip.height * SCALE)}  ${Math.round(statSync(file).size / 1024)} KB`);
     } catch (err) {
       failed++;
-      const file = path.join(args.dir, `${shot.name}.failed.png`);
-      await page.screenshot({ path: file }).catch(() => undefined);
-      console.log(`FAIL ${shot.name}: ${err.message}\n     window at the time: ${file}`);
+      mkdirSync(failedDir, { recursive: true });
+      const whole = path.join(failedDir, `${shot.name}.failed.png`);
+      await page.screenshot({ path: whole }).catch(() => undefined);
+      console.log(`FAIL ${shot.name}: ${err.message}\n     window at the time: ${whole}`);
     } finally {
       await shot.after?.(ctx).catch(() => undefined);
       await page.keyboard.press('Escape').catch(() => undefined);
+    }
+    // A terminal starts a moment after the click that asks for it.
+    await sleep(1000);
+    const ran = guard.ran();
+    if (ran.length) {
+      if (taken) {
+        failed++;
+        rmSync(file, { force: true });
+      }
+      console.log(`FAIL ${shot.name}: it started ${ran.join(' and ')} in a terminal, which only reached the screenshot guard. No shot may start a CLI.`);
     }
   }
 } finally {

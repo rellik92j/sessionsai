@@ -20,7 +20,7 @@ The sidebar shows a card for each session: its title, your latest prompt, when i
 
 ### Read a session as a chat
 
-![A transcript with an edit expanded to its diff, and Claude's reply with a table and a code block](docs/images/transcript.png)
+![A transcript with an edit expanded to its diff, and Claude's reply below it with a table](docs/images/transcript.png)
 
 Click a session to open its transcript: your prompts on the right, Claude's replies on the left, with markdown, tables and code you can copy. Tool calls are compact rows you can expand, file edits show as diffs, and subagents open as runs of their own. The **Session details** panel lists the files changed, commits, pull requests, skills and every prompt. An open transcript keeps up as the session goes on.
 
