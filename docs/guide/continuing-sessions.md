@@ -1,0 +1,95 @@
+# Continuing sessions
+
+![Continue in New Session with Tool or Model: choosing Claude Code, GitHub Copilot CLI or VS Code Chat for the new session](../images/continue.png)
+
+You'll find these actions on each card in the sidebar (hover it, or right-click it) and at the top of each transcript. This page describes how they work for Claude Code sessions; [Copilot CLI and VS Code Chat sessions](copilot-and-vscode-chat.md#resume-and-continue) work much the same way.
+
+## Resume
+
+**Resume** (▶) opens `claude --resume <id>` in a terminal tab beside your editor, in the session's project folder. If the session is already open, its terminal is focused instead. `claudeSessions.terminalLocation` puts the terminal in the bottom panel instead of an editor tab, and `claudeSessions.claudeCommand` sets the command used to launch Claude Code.
+
+### A session that is live somewhere else
+
+If a session is live in another Claude Code process, a second process on it would fork its log. So **Resume**, **Open in Claude Code Chat**, **Chat here** and sending to the CLI first show a warning that names what is still running there. Choose the button that ends in **Anyway** (for example **Resume Anyway**) to go ahead, or Cancel to do nothing.
+
+**Continue in New Session** doesn't ask, because it starts a separate session.
+
+## Continue in New Session
+
+**Continue in New Session** (⮕) starts a fresh session with a handoff of where the old one stopped. Use it when a session has grown too long to keep working in.
+
+The handoff includes:
+
+- your last request and Claude's last reply;
+- the files it edited and read;
+- any open to-dos;
+- the current `git status`;
+- the path to the old transcript.
+
+If you asked the old session to write a handoff (for example "save a handoff.md for this session", or a handoff skill), the new prompt opens with where it was saved, including any copies, and tells Claude to read it first. Claude is asked to summarize and wait for your instruction before changing anything.
+
+### In another tool, or with another model
+
+**Continue in New Session with Tool or Model…** does the same, but first asks where the new session runs:
+
+- the Claude Code CLI;
+- Claude Code Chat (the Claude Code extension's chat tab, offered when that extension is installed);
+- GitHub Copilot CLI;
+- VS Code Chat.
+
+For a CLI it then asks which model and effort level to use, instead of that CLI's settings. The two chats open with the handoff in the input box, so you can pick a model there and press Enter. This also lets you move work between tools, for example from a Copilot chat to Claude Code.
+
+Find it in a card's right-click menu, or click the ⌄ next to **Continue in new session** in a transcript. In a transcript, that menu also has the [copy and reveal entries](#copy-the-resume-command-or-the-log) and, for a Claude Code session whose cache is still warm, [**Keep prompt cache warm…**](usage-and-cost.md#keep-the-prompt-cache-warm).
+
+### Pick an agent
+
+A new Claude Code CLI session (from **Continue in New Session with Tool or Model…** or **Send with a model and effort…**) also asks which agent to start as: none, one from the session folder's `.claude/agents/` or your `~/.claude/agents/`, or any name you type. It is passed as `claude --agent <name>`.
+
+Resuming doesn't ask, because Claude Code ignores `--agent` with `--resume`.
+
+## Start a new session
+
+**New Claude Code Session…** (+ at the top of the sidebar, or the Command Palette) starts a blank session. Pick the folder (a workspace folder, or any folder), then the model, effort and agent, and `claude` opens in a terminal there with those as `--model`, `--effort` and `--agent`. You can also type the name of an agent it doesn't find.
+
+To start one in a SessionsAI tab instead, use **New Session, Chat Here** (see [Chat here](chat-here.md#start-a-new-session-here)).
+
+## Open in Claude Code Chat
+
+**Open in Claude Code Chat** reopens the session in the chat panel of the official Claude Code extension, if you have it installed. In a transcript, the button reads **Open in chat**.
+
+## Copy the resume command or the log
+
+- **Copy Resume Command** copies the line that resumes the session in a terminal of your own, such as `cd "<folder>" && claude --resume <id>` (or the Copilot CLI one).
+- **Copy Log Path** copies the full path of the session's log file.
+- **Reveal Log in File Explorer** shows that file in your system's file manager.
+
+All three are in a card's right-click menu and in the ⌄ next to **Continue in new session** in a transcript. VS Code Chat sessions have no resume command, so they offer only the two log entries.
+
+## Reply from the transcript
+
+![The message box at the bottom of a transcript, with its menu open: send to this session or a new one, in Claude Code, Copilot CLI or VS Code Chat](../images/reply.png)
+
+At the bottom of every transcript there's a message box. Type what you want next and press Enter (Shift+Enter adds a line). The line under the box always says what will happen.
+
+### This session or a new one
+
+- Normally your message goes to **this session**: it resumes in the Claude Code CLI (or Copilot CLI) with your message sent straight away.
+- When resuming isn't a good idea, it starts **a new session with a handoff** instead, and the handoff ends with your message rather than asking Claude to wait.
+
+That happens when the session's prompt cache has expired and its context holds 100k tokens or more, because resuming then pays to cache the whole conversation again while a handoff starts small, or when its context is 80% full or more. While the cache is still warm, or the conversation is smaller, resuming is the cheaper way on, so that's the default.
+
+VS Code Chat can't take a message into an existing chat, so a VS Code Chat session always gets a handoff.
+
+For a Claude Code or Copilot CLI session, the box starts on **Chat here**, which keeps the conversation in the tab. See [Chat here](chat-here.md).
+
+### The Send menu
+
+The ⌃ next to **Send** changes both: this session or a new one, and which tool (Chat here, the Claude Code CLI, the Claude Code chat, GitHub Copilot CLI or VS Code Chat). **Send with a model and effort…** asks for those first, for the CLIs. The tool you pick is remembered for that kind of session.
+
+### What happens when you send
+
+The CLIs and VS Code Chat send your message at once. The Claude Code chat can only put it in its input box, so press Enter there.
+
+Once it's sent, the transcript tab closes, as it does after **Resume** (see `claudeSessions.closeTranscriptOnResume`). If the session is already running in one of SessionsAI's terminals, that terminal comes forward and your message is copied to the clipboard to paste there.
+
+An unsent message stays in the box when you reload the transcript.

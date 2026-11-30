@@ -1,0 +1,47 @@
+# GitHub Copilot CLI and VS Code Chat sessions
+
+The sidebar also lists your [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli) sessions and your VS Code Chat (GitHub Copilot Chat) conversations, next to your Claude Code sessions. Each card has a badge naming its tool. You can [search](sidebar-and-search.md#search) all of them and read any of them as a [transcript](transcripts.md).
+
+![Session cards with cost, context and prompt cache badges, under the source chips](../images/cards.png)
+
+## Source chips
+
+The source chips under the search box are **All**, then one chip per tool with its session count.
+
+- Click a chip to show only that tool's sessions, then click others to add them.
+- Click a chosen chip to remove it. Removing the last one goes back to **All**.
+
+The chips appear once more than one tool has sessions. They change the current window only. The `claudeSessions.sources` setting chooses what a new window starts with.
+
+In the search box, `source:copilot` or `-source:chat` does the same for one search (`claude`, `copilot`, `chat`).
+
+## Resume and continue
+
+- **Resume** runs `copilot --resume <id>` for a Copilot CLI session.
+- For a VS Code chat, the button reads **Open in Chat**. It opens the conversation in this window if the chat belongs to this window's folder. If it doesn't, you can open that folder in a new window, because VS Code shows a chat only in the window of its own folder.
+- **Continue in New Session** works for these sessions too. A Copilot CLI session continues in a new Copilot CLI session. A VS Code chat continues in a new chat in agent mode, with the handoff in the input box so you can pick a model and press Enter.
+- **Continue in New Session with Tool or Model…** can move the work to another tool, for example from a Copilot chat to Claude Code. See [Continuing sessions](continuing-sessions.md#in-another-tool-or-with-another-model).
+- VS Code Chat sessions have no resume command, so they offer only **Copy Log Path** and **Reveal Log in File Explorer**, not **Copy Resume Command**.
+- VS Code Chat can't take a message into an existing chat, so a message typed in a VS Code chat's transcript always [starts a new session with a handoff](continuing-sessions.md#this-session-or-a-new-one).
+
+To chat with a Copilot CLI session in its transcript tab, see [Chat with a Copilot CLI session](chat-here.md#chat-with-a-copilot-cli-session).
+
+## What's for Claude Code only
+
+- **Open in Claude Code Chat**.
+- The usage and cost figures. Copilot logs record no token usage, so the [Overview](usage-and-cost.md#the-overview) labels its cost **Claude only** when other tools are shown. The Overview has its own source chips.
+- Keep warm, renaming and the search filters `file:`, `skill:` and `has:`.
+- Images in transcripts.
+
+## Where the sessions come from
+
+Sessions are read from `~/.copilot/session-state` (or `$COPILOT_HOME`), and from the `workspaceStorage` folders of VS Code and VS Code Insiders. To read them from somewhere else, set `claudeSessions.copilotDir` or `claudeSessions.vscodeUserDir`.
+
+Chats from remote, WSL or SSH windows, and from other editors built on VS Code, are not included.
+
+## What you need
+
+Their sessions are listed whenever their logs are on your machine. To resume or continue them you need:
+
+- **[GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli)**, so that `copilot` runs in a terminal, for Copilot CLI sessions. `claudeSessions.copilotCommand` sets the command used to launch it.
+- The **GitHub Copilot Chat** extension, for opening VS Code chats and continuing work in a new chat.

@@ -1,0 +1,106 @@
+# Usage and cost
+
+SessionsAI shows what each Claude Code session used and cost, keeps a session's prompt cache warm while you're away, and sums up all your sessions on the Overview.
+
+The usage and cost figures are for Claude Code sessions only. Copilot logs record no token usage.
+
+## What a session used and cost
+
+![Usage stats above a transcript: context, prompt cache, cost and tokens, with the cost breakdown expanded](../images/stats.png)
+
+The top of each transcript shows the numbers Claude Code's status line shows while a session runs, so you can check them for any session, long after it ended:
+
+| Stat | What it tells you |
+| --- | --- |
+| **Context** | How full the context window was at the last request. Once it's filling up, continuing in a new session gives Claude room again. |
+| **Prompt cache** | Whether the conversation is still cached, with a countdown, how long ago the last request was, and whether it's a 1-hour or 5-minute cache. Resuming while it's warm reads the context at a fraction of the price. After it expires, the whole context is written to the cache again. |
+| **Cost at API prices** | What the session's tokens cost at Claude API prices, subagents included. Expand **Cost breakdown** to see each token type. On a Pro or Max plan you aren't billed per token, so this shows what the session would cost through the API. |
+| **Tokens** | Tokens in and out, and how much of the input was read from the cache. |
+
+Each prompt also shows what Claude's reply to it cost and how long it took. See [Transcripts](transcripts.md#reading-a-session).
+
+### Plan usage
+
+Under the stats, **Plan usage** shows how much of your plan's limits you've used, like the 5-hour limit in Claude Code's status line: the 5-hour window and the weekly one, each with a bar and when it resets. The bar is green under 50%, yellow under 80% and red from 80%.
+
+The figures belong to your account, not to one session, so every Claude Code transcript shows the same ones. They come from Claude Code while you chat in a transcript ([Chat here](chat-here.md)) and update after each reply. Without a chat running, the transcript shows the last figures read, with how long ago that was, and a window whose reset time has passed shows as **reset** (`5h reset` in the top bar) instead of its old figure.
+
+While a Claude Code transcript is open and in view, the figures refresh by themselves once they are more than 15 minutes old, so working in a terminal doesn't leave them hours behind. Click **Check now** on the Plan usage line to read them fresh at any time: it asks Claude Code for them in a second or so, without starting a chat or touching a session.
+
+### The compact bar
+
+When you scroll down into the conversation, a one-line version of the stats stays in the bar at the top, with the 5-hour figure and the switch for showing tool calls. Click it to go back to the top.
+
+### Keep the header in view
+
+To keep the full header in view instead, click the pin button in the top bar, next to the Session details button. The title, chips, stats tiles and Plan usage then stay under the top bar while the conversation scrolls beneath them, and a prompt you jump to from Session details lands just below them. Click the pin again to let the header scroll away. Pinning applies to every transcript tab and is remembered for next time (`claudeSessions.pinTranscriptHeader`).
+
+## Usage on the sidebar cards
+
+![Session cards with cost, context and prompt cache badges, under the source chips](../images/cards.png)
+
+Cards keep it short. Each one shows the cost, plus two badges that only appear when they're worth acting on:
+
+- **Context**, once the window is more than half full. It turns yellow from 80%.
+- **Prompt cache countdown**, while the cache is still warm. It turns orange and says "kept warm" while the cache is [kept warm](#keep-the-prompt-cache-warm).
+
+## How the numbers are worked out
+
+The numbers are worked out on your machine from the token counts in the session logs, using Claude API list prices. They leave out the few small background requests Claude Code doesn't log, such as naming the session.
+
+## Keep the prompt cache warm
+
+If you'll come back to a Claude Code session later, you can keep its prompt cache from expiring in the meantime, so resuming reads the conversation from the cache instead of paying to write all of it again.
+
+### Start it
+
+Click the **Prompt cache** tile, or the cache countdown in the bar at the top, while the cache is still warm, and pick **Keep warm for 30 min**, **1 hour**, **4 hours** or **until I stop**. Each choice shows about how many refreshes it takes and what they cost, next to what a cold resume would cost. You can also find **Keep prompt cache warm…** at the end of the ⌄ menu next to **Continue in new session**.
+
+The menu opens with your usual duration already selected, so pressing Enter starts it. That's 1 hour unless you change `claudeSessions.keepWarm.defaultDuration`.
+
+You don't need the transcript open for it:
+
+- **In the sidebar**, right-click a Claude Code session and choose **Keep Prompt Cache Warm…**. While it's kept warm, its cache badge turns orange and reads "kept warm", and the right-click menu has **Stop Keeping Warm**.
+- **From the Command Palette**, **SessionsAI: Keep Session's Prompt Cache Warm…** lists your Claude Code sessions whose cache is still warm, most recent first.
+
+### How it works
+
+Just before the cache would expire, SessionsAI sends the session one short message in the background, which reads the cached conversation and so restarts the cache's timer. On a 1-hour cache that's one refresh every 50 minutes, each costing a small fraction of a cold resume. It adds nothing to the session's log or the transcript.
+
+A refresh is skipped while the session is busy somewhere else (a reply in its transcript, or a terminal), since that work keeps the cache warm by itself.
+
+While a session is kept warm, the tile says until when and how much this run has spent, and the countdown starts again from each refresh. After your next turn in a kept-warm session, the tile says whether that turn read its context from the cache.
+
+### See and stop it
+
+While anything is kept warm, an item in the status bar shows how many sessions are kept warm and what their refreshes have cost so far, for example "2 kept warm, $0.06". Click it to see each session with its end time and spend, then pick one to stop it, or **Stop all**. **SessionsAI: Stop Keeping Sessions Warm** in the Command Palette opens the same list.
+
+Click **Stop** on the tile, or pick **Stop keeping warm** from the same menu, to stop one session. It also stops by itself:
+
+- when the time you picked is up;
+- when the next refresh would go past the spend cap (`claudeSessions.keepWarm.spendCapUsd`, $1.00 by default);
+- when the cache expired anyway (for example while the computer was asleep);
+- when you close the VS Code window.
+
+The tile says why it stopped. The spend cap counts each run on its own: starting again, or picking a new duration, starts again from $0. Each VS Code window counts its own refreshes.
+
+### Limits
+
+It's offered only for Claude Code sessions whose cache is still warm: a refresh can't bring back a cache that has already expired. If two VS Code windows keep the same session warm, only one of them refreshes it each time.
+
+## The Overview
+
+![The overview: totals, cost per day split by model, projects, models and recent sessions](../images/overview-page.png)
+
+Click the dashboard button at the top of the sidebar, or run **SessionsAI: Open Overview**, to open a summary in an editor tab. For the current week (from Monday) or month, the last 7, 30 or 90 days, or all time, it shows:
+
+- **Totals:** cost at API prices, sessions, prompts, projects and active days.
+- **Cost per day:** each bar is split by model or by project, whichever you pick under **Color by** (or **Total** for plain bars), with a legend below. Hover a bar for that day's breakdown. A model or project keeps its color when you change the range.
+- **Projects and Models:** each one's sessions, prompts, cost and share.
+- **Sessions:** the most recently active, or switch to the most expensive. Click one to read its transcript.
+
+The overview starts with the projects in your current workspace. Use the **Projects** menu to switch to **All projects** or tick the ones you want, or click a project's name in the table to show just that one. The page remembers your range, projects and color choice.
+
+Cost is counted on the day each request was made, so a session that ran over several days is split across them.
+
+When sessions from other tools are shown, the overview labels its cost **Claude only**, because Copilot logs record no token usage. The overview has its own [source chips](copilot-and-vscode-chat.md#source-chips).

@@ -1,0 +1,107 @@
+# Contributing to SessionsAI
+
+This page is for working on SessionsAI itself. To use it, see the [README](README.md) and the [user guide](docs/guide/README.md).
+
+## Build and test
+
+```sh
+npm install
+npm test          # compile, bundle and run unit tests (plus a smoke test against your real ~/.claude/projects)
+npm run test:e2e  # drive the chat in a real VS Code window (local only; see docs/dev/e2e.md)
+npm run package   # build releases/sessionsai-<version>.vsix
+```
+
+Press F5 with this folder open to run the extension in a development host.
+
+## How the code is laid out
+
+Everything the extension runs is bundled into `dist/extension.js` by esbuild. The webviews' scripts and styles are in `media/`.
+
+| Path | What it does |
+| --- | --- |
+| `src/extension.ts` | Activation, commands, file watching, resuming and continuing sessions |
+| `src/sessionStore.ts` | Find and load the session logs of every tool (cached by file size and time), and write a rename |
+| `src/sessionParser.ts`, `src/copilotCliParser.ts`, `src/vscodeChatParser.ts` | Parse Claude Code, GitHub Copilot CLI and VS Code Chat logs |
+| `src/sources.ts`, `src/transcripts.ts` | What differs between the tools, and picking the right parser for a transcript |
+| `src/tools.ts` | What a tool call does, by tool name across the three tools (changes or reads files, runs commands, commits), for the search filters and Session details |
+| `src/loggedImages.ts` | Reads a prompt's images back out of the session log for the transcript's thumbnails |
+| `src/liveSessions.ts` | Which sessions are open in a Claude Code process right now, and the subagents and shells still running in them, for the **Live** tags and the notice above the message box |
+| `src/usage.ts` | Tokens, API-priced cost (also by day and model), context fill and prompt-cache state |
+| `src/prices.json`, `scripts/sync-prices.mjs` | Claude API prices per model; the script refreshes them from LiteLLM's price map, and a weekly workflow opens a pull request when they change |
+| `src/model.ts`, `src/query.ts` | Loaded sessions, grouping and filters, and the search syntax |
+| `src/format.ts` | Small shared helpers: relative times, date groups, paths, tokens and dollar amounts, HTML escaping |
+| `src/sidebarView.ts`, `media/sidebar.*` | The sidebar webview |
+| `src/transcriptPanel.ts`, `src/markdown.ts`, `media/transcript.*` | Transcript tabs |
+| `src/transcriptUpdate.ts` | Which blocks of an open transcript changed when its log grew, so the tab updates in place |
+| `src/claudeChat.ts`, `src/chatView.ts` | Chat here: the long-lived `claude -p --resume` process and its permission requests, and what the tab shows below the transcript (the streaming reply, permission cards, waiting messages, hook notices, and the to-do panel above the chat bar) |
+| `src/chatNotify.ts` | Chat here notifications: which finished replies and waiting cards are new since the tab was last looked at |
+| `src/slashCommands.ts` | The `/` menu in Chat here: Claude Code's slash commands and skills with their descriptions, and the commands Chat here handles itself |
+| `src/copilotChat.ts` | Chat here for Copilot CLI sessions: one `copilot --resume=<id> --output-format json` process per message, its JSON output, and the tool allowances each mode grants |
+| `src/copilotProcess.ts` | Starting and stopping one Copilot CLI turn's process tree, so **Stop** also ends the commands Copilot started |
+| `src/launchFolder.ts` | The folder a CLI is started in (on Windows, with the drive letter in upper case, as Claude Code keys its project settings) |
+| `src/insights.ts` | What a session did, for the transcript's Session details panel |
+| `src/subagentProgress.ts` | A subagent's tokens, tool calls and current step, read incrementally from its own log for the Session details rows and the live notice |
+| `src/usageLimits.ts` | The plan's 5-hour and weekly usage limits, from Claude Code's `rate_limit_event` and `get_usage` reply |
+| `src/usageCheck.ts` | **Check now** on the Plan usage line: one short `claude -p` process with no session that asks for the usage limits |
+| `src/overview.ts`, `src/overviewPanel.ts`, `media/overview.*` | The overview tab: `overview.ts` builds the numbers, the panel picks the projects |
+| `src/handoff.ts` | The prompt that starts Continue in New Session |
+| `src/agents.ts` | The Claude Code agents a new session can start as, and the `claude` arguments that launch it |
+| `src/keepWarm.ts`, `src/keepWarmView.ts` | Keep prompt cache warm: the refresh schedule, spend cap and cross-window claims, and what the transcript's cache tile, the menu and the status bar show |
+
+## Tests
+
+`npm test` compiles to `out/`, bundles `dist/extension.js` and runs `test/*.test.js` with Node's test runner.
+
+- Only `extension`, `model`, `sidebarView`, `transcriptPanel` and `overviewPanel` import VS Code. Every other file in `src/` is unit tested from `out/` with plain Node, directly or through the files that use it.
+- `test/activation.test.js` loads the bundled extension against a fake VS Code API and drives the webviews' messages. A new runtime dependency has to survive bundling, so this test must stay green.
+- `test/realData.test.js` is a smoke test against your real `~/.claude/projects`. It skips itself when that folder does not exist, as in CI.
+- `test/checkPackage.test.js` and `test/syncPrices.test.js` cover the scripts of the same names.
+
+### Parser fixtures
+
+Claude Code, Copilot CLI and VS Code Chat change their log formats without notice. The fixtures in `test/fixtures/` hold the record shapes the parsers handle, one folder per format: `claude-code`, `claude-stream`, `claude-live`, `claude-subagents`, `claude-agents`, `copilot-cli`, `copilot-stream` and `vscode-chat`.
+
+A parser change needs a fixture for the shape it handles: real record shapes, but synthetic text, with no real paths, ids or log lines. It must still parse the shapes the existing fixtures cover. An unknown field or record type is skipped, never a crash, so one bad line can't hide a whole session.
+
+## End-to-end tests
+
+`npm run test:e2e` goes one step further: it starts a real VS Code with the extension, opens transcripts, chats with a stand-in `claude` (and a stand-in `copilot`), so it never calls a model, and clicks through the sidebar, transcripts, Chat here, resuming, the Overview and the other tools.
+
+- It is local and opt-in: a window opens while it runs, and the first run downloads VS Code. It is not part of `npm test`, and it does not run in CI.
+- The scenarios are grouped into areas, one module each in `test/e2e/scenarios/`: `chat`, `transcript`, `sidebar`, `resume`, `overview` and `other-tools`.
+- Run one area with `npm run test:e2e -- --area chat`, or single scenarios with `--only <name>`. A change with a UI runs the scenarios it adds or touches; the full suite is run before each release.
+
+See [`docs/dev/e2e.md`](docs/dev/e2e.md) for how it stays isolated, the stand-ins, and how to write a scenario.
+
+## Developer docs and scripts
+
+`docs/dev/` holds the findings behind the features and how releases are published:
+
+- [`claude-stream-json.md`](docs/dev/claude-stream-json.md): how Claude Code's stream-json mode behaves for a resumed chat, which Chat here is built on.
+- [`copilot-chat.md`](docs/dev/copilot-chat.md): Copilot CLI's JSON output, stdin prompts and tool allowances.
+- [`keep-alive.md`](docs/dev/keep-alive.md): keeping a session's prompt cache warm.
+- [`e2e.md`](docs/dev/e2e.md): the end-to-end tests.
+- [`release.md`](docs/dev/release.md): publishing a release to the Marketplace.
+
+`scripts/` holds developer scripts, not part of the extension: they are not bundled or packaged.
+
+- `check-package.mjs` checks what the `.vsix` would contain (see below).
+- `sync-prices.mjs` refreshes `src/prices.json`.
+- `trial-claude-stream.mjs` and `trial-keep-warm.mjs` are the trial drivers behind `claude-stream-json.md` and `keep-alive.md`. They call the real `claude` CLI.
+- `prepare-keep-warm-check.mjs`, `keep-session-warm.mjs` and `show-session-cache.mjs` are for the manual cache checks in `keep-alive.md`. `keep-session-warm.mjs` calls the real `claude` CLI.
+
+## CI and package checks
+
+Every pull request to `main`, and every push to it, runs `.github/workflows/test.yml` (the `test` check):
+
+- On Windows: `npm ci`, `npm test`, then the file list `vsce` would package (`node scripts/check-package.mjs --list`), then a throwaway `.vsix` to validate the manifest.
+- On Ubuntu and macOS: only `test/copilotProcess.test.js`, because stopping a Copilot CLI turn kills its process group there, which Windows can't exercise.
+
+Two more workflows run outside pull requests:
+
+- `sync-prices.yml` runs weekly, refreshes `src/prices.json` and opens a pull request when prices changed.
+- `publish-marketplace.yml` publishes a GitHub release's `.vsix` to the Marketplace once a maintainer approves the run. See [`docs/dev/release.md`](docs/dev/release.md).
+
+The file-list check is `scripts/check-package.mjs`, and it also runs on every local `vsce package` or `npm run package` (through `vscode:prepublish`). Packaging stops if a required file is missing (`README.md`, the bundle, the codicon font and stylesheet, or any file in `media/` that git tracks), or if sources, tests, scripts, docs, source maps, `.claude/`, `.tmp/` or any other gitignored local-only file would ship. CI's clean checkout never has those local-only folders, so there it only catches a `.vscodeignore` rule going missing. Files actually sitting in them are caught only by the local run, on the machine where releases are packaged.
+
+If you change `package.json` or `.vscodeignore`, run `npx vsce ls` and check that nothing from `src/`, `test/`, `docs/`, `.claude/` or source maps would ship.
