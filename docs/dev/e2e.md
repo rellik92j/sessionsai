@@ -85,6 +85,12 @@ Windows is where it has been run. The harness has a POSIX terminal stub too, but
   wrote to settings.json: once started, and on every change, it appends a `settings` line whose `values` are the
   `claudeSessions.*` user settings as VS Code sees them (by name under the section, unset ones left out). The chat
   area's `setSetting` waits for the line with the new value, never for a fixed time.
+- **Reveal Log** (Reveal Log in File Explorer, from a card's menu or the transcript's ⌄) never opens the system's file
+  manager in a test: when the environment variable `SESSIONSAI_E2E_REVEAL` names a file, the extension appends a
+  `reveal-log` line (with `file`) there instead (`revealInOS` in `src/extension.ts`). The harness points it at the
+  events file.
+- **The clipboard** is the real one. `copied(ctx, copy)` in `harness.mjs` empties it, runs the step that copies, and
+  reads it back in VS Code's main process (`ctx.app`, Playwright's Electron app).
 - `claudeSessions.closeTranscriptOnResume` is off, so the transcript tab stays open after its Resume or Open in chat
   button, and a scenario can check what is left in it.
 - `window.dialogStyle`, `window.titleBarStyle` and `window.menuStyle` are `custom`, so the modals and the sidebar's
@@ -363,6 +369,8 @@ Area `transcript`, `test/e2e/scenarios/transcript.mjs`, reading a session as a c
 | `transcript-zoom-tabs-and-persistence` | With two transcript tabs open (the area's `zoomOther` session in the second), Zoom In Transcript from the command palette zooms both, twice, and saves 125 in the setting; a transcript opened again after every tab closed, and its page after Reload, start at 125%. Zoom Out and Reset Transcript Zoom step back down and clear the setting; the setting set to 150 by hand in settings.json reaches the open tab, and removing it goes back to 100%. All three zoom scenarios put the level back to 100% when they end. A window reload or restart is not run; the saved setting is what a restart reads. |
 | `transcript-keep-warm-tile` | A session whose 1-hour cache was written two minutes ago: the Prompt cache tile is a button; clicking it opens Keep Prompt Cache Warm with the four durations, each with its estimate ("no refresh needed in that time", "about 1 refresh, $…", "… a refresh, every 50 min, up to the $1.00 cap"). Keep warm for 1 hour: the tile reads "Kept warm until …" over "…m left · $0.00 of $1.00 this run", has Stop, and the top-bar timer says "kept warm". Stop: the countdown is back, the tile says "Stopped keeping the cache warm.", and no menu opened. No claude process starts: the first refresh would be 48 minutes away. |
 | `transcript-keep-warm-timer-and-chevron` | The same on a tall page, scrolled down: the top bar's cache timer opens the same menu and does not scroll to the top; Escape starts nothing. The top bar's ⌄ ends with Keep prompt cache warm…, which opens the menu; Keep warm until I stop makes the tile read "Kept warm until you stop". From the timer again, Stop keeping warm comes first and stops it. No claude process starts. |
+| `transcript-quote-in-reply` | With nothing selected there is no Quote in reply button, nor for text selected in the message box. "About this:" typed, then both lines of a reply dragged over with the mouse: the button shows inside the window, and clicking it puts the passage in the box after the typed text as quote lines (`> Quotable first line.`, `>`, `> Quotable second line.`) and an empty line, with the box keeping the keyboard and the cursor at the end. The selection and the button go, and nothing is sent: no claude process and no terminal start. |
+| `transcript-copy-and-reveal-from-chevron` | The top bar's ⌄ lists Copy resume command (described with the command), Copy log path and Reveal log in file explorer after the tools, last on a cold cache. Picked in turn: the clipboard holds `cd "<folder>" && <claudeCommand> --resume <id>`, then the log's path, and Reveal records a `reveal-log` for the log. Nothing is continued or started. |
 | `transcript-zoom-stats-in-top-bar` | The compact stats move into the top bar (`hero-hidden`) just as the hero goes under it: with the hero's bottom 10 px below the bar's they stay out, 10 px above they move in, and back. Checked at 100%, at 150% after Ctrl+wheel (the bar is more than 12 px taller there, so a point measured at the 100% height fails), and at 100% again, all without the page being rebuilt. The old IntersectionObserver failed even the first check: in a webview its `rootMargin` is ignored, so the stats moved only once the hero had left the window. |
 
 Area `sidebar`, `test/e2e/scenarios/sidebar.mjs`. Its sessions are synthetic and seeded: four Claude Code sessions in two
@@ -387,6 +395,7 @@ not count it.
 | `sidebar-double-click-keeps-tab` | A double-click gives the session a tab of its own; the next clicks use one preview tab beside it. |
 | `sidebar-keep-open-button` | Keep open in the transcript does the same. |
 | `sidebar-keep-warm-right-click` | The scenario's session wrote a 1-hour cache two minutes ago. Its right-click menu has Keep Prompt Cache Warm… and no Stop Keeping Warm, and a three-day-old session's menu has neither. Keep Prompt Cache Warm… opens the transcript's menu with Keep warm for 1 hour selected and marked "· default", and Enter starts it. The card's cache tag then reads "kept warm · …m", the status bar shows "1 kept warm, $0.00", and the menu has Stop Keeping Warm. Stop Keeping Warm puts the countdown back, removes the status bar item and takes Stop out of the menu. No claude process starts. |
+| `sidebar-copy-and-reveal-log` | A card's right-click menu has Copy Session ID, Copy Resume Command, Copy Log Path and Reveal Log in File Explorer, in that order. Copy Resume Command puts `cd "<folder>" && <claudeCommand> --resume <id>` on the clipboard, Copy Log Path the log's path, and Reveal Log records one `reveal-log` for the log. Nothing is started for the session. |
 | `sidebar-keep-warm-palette-and-status-bar` | Keep Session's Prompt Cache Warm… from the palette lists the warm Claude Code sessions (the scenario's and the seeded warm one, each with "cache …m left") but not a cold or a Copilot CLI one. It keeps both warm (30 min, until I stop), and the status bar reads "2 kept warm, $0.00". Clicking the status bar lists both, with "until … · $0.00 of $1.00 this run" and "until you stop · …", and Stop all ("2 kept warm, $0.00"). Picking one stops it. Stop Keeping Sessions Warm from the palette opens the same list, and Stop all ends the rest and removes the item. No claude process starts. |
 
 Area `resume`, `test/e2e/scenarios/resume.mjs`: resuming, continuing and starting sessions, on the harness's plain
@@ -455,6 +464,8 @@ opens every group) and put the chips and the search box back, so they hold which
 | `other-tools-copilot-resume` | Resume Session from the menu runs `<copilotCommand> --resume <id>` in the terminal, once, and starts nothing new. |
 | `other-tools-copilot-continue` | Continue in New Session runs the Copilot command with no `--resume`, a `--name` after the session, access to the handoff folder and a prompt pointing at a handoff file that carries the session's prompts. |
 | `other-tools-vscode-chat-open` | Open in Chat (hover button, and the transcript's button) says the chat belongs to another folder, offering Open Folder in New Window and Read Transcript, which opens the conversation; no terminal starts. |
+| `other-tools-copy-and-reveal-log` | The VS Code Chat card's menu has Copy Log Path and Reveal Log in File Explorer but no Copy Resume Command. The Copilot CLI card's Copy Resume Command copies a `cd "<folder>" && … --resume <id>` line, Copy Log Path its `events.jsonl`, and Reveal Log records it; its transcript's ⌄ does the same three. Nothing is started. |
+| `other-tools-quote-in-reply-offered` | A Copilot CLI reply selected offers Quote in reply, which puts `> <the reply>` and an empty line in the box. A VS Code Chat transcript, which has no Chat here, has no Quote in reply button at all. |
 | `other-tools-chat-here-offered` | A Copilot CLI session's message-box menu starts with Chat here, chosen, then its tools; a VS Code Chat session's has no Chat here, cannot send to the same session, and has no chat bar. |
 
 Not covered: what Continue in a new chat does in VS Code Chat itself (chat is off in the test window), and Open Folder in
@@ -468,7 +479,7 @@ Add an entry to `scenarios` in the area's module under `test/e2e/scenarios/` (or
 {
   name: 'my-scenario',              // what `--only my-scenario` and `npm run test:e2e -- my` match
   prompt: 'E2E my scenario',        // the session's first prompt, which is its title in the sidebar and the tab
-  async run(ctx) {                  // ctx: { page, s (the sandbox), id (session id), title }
+  async run(ctx) {                  // ctx: { page, app (Playwright's Electron app), s (the sandbox), id (session id), title }
     const frame = await openTranscript(ctx);
     await chatHere(frame);
     await send(frame, 'Tell me twelve lines.');

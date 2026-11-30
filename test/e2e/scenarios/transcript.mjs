@@ -9,7 +9,7 @@
 
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { assert, events, frameWith, logPath, openCommandPalette, openTranscript, resetWorkbench, scrolledWebviews, sidebar, transcript, waitFor } from '../harness.mjs';
+import { assert, copied, events, frameWith, logPath, openCommandPalette, openTranscript, resetWorkbench, scrolledWebviews, sidebar, transcript, waitFor } from '../harness.mjs';
 
 // ---------- building logs ----------
 
@@ -300,6 +300,7 @@ const ZOOM_TABS_PROMPT = 'E2E transcript zoom in every tab';
 const ZOOM_OTHER_PROMPT = 'E2E transcript zoom, the other tab';
 const ZOOM_STATS_PROMPT = 'E2E transcript zoom and the top bar stats';
 const PIN_PROMPT = 'E2E transcript pinned header';
+const QUOTE_PROMPT = 'E2E transcript quote in reply';
 
 /** Twelve questions and answers, each answer a few paragraphs, so there is a message at the top to keep there. */
 function zoomLog(prompt) {
@@ -1147,6 +1148,96 @@ export default {
         assert((await pickerRows(ctx))[0]?.label === 'Stop keeping warm', `the menu while kept warm: ${JSON.stringify(await pickerRows(ctx))}`);
         await pick(ctx, KEEP_WARM_TITLE, 'Stop keeping warm');
         await waitFor('the timer to stop saying kept warm', async () => /^cache \d+m left$/.test((await cacheView(ctx)).timer));
+        assertNoPing(ctx);
+      },
+    },
+    {
+      name: 'transcript-quote-in-reply',
+      prompt: QUOTE_PROMPT,
+      log: (info) => logOf(info, (log) => {
+        log.user(0, QUOTE_PROMPT);
+        log.text(5, 'Quotable first line.\n\nQuotable second line.');
+      }),
+      async run(ctx) {
+        await openTranscript(ctx);
+        const frame = await page(ctx);
+        const button = async () => (await page(ctx)).evaluate(() => {
+          const b = document.getElementById('quote-reply');
+          const r = b?.getBoundingClientRect();
+          return b && { shown: !b.hidden, top: r.top, bottom: r.bottom, height: window.innerHeight };
+        });
+        assert((await button())?.shown === false, `Quote in reply shows with nothing selected: ${JSON.stringify(await button())}`);
+        // Something typed already, with the cursor after it: the quote goes in there, on lines of its own.
+        await frame.fill('#composer-input', 'About this:');
+        // Text selected in the message box offers nothing.
+        await frame.evaluate(() => document.getElementById('composer-input').select());
+        await new Promise((r) => setTimeout(r, 300));
+        assert(!(await button()).shown, 'Quote in reply shows for text selected in the message box');
+        await frame.evaluate(() => {
+          const input = document.getElementById('composer-input');
+          input.setSelectionRange(input.value.length, input.value.length);
+        });
+        // A reply selected with the mouse, from the start of its first line to the end of its second: the button shows,
+        // inside the window.
+        const lines = (await page(ctx)).locator('.conversation .msg.assistant .md', { hasText: 'Quotable first line.' }).first().locator('p');
+        const first = await lines.nth(0).boundingBox();
+        const second = await lines.nth(1).boundingBox();
+        await ctx.page.mouse.move(first.x + 1, first.y + first.height / 2);
+        await ctx.page.mouse.down();
+        await ctx.page.mouse.move(second.x + second.width - 2, second.y + second.height / 2, { steps: 8 });
+        await ctx.page.mouse.up();
+        await waitFor('Quote in reply to show', async () => (await button()).shown, 5_000);
+        const b = await button();
+        assert(b.top >= 0 && b.bottom <= b.height, `the button is outside the window: ${JSON.stringify(b)}`);
+        await frame.click('#quote-reply');
+        await waitFor('the quote to reach the box', async () => /Quotable second line/.test(await (await page(ctx)).inputValue('#composer-input')), 5_000);
+        const value = await (await page(ctx)).inputValue('#composer-input');
+        assert(/^About this:\n\n> Quotable first line\.\n(>\n)*> Quotable second line\.\n\n$/.test(value), `the box holds ${JSON.stringify(value)}`);
+        const after = await (await page(ctx)).evaluate(() => {
+          const input = document.getElementById('composer-input');
+          return { focused: document.activeElement === input, caret: input.selectionStart, length: input.value.length, selected: !window.getSelection().isCollapsed, shown: !document.getElementById('quote-reply').hidden };
+        });
+        assert(after.focused && after.caret === after.length, `the cursor is not after the quote in the box: ${JSON.stringify(after)}`);
+        assert(!after.selected && !after.shown, `the selection or the button is left: ${JSON.stringify(after)}`);
+        // Nothing was sent.
+        await new Promise((r) => setTimeout(r, 500));
+        assertNoPing(ctx);
+        assert(!events(ctx.s, ctx.id).some((e) => e.event === 'terminal-resume'), 'a terminal started');
+        await (await page(ctx)).fill('#composer-input', '');
+      },
+    },
+    {
+      name: 'transcript-copy-and-reveal-from-chevron',
+      prompt: 'E2E transcript copy and reveal from the chevron',
+      async run(ctx) {
+        await openTranscript(ctx);
+        const TOOL = 'Continue in New Session: tool';
+        const chevron = async () => {
+          await (await page(ctx)).click('.topbar [data-cmd="continueInNewSessionWithModel"]');
+          await atPicker(ctx, TOOL);
+        };
+        // After the tools: copy the resume command, copy the log's path, reveal the log (no keep-warm: the cache is cold).
+        await chevron();
+        const rows = await pickerRows(ctx);
+        const labels = rows.map((r) => r.label);
+        const at = labels.indexOf('Copy resume command');
+        assert(at > 0 && JSON.stringify(labels.slice(at)) === JSON.stringify(['Copy resume command', 'Copy log path', 'Reveal log in file explorer']), `the ⌄ menu: ${JSON.stringify(rows)}`);
+        assert(rows[at].description.endsWith(`--resume ${ctx.id}`), `the resume command's description: ${rows[at].description}`);
+        const resume = await copied(ctx, () => pick(ctx, TOOL, 'Copy resume command'), 'the resume command');
+        assert(resume.startsWith(`cd "${ctx.s.work}" && `) && resume.endsWith(`--resume ${ctx.id}`), `copied ${JSON.stringify(resume)}`);
+        const log = logPath(ctx.s, ctx.id);
+        const file = await copied(ctx, async () => {
+          await chevron();
+          await pick(ctx, TOOL, 'Copy log path');
+        }, 'the log path');
+        assert(file === log, `copied ${JSON.stringify(file)}, not the log ${log}`);
+        const before = events(ctx.s).length;
+        await chevron();
+        await pick(ctx, TOOL, 'Reveal log in file explorer');
+        const shown = await waitFor('Reveal log to show the log', () => events(ctx.s).slice(before).find((e) => e.event === 'reveal-log'), 10_000);
+        assert(shown.file === log, `revealed ${shown.file}, not ${log}`);
+        // None of them continued or resumed anything.
+        assert(!events(ctx.s, ctx.id).some((e) => e.event === 'terminal-resume'), 'a terminal started');
         assertNoPing(ctx);
       },
     },

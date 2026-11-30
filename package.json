@@ -144,6 +144,16 @@
         "category": "SessionsAI"
       },
       {
+        "command": "claudeSessions.copyLogPath",
+        "title": "Copy Log Path",
+        "category": "SessionsAI"
+      },
+      {
+        "command": "claudeSessions.revealLog",
+        "title": "Reveal Log in File Explorer",
+        "category": "SessionsAI"
+      },
+      {
         "command": "claudeSessions.openPr",
         "title": "Open Pull Request",
         "category": "SessionsAI",
@@ -305,6 +315,14 @@
           "when": "false"
         },
         {
+          "command": "claudeSessions.copyLogPath",
+          "when": "false"
+        },
+        {
+          "command": "claudeSessions.revealLog",
+          "when": "false"
+        },
+        {
           "command": "claudeSessions.openPr",
           "when": "false"
         },
@@ -414,6 +432,16 @@
           "command": "claudeSessions.copyResumeCommand",
           "when": "webviewId == 'claudeSessions.list' && webviewSection == 'session' && sessionSource != 'vscode-chat'",
           "group": "3_copy@2"
+        },
+        {
+          "command": "claudeSessions.copyLogPath",
+          "when": "webviewId == 'claudeSessions.list' && webviewSection == 'session'",
+          "group": "3_copy@3"
+        },
+        {
+          "command": "claudeSessions.revealLog",
+          "when": "webviewId == 'claudeSessions.list' && webviewSection == 'session'",
+          "group": "3_copy@4"
         },
         {
           "command": "claudeSessions.revealFolder",

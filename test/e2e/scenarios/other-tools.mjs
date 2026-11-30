@@ -11,7 +11,7 @@
 import { mkdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { assert, clickCardAction, clickMenuItem, events, frameWith, waitFor, sidebar } from '../harness.mjs';
+import { assert, clickCardAction, clickMenuItem, copied, events, frameWith, logPath, selectText, waitFor, sidebar } from '../harness.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const DAY = 24 * 3600 * 1000;
@@ -508,6 +508,81 @@ const scenarios = [
           assert(chat.ids[0] === 'vscode-chat' && chat.checked === 'vscode-chat', `a VS Code Chat session offers ${chat.ids.join()}, starting with ${chat.checked}`);
           assert(!chat.same, 'a VS Code Chat session offers to send to the same session, which Chat cannot take');
           assert(!(await has(frame, '#chat-bar')), 'the VS Code Chat transcript has a chat bar');
+        } finally {
+          await closeTab(ctx.page, VSCHAT_TITLE);
+        }
+      });
+    },
+  },
+  {
+    name: 'other-tools-copy-and-reveal-log',
+    prompt: 'E2E other tools copy and reveal the log',
+    async run(ctx) {
+      await withEveryTool(ctx, async (side) => {
+        await onlyMine(side);
+        // A VS Code chat has a log but no command to resume it with.
+        const chatMenu = await menuTitles(ctx, side, VSCHAT);
+        await ctx.page.keyboard.press('Escape');
+        assert(chatMenu.includes('Copy Log Path') && chatMenu.includes('Reveal Log in File Explorer'), `the VS Code Chat menu: ${chatMenu.join(' | ')}`);
+        assert(!chatMenu.includes('Copy Resume Command'), 'the VS Code Chat menu offers Copy Resume Command');
+        // A Copilot CLI session, from its card's menu: the resume command, its events.jsonl, and the reveal.
+        const log = logPath(ctx.s, COPILOT, 'copilot-cli');
+        const resume = await copied(ctx, () => cardMenu(ctx, side, COPILOT, 'Copy Resume Command'), 'the resume command');
+        assert(resume.endsWith(` --resume ${COPILOT}`) && resume.startsWith('cd "'), `copied ${JSON.stringify(resume)}`);
+        const file = await copied(ctx, () => cardMenu(ctx, side, COPILOT, 'Copy Log Path'), 'the log path');
+        assert(file === log, `copied ${JSON.stringify(file)}, not the log ${log}`);
+        let before = events(ctx.s).length;
+        await cardMenu(ctx, side, COPILOT, 'Reveal Log in File Explorer');
+        let shown = await waitFor('Reveal Log to show the log', () => events(ctx.s).slice(before).find((e) => e.event === 'reveal-log'), 10_000);
+        assert(shown.file === log, `revealed ${shown.file}, not ${log}`);
+        // The same three from its transcript's ⌄ menu.
+        const frame = await open(ctx, side, COPILOT, COPILOT_TITLE);
+        try {
+          const TOOL = 'Continue in New Session: tool';
+          const chevron = async (label) => {
+            await frame.click('.topbar [data-cmd="continueInNewSessionWithModel"]');
+            const row = ctx.page.locator('.quick-input-list .monaco-list-row').filter({ has: ctx.page.locator('.label-name', { hasText: new RegExp(`^\\s*${label}\\s*$`) }) }).first();
+            await row.waitFor({ state: 'visible', timeout: 10_000 });
+            assert(((await ctx.page.locator('.quick-input-title').first().innerText()) || '').includes(TOOL), 'the ⌄ menu is not the tool picker');
+            await row.click();
+            await waitFor('the ⌄ menu to close', async () => !(await ctx.page.locator('.quick-input-widget').isVisible()), 10_000);
+          };
+          assert((await copied(ctx, () => chevron('Copy resume command'), 'the resume command')).endsWith(` --resume ${COPILOT}`), 'the ⌄ menu copied another resume command');
+          assert((await copied(ctx, () => chevron('Copy log path'), 'the log path')) === log, 'the ⌄ menu copied another log path');
+          before = events(ctx.s).length;
+          await chevron('Reveal log in file explorer');
+          shown = await waitFor('Reveal log to show the log', () => events(ctx.s).slice(before).find((e) => e.event === 'reveal-log'), 10_000);
+          assert(shown.file === log, `revealed ${shown.file}, not ${log}`);
+        } finally {
+          await closeTab(ctx.page, COPILOT_TITLE);
+        }
+        assert(!events(ctx.s, COPILOT).some((e) => e.event === 'terminal-resume' || e.event === 'start'), 'something was started for the session');
+      });
+    },
+  },
+  {
+    name: 'other-tools-quote-in-reply-offered',
+    prompt: 'E2E other tools quote in reply',
+    async run(ctx) {
+      await withEveryTool(ctx, async (side) => {
+        await onlyMine(side);
+        // A Copilot CLI session has Chat here: a selected reply offers Quote in reply, which fills the box.
+        let frame = await open(ctx, side, COPILOT, COPILOT_TITLE);
+        try {
+          await selectText(frame, '.conversation .msg.assistant .md', 'Done, the guard now runs once.');
+          await waitFor('Quote in reply to show', () => frame.$eval('#quote-reply', (b) => !b.hidden), 5_000);
+          await frame.click('#quote-reply');
+          await waitFor('the quote to reach the box', async () => (await frame.inputValue('#composer-input')) === '> Done, the guard now runs once.\n\n', 5_000);
+          await frame.fill('#composer-input', '');
+        } finally {
+          await closeTab(ctx.page, COPILOT_TITLE);
+        }
+        // A VS Code chat has no Chat here box, so nothing is offered.
+        frame = await open(ctx, side, VSCHAT, VSCHAT_TITLE);
+        try {
+          await selectText(frame, '.conversation .msg.assistant .md', 'You are welcome.');
+          await sleep(500);
+          assert(!(await has(frame, '#quote-reply')), 'a VS Code Chat transcript offers Quote in reply');
         } finally {
           await closeTab(ctx.page, VSCHAT_TITLE);
         }

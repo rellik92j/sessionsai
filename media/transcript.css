@@ -707,6 +707,14 @@ body.hide-tools .tool-group { display: none; }
   transition: opacity 0.2s, transform 0.2s;
 }
 .fab.visible { opacity: 1; transform: none; pointer-events: auto; }
+/* Quote in reply, under text selected in the conversation (transcript.js places it). */
+.quote-reply {
+  position: fixed;
+  z-index: 25;
+  background: var(--vscode-editorWidget-background, var(--vscode-editor-background));
+  box-shadow: 0 4px 14px -4px var(--vscode-widget-shadow, rgba(0, 0, 0, 0.5));
+}
+.quote-reply[hidden] { display: none; }
 .fab:hover { background: var(--subtle-2); }
 /* New messages arrived below the part being read (a live update, see transcript.js). */
 .fab.has-new::after {

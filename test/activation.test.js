@@ -87,6 +87,7 @@ function fakeVscode(state) {
     ProgressLocation: { Notification: 15 },
     StatusBarAlignment: { Left: 1, Right: 2 },
     ConfigurationTarget: { Global: 1 },
+    QuickPickItemKind: { Separator: -1, Default: 0 },
     extensions: { getExtension: (id) => state.extensions?.[id], onDidChange: () => disposable },
     env: { clipboard: { writeText: async () => {} }, openExternal: async () => {} },
     workspace: {
@@ -784,6 +785,99 @@ test('a Claude Code session id a shell could act on is refused by Resume, Copy R
     assert.equal(state.terminals.length, 0, 'Send started a terminal');
     assert.match(state.errors.pop(), refused);
     assert.deepEqual(state.errors, []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Copy Log Path, Reveal Log and Copy Resume Command, from the sidebar and from the transcript ⌄ menu (SA-122)', async () => {
+  const fixtures = path.join(__dirname, 'fixtures');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-copy-log-'));
+  const projectsDir = path.join(root, 'claude');
+  const copilotDir = path.join(root, 'copilot');
+  const userDir = path.join(root, 'Code', 'User');
+  try {
+    const repo = path.join(root, 'repo');
+    fs.mkdirSync(repo);
+    const claudeDir = path.join(projectsDir, 'C--repo');
+    writeSession(claudeDir, 'copy-0001', [{ type: 'user', message: { content: 'A session to copy from' }, cwd: repo, timestamp: new Date().toISOString() }]);
+    fs.cpSync(path.join(fixtures, 'copilot-cli'), path.join(copilotDir, 'session-state'), { recursive: true });
+    const chats = path.join(userDir, 'workspaceStorage', 'abc123', 'chatSessions');
+    fs.mkdirSync(chats, { recursive: true });
+    fs.copyFileSync(path.join(fixtures, 'vscode-chat', '63869299-99f3-491c-89c4-bb361f7147f7.jsonl'), path.join(chats, '63869299-99f3-491c-89c4-bb361f7147f7.jsonl'));
+    const state = { projectsDir, config: { copilotDir, vscodeUserDir: userDir, closeTranscriptOnResume: false }, providers: {}, commands: {}, panels: [], panelPosts: [], errors: [], terminals: [] };
+    const { vscode, last } = await activateWithSidebar(state);
+    const cards = last('state').groups.flatMap((g) => g.sessions);
+    const copilot = cards.find((c) => c.source === 'copilot-cli');
+    const chat = cards.find((c) => c.source === 'vscode-chat');
+    assert.ok(copilot && chat, 'a Copilot CLI session and a VS Code chat are listed');
+    const copied = [];
+    vscode.env.clipboard.writeText = async (t) => copied.push(t);
+    const revealed = [];
+    state.commands.revealFileInOS = (u) => revealed.push(u.fsPath);
+    const warnings = [];
+    vscode.window.showWarningMessage = async (m) => warnings.push(m);
+    const claudeLog = path.join(claudeDir, 'copy-0001.jsonl');
+
+    // From the sidebar's right-click menu (the card's context is its sessionKey).
+    await state.commands['claudeSessions.copyLogPath']({ sessionKey: 'claude:copy-0001' });
+    assert.equal(copied.pop(), claudeLog);
+    await state.commands['claudeSessions.revealLog']({ sessionKey: 'claude:copy-0001' });
+    assert.equal(revealed.pop(), claudeLog);
+    await state.commands['claudeSessions.copyLogPath']({ sessionKey: copilot.id });
+    assert.match(copied.pop(), /session-state[\\/].+\.jsonl$/);
+    await state.commands['claudeSessions.revealLog']({ sessionKey: copilot.id });
+    assert.match(revealed.pop(), /session-state[\\/].+\.jsonl$/);
+    await state.commands['claudeSessions.copyLogPath']({ sessionKey: chat.id });
+    assert.match(copied.pop(), /chatSessions[\\/]63869299-99f3-491c-89c4-bb361f7147f7\.jsonl$/);
+    assert.deepEqual(warnings, []);
+
+    // The transcript's ⌄ menu: after the tools, a line, then the three entries; a VS Code chat has no resume command.
+    const menuOf = async (key, pickLabel) => {
+      await state.commands['claudeSessions.openTranscript']({ sessionKey: key });
+      const panel = state.panels.at(-1);
+      let items;
+      state.pick = (list) => ((items = list), pickLabel && list.find((i) => i.label === pickLabel));
+      await panel.onMessage({ command: 'continueInNewSessionWithModel' });
+      return items;
+    };
+    let items = await menuOf('claude:copy-0001', '$(terminal) Copy resume command');
+    const sep = items.findIndex((i) => i.kind === vscode.QuickPickItemKind.Separator);
+    assert.ok(sep > 0, 'a separator after the tools');
+    assert.deepEqual(
+      items.slice(sep + 1).map((i) => i.label),
+      ['$(terminal) Copy resume command', '$(copy) Copy log path', '$(folder-opened) Reveal log in file explorer'],
+    );
+    assert.match(copied.pop(), /claude --resume copy-0001$/);
+    assert.deepEqual(state.terminals, [], 'nothing was continued');
+    await menuOf('claude:copy-0001', '$(copy) Copy log path');
+    assert.equal(copied.pop(), claudeLog);
+    await menuOf(copilot.id, '$(folder-opened) Reveal log in file explorer');
+    assert.match(revealed.pop(), /session-state[\\/].+\.jsonl$/);
+    items = await menuOf(chat.id);
+    assert.deepEqual(
+      items.slice(items.findIndex((i) => i.kind === vscode.QuickPickItemKind.Separator) + 1).map((i) => i.label),
+      ['$(copy) Copy log path', '$(folder-opened) Reveal log in file explorer'],
+    );
+
+    // The same command from the sidebar offers none of them.
+    state.pick = (list) => ((items = list), undefined);
+    await state.commands['claudeSessions.continueInNewSessionWithModel']({ sessionKey: 'claude:copy-0001' });
+    assert.ok(!items.some((i) => /Copy|Reveal/.test(i.label)), 'the sidebar\'s Continue with Tool or Model has no copy entries');
+
+    // A log gone from disk: the ⌄ menu leaves its two entries out, and the commands say so and copy nothing.
+    await menuOf('claude:copy-0001');
+    fs.rmSync(claudeLog);
+    state.pick = (list) => ((items = list), undefined);
+    await state.panels.at(-1).onMessage({ command: 'continueInNewSessionWithModel' });
+    assert.ok(!items.some((i) => /log/.test(i.label)), 'no log entries for a log that is gone');
+    assert.ok(items.some((i) => i.label === '$(terminal) Copy resume command'));
+    await state.commands['claudeSessions.copyLogPath']({ sessionKey: 'claude:copy-0001' });
+    await state.commands['claudeSessions.revealLog']({ sessionKey: 'claude:copy-0001' });
+    assert.deepEqual(copied, []);
+    assert.deepEqual(revealed, []);
+    assert.equal(warnings.length, 2);
+    assert.match(warnings[0], /This session's log is no longer there/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

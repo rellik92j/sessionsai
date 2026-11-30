@@ -873,6 +873,26 @@
       }
     });
 
+    // Quote in reply (see "quote in reply" below): the passage goes in at the cursor, as Markdown quote lines, unsent.
+    if (chat) {
+      // The box keeps its cursor once the mouse goes down in the conversation to select, so the quote goes there.
+      composer.quote = (passage) => {
+        const quoted = passage.replace(/\r\n?/g, '\n').replace(/^\n+|\s+$/g, '').split('\n').map((l) => (l.trim() ? `> ${l}` : '>')).join('\n');
+        const at = input.selectionStart ?? input.value.length;
+        const end = input.selectionEnd ?? at;
+        const before = input.value.slice(0, at);
+        const after = input.value.slice(end);
+        const lead = !before || before.endsWith('\n\n') ? '' : before.endsWith('\n') ? '\n' : '\n\n';
+        const text = `${lead}${quoted}\n\n`;
+        input.value = before + text + after.replace(/^\n+/, '');
+        const pos = before.length + text.length;
+        input.focus();
+        input.setSelectionRange(pos, pos);
+        saveDraft();
+        grow();
+      };
+    }
+
     // The cache can lapse while the tab is open, which changes the default.
     setInterval(describe, 30_000);
     // A new session's tab that has just taken its session: what was typed in its box moves to the session's key.
@@ -889,6 +909,69 @@
     grow();
     // The jump-to-latest button sits just above the box, whatever its height.
     new ResizeObserver(() => document.body.style.setProperty('--composer-h', `${composer.offsetHeight}px`)).observe(composer);
+  }
+
+  // ---------- quote in reply ----------
+
+  // Text selected in the conversation (or in the reply streaming in) offers Quote in reply, just under the selection.
+  // Only where Chat here has a message box to put it in (composer.quote is set above); the page offers none otherwise.
+  if (composer && composer.quote) {
+    const quoteBtn = document.createElement('button');
+    quoteBtn.className = 'btn quote-reply';
+    quoteBtn.id = 'quote-reply';
+    quoteBtn.type = 'button';
+    quoteBtn.hidden = true;
+    quoteBtn.title = 'Put the selected text in the message box as a quote, at the cursor. Nothing is sent.';
+    quoteBtn.innerHTML = '<i class="codicon codicon-quote"></i><span>Quote in reply</span>';
+    document.body.appendChild(quoteBtn);
+
+    /** The selected text when all of it is in the conversation or the live reply; '' otherwise. */
+    const quotable = () => {
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed || !sel.rangeCount) return '';
+      const inside = (n) => {
+        const el = n && (n.nodeType === 1 ? n : n.parentElement);
+        return !!el && !!el.closest('.conversation, #chat-live');
+      };
+      return inside(sel.anchorNode) && inside(sel.focusNode) ? sel.toString().trim() : '';
+    };
+    const place = () => {
+      const text = quotable();
+      quoteBtn.hidden = !text;
+      if (!text) return;
+      const rects = window.getSelection().getRangeAt(0).getClientRects();
+      const r = rects[rects.length - 1] || window.getSelection().getRangeAt(0).getBoundingClientRect();
+      // Rects are in the window's pixels and the button's left and top in the zoomed page's, which differ by the zoom.
+      const z = zoomFactor();
+      const w = quoteBtn.offsetWidth * z;
+      const h = quoteBtn.offsetHeight * z;
+      const below = r.bottom + 6 + h <= (composer.getBoundingClientRect().top || window.innerHeight);
+      const top = below ? r.bottom + 6 : Math.max(0, r.top - 6 - h);
+      const left = Math.min(Math.max(4, r.right - w), window.innerWidth - w - 4);
+      quoteBtn.style.left = `${left / z}px`;
+      quoteBtn.style.top = `${top / z}px`;
+    };
+    let pending = false;
+    const later = () => {
+      if (pending) return;
+      pending = true;
+      requestAnimationFrame(() => {
+        pending = false;
+        place();
+      });
+    };
+    document.addEventListener('selectionchange', later);
+    window.addEventListener('scroll', later, { passive: true });
+    window.addEventListener('resize', later);
+    // Pressed without taking the selection away; the click then quotes what is still selected.
+    quoteBtn.addEventListener('mousedown', (e) => e.preventDefault());
+    quoteBtn.addEventListener('click', () => {
+      const text = quotable();
+      if (!text) return;
+      composer.quote(text);
+      window.getSelection().removeAllRanges();
+      quoteBtn.hidden = true;
+    });
   }
 
   // ---------- session details side panel ----------

@@ -191,6 +191,8 @@ function vscodeEnv(s) {
     SESSIONSAI_E2E_CLAUDE: STAND_IN,
     SESSIONSAI_E2E_COPILOT: STAND_IN_COPILOT,
     SESSIONSAI_E2E_EVENTS: s.events,
+    // Reveal Log appends a `reveal-log` line here instead of opening the system's file manager.
+    SESSIONSAI_E2E_REVEAL: s.events,
   };
 }
 
@@ -636,6 +638,35 @@ export async function modal(ctx, text) {
   const box = ctx.page.locator('.monaco-dialog-box', { hasText: text }).first();
   await box.waitFor({ state: 'visible', timeout: 10_000 });
   return box;
+}
+
+/**
+ * Runs `copy` (a click that copies something) and returns what it put on the clipboard. The clipboard is emptied
+ * first, so text left there by an earlier step is never taken for the copy. Read in VS Code's main process
+ * (`ctx.app`), the clipboard a person would paste from.
+ */
+export async function copied(ctx, copy, what = 'the copy') {
+  await ctx.app.evaluate(({ clipboard }) => clipboard.writeText(''));
+  await copy();
+  return waitFor(`${what} to reach the clipboard`, async () => (await ctx.app.evaluate(({ clipboard }) => clipboard.readText())) || undefined, 10_000);
+}
+
+/** Selects the whole text of the first element matching `selector` whose text has `needle`, as a drag over it would. */
+export async function selectText(frame, selector, needle) {
+  const found = await frame.evaluate(
+    ([sel, n]) => {
+      const el = [...document.querySelectorAll(sel)].find((e) => (e.textContent || '').includes(n));
+      if (!el) return false;
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      const s = window.getSelection();
+      s.removeAllRanges();
+      s.addRange(range);
+      return true;
+    },
+    [selector, needle],
+  );
+  assert(found, `no ${selector} with "${needle}" to select`);
 }
 
 export function assert(ok, message) {
