@@ -2254,6 +2254,7 @@ process.stdin.on('end', () => {
     const panel = state.panels[0];
     assert.match(panel.webview.html, /id="chat-bar"/);
     assert.doesNotMatch(panel.webview.html, /id="chat-remote/, 'Remote Control is Claude Code only');
+    assert.doesNotMatch(panel.webview.html, /id="mention-menu"/, 'the @ menu is Claude Code only');
     const posted = (type) => state.panelPosts.filter((m) => m.type === type);
     const chatSend = async (text, permissionMode) => {
       state.panelPosts.length = 0;
@@ -2568,6 +2569,62 @@ setInterval(() => {}, 1000);
   } finally {
     cp.spawn = realSpawn;
     await stopStandInsAndRemove(root, spawned);
+  }
+});
+
+test("Chat here: the @ menu's list is the session folder's files, sent when the page asks, empty once the folder is gone (SA-124)", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-chat-'));
+  const projectsDir = path.join(root, 'claude');
+  const repo = path.join(root, 'repo');
+  const ID = '7d7d7d7d-1111-4222-8333-944455556666';
+  const log = path.join(projectsDir, 'C--repo', `${ID}.jsonl`);
+  const composer = (html) => JSON.parse(/data-composer="([^"]*)"/.exec(html)[1].replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&'));
+  try {
+    fs.mkdirSync(path.join(repo, 'my folder'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'node_modules', 'pkg'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'notes.md'), 'n');
+    fs.writeFileSync(path.join(repo, 'my folder', 'secret file.txt'), 's');
+    fs.writeFileSync(path.join(repo, 'node_modules', 'pkg', 'index.js'), 'x');
+    writeSession(path.dirname(log), ID, [
+      { type: 'user', message: { content: 'Start the mention test' }, cwd: repo, uuid: 'm-1', timestamp: new Date().toISOString() },
+      { type: 'assistant', message: { id: 'm-a', content: [{ type: 'text', text: 'Ready.' }] }, uuid: 'm-2', timestamp: new Date().toISOString() },
+    ]);
+    const old = new Date(Date.now() - 60_000);
+    fs.utimesSync(log, old, old);
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none'), claudeCommand: process.execPath, reuseTranscriptTab: false },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    await activateWithSidebar(state);
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ID}` });
+    const [panel] = state.panels;
+    // The page has the list box and the script that handles the mentions' text, loaded before transcript.js.
+    assert.match(panel.webview.html, /id="mention-menu" role="listbox"[^>]*hidden/);
+    assert.match(panel.webview.html, /src="[^"]*mentions\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*transcript\.js"/);
+    assert.equal(composer(panel.webview.html).chat.mentions, true);
+    const lists = () => state.panelPosts.filter((m) => m.type === 'mentionFiles');
+    // The temp folder is in no git repository, so the folder is walked, node_modules skipped.
+    await panel.onMessage({ command: 'mentionFiles' });
+    await waitFor(() => lists().length === 1, 'the list');
+    assert.deepEqual(lists()[0].entries, ['my folder/', 'notes.md', 'my folder/secret file.txt']);
+    assert.equal(lists()[0].truncated, false);
+    // The folder gone: an empty list, and no error.
+    fs.rmSync(repo, { recursive: true, force: true });
+    await panel.onMessage({ command: 'mentionFiles' });
+    await waitFor(() => lists().length === 2, 'the second list');
+    assert.deepEqual(lists()[1].entries, []);
+    await panel.dispose();
+    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
+    assert.deepEqual(state.errors, []);
+  } finally {
+    await stopStandInsAndRemove(root);
   }
 });
 

@@ -80,6 +80,16 @@ const slashOpen = async (ctx) => (await transcript(ctx)).$eval('#slash-menu', (e
 const slashRows = async (ctx) =>
   (await transcript(ctx)).$$eval('#slash-menu .slash-item', (els) => els.map((el) => ({ name: el.querySelector('.slash-name')?.textContent || '', kind: el.querySelector('.slash-kind')?.textContent || '' })));
 const slashActive = async (ctx) => (await transcript(ctx)).$eval('#slash-menu', (el) => el.querySelector('.slash-item.active .slash-name')?.textContent || '');
+/** Whether the message box's `@` menu is showing; its rows' paths; the active row's path. */
+const mentionOpen = async (ctx) => (await transcript(ctx)).$eval('#mention-menu', (el) => !el.hidden);
+const mentionRows = async (ctx) => (await transcript(ctx)).$$eval('#mention-menu .slash-item', (els) => els.map((el) => el.dataset.path));
+const mentionActive = async (ctx) => (await transcript(ctx)).$eval('#mention-menu', (el) => el.querySelector('.slash-item.active')?.dataset.path || '');
+/** Files for the `@` menu in the sandbox's work folder, every session's folder: one with a space in its path. */
+function writeMentionFiles(ctx) {
+  mkdirSync(path.join(ctx.s.work, 'mention docs'), { recursive: true });
+  writeFileSync(path.join(ctx.s.work, 'mention docs', 'spaced name.txt'), 'Synthetic file for the @ menu.\n');
+  writeFileSync(path.join(ctx.s.work, 'mention-notes.md'), 'Synthetic notes for the @ menu.\n');
+}
 const sendLabel = async (ctx) => (await transcript(ctx)).$eval('#composer-send span', (el) => el.textContent || '');
 /** The text of each message in the pending part marked as waiting for the ended chat. */
 const waitingShown = async (ctx) => (await transcript(ctx)).$$eval('#chat-live .chat-pending.waiting', (els) => els.map((el) => el.textContent || ''));
@@ -2153,6 +2163,85 @@ const SCENARIOS = [
       await f.press('#composer-input', 'Enter');
       await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.i >= since && e.text === '/greet', 15_000);
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.i >= since && e.how === 'completed', 20_000);
+    },
+  },
+  {
+    name: 'mention-menu-keyboard',
+    prompt: 'E2E the @ menu with the keyboard',
+    async run(ctx) {
+      writeMentionFiles(ctx);
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      const since = eventMark(ctx);
+      const f = await transcript(ctx);
+      await f.click('#composer-input');
+      // `@` after a space opens the folder's files and folders, the folder first (shallowest, then by name).
+      await ctx.page.keyboard.type('Read @ment');
+      await waitFor('the @ menu to open', () => mentionOpen(ctx), 10_000);
+      const rows = await mentionRows(ctx);
+      assert(JSON.stringify(rows.slice(0, 3)) === JSON.stringify(['mention docs/', 'mention-notes.md', 'mention docs/spaced name.txt']), `the rows: ${JSON.stringify(rows)}`);
+      assert(await f.$eval('#composer-input', (el) => document.activeElement === el && el.getAttribute('aria-expanded') === 'true' && el.getAttribute('aria-controls') === 'mention-menu'), 'the box lost the keyboard, or does not say the list is open');
+      // Typing filters on the path. A space ends an unquoted mention, so a path with one is typed after `@"`; it goes
+      // in quoted, with a space after it, and nothing is sent.
+      for (let i = 0; i < 'ment'.length; i++) await ctx.page.keyboard.press('Backspace');
+      await ctx.page.keyboard.type('"mention docs/spa');
+      await waitFor('the list to filter', async () => JSON.stringify(await mentionRows(ctx)) === JSON.stringify(['mention docs/spaced name.txt']), 5_000);
+      await ctx.page.keyboard.press('Enter');
+      await waitFor('Enter to pick', async () => (await composerText(ctx)) === 'Read @"mention docs/spaced name.txt" ', 3_000);
+      assert(!(await mentionOpen(ctx)), 'the menu stayed open after Enter');
+      // The arrows move; Tab picks.
+      await ctx.page.keyboard.type('and @mention');
+      await waitFor('the menu to open again', async () => (await mentionActive(ctx)) === 'mention docs/', 5_000);
+      await ctx.page.keyboard.press('ArrowDown');
+      await waitFor('ArrowDown to move', async () => (await mentionActive(ctx)) === 'mention-notes.md', 3_000);
+      await ctx.page.keyboard.press('Tab');
+      const typed = 'Read @"mention docs/spaced name.txt" and @mention-notes.md ';
+      await waitFor('Tab to pick', async () => (await composerText(ctx)) === typed, 3_000);
+      // Escape closes it, and it stays closed while the same mention is typed on.
+      await ctx.page.keyboard.type('@men');
+      await waitFor('the menu to open for @men', () => mentionOpen(ctx), 3_000);
+      await ctx.page.keyboard.press('Escape');
+      await waitFor('Escape to close the menu', async () => !(await mentionOpen(ctx)), 3_000);
+      await ctx.page.keyboard.type('t');
+      await new Promise((r) => setTimeout(r, 300));
+      assert(!(await mentionOpen(ctx)), 'the menu opened again after Escape');
+      // An `@` inside a word, as in an email address, opens nothing.
+      await f.fill('#composer-input', typed);
+      await f.press('#composer-input', 'End');
+      await ctx.page.keyboard.type('mail me@mention');
+      await new Promise((r) => setTimeout(r, 300));
+      assert(!(await mentionOpen(ctx)), 'an @ inside a word opened the menu');
+      assert(!events(ctx.s, ctx.id).some((e) => e.i >= since && e.event === 'turn-start'), 'picking from the menu sent something');
+      // A message that ends with a path typed out in full goes with one Enter (the menu is open on it), and the turn has
+      // the mentions as picked.
+      await f.fill('#composer-input', typed.trim());
+      await waitFor('the menu to open on the last mention', async () => (await mentionActive(ctx)) === 'mention-notes.md', 5_000);
+      await f.press('#composer-input', 'Enter');
+      await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.i >= since && e.text === typed.trim(), 15_000);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.i >= since && e.how === 'completed', 30_000);
+    },
+  },
+  {
+    name: 'mention-menu-new-session',
+    prompt: 'E2E the @ menu in a new session tab',
+    async run(ctx) {
+      writeMentionFiles(ctx);
+      const since = eventMark(ctx);
+      await sidebar(ctx);
+      await ctx.page.locator(`.part.sidebar .action-label[aria-label^="${NEW_CHAT_TITLE}"]`).first().click();
+      const frame = await newSessionTab(ctx);
+      const draft = () => newSessionTab(ctx);
+      await frame.click('#composer-input');
+      // At the very start of the box, in the new session's folder; a click on a row picks it and keeps the keyboard.
+      await ctx.page.keyboard.type('@notes');
+      const row = '#mention-menu .slash-item[data-path="mention-notes.md"]';
+      await waitFor('the @ menu to show mention-notes.md', async () => !!(await (await draft()).$(row)), 10_000);
+      await (await draft()).click(row);
+      await waitFor('the click to pick', async () => (await (await draft()).$eval('#composer-input', (el) => el.value)) === '@mention-notes.md ', 3_000);
+      assert(await (await draft()).$eval('#composer-input', (el) => document.activeElement === el), 'the box lost the keyboard to the click');
+      assert(await (await draft()).$eval('#mention-menu', (el) => el.hidden), 'the menu stayed open after the click');
+      assert(!events(ctx.s).some((e) => e.i >= since && e.event === 'start'), 'picking from the menu started Claude Code');
+      await (await draft()).fill('#composer-input', '');
     },
   },
   {
