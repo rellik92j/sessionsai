@@ -6,13 +6,13 @@
 // and the folder it started in as a `terminal-resume` event; the Claude Code chat is the stand-in extension, which
 // records `claude-code-open`. A scenario reads those, so it checks what the CLI would have been given, not just that a
 // terminal appeared. The sessions are the harness's default two-record ones (a prompt and "Ready when you are."), one
-// per scenario, and `seed` adds two synthetic agents for the pickers' agent step.
+// per scenario. The scenarios whose agent step lists agents write two synthetic ones while they run (`withAgents`).
 //
 // Entry points that do not exist: package.json hides Resume Session and the Continue commands from the command
 // palette (`when: false`), so the palette reaches this area only through New Claude Code Session and Search Sessions
 // (whose rows have a Resume button). Those are the palette scenarios below.
 
-import { mkdirSync, readFileSync, realpathSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { assert, clickCardAction, click, events, openCommandPalette, openTranscript, projectDirName, sidebar, sidebarMenu, transcript, waitFor } from '../harness.mjs';
 
@@ -20,15 +20,30 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ---------- the synthetic agents the pickers list ----------
 
-/** Writes a project agent (in the sandbox's work folder) and a user agent (in CLAUDE_CONFIG_DIR) the agent step lists. */
-function seed(s) {
-  const agent = (dir, name, description) => {
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(path.join(dir, `${name}.md`), `---\nname: ${name}\ndescription: ${description}\n---\nYou are a synthetic agent for the end-to-end tests.\n`);
+/** A project agent (in the sandbox's work folder) and a user agent (in CLAUDE_CONFIG_DIR) the agent step lists. */
+const agentFiles = (s) => [
+  { file: path.join(s.work, '.claude', 'agents', 'e2e-reviewer.md'), name: 'e2e-reviewer', description: 'Reviews the demo folder (a synthetic project agent).' },
+  { file: path.join(s.claudeConfig, 'agents', 'e2e-planner.md'), name: 'e2e-planner', description: 'Plans work (a synthetic user agent).' },
+];
+
+/**
+ * Wraps a scenario's `run` so the synthetic agents exist only while it runs. The sandbox is shared by every area, and
+ * with any agent on disk New Session, Chat Here asks for one first (the `chat` area's new-session scenarios do not
+ * expect that step), so they are not seeded for the whole run. The extension lists the agents afresh for each picker.
+ */
+function withAgents(run) {
+  return async (ctx) => {
+    const files = agentFiles(ctx.s);
+    for (const { file, name, description } of files) {
+      mkdirSync(path.dirname(file), { recursive: true });
+      writeFileSync(file, `---\nname: ${name}\ndescription: ${description}\n---\nYou are a synthetic agent for the end-to-end tests.\n`);
+    }
+    try {
+      await run(ctx);
+    } finally {
+      for (const { file } of files) rmSync(file, { force: true });
+    }
   };
-  agent(path.join(s.work, '.claude', 'agents'), 'e2e-reviewer', 'Reviews the demo folder (a synthetic project agent).');
-  agent(path.join(s.claudeConfig, 'agents'), 'e2e-planner', 'Plans work (a synthetic user agent).');
-  seedShellId(s);
 }
 
 /**
@@ -249,7 +264,7 @@ async function continuePickers(ctx, { model, effort, agent }) {
 
 export default {
   name: 'resume',
-  seed,
+  seed: seedShellId,
   scenarios: [
     // ---------- Resume Session ----------
     {
@@ -404,7 +419,7 @@ export default {
     {
       name: 'continue-with-model-sidebar-menu',
       prompt: 'E2E continue with a model from the sidebar menu',
-      async run(ctx) {
+      run: withAgents(async (ctx) => {
         const since = mark(ctx);
         await sidebarMenu(ctx, 'Continue in New Session with Tool or Model');
         await atStep(ctx, `${CONTINUE_TITLE}: tool`);
@@ -420,7 +435,7 @@ export default {
         assertRows(await rowLabels(ctx), ['Default (no agent)', 'e2e-reviewer', 'e2e-planner', 'Enter an agent name…'], 'the agent picker');
         await choose(ctx, `${CONTINUE_TITLE} (3/3): agent`, 'e2e-reviewer');
         assertContinued(ctx, await terminalSince(ctx, since), ['--model', 'opus', '--effort', 'high', '--agent', 'e2e-reviewer']);
-      },
+      }),
     },
     {
       name: 'continue-with-model-topbar-chevron',
@@ -571,7 +586,7 @@ export default {
     {
       name: 'send-with-model-effort-and-agent',
       prompt: 'E2E send a handoff with a model, effort and agent',
-      async run(ctx) {
+      run: withAgents(async (ctx) => {
         const frame = await openTranscript(ctx);
         const text = 'Review what changed.';
         const since = mark(ctx);
@@ -584,7 +599,7 @@ export default {
         const ev = await terminalSince(ctx, since);
         assertContinued(ctx, ev, ['--model', 'sonnet', '--effort', 'low', '--agent', 'e2e-planner']);
         assert(ev.argv[ev.argv.length - 1].trimEnd().endsWith(text), 'the handoff does not end with the message');
-      },
+      }),
     },
     {
       name: 'send-with-model-cancel',
@@ -645,7 +660,7 @@ export default {
     {
       name: 'new-session-palette',
       prompt: 'E2E new session from the palette',
-      async run(ctx) {
+      run: withAgents(async (ctx) => {
         const since = mark(ctx);
         await palette(ctx, 'SessionsAI: New Claude Code Session…');
         await atStep(ctx, `${NEW_TITLE}: folder`);
@@ -663,7 +678,7 @@ export default {
         // A blank session: the options and nothing else, so no prompt and no name.
         assert(same(ev.argv, ['--model', 'sonnet', '--effort', 'medium', '--agent', 'e2e-planner']), `the terminal ran ${JSON.stringify(ev.argv)}`);
         assertInWorkFolder(ctx, ev);
-      },
+      }),
     },
     {
       name: 'new-session-sidebar-plus',
