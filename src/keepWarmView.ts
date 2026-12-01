@@ -62,6 +62,21 @@ export function keepWarmView(k: KeptWarm | undefined, now: number): KeepWarmView
   return view;
 }
 
+/**
+ * When the session's prompt cache expires, for anything that judges it warm or cold: the log's last request + TTL
+ * (`logExpires`), or the expiry keep-warm reports when that is later. Keep-warm's refreshes run with
+ * `--no-session-persistence`, so the log never sees them. While keep-warm runs, its expiry counts from its last
+ * successful refresh; once it has stopped, from the last refresh or request it knew of, so the cache reads cold again
+ * once that has passed. Undefined when neither is known.
+ */
+export function cacheExpiresWith(logExpires: number | undefined, view: Pick<KeepWarmView, 'expiresAt'> | null | undefined): number | undefined {
+  const kept = view?.expiresAt;
+  if (!logExpires) {
+    return kept;
+  }
+  return kept === undefined ? logExpires : Math.max(logExpires, kept);
+}
+
 /** The claudeSessions.keepWarm.defaultDuration values, one per duration in the menu. */
 export type KeepWarmDurationId = '30m' | '1h' | '4h' | 'untilStopped';
 

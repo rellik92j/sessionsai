@@ -6195,6 +6195,9 @@ test("keep-warm from the transcript: the cache tile's and timer's menu, start an
     // A rebuilt page starts with it.
     await panel.onMessage({ command: 'refresh' });
     await waitFor(() => /data-keep-warm-view="[^"]*&quot;active&quot;:true/.test(panel.webview.html), 'the page to carry the view');
+    // The message box judges the cache by the same expiry as the tile, so it never calls a kept-warm cache expired.
+    const box = JSON.parse(/data-composer="([^"]*)"/.exec(panel.webview.html)[1].replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&'));
+    assert.equal(box.cacheExpires, v.expiresAt);
 
     // The menu again: Stop comes first. The tile's Stop button stops it too.
     state.pick = (items) => ((asked = { items }), items[0]);

@@ -6,7 +6,7 @@ const fs = require('fs');
 const path = require('path');
 const { EventEmitter } = require('events');
 const { KeepWarm, COORD_MS, MIN_LEFT_MS, PING_TIMEOUT_MS, estimateKeepWarm } = require('../out/keepWarm');
-const { keepWarmView, keepWarmChoices, canStartKeepWarm, usd, toDurationId, keptWarmStatus, keptWarmSummary } = require('../out/keepWarmView');
+const { cacheExpiresWith, keepWarmView, keepWarmChoices, canStartKeepWarm, usd, toDurationId, keptWarmStatus, keptWarmSummary } = require('../out/keepWarmView');
 const { runOneShot, ONE_SHOT_ABORTED } = require('../out/claudeChat');
 const { TTL_1H, TTL_5M } = require('../out/usage');
 
@@ -194,6 +194,61 @@ test('keep-warm is offered until a minute and the claim before the expiry, as Ke
   assert.equal(canStartKeepWarm(undefined, T0), false);
   assert.equal(canStartKeepWarm(T0 + MIN_LEFT_MS + COORD_MS + 1, T0), true);
   assert.equal(canStartKeepWarm(T0 + MIN_LEFT_MS + COORD_MS, T0), false);
+});
+
+test("the cache's expiry: the log's alone without keep-warm, keep-warm's when that is later", () => {
+  const log = T0 + 5 * MIN;
+  assert.equal(cacheExpiresWith(log, undefined), log, 'never kept warm here');
+  assert.equal(cacheExpiresWith(log, null), log, 'the page has null for none');
+  assert.equal(cacheExpiresWith(log, { expiresAt: undefined }), log);
+  assert.equal(cacheExpiresWith(log, { expiresAt: T0 + 8 * MIN }), T0 + 8 * MIN, 'a refresh the log never saw moves it on');
+  assert.equal(cacheExpiresWith(log, { expiresAt: T0 + 2 * MIN }), log, 'a real turn since the last refresh counts');
+  assert.equal(cacheExpiresWith(undefined, { expiresAt: T0 }), T0);
+  assert.equal(cacheExpiresWith(0, { expiresAt: T0 }), T0, '0 is the page\'s "unknown"');
+  assert.equal(cacheExpiresWith(undefined, undefined), undefined);
+});
+
+test('a kept-warm cache stays warm past the log\'s expiry, and goes back to the last refresh once keep-warm stops', async () => {
+  // 5-minute TTL: the log's last request expires at base + 5 min. The ping, due 2 minutes before that, refreshes the
+  // cache with --no-session-persistence, so the log's expiry stays where it was.
+  const clock = fakeClock();
+  const base = T0 - 30_000;
+  const st = { lastRequest: base, ttlMs: TTL_5M, model: 'claude-haiku-test', contextTokens: 152_440 };
+  const logExpires = base + TTL_5M;
+  const c = setup({ clock, shared: fakeShared(), st, windowId: 'win-A' });
+  c.kw.start('s');
+  await clock.to(logExpires + 30_000);
+  const k = c.kw.get('s');
+  assert.equal(k.pings.length, 1);
+  assert.equal(k.pings[0].ok, true);
+  const view = keepWarmView(k, clock.now());
+  assert.equal(view.state, 'warm');
+  const warmUntil = cacheExpiresWith(logExpires, view);
+  assert.equal(warmUntil, k.lastPing + TTL_5M, "the ping's own expiry");
+  assert.ok(warmUntil > clock.now(), 'warm, though the log alone says it expired 30 s ago');
+  // Stopped: the expiry stays at the last refresh, so the cache reads cold once that has passed.
+  c.kw.stop('s');
+  const stopped = keepWarmView(c.kw.get('s'), clock.now());
+  assert.equal(stopped.active, false);
+  assert.equal(cacheExpiresWith(logExpires, stopped), k.lastPing + TTL_5M);
+  await clock.to(k.lastPing + TTL_5M);
+  assert.ok(cacheExpiresWith(logExpires, keepWarmView(c.kw.get('s'), clock.now())) <= clock.now(), 'cold once the last refresh has lapsed');
+  c.kw.dispose();
+});
+
+test('a refresh that failed leaves the cache to expire at the log\'s own time', async () => {
+  const clock = fakeClock();
+  const base = T0 - 30_000;
+  const st = { lastRequest: base, ttlMs: TTL_5M, model: 'claude-haiku-test', contextTokens: 152_440 };
+  const logExpires = base + TTL_5M;
+  const c = setup({ clock, shared: fakeShared(), st, windowId: 'win-A', plan: () => ({ events: failedResult }) });
+  c.kw.start('s');
+  await clock.to(logExpires);
+  const k = c.kw.get('s');
+  assert.ok(k.pings.length >= 1 && k.pings.every((p) => !p.ok), 'every refresh failed');
+  assert.equal(k.active, false, 'stopped as failed');
+  assert.equal(cacheExpiresWith(logExpires, keepWarmView(k, clock.now())), logExpires);
+  c.kw.dispose();
 });
 
 test("KeepWarm's snapshot says when a window waits on another window's claim, past the expiry too", async () => {

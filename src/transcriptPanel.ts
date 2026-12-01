@@ -45,6 +45,7 @@ import { escapeHtml, formatDateTime, formatTokens, formatUsd } from './format';
 import { collectInsights, editsAsDiff, FileTouch, SessionInsights, TodoStatus, TodoTracker, todoTracker, USER_MODIFIED_NOTE } from './insights';
 import { cacheExpiry, COORD_MS, DEFAULT_SPEND_CAP_USD, KeepWarm, KeptWarm, MIN_LEFT_MS, lastWarmed, SessionCacheState, sessionCacheState, SharedState } from './keepWarm';
 import {
+  cacheExpiresWith,
   canStartKeepWarm,
   DEFAULT_KEEP_WARM_DURATION,
   KeepWarmChoice,
@@ -3620,8 +3621,9 @@ function composerData(session: SessionInfo, o: HtmlOptions) {
       images: own === 'claude' ? { types: CHAT_IMAGE_TYPES, maxBytes: MAX_IMAGE_BYTES, max: MAX_IMAGES, maxTotalBytes: MAX_MESSAGE_IMAGE_BYTES } : null,
     },
     context: fill >= CONTEXT_WARN ? Math.round(fill * 100) : 0,
-    // When the prompt cache lapses (ms since epoch); 0 when unknown, as for sources without usage.
-    cacheExpires: session.usage?.cache ? session.usage.cache.lastRequest + session.usage.cache.ttlMs : 0,
+    // When the prompt cache lapses (ms since epoch); 0 when unknown, as for sources without usage. A keep-warm refresh
+    // the log never sees moves it on; the page follows keep-warm's later changes itself.
+    cacheExpires: cacheExpiresWith(session.usage?.cache ? session.usage.cache.lastRequest + session.usage.cache.ttlMs : undefined, o.keepWarm?.view) ?? 0,
     // Tokens in the context at the last request: re-caching a small conversation costs little, so only a large one
     // with an expired cache defaults to a handoff.
     contextTokens: session.usage?.context?.tokens ?? 0,
