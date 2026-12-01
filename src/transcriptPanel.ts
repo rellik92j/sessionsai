@@ -2523,8 +2523,12 @@ function restoreMessages(messages: readonly ChatMessage[]) {
  */
 const STAND_IN_ENV = 'SESSIONSAI_E2E_CLAUDE';
 
-/** Starts the chat process without a shell; the e2e stand-in script runs on VS Code's own Node. */
+/**
+ * Starts a claude process without a shell: the chat, its keep-warm pings and the usage check. The e2e stand-in script
+ * runs on VS Code's own Node. The folder goes through launchFolder here, whatever launch function gave it.
+ */
 function spawnChat(exe: string, args: string[], cwd: string | undefined) {
+  cwd = cwd && launchFolder(cwd);
   const standIn = process.env[STAND_IN_ENV];
   if (standIn && exe === standIn) {
     return spawn(process.execPath, [standIn, ...args], { cwd, shell: false, windowsHide: true, stdio: 'pipe', env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } });
@@ -2594,8 +2598,10 @@ const COPILOT_STAND_IN_ENV = 'SESSIONSAI_E2E_COPILOT';
  * Starts one Copilot CLI turn: copilot.exe without a shell, or an npm .cmd shim through cmd.exe (its arguments are
  * fixed flags and the session id; the message goes on stdin). Stop kills the whole process tree (taskkill /T on
  * Windows, the turn's own process group on macOS and Linux), so a shim's copilot and the commands it runs go with it.
+ * The folder goes through launchFolder here, as in spawnChat.
  */
 function spawnCopilot(exe: string, args: string[], cwd: string | undefined, shell: boolean): ChatChild {
+  cwd = cwd && launchFolder(cwd);
   const standIn = process.env[COPILOT_STAND_IN_ENV];
   const child =
     standIn && exe === standIn

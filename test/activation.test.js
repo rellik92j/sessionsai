@@ -788,6 +788,180 @@ test('Copy Resume Command upper-cases a lowercase drive letter on Windows', asyn
   }
 });
 
+test(
+  'every Claude Code and Copilot CLI launch starts in its folder with an upper-case drive letter on Windows',
+  { skip: process.platform !== 'win32' && 'drive letters are Windows only' },
+  async () => {
+    // Claude Code compares folders case-sensitively: ~/.claude.json's project keys, and the Agent tool's check that an
+    // isolation worktree is where git says it is (git says C:/...). VS Code gives c:\..., so every launch below starts
+    // from a session or workspace folder given as c:\... and must start its process or terminal in C:\....
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-drive-'));
+    const lower = (p) => p[0].toLowerCase() + p.slice(1);
+    const upperDrive = /^[A-Z]:\\/;
+    const projectsDir = path.join(root, 'claude');
+    const copilotDir = path.join(root, 'copilot');
+    const repo = path.join(root, 'repo');
+    const LOW = lower(repo);
+    const UP = repo[0].toUpperCase() + repo.slice(1);
+    const CLAUDE_ID = 'd1d1d1d1-1111-4222-8333-944455556666';
+    const COPILOT_ID = 'd2d2d2d2-1111-4222-8333-944455556666';
+    // A stand-in for both CLIs: answers each Claude Code user message with a result, and exits when stdin ends.
+    const standIn = path.join(root, 'stand-in.js');
+    fs.writeFileSync(
+      standIn,
+      `let buf = '';
+process.stdin.on('data', (d) => {
+  buf += d;
+  let i;
+  while ((i = buf.indexOf('\\n')) >= 0) {
+    const line = buf.slice(0, i);
+    buf = buf.slice(i + 1);
+    if (line.includes('"type":"user"')) process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'ok', duration_ms: 1 }) + '\\n');
+  }
+});
+process.stdin.on('end', () => setTimeout(() => process.exit(0), 20));
+setInterval(() => {}, 1000);
+`,
+    );
+    const cp = require('child_process');
+    const realSpawn = cp.spawn;
+    const spawned = [];
+    cp.spawn = (exe, args, opts) => {
+      if (exe !== process.execPath || args[0] === standIn) {
+        return realSpawn(exe, args, opts);
+      }
+      const child = realSpawn(process.execPath, [standIn], opts);
+      spawned.push(Object.assign(child, { args, cwd: opts?.cwd }));
+      return child;
+    };
+    const savedTemp = { TEMP: process.env.TEMP, TMP: process.env.TMP };
+    const restoreTemp = () => {
+      for (const [k, v] of Object.entries(savedTemp)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    };
+    try {
+      fs.mkdirSync(repo);
+      const old = new Date(Date.now() - 120_000);
+      writeSession(path.join(projectsDir, 'c--repo'), CLAUDE_ID, [
+        { type: 'user', message: { content: 'A Claude Code session in a lower-case folder' }, cwd: LOW, uuid: 'dl-1', timestamp: old.toISOString() },
+        { type: 'assistant', message: { id: 'dm-1', model: 'claude-opus-5-5', content: [{ type: 'text', text: 'Ready.' }] }, cwd: LOW, uuid: 'dl-2', timestamp: old.toISOString() },
+      ]);
+      fs.utimesSync(path.join(projectsDir, 'c--repo', `${CLAUDE_ID}.jsonl`), old, old);
+      const sessionDir = path.join(copilotDir, 'session-state', COPILOT_ID);
+      fs.mkdirSync(sessionDir, { recursive: true });
+      fs.writeFileSync(path.join(sessionDir, 'workspace.yaml'), `id: ${COPILOT_ID}\ncwd: ${LOW}\nsummary: "A Copilot CLI session in a lower-case folder"\n`);
+      const events = path.join(sessionDir, 'events.jsonl');
+      fs.writeFileSync(
+        events,
+        [
+          { type: 'session.start', data: { sessionId: COPILOT_ID, version: 1, producer: 'copilot-agent', copilotVersion: '1.0.0', context: { cwd: LOW } }, id: 'e-1', timestamp: old.toISOString() },
+          { type: 'user.message', data: { content: 'A Copilot CLI session in a lower-case folder' }, id: 'e-2', timestamp: old.toISOString() },
+          { type: 'assistant.message', data: { messageId: 'm0', content: 'Ready.', toolRequests: [] }, id: 'e-3', timestamp: old.toISOString() },
+        ]
+          .map((r) => JSON.stringify(r))
+          .join('\n') + '\n',
+      );
+      fs.utimesSync(events, old, old);
+      const state = {
+        projectsDir,
+        config: { copilotDir, vscodeUserDir: path.join(root, 'none'), claudeCommand: process.execPath, copilotCommand: process.execPath, reuseTranscriptTab: false },
+        providers: {},
+        commands: {},
+        panels: [],
+        panelPosts: [],
+        errors: [],
+        terminals: [],
+        infos: [],
+        memento: {},
+      };
+      const { vscode } = await activateWithSidebar(state);
+      vscode.workspace.workspaceFolders = [{ name: 'repo', uri: { ...vscode.Uri.file(LOW), scheme: 'file' } }];
+      const claude = { sessionKey: `claude:${CLAUDE_ID}` };
+      const copilot = { sessionKey: `copilot-cli:${COPILOT_ID}` };
+      const alive = (child) => child.exitCode === null && child.signalCode === null;
+      /** Sends `text` from `panel`'s Chat here and resolves to the process it started. */
+      const chatStart = async (panel, text) => {
+        const n = spawned.length;
+        await panel.onMessage({ command: 'chatSend', text });
+        await waitFor(() => spawned.length > n, `a process for "${text}"`);
+        return spawned[n];
+      };
+
+      // Check now, under a temp folder given as c:\...: the check's own folder is the one that is upper-cased. The
+      // stand-in never answers it, so it is left running until the window closes.
+      await state.commands['claudeSessions.openTranscript'](claude);
+      const claudePanel = state.panels.at(-1);
+      process.env.TEMP = process.env.TMP = lower(root);
+      const checking = claudePanel.onMessage({ command: 'checkLimits' });
+      await waitFor(() => spawned.length === 1, 'the usage check to start');
+      restoreTemp();
+      assert.ok(!spawned[0].args.includes('--resume'), 'the check is no session');
+      assert.match(spawned[0].cwd, upperDrive, 'Check now');
+      assert.ok(spawned[0].cwd.startsWith(UP.slice(0, 2)), spawned[0].cwd);
+
+      // Chat here, resumed: a Claude Code session logged in c:\....
+      const resumed = await chatStart(claudePanel, 'resumed');
+      assert.ok(resumed.args.includes('--resume'), resumed.args.join(' '));
+      assert.equal(resumed.cwd, UP, 'Chat here, resumed');
+      await claudePanel.onMessage({ command: 'chatEnd' });
+      await waitFor(() => !alive(resumed), 'the resumed chat to end');
+
+      // Chat here with a Copilot CLI session logged in c:\....
+      await state.commands['claudeSessions.openTranscript'](copilot);
+      const copilotPanel = state.panels.at(-1);
+      const turn = await chatStart(copilotPanel, 'copilot');
+      assert.ok(turn.args.includes(`--resume=${COPILOT_ID}`), turn.args.join(' '));
+      assert.equal(turn.cwd, UP, 'Chat here, Copilot CLI');
+      await waitFor(() => !alive(turn), 'the Copilot CLI turn to end');
+
+      // New Session (Chat Here) in the window's one folder, c:\....
+      assert.equal(await state.commands['claudeSessions.newChatSession'](), true);
+      const newPanel = state.panels.at(-1);
+      await waitFor(() => newPanel.webview.html.includes('id="composer"'), 'the new tab to be drawn');
+      const started = await chatStart(newPanel, 'new');
+      assert.ok(!started.args.includes('--resume'), started.args.join(' '));
+      assert.equal(started.cwd, UP, 'New Session (Chat Here)');
+      await newPanel.onMessage({ command: 'chatEnd' });
+      await waitFor(() => !alive(started), 'the new chat to end');
+
+      // The terminals: Send to the CLI, Resume, Continue in New Session (both CLIs), and New Claude Code Session.
+      const closeTerminals = () => state.terminals.forEach((t) => (t.terminal.exitStatus = { code: 0 }));
+      assert.equal(await state.commands['claudeSessions.sendMessage'](claude, 'to the CLI', 'claude', 'same', false), true);
+      assert.equal(await state.commands['claudeSessions.sendMessage'](copilot, 'to the CLI', 'copilot-cli', 'same', false), true);
+      closeTerminals();
+      assert.equal(await state.commands['claudeSessions.resume'](claude), true);
+      assert.equal(await state.commands['claudeSessions.resume'](copilot), true);
+      assert.equal(await state.commands['claudeSessions.continueInNewSession'](claude), true);
+      assert.equal(await state.commands['claudeSessions.continueInNewSession'](copilot), true);
+      state.pick = (items) => items[0];
+      assert.equal(await state.commands['claudeSessions.newClaudeSession'](), true);
+      assert.deepEqual(
+        state.terminals.map((t) => [t.name.split(' · ')[0], t.cwd]),
+        [
+          ['Claude Code', UP],
+          ['GitHub Copilot CLI', UP],
+          ['Claude Code', UP],
+          ['GitHub Copilot CLI', UP],
+          ['Claude Code', UP],
+          ['GitHub Copilot CLI', UP],
+          ['Claude Code', UP],
+        ],
+      );
+      assert.equal(spawned.length, 4, 'the terminals start no process of their own');
+
+      await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
+      await checking;
+      assert.deepEqual(state.errors, []);
+    } finally {
+      restoreTemp();
+      cp.spawn = realSpawn;
+      await stopStandInsAndRemove(root, spawned);
+    }
+  },
+);
+
 test('a Claude Code session id a shell could act on is refused by Resume, Copy Resume Command and Send to the CLI', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-shell-id-'));
   const projectsDir = path.join(root, 'claude');

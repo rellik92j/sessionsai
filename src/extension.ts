@@ -58,13 +58,17 @@ function sourceRoots(): SourceRoots {
 
 const hasClaudeCode = () => !!vscode.extensions.getExtension(CLAUDE_CODE_EXTENSION);
 
-/** Matches the Claude Code extension's "Open in Terminal": a terminal tab in the editor area with the Claude logo. */
+/**
+ * Matches the Claude Code extension's "Open in Terminal": a terminal tab in the editor area with the Claude logo. Every
+ * terminal that starts Claude Code or Copilot CLI is made with these, so its folder goes through launchFolder here.
+ * VS Code also upper-cases a terminal's drive letter before the shell starts, but that is VS Code's choice to change.
+ */
 function claudeTerminalOptions(name: string, cwd: string | undefined, iconPath?: vscode.TerminalOptions['iconPath']): vscode.TerminalOptions {
   const inEditor = config().get<string>('terminalLocation', 'editor') === 'editor';
   const claudeCode = vscode.extensions.getExtension(CLAUDE_CODE_EXTENSION);
   return {
     name,
-    cwd,
+    cwd: cwd && launchFolder(cwd),
     iconPath:
       iconPath ??
       (claudeCode
@@ -85,8 +89,7 @@ function resumeCommand(session: SessionInfo): string {
 /**
  * What Copy Resume Command puts on the clipboard, and what the transcript's ⌄ menu shows beside it: the resume command
  * after a `cd` to the session's folder. The folder's drive letter is upper-cased on Windows: cmd.exe keeps
- * `cd "c:\..."` as typed, so `claude` would look up the wrong key in ~/.claude.json (see launchFolder). The terminal
- * launches need no such step: VS Code upper-cases a terminal's cwd drive letter itself before it starts the shell.
+ * `cd "c:\..."` as typed, so `claude` would start in `c:\...` (see launchFolder).
  */
 function copyableResumeCommand(session: SessionInfo): string {
   const cwd = launchFolder(projectPath(session));
