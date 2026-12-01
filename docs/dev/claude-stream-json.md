@@ -491,6 +491,25 @@ So: resolve `claude.exe` (the configured path, then PATH lookup for `claude.exe`
 user text on stdin, and if only a `.cmd` can be found, either resolve the `.exe` or `node … cli.js` it points at, or
 refuse with a clear message.
 
+**Start in `C:\…`, never `c:\…`.** VS Code's `uri.fsPath` gives a Windows drive letter in lower case, and a terminal
+starts Claude Code from `C:\…`. Claude Code compares folder paths case-sensitively in two places, so a process started
+in `c:\…` behaves as if it were in another folder:
+
+- **Project settings.** `~/.claude.json` keys a project's MCP servers, trust and allowed tools by the folder path. A
+  chat started in `c:\…` looked up a different, empty entry and lost the project's MCP servers (SA-132).
+- **Agent worktrees.** The Agent tool with `isolation: worktree` creates a worktree under `.claude/worktrees/` and then
+  checks that git puts its working tree where Claude Code expects. Git reports `C:/…`. A session whose `cwd` is
+  `c:\…` therefore fails that check every time ("Refusing to use c:\…\.claude\worktrees\agent-… as an isolation
+  worktree: git resolves its working tree to C:/…/.claude/worktrees/agent-…"). It can start no isolated subagent, and
+  each try leaves an empty, locked worktree behind (SA-173).
+
+So every launch goes through `launchFolder` (`src/launchFolder.ts`), which upper-cases the drive letter on Windows: the
+two spawners in `transcriptPanel.ts` (`spawnChat` for the chat, keep-warm pings and Check now; `spawnCopilot` for
+Copilot CLI turns), `claudeTerminalOptions` in `extension.ts` for every terminal, and the copied resume command,
+whose `cd "…"` cmd.exe would otherwise keep as typed. VS Code also upper-cases a terminal's drive letter itself, but
+the extension does not rely on that. `activation.test.js` starts each of these from a `c:\…` folder and checks that
+the process or terminal starts in `C:\…`.
+
 **The same session open twice.** Two stream-json processes resumed the same session at once (one mid-turn, the other
 asking a short question). Neither was refused, both kept the same session id, and **both appended to the same
 `.jsonl`**. The second process read the first one's half-written turn, closed it with a synthetic

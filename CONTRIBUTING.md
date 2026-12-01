@@ -39,7 +39,7 @@ Everything the extension runs is bundled into `dist/extension.js` by esbuild. Th
 | `src/slashCommands.ts` | The `/` menu in Chat here: Claude Code's slash commands and skills with their descriptions, and the commands Chat here handles itself |
 | `src/copilotChat.ts` | Chat here for Copilot CLI sessions: one `copilot --resume=<id> --output-format json` process per message, its JSON output, and the tool allowances each mode grants |
 | `src/copilotProcess.ts` | Starting and stopping one Copilot CLI turn's process tree, so **Stop** also ends the commands Copilot started |
-| `src/launchFolder.ts` | The folder a CLI is started in (on Windows, with the drive letter in upper case, as Claude Code keys its project settings) |
+| `src/launchFolder.ts` | The folder a CLI is started in (on Windows, with the drive letter in upper case, as Claude Code keys its project settings and checks agent worktrees by it; see `docs/dev/claude-stream-json.md` section 8) |
 | `src/insights.ts` | What a session did, for the transcript's Session details panel |
 | `src/subagentProgress.ts` | A subagent's tokens, tool calls and current step, read incrementally from its own log for the Session details rows and the live notice |
 | `src/usageLimits.ts` | The plan's 5-hour and weekly usage limits, from Claude Code's `rate_limit_event` and `get_usage` reply |
