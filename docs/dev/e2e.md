@@ -413,9 +413,11 @@ Area `transcript`, `test/e2e/scenarios/transcript.mjs`, reading a session as a c
 
 | Name | What it checks |
 |---|---|
-| `transcript-tool-rows` | The tool group says "3 tool calls · 1 failed"; rows start closed, show a check or the failure mark; opening an edit shows its diff (removed and added sides), a command its input and output, a failed one its error; a click closes a row again. |
+| `transcript-tool-rows` | The tool group says "3 tool calls · 1 failed"; rows start closed, show a check or the failure mark; opening an edit with no logged `structuredPatch` shows a line diff of its own text (a removed line, then an added one, the changed word marked on each, no line numbers), a command its input and output, a failed one its error; a click closes a row again. |
 | `transcript-hide-tool-calls` | The Tool calls switch hides every tool row, keeps the replies, and turns both the hero and the top bar switch off; it is put back at the end. |
 | `transcript-user-modified-edit` | An Edit whose logged result says the user changed it (`toolUseResult.userModified`): the closed row is marked "edited by you" with a tooltip; opened, it shows the note "You changed Claude's proposal before allowing it. This is what ran." and the applied text from the result, not Claude's proposal. |
+| `transcript-edit-line-numbers` | An Edit whose result logs a `structuredPatch` of two hunks: opened, its rows are context, removed and added lines with the old and new line numbers in the gutter and `⋯` between the hunks, the changed words marked; removed, added and context lines and a marked word each have their own colour. A second Edit of 241 changed lines shows 200 rows, "… 41 more lines", and "−1 +240" in its label. |
+| `transcript-write-rows` | A Write that created its file (`type: "create"`) shows its content as added lines numbered from 1; a Write that overwrote it (`type: "update"`) shows the logged diff against the file before. Neither shows its JSON input. |
 | `transcript-jump-to-latest` | A transcript opens at its bottom with no jump button; scrolled up, the button shows, and clicking it goes back to the bottom. |
 | `transcript-mid-turn-and-session-messages` | A prompt logged as a queued command shows with the "sent mid-turn" pill (a typed one does not); another session's message is a card with its sender, "session message" pill and text. |
 | `transcript-subagent-run` | A subagent block in the session has Open run; it opens the run's own log with no message box and a Back to session button, which returns to the session. |
