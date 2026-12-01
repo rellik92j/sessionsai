@@ -248,6 +248,22 @@ export function billingFrom(response: unknown, account?: LoginAccount): BillingI
   return undefined;
 }
 
+/**
+ * Whether a successful `get_usage` reply that has no figures to give (`rate_limits_available: false`) and decides
+ * nothing (billingFrom undefined) comes from a login whose `account` plainly has no API key in use on Anthropic's own
+ * API: `apiProvider` `firstParty`, and no `apiKeySource` (or `none`), as for a subscription signed in with a
+ * setup-token. A billing learned earlier as `api` or `usage` (an API key used before on this computer) no longer holds
+ * then, and goes back to unknown. False when the account is not known, or names a cloud provider or a key.
+ */
+export function noApiKeyInUse(response: unknown, account: LoginAccount | undefined): boolean {
+  const r = obj(response);
+  if (!r || r.rate_limits_available !== false || billingFrom(r, account) !== undefined) {
+    return false;
+  }
+  const key = account?.apiKeySource;
+  return account?.apiProvider === 'firstParty' && (!key || key === 'none');
+}
+
 /** The billing as stored (globalState): what was learned, and when, so the newer of two windows' wins. */
 export interface StoredBilling extends BillingInfo {
   at: number;

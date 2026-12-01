@@ -2202,12 +2202,13 @@ const billingInits = billingFixture.filter((l) => l.type === 'system' && l.subty
 /**
  * A chat turn whose process answers `initialize` with the fixture's `account` (none when `name` is undefined), may
  * send `init` and a rate_limit_event, then answers the get_usage after the turn with `usage`. Returns what reached
- * onBilling and onLimits.
+ * onBilling and onLimits, and how often onNoApiKey was called (`noApiKey`).
  */
 async function billingTurn({ name, init, usage, event }) {
   const billing = [];
   const limits = [];
-  const { chat, spawns } = makeChat({ onLimits: (l) => limits.push(l), onBilling: (b) => billing.push(b), onCommands: () => undefined });
+  const out = { billing, limits, noApiKey: 0 };
+  const { chat, spawns } = makeChat({ onLimits: (l) => limits.push(l), onBilling: (b) => billing.push(b), onNoApiKey: () => out.noApiKey++, onCommands: () => undefined });
   chat.send('hi');
   await tick();
   const { child } = spawns[0];
@@ -2218,7 +2219,7 @@ async function billingTurn({ name, init, usage, event }) {
   child.say(result());
   await tick();
   child.say(withRequestId(billingReply(usage), usageRequests(child)[0].request_id));
-  return { billing, limits };
+  return out;
 }
 
 test("usage limits: get_usage with initialize's account tells an API key from a setup-token subscription (SA-160)", async () => {
@@ -2230,9 +2231,16 @@ test("usage limits: get_usage with initialize's account tells an API key from a 
   const token = await billingTurn({ name: 'setup-token', init: billingInits[1], event: rlFixture[0], usage: 'usage-no-plan' });
   assert.deepEqual(token.billing, []);
   assert.equal(token.limits.length, 1, "the event's figures still reach onLimits");
+  // It plainly uses no API key, so an API billing learned earlier is to be forgotten. An API key never says so.
+  assert.equal(token.noApiKey, 1);
+  assert.equal((await billingTurn({ name: 'setup-token', usage: 'usage-no-plan' })).noApiKey, 1);
+  assert.equal((await billingTurn({ name: 'api-key', usage: 'usage-no-plan' })).noApiKey, 0);
+  assert.equal((await billingTurn({ name: 'pro', usage: 'usage-pro' })).noApiKey, 0);
   // A CLI whose initialize has no account: the key source a turn's init names decides it.
   assert.deepEqual((await billingTurn({ name: 'no-account', init: billingInits[0], usage: 'usage-no-plan' })).billing, [{ billing: 'api', kind: 'API key' }]);
-  assert.deepEqual((await billingTurn({ name: 'no-account', init: billingInits[1], usage: 'usage-no-plan' })).billing, []);
+  const noAccount = await billingTurn({ name: 'no-account', init: billingInits[1], usage: 'usage-no-plan' });
+  assert.deepEqual(noAccount.billing, []);
+  assert.equal(noAccount.noApiKey, 0, "init's `none` alone is not plain: a cloud provider says it too");
 });
 
 test('usage limits: a plan says plan, and an Enterprise seat billed by usage brings its spend figure (SA-160)', async () => {

@@ -5,7 +5,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
-const { accountFromInitialize, accountFromInitKeySource, billingFrom, normalizeBilling, sameBilling, spendFromUsageReply } = require('../out/loginBilling');
+const { accountFromInitialize, accountFromInitKeySource, billingFrom, noApiKeyInUse, normalizeBilling, sameBilling, spendFromUsageReply } = require('../out/loginBilling');
 const { limitsFromUsageReply } = require('../out/usageLimits');
 
 const lines = fs
@@ -60,6 +60,28 @@ test('a subscription signed in with a setup-token gets the same get_usage reply,
   assert.equal(billingFrom(noPlan, accountFromInitKeySource(inits[1].apiKeySource)), undefined);
   assert.equal(billingFrom(noPlan, undefined), undefined);
   assert.equal(billingFrom(noPlan, account('no-account')), undefined);
+});
+
+test('a login that plainly uses no API key on firstParty clears an API billing learned earlier; nothing else does', () => {
+  const noPlan = reply('usage-no-plan');
+  // A setup-token subscription, from initialize, and with a turn's init `none` merged in as the chat does.
+  assert.equal(noApiKeyInUse(noPlan, account('setup-token')), true);
+  assert.equal(noApiKeyInUse(noPlan, { ...account('setup-token'), ...accountFromInitKeySource(inits[1].apiKeySource) }), true);
+  // An Enterprise login whose token has no figures to give is no API key either.
+  assert.equal(noApiKeyInUse(reply('usage-enterprise-no-scope'), account('enterprise')), true);
+  // A key in use, a cloud provider, or a reply that decides the billing: not this rule.
+  for (const name of ['api-key', 'api-key-over-claude-ai', 'console', 'key-helper', 'bedrock', 'vertex']) {
+    assert.equal(noApiKeyInUse(noPlan, account(name)), false, name);
+  }
+  assert.equal(noApiKeyInUse(reply('usage-pro'), account('pro')), false, 'figures: a plan');
+  assert.equal(noApiKeyInUse(reply('usage-enterprise-spend-limit'), account('enterprise')), false, 'billed by usage');
+  // Nothing known about the account, or only init's `none` (which a cloud provider also says): not plain.
+  assert.equal(noApiKeyInUse(noPlan, undefined), false);
+  assert.equal(noApiKeyInUse(noPlan, account('no-account')), false);
+  assert.equal(noApiKeyInUse(noPlan, accountFromInitKeySource(inits[1].apiKeySource)), false);
+  // A usage page that did not answer (rate_limits_available true, rate_limits null) may be passing: not plain either.
+  assert.equal(noApiKeyInUse(reply('usage-enterprise-unanswered'), account('enterprise')), false);
+  for (const junk of [undefined, null, 'x', [], {}]) assert.equal(noApiKeyInUse(junk, account('setup-token')), false, JSON.stringify(junk));
 });
 
 test('a plan with figures is a plan, named by the account', () => {

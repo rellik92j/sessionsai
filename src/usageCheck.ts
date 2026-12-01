@@ -9,7 +9,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import type { ChatChild, Spawner } from './claudeChat';
-import { accountFromInitialize, BillingInfo, billingFrom, LoginAccount } from './loginBilling';
+import { accountFromInitialize, BillingInfo, billingFrom, LoginAccount, noApiKeyInUse } from './loginBilling';
 import { initializeLine } from './slashCommands';
 import { limitsFromUsageReply, UsageLimits, usageRequestLine } from './usageLimits';
 
@@ -78,9 +78,10 @@ export function shortReason(text: string, max = USAGE_CHECK_REASON_MAX): string 
 
 /**
  * A check's outcome: how the login is billed, with the plan's figures for a plan, or none for a login billed through
- * the API or by usage, which has no windows (doc section 11); or why it failed.
+ * the API or by usage, which has no windows (doc section 11); or why it failed. `noApiKey` marks a failure whose login
+ * plainly uses no API key (a setup-token subscription, noApiKeyInUse): a billing learned earlier no longer holds.
  */
-export type UsageCheckResult = { ok: true; billing: BillingInfo; limits?: UsageLimits } | { ok: false; error: string };
+export type UsageCheckResult = { ok: true; billing: BillingInfo; limits?: UsageLimits } | { ok: false; error: string; noApiKey?: true };
 
 export interface UsageCheckOptions {
   /** The executable, or why there is none. Asked at each check. */
@@ -338,7 +339,11 @@ export class UsageChecker {
     if (limits) {
       return { ok: true, billing: billing ?? { billing: 'plan' }, limits };
     }
-    return billing && billing.billing !== 'plan' ? { ok: true, billing } : { ok: false, error: 'This login has no plan usage limits to show.' };
+    if (billing && billing.billing !== 'plan') {
+      return { ok: true, billing };
+    }
+    const error = 'This login has no plan usage limits to show.';
+    return noApiKeyInUse(response, account) ? { ok: false, error, noApiKey: true } : { ok: false, error };
   }
 }
 

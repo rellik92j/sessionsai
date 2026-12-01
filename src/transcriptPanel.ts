@@ -382,7 +382,7 @@ export interface ChatHooks {
   /** Where the plan's usage limits last read are kept, so another window and the next start show them too. */
   limits?: { load(): unknown; save(limits: UsageLimits): void };
   /** Where the login's billing last learned (plan or API) is kept, for the same reason (SA-160). */
-  billing?: { load(): unknown; save(billing: StoredBilling): void };
+  billing?: { load(): unknown; save(billing: StoredBilling | undefined): void };
   /** Where the slash commands Claude Code last listed are kept, by folder, so the `/` menu has them before a chat runs. */
   commands?: { load(): unknown; save(stored: Record<string, ReportedCommands>): void };
   /**
@@ -953,6 +953,25 @@ export class TranscriptPanels {
   }
 
   /**
+   * A check or a chat's get_usage found a login that plainly uses no API key (a setup-token subscription,
+   * noApiKeyInUse): a billing learned earlier as `api` or `usage` goes back to unknown, here and in storage, so the
+   * line is the plan line again, as for any login not known yet. A `plan` is left as it is.
+   */
+  private forgetBilling(): void {
+    const billing = this.currentBilling();
+    if (billing !== 'api' && billing !== 'usage') {
+      return;
+    }
+    this.billing = undefined;
+    try {
+      this.hooks.billing?.save(undefined);
+    } catch {
+      // Not stored: this window still knows.
+    }
+    this.refreshSpend();
+  }
+
+  /**
    * Whether the Plan usage line shows spend instead of plan windows: the login is known to be billed through the API
    * or by usage, which has no windows; or nothing is known yet (no billing learned, no figures read) and a monthly
    * spend limit is set, which only such a user has a reason to set.
@@ -1054,6 +1073,9 @@ export class TranscriptPanels {
     if (r.ok) {
       // A plan; or billed through the API or by usage, and the line shows this month's spend instead of plan windows.
       this.gotBilling(r.billing);
+    } else if (r.noApiKey) {
+      // A subscription with no figures to give (a setup-token): an API billing learned earlier no longer holds.
+      this.forgetBilling();
     }
     // A long reason (a stderr line, a path) is cut to fit the line; the output channel has the whole of it. A check
     // that started by itself fails quietly: the reason is only in the output channel.
@@ -1813,6 +1835,7 @@ export class TranscriptPanels {
               spawn: spawnChat,
               onLimits: (limits) => this.gotLimits(limits),
               onBilling: (billing) => this.gotBilling(billing),
+              onNoApiKey: () => this.forgetBilling(),
               onCommands: (commands) => this.gotCommands(tab, commands),
             });
     }

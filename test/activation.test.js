@@ -2977,6 +2977,24 @@ setInterval(() => {}, 1000);
     await waitFor(() => !alive(spawned[3]), 'the setup-token check process to exit');
     await require(bundle).deactivate();
     assert.deepEqual(tokenState.errors, []);
+
+    // An API key was used on this computer before, and the login is now a setup-token subscription: its check plainly
+    // finds no API key in use, so the stored API billing is forgotten and the line goes back to the compact plan row.
+    const switched = makeState();
+    switched.memento.usageBilling = { billing: 'api', kind: 'API key', at: Date.now() - 60_000 };
+    await activateWithSidebar(switched);
+    await switched.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${IDS[0]}` });
+    assert.equal(attr(switched.panels[0].webview.html, 'spend').kind, 'API key', 'the stored billing shows first');
+    await switched.panels[0].onMessage({ command: 'checkLimits' });
+    await waitFor(() => switched.panelPosts.some((m) => m.type === 'limitsCheck' && m.checking === false), 'the switched check to end');
+    assert.equal(switched.panelPosts.find((m) => m.type === 'limitsCheck' && m.checking === false).error, 'This login has no plan usage limits to show.');
+    assert.equal(switched.memento.usageBilling, undefined, 'the stored API billing is gone');
+    assert.deepEqual(switched.panelPosts.filter((m) => m.type === 'apiSpend').map((m) => m.spend), [null], 'the spend line goes');
+    await switched.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${IDS[1]}` });
+    assert.equal(attr(switched.panels[1].webview.html, 'spend'), null, 'a tab opened now has the plan row');
+    await waitFor(() => !alive(spawned[4]), 'the switched check process to exit');
+    await require(bundle).deactivate();
+    assert.deepEqual(switched.errors, []);
   } finally {
     cp.spawn = realSpawn;
     await stopStandInsAndRemove(root, spawned);

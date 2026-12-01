@@ -213,8 +213,10 @@ test('a setup-token subscription, which gets the same get_usage reply as an API 
   let done = checker.check();
   spawns[0].child.account('setup-token');
   spawns[0].child.answer(NO_LIMITS);
-  assert.deepEqual(await done, { ok: false, error: 'This login has no plan usage limits to show.' });
-  // An older CLI that never answers initialize, or refuses it: the same, once the short wait is over.
+  // Marked as a login with no API key in use, so a billing learned earlier as API goes back to unknown.
+  assert.deepEqual(await done, { ok: false, error: 'This login has no plan usage limits to show.', noApiKey: true });
+  // An older CLI that never answers initialize, or refuses it: the same, once the short wait is over, but unmarked:
+  // nothing says no key is in use.
   done = checker.check();
   spawns[1].child.answer(NO_LIMITS);
   assert.deepEqual(await done, { ok: false, error: 'This login has no plan usage limits to show.' });

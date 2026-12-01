@@ -6,7 +6,7 @@ import * as path from 'path';
 import { KEPT_MESSAGE, type EditedAnswer } from './proposedEdit';
 import { toolHint } from './sessionParser';
 import { CommandDetail, commandsFromInit, detailsFromInitialize, initializeLine, ReportedCommands, withDetails } from './slashCommands';
-import { accountFromInitialize, accountFromInitKeySource, BillingInfo, billingFrom, LoginAccount } from './loginBilling';
+import { accountFromInitialize, accountFromInitKeySource, BillingInfo, billingFrom, LoginAccount, noApiKeyInUse } from './loginBilling';
 import { limitsFromRateLimitEvent, limitsFromUsageReply, UsageLimits, usageRequestLine } from './usageLimits';
 
 /**
@@ -1737,6 +1737,12 @@ export interface ChatOptions {
    */
   onBilling?: (billing: BillingInfo) => void;
   /**
+   * A `get_usage` reply that decided nothing came from a login that plainly uses no API key (a setup-token
+   * subscription, noApiKeyInUse): a billing learned earlier as API or by usage no longer holds. Only asked for when
+   * onLimits is set.
+   */
+  onNoApiKey?: () => void;
+  /**
    * The slash commands and skills a turn's `init` listed (doc section 18), for the message box's `/` menu. When set,
    * each process is also sent `initialize` as it starts, and the lists carry the descriptions, argument hints and
    * aliases its reply gave; without a reply (an older CLI, a refusal) they are names only.
@@ -2687,6 +2693,8 @@ export class ClaudeChat implements SessionChat {
         const billing = r.control.ok ? billingFrom(r.control.response, this.account) : undefined;
         if (billing) {
           this.opts.onBilling?.(billing);
+        } else if (r.control.ok && noApiKeyInUse(r.control.response, this.account)) {
+          this.opts.onNoApiKey?.();
         }
       }
       if (r.limits) {
