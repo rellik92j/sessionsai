@@ -83,7 +83,8 @@ export type TranscriptPart =
       /**
        * A Claude Code Edit, MultiEdit or Write: where the file as it was just before this call can be read, on demand
        * (readFileBefore in loggedEdits.ts). The text is never kept here: it can be the whole file on every edit.
-       * Undefined when the log does not have it (a file of 10,000 characters or more, older Claude Code).
+       * Undefined when the log does not have it (a file of 10,000 characters or more, older Claude Code); readFileBefore
+       * then rebuilds it from the session's other changes of the file when it can.
        */
       fileBefore?: FileBeforeRef;
       /**
@@ -188,7 +189,7 @@ export interface PatchHunk {
 export type FileBeforeRef = { created: true } | { line: number; uuid?: string };
 
 /** The tools whose results carry a structuredPatch and the file before. */
-const PATCH_TOOLS: ReadonlySet<string> = new Set(['Edit', 'MultiEdit', 'Write']);
+export const PATCH_TOOLS: ReadonlySet<string> = new Set(['Edit', 'MultiEdit', 'Write']);
 /** Patch lines kept per call; a Write that replaced a large file has it all in one hunk. */
 export const MAX_PATCH_LINES = 2000;
 /** Patch characters kept per call, for files with very long lines. */

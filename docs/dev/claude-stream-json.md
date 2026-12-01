@@ -1595,3 +1595,47 @@ where the file before is (`fileBefore`): `{ created: true }` for a Write that cr
 record's log line and uuid. The text itself is never kept, since it is the whole file on every edit; `readFileBefore`
 and `readFileBeforeSession` (`src/loggedEdits.ts`) read it from that line when a diff needs it. As with SA-157, only a
 result record holding one tool result is used.
+
+### Rebuilding the file before when `originalFile` was cut (SA-175)
+
+When a call has no `originalFile`, `readFileBefore` and `readFileBeforeSession` rebuild the file from what else the log
+has of it, read on demand like the rest (nothing more is kept in the parsed transcript):
+
+- **Forward:** from the nearest whole file the log has at or before the call, replay the calls in between. The log
+  has the whole file just before a call that has its `originalFile`, just after a Write (its `content`), and where a
+  Read read all of it (`toolUseResult.file` with `startLine` 1 and `numLines` equal to `totalLines`).
+- **Backward:** from the nearest whole file the log has after the call, or else the file on disk now, undo the calls
+  in between, last first, then replay them on the result, which must give that file back exactly.
+
+A call is replayed from its `structuredPatch`, read whole from the log (not the transcript's clipped `patch`), or, for
+an older result with no hunks, its `oldString`/`newString` (MultiEdit: `edits`). Every hunk must match the text at the
+line it names, on both sides; a replacement must find its text exactly once; a replace-all cannot be undone. Anything
+that does not match gives no file, never a near one.
+
+Further findings this rests on, from the same local logs (479 by then; key shapes and counts only):
+
+- **The log's text has `\n` line ends.** No `originalFile` and no hunk line holds a `\r`, while 61 of the 547 changed
+  files still on disk use `\r\n`. The file read from disk is taken with `\n` line ends to match.
+- **A Read result fits the file exactly.** In 88 of 88 Reads followed by an edit with `originalFile`, `totalLines` was
+  `originalFile.split('\n').length` and `content` was lines `startLine` to `startLine + numLines - 1` joined by `\n`.
+  So every Read between two calls is a check on the file rebuilt there.
+- **Hunks alone do not catch a change that no hunk touches.** Tried against the 927 edits that do have `originalFile`
+  (dropping it and rebuilding it), hunk checks alone gave 39 wrong files: a `sed -i`, `git switch`, script or the user
+  had changed other lines between two calls. Reads as checks halved that.
+- **Claude Code logs when a file it has read changes on disk:** an `attachment` record with `type: "edited_text_file"`
+  and the file's path in `filename` (always `C:\`-style; calls mostly name the same file `C:/`-style, so paths are
+  compared by `fileKey`). No rebuild crosses one for that file. Nor does one cross a prompt (between turns the user may
+  edit files, and a resumed session is a new process, which writes no such note) or a subagent call (its edits are
+  in its own log). Treating every shell command as a possible change as well also gave no wrong file, but rebuilt
+  only 112 of the 4,253 cut edits instead of 695, and almost never from the disk.
+- **A file on disk written after the log was is not used.** A later session, a checkout or the user changed it after
+  the session last did anything.
+
+With all of these, rebuilding the 927 known files gave 788 right, 139 none and none wrong; with every other
+`originalFile` of the same file dropped as well, 518 right, 409 none and none wrong. Of the 4,253 edits with no `originalFile`, 695
+are rebuilt. Through `readFilesBeforeSession`, the file before the session is known for 503 of the 671 files the
+sessions changed, up from 479.
+
+What it still cannot see: a change no Read, hunk or note shows, made between two calls without a prompt or subagent
+between them (a shell command on a file Claude Code was not tracking), or made after the session to a file whose time
+on disk did not move.
