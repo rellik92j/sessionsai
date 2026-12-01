@@ -5,7 +5,7 @@ import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { AgentInfo, claudeNewSessionArgs, claudeResumeArgs, claudeStartArgs, listAgents, Overrides, userAgentsDir } from './agents';
-import { unsafeClaudeSessionId } from './claudeChat';
+import { EFFORTS, unsafeClaudeSessionId } from './claudeChat';
 import { unsafeCopilotSessionId } from './copilotChat';
 import { formatRelative, isInside } from './format';
 import { buildHandoff, collectHandoffFacts, collectTranscriptFacts } from './handoff';
@@ -1154,7 +1154,6 @@ interface ValuePick<T extends string = string> extends vscode.QuickPickItem {
 }
 
 const OTHER_MODEL = '\0other';
-const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 
 const IN_INPUT_BOX = 'with the handoff in the input box, to send when you are ready';
 

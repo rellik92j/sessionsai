@@ -13,6 +13,8 @@ import {
   ChatMessage,
   CHAT_MODELS,
   ClaudeChat,
+  EFFORTS,
+  isChatEffort,
   isChatModel,
   isClearCommand,
   isPermissionMode,
@@ -131,6 +133,11 @@ interface TranscriptTab {
    * session's model.
    */
   chatModel?: string;
+  /**
+   * The effort level picked in this tab's effort picker (Claude Code only): every chat the tab starts passes it as
+   * `--effort`, and a running one is set to it from its next turn. None: Default, Claude Code's own level.
+   */
+  chatEffort?: string;
   /** The chat's last turn and cards as last looked at, so each is notified of once (claudeSessions.chatNotifications). */
   chatSeen?: ChatSeen;
   /** Streamed text arrives many times a second; the page is redrawn at most this often. */
@@ -248,6 +255,7 @@ const SESSION_ACTIONS = new Set([
   'chatQueued',
   'chatMode',
   'chatModel',
+  'chatEffort',
   'chatEnd',
   'chatRemote',
   'chatPermission',
@@ -350,6 +358,13 @@ function chatModeFor(session: SessionInfo, mode: unknown): string | undefined {
  */
 const shownModel = (tab: TranscriptTab): string | undefined =>
   isClaude(tab.session) ? (tab.chat?.status.model ?? tab.chatModel ?? tab.session.model) : undefined;
+
+/**
+ * What the effort picker shows (Claude Code only): the level picked in the tab (none is Default), and the level the
+ * session's last request ran at, from its log, which the picker marks as last used.
+ */
+const shownEffort = (tab: TranscriptTab): { picked?: string; used?: string } | undefined =>
+  isClaude(tab.session) ? { picked: tab.chatEffort, used: tab.session.usage?.effort } : undefined;
 
 /**
  * The to-do panel's contents (Claude Code's Chat here only): the list the log leaves, carried on through the calls of
@@ -1248,8 +1263,9 @@ export class TranscriptPanels {
       if (switched) {
         tab.notice = undefined;
         tab.remoteStarting = undefined;
-        // A model picked for one session is not another's.
+        // A model or effort picked for one session is not another's.
         tab.chatModel = undefined;
+        tab.chatEffort = undefined;
       }
       tab.run = run;
       tab.highlight = highlight;
@@ -1569,6 +1585,14 @@ export class TranscriptPanels {
           }
           this.postChat(tab);
           break;
+        case 'chatEffort':
+          // The effort picker (Claude Code only): '' is Default. The next turn runs at it, here and in later chats.
+          if (isClaude(tab.session) && (msg.effort === '' || isChatEffort(msg.effort))) {
+            tab.chatEffort = msg.effort || undefined;
+            tab.chat?.setEffort?.(tab.chatEffort);
+          }
+          this.postChat(tab);
+          break;
         case 'chatEnd':
           await this.endTabChat(tab);
           break;
@@ -1823,6 +1847,7 @@ export class TranscriptPanels {
               mode: isPermissionMode(mode) ? mode : 'ask',
               // A new session's tab included: the model picked before the first message applies from the first turn.
               model: tab.chatModel,
+              effort: tab.chatEffort,
               // The agent a new session starts as; a resumed one keeps the agent it started as.
               agent: tab.draft?.agent,
               launch: () => chatLaunch(tab.session, !!tab.draft),
@@ -2051,7 +2076,7 @@ export class TranscriptPanels {
     });
     // A card answered any way (or gone with its chat) takes its diff editors with it (SA-123).
     void this.diffs.settle(tab, new Set(pendingCards(chat).map((c) => c.requestId)));
-    panelPost(tab, chatStateMessage(status, tab.chatMode, waiting.length, !!tab.remoteStarting, shownModel(tab)));
+    panelPost(tab, chatStateMessage(status, tab.chatMode, waiting.length, !!tab.remoteStarting, shownModel(tab), shownEffort(tab)));
   }
 
   /**
@@ -2349,7 +2374,7 @@ export class TranscriptPanels {
                 shownChat || tab.waiting?.length || tab.notice
                   ? renderLive(shownChat?.live.pieces ?? [], !!shownChat?.status.busy, tab.waiting, chatSpeaker(sourceOf(session)), tab.notice, noticeButton(tab.notice), !!shownChat?.status.sendNow, (rid) => this.diffs.state(tab, rid))
                   : '',
-              state: chatStateMessage(shownChat?.status, tab.chatMode, tab.waiting?.length, !!tab.remoteStarting, shownModel(tab)),
+              state: chatStateMessage(shownChat?.status, tab.chatMode, tab.waiting?.length, !!tab.remoteStarting, shownModel(tab), shownEffort(tab)),
               todos: chatTodos(tab),
               commands: slashMenu(sourceOf(session), isClaude(session) ? this.reportedCommands(session) : undefined),
             }
@@ -3241,6 +3266,8 @@ function composerData(session: SessionInfo, o: HtmlOptions) {
       modes: chatModes(own),
       // The model picker's choices (Claude Code only); `state.model` says which one shows.
       models: own === 'claude' ? CHAT_MODELS : null,
+      // The effort picker's levels after Default (Claude Code only); `state.effort` says which one shows.
+      efforts: own === 'claude' ? EFFORTS : null,
       live: o.chat.live,
       state: o.chat.state,
       // Claude's to-do list (Claude Code only), for the panel above the chat bar; empty hides it.
@@ -3279,7 +3306,7 @@ function renderComposer(session: SessionInfo, o: HtmlOptions): string {
   const chatBar = o.chat
     ? `${todos}<div class="chat-bar" id="chat-bar" hidden>
     <label class="chat-mode" title="${modeTitle}"><i class="codicon codicon-shield"></i><select id="chat-mode" aria-label="${copilot ? 'Tool permissions' : 'Permission mode'}"></select></label>
-    ${copilot ? '' : '<label class="chat-mode chat-model" id="chat-model-label"><i class="codicon codicon-hubot"></i><select id="chat-model" aria-label="Model"></select></label>'}
+    ${copilot ? '' : '<label class="chat-mode chat-model" id="chat-model-label"><i class="codicon codicon-hubot"></i><select id="chat-model" aria-label="Model"></select></label><label class="chat-mode chat-effort" id="chat-effort-label"><i class="codicon codicon-dashboard"></i><select id="chat-effort" aria-label="Effort"></select></label>'}
     <span class="chat-state" id="chat-state" aria-live="polite"></span>
     <button class="btn" id="chat-stop" title="${copilot ? 'Stop the running turn: ends its Copilot CLI process' : 'Stop the running turn'}" hidden><i class="codicon codicon-debug-stop"></i><span>Stop</span></button>
     ${copilot || o.draft ? '' : '<button class="btn" id="chat-remote" aria-pressed="false" hidden><i class="codicon codicon-remote"></i><span>Remote Control</span></button>'}

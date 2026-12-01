@@ -36,6 +36,9 @@
 // synthetic link on example.invalid; it never connects anywhere.
 // `--model` and the set_model control request pick the model init and the assistant records report: an alias resolves
 // to claude-<alias>-stand-in, a name with "unknown" in it is refused, and with neither it is claude-stand-in.
+// `--effort` and an apply_flag_settings control request with `effortLevel` set the level each assistant record logs as
+// its `effort` (doc section 16a), from the next turn; with neither, the records have none. The request is noted as
+// `effort-set`.
 // "lingering" in a message (either script) makes the process wait LINGER_MS after its last turn ends and stdin has
 // closed, before it exits: a window in which the reply is over but the process is still there.
 // An interrupt control request stops either script where it is, as Claude Code does.
@@ -90,6 +93,8 @@ let permissionMode = args.includes('--permission-mode') ? args[args.indexOf('--p
 const resolveModel = (m) => (/^(opus|sonnet|haiku|fable)$/.test(m) ? `claude-${m}-stand-in` : /unknown/.test(m) ? undefined : m);
 /** The model each turn runs on: `--model` resolved, else MODEL; a `set_model` control request changes it from the next turn. */
 let model = (args.includes('--model') && resolveModel(args[args.indexOf('--model') + 1])) || MODEL;
+/** The effort level each turn runs at: `--effort`, changed by apply_flag_settings; none leaves it off the records. */
+let effort = args.includes('--effort') ? args[args.indexOf('--effort') + 1] : undefined;
 /** `Bash(<rule>)` allow rules granted for this process by Allow for this session. */
 const sessionRules = new Set();
 /** What a "session" request offers: Claude Code's own suggestion shapes (doc section 6a). */
@@ -255,7 +260,7 @@ function assistantMessage(id, content, stopReason) {
 /** Logs a finished assistant block and emits its `assistant` event with the same uuid. */
 function finishBlock(messageId, block, stopReason) {
   const message = assistantMessage(messageId, [block], stopReason);
-  const uuid = logRecord({ type: 'assistant', message, requestId: `req_${messageId}` });
+  const uuid = logRecord({ type: 'assistant', message, requestId: `req_${messageId}`, ...(effort ? { effort } : {}) });
   out({ type: 'assistant', message, parent_tool_use_id: null, session_id: sessionId, uuid, timestamp: now() });
 }
 
@@ -912,6 +917,14 @@ function onLine(line) {
     } else {
       out({ type: 'control_response', response: { subtype: 'error', request_id: msg.request_id, error: `Model '${asked}' not found`, error_code: 'not_found', model } });
     }
+  } else if (msg.type === 'control_request' && msg.request?.subtype === 'apply_flag_settings') {
+    // Claude Code answers with an empty success (doc section 16a); a null effortLevel goes back to its default.
+    const settings = msg.request.settings ?? {};
+    if ('effortLevel' in settings) {
+      effort = settings.effortLevel ?? undefined;
+      note('effort-set', { effort: settings.effortLevel, busy: !!turn });
+    }
+    out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id } });
   } else if (msg.type === 'control_response') {
     const r = msg.response;
     if (cancelled.has(r?.request_id)) {

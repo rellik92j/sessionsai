@@ -104,6 +104,14 @@ The change applies from your next message, without restarting Claude Code; picke
 
 The pick belongs to the tab: it doesn't change your Claude Code settings, and keeping a session's cache warm still uses the session's own model.
 
+## Effort
+
+Next to the model, pick the effort level Claude works at: **Default** (whatever your Claude Code settings say), **low**, **medium**, **high**, **xhigh** or **max**, the same levels **New Claude Code Session…** offers. The picker starts on **Default**. The level the session's last reply ran at is marked **(last used)**.
+
+As with the model, a new level applies from your next message without restarting Claude Code, and picked while Claude is replying, it takes effect once that reply is done. Every chat the tab starts afterwards uses it too. Pick **Default** again to go back to your Claude Code settings.
+
+The pick belongs to the tab and doesn't change your Claude Code settings. If you open another session in the same preview tab, the picker goes back to **Default**; a tab you've kept open (or one with a chat running) keeps its pick.
+
 ## Notifications
 
 You don't have to watch the tab while Claude works. When a reply finishes, or a permission, plan or question card is waiting for your answer, and the chat's transcript tab isn't the active tab of a focused VS Code window (you switched to another file or tab, or to another app), a notification says so and names the session. Its **Show** button brings the tab back, or reopens the transcript if you closed the tab meanwhile.
@@ -144,7 +152,7 @@ Turn it off with the button, **Turn off**, or `/rc off`. It also goes off when y
 
 It starts in your workspace folder; with several folders open you pick one, and with none you choose a folder. If the folder's `.claude/agents/` or your `~/.claude/agents/` has agents, you then pick which one the session starts as (passed as `claude --agent <name>`), or **Default** for none. The tab shows the agent you picked, and the session keeps it for every later message. With no agents there is no such step.
 
-The tab is empty, with the message box on Chat here and the permission picker set as for any chat: whatever mode you pick before the first message is the mode Claude Code starts in. The model picker shows **Default** (whatever your Claude Code settings say) until you pick a model, and a model picked before the first message is the one the session starts on.
+The tab is empty, with the message box on Chat here and the permission picker set as for any chat: whatever mode you pick before the first message is the mode Claude Code starts in. The model and effort pickers show **Default** (whatever your Claude Code settings say) until you pick something, and a model or effort level picked before the first message is the one the session starts on.
 
 Nothing runs until you send that first message, so closing the tab before then leaves no process and no session behind. The first message starts Claude Code in the background as Chat here does for an existing session. Once Claude Code has started the session, the tab becomes its transcript, named after your first prompt, and the session shows in the sidebar by itself. Until then the tab has no Resume, Continue or Remote Control, since there is no session yet to act on; they appear once it has started.
 

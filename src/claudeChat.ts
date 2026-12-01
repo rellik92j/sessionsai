@@ -204,6 +204,26 @@ export function setModelLine(requestId: string, model: string): string {
   return JSON.stringify({ type: 'control_request', request_id: requestId, request: { subtype: 'set_model', model } }) + '\n';
 }
 
+// ---------- the effort (doc section 16a) ----------
+
+/**
+ * The effort levels Claude Code's `--effort` takes, as the chat's effort picker and the New Claude Code Session… and
+ * Continue pickers offer them (Copilot CLI's `--reasoning-effort` is offered the same). No level is Default: no flag,
+ * so Claude Code's own setting decides.
+ */
+export const EFFORTS: readonly string[] = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+/** Whether `v` is one of EFFORTS, and so safe to pass as `--effort`. */
+export const isChatEffort = (v: unknown): v is string => typeof v === 'string' && EFFORTS.includes(v);
+
+/**
+ * Sets the running process's effort from its next turn (doc section 16a): the flag-settings layer's `effortLevel`, or
+ * Claude Code's own default for none (`null`).
+ */
+export function setEffortLine(requestId: string, effort: string | undefined): string {
+  return JSON.stringify({ type: 'control_request', request_id: requestId, request: { subtype: 'apply_flag_settings', settings: { effortLevel: effort ?? null } } }) + '\n';
+}
+
 /** The flag that asks for hook events (doc section 17). Claude Code has it from 2.1.89; every other chat flag is older. */
 export const HOOK_EVENTS_FLAG = '--include-hook-events';
 
@@ -233,8 +253,10 @@ export function resetHookEventsSupport(): void {
  * passed as `--agent` for a new session only: Claude Code ignores it alongside `--resume` (see claudeResumeArgs), and
  * the session keeps the agent it started as. In print mode an agent Claude Code doesn't know is ignored, not refused.
  * `hookEvents` false leaves out `--include-hook-events`, for a CLI older than 2.1.89 that refuses it (hookEventsRefused).
+ * `effort`, when the user picked one, is passed as `--effort` for both, as `model` is: a resumed process does not keep
+ * the level an earlier one ran at (doc section 16a).
  */
-export function chatArgs(sessionId: string | undefined, mode: PermissionMode, model?: string, agent?: string, hookEvents = true): string[] {
+export function chatArgs(sessionId: string | undefined, mode: PermissionMode, model?: string, agent?: string, hookEvents = true, effort?: string): string[] {
   return [
     '-p',
     ...(sessionId === undefined ? [] : ['--resume', sessionId]),
@@ -253,6 +275,7 @@ export function chatArgs(sessionId: string | undefined, mode: PermissionMode, mo
     '--permission-mode',
     cliPermissionMode(mode),
     ...(model ? ['--model', model] : []),
+    ...(effort ? ['--effort', effort] : []),
     ...(agent && sessionId === undefined ? ['--agent', agent] : []),
   ];
 }
@@ -1702,6 +1725,8 @@ export interface ChatOptions {
   mode: PermissionMode;
   /** The model the user picked (`--model` on every start); none leaves it to Claude Code, and no `--model` is passed. */
   model?: string;
+  /** The effort level the user picked (`--effort` on every start); none leaves it to Claude Code, and no `--effort` is passed. */
+  effort?: string;
   /** The Claude Code agent a new session starts as: `--agent` on its first process only (chatArgs). */
   agent?: string;
   spawn: Spawner;
@@ -1839,6 +1864,11 @@ export interface SessionChat {
   setMode(mode: string): void;
   /** A new model, from the next turn. Only a CLI whose model can be picked here (Claude Code) implements this. */
   setModel?(model: string): void;
+  /**
+   * A new effort level from the next turn, or none for Claude Code's own. Only a CLI whose effort can be picked here
+   * (Claude Code) implements this.
+   */
+  setEffort?(effort: string | undefined): void;
   /** Turns Remote Control on (starting the process if none is up) or off. Only a CLI that has it implements this. */
   setRemoteControl?(on: boolean): void;
   /** Ends the chat and lets a running turn finish. Resolves once its process has exited. */
@@ -1953,6 +1983,12 @@ export class ClaudeChat implements SessionChat {
   private modelAfterTurn?: { before?: string };
   /** The chat's own `set_model` requests waiting for their reply, by request id: the model asked for, and the pick before. */
   private modelRequests = new Map<string, { model: string; before?: string }>();
+  /** The effort level the user picked: every new process starts at it (`--effort`), and a running one is set to it. */
+  private pickedEffort?: string;
+  /** An effort picked during a turn: `apply_flag_settings` goes once the turn has ended (doc section 16a). */
+  private effortAfterTurn = false;
+  /** The chat's own effort requests waiting for their reply, by request id: the level asked for. */
+  private effortRequests = new Map<string, string | undefined>();
 
   /** The session the next process resumes; undefined until a new session's first `init` names it. */
   private sessionId: string | undefined;
@@ -1972,6 +2008,7 @@ export class ClaudeChat implements SessionChat {
     this.mode = opts.mode;
     this.picked = opts.mode;
     this.pickedModel = isChatModel(opts.model) ? opts.model : undefined;
+    this.pickedEffort = isChatEffort(opts.effort) ? opts.effort : undefined;
     this.live.decline = opts.mode === 'deny' ? DENY_MESSAGE : undefined;
     this.live.declineAlways = opts.declineAll;
   }
@@ -2052,6 +2089,66 @@ export class ClaudeChat implements SessionChat {
     const now = this.pickedModel ?? this.reportedModel;
     const why = (c.error ?? '').replace(/\.?\s*$/, '.');
     this.live.notice(`Claude Code did not switch to ${asked.model}: ${why}${now ? ` It stays on ${now}.` : ''}`, 'error');
+    return true;
+  }
+
+  /**
+   * A new effort level, or none for Claude Code's own (doc section 16a). A running process is set to it with the
+   * `apply_flag_settings` control request: at once between turns, or once the running turn has ended, so a turn never
+   * changes effort halfway. It applies from the next turn, with no restart. Every later process starts with `--effort`
+   * for it.
+   */
+  setEffort(effort: string | undefined): void {
+    if (this.disposed || (effort !== undefined && !isChatEffort(effort)) || effort === this.pickedEffort) {
+      return;
+    }
+    const before = this.pickedEffort;
+    this.pickedEffort = effort;
+    this.opts.log(`Effort: ${effort ?? 'default'}${before ? ` (was ${before})` : ''}.`);
+    if (this.child && !this.closing) {
+      if (this.busy) {
+        this.effortAfterTurn = true;
+      } else {
+        this.sendEffort();
+      }
+    }
+    this.opts.onChange();
+  }
+
+  /** The effort picked (setEffort, or `effort` at the start); undefined for Claude Code's own. */
+  get chosenEffort(): string | undefined {
+    return this.pickedEffort;
+  }
+
+  private sendEffort(): void {
+    this.effortAfterTurn = false;
+    const id = `effort-${++this.requestSeq}`;
+    this.effortRequests.set(id, this.pickedEffort);
+    this.write(setEffortLine(id, this.pickedEffort));
+  }
+
+  /**
+   * A reply to one of the chat's own effort requests; true when it was one. A refusal (a CLI without
+   * `apply_flag_settings`) restarts the process between turns instead, so the next one starts with `--effort`.
+   */
+  private effortReply(c: ControlReply): boolean {
+    if (!this.effortRequests.has(c.requestId)) {
+      return false;
+    }
+    const asked = this.effortRequests.get(c.requestId);
+    this.effortRequests.delete(c.requestId);
+    if (c.ok) {
+      this.opts.log(`Claude Code set the effort to ${asked ?? 'its default'}.`);
+      return true;
+    }
+    this.opts.log(`Claude Code did not take the effort ${asked ?? 'default'} (${c.error}): restarting it between turns.`);
+    if (this.child && !this.closing && !this.disposed) {
+      if (this.busy) {
+        this.restartAfterTurn = true;
+      } else {
+        void this.close();
+      }
+    }
     return true;
   }
 
@@ -2452,11 +2549,13 @@ export class ClaudeChat implements SessionChat {
     this.backToPicked();
     const exe = where.exe;
     const hookEvents = !noHookEvents.has(exe);
-    const args = [...chatArgs(this.sessionId, this.mode, this.pickedModel, this.opts.agent, hookEvents), ...(this.opts.extraArgs ?? [])];
+    const args = [...chatArgs(this.sessionId, this.mode, this.pickedModel, this.opts.agent, hookEvents, this.pickedEffort), ...(this.opts.extraArgs ?? [])];
     this.hookEventsRefused = false;
-    // The new process starts on the picked model, so nothing picked before is still to be sent or answered.
+    // The new process starts on the picked model and effort, so nothing picked before is still to be sent or answered.
     this.modelAfterTurn = undefined;
     this.modelRequests.clear();
+    this.effortAfterTurn = false;
+    this.effortRequests.clear();
     this.opts.log(`Starting: ${where.exe} ${args.join(' ')}${where.cwd ? ` (in ${where.cwd})` : ''}`);
     let child: ChatChild;
     try {
@@ -2683,6 +2782,9 @@ export class ClaudeChat implements SessionChat {
       if (r.control && this.modelReply(r.control)) {
         changed = true;
       }
+      if (r.control && this.effortReply(r.control)) {
+        changed = true;
+      }
       if (r.control && this.usageRequests.delete(r.control.requestId)) {
         // A refusal, or an account without plan limits, leaves the figures as they were. How the login is billed is
         // passed on when the reply, with what the process said about the account, decides it.
@@ -2806,19 +2908,27 @@ export class ClaudeChat implements SessionChat {
     this.opts.onChange();
   }
 
-  /** The chat is between turns: an ended chat closes, a restart or a model switch goes, and the next queued message is sent. */
+  /**
+   * The chat is between turns: an ended chat closes, a restart or a model or effort change goes, and the next queued
+   * message is sent.
+   */
   private afterTurn(): void {
     this.busy = false;
     this.askUsage();
     // An ended chat's last turn is in: now its stdin closes.
     this.letGo?.();
     if (this.restartAfterTurn) {
-      // The new process starts on the picked model (start), so no set_model goes to this one.
+      // The new process starts on the picked model and effort (start), so neither is sent to this one.
       this.restartAfterTurn = false;
       void this.close();
-    } else if (this.modelAfterTurn && this.child && !this.closing && !this.disposed) {
-      // Before the next queued message, so that one runs on the new model.
-      this.sendModel(this.modelAfterTurn.before);
+    } else if (this.child && !this.closing && !this.disposed) {
+      // Before the next queued message, so that one runs on the new model and effort.
+      if (this.modelAfterTurn) {
+        this.sendModel(this.modelAfterTurn.before);
+      }
+      if (this.effortAfterTurn) {
+        this.sendEffort();
+      }
     }
     void this.pump();
   }

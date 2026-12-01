@@ -1211,9 +1211,11 @@ test('Copilot CLI and VS Code Chat sessions: source chips, filters, search, tran
     assert.deepEqual(copilotBox.targets.map((x) => x.id).slice(0, 2), ['here', 'copilot-cli']);
     assert.equal(copilotBox.chat.mode, 'read');
     assert.deepEqual(copilotBox.chat.modes.map((m) => m.id), ['read', 'edits', 'all']);
-    // No model picker: that is Claude Code's alone.
+    // No model or effort picker: those are Claude Code's alone.
     assert.equal(copilotBox.chat.models, null);
     assert.doesNotMatch(html, /id="chat-model"/);
+    assert.equal(copilotBox.chat.efforts, null);
+    assert.doesNotMatch(html, /id="chat-effort"/);
     assert.equal(copilotBox.chat.tool, 'GitHub Copilot CLI');
     assert.equal(copilotBox.chat.assistant, 'Copilot');
     // A VS Code chat has no CLI to run here: not offered, and refused if asked for.
@@ -2331,6 +2333,16 @@ test('Chat here: refuses a second writer, shows start errors in the tab, and spa
     assert.equal(posted('chatState').at(-1).model, 'sonnet');
     await panel.onMessage({ command: 'chatModel', model: '--evil' });
     assert.equal(posted('chatState').at(-1).model, 'sonnet', 'an unsafe model is ignored');
+
+    // And the effort (SA-164): Default ('') until a level is picked; a value that is no level is ignored.
+    assert.match(panel.webview.html, /id="chat-effort"/);
+    assert.equal(posted('chatState').at(-1).effort, '');
+    await panel.onMessage({ command: 'chatEffort', effort: 'xhigh' });
+    assert.equal(posted('chatState').at(-1).effort, 'xhigh');
+    await panel.onMessage({ command: 'chatEffort', effort: '--evil' });
+    assert.equal(posted('chatState').at(-1).effort, 'xhigh', 'an unknown level is ignored');
+    await panel.onMessage({ command: 'chatEffort', effort: '' });
+    assert.equal(posted('chatState').at(-1).effort, '', 'back to Default');
 
     // `/rc` is the Remote Control button, not a turn: it starts Claude Code with no message (node here, which exits at
     // once), and the box empties without the text coming back. Remote Control then says it is off.

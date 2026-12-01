@@ -2405,3 +2405,163 @@ test('a model picked with no process up goes on the next start as --model; one p
   assert.equal(argModel(spawns[1].args), 'opus');
   assert.deepEqual(modelRequests(spawns[0].child), [], 'no set_model to a process on its way out');
 });
+
+// ---------- the effort picker (SA-164, doc section 16a) ----------
+
+const { EFFORTS, isChatEffort, setEffortLine } = require('../out/claudeChat');
+const effortFixture = readStream('effort.jsonl');
+const effortRequests = (child) => child.controls().filter((c) => c.type === 'control_request' && c.request.subtype === 'apply_flag_settings');
+const effortReply = (ok, id) => withRequestId(effortFixture.find((e) => (e.response.subtype === 'success') === ok), id);
+const argEffort = (args) => (args.includes('--effort') ? args[args.indexOf('--effort') + 1] : undefined);
+
+test('the effort picker offers the levels; a level is passed as --effort, for a new and a resumed session alike', () => {
+  assert.deepEqual(EFFORTS, ['low', 'medium', 'high', 'xhigh', 'max']);
+  for (const e of EFFORTS) {
+    assert.ok(isChatEffort(e), e);
+  }
+  for (const e of ['', 'Default', 'HIGH', '--effort', 'high ', undefined, null, 3]) {
+    assert.ok(!isChatEffort(e), String(e));
+  }
+  for (const id of ['sess-0001', undefined]) {
+    const args = chatArgs(id, 'ask', 'sonnet', undefined, true, 'xhigh');
+    assert.equal(argEffort(args), 'xhigh');
+    assert.equal(args.indexOf('--effort'), args.indexOf('--model') + 2, '--effort right after --model');
+    assert.ok(!chatArgs(id, 'ask', 'sonnet').includes('--effort'), 'Default: no --effort, Claude Code decides');
+    assert.ok(!chatArgs(id, 'ask', undefined, undefined, true, undefined).includes('--effort'));
+  }
+  assert.ok(chatArgs(undefined, 'ask', undefined, 'planner', true, 'low').includes('--agent'), 'with an agent for a new session');
+  assert.deepEqual(JSON.parse(setEffortLine('effort-1', 'high')), {
+    type: 'control_request',
+    request_id: 'effort-1',
+    request: { subtype: 'apply_flag_settings', settings: { effortLevel: 'high' } },
+  });
+  assert.deepEqual(JSON.parse(setEffortLine('effort-2', undefined)).request.settings, { effortLevel: null }, 'Default is null');
+});
+
+test('a picked effort applies from the first turn of a new session, and goes on every --resume', async () => {
+  const fresh = makeChat({ sessionId: undefined, effort: 'high' });
+  fresh.chat.send('first');
+  await tick();
+  assert.equal(argEffort(fresh.spawns[0].args), 'high', 'a new session starts at the picked effort');
+  assert.ok(!fresh.spawns[0].args.includes('--resume'));
+  assert.deepEqual(effortRequests(fresh.spawns[0].child), [], 'no request for a process started at it');
+
+  const { chat, spawns } = makeChat({ effort: 'max' });
+  chat.send('hi');
+  await tick();
+  assert.equal(argEffort(spawns[0].args), 'max');
+  assert.equal(spawns[0].args[spawns[0].args.indexOf('--resume') + 1], 'sess-0001');
+  spawns[0].child.say(result());
+  await tick();
+  // A permission-mode change restarts the process: the new one, resumed, starts at the effort too.
+  chat.setMode('acceptEdits');
+  await tick();
+  chat.send('again');
+  await tick();
+  await tick();
+  assert.equal(spawns.length, 2);
+  assert.ok(spawns[1].args.includes('--resume'));
+  assert.equal(argEffort(spawns[1].args), 'max');
+  // An unknown level from the start is ignored.
+  const odd = makeChat({ effort: '--evil' });
+  odd.chat.send('hi');
+  await tick();
+  assert.ok(!odd.spawns[0].args.includes('--effort'));
+});
+
+test('picking an effort between turns sets the running process with apply_flag_settings, no restart; Default sends null', async () => {
+  const { chat, spawns, logs } = makeChat();
+  chat.send('Say ok.');
+  await tick();
+  const { child } = spawns[0];
+  assert.ok(!spawns[0].args.includes('--effort'), 'nothing picked: no --effort');
+  child.say(result());
+  await tick();
+  chat.setEffort('high');
+  const [req] = effortRequests(child);
+  assert.deepEqual(req.request.settings, { effortLevel: 'high' }, 'sent at once, between turns');
+  assert.equal(chat.chosenEffort, 'high');
+  child.say(effortReply(true, req.request_id));
+  assert.ok(logs.some((l) => /set the effort to high/.test(l)));
+  // The same level again sends nothing; Default sends null.
+  chat.setEffort('high');
+  assert.equal(effortRequests(child).length, 1);
+  chat.setEffort(undefined);
+  assert.deepEqual(effortRequests(child)[1].request.settings, { effortLevel: null });
+  assert.equal(chat.chosenEffort, undefined);
+  chat.setEffort('bogus');
+  assert.equal(effortRequests(child).length, 2, 'an unknown level is ignored');
+  chat.send('Say ok again.');
+  await tick();
+  assert.equal(spawns.length, 1, 'no restart');
+});
+
+test('an effort picked during a turn is sent once the turn ends, before the queued message', async () => {
+  const { chat, spawns } = makeChat();
+  chat.send('first');
+  await tick();
+  const { child } = spawns[0];
+  chat.setEffort('low');
+  chat.setEffort('medium');
+  chat.setModel('sonnet');
+  chat.send('second');
+  assert.deepEqual(effortRequests(child), [], 'never halfway through a turn');
+  child.say(result());
+  await tick();
+  const lines = child.written.map((l) => JSON.parse(l));
+  const set = lines.findIndex((m) => m.type === 'control_request' && m.request.subtype === 'apply_flag_settings');
+  const model = lines.findIndex((m) => m.type === 'control_request' && m.request.subtype === 'set_model');
+  const next = lines.findIndex((m) => m.type === 'user' && m.message.content === 'second');
+  assert.ok(set >= 0 && next > set, 'the effort goes before the next message');
+  assert.ok(model >= 0 && next > model, 'and so does a model picked in the same turn');
+  assert.deepEqual(effortRequests(child).map((r) => r.request.settings.effortLevel), ['medium'], 'only the last pick');
+  assert.equal(spawns.length, 1, 'no restart');
+});
+
+test('a CLI that refuses the effort request is restarted between turns, and the new process starts with --effort', async () => {
+  const { chat, spawns } = makeChat();
+  chat.send('hi');
+  await tick();
+  spawns[0].child.say(result());
+  await tick();
+  chat.setEffort('xhigh');
+  const [req] = effortRequests(spawns[0].child);
+  spawns[0].child.say(effortReply(false, req.request_id));
+  await tick();
+  assert.ok(spawns[0].child.ended, 'the old process is closed');
+  chat.send('again');
+  await tick();
+  await tick();
+  assert.equal(spawns.length, 2);
+  assert.equal(argEffort(spawns[1].args), 'xhigh');
+  assert.deepEqual(effortRequests(spawns[1].child), [], 'nothing to send to a process started at it');
+  // A reply nobody asked for changes nothing.
+  spawns[1].child.say(effortReply(false, 'effort-999'));
+  await tick();
+  assert.ok(!spawns[1].child.ended);
+});
+
+test('an effort picked with no process up, or while one closes, goes on the next start as --effort', async () => {
+  const { chat, spawns } = makeChat();
+  chat.setEffort('low');
+  chat.send('hi');
+  await tick();
+  assert.equal(argEffort(spawns[0].args), 'low');
+  assert.deepEqual(effortRequests(spawns[0].child), []);
+  spawns[0].child.say(result());
+  await tick();
+  chat.setMode('plan');
+  chat.setEffort('max');
+  chat.send('again');
+  await tick();
+  await tick();
+  assert.equal(argEffort(spawns[1].args), 'max');
+  assert.deepEqual(effortRequests(spawns[0].child), [], 'no request to a process on its way out');
+});
+
+test("the chat bar's state carries the effort picked and the session's last one", () => {
+  const s = chatStateMessage(undefined, 'ask', 0, false, undefined, { picked: 'high', used: 'medium' });
+  assert.equal(s.effort, 'high');
+  assert.equal(s.usedEffort, 'medium');
+  assert.equal(chatStateMessage(undefined, 'ask').effort, '', 'Default');
+});
