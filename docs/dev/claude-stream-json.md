@@ -842,7 +842,7 @@ process's own session ($0), and a Console organisation's spend limit needs the A
 **How the extension decides** (`billingFrom` in `src/loginBilling.ts`, from a successful `get_usage` reply and the
 process's `account`, or its `init`'s `apiKeySource` when `initialize` gave none):
 
-1. Plan figures in the reply: `plan`.
+1. Plan figures in the reply: `plan`, with the plan's extra usage while it is on (SA-161, below).
 2. `apiProvider` other than `firstParty`: `api` (a cloud provider).
 3. A plan named, `rate_limits_available` not false, `rate_limits` an object, and no windows: `usage`. Not for `pro`
    or `max`, which always have windows. Claude Code's figure is read from `spend`, or else `extra_usage`, only while
@@ -882,6 +882,42 @@ process's `account`, or its `init`'s `apiKeySource` when `initialize` gave none)
 5. A check by itself runs for a login billed through the API or by usage as it does for old plan figures (every 15
    minutes while a transcript is in view), which brings Claude Code's figure up to date, and brings the plan windows
    back after a switch to a subscription.
+
+### A plan's extra usage (SA-161)
+
+Findings for SA-161, against `2.1.333`, from the CLI's bundled schema and code and the sanitized Pro reply above (extra
+usage off). No reply with extra usage on was seen from a real Pro or Max login, so that case comes from the schema and
+the code alone.
+
+- **The schema** (`get_usage`'s response type) types only `rate_limits.extra_usage`: `{is_enabled: boolean,
+  monthly_limit: number | null, used_credits: number | null, utilization: number | null, currency?: string | null}`,
+  nullable and optional. Everything else in `rate_limits`, `spend` among it, is the claude.ai usage endpoint's reply
+  passed through, so its shape is only what the real replies showed (SA-160, above).
+- **Claude Code's own `/usage`** draws `extra_usage` as "Usage credits" for `pro`, `max`, `team` and `enterprise`
+  alike. While `is_enabled` is false (and the limit is not reached), it shows nothing, or with a feature flag a line
+  saying credits are off. With `monthly_limit: null` it reads "Unlimited" for Pro and Max (the amount spent for Team
+  and Enterprise). Otherwise a bar at `utilization`, or `used_credits / monthly_limit`, "X / Y spent", resetting on the
+  1st of next month, and "You've hit your monthly spend limit" when `spend_limit_reached` (or `disabled_reason`
+  `org_spend_cap_reached`). It does not read `spend` or `severity`.
+
+**What the extension does** (`extraUsageFromUsageReply` in `src/loginBilling.ts`):
+
+1. A reply with plan windows records `plan` as before, now with `reported`: Claude Code's figure, read as for a seat
+   billed by usage (`spendFromUsageReply`: `spend`, or else `extra_usage`), only while extra usage is on. A
+   `disabled_reason` on either block counts as off, whatever `enabled` says, unless `spend_limit_reached` is set, which
+   is kept as `reached`. Both blocks come with numbers when off, so neither counts by being there.
+2. The figure travels with the billing (globalState `usageBilling`), not with the windows: only `get_usage` carries it,
+   and a `rate_limit_event` that updates the windows leaves it as the last reply gave it. The page gets it as
+   `extra` in the `limits` view, with the read time and `resetsAt`, the 1st of the month after it was read. A figure
+   read last month shows as reset, as a window past its reset does.
+3. The Plan usage line adds **Extra usage** after the windows: the %, a bar coloured by the windows' thresholds, "$12.50
+   of $50.00" and when it resets; the amount alone with no limit; "reached" and a full red bar at the limit.
+   `spend.disclaimer` goes in the tooltip. `severity` is not read. The row may wrap between its parts in a narrow
+   editor. The top bar's item stays on the first window, and shows the extra usage (`extra 25%`) only when every
+   window has reset or none are known.
+4. With extra usage off or absent, the reply records `plan` with no figure, and the line is the windows alone, exactly
+   as before. That change of billing re-sends the `limits` view, so turning extra usage off takes the row away at the
+   next check.
 
 ## 12. Images in a user turn
 

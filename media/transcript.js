@@ -1827,6 +1827,58 @@
     }
   }
 
+  /**
+   * A plan's paid extra usage while it is on (SA-161), drawn after the windows: "Extra usage [bar] 25% $12.50 of
+   * $50.00 resets Jan 1", coloured as the windows are; "Extra usage $12.50" with no monthly limit; "reached" with a
+   * full red bar once the monthly limit is. Claude Code's own words about the figure go in the tooltip. Gives the row,
+   * and the top bar's text, level and tooltip for when no window is left to show there.
+   */
+  function extraUsage(extra, now) {
+    const currency = typeof extra.currency === 'string' && /^[A-Z]{3}$/.test(extra.currency) ? extra.currency : 'USD';
+    const amount = Math.max(0, Number(extra.used) || 0);
+    const limit = typeof extra.limit === 'number' && extra.limit > 0 ? extra.limit : 0;
+    const reached = extra.reached === true;
+    const note = typeof extra.note === 'string' && extra.note ? ` Claude Code adds: "${extra.note}"` : '';
+    const about = `Paid extra usage beyond the plan's limits, this month. Claude Code's own figure for this account, as its /usage shows it, so use on other computers counts too.${note}`;
+    // Read last month: the figure no longer holds once the month has started again, as a window's after its reset.
+    if (typeof extra.resetsAt === 'number' && extra.resetsAt <= now) {
+      return {
+        row: `<span class="limit reset extra" data-window="extra" title="${escText(`Extra usage: started again at 0 on ${new Date(extra.resetsAt).toLocaleDateString()}. The figure read before that no longer holds.`)}">
+        <span class="limit-label">Extra usage</span>
+        <span class="meter"><span data-fill="0"></span></span>
+        <span class="limit-pct">reset</span>
+      </span>`,
+        strip: { text: 'extra reset', level: 'reset', title: 'Extra usage: reset' },
+      };
+    }
+    const reset = typeof extra.resetsAt === 'number' ? resetText(extra.resetsAt) : '';
+    const restart = typeof extra.resetsAt === 'number' ? `, starts again at 0 on ${new Date(extra.resetsAt).toLocaleDateString()}` : '';
+    if (limit) {
+      const pct = reached ? Math.max(100, typeof extra.pct === 'number' ? extra.pct : 0) : typeof extra.pct === 'number' && extra.pct >= 0 ? extra.pct : (amount / limit) * 100;
+      const shown = Math.round(pct);
+      const level = reached ? 'high' : limitLevel(pct);
+      const figure = `${money(amount, currency)} of ${money(limit, currency)}`;
+      const tip = `Extra usage: ${figure} monthly limit${reached ? ', reached' : ` (${shown}%)`}${restart}. ${about}`;
+      return {
+        row: `<span class="limit ${level} extra" data-window="extra" title="${escText(tip)}">
+        <span class="limit-label">Extra usage</span>
+        <span class="meter"><span data-fill="${Math.min(1, pct / 100).toFixed(4)}"></span></span>
+        <span class="limit-pct">${reached ? 'reached' : `${shown}%`}</span>
+        <span class="limit-amount">${escText(figure)}</span>${reset ? `<span class="limit-reset">${escText(reset)}</span>` : ''}
+      </span>`,
+        strip: { text: reached ? 'extra reached' : `extra ${shown}%`, level, title: `Extra usage: ${figure}${reached ? ', limit reached' : ` (${shown}%)`}` },
+      };
+    }
+    const tip = `Extra usage: ${money(amount, currency)}${reached ? ', monthly limit reached' : ', with no monthly limit'}${restart}. ${about}`;
+    return {
+      row: `<span class="limit${reached ? ' high' : ''} extra" data-window="extra" title="${escText(tip)}">
+        <span class="limit-label">Extra usage</span>${reached ? '<span class="limit-pct">reached</span>' : ''}
+        <span class="limit-amount">${escText(money(amount, currency))}</span>
+      </span>`,
+      strip: { text: reached ? 'extra reached' : `extra ${money(amount, currency)}`, level: reached ? 'high' : '', title: `Extra usage: ${money(amount, currency)}${reached ? ', limit reached' : ''}` },
+    };
+  }
+
   function renderLimits() {
     if (!limitsBox) return;
     const strip = document.getElementById('strip-limits');
@@ -1838,15 +1890,17 @@
     limitsBox.setAttribute('aria-label', 'Plan usage limits');
     const now = Date.now();
     const windows = (Array.isArray(limits?.windows) ? limits.windows : []).filter((w) => typeof w?.usedPct === 'number');
+    // A plan's extra usage, only while it is on: with it off the extension sends none, and the line is the windows.
+    const extra = limits?.extra && typeof limits.extra === 'object' && typeof limits.extra.used === 'number' ? extraUsage(limits.extra, now) : undefined;
     // A window whose reset has passed no longer holds the figure it had: it shows as reset, not as that figure. The
     // extension marks one that had passed when it sent them; one that passes while the page is open is caught here.
     const isReset = (w) => w.reset === true || (typeof w.resetsAt === 'number' && w.resetsAt <= now);
     // With no figures, the line is just the way to get some. (Not the class "empty", which is the empty
     // conversation's big centred placeholder.)
     limitsBox.hidden = false;
-    limitsBox.classList.toggle('no-figures', !windows.length);
-    if (strip) strip.hidden = !windows.length;
-    if (!windows.length) {
+    limitsBox.classList.toggle('no-figures', !windows.length && !extra);
+    if (strip) strip.hidden = !windows.length && !extra;
+    if (!windows.length && !extra) {
       limitsBox.classList.remove('stale');
       limitsBox.innerHTML = `<span class="limits-title"><i class="codicon codicon-dashboard"></i>Plan usage</span>${checkControl()}`;
       return;
@@ -1872,10 +1926,16 @@
         <span class="limit-pct">${pct(w)}%</span>${reset ? `<span class="limit-reset">${escText(reset)}</span>` : ''}
       </span>`;
     });
+    if (extra) rows.push(extra.row);
     const read = fresh ? 'Read just now' : `Read ${duration(age)} ago`;
     limitsBox.innerHTML = `<span class="limits-title"><i class="codicon codicon-dashboard"></i>Plan usage</span>${rows.join('')}<span class="limits-age" title="When they were last read">${read}</span>${checkControl()}`;
     applyFills(limitsBox);
-    if (strip) {
+    // The top bar keeps the first window, as before, unless no window is left to show: then the extra usage.
+    if (strip && extra && windows.every(isReset)) {
+      strip.className = `strip-limits${extra.strip.level ? ` ${extra.strip.level}` : ''}${limitsBox.classList.contains('stale') ? ' stale' : ''}`;
+      strip.title = extra.strip.title;
+      strip.innerHTML = `<i class="codicon codicon-dashboard"></i>${escText(extra.strip.text)}`;
+    } else if (strip) {
       const first = windows[0];
       const reset = isReset(first);
       strip.className = `strip-limits ${reset ? 'reset' : limitLevel(first.usedPct)}${limitsBox.classList.contains('stale') ? ' stale' : ''}`;

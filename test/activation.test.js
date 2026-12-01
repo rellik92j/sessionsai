@@ -2974,7 +2974,7 @@ setInterval(() => {}, 1000);
   }
 });
 
-test("Plan usage: an API-billed login's check turns the line into this month's API spend, against the limit setting (SA-160)", async () => {
+test("Plan usage: an API-billed login's check turns the line into this month's API spend, against the limit setting (SA-160); a plan's extra usage goes with its windows (SA-161)", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-chat-'));
   const projectsDir = path.join(root, 'claude');
   const repo = path.join(root, 'repo');
@@ -2995,6 +2995,7 @@ const NO_PLAN = { session: { total_cost_usd: 0 }, subscription_type: null, rate_
 const ACCOUNT = {
   api: { tokenSource: 'none', apiKeySource: 'ANTHROPIC_API_KEY', apiProvider: 'firstParty' },
   plan: { subscriptionType: 'Claude Plan-test', apiProvider: 'firstParty' },
+  'plan-extra': { subscriptionType: 'Claude Max', apiProvider: 'firstParty' },
   token: { tokenSource: 'CLAUDE_CODE_OAUTH_TOKEN', apiProvider: 'firstParty' },
   enterprise: { subscriptionType: 'Claude Enterprise', apiProvider: 'firstParty' },
 }[mode];
@@ -3002,6 +3003,16 @@ const USAGE = {
   api: NO_PLAN,
   token: NO_PLAN,
   plan: { subscription_type: 'plan-test', rate_limits_available: true, rate_limits: { five_hour: { utilization: 17, resets_at: new Date(Date.now() + 3600_000).toISOString() } }, behaviors: null },
+  'plan-extra': {
+    subscription_type: 'max',
+    rate_limits_available: true,
+    rate_limits: {
+      five_hour: { utilization: 17, resets_at: new Date(Date.now() + 3600_000).toISOString() },
+      extra_usage: { is_enabled: true, monthly_limit: 5000, used_credits: 1250, utilization: 25, currency: 'USD', decimal_places: 2, disabled_reason: null, spend_limit_reached: false },
+      spend: { used: { amount_minor: 1250, currency: 'USD', exponent: 2 }, limit: { amount_minor: 5000, currency: 'USD', exponent: 2 }, percent: 25, severity: 'normal', enabled: true, disabled_reason: null, disclaimer: 'A synthetic disclaimer.' },
+    },
+    behaviors: null,
+  },
   enterprise: {
     subscription_type: 'enterprise',
     rate_limits_available: true,
@@ -3123,7 +3134,34 @@ setInterval(() => {}, 1000);
     await waitFor(() => state.panelPosts.some((m) => m.type === 'limits'), 'the plan figures');
     assert.equal(spendPosts().at(-1).spend, null);
     assert.equal(state.memento.usageBilling.billing, 'plan');
+    const limitsPosts = () => state.panelPosts.filter((m) => m.type === 'limits');
+    assert.equal(limitsPosts().at(-1).limits.extra, undefined, 'no extra usage on this plan');
     await waitFor(() => !alive(spawned[2]), 'the third check process to exit');
+
+    // A Max plan with paid extra usage on (SA-161): the windows, and Claude Code's extra-usage figure with them, on the
+    // Plan usage line, not a spend line, and stored for the next window.
+    setMode('plan-extra');
+    await panel.onMessage({ command: 'checkLimits' });
+    await waitFor(() => limitsPosts().at(-1).limits?.extra, 'the extra usage');
+    const view = limitsPosts().at(-1).limits;
+    assert.deepEqual(view.windows.map((w) => [w.id, w.usedPct]), [['five_hour', 17]]);
+    assert.deepEqual(
+      [view.extra.used, view.extra.limit, view.extra.pct, view.extra.currency, view.extra.note, view.extra.reached],
+      [12.5, 50, 25, 'USD', 'A synthetic disclaimer.', undefined],
+    );
+    assert.ok(view.extra.resetsAt > Date.now() && new Date(view.extra.resetsAt).getDate() === 1, 'starts again on the 1st of next month');
+    assert.equal(spendPosts().at(-1).spend, null, 'still the plan line');
+    assert.deepEqual([state.memento.usageBilling.billing, state.memento.usageBilling.kind, state.memento.usageBilling.reported.used], ['plan', 'Claude Max', 12.5]);
+    await waitFor(() => !alive(spawned[3]), 'the fourth check process to exit');
+
+    // Extra usage turned off: the next check takes it off the line, and the windows stay.
+    setMode('plan');
+    const before = limitsPosts().length;
+    await panel.onMessage({ command: 'checkLimits' });
+    await waitFor(() => limitsPosts().length > before && !limitsPosts().at(-1).limits.extra, 'the extra usage to go');
+    assert.deepEqual(limitsPosts().at(-1).limits.windows.map((w) => w.id), ['five_hour']);
+    assert.equal(state.memento.usageBilling.reported, undefined);
+    await waitFor(() => !alive(spawned[4]), 'the fifth check process to exit');
     await require(bundle).deactivate();
     assert.deepEqual(state.errors, []);
 
@@ -3132,7 +3170,7 @@ setInterval(() => {}, 1000);
     await activateWithSidebar(fresh);
     await fresh.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${IDS[0]}` });
     assert.equal(attr(fresh.panels[0].webview.html, 'spend').limit, 20);
-    assert.equal(spawned.length, 3, 'no check started by itself');
+    assert.equal(spawned.length, 5, 'no check started by itself');
     await require(bundle).deactivate();
     assert.deepEqual(fresh.errors, []);
 
@@ -3148,7 +3186,7 @@ setInterval(() => {}, 1000);
     assert.equal(attr(tokenState.panels[0].webview.html, 'spend'), null);
     assert.deepEqual(tokenState.panelPosts.filter((m) => m.type === 'apiSpend'), []);
     assert.deepEqual(tokenState.memento.usageBilling && { ...tokenState.memento.usageBilling, at: 0 }, { billing: 'plan', at: 0 }, 'a plan, with no kind');
-    await waitFor(() => !alive(spawned[3]), 'the setup-token check process to exit');
+    await waitFor(() => !alive(spawned[5]), 'the setup-token check process to exit');
     await require(bundle).deactivate();
     assert.deepEqual(tokenState.errors, []);
 
@@ -3166,7 +3204,7 @@ setInterval(() => {}, 1000);
     assert.deepEqual(switched.panelPosts.filter((m) => m.type === 'apiSpend').map((m) => m.spend), [null], 'the spend line goes');
     await switched.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${IDS[1]}` });
     assert.equal(attr(switched.panels[1].webview.html, 'spend'), null, 'a tab opened now has the plan row');
-    await waitFor(() => !alive(spawned[4]), 'the switched check process to exit');
+    await waitFor(() => !alive(spawned[6]), 'the switched check process to exit');
     await require(bundle).deactivate();
     assert.deepEqual(switched.errors, []);
 
@@ -3187,8 +3225,8 @@ setInterval(() => {}, 1000);
     limited.config.apiSpendLimitUsd = 30;
     limited.changeConfig('apiSpendLimitUsd');
     assert.deepEqual(limited.panelPosts.filter((m) => m.type === 'apiSpend').map((m) => m.spend), [null]);
-    await waitFor(() => !alive(spawned[5]), 'the limited check process to exit');
-    assert.equal(spawned.length, 6, 'no check started by itself');
+    await waitFor(() => !alive(spawned[7]), 'the limited check process to exit');
+    assert.equal(spawned.length, 8, 'no check started by itself');
     await require(bundle).deactivate();
     assert.deepEqual(limited.errors, []);
   } finally {

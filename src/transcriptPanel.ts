@@ -903,6 +903,16 @@ export class TranscriptPanels {
     return stored && (!own || stored.at > own.at) ? stored : own;
   }
 
+  /**
+   * The Plan usage line's figures for the page: the newest windows, and the plan's extra usage from the billing last
+   * learned, when that is a plan whose get_usage reported extra usage on (SA-161).
+   */
+  private currentLimitsView(): LimitsView | undefined {
+    const billing = this.currentBillingRecord();
+    const extra = billing?.billing === 'plan' && billing.reported ? { ...billing.reported, at: billing.at } : undefined;
+    return limitsView(this.currentLimits(), Date.now(), extra);
+  }
+
   /** A chat read the usage limits: kept, stored, and sent to every Claude Code session's tab. */
   private gotLimits(limits: UsageLimits): void {
     const merged = mergeLimits(this.currentLimits(), limits);
@@ -912,7 +922,7 @@ export class TranscriptPanels {
     } catch {
       // Not stored: the open tabs still show them.
     }
-    this.postLimits({ type: 'limits', limits: limitsView(merged) });
+    this.postLimits({ type: 'limits', limits: this.currentLimitsView() });
     // Plan figures from any source mean a subscription login when it was API-billed before: an API key gets no
     // rate_limit_event. A seat billed by usage is left to get_usage, which says so with every check (gotBilling).
     if (this.currentBilling() === 'api') {
@@ -938,18 +948,25 @@ export class TranscriptPanels {
 
   /**
    * A check, a chat's get_usage or figures read told how the login is billed: kept and stored with the time it was
-   * learned (which a check by itself counts from), and the spend line follows when it changed.
+   * learned (which a check by itself counts from), and the spend line follows when it changed. So does a plan's extra
+   * usage on the Plan usage line, when it was there before or is now.
    */
   private gotBilling(info: BillingInfo): void {
-    const changed = !sameBilling(this.currentBillingRecord(), info);
+    const before = this.currentBillingRecord();
+    const changed = !sameBilling(before, info);
     this.billing = { ...info, at: Date.now() };
     try {
       this.hooks.billing?.save(this.billing);
     } catch {
       // Not stored: this window still knows.
     }
-    if (changed) {
-      this.refreshSpend();
+    if (!changed) {
+      return;
+    }
+    this.refreshSpend();
+    const extra = (b: BillingInfo | undefined) => b?.billing === 'plan' && !!b.reported;
+    if (extra(before) || extra(info)) {
+      this.postLimits({ type: 'limits', limits: this.currentLimitsView() ?? null });
     }
   }
 
@@ -2355,7 +2372,7 @@ export class TranscriptPanels {
             }
           : undefined,
       liveNotice: run ? undefined : this.liveHtml(tab),
-      limits: !run && isClaude(session) ? { view: limitsView(this.currentLimits()), checking: this.usageChecker.busy, spend: this.currentSpend() } : undefined,
+      limits: !run && isClaude(session) ? { view: this.currentLimitsView(), checking: this.usageChecker.busy, spend: this.currentSpend() } : undefined,
       keepWarm: !run && !draft && isClaude(session) ? { view: this.keepWarmViewFor(session) } : undefined,
       draft,
       adoptedFrom: tab.adoptedFrom,

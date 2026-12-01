@@ -29,7 +29,8 @@
 //                 5-hour window in the first such turn, 86% in later ones, and 12% of the weekly window
 // A get_usage control request is answered with the figures the last rate_limit_event gave (none before one), as a
 // subscription's; while <CLAUDE_CONFIG_DIR>/e2e-api-billing exists, as an API-key login's (apiBilled, SA-160), and
-// then the `initialize` reply carries that login's `account` and each init its `apiKeySource` (API_ACCOUNT).
+// then the `initialize` reply carries that login's `account` and each init its `apiKeySource` (API_ACCOUNT). While
+// <CLAUDE_CONFIG_DIR>/e2e-extra-usage says `on` or `off`, a plan's reply also has the extra usage blocks (SA-161).
 // Started with no --resume and --no-session-persistence ("Check now"), it only answers initialize (with the login's
 // account) and get_usage; see below.
 // A remote_control control request turns Remote Control on or off (docs/dev/claude-stream-json.md section 10), with a
@@ -109,6 +110,24 @@ const API_USAGE = { session: { total_cost_usd: 0 }, subscription_type: null, rat
 const API_ACCOUNT = { tokenSource: 'none', apiKeySource: 'ANTHROPIC_API_KEY', apiProvider: 'firstParty' };
 /** What `initialize` says about the subscription login the stand-in otherwise is. */
 const PLAN_ACCOUNT = { subscriptionType: 'Claude Stand-in', apiProvider: 'firstParty' };
+/**
+ * While <CLAUDE_CONFIG_DIR>/e2e-extra-usage holds `on` or `off`, a plan's get_usage reply also carries the paid extra
+ * usage blocks, `extra_usage` and `spend` (SA-161), in a real Pro reply's shape (doc section 11) with synthetic values:
+ * on, $12.50 of a $50.00 monthly limit (25%); off, the same numbers with `is_enabled`/`enabled` false and a
+ * `disabled_reason`, as a Pro plan without extra usage sends them. With no file, neither block is sent.
+ */
+function extraUsageBlocks() {
+  const file = path.join(process.env.CLAUDE_CONFIG_DIR ?? '', 'e2e-extra-usage');
+  const mode = existsSync(file) ? readFileSync(file, 'utf8').trim() : '';
+  if (mode !== 'on' && mode !== 'off') return {};
+  const on = mode === 'on';
+  const reason = on ? null : 'synthetic_reason';
+  const money = (amount_minor) => ({ amount_minor, currency: 'USD', exponent: 2 });
+  return {
+    extra_usage: { is_enabled: on, monthly_limit: 5000, used_credits: 1250, utilization: 25, currency: 'USD', decimal_places: 2, disabled_reason: reason, user_disabled: false, spend_limit_reached: false, credits_can_pay: 'synthetic', credits_ever_enabled: true, daily: null, weekly: null },
+    spend: { used: money(1250), limit: money(5000), percent: 25, severity: 'normal', enabled: on, disabled_reason: reason, cap: { money: null, credits: { amount_minor: 0, exponent: 2 } }, balance: null, auto_reload: null, disclaimer: 'A synthetic disclaimer for the e2e run.', can_purchase_credits: false, can_toggle: on },
+  };
+}
 
 function note(event, extra = {}) {
   if (eventsFile) {
@@ -169,7 +188,7 @@ if (!args.includes('--resume') && args.includes('--no-session-persistence') && a
               request_id: msg.request_id,
               response: api
                 ? API_USAGE
-                : { session: { total_cost_usd: 0 }, subscription_type: 'stand-in', rate_limits_available: true, rate_limits: { five_hour: window(23, reset(2)), seven_day: window(64, reset(50)), seven_day_opus: null }, behaviors: null },
+                : { session: { total_cost_usd: 0 }, subscription_type: 'stand-in', rate_limits_available: true, rate_limits: { five_hour: window(23, reset(2)), seven_day: window(64, reset(50)), seven_day_opus: null, ...extraUsageBlocks() }, behaviors: null },
             },
           }) + '\n',
         );
@@ -347,7 +366,7 @@ function usageReply(requestId) {
             session: { total_cost_usd: 0 },
             subscription_type: 'stand-in',
             rate_limits_available: !!usage,
-            rate_limits: usage ? { five_hour: window(usage.five, usage.fiveReset), seven_day: window(usage.week, usage.weekReset), seven_day_opus: null } : null,
+            rate_limits: usage ? { five_hour: window(usage.five, usage.fiveReset), seven_day: window(usage.week, usage.weekReset), seven_day_opus: null, ...extraUsageBlocks() } : null,
             behaviors: null,
           },
     },

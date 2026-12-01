@@ -2244,9 +2244,11 @@ test("usage limits: get_usage with initialize's account tells an API key from a 
 });
 
 test('usage limits: a plan says plan, and an Enterprise seat billed by usage brings its spend figure (SA-160)', async () => {
+  // A plan with extra usage on brings that figure along (SA-161); with it off, the plan alone.
   const pro = await billingTurn({ name: 'pro', usage: 'usage-pro' });
-  assert.deepEqual(pro.billing, [{ billing: 'plan', kind: 'Claude Pro' }]);
+  assert.deepEqual(pro.billing, [{ billing: 'plan', kind: 'Claude Pro', reported: { used: 0, currency: 'USD', limit: 20, pct: 0 } }]);
   assert.equal(pro.limits.length, 1);
+  assert.deepEqual((await billingTurn({ name: 'pro', usage: 'usage-pro-extra-off' })).billing, [{ billing: 'plan', kind: 'Claude Pro' }]);
   const ent = await billingTurn({ name: 'enterprise', usage: 'usage-enterprise-spend-limit' });
   assert.deepEqual(ent.billing, [{ billing: 'usage', kind: 'Claude Enterprise, billed by usage', reported: { used: 125.5, currency: 'USD', limit: 500, pct: 25, note: 'Synthetic disclaimer about how spend is counted.' } }]);
   assert.deepEqual(ent.limits, [], 'no windows');

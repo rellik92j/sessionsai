@@ -27,6 +27,12 @@ The figures belong to your account, not to one session, so every Claude Code tra
 
 While a Claude Code transcript is open and in view, the figures refresh by themselves once they are more than 15 minutes old, so working in a terminal doesn't leave them hours behind. Click **Check now** on the Plan usage line to read them fresh at any time: it asks Claude Code for them in a second or so, without starting a chat or touching a session.
 
+#### Extra usage
+
+If your plan has paid extra usage turned on (what Claude Code's `/usage` calls usage credits), the line adds **Extra usage** after the windows: what you've spent this month against your monthly limit, in the currency Claude Code gives, for example "25% $12.50 of $50.00", with a bar coloured like the windows' and when the month starts again. With no monthly limit, it shows the amount alone. Once the limit is reached, it reads **reached** with a full red bar. The tooltip carries Claude Code's own note about the figure, which counts use on every computer. With extra usage turned off, the line shows the windows only.
+
+The top bar keeps showing the 5-hour figure. Only when every window has reset, or none are known, does it show the extra usage instead (`extra 25%`).
+
 #### API billing: API spend
 
 If Claude Code is billed through the Claude API rather than a Pro or Max plan, there are no 5-hour or weekly limits. That covers an API key, a Claude Console login, a key from an `apiKeyHelper`, and Amazon Bedrock or Google Vertex AI. Once Claude Code says so, after **Check now** or a reply in [Chat here](chat-here.md), the line becomes **API spend**, followed by the kind of login it found (for example "API key" or "Console login"). It shows what your Claude Code sessions have cost so far this calendar month, at Claude API list prices.

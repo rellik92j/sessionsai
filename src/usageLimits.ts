@@ -4,6 +4,8 @@
  * (docs/dev/claude-stream-json.md section 11). Both are formats Claude Code owns: anything unknown is skipped.
  */
 
+import type { ReportedSpend } from './loginBilling';
+
 /** One usage window. */
 export interface LimitWindow {
   /** The CLI's key: `five_hour`, `seven_day`, `seven_day_<model>`. */
@@ -73,6 +75,17 @@ export function windowLabel(id: string): string {
 export interface LimitsView {
   at: number;
   windows: (LimitWindow & { label: string; reset: boolean })[];
+  /**
+   * The plan's paid extra usage while it is on (SA-161): Claude Code's figure from the last get_usage reply, drawn after
+   * the windows. `at` is when that reply came; `resetsAt` the 1st of the month after, as Claude Code's /usage draws it.
+   */
+  extra?: ReportedSpend & { at: number; resetsAt: number };
+}
+
+/** Midnight on the 1st of the month after `now`'s, local time. */
+function nextMonth(now: number): number {
+  const d = new Date(now);
+  return new Date(d.getFullYear(), d.getMonth() + 1, 1).getTime();
 }
 
 /** The window's reset time has passed by `now`: the figure read before it no longer holds. */
@@ -80,8 +93,17 @@ export function isReset(w: LimitWindow, now = Date.now()): boolean {
   return w.resetsAt !== undefined && w.resetsAt <= now;
 }
 
-export function limitsView(limits: UsageLimits | undefined, now = Date.now()): LimitsView | undefined {
-  return limits && { at: limits.at, windows: limits.windows.map((w) => ({ ...w, label: windowLabel(w.id), reset: isReset(w, now) })) };
+/**
+ * `extra` is the plan's extra usage as last read, with when it was read; with no windows known it still shows, so the
+ * view is undefined only when there is neither.
+ */
+export function limitsView(limits: UsageLimits | undefined, now = Date.now(), extra?: ReportedSpend & { at: number }): LimitsView | undefined {
+  if (!limits && !extra) {
+    return undefined;
+  }
+  const windows = (limits?.windows ?? []).map((w) => ({ ...w, label: windowLabel(w.id), reset: isReset(w, now) }));
+  // The 1st after the figure was read: one read last month no longer holds, and the page shows it as reset.
+  return { at: limits?.at ?? extra?.at ?? now, windows, ...(extra ? { extra: { ...extra, resetsAt: nextMonth(extra.at) } } : {}) };
 }
 
 /**

@@ -106,3 +106,19 @@ test('a window whose reset has passed is marked reset, even read back with no ne
   // A window with no reset time is never marked reset.
   assert.equal(limitsView({ at: 0, windows: [{ id: 'five_hour', usedPct: 5 }] }, Date.parse('2030-01-01')).windows[0].reset, false);
 });
+
+test("a plan's extra usage goes with the windows, starting again on the 1st after it was read (SA-161)", () => {
+  const limits = limitsFromRateLimitEvent(lines[0], NOW);
+  const readAt = new Date(2026, 10, 30, 15, 0).getTime();
+  const extra = { used: 12.5, currency: 'USD', limit: 50, pct: 25, at: readAt };
+  const v = limitsView(limits, NOW, extra);
+  assert.deepEqual(v.windows.map((w) => w.id), ['five_hour', 'seven_day'], 'the windows as before');
+  assert.equal(v.at, limits.at, "the windows' read time");
+  assert.deepEqual(v.extra, { ...extra, resetsAt: new Date(2026, 11, 1).getTime() });
+  // Without it, the view is exactly as before.
+  assert.deepEqual(limitsView(limits, NOW, undefined), limitsView(limits, NOW));
+  assert.equal('extra' in limitsView(limits, NOW), false);
+  // No windows known: the extra usage alone, with its own read time.
+  const alone = limitsView(undefined, NOW, extra);
+  assert.deepEqual([alone.windows, alone.at, alone.extra.used], [[], readAt, 12.5]);
+});
