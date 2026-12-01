@@ -678,8 +678,42 @@ body.header-pinned .topbar { box-shadow: none; background: var(--vscode-editor-b
 }
 .tool-body pre.error { color: var(--red); }
 .diff { display: flex; flex-direction: column; gap: 4px; }
-.diff pre.del { background: color-mix(in srgb, var(--vscode-diffEditor-removedTextBackground, rgba(255, 0, 0, 0.2)) 100%, transparent); border-left: 3px solid var(--red); }
-.diff pre.add { background: color-mix(in srgb, var(--vscode-diffEditor-insertedTextBackground, rgba(0, 255, 0, 0.15)) 100%, transparent); border-left: 3px solid var(--green); }
+/* An edit's change as a unified line diff, in the diff editor's colours: line numbers before and after, a sign, the line. */
+.line-diff {
+  display: block;
+  max-height: 380px;
+  overflow: auto;
+  padding: 6px 0;
+  border-radius: 8px;
+  background: var(--vscode-textCodeBlock-background, var(--subtle));
+}
+.line-diff table { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 12px; line-height: 1.5; }
+.line-diff td { padding: 0; vertical-align: top; }
+.line-diff td.ln {
+  width: 1%;
+  padding: 0 4px 0 8px;
+  text-align: right;
+  white-space: nowrap;
+  color: var(--vscode-editorLineNumber-foreground, var(--muted));
+  user-select: none;
+}
+.line-diff td.sign { width: 1%; padding: 0 6px 0 8px; white-space: pre; color: var(--muted); user-select: none; }
+.line-diff td.code { padding: 0 12px 0 0; white-space: pre-wrap; word-break: break-word; }
+.line-diff tr.del { background: var(--vscode-diffEditor-removedLineBackground, rgba(255, 0, 0, 0.1)); }
+.line-diff tr.add { background: var(--vscode-diffEditor-insertedLineBackground, rgba(155, 185, 85, 0.12)); }
+.line-diff tr.del td.sign { color: var(--red); }
+.line-diff tr.add td.sign { color: var(--green); }
+.line-diff tr.del .w { background: var(--vscode-diffEditor-removedTextBackground, rgba(255, 0, 0, 0.25)); border-radius: 2px; }
+.line-diff tr.add .w { background: var(--vscode-diffEditor-insertedTextBackground, rgba(156, 204, 44, 0.3)); border-radius: 2px; }
+.line-diff tr.gap td { padding: 1px 0; text-align: center; color: var(--muted); user-select: none; }
+/* High contrast themes give the diff borders, not fills. */
+body.vscode-high-contrast .line-diff tr.del,
+body.vscode-high-contrast .line-diff tr.add { background: none; }
+body.vscode-high-contrast .line-diff tr.del td.sign { box-shadow: inset 2px 0 var(--vscode-diffEditor-removedTextBorder, var(--red)); }
+body.vscode-high-contrast .line-diff tr.add td.sign { box-shadow: inset 2px 0 var(--vscode-diffEditor-insertedTextBorder, var(--green)); }
+body.vscode-high-contrast .line-diff tr.del .w { background: none; outline: 1px dashed var(--vscode-diffEditor-removedTextBorder, var(--red)); outline-offset: -1px; }
+body.vscode-high-contrast .line-diff tr.add .w { background: none; outline: 1px dashed var(--vscode-diffEditor-insertedTextBorder, var(--green)); outline-offset: -1px; }
+.diff-more { margin-top: 4px; font-size: 12px; color: var(--muted); }
 
 body.hide-tools .tool-group { display: none; }
 

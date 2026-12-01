@@ -6,7 +6,11 @@ Click a session in the sidebar to open its transcript. Your prompts are on the r
 
 ## Reading a session
 
-- Each tool call is a compact row with a ✓ or ✗. Click it to see the input and output. File edits show as a red/green diff.
+- Each tool call is a compact row with a ✓ or ✗. Click it to see the input and output.
+- A file edit opens to a line diff, in the colours of VS Code's diff editor: removed lines, added lines and the unchanged lines around them, with the words that changed within a line marked. The label counts the lines removed and added.
+  - For a Claude Code session, the diff is the one Claude Code logged, with the file's line numbers before and after in the margin, and `⋯` between parts of the file far apart. Edits from older versions of Claude Code, and GitHub Copilot CLI edits, show the same kind of diff worked out from the replaced and replacement text, without line numbers.
+  - A Claude Code Write that created a file shows its content, every line added. One that replaced a whole file shows how the file changed.
+  - A long diff stops after 200 lines (fewer when the lines are long) and says how many more there are.
 - If you changed a Claude Code edit or new file before allowing it (with [Edit, then allow](chat-here.md#see-and-change-a-file-edit-before-you-allow-it), or in the Claude Code extension's own diff), its row shows what was actually written, not what Claude proposed. The row is marked **edited by you**, and opened it says "You changed Claude's proposal before allowing it. This is what ran." The session's own edits of that file, from [Session details](#session-details), show the same text with the same note.
 - Hide tool calls to read just the conversation, or jump straight to the latest message.
 - Each prompt shows what Claude's reply to it cost at API prices and how long it took, beside the prompt and in the Session details prompt list, with a bar against the costliest one.

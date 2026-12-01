@@ -51,6 +51,7 @@ import {
 } from './keepWarmView';
 import { LiveProcess, LiveSessions, LiveTaskProgress, liveWarning, readRunningTasks, renderLiveNotice, RunningTask, settleWaitingFromDisk, tasksOf } from './liveSessions';
 import { launchFolder } from './launchFolder';
+import { changeCounts, editChange, renderChange } from './lineDiff';
 import { fixImageRanges, readLoggedImages } from './loggedImages';
 import { renderMarkdown } from './markdown';
 import { projectName, projectPath, SessionModel } from './model';
@@ -3142,8 +3143,12 @@ function renderTool(p: ToolPart): string {
         : '<i class="codicon codicon-check status ok" title="Succeeded"></i>';
   // An Edit or Write the user changed before allowing it: what ran is shown, with a note saying so.
   const edited = p.userModified ? `<div class="tool-edited-note"><i class="codicon codicon-edit"></i><span>${escapeHtml(USER_MODIFIED_NOTE)}</span></div>` : '';
-  const input = p.diff
-    ? `${edited}<div class="pane-label">Change</div><div class="diff"><pre class="del">${escapeHtml(p.diff.before)}</pre><pre class="add">${escapeHtml(p.diff.after)}</pre></div>`
+  // An edit's change as a line diff: the logged hunks with line numbers, a new file's lines, or the edit's own text.
+  const change = editChange(p);
+  const counts = change && changeCounts(change);
+  const tally = counts ? [counts.removed ? `−${counts.removed}` : '', counts.added ? `+${counts.added}` : ''].filter(Boolean).join(' ') : '';
+  const input = change
+    ? `${edited}<div class="pane-label">Change${tally ? ` <span>${tally}</span>` : ''}</div>${renderChange(change)}`
     : `${edited}<div class="pane-label">Input</div><pre>${escapeHtml(p.input)}</pre>`;
   const output = p.result
     ? `<div class="pane-label">${declined ? 'Declined by a hook' : p.result.isError ? 'Error' : 'Output'} <span>${lineCount(p.result.text)} lines</span></div><pre class="${p.result.isError ? 'error' : ''}">${escapeHtml(p.result.text || '(empty)')}</pre>`

@@ -200,6 +200,16 @@ class ClaudeLog {
 const SETTINGS_BEFORE = `        <FontSizePicker />`;
 const SETTINGS_AFTER = `        <ThemeToggle value={theme} onChange={setTheme} />
         <FontSizePicker />`;
+/** The edit's change as Claude Code logs it, with the file's line numbers, so the transcript shows it as a line diff. */
+const SETTINGS_PATCH = [
+  {
+    oldStart: 22,
+    oldLines: 5,
+    newStart: 22,
+    newLines: 6,
+    lines: ['     <section className="settings">', '       <h2>Appearance</h2>', '       <div className="settings-row">', '+        <ThemeToggle value={theme} onChange={setTheme} />', '         <FontSizePicker />', '       </div>'],
+  },
+];
 
 const USE_THEME = `import { useEffect, useState } from 'react';
 
@@ -267,7 +277,9 @@ function darkModeSession(now) {
   log.tool('Bash', { command: 'npm test', description: 'Run the full suite' }, 'Test Suites: 24 passed, 24 total\nTests:       161 passed, 161 total', { grow: 8_000 });
   log.tool('TodoWrite', todos(2, 2), 'Todos have been modified successfully.');
   // The edit the transcript shot opens, just above the reply with the table.
-  log.tool('Edit', { file_path: src('pages', 'SettingsPage.tsx'), old_string: SETTINGS_BEFORE, new_string: SETTINGS_AFTER, replace_all: false }, `The file ${src('pages', 'SettingsPage.tsx')} has been updated successfully.`);
+  log.tool('Edit', { file_path: src('pages', 'SettingsPage.tsx'), old_string: SETTINGS_BEFORE, new_string: SETTINGS_AFTER, replace_all: false }, `The file ${src('pages', 'SettingsPage.tsx')} has been updated successfully.`, {
+    toolUseResult: { filePath: src('pages', 'SettingsPage.tsx'), oldString: SETTINGS_BEFORE, newString: SETTINGS_AFTER, originalFile: null, structuredPatch: SETTINGS_PATCH, userModified: false, replaceAll: false },
+  });
   log.text(
     [
       "The toggle is in. Here's how it behaves:",

@@ -200,6 +200,65 @@ function editedLog(cwd, log) {
   log.text(12, 'The greeting is changed.');
 }
 
+const PATCH_PROMPT = 'E2E transcript edit with line numbers';
+const WRITE_PROMPT = 'E2E transcript write rows';
+
+/**
+ * Two Edits whose results log a structuredPatch (docs/dev/claude-stream-json.md section 20): one with two hunks deep in
+ * the file, and one long enough to clip. Neither has an originalFile, as for a file of 10,000 characters or more.
+ */
+function patchLog(cwd, log) {
+  const file = path.join(cwd, 'src', 'server.ts');
+  log.user(0, PATCH_PROMPT);
+  const edit = log.tool(5, 'Edit', { file_path: file, old_string: '  const port = 3000;', new_string: '  const port = Number(process.env.PORT ?? 3000);', replace_all: false });
+  log.result(8, edit, `The file ${file} has been updated successfully.`, {
+    extra: {
+      toolUseResult: {
+        filePath: file,
+        oldString: '  const port = 3000;',
+        newString: '  const port = Number(process.env.PORT ?? 3000);',
+        originalFile: null,
+        structuredPatch: [
+          { oldStart: 41, oldLines: 7, newStart: 41, newLines: 7, lines: [' export function start() {', '   const app = createApp();', '   app.use(logger());', '-  const port = 3000;', '+  const port = Number(process.env.PORT ?? 3000);', '   app.listen(port);', '   return app;', ' }'] },
+          { oldStart: 120, oldLines: 3, newStart: 120, newLines: 4, lines: [' // Routes', '+app.get(\'/health\', ok);', ' app.get(\'/users\', listUsers);', ' app.get(\'/orders\', listOrders);'] },
+        ],
+        userModified: false,
+        replaceAll: false,
+      },
+    },
+  });
+  const body = Array.from({ length: 240 }, (_, i) => `export const value${i} = ${i};`);
+  const big = log.tool(12, 'Edit', { file_path: path.join(cwd, 'src', 'values.ts'), old_string: 'export {};', new_string: body.join('\n'), replace_all: false });
+  log.result(15, big, 'The file src/values.ts has been updated successfully.', {
+    extra: { toolUseResult: { filePath: path.join(cwd, 'src', 'values.ts'), originalFile: null, structuredPatch: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 240, lines: ['-export {};', ...body.map((l) => `+${l}`)] }], userModified: false, replaceAll: false } },
+  });
+  log.text(20, 'The port comes from the environment now.');
+}
+
+const NOTES = '# Release notes\n\n- Faster start-up\n- A health check\n';
+
+/** A Write that created a file (`type: "create"`, an empty structuredPatch) and one that overwrote it (`type: "update"`). */
+function writeLog(cwd, log) {
+  const file = path.join(cwd, 'NOTES.md');
+  log.user(0, WRITE_PROMPT);
+  const create = log.tool(5, 'Write', { file_path: file, content: NOTES });
+  log.result(8, create, `File created successfully at: ${file}`, { extra: { toolUseResult: { type: 'create', filePath: file, content: NOTES, structuredPatch: [], originalFile: null } } });
+  const after = NOTES.replace('- A health check', '- A /health check');
+  const overwrite = log.tool(12, 'Write', { file_path: file, content: after });
+  log.result(15, overwrite, `The file ${file} has been updated successfully.`, {
+    extra: {
+      toolUseResult: {
+        type: 'update',
+        filePath: file,
+        content: after,
+        structuredPatch: [{ oldStart: 1, oldLines: 4, newStart: 1, newLines: 4, lines: [' # Release notes', ' ', ' - Faster start-up', '-- A health check', '+- A /health check'] }],
+        originalFile: NOTES,
+      },
+    },
+  });
+  log.text(20, 'The notes are written.');
+}
+
 // ---------- search ----------
 
 const NEEDLE = 'zephyrquartz';
@@ -715,12 +774,15 @@ export default {
           await waitFor(`tool row ${i + 1} to open`, async () => (await row(i)).evaluate((el) => el.open));
           return (await row(i)).locator('.tool-body').innerText();
         };
-        // An edit shows what it replaced and what it put there.
+        // An edit shows what it replaced and what it put there. Its log has no structuredPatch, so it is a line diff of
+        // the edit's own text, with no line numbers (SA-167).
         const edit = await open(0);
         assert(/slow/.test(edit) && /fast/.test(edit), `the edit's body should show its change; it shows "${edit}"`);
-        const diff = await (await row(0)).locator('.diff').innerText();
-        assert(/const mode = "slow"/.test(diff) && /const mode = "fast"/.test(diff), 'the edit shows as a diff');
-        assert((await (await row(0)).locator('.diff pre.del').count()) === 1 && (await (await row(0)).locator('.diff pre.add').count()) === 1, 'the diff has a removed and an added side');
+        const diff = (await row(0)).locator('.line-diff');
+        const lines = await diff.locator('tr').evaluateAll((trs) => trs.map((tr) => [tr.className, tr.querySelector('.code')?.textContent]));
+        assert(JSON.stringify(lines) === JSON.stringify([['del', 'const mode = "slow";'], ['add', 'const mode = "fast";']]), `the edit shows as a removed line, then an added one; it shows ${JSON.stringify(lines)}`);
+        assert((await diff.locator('td.ln').count()) === 0, 'with no logged patch there are no line numbers');
+        assert(JSON.stringify(await diff.locator('.w').allInnerTexts()) === JSON.stringify(['slow', 'fast']), 'the changed word is marked on both lines');
         // A command shows its input and its output.
         const ok = await open(1);
         assert(/npm test/.test(ok) && /12 passing/.test(ok), `the command's body should show input and output; it shows "${ok}"`);
@@ -772,11 +834,83 @@ export default {
         await waitFor('the edited row to open', async () => row.evaluate((el) => el.open));
         const note = await row.locator('.tool-edited-note').innerText();
         assert(/You changed Claude's proposal before allowing it\. This is what ran\./.test(note), `the body should carry the note; it says "${note}"`);
-        // What ran, not what Claude proposed.
-        const added = await row.locator('.diff pre.add').innerText();
+        // What ran, not what Claude proposed, from the logged patch.
+        const added = await row.locator('.line-diff tr.add').innerText();
         assert(/farewell world/.test(added), `the change should show the applied text; it shows "${added}"`);
         const body = await row.locator('.tool-body').innerText();
         assert(!/goodbye world/.test(body), `the proposal should not show; the body is "${body}"`);
+      },
+    },
+    {
+      name: 'transcript-edit-line-numbers',
+      prompt: PATCH_PROMPT,
+      log: (info) => logOf(info, (log) => patchLog(info.cwd, log)),
+      async run(ctx) {
+        await openTranscript(ctx);
+        const row = (i) => page(ctx).then((f) => f.locator('details.tool').nth(i));
+        const open = async (i) => {
+          await (await row(i)).locator('summary').click();
+          await waitFor(`tool row ${i + 1} to open`, async () => (await row(i)).evaluate((el) => el.open));
+          return (await row(i)).locator('.line-diff');
+        };
+        // The logged hunks, as a unified diff: context, removed and added lines, the file's line numbers in a gutter.
+        const diff = await open(0);
+        const lines = await diff.locator('tr').evaluateAll((trs) => trs.map((tr) => [tr.className, ...[...tr.cells].map((c) => c.textContent)].join('|')));
+        const expected = [
+          'ctx|41|41| |export function start() {',
+          'ctx|42|42| |  const app = createApp();',
+          'ctx|43|43| |  app.use(logger());',
+          'del|44||-|  const port = 3000;',
+          'add||44|+|  const port = Number(process.env.PORT ?? 3000);',
+          'ctx|45|45| |  app.listen(port);',
+          'ctx|46|46| |  return app;',
+          'ctx|47|47| |}',
+          'gap|⋯',
+          'ctx|120|120| |// Routes',
+          "add||121|+|app.get('/health', ok);",
+          "ctx|121|122| |app.get('/users', listUsers);",
+          "ctx|122|123| |app.get('/orders', listOrders);",
+        ];
+        assert(JSON.stringify(lines) === JSON.stringify(expected), `the edit's rows should be ${JSON.stringify(expected)}; they are ${JSON.stringify(lines)}`);
+        // What the added line put around the kept "3000;" is marked.
+        const words = await diff.locator('.w').evaluateAll((els) => els.map((e) => [e.closest('tr').className, e.textContent]));
+        assert(JSON.stringify(words) === JSON.stringify([['add', 'Number(process.env.PORT ?? '], ['add', ')']]), `the changed words should be marked; they are ${JSON.stringify(words)}`);
+        // The colours are the diff editor's.
+        const colours = await diff.evaluate((el) => {
+          const bg = (sel) => getComputedStyle(el.querySelector(sel)).backgroundColor;
+          return { del: bg('tr.del'), add: bg('tr.add'), ctx: bg('tr.ctx'), word: bg('tr.add .w') };
+        });
+        assert(colours.del !== colours.ctx && colours.add !== colours.ctx && colours.del !== colours.add && colours.word !== colours.add, `removed, added and context lines, and a changed word, each have their own colour; they are ${JSON.stringify(colours)}`);
+        // A long change shows its first rows and says how many lines are left out.
+        const long = await open(1);
+        assert((await long.locator('tr').count()) === 200, 'a long diff shows 200 rows');
+        const more = await (await row(1)).locator('.diff-more').innerText();
+        assert(/… 41 more lines/.test(more), `the clipped diff should say 41 more lines; it says "${more}"`);
+        assert(/−1 \+240/.test(await (await row(1)).locator('.pane-label').first().innerText()), 'the label counts the lines removed and added');
+      },
+    },
+    {
+      name: 'transcript-write-rows',
+      prompt: WRITE_PROMPT,
+      log: (info) => logOf(info, (log) => writeLog(info.cwd, log)),
+      async run(ctx) {
+        await openTranscript(ctx);
+        const row = (i) => page(ctx).then((f) => f.locator('details.tool').nth(i));
+        const rowsOf = async (i) => {
+          await (await row(i)).locator('summary').click();
+          await waitFor(`tool row ${i + 1} to open`, async () => (await row(i)).evaluate((el) => el.open));
+          return (await row(i)).locator('.line-diff tr').evaluateAll((trs) => trs.map((tr) => [tr.className, ...[...tr.cells].map((c) => c.textContent)].join('|')));
+        };
+        // A Write that created its file: its content, every line added, numbered from 1.
+        const created = await rowsOf(0);
+        const expected = ['add||1|+|# Release notes', 'add||2|+|', 'add||3|+|- Faster start-up', 'add||4|+|- A health check'];
+        assert(JSON.stringify(created) === JSON.stringify(expected), `the new file should show as ${JSON.stringify(expected)}; it shows ${JSON.stringify(created)}`);
+        // One that overwrote it: its diff against the file before, from the log.
+        const overwrote = await rowsOf(1);
+        const diff = ['ctx|1|1| |# Release notes', 'ctx|2|2| |', 'ctx|3|3| |- Faster start-up', 'del|4||-|- A health check', 'add||4|+|- A /health check'];
+        assert(JSON.stringify(overwrote) === JSON.stringify(diff), `the overwrite should show as ${JSON.stringify(diff)}; it shows ${JSON.stringify(overwrote)}`);
+        // Neither shows its input as JSON any more.
+        assert(!/"content":/.test(await (await row(0)).locator('.tool-body').innerText()), 'the new file is not shown as its JSON input');
       },
     },
     {

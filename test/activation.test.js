@@ -1873,16 +1873,18 @@ test('an Edit or Write the user changed before allowing it renders what ran, wit
     const [edit, write, plain] = rows;
     // The Edit: the applied text, not Claude's proposal, flagged in the row and noted in its body.
     assert.match(edit, /<span class="tool-edited" title="You changed Claude&#39;s proposal before allowing it\. This is what ran\.">/);
-    assert.match(edit, /<div class="tool-edited-note">[\s\S]*?This is what ran\.<\/span><\/div><div class="pane-label">Change<\/div>/);
-    assert.match(edit, /<pre class="add">farewell world\n<\/pre>/);
+    assert.match(edit, /<div class="tool-edited-note">[\s\S]*?This is what ran\.<\/span><\/div><div class="pane-label">Change <span>−1 \+1<\/span><\/div>/);
+    // As a line diff from the logged hunks (SA-167): numbered, with the line after it as context.
+    assert.match(edit, /<tr class="add"><td class="ln"><\/td><td class="ln">1<\/td><td class="sign">\+<\/td><td class="code"><span class="w">farewell<\/span> world<\/td><\/tr>/);
+    assert.match(edit, /<tr class="ctx"><td class="ln">2<\/td><td class="ln">2<\/td><td class="sign"> <\/td><td class="code">second line<\/td><\/tr>/);
     assert.doesNotMatch(edit, /goodbye world/);
-    // The Write: the content it wrote.
+    // The Write: the content it wrote, a new file, so every line added.
     assert.match(write, /class="tool-edited"/);
-    assert.match(write, /The version the user kept\./);
+    assert.match(write, /<tr class="add"><td class="ln"><\/td><td class="ln">3<\/td><td class="sign">\+<\/td><td class="code">The version the user kept\.<\/td><\/tr>/);
     assert.doesNotMatch(write, /A first draft/);
     // An Edit allowed as proposed has no note.
     assert.doesNotMatch(plain, /tool-edited/);
-    assert.match(plain, /<pre class="add"># Project notes<\/pre>/);
+    assert.match(plain, /<tr class="add"><td class="ln"><\/td><td class="ln">1<\/td><td class="sign">\+<\/td><td class="code"># <span class="w">Project notes<\/span><\/td><\/tr>/);
     assert.deepEqual(state.errors, []);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
