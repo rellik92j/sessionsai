@@ -1603,16 +1603,22 @@ has of it, read on demand like the rest (nothing more is kept in the parsed tran
 
 - **Forward:** from the nearest whole file the log has at or before the call, replay the calls in between. The log
   has the whole file just before a call that has its `originalFile`, just after a Write (its `content`), and where a
-  Read read all of it (`toolUseResult.file` with `startLine` 1 and `numLines` equal to `totalLines`).
+  Read read all of it (`toolUseResult.file` with `startLine` 1 and `numLines` equal to `totalLines`). The call's own
+  change must then fit the result: the true file before it always does.
 - **Backward:** from the nearest whole file the log has after the call, or else the file on disk now, undo the calls
   in between, last first, then replay them on the result, which must give that file back exactly.
 
 A call is replayed from its `structuredPatch`, read whole from the log (not the transcript's clipped `patch`), or, for
 an older result with no hunks, its `oldString`/`newString` (MultiEdit: `edits`). Every hunk must match the text at the
-line it names, on both sides; a replacement must find its text exactly once; a replace-all cannot be undone. Anything
-that does not match gives no file, never a near one.
+line it names, on both sides; a replacement must find its text exactly once; a replace-all or a deletion cannot be
+undone. Anything that does not match gives no file, never a near one.
 
-Further findings this rests on, from the same local logs (479 by then; key shapes and counts only):
+A deletion is replayed as Claude Code makes it. In the `2.1.333` binary, when `new_string` is empty and `old_string`
+does not end with `\n`, Edit (and each MultiEdit step) replaces `old_string + "\n"` instead, if the file has that. No
+local log has a result with no hunks, so this path is checked against the binary only.
+
+Further findings this rests on, from the same local logs (479 by then, 482 at the second count; key shapes and counts
+only):
 
 - **The log's text has `\n` line ends.** No `originalFile` and no hunk line holds a `\r`, while 61 of the 547 changed
   files still on disk use `\r\n`. The file read from disk is taken with `\n` line ends to match.
@@ -1622,20 +1628,56 @@ Further findings this rests on, from the same local logs (479 by then; key shape
 - **Hunks alone do not catch a change that no hunk touches.** Tried against the 927 edits that do have `originalFile`
   (dropping it and rebuilding it), hunk checks alone gave 39 wrong files: a `sed -i`, `git switch`, script or the user
   had changed other lines between two calls. Reads as checks halved that.
-- **Claude Code logs when a file it has read changes on disk:** an `attachment` record with `type: "edited_text_file"`
-  and the file's path in `filename` (always `C:\`-style; calls mostly name the same file `C:/`-style, so paths are
-  compared by `fileKey`). No rebuild crosses one for that file. Nor does one cross a prompt (between turns the user may
-  edit files, and a resumed session is a new process, which writes no such note) or a subagent call (its edits are
-  in its own log). Treating every shell command as a possible change as well also gave no wrong file, but rebuilt
-  only 112 of the 4,253 cut edits instead of 695, and almost never from the disk.
+- **Claude Code often logs when a file it has read changes on disk:** an `attachment` record with
+  `type: "edited_text_file"` and the file's path in `filename` (always `C:\`-style; calls mostly name the same file
+  `C:/`-style, so paths are compared by `fileKey`). No rebuild crosses one for that file. **But it does not log every
+  such change.** Two cut edits came after a whole-file Read, then a shell command that changed the file with no note
+  (a `git switch && git pull --ff-only`, and a script the session had written), and the first version of this
+  rebuilt them from the Read: a wrong file, which the call's own hunk did not fit. So the call's own change is now
+  checked against the file rebuilt, and shell commands are barriers too (below).
+- **No rebuild crosses a prompt:** between turns the user may edit files, and a resumed session is a new process,
+  which writes no such note. A prompt queued during a turn (an `attachment` with `type: "queued_command"`) counts too.
+- **Subagents run beside the session.** 347 of the 350 local Agent results with an `agentId` are
+  `status: "async_launched"`, whatever
+  the call's `run_in_background` says: the main thread goes on while the agent works, and Claude Code says it ended
+  with a `<task-notification>` (a user record, or a `queued_command` attachment) naming its `<task-id>` (the result's
+  `agentId`) and `<tool-use-id>`. 62 of the 63 agents started with `run_in_background` have one in the log. So a
+  subagent is a barrier from its call until its result, or, when launched in the background, until that notification
+  or the end of the log. While it runs, every logged call of a file is fenced off from the next, which also covers
+  calls in the same message as the Agent call. A background shell command (`backgroundTaskId`) is handled the same.
+- **A subagent's own log does not show what ran beside it.** Its log (`<session>/subagents/agent-<id>.jsonl`, every
+  record `isSidechain: true` with its `agentId`) is used only when the parent's log (`<session>.jsonl`) shows that
+  nothing else that may change a file (an Edit or Write, a shell command, another agent) ran between the agent's call
+  and its end. All 348 local subagent logs have their parent's call; none of the 218 that change a file ran alone.
+- **Another session in touch with this one is a barrier for the whole log:** a record with `origin.kind: "peer"` (a
+  `<cross-session-message>` or `<agent-message>` from another session) or a `SendMessage` call. Such a session may work
+  in the same folder at any time. 41 local logs have one.
+- **Shell commands that may change the file are barriers:** for all files, a git command that changes the working
+  tree (`switch`, `checkout`, `pull`, `merge`, `rebase`, `reset`, `stash`, `restore`, `am`, `apply`, `cherry-pick`,
+  `revert`); for one file, a command that names it by file name, unless the command only reads (each part starts
+  with `cat`, `grep`, `sed -n`, `git diff`, `git add`, `gh pr create` and the like, with quoted text and heredoc bodies
+  left out, and nothing written with `>`). Every shell command as a barrier also gave no wrong file, but cost far more
+  (112 of 4,253 cut edits rebuilt instead of 695, at the first count).
 - **A file on disk written after the log was is not used.** A later session, a checkout or the user changed it after
   the session last did anything.
 
-With all of these, rebuilding the 927 known files gave 788 right, 139 none and none wrong; with every other
-`originalFile` of the same file dropped as well, 518 right, 409 none and none wrong. Of the 4,253 edits with no `originalFile`, 695
-are rebuilt. Through `readFilesBeforeSession`, the file before the session is known for 503 of the 671 files the
-sessions changed, up from 479.
+**Coverage, before and after these barriers** (482 logs; "known" drops each of the 927 edits' own `originalFile` and
+rebuilds it; "all dropped" drops every `originalFile` of the file; "cut" are the 3,212 edits logged with
+`originalFile: null` and hunks, in a record of their own):
 
-What it still cannot see: a change no Read, hunk or note shows, made between two calls without a prompt or subagent
-between them (a shell command on a file Claude Code was not tracking), or made after the session to a file whose time
-on disk did not move.
+| | Known: right / none / wrong | All dropped: right / none / wrong | Cut edits rebuilt | Rebuilt, own hunk does not fit |
+|---|---|---|---|---|
+| First version (notes, prompts, Agent calls, Reads, disk time) | 787 / 140 / 0 | 517 / 410 / 0 | 671 | 2 |
+| Now | 307 / 620 / 0 | 114 / 813 / 0 | 86 | 0 |
+| Now, but trusting subagent logs | 612 / 315 / 0 | 302 / 625 / 0 | 406 | 0 |
+
+(The first version's own count, on 479 logs, was 788 / 139 / 0, and 695 of 4,253 edits with no `originalFile`.) Of
+the first version's 671, 493 came from subagent logs; none is left, as none of them ran alone. In the session logs,
+taking each barrier out alone gives back: the peer rule 22 cut edits, the shell barrier 16 (its git part alone 8, its
+file-name part alone 10), the background-agent window 4, the queued prompt 0. With subagent logs trusted, taking out
+the shell barrier gives back 188 (its git part alone 44; its file-name part alone 207 before the reads-only exemption,
+which won back 47).
+
+What it still cannot see: a change no Read, hunk or note shows, made between two calls by a shell command that does
+not name the file (a formatter, a script, a build), by another session that never messages this one, or by the user
+mid-turn on a file Claude Code was not tracking; or made after the session to a file whose time on disk did not move.

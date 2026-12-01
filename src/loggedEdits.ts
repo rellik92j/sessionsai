@@ -245,7 +245,10 @@ export function applyPatch(text: string, hunks: readonly PatchHunk[], reverse = 
 /**
  * The text with an Edit's replacements made (or, `reverse`, unmade), or undefined when one is not exact: a single
  * replacement's text must be in the file once. A replace-all cannot be undone, since the new text may also have been
- * in the file before.
+ * in the file before, and nor can a deletion, which leaves nothing to find.
+ *
+ * As Claude Code does, a deletion (empty new text) of text that does not end with a line end takes the line end after
+ * it too, where the file has one there.
  */
 function applyEdits(text: string, edits: readonly { old: string; new: string; all: boolean }[], reverse: boolean): string | undefined {
   let t = text;
@@ -255,15 +258,15 @@ function applyEdits(text: string, edits: readonly { old: string; new: string; al
       return undefined;
     }
     const i = t.indexOf(from);
-    if (i === -1) {
+    if (i === -1 || (!e.all && t.indexOf(from, i + 1) !== -1)) {
       return undefined;
     }
+    const cut = !reverse && to === '' && !from.endsWith('\n') && t.includes(from + '\n') ? from + '\n' : from;
     if (e.all) {
-      t = t.split(from).join(to);
-    } else if (t.indexOf(from, i + 1) !== -1) {
-      return undefined;
+      t = t.split(cut).join(to);
     } else {
-      t = t.slice(0, i) + to + t.slice(i + from.length);
+      const at = t.indexOf(cut);
+      t = t.slice(0, at) + to + t.slice(at + cut.length);
     }
   }
   return t;
@@ -345,33 +348,91 @@ function isPrompt(r: any): boolean {
   return !r.isMeta && (typeof content === 'string' || (Array.isArray(content) && !content.some((p: any) => p?.type === 'tool_result')));
 }
 
+/** Tools that run a command, which may change any file. */
+const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
+/** Tools that start a subagent, whose changes are in its own log. */
+const AGENT_TOOLS = new Set(['Agent', 'Task']);
+
+/** A git command that changes the working tree. */
+const GIT_CHANGES_FILES = /\bgit\b[^\n|;&]*?\s(?:switch|checkout|pull|merge|rebase|reset|stash|restore|am|apply|cherry-pick|revert)\b/i;
+
 /**
- * What happened to the given files in a Claude Code log, by path (fileKey): every Edit, MultiEdit and Write of them,
- * in the order the log has them, and the Reads between. A change whose result record holds other results too, or has
- * no `toolUseResult`, is listed with only its id: it may have changed the file. Such a Read is left out, as are failed
- * calls.
- *
- * `outside` marks where something else may have changed the file, so no rebuild crosses it:
- * - Claude Code's note that the file changed on disk (an `edited_text_file` attachment). It writes one when a file
- *   Claude has read or written was changed by anything else: a `sed -i`, a `git switch`, a formatter, the user.
- * - A prompt, for all files: between turns the user may edit them, and a resumed session is a new process, which has
- *   no record of what Claude read before and so writes no such note.
- * - A subagent, for all files: its edits are in its own log.
- * A shell command is not one in itself: most change no file, and Claude Code's note covers those that do.
+ * A command that changes no file in the working tree, as the start of each part of a shell command. Anything that
+ * runs code or hooks (node, npm, `git commit`) is left out.
  */
-export function fileHistoriesInLog(logText: string, paths: ReadonlySet<string>): Map<string, FileHistory> {
-  const out = new Map<string, FileHistory>([...paths].map((path) => [fileKey(path), { steps: [], reads: [[]] }]));
-  const calls = new Map<string, { name: string; path: string }>();
-  const done = new Set<string>();
-  const outside = (only?: FileHistory) => {
-    for (const h of only ? [only] : out.values()) {
-      // Two in a row with nothing read between say no more than one.
-      if (h.steps[h.steps.length - 1] !== 'outside' || h.reads[h.steps.length].length) {
-        h.steps.push('outside');
-        h.reads.push([]);
-      }
-    }
-  };
+const READS_ONLY =
+  /^(?:cd|pwd|echo|printf|cat|head|tail|less|more|grep|egrep|fgrep|rg|wc|cut|sort\b(?!.*\s-o)|uniq|tr|nl|jq|ls|dir|stat|file|diff|cmp|type|findstr|which|where|test|true|false|sleep|date|basename|dirname|realpath|sed\s+-n\b(?!.*\s-i)|get-content|gc|select-string|sls|get-childitem|gci|test-path|get-item|git\s+(?:diff|log|show|status|blame|add|grep|ls-files|rev-parse|branch|fetch|cat-file|push)|gh\s+(?:pr\s+(?:create|view|checks|list|diff|comment|edit)|issue|api|run))(?:\s|$)/i;
+
+/**
+ * Whether a shell command only reads: with quoted text and heredoc bodies left out, each of its parts (split at `&&`,
+ * `||`, `;`, `|` and line ends) starts with a command of READS_ONLY, and nothing is written with `>` except to the null
+ * device.
+ */
+function readsOnly(command: string): boolean {
+  const bare = command
+    .replace(/<<-?\s*['"]?(\w+)['"]?([^\n]*)\n[\s\S]*?\n\s*\1(?=\s|$)/g, '<<$2')
+    .replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, "''")
+    .replace(/\d?>&\d|\d?>\s*(?:\/dev\/null|\$null|nul)(?=\s|$)/gi, '');
+  return (
+    !bare.includes('>') &&
+    bare
+      .split(/&&|\|\||[;|\n]/)
+      .map((part) => part.trim())
+      .every((part) => !part || part === ')' || READS_ONLY.test(part))
+  );
+}
+
+/**
+ * The files of `keys` (fileKey) a shell command may change: all of them for a git command that changes the working
+ * tree, else those it names by file name, unless it only reads.
+ */
+function shellScope(command: unknown, keys: Iterable<string>): 'all' | Set<string> {
+  if (typeof command !== 'string') {
+    return new Set();
+  }
+  if (GIT_CHANGES_FILES.test(command)) {
+    return 'all';
+  }
+  if (readsOnly(command)) {
+    return new Set();
+  }
+  const lower = command.toLowerCase();
+  return new Set([...keys].filter((key) => lower.includes(key.split(/[\\/]/).pop()!.toLowerCase())));
+}
+
+/** The text of a `<task-notification>` (Claude Code's word that a background agent or command ended), or undefined. */
+function notification(r: any): string | undefined {
+  const text = r?.type === 'attachment' ? r.attachment?.type === 'queued_command' && r.attachment.prompt : r?.type === 'user' && r.message?.content;
+  return typeof text === 'string' && text.includes('<task-notification>') ? text : undefined;
+}
+
+/** The ids a task notification names: the tool call that started the task, and the task's own id. */
+function notifiedIds(text: string): string[] {
+  return [...text.matchAll(/<(?:task-id|tool-use-id)>([^<]*)<\/(?:task-id|tool-use-id)>/g)].map((m) => m[1]);
+}
+
+/**
+ * The id of the background task a tool result says it started (a subagent or shell command run in the background), or
+ * undefined for a call that ran to its end. Only a record holding this one result says which.
+ */
+function backgroundTask(r: any, results: number): string | undefined {
+  const u = results === 1 ? r.toolUseResult : undefined;
+  if (u?.status === 'async_launched' || u?.isAsync === true) {
+    return typeof u.agentId === 'string' ? u.agentId : '';
+  }
+  return typeof u?.backgroundTaskId === 'string' ? u.backgroundTaskId : undefined;
+}
+
+/** Whether a record shows another Claude Code session in touch with this one: a message from one, or one sent. */
+function fromPeer(r: any): boolean {
+  return r?.origin?.kind === 'peer' || (r?.type === 'assistant' && Array.isArray(r.message?.content) && r.message.content.some((p: any) => p?.type === 'tool_use' && p.name === 'SendMessage'));
+}
+
+/**
+ * The log's records this reads, parsed, one at a time in order: by default tool calls and results, prompts, and the
+ * attachments it uses; only lines `wanted` matches are parsed.
+ */
+function* recordsOf(logText: string, wanted = /"(?:tool_use|user|edited_text_file|queued_command|peer)"/): Generator<any> {
   let start = 0;
   while (start < logText.length) {
     let end = logText.indexOf('\n', start);
@@ -380,25 +441,104 @@ export function fileHistoriesInLog(logText: string, paths: ReadonlySet<string>):
     }
     const line = logText.slice(start, end);
     start = end + 1;
-    if (!line.includes('"tool_use"') && !line.includes('"user"') && !line.includes('"edited_text_file"')) {
+    if (!wanted.test(line)) {
       continue;
     }
     let r: any;
     try {
       r = JSON.parse(line.trim());
     } catch {
-      continue;
+      continue; // A line that is not JSON changes nothing.
     }
-    if (r?.type === 'attachment') {
+    if (r && typeof r === 'object') {
+      yield r;
+    }
+  }
+}
+
+/** Whether the log shows another session in touch with this one (fromPeer), anywhere in it. */
+function hasPeer(logText: string): boolean {
+  for (const r of recordsOf(logText, /"peer"|"SendMessage"/)) {
+    if (fromPeer(r)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * What happened to the given files in a Claude Code log, by path (fileKey): every Edit, MultiEdit and Write of them,
+ * in the order the log has them, and the Reads between. A change whose result record holds other results too, or has
+ * no `toolUseResult`, is listed with only its id: it may have changed the file. Such a Read is left out, as are failed
+ * calls.
+ *
+ * `outside` marks where something else may have changed the file, so no rebuild crosses it:
+ * - Claude Code's note that the file changed on disk (an `edited_text_file` attachment). It writes one when it sees
+ *   that a file Claude has read or written was changed by anything else, but not for every such change: a shell
+ *   command can change a file with no note, so the shell commands below are barriers too.
+ * - A prompt, for all files: between turns the user may edit them, and a resumed session is a new process, which has
+ *   no record of what Claude read before and so writes no such note. A prompt queued during a turn counts too.
+ * - While something else runs that may change the file, every call is fenced off from the next, and its start and end
+ *   are barriers: a subagent (its edits are in its own log) for all files, from its call until its result, or for one
+ *   run in the background until Claude Code's notification that it ended; a git command that changes the working tree,
+ *   for all files; and any other shell command, for the files it names.
+ * - Another session in touch with this one (a message from one, or one sent with SendMessage), for the whole log:
+ *   it may work in the same folder at any time.
+ * A task still running at the end of the log is a barrier there, so the disk is not used.
+ */
+export function fileHistoriesInLog(logText: string, paths: ReadonlySet<string>): Map<string, FileHistory> {
+  const out = new Map<string, FileHistory>([...paths].map((path) => [fileKey(path), { steps: [], reads: [[]] }]));
+  const calls = new Map<string, { name: string; path: string }>();
+  const done = new Set<string>();
+  // What runs now that may change files, by the tool call that started it, and its background task id when it has one.
+  const running = new Map<string, 'all' | Set<string>>();
+  const taskOf = new Map<string, string>();
+  const outside = (scope: 'all' | Set<string> | FileHistory = 'all') => {
+    const hs = scope === 'all' ? [...out.values()] : scope instanceof Set ? [...scope].map((key) => out.get(key)!) : [scope];
+    for (const h of hs) {
+      // Two in a row with nothing read between say no more than one.
+      if (h.steps[h.steps.length - 1] !== 'outside' || h.reads[h.steps.length].length) {
+        h.steps.push('outside');
+        h.reads.push([]);
+      }
+    }
+  };
+  const busy = (key: string) => [...running.values()].some((scope) => scope === 'all' || scope.has(key));
+  const start = (id: string, scope: 'all' | Set<string>) => {
+    if (scope === 'all' || scope.size) {
+      outside(scope);
+      running.set(id, scope);
+    }
+  };
+  const end = (id: string) => {
+    const scope = running.get(id);
+    if (scope) {
+      running.delete(id);
+      outside(scope);
+    }
+  };
+  if (hasPeer(logText)) {
+    start('', 'all');
+  }
+  for (const r of recordsOf(logText)) {
+    const note = notification(r);
+    if (note) {
+      for (const id of notifiedIds(note)) {
+        end(taskOf.get(id) ?? id);
+      }
+    }
+    if (r.type === 'attachment') {
       const a = r.attachment;
       const h = a?.type === 'edited_text_file' && typeof a.filename === 'string' ? out.get(fileKey(a.filename)) : undefined;
       if (h) {
         outside(h);
+      } else if (a?.type === 'queued_command' && !note) {
+        outside();
       }
       continue;
     }
-    const content = r?.message?.content;
-    if (r?.type === 'user' && isPrompt(r)) {
+    const content = r.message?.content;
+    if (r.type === 'user' && isPrompt(r)) {
       outside();
       continue;
     }
@@ -407,26 +547,43 @@ export function fileHistoriesInLog(logText: string, paths: ReadonlySet<string>):
     }
     if (r.type === 'assistant') {
       for (const p of content) {
-        if (p?.type !== 'tool_use' || typeof p.name !== 'string') {
+        if (p?.type !== 'tool_use' || typeof p.name !== 'string' || typeof p.id !== 'string') {
           continue;
         }
-        const path = typeof p.id === 'string' && (PATCH_TOOLS.has(p.name) || p.name === 'Read') ? filePathOf(p.input) : undefined;
+        const path = PATCH_TOOLS.has(p.name) || p.name === 'Read' ? filePathOf(p.input) : undefined;
         if (path && out.has(fileKey(path))) {
           calls.set(p.id, { name: p.name, path: fileKey(path) });
-        } else if (p.name === 'Agent' || p.name === 'Task') {
-          outside();
+        } else if (AGENT_TOOLS.has(p.name)) {
+          start(p.id, 'all');
+        } else if (SHELL_TOOLS.has(p.name)) {
+          start(p.id, shellScope(p.input?.command, out.keys()));
         }
       }
       continue;
     }
     const results = content.filter((p: any) => p?.type === 'tool_result');
     for (const p of results) {
-      const call = typeof p.tool_use_id === 'string' ? calls.get(p.tool_use_id) : undefined;
+      if (typeof p.tool_use_id !== 'string') {
+        continue;
+      }
+      if (running.has(p.tool_use_id)) {
+        const task = p.is_error ? undefined : backgroundTask(r, results.length);
+        if (task === undefined) {
+          end(p.tool_use_id);
+        } else if (task) {
+          taskOf.set(task, p.tool_use_id);
+        }
+        continue;
+      }
+      const call = calls.get(p.tool_use_id);
       const history = call && out.get(call.path);
       if (!call || !history || p.is_error || done.has(p.tool_use_id)) {
         continue;
       }
       done.add(p.tool_use_id);
+      if (busy(call.path)) {
+        outside(history);
+      }
       if (call.name === 'Read') {
         const read = results.length === 1 ? loggedRead(r.toolUseResult) : undefined;
         if (read) {
@@ -438,7 +595,80 @@ export function fileHistoriesInLog(logText: string, paths: ReadonlySet<string>):
       }
     }
   }
+  for (const scope of running.values()) {
+    outside(scope);
+  }
   return out;
+}
+
+/** The agent id of a subagent's log (`isSidechain` records), empty for one that does not say it, or undefined for a session's own log. */
+export function subagentOf(logText: string): string | undefined {
+  for (const r of recordsOf(logText.slice(0, 200_000))) {
+    if (r.isSidechain === true) {
+      return typeof r.agentId === 'string' ? r.agentId : '';
+    }
+    if (r.isSidechain === false) {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Whether the subagent `agentId` ran alone, as its parent session's log shows: nothing else that may change a file (an
+ * Edit or Write, a shell command, another subagent) ran from the call that started it until its end (its result, or
+ * for one run in the background, Claude Code's notification that it ended), and no other session was in touch. Its own
+ * log cannot show any of that. False when the parent's log does not have the call.
+ */
+export function ranAlone(parentText: string, agentId: string): boolean {
+  if (!agentId || hasPeer(parentText)) {
+    return false;
+  }
+  // When each call that may change a file ran, by record index; a task still running at the end runs to Infinity.
+  const spans = new Map<string, [number, number]>();
+  const taskOf = new Map<string, string>();
+  let mine: string | undefined;
+  let i = -1;
+  for (const r of recordsOf(parentText)) {
+    i++;
+    const note = notification(r);
+    for (const id of note ? notifiedIds(note) : []) {
+      const span = spans.get(taskOf.get(id) ?? id);
+      if (span && span[1] === Infinity) {
+        span[1] = i;
+      }
+    }
+    const content = r.message?.content;
+    if (!Array.isArray(content)) {
+      continue;
+    }
+    if (r.type === 'assistant') {
+      for (const p of content) {
+        if (p?.type === 'tool_use' && typeof p.id === 'string' && (PATCH_TOOLS.has(p.name) || SHELL_TOOLS.has(p.name) || AGENT_TOOLS.has(p.name))) {
+          spans.set(p.id, [i, Infinity]);
+        }
+      }
+      continue;
+    }
+    const results = content.filter((p: any) => p?.type === 'tool_result');
+    for (const p of results) {
+      const span = typeof p.tool_use_id === 'string' ? spans.get(p.tool_use_id) : undefined;
+      if (!span || span[1] !== Infinity) {
+        continue;
+      }
+      if (results.length === 1 && r.toolUseResult?.agentId === agentId) {
+        mine = p.tool_use_id;
+      }
+      const task = p.is_error ? undefined : backgroundTask(r, results.length);
+      if (task) {
+        taskOf.set(task, p.tool_use_id);
+      } else if (task === undefined) {
+        span[1] = i;
+      }
+    }
+  }
+  const own = mine === undefined ? undefined : spans.get(mine);
+  return !!own && [...spans].every(([id, [from, to]]) => id === mine || to < own[0] || from > own[1]);
 }
 
 /**
@@ -447,7 +677,8 @@ export function fileHistoriesInLog(logText: string, paths: ReadonlySet<string>):
  * after a Write, and where a Read read all of it. No rebuild crosses an `outside` step, and every state it passes
  * through must fit each Read logged there, which catches a change by something else that no hunk touches.
  *
- * Forward: from the nearest whole file the log has at or before the change, replay the changes in between.
+ * Forward: from the nearest whole file the log has at or before the change, replay the changes in between; the change
+ * itself must then fit the result.
  * Backward: from the nearest whole file the log has after the change, or else, when no `outside` step follows the
  * change, the file as it is on disk now (`disk`), undo the changes in between, last first; then replay them on the
  * result, which must give that file back exactly.
@@ -479,7 +710,9 @@ export async function rebuildBefore(history: FileHistory, k: number, disk: () =>
     for (let i = s; i < k && t !== undefined; i++) {
       t = step(t, i, false);
     }
-    if (t !== undefined) {
+    // The change itself must fit the file rebuilt: the true file before it always does, and one changed since by
+    // something the log does not show often does not.
+    if (t !== undefined && replay(t, change(k)!, false) !== undefined) {
       return t;
     }
   }
@@ -533,6 +766,9 @@ async function readDisk(path: string, logTime: number): Promise<string | undefin
  * from what the log at `logFile` (read once) has of the same file as rebuildBefore does, the disk being the file at the
  * path the call names, if it has not been written since the log was. Undefined for none given, a call that is not a
  * logged Edit, MultiEdit or Write, or one neither way rebuilds.
+ *
+ * A subagent's log (`<session>/subagents/agent-<id>.jsonl`) is used only when its parent session's log
+ * (`<session>.jsonl`) shows that it ran alone (ranAlone): its own log does not show what ran beside it.
  */
 export async function rebuildFilesBefore(logFile: string, calls: readonly (ToolPart | undefined)[]): Promise<(string | undefined)[]> {
   const paths = calls.map((call) => (call?.id && PATCH_TOOLS.has(call.name) ? filePathOf(call.args) : undefined));
@@ -544,7 +780,12 @@ export async function rebuildFilesBefore(logFile: string, calls: readonly (ToolP
   let logTime: number;
   try {
     logTime = (await fs.stat(logFile)).mtimeMs;
-    histories = fileHistoriesInLog(await fs.readFile(logFile, 'utf8'), wanted);
+    const text = await fs.readFile(logFile, 'utf8');
+    const agentId = subagentOf(text);
+    if (agentId !== undefined && !ranAlone(await fs.readFile(nodePath.dirname(nodePath.dirname(logFile)) + '.jsonl', 'utf8'), agentId)) {
+      return calls.map(() => undefined);
+    }
+    histories = fileHistoriesInLog(text, wanted);
   } catch {
     return calls.map(() => undefined);
   }
