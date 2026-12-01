@@ -1117,7 +1117,10 @@ export default {
           assert(!added.left.trim() && added.right.includes('a new file'), `added.txt has an empty left side: ${JSON.stringify(added)}`);
           assert(gone.left.includes('old file') && !gone.right.trim(), `gone.txt has an empty right side: ${JSON.stringify(gone)}`);
           assert(notes.left.includes('helo world') && notes.right.includes('hello world'), `notes.md is a text diff, the typo on the left and the fix on the right: ${JSON.stringify(notes)}`);
-          assert(!(await markdownPreviewOpen(ctx.page)), 'a markdown preview opened for the commit');
+          // A preview would open a moment after the entries draw, so watch for one for a while rather than look once.
+          for (const end = Date.now() + 2_000; Date.now() < end; await new Promise((r) => setTimeout(r, 150))) {
+            assert(!(await markdownPreviewOpen(ctx.page)), 'a markdown preview opened for the commit');
+          }
         };
         const openMessage = async () => {
           // The changes editor took the transcript's place in its group, so the transcript comes back to the front.

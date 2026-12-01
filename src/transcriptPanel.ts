@@ -2684,7 +2684,8 @@ function resolveQuietCommits(session: SessionInfo, insights: SessionInsights): P
   const hour = 3_600_000;
   const since = new Date(session.startTime - hour).toISOString();
   const until = new Date((session.lastTime ?? Date.now()) + hour).toISOString();
-  const args = ['log', '--all', `--since=${since}`, `--until=${until}`, '--format=%H%x1f%s'];
+  // --no-show-signature: log.showSignature would add "gpg: ..." lines and a signature check per commit.
+  const args = ['log', '--all', '--no-show-signature', `--since=${since}`, `--until=${until}`, '--format=%H%x1f%s'];
   return new Promise((resolve) => {
     execFile('git', args, { cwd, timeout: 5000, maxBuffer: 4 * 1024 * 1024 }, (err, stdout) => {
       if (!err) {
@@ -2793,16 +2794,16 @@ async function openSessionFile(session: SessionInfo, file: string): Promise<void
 /**
  * Runs git for a commit the session made, in the session's folder. Undefined, after telling the user why, when the
  * session has no folder or git fails (no repository there, an unknown hash): the same messages whichever way the
- * commit is opened.
+ * commit is opened. `timeout` is in milliseconds; 0, the default, waits as long as git takes.
  */
-async function gitForCommit(session: SessionInfo, hash: string, args: string[]): Promise<{ cwd: string; out: string } | undefined> {
+async function gitForCommit(session: SessionInfo, hash: string, args: string[], timeout = 0): Promise<{ cwd: string; out: string } | undefined> {
   const cwd = projectPath(session);
   if (!cwd) {
     vscode.window.showInformationMessage('This session has no folder to look the commit up in.');
     return undefined;
   }
   return new Promise((resolve) => {
-    execFile('git', args, { cwd, timeout: 10_000, maxBuffer: 20 * 1024 * 1024 }, (err, stdout, stderr) => {
+    execFile('git', args, { cwd, timeout, maxBuffer: 20 * 1024 * 1024 }, (err, stdout, stderr) => {
       if (err) {
         vscode.window.showInformationMessage(`Could not show commit ${hash} in ${cwd}: ${(stderr || err.message).trim()}`);
         resolve(undefined);
@@ -2855,14 +2856,18 @@ function parseNameStatus(out: string): CommitFile[] {
  * entries are embedded text diffs, so an editor association (Markdown to the preview, say) doesn't apply to them.
  */
 async function openCommitChanges(session: SessionInfo, hash: string): Promise<void> {
-  const head = await gitForCommit(session, hash, ['show', '-s', '--format=%H%x00%P%x00%s', hash]);
+  // The commit header and the repository root are quick to read, so a timeout stops a stuck git from leaving the click
+  // unanswered. The file list has none: rename detection on a very large commit can take a while, and a slow commit
+  // should still open. --no-show-signature keeps log.showSignature's "gpg: ..." lines out of the header.
+  const quick = 10_000;
+  const head = await gitForCommit(session, hash, ['show', '-s', '--no-show-signature', '--format=%H%x00%P%x00%s', hash], quick);
   if (!head) {
     return;
   }
   const [full = hash, parents = '', ...subject] = head.out.replace(/\r?\n$/, '').split('\0');
   // A merge compares against its first parent, as `git show --first-parent` does.
   const parent = parents.split(' ').filter(Boolean)[0];
-  const top = await gitForCommit(session, hash, ['rev-parse', '--show-toplevel']);
+  const top = await gitForCommit(session, hash, ['rev-parse', '--show-toplevel'], quick);
   const diff = top && (await gitForCommit(session, hash, ['diff-tree', '-r', '-M', '--no-commit-id', '--name-status', '-z', ...(parent ? [parent, full] : ['--root', full])]));
   const root = top?.out.trim();
   if (!root || !diff) {
@@ -2884,7 +2889,10 @@ async function openCommitChanges(session: SessionInfo, hash: string): Promise<vo
   await vscode.commands.executeCommand('vscode.changes', `${short} ${subject.join(' ')}`, resources);
 }
 
-/** A commit's message and the files it changed with their line counts (`git show --stat`), as a read-only document. */
+/**
+ * A commit's message and the files it changed with their line counts (`git show --stat`), as a read-only document.
+ * No timeout: on a very large commit the stat can take a while, and it is shown as is rather than parsed.
+ */
 async function showCommitMessage(session: SessionInfo, hash: string): Promise<void> {
   const shown = await gitForCommit(session, hash, ['show', '--stat', '--format=fuller', hash]);
   if (shown) {

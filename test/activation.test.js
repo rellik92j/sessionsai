@@ -4548,6 +4548,82 @@ test("A session's commit opens in the multi-file changes editor, its message fro
   }
 });
 
+test('A signed commit still opens in the changes editor with log.showSignature set (SA-170)', async (t) => {
+  const { execFileSync, spawnSync } = require('child_process');
+  const root = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'claude-sessions-signed-'));
+  const projectsDir = path.join(root, 'claude');
+  const repo = path.join(root, 'repo');
+  const key = path.join(root, 'key');
+  const ID = '4f4f4f4f-1111-4222-8333-944455556666';
+  // log.showSignature=true from the environment, as a user's git config would set it; the extension's git inherits it.
+  const showSignature = { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'log.showSignature', GIT_CONFIG_VALUE_0: 'true' };
+  const saved = Object.fromEntries(Object.keys(showSignature).map((k) => [k, process.env[k]]));
+  try {
+    const keygen = spawnSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-C', 'test', '-f', key], { stdio: 'pipe' });
+    if (keygen.error) {
+      t.skip('ssh-keygen is not installed');
+      return;
+    }
+    assert.equal(keygen.status, 0, String(keygen.stderr));
+    fs.mkdirSync(repo, { recursive: true });
+    const run = (...args) =>
+      execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'gpg.format=ssh', '-c', `user.signingkey=${key}`, ...args], { cwd: repo, stdio: 'pipe' })
+        .toString()
+        .trim();
+    run('init', '-q');
+    fs.writeFileSync(path.join(repo, 'a.txt'), 'one\n');
+    run('add', '.');
+    run('commit', '-q', '--no-gpg-sign', '-m', 'Start');
+    fs.writeFileSync(path.join(repo, 'a.txt'), 'one\ntwo\n');
+    run('commit', '-q', '-S', '-am', 'Signed change');
+    const signed = run('rev-parse', 'HEAD');
+    // Without --no-show-signature, git puts the signature check ahead of the hash: the output the fix guards against.
+    const plain = execFileSync('git', ['show', '-s', '--format=%H', signed], { cwd: repo, stdio: 'pipe', env: { ...process.env, ...showSignature } }).toString();
+    assert.notEqual(plain.trim(), signed, 'git printed no signature lines, so this test would prove nothing');
+    const at = new Date(Date.now() - 3600_000).toISOString();
+    writeSession(path.join(projectsDir, 'C--repo'), ID, [
+      { type: 'user', message: { content: 'Commit it' }, cwd: repo, uuid: 's-1', timestamp: at },
+      { type: 'assistant', message: { id: 'm1', content: [{ type: 'tool_use', id: 'toolu_s1', name: 'Bash', input: { command: 'git commit -S -am "Signed change"' } }] }, cwd: repo, uuid: 's-2', timestamp: at },
+      { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'toolu_s1', content: `[main ${signed.slice(0, 7)}] Signed change\n 1 file changed` }] }, cwd: repo, uuid: 's-3', timestamp: at },
+    ]);
+    Object.assign(process.env, showSignature);
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none') },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    await activateWithSidebar(state);
+    const opened = [];
+    state.commands['vscode.changes'] = async (title, resources) => opened.push({ title, resources });
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ID}` });
+    const panel = state.panels[0];
+    await panel.onMessage({ command: 'showCommit', arg: signed.slice(0, 7) });
+    await waitFor(() => opened.length === 1 || state.infos.length > 0, 'the changes editor to open');
+    assert.deepEqual(state.infos, []);
+    assert.equal(opened[0].title, `${signed.slice(0, 7)} Signed change`);
+    assert.deepEqual(
+      opened[0].resources.map(([file, left, right]) => [path.basename(file.fsPath), JSON.parse(left.query).rev, JSON.parse(right.query).rev]),
+      [['a.txt', run('rev-parse', 'HEAD~1'), signed]],
+    );
+    assert.deepEqual(state.errors, []);
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) {
+        delete process.env[k];
+      } else {
+        process.env[k] = v;
+      }
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("Chat here: Claude's to-do list follows the turn in the panel above the message box, and a blocking hook says why (SA-121)", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-chat-'));
   const projectsDir = path.join(root, 'claude');
