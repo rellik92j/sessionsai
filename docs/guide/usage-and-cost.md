@@ -93,7 +93,7 @@ Just before the cache would expire, SessionsAI sends the session one short messa
 
 A refresh is skipped while the session is busy somewhere else (a reply in its transcript, or a terminal), since that work keeps the cache warm by itself.
 
-While a session is kept warm, the tile says until when and how much this run has spent, and the countdown starts again from each refresh. After your next turn in a kept-warm session, the tile says whether that turn read its context from the cache.
+While a session is kept warm, the tile says until when and how much this run has spent, and the countdown starts again from each refresh. The message box counts the cache as warm until then too, so it doesn't suggest a handoff because the cache has expired. After your next turn in a kept-warm session, the tile says whether that turn read its context from the cache.
 
 ### See and stop it
 

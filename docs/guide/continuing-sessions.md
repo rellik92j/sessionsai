@@ -76,7 +76,7 @@ At the bottom of every transcript there's a message box. Type what you want next
 - Normally your message goes to **this session**: it resumes in the Claude Code CLI (or Copilot CLI) with your message sent straight away.
 - When resuming isn't a good idea, it starts **a new session with a handoff** instead, and the handoff ends with your message rather than asking Claude to wait.
 
-That happens when the session's prompt cache has expired and its context holds 100k tokens or more, because resuming then pays to cache the whole conversation again while a handoff starts small, or when its context is 80% full or more. While the cache is still warm, or the conversation is smaller, resuming is the cheaper way on, so that's the default.
+That happens when the session's prompt cache has expired and its context holds 100k tokens or more, because resuming then pays to cache the whole conversation again while a handoff starts small, or when its context is 80% full or more. While the cache is still warm, or the conversation is smaller, resuming is the cheaper way on, so that's the default. A session you [keep warm](usage-and-cost.md#keep-the-prompt-cache-warm) counts as warm until its last refresh lapses.
 
 VS Code Chat can't take a message into an existing chat, so a VS Code Chat session always gets a handoff.
 

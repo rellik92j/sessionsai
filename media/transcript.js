@@ -205,6 +205,30 @@
   }
   setInterval(tickElapsed, 1000);
 
+  // ---------- keep-warm ----------
+
+  // The session's keep-warm, as the extension last sent it (keepWarmView in src/keepWarmView.ts); null when it was
+  // never started here. Read here, before the message box, since both it and the prompt cache tile go by it, and this
+  // listener comes first, so theirs see the new value.
+  let keepWarm = null;
+  try {
+    keepWarm = JSON.parse(document.body.dataset.keepWarmView || 'null');
+  } catch {
+    // Malformed attribute: shown as not kept warm until the extension sends it again.
+  }
+  window.addEventListener('message', (e) => {
+    if (e.data?.type === 'keepWarm') {
+      keepWarm = e.data.view || null;
+      updateCache();
+    }
+  });
+
+  /**
+   * When the prompt cache expires: `logExpires` (the log's last request + TTL), or keep-warm's expiry when that is
+   * later, since its refreshes never reach the log (cacheExpiresWith in src/keepWarmView.ts).
+   */
+  const cacheExpiresWith = (logExpires) => Math.max(Number(logExpires) || 0, (keepWarm && keepWarm.expiresAt) || 0);
+
   // ---------- message box ----------
 
   // Type the next message at the bottom of the transcript; it goes to this session or, when that isn't wise or
@@ -251,14 +275,15 @@
     /**
      * Why this session shouldn't simply be resumed, if there is a reason: a nearly full context, or an expired prompt
      * cache on a large conversation, since resuming then pays to cache all of it again while a handoff starts small.
-     * While the cache is warm, or the conversation is small, resuming is the cheap way on.
+     * While the cache is warm (kept warm included), or the conversation is small, resuming is the cheap way on.
      */
-    const reason = () =>
-      cfg.context
-        ? `Context is ${cfg.context}% full.`
-        : cfg.cacheExpires && Date.now() >= cfg.cacheExpires && cfg.contextTokens >= LARGE_CONTEXT
-          ? `The prompt cache has expired, so resuming would pay to cache all ${Math.round(cfg.contextTokens / 1000)}k tokens again.`
-          : '';
+    const reason = () => {
+      if (cfg.context) return `Context is ${cfg.context}% full.`;
+      const expires = cacheExpiresWith(cfg.cacheExpires);
+      return expires && Date.now() >= expires && cfg.contextTokens >= LARGE_CONTEXT
+        ? `The prompt cache has expired, so resuming would pay to cache all ${Math.round(cfg.contextTokens / 1000)}k tokens again.`
+        : '';
+    };
     const mode = () => (target === 'here' ? 'same' : !info().same ? 'handoff' : chosenMode || (reason() ? 'handoff' : 'same'));
 
     function describe() {
@@ -1294,6 +1319,11 @@
         Object.assign(cfg, e.data.composer);
         describe();
         if (!menu.hidden) renderMenu();
+      } else if (e.data?.type === 'keepWarm') {
+        // Keep-warm started, stopped or refreshed the cache: the cache's expiry, and with it the default route, may
+        // have moved. The keep-warm listener above has already taken the new view.
+        describe();
+        if (!menu.hidden) renderMenu();
       } else if (e.data?.type === 'sent') {
         sending = false;
         input.value = '';
@@ -1650,21 +1680,6 @@
     return hr < 48 ? `${hr}h` : `${Math.round(hr / 24)}d`;
   }
 
-  // The session's keep-warm, as the extension last sent it (keepWarmView in src/keepWarmView.ts); null when it was
-  // never started here.
-  let keepWarm = null;
-  try {
-    keepWarm = JSON.parse(document.body.dataset.keepWarmView || 'null');
-  } catch {
-    // Malformed attribute: shown as not kept warm until the extension sends it again.
-  }
-  window.addEventListener('message', (e) => {
-    if (e.data?.type === 'keepWarm') {
-      keepWarm = e.data.view || null;
-      updateCache();
-    }
-  });
-
   const clockTime = (at) => new Date(at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 
   /**
@@ -1704,7 +1719,7 @@
     if (!el) return;
     const kw = keepWarm;
     // A refresh moves the expiry past what the log alone says.
-    const expires = Math.max(Number(el.dataset.expires) || 0, (kw && kw.expiresAt) || 0);
+    const expires = cacheExpiresWith(el.dataset.expires);
     const left = expires - Date.now();
     const warm = left > 0;
     const kept = !!kw?.active && warm;

@@ -637,6 +637,31 @@ const cacheView = async (ctx) =>
     };
   });
 
+const KEPT_WARM_PAST_LOG_PROMPT = 'E2E transcript kept warm past the log expiry';
+const EXPIRED = /The prompt cache has expired/;
+
+/**
+ * A session whose last request was ten minutes ago and wrote a 5-minute cache of 150k tokens: by the log alone the
+ * cache expired five minutes ago, and on a context that large the line under the box says so.
+ */
+const coldLog = (prompt) => (log) => {
+  log.start = Date.now() - 10 * 60_000;
+  log.user(0, prompt);
+  log.text(1, 'Ready.', {
+    usage: { input_tokens: 10, output_tokens: 50, cache_read_input_tokens: 0, cache_creation_input_tokens: 150_000, cache_creation: { ephemeral_5m_input_tokens: 150_000, ephemeral_1h_input_tokens: 0 } },
+  });
+};
+
+/** The line under the message box. */
+const composerLine = async (ctx) => (await page(ctx)).evaluate(() => (document.getElementById('composer-status')?.textContent || '').replace(/\s+/g, ' ').trim());
+
+/**
+ * Posts a keep-warm view to the page as the extension does on a refresh or a stop, with `expiresAt` relative to the
+ * page's clock. A real refresh is a no-persist claude process minutes into the schedule, which the stand-in does not play.
+ */
+const postKeepWarm = async (ctx, view) =>
+  (await page(ctx)).evaluate((v) => window.postMessage({ type: 'keepWarm', view: { ...v, expiresAt: Date.now() + v.expiresAt } }, '*'), view);
+
 /** No ping process started for the session: the stand-in recorded nothing for it. */
 function assertNoPing(ctx) {
   const started = events(ctx.s, ctx.id).filter((e) => e.event === 'start');
@@ -1729,6 +1754,30 @@ export default {
         assert((await pickerRows(ctx))[0]?.label === 'Stop keeping warm', `the menu while kept warm: ${JSON.stringify(await pickerRows(ctx))}`);
         await pick(ctx, KEEP_WARM_TITLE, 'Stop keeping warm');
         await waitFor('the timer to stop saying kept warm', async () => /^cache \d+m left$/.test((await cacheView(ctx)).timer));
+        assertNoPing(ctx);
+      },
+    },
+    {
+      name: 'transcript-kept-warm-cache-not-expired',
+      prompt: KEPT_WARM_PAST_LOG_PROMPT,
+      log: (info) => logOf(info, coldLog(KEPT_WARM_PAST_LOG_PROMPT)),
+      async run(ctx) {
+        await openTranscript(ctx);
+        // The log's 5-minute cache lapsed 5 minutes ago, on a 150k context: the line under the box says so.
+        await waitFor('the line under the box to say the cache has expired', async () => EXPIRED.test(await composerLine(ctx)));
+        assert((await cacheView(ctx)).value === 'Expired', `the tile: ${(await cacheView(ctx)).value}`);
+        // Keep-warm's refresh lands, as the extension posts it: the log never sees it, so only keep-warm's expiry moves.
+        // The line drops the expired reason, and the tile counts down from the refresh, without a reload.
+        await postKeepWarm(ctx, { active: true, state: 'warm', expiresAt: 40 * 60_000, spent: '$0.0274 of $1.00 this run', pings: 1 });
+        await waitFor('the line to stop saying the cache has expired', async () => !EXPIRED.test(await composerLine(ctx)));
+        let v = await cacheView(ctx);
+        assert(v.value === 'Kept warm until you stop' && /^\d+m left · \$0\.0274 of \$1\.00 this run/.test(v.sub), `the tile while kept warm: ${JSON.stringify(v)}`);
+        assert(!/with a handoff/.test(await composerLine(ctx)), `the default is not a handoff: ${await composerLine(ctx)}`);
+        // Keep-warm stops, and its last refresh has lapsed too: the line says the cache has expired again.
+        await postKeepWarm(ctx, { active: false, expiresAt: -60_000, spent: '$0.0274 of $1.00 this run', pings: 1, note: { text: 'Stopped keeping the cache warm.', tone: 'info' } });
+        await waitFor('the line to say the cache has expired again', async () => EXPIRED.test(await composerLine(ctx)));
+        v = await cacheView(ctx);
+        assert(v.value === 'Expired' && !v.stop, `the tile after keep-warm stopped: ${JSON.stringify(v)}`);
         assertNoPing(ctx);
       },
     },
