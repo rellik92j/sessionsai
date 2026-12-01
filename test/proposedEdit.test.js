@@ -128,6 +128,18 @@ test('edited input: Edit sends the smallest run of whole lines of the file that 
   assert.deepEqual([added.old_string, added.new_string], ['two', 'two\nthree']);
 });
 
+test('edited input: the span holds the changed lines only, not a neighbour the text after the change repeats', () => {
+  const input = { file_path: FILE, old_string: 'x', new_string: 'y' };
+  const lines = 'one\ntwo\nthree\n';
+  const deleted = editedInput('Edit', input, lines, lines, 'one\nthree\n').input;
+  assert.deepEqual([deleted.old_string, deleted.new_string], ['two\n', '']);
+  assert.equal(applyEditInput(lines, deleted), 'one\nthree\n');
+  // A change on the first line, where the common prefix is empty, is unaffected.
+  const first = editedInput('Edit', input, lines, lines, 'three\n').input;
+  assert.equal(applyEditInput(lines, first), 'three\n');
+  assert.equal(first.old_string, 'one\ntwo\n');
+});
+
 test('edited input: the file edited back to what it is now is kept, not an edit that changes nothing', () => {
   const input = { file_path: FILE, old_string: 'helo', new_string: 'hello' };
   const proposed = proposedContent('Edit', input, NOTES).content;
