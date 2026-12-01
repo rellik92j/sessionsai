@@ -4,6 +4,29 @@ All notable changes to SessionsAI (published as Claude Sessions before 0.4.0) ar
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 Numbers in parentheses are the pull requests that made each change. Each version heading links to its GitHub release, which has the release notes and the `.vsix` for installing that version with **Install from VSIX…**.
 
+## [0.5.100](https://github.com/rellik92j/sessionsai/releases/tag/v0.5.100) - 2026-11-30 (preview)
+
+### Added
+- **Pre-release versions.** SessionsAI now has a pre-release channel, and this is its first version. On SessionsAI's page in the Extensions view, select **Switch to Pre-Release Version** to get new features before they reach a regular release, and **Switch to Release Version** to go back. A pre-release's version number ends in 100 or more. (#199)
+- **See and change a file edit before you allow it.** In Chat here, the permission card for a Claude Code Edit or Write has **View diff**, which opens the file as it is now beside the file with Claude's change, and **Edit, then allow**, which opens the same diff with the right side editable. Change it, then press **Allow with my edits**: the edit runs with your text, and Claude is told you changed it, though not how. If you change it back to the file as it is, nothing runs and the card says you kept the file as it is. (#193, #194)
+- **@-mentions in Chat here.** In a Claude Code chat, type `@` at the start of the message box or after a space to list the session folder's files and folders (honouring `.gitignore` in a git repository). Keep typing to narrow the list, then use the arrow keys with Enter or Tab, or click, to put `@path` in the box; Claude Code reads the file along with your message. Copilot CLI chats have no @ menu. (#192, #195)
+- **Pick the effort level in Chat here.** Next to the model in a Claude Code chat, pick **Default**, **low**, **medium**, **high**, **xhigh** or **max**. A change applies from your next message without restarting Claude Code, and a new session's tab starts on the level picked before the first message. The level the session last ran at is marked **(last used)**. (#205)
+- **Edits you changed show what ran.** If you changed a Claude Code Edit or Write before allowing it, with **Edit, then allow** or in the Claude Code extension's own diff, its transcript row is marked **edited by you** and shows the text that was written, not Claude's proposal. So do the session's edits of that file in Session details. (#197)
+- **API spend and Usage spend.** For a Claude Code login billed through the Claude API (an API key, a Console login, Amazon Bedrock or Google Vertex AI), the Plan usage line becomes **API spend**: what this computer's Claude Code sessions have cost this calendar month, at API list prices. Set a monthly limit with the new `claudeSessions.apiSpendLimitUsd` setting, or the line's **Set a monthly limit** link, to see it as a bar and a percentage. A Team or Enterprise seat billed by usage shows **Usage spend**, with Claude Code's own spend figure and limit when it reports them. (#198)
+- **Extra usage on the Plan usage line.** If your plan has paid extra usage turned on, the line adds an **Extra usage** row after the 5-hour and weekly windows: this month's spend against your monthly limit, with a bar, and **reached** once the limit is hit. (#201)
+
+### Changed
+- **File edits show as a line diff.** An Edit or Write row opened in a transcript shows the change in VS Code's diff colours: removed and added lines with the unchanged lines around them, and the changed words within a line marked. For Claude Code the diff carries the file's line numbers. A long diff stops after 200 lines and says how many more there are, and a new file shows its lines as added. (#207)
+- **A commit opens in the multi-file changes editor.** Clicking a commit in Session details opens each file it changed as its own diff, instead of one long text. Hover the commit for **Show commit message and stat**. (#204)
+- **A shorter Marketplace page, with a user guide.** The README is now a short overview with new screenshots, and the detail of every feature and setting is in a user guide linked from it. (#188, #190)
+
+### Fixed
+- **The transcript's top bar shortens figures instead of cutting them off.** In a narrow editor, a figure that didn't fit was clipped mid-character, so "2.33M in" could read "2.33N". Figures are now shortened with an ellipsis, starting from the last one, and hovering a figure shows its full value. (#191)
+- **Compare with before the session opens a text diff whatever your editor associations.** With Markdown files set to open in the preview (`workbench.editorAssociations`), it opened two previews instead of a diff. It now opens VS Code's text diff editor, and so do Chat here's new **View diff** and **Edit, then allow**. (#202)
+- **The Plan usage line no longer draws a large empty block** for a login with no plan limits. It is one compact row. (#198)
+- **Quote in reply and Jump to latest stay opaque on hover**, so the text behind them no longer shows through. (#206)
+- **The note about images names the right menu.** It now says to pick Chat here in the ⌃ menu next to Send, not the ⌄ menu. (#187)
+
 ## [0.4.17](https://github.com/rellik92j/sessionsai/releases/tag/v0.4.17) - 2026-11-30
 
 ### Added
