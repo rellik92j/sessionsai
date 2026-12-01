@@ -1508,3 +1508,32 @@ not the content), and the model, with its `view` tool denied, said it could not 
 3. **When.** The page asks (`mentionFiles`) when an `@` is typed and its list is missing or more than 30 s old;
    filtering is in the page, so no keystroke waits on the disk.
 4. **Copilot CLI tabs have no menu**, for the reasons above.
+
+## 20. An edit's result in the log: `structuredPatch` and `originalFile`
+
+Finding for SA-166, from the key shapes (no content) of the Edit and Write results in 471 local session logs, Claude
+Code `2.1.219` to `2.1.333`, and from the `2.1.333` binary. The log's `toolUseResult` for these tools:
+
+| Tool | `structuredPatch` | `originalFile` |
+|---|---|---|
+| Edit | the hunks, always | the file before, or `null` |
+| Write, `type: "create"` | `[]` | `null` |
+| Write, `type: "update"` | the hunks, or `[]` when the old file was too large to diff | the file before, or `null` |
+
+A hunk is `{oldStart, oldLines, newStart, newLines, lines}`, line numbers from 1, each line prefixed ` `, `-` or `+`,
+with three lines of context: the `diff` package's `structuredPatch`.
+
+**`originalFile` is left out of files over 10,000 characters.** The binary sets it to `null` when it is longer than
+`1e4` (`edit_original_file_cut`); the longest one logged was 9,998 characters, and of the edits logged with `null`
+whose file still exists, 773 of 808 are 10,000 characters or more now. So about four Edits in five, in these logs,
+have no file before. Nothing else in the log has it: a Read result is the file with line numbers, often a range.
+
+MultiEdit is no longer a tool in Claude Code 2.x, and none of these logs has one. Claude Code 1.x named its file
+before `originalFileContents`; the parser takes either name.
+
+**What the parser does with this (SA-166):** `parseTranscript` keeps an Edit, MultiEdit or Write's hunks on its tool
+part (`patch`, clipped at 2,000 lines or 200,000 characters, with `patchOmitted` counting what was left out), and
+where the file before is (`fileBefore`): `{ created: true }` for a Write that created the file, otherwise the result
+record's log line and uuid. The text itself is never kept, since it is the whole file on every edit; `readFileBefore`
+and `readFileBeforeSession` (`src/loggedEdits.ts`) read it from that line when a diff needs it. As with SA-157, only a
+result record holding one tool result is used.
