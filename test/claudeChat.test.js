@@ -128,6 +128,129 @@ test('a prompt logged before its replay leaves the pending part at that log read
   assert.deepEqual(live.pieces.filter((p) => p.kind === 'user'), []);
 });
 
+test('a prompt whose replay names a uuid the log does not have still leaves the pending part, turn after turn (SA-195)', () => {
+  const live = new LiveChat();
+  const notes = [];
+  live.log = (line) => notes.push(line);
+  // A new session's log as Claude Code 2.1.333 writes it: real record shapes, cut down; synthetic text and ids.
+  const sessionId = 'c195c195-0000-4000-8000-000000000001';
+  const lines = [JSON.stringify({ type: 'session-owner', sessionId }), JSON.stringify({ type: 'derived-from', sessionId })];
+  let parent = null;
+  const at = () => new Date().toISOString();
+  const record = (r) => {
+    const uuid = `rec-${lines.length}`;
+    lines.push(JSON.stringify({ parentUuid: parent, isSidechain: false, ...r, uuid, timestamp: at(), cwd: 'C:\\work', sessionId, version: '2.1.333' }));
+    parent = uuid;
+    return uuid;
+  };
+  const log = () => lines.join('\n') + '\n';
+  const pendingPrompts = () => live.pieces.filter((p) => p.kind === 'user').map((p) => p.text);
+  const turn = (n, text, tools) => {
+    live.addUser(text, false);
+    lines.push(JSON.stringify({ type: 'queue-operation', operation: 'enqueue', timestamp: at(), sessionId, content: text }));
+    lines.push(JSON.stringify({ type: 'queue-operation', operation: 'dequeue', timestamp: at(), sessionId }));
+    record({ promptId: `prompt-${n}`, type: 'user', message: { role: 'user', content: text }, permissionMode: 'auto', promptSource: 'sdk', userType: 'external', entrypoint: 'sdk-cli' });
+    live.apply({ type: 'system', subtype: 'init', session_id: sessionId, model: 'claude-sonnet-stand-in', permissionMode: 'auto' });
+    // The replay names a uuid the log's record does not carry.
+    live.apply({ type: 'user', message: { role: 'user', content: text }, session_id: sessionId, parent_tool_use_id: null, uuid: `replay-${n}`, timestamp: at(), isReplay: true });
+    for (let i = 0; i < tools; i++) {
+      const message = { id: `msg-${n}-${i}`, role: 'assistant', content: [{ type: 'tool_use', id: `toolu-${n}-${i}`, name: 'Bash', input: { command: `echo ${i}` } }] };
+      const a = record({ type: 'assistant', message, requestId: `req-${n}-${i}` });
+      live.apply({ type: 'assistant', message, session_id: sessionId, parent_tool_use_id: null, uuid: a });
+      const content = [{ type: 'tool_result', tool_use_id: `toolu-${n}-${i}`, content: `${i}` }];
+      const r = record({ type: 'user', message: { role: 'user', content }, sourceToolAssistantUUID: a });
+      live.apply({ type: 'user', message: { role: 'user', content }, session_id: sessionId, parent_tool_use_id: null, uuid: r });
+      // The log is read mid-turn too (the watcher), after the replay.
+      live.forget(log());
+    }
+    const message = { id: `msg-${n}`, role: 'assistant', content: [{ type: 'text', text: `Reply ${n}.` }] };
+    const a = record({ type: 'assistant', message, requestId: `req-${n}` });
+    live.apply({ type: 'assistant', message, session_id: sessionId, parent_tool_use_id: null, uuid: a });
+    lines.push(JSON.stringify({ type: 'last-prompt', lastPrompt: text, leafUuid: a, sessionId }));
+    live.apply({ type: 'result', subtype: 'success', is_error: false, result: `Reply ${n}.`, duration_ms: 5, session_id: sessionId });
+    live.forget(log());
+  };
+  turn(1, 'Set up a project from the intake notes.', 0);
+  assert.deepEqual(pendingPrompts(), [], 'the first prompt is logged, and still pending');
+  turn(2, 'Wait for my instructions.', 0);
+  assert.deepEqual(pendingPrompts(), [], 'the second prompt is logged, and still pending');
+  turn(3, 'Now read the notes and make the folders.', 6);
+  assert.deepEqual(pendingPrompts(), [], 'a prompt is logged, and still pending, after a turn of six tool calls');
+  assert.deepEqual(live.pieces, [], 'something of the turns is still pending');
+  assert.equal(notes.length, 3, notes.join('\n'));
+  assert.match(notes[0], /replay named replay-1, which the log does not have; its record there is rec-\d+/);
+  // A late event naming a replay's uuid lands on no other bubble.
+  live.addUser('One more.', false);
+  live.apply({ type: 'user', message: { role: 'user', content: 'Wait for my instructions.' }, uuid: 'replay-2', isReplay: true });
+  assert.equal(live.pieces.find((p) => p.kind === 'user').uuid, undefined);
+});
+
+test('a prompt replayed under its log uuid is not matched by text again, and a stale read changes nothing', () => {
+  const live = new LiveChat();
+  const notes = [];
+  live.log = (line) => notes.push(line);
+  const rec = (uuid, content) => JSON.stringify({ type: 'user', message: { role: 'user', content }, uuid, timestamp: new Date().toISOString() });
+  live.addUser('same words', false);
+  live.apply({ type: 'user', message: { role: 'user', content: 'same words' }, uuid: 'u-1', isReplay: true });
+  // A read begun before the record was written: neither its uuid nor its text is there yet, so the bubble stays.
+  assert.equal(live.forget(''), false);
+  assert.equal(live.pieces[0].uuid, 'u-1');
+  assert.equal(live.forget(rec('u-1', 'same words') + '\n'), true);
+  // The same words sent again: the first record is the first bubble's, so the second waits for its own.
+  live.addUser('same words', false);
+  live.apply({ type: 'user', message: { role: 'user', content: 'same words' }, uuid: 'u-2', isReplay: true });
+  assert.equal(live.forget(rec('u-1', 'same words') + '\n'), false);
+  assert.equal(live.pieces[0].uuid, 'u-2');
+  assert.deepEqual(notes, []);
+});
+
+test('a prompt that starts with a skill leaves the pending part by the text its replay echoed (SA-195)', () => {
+  const live = new LiveChat();
+  const notes = [];
+  live.log = (line) => notes.push(line);
+  // Claude Code 2.1.333 logs, and replays, a message that starts with a skill as the command's tags, not as typed, and
+  // logs the skill's text after it as a meta record: real record shapes, synthetic text and ids.
+  const sessionId = 'c195c195-0000-4000-8000-000000000002';
+  const rec = (uuid, r) => JSON.stringify({ parentUuid: null, isSidechain: false, ...r, uuid, timestamp: new Date().toISOString(), sessionId, version: '2.1.333' });
+  const typed = '/intake-scaffold Make the folders.\nThen wait for me.';
+  const echoed = '<command-message>intake-scaffold</command-message>\n<command-name>/intake-scaffold</command-name>\n<command-args>Make the folders.\nThen wait for me.</command-args>';
+  live.addUser(typed, false);
+  const log = [
+    rec('rec-1', { promptId: 'prompt-1', type: 'user', message: { role: 'user', content: echoed }, permissionMode: 'default', promptSource: 'sdk' }),
+    rec('rec-2', { type: 'user', message: { role: 'user', content: [{ type: 'text', text: 'Base directory for this skill: C:\\work\\.claude\\skills\\intake-scaffold\n\nMake folders.' }] }, isMeta: true, sourceToolUseID: 'toolu-0' }),
+  ].join('\n');
+  // Read before the replay: the record's text is not the text typed, so nothing matches it yet.
+  assert.equal(live.forget(log + '\n'), false);
+  // The replay echoes the record's text, and names a uuid the log does not have.
+  live.apply({ type: 'user', message: { role: 'user', content: echoed }, session_id: sessionId, parent_tool_use_id: null, uuid: 'replay-1', timestamp: new Date().toISOString(), isReplay: true });
+  const message = { id: 'msg-1', role: 'assistant', content: [{ type: 'text', text: 'Folders made.' }] };
+  live.apply({ type: 'assistant', message, session_id: sessionId, parent_tool_use_id: null, uuid: 'rec-3' });
+  live.apply({ type: 'result', subtype: 'success', is_error: false, result: 'Folders made.', duration_ms: 5, session_id: sessionId });
+  live.forget(log + '\n' + rec('rec-3', { type: 'assistant', message }) + '\n');
+  assert.deepEqual(live.pieces, [], 'the skill prompt is logged, and still pending');
+  assert.equal(notes.length, 1, notes.join('\n'));
+  assert.match(notes[0], /replay named replay-1, which the log does not have; its record there is rec-1/);
+});
+
+test('a read that came before a prompt was logged writes no line about its replay, even when it matched by text (SA-195)', () => {
+  const live = new LiveChat();
+  const notes = [];
+  live.log = (line) => notes.push(line);
+  const rec = (uuid, content) => JSON.stringify({ type: 'user', message: { role: 'user', content }, uuid, timestamp: new Date().toISOString() });
+  // A record with these words that no bubble took (sent from elsewhere) comes before this prompt's own.
+  const earlier = rec('u-0', 'go on');
+  live.addUser('go on', false);
+  live.apply({ type: 'user', message: { role: 'user', content: 'go on' }, uuid: 'u-1', isReplay: true });
+  // The read came before u-1 was written: the bubble is matched to u-0 and goes, a little early.
+  assert.equal(live.forget(earlier + '\n'), true);
+  assert.deepEqual(live.pieces, []);
+  // The replay's uuid turns up in the next read: it was no mismatch, so nothing is said.
+  live.forget(earlier + '\n' + rec('u-1', 'go on') + '\n');
+  live.apply({ type: 'result', subtype: 'success', is_error: false, result: 'ok', duration_ms: 5 });
+  live.forget(earlier + '\n' + rec('u-1', 'go on') + '\n');
+  assert.deepEqual(notes, []);
+});
+
 test('a session id a shell could act on is refused before it is typed into a terminal', () => {
   for (const id of ['c0c0c0c0-0000-4000-8000-000000000001', 'agent-a2222222222222222', 'abc_DEF.9-x', '1.0']) {
     assert.equal(unsafeClaudeSessionId(id), undefined, `${id} is accepted`);

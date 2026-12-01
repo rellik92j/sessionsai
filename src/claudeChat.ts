@@ -778,6 +778,12 @@ export type LivePiece =
       expire?: boolean;
       /** When it went to the process (not while queued), so a log read can find its record before the replay names it. */
       sentAt?: number;
+      /**
+       * The text its replay echoed, when not the text as typed: a message that starts with a skill or command is logged
+       * and replayed as `<command-message>…<command-name>/…<command-args>…` (doc section 1), so a log read matches the
+       * record by this text as well (claimLogged).
+       */
+      echo?: string;
     }
   | { kind: 'text' | 'thinking'; id: number; text: string; messageId?: string; index?: number; uuid?: string; streaming: boolean; expire?: boolean }
   | {
@@ -1476,6 +1482,11 @@ export class LiveChat {
       if (p && p.kind === 'user' && uuid) {
         p.uuid = uuid;
         p.queued = undefined;
+        this.replayedAt.set(uuid, this.results);
+        const echo = promptText(obj(ev.message)?.content).trim();
+        if (echo && echo !== p.text.trim()) {
+          p.echo = echo;
+        }
         return true;
       }
       return false;
@@ -1606,6 +1617,7 @@ export class LiveChat {
       isError &&
       (this.interrupting || /^aborted/.test(str(ev.terminal_reason) ?? '') || (ev.subtype === 'error_during_execution' && ev.stop_reason == null && !(Array.isArray(ev.errors) && ev.errors.length)));
     this.interrupting = false;
+    this.results++;
     const end: TurnEnd = {
       isError: isError && !interrupted,
       error: isError && !interrupted ? resultError(ev) : undefined,
@@ -1659,20 +1671,56 @@ export class LiveChat {
         return p.state === 'pending' || !p.expire;
       }
       if (p.uuid) {
-        // A message sent with Send now that the turn took in is logged as a queued command whose `source_uuid` is the
-        // uuid its replay named (doc section 1), with no user record of its own.
         const early = p.kind === 'user' && p.early === true;
-        const inLog = logText.includes(`"${this.logKey}":"${p.uuid}"`) || (early && logText.includes(`"source_uuid":"${p.uuid}"`));
-        const gone = inLog || (early && !!p.expire);
+        const gone = this.inLog(p.uuid, early, logText) || (early && !!p.expire);
         if (gone && p.kind === 'user') {
           this.logged.add(p.uuid);
+          this.replayedAt.delete(p.uuid);
         }
         return !gone;
       }
       return !p.expire;
     });
+    this.reportUnlogged(logText);
     return this.pieces.length !== before;
   }
+
+  /**
+   * Replay uuids a text match stood in for (claimLogged), with the record taken instead, until the log settles whether
+   * the replay's uuid was missing from it or the read only came before its record was written.
+   */
+  private readonly unlogged = new Map<string, { record: string; results: number }>();
+
+  /** How many results (turn ends) came so far, and how many had come when each prompt's replay did. */
+  private results = 0;
+  private readonly replayedAt = new Map<string, number>();
+
+  /**
+   * Says in the output when a prompt's replay named a uuid the log does not have (SA-195). A read that came before the
+   * record was written also leaves the uuid out, so this waits for a read after the prompt's turn ended, when Claude
+   * Code has long logged the prompt (doc section 1): a uuid found by then was a premature read, not worth a line.
+   */
+  private reportUnlogged(logText: string): void {
+    for (const [uuid, u] of this.unlogged) {
+      if (this.inLog(uuid, false, logText)) {
+        this.unlogged.delete(uuid);
+      } else if (this.results > u.results) {
+        this.unlogged.delete(uuid);
+        this.log?.(`A prompt's replay named ${uuid}, which the log does not have; its record there is ${u.record}.`);
+      }
+    }
+  }
+
+  /**
+   * Whether the log records a piece by its uuid. A message sent with Send now that the turn took in is logged as a
+   * queued command whose `source_uuid` is the uuid its replay named (doc section 1), with no user record of its own.
+   */
+  private inLog(uuid: string, early: boolean, logText: string): boolean {
+    return logText.includes(`"${this.logKey}":"${uuid}"`) || (early && logText.includes(`"source_uuid":"${uuid}"`));
+  }
+
+  /** Where the chat writes what it noticed (ClaudeChat's output channel), if anywhere. */
+  log?: (line: string) => void;
 
   /**
    * Prompts the log shows that were dropped from the pending part, by uuid, so their replay, which may come later
@@ -1687,10 +1735,22 @@ export class LiveChat {
    * uuid of the first user record logged since it was sent (CLAIM_SLACK_MS before, for clock rounding) with the same
    * text, not taken by another; forget then drops it. Only the log's tail is read: records are appended, so the scan
    * stops at the first record older than the oldest such bubble (or after CLAIM_MAX_LINES lines).
+   *
+   * A sent bubble whose uuid the log does not have is matched the same way (SA-195). The replay's uuid is the one the
+   * log gives the prompt's record (doc section 1), and forget drops a bubble by it. When the two differ, nothing else
+   * ever dropped the bubble: each prompt showed again below the reply, logged and pending, one more after every turn.
+   * The log's record is what the page shows, so it decides, whatever the replay named. The text matched is the one typed
+   * or, once the replay came, the one it echoed: a message that starts with a skill is logged as its echo, not as typed.
    */
   private claimLogged(logText: string): void {
-    const waiting = this.pieces.filter((p): p is Extract<LivePiece, { kind: 'user' }> => p.kind === 'user' && !p.uuid && !p.queued && p.sentAt !== undefined);
-    if (!waiting.length || this.logKey !== 'uuid') {
+    if (this.logKey !== 'uuid') {
+      return;
+    }
+    const waiting = this.pieces.filter(
+      // A message sent with Send now keeps its own rules (forget): its record is a queued command, logged later.
+      (p): p is Extract<LivePiece, { kind: 'user' }> => p.kind === 'user' && !p.queued && p.sentAt !== undefined && (!p.uuid || (!p.early && !this.inLog(p.uuid, false, logText))),
+    );
+    if (!waiting.length) {
       return;
     }
     const since = Math.min(...waiting.map((p) => p.sentAt!)) - CLAIM_SLACK_MS;
@@ -1744,8 +1804,14 @@ export class LiveChat {
       records.unshift({ uuid, text: promptText(content).trim(), at });
     }
     for (const p of waiting) {
-      const r = records.find((x) => !taken.has(x.uuid) && (!x.queued || p.early) && x.text === p.text.trim() && x.at >= p.sentAt! - CLAIM_SLACK_MS);
+      const r = records.find((x) => !taken.has(x.uuid) && (!x.queued || p.early) && (x.text === p.text.trim() || x.text === p.echo) && x.at >= p.sentAt! - CLAIM_SLACK_MS);
       if (r) {
+        if (p.uuid) {
+          // Its replay's uuid stays known, so a later event naming it lands on no other bubble.
+          this.logged.add(p.uuid);
+          this.unlogged.set(p.uuid, { record: r.uuid, results: this.replayedAt.get(p.uuid) ?? this.results });
+          this.replayedAt.delete(p.uuid);
+        }
         p.uuid = r.uuid;
         taken.add(r.uuid);
       }
@@ -2118,6 +2184,7 @@ export class ClaudeChat implements SessionChat {
 
   constructor(private readonly opts: ChatOptions) {
     this.sessionId = opts.sessionId;
+    this.live.log = opts.log;
     this.following = opts.settingsMode !== undefined;
     if (opts.settingsMode !== undefined) {
       this.settingsMode = opts.settingsMode;
