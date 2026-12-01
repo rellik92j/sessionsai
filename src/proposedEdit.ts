@@ -188,6 +188,8 @@ export function editedInput(
     while (p < max && before[p] === after[p]) {
       p++;
     }
+    // Back to the start of the line the change begins on, so the suffix match below cannot eat into that line.
+    p = p > 0 ? before.lastIndexOf('\n', p - 1) + 1 : 0;
     let s = 0;
     while (s < max - p && before[before.length - 1 - s] === after[after.length - 1 - s]) {
       s++;
