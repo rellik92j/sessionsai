@@ -4,7 +4,7 @@
 
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { assert, chatHere, click, events, frameWith, logPath, logText, logged, modal, openCommandPalette, openTranscript, send, sidebar, sidebarMenu, tab, transcript, waitEvent, waitFor } from '../harness.mjs';
+import { assert, chatHere, click, events, frameWith, logPath, logText, logged, MARKDOWN_PREVIEW, markdownPreviewOpen, modal, openCommandPalette, openTranscript, send, sidebar, sidebarMenu, tab, textDiffShows, transcript, waitEvent, waitFor, withEditorAssociations } from '../harness.mjs';
 
 const FIRST_LINE = 'Line 2 of the stand-in reply.';
 const LAST_LINE = 'Line 12 of the stand-in reply. Done.';
@@ -1767,6 +1767,55 @@ const SCENARIOS = [
       const text = readFileSync(asked.file, 'utf8');
       assert(text === 'alpha\nhello world\nomega\ntyped by the user', `the file holds ${JSON.stringify(text)}`);
       assert(logText(ctx.s, ctx.id).includes('The user modified your proposed changes'), 'the logged tool result does not say the user changed it');
+    },
+  },
+  {
+    // View diff and Edit, then allow on an Edit card for a .md file while *.md opens in the markdown preview (SA-172):
+    // both open VS Code's text diff editor, not the preview, and the editable side can still be typed in.
+    name: 'permission-edit-markdown-diff',
+    prompt: 'E2E view and edit the diff of a markdown edit',
+    async run(ctx) {
+      await withEditorAssociations(ctx, MARKDOWN_PREVIEW, async () => {
+        const frame = await openTranscript(ctx);
+        await chatHere(frame);
+        await send(frame, 'Edit file markdown notes, please.');
+        const asked = await waitEvent(ctx.s, ctx.id, 'edit-asked');
+        const name = path.basename(asked.file);
+        assert(name.endsWith('.md'), `the stand-in asked to edit ${name}, not a .md file`);
+        const card = '#chat-live .chat-permission.active';
+        // The page can be rebuilt (a new frame) while the card waits, so each look finds the frame again.
+        const cardHas = (button, what) => waitFor(what, async () => !!(await (await transcript(ctx)).$(`${card} button[data-perm-diff="${button}"]`)), 10_000);
+        await cardHas('view', 'the card to offer View diff');
+        await click(ctx, `${card} button[data-perm-diff="view"]`);
+        const viewTab = ctx.page.locator('.tabs-container .tab', { hasText: `${name} (now) ↔ Claude's proposal` });
+        await waitFor('the diff tab to open', async () => (await viewTab.count()) === 1, 10_000);
+        await waitFor("a text diff editor with Claude's change on its right", () => textDiffShows(ctx.page, 'hello world'), 10_000);
+        assert(!(await markdownPreviewOpen(ctx.page)), 'View diff opened a markdown preview');
+        // Closing the read-only diff answers nothing, and leaves one diff open at a time for the editable one.
+        await viewTab.hover();
+        await viewTab.locator('.tab-actions .action-label').click();
+        await waitFor('the diff tab to close', async () => (await viewTab.count()) === 0, 10_000);
+        await click(ctx, `${card} button[data-perm-diff="edit"]`);
+        const editTab = ctx.page.locator('.tabs-container .tab', { hasText: `${name} (now) ↔ your edit of Claude's proposal` });
+        await waitFor('the editable diff tab to open', async () => (await editTab.count()) === 1, 10_000);
+        await cardHas('allow', 'the card to offer Allow with my edits');
+        assert(!(await markdownPreviewOpen(ctx.page)), 'Edit, then allow opened a markdown preview');
+        const right = modifiedSide(ctx);
+        await waitFor("the editable side to hold Claude's change", async () => editorShows(await right.textContent(), 'hello world'), 10_000);
+        await right.click();
+        await ctx.page.keyboard.press('Control+End');
+        await ctx.page.keyboard.type('typed by the user');
+        await waitFor('the typed text to show in the diff', async () => editorShows(await right.textContent(), 'typed by the user'), 5_000);
+        await click(ctx, `${card} button[data-perm-diff="allow"]`);
+        const answer = await waitEvent(ctx.s, ctx.id, 'edit-answered', undefined, 5_000);
+        assert(answer.behavior === 'allow', `the stand-in got "${answer.behavior}", not allow`);
+        assert(/typed by the user/.test(answer.updatedInput?.new_string ?? ''), `the edited input's new_string is ${JSON.stringify(answer.updatedInput?.new_string)}`);
+        await waitFor('the diff tab to close, with no save prompt', async () => (await editTab.count()) === 0, 10_000);
+        assert((await ctx.page.locator('.monaco-dialog-box').count()) === 0, 'a dialog opened as the diff closed');
+        await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
+        const text = readFileSync(asked.file, 'utf8');
+        assert(text === 'alpha\nhello world\nomega\ntyped by the user', `the file holds ${JSON.stringify(text)}`);
+      });
     },
   },
   {

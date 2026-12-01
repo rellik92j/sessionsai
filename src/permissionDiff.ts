@@ -9,6 +9,7 @@ import * as vscode from 'vscode';
 import type { PermissionPiece } from './claudeChat';
 import type { CardDiffState } from './chatView';
 import { diffFile, editedInput, proposedContent, type EditedAnswer, type Proposal } from './proposedEdit';
+import { openTextDiff } from './textDiff';
 
 const SCHEME = 'sessionsai-proposed';
 
@@ -125,7 +126,7 @@ export class PermissionDiffs<Owner extends object> implements vscode.Disposable 
     const name = path.basename(file);
     const now = d.current === undefined ? `${name} (new file)` : `${name} (now)`;
     if (!edit) {
-      await vscode.commands.executeCommand('vscode.diff', d.left, d.right, `${now} ↔ Claude's proposal`, { preview: false, viewColumn: vscode.ViewColumn.Beside });
+      await openTextDiff(d.left, d.right, `${now} ↔ Claude's proposal`, { preview: false, viewColumn: vscode.ViewColumn.Beside });
     } else {
       if (!d.edit) {
         const copy = path.join(this.folder, randomUUID().slice(0, 8), name);
@@ -133,7 +134,7 @@ export class PermissionDiffs<Owner extends object> implements vscode.Disposable 
         await fs.writeFile(copy, d.proposal.content, 'utf8');
         d.edit = vscode.Uri.file(copy);
       }
-      await vscode.commands.executeCommand('vscode.diff', d.left, d.edit, `${now} ↔ your edit of Claude's proposal`, { preview: false, viewColumn: vscode.ViewColumn.Beside });
+      await openTextDiff(d.left, d.edit, `${now} ↔ your edit of Claude's proposal`, { preview: false, viewColumn: vscode.ViewColumn.Beside });
     }
     // Answered while the diff opened: what it opened goes too.
     if (!this.kept(owner, card.requestId, d)) {

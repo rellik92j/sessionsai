@@ -20,7 +20,8 @@
 //                 "remote answers" as well, with Remote Control on: the remote side answers the request first, so it
 //                 is withdrawn (control_cancel_request) and the tool runs
 //   "edit file"   an Edit of a file in the session's folder that asks for permission; allowed, it runs with the
-//                 answer's updatedInput, and says so when that differs from what it asked (SA-123)
+//                 answer's updatedInput, and says so when that differs from what it asked (SA-123); with
+//                 "markdown" as well, the file is a .md one, not a .txt one (SA-172)
 //   "long tool"   a Bash call that runs LONG_TOOL_MS; a user line written while it runs joins the turn at the tool
 //                 result (a queued_command attachment and a late replay), and one reply and one result answer all
 //   anything else a slow reply: REPLY_LINES lines, one every LINE_MS
@@ -530,16 +531,17 @@ const EDIT_FILE_TEXT = 'alpha\nhelo world\nomega\n';
 const EDIT_ASK = { old_string: 'helo world', new_string: 'hello world' };
 
 /**
- * An "edit file" turn (SA-123): Claude asks to Edit a file in the session's folder (`e2e-edit-<id end>.txt`, written
- * with EDIT_FILE_TEXT first), as a `can_use_tool` request, and waits. Allowed, the Edit runs with `updatedInput`, as
- * Claude Code's does: the file changes on disk, and an input other than the one asked for gets the tool result Claude
- * Code gives then (doc section 6b), "The user modified your proposed changes before accepting them."
+ * An "edit file" turn (SA-123): Claude asks to Edit a file in the session's folder (`e2e-edit-<id end>.txt`, or `.md`
+ * when `markdown`, written with EDIT_FILE_TEXT first), as a `can_use_tool` request, and waits. Allowed, the Edit runs
+ * with `updatedInput`, as Claude Code's does: the file changes on disk, and an input other than the one asked for gets
+ * the tool result Claude Code gives then (doc section 6b), "The user modified your proposed changes before accepting
+ * them."
  */
-async function editReply(started, n) {
+async function editReply(started, n, markdown) {
   const messageId = `msg_e2e_${n}a`;
   const toolUseId = `toolu_e2e_${n}`;
   const requestId = `req-e2e-${n}`;
-  const file = path.join(cwd, `e2e-edit-${sessionId.slice(-12)}.txt`);
+  const file = path.join(cwd, `e2e-edit-${sessionId.slice(-12)}.${markdown ? 'md' : 'txt'}`);
   writeFileSync(file, EDIT_FILE_TEXT);
   const input = { file_path: file, ...EDIT_ASK, replace_all: false };
   stream({ type: 'message_start', message: { id: messageId, role: 'assistant', model, content: [] } }, messageId);
@@ -816,7 +818,7 @@ async function runTurn(text, blocks) {
   if (/question/i.test(text)) {
     await questionReply(started, n);
   } else if (/\bedit file\b/i.test(text)) {
-    await editReply(started, n);
+    await editReply(started, n, /\bmarkdown\b/i.test(text));
   } else if (/permission/i.test(text)) {
     await permissionReply(started, n, /slowly/i.test(text), /session/i.test(text), /remote answers/i.test(text));
   } else if (/\blong tool\b/i.test(text)) {

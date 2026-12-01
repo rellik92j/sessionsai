@@ -4214,8 +4214,8 @@ setInterval(() => {}, 1000);
     await activateWithSidebar(state);
     await waitFor(() => !fs.existsSync(path.dirname(staleCopy)), 'the stale copy to be cleared on activation');
     assert.ok(fs.existsSync(recentCopy), 'a recent copy stays: other windows share the folder');
-    state.commands['vscode.diff'] = async (left, right, title) => {
-      diffs.push({ left, right, title });
+    state.commands['vscode.diff'] = async (left, right, title, options) => {
+      diffs.push({ left, right, title, options });
       tabs.push({ input: { original: left, modified: right } });
     };
     const content = (uri) => (uri.scheme === 'sessionsai-proposed' ? state.contentProviders['sessionsai-proposed'].provideTextDocumentContent(uri) : fs.readFileSync(uri.fsPath, 'utf8'));
@@ -4236,6 +4236,9 @@ setInterval(() => {}, 1000);
     assert.equal(diffs[0].title, "notes.txt (now) ↔ Claude's proposal");
     assert.equal(content(diffs[0].left), 'alpha\nhelo world\nomega\n');
     assert.equal(content(diffs[0].right), 'alpha\nhello world\nomega\n');
+    // A text diff whatever editor the file type is associated with (SA-172), beside the transcript, and nothing that
+    // sets inline or side by side: that stays the user's diffEditor.renderSideBySide.
+    assert.deepEqual(diffs[0].options, { preview: false, viewColumn: -2, override: true });
 
     // 2. Edit, then allow: the right side is a file of the extension's own, in its storage folder; the card then offers
     // Allow with my edits, which sends the text as it stands, saved or not.
@@ -4246,6 +4249,7 @@ setInterval(() => {}, 1000);
     assert.equal(path.basename(copy), 'notes.txt');
     assert.equal(content(diffs[1].right), 'alpha\nhello world\nomega\n');
     assert.match(diffs[1].title, /notes\.txt \(now\) ↔ your edit/);
+    assert.deepEqual(diffs[1].options, { preview: false, viewColumn: -2, override: true });
     assert.match(lastLive(), /data-perm-diff="allow" data-request="e1"[\s\S]*Allow with my edits/);
     let saved = false;
     state.textDocuments = [{ uri: diffs[1].right, isDirty: true, getText: () => 'alpha\nhello, world\nomega\n', save: async () => ((saved = true), true) }];
@@ -4314,6 +4318,66 @@ setInterval(() => {}, 1000);
   } finally {
     cp.spawn = realSpawn;
     await stopStandInsAndRemove(root, spawned);
+  }
+});
+
+test('Compare with before the session opens a text diff, whatever editor the file type is associated with (SA-172)', async () => {
+  // The long form of the temp folder: on a Windows runner it is a short (8.3) name, which git's --show-toplevel spells
+  // out in full, and the file's path inside the repository then comes out wrong (SA-174).
+  const root = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'claude-sessions-compare-'));
+  const projectsDir = path.join(root, 'claude');
+  const repo = path.join(root, 'repo');
+  const notes = path.join(repo, 'docs', 'notes.md');
+  const ID = '3c3c3c3c-1111-4222-8333-944455556666';
+  try {
+    // A repository whose one commit is from two days ago, and a session an hour ago that edited docs/notes.md.
+    fs.mkdirSync(path.dirname(notes), { recursive: true });
+    fs.writeFileSync(notes, '# Notes\n\nhelo world\n');
+    const dayBefore = new Date(Date.now() - 2 * 24 * 3600_000).toISOString();
+    const gitEnv = { ...process.env, GIT_AUTHOR_DATE: dayBefore, GIT_COMMITTER_DATE: dayBefore };
+    const run = (...args) => require('child_process').execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', ...args], { cwd: repo, env: gitEnv, stdio: 'pipe' });
+    run('init', '-q');
+    run('add', '.');
+    run('commit', '-q', '-m', 'Add notes');
+    fs.writeFileSync(notes, '# Notes\n\nhello world\n');
+    const at = new Date(Date.now() - 3600_000).toISOString();
+    writeSession(path.join(projectsDir, 'C--repo'), ID, [
+      { type: 'user', message: { content: 'Fix the typo in the notes' }, cwd: repo, uuid: 'c-1', timestamp: at },
+      { type: 'assistant', message: { id: 'm1', content: [{ type: 'tool_use', id: 'toolu_c1', name: 'Edit', input: { file_path: notes, old_string: 'helo world', new_string: 'hello world' } }] }, cwd: repo, uuid: 'c-2', timestamp: at },
+      { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'toolu_c1', content: 'The file has been updated.' }] }, cwd: repo, uuid: 'c-3', timestamp: at },
+    ]);
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none') },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    await activateWithSidebar(state);
+    const diffs = [];
+    state.commands['vscode.diff'] = async (left, right, title, options) => diffs.push({ left, right, title, options });
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ID}` });
+    const panel = state.panels[0];
+    await waitFor(() => /data-cmd="compareFile"/.test(panel.webview.html), 'the changed file with its Compare action');
+    await panel.onMessage({ command: 'compareFile', arg: notes });
+    await waitFor(() => diffs.length === 1, 'the compare diff to open');
+    const [d] = diffs;
+    assert.match(d.title, /^notes\.md \(at [0-9a-f]{7}, before the session\) ↔ now$/);
+    // The left side keeps the file's name, so the diff has the file's language; the right side is the file itself.
+    assert.equal(d.left.scheme, 'sessionsai-git');
+    assert.equal(d.left.path, '/docs/notes.md');
+    assert.equal(d.right.fsPath, notes);
+    assert.equal((await state.contentProviders['sessionsai-git'].provideTextDocumentContent(d.left)).replace(/\r\n/g, '\n'), '# Notes\n\nhelo world\n');
+    // The default text editor, not the markdown preview an association could name, and no layout: inline or side by
+    // side stays the user's diffEditor.renderSideBySide.
+    assert.deepEqual(d.options, { override: true });
+    assert.deepEqual(state.errors, []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
 

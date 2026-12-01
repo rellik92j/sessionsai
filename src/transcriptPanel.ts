@@ -66,6 +66,7 @@ import { autoCheckDue, shortReason, USAGE_AUTO_LOOK_MS, UsageChecker } from './u
 import { Billing, BillingInfo, normalizeBilling, sameBilling, StoredBilling } from './loginBilling';
 import { LimitsView, limitsView, mergeLimits, normalizeLimits, UsageLimits } from './usageLimits';
 import { spendLimit, SpendView, spendView } from './apiSpend';
+import { openTextDiff } from './textDiff';
 
 type ToolPart = Extract<TranscriptPart, { kind: 'tool_use' }>;
 
@@ -2744,7 +2745,7 @@ async function compareWithBeforeSession(session: SessionInfo, file: string): Pro
   // A file deleted since shows as removed: an empty right side.
   const right = exists ? vscode.Uri.file(full) : vscode.Uri.from({ scheme: GIT_SCHEME, path: `/${rel}`, query: JSON.stringify({ root, rev: '', rel }) });
   const when = rev ? `at ${rev.slice(0, 7)}, before the session` : 'before the session (no commit yet)';
-  await vscode.commands.executeCommand('vscode.diff', left, right, `${name} (${when}) ↔ ${exists ? 'now' : 'deleted'}`);
+  await openTextDiff(left, right, `${name} (${when}) ↔ ${exists ? 'now' : 'deleted'}`);
   return true;
 }
 
