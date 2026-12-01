@@ -42,6 +42,8 @@
 // `--effort` and an apply_flag_settings control request with `effortLevel` set the level each assistant record logs as
 // its `effort` (doc section 16a), from the next turn; with neither, the records have none. The request is noted as
 // `effort-set`.
+// "unlogged replay" in a message (any script) makes its isReplay echo name a uuid other than its log record's, so the
+// chat can only find the prompt in the log by its text.
 // "lingering" in a message (either script) makes the process wait LINGER_MS after its last turn ends and stdin has
 // closed, before it exits: a window in which the reply is over but the process is still there.
 // An interrupt control request stops either script where it is, as Claude Code does.
@@ -950,7 +952,9 @@ async function runTurn(text, blocks) {
   });
   const uuid = logRecord({ type: 'user', message: { role: 'user', content }, promptId: randomUUID(), permissionMode, origin: { kind: 'human' } });
   await sleep(150);
-  out({ type: 'user', message: { role: 'user', content }, session_id: sessionId, parent_tool_use_id: null, uuid, timestamp: now(), isReplay: true });
+  // "unlogged replay": the replay names a uuid the log's record does not carry (SA-195).
+  const replayUuid = /\bunlogged replay\b/i.test(text) ? randomUUID() : uuid;
+  out({ type: 'user', message: { role: 'user', content }, session_id: sessionId, parent_tool_use_id: null, uuid: replayUuid, timestamp: now(), isReplay: true });
   if (/\bplan card\b/i.test(text)) {
     await planReply(started, n);
   } else if (/question/i.test(text)) {

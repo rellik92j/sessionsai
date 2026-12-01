@@ -71,6 +71,14 @@ with the same text logged since it was sent (`claimLogged` in `src/claudeChat.ts
 and the later echo then names no other bubble. Before this, the prompt showed twice until the reply ended, in any Chat
 here tab whenever the log was read in that gap.
 
+**The log's record decides, not the echo (SA-195).** A bubble the echo gave a uuid is dropped once the log has that
+uuid. In every probe here (2.1.332 and 2.1.333, new and resumed sessions, with hooks, Auto, and a turn of five tool
+calls) the echo's `uuid` was the record's. A user on another machine still saw every prompt of a new session's chat
+again below each later reply, as plain pending bubbles, while the replies themselves were dropped. Nothing but an echo
+uuid the log does not have leaves a sent prompt pending past its turn and drops the reply, so a sent bubble whose uuid
+the log does not have is matched by its text as above, and a line in the SessionsAI Chat output channel says so. The
+e2e stand-in does this on purpose for a message with "unlogged replay" in it.
+
 ```json
 {"type":"user","message":{"role":"user","content":"Say ok."},"session_id":"<session-id>","parent_tool_use_id":null,"uuid":"<uuid>","timestamp":"…","isReplay":true}
 ```

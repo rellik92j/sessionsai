@@ -3127,6 +3127,52 @@ const SCENARIOS = [
     },
   },
   {
+    name: 'new-session-chat-three-turns',
+    prompt: 'E2E new session in a chat tab over three turns',
+    async run(ctx) {
+      const since = eventMark(ctx);
+      await sidebar(ctx);
+      await ctx.page.locator(`.part.sidebar .action-label[aria-label^="${NEW_CHAT_TITLE}"]`).first().click();
+      // "unlogged replay": each prompt's replay names a uuid its log record does not carry, so only the log's record, by
+      // its text, can take the prompt out of the pending part (SA-195).
+      const first = 'Start a session that runs for three turns, with an unlogged replay.';
+      await send(await newSessionTab(ctx), first);
+      const start = await waitFor('a claude process with no --resume', () => events(ctx.s).find((e) => e.i >= since && e.event === 'start'), 15_000);
+      const made = { ...ctx, id: start.session, title: first };
+      await waitFor('the tab to become the new session', () => frameWith(ctx.page, `body[data-session="claude:${made.id}"] #composer`, 'the new session tab', 1_000).then(Boolean, () => false), 20_000, 300);
+      const pendingPrompts = async () => (await transcript(made)).$$eval('#chat-live .msg.user', (ms) => ms.map((m) => (m.textContent || '').trim()));
+      const sent = [];
+      /** Once a turn is over and its log read, every prompt so far shows once, in the log, and none is pending. */
+      const eachOnce = async (turns) => {
+        await waitFor(`turn ${turns} to end`, () => events(ctx.s, made.id).filter((e) => e.event === 'turn-end').length === turns, 30_000);
+        await waitFor('the chat to be ready again', async () => /^Ready/.test(await chatState(made)), 15_000);
+        await waitFor('the last prompt in the logged conversation', () => logged(made, sent.at(-1)), 15_000);
+        // The log is read again (the watcher, then the model) a moment after its last write.
+        await waitFor('no prompt left pending', async () => (await pendingPrompts()).length === 0, 10_000).catch(async () => {
+          throw new Error(`still pending after turn ${turns}: ${JSON.stringify(await pendingPrompts())}`);
+        });
+        for (const text of sent) {
+          const n = await userBubbles(made, text);
+          assert(n === 1, `"${text}" shows ${n} times after turn ${turns}`);
+        }
+      };
+      sent.push(first);
+      await eachOnce(1);
+      // A turn with a tool call in it.
+      sent.push('Now run a long tool for the second turn, with an unlogged replay.');
+      await send(await transcript(made), sent.at(-1));
+      await eachOnce(2);
+      // Another mode: the process restarts, resuming the session the first one started.
+      await (await transcript(made)).selectOption('#chat-mode', 'acceptEdits');
+      await waitFor('the picker to say acceptEdits', async () => (await pickerMode(made)) === 'acceptEdits', 5_000);
+      sent.push('And a third turn after the mode change, with an unlogged replay.');
+      await send(await transcript(made), sent.at(-1));
+      await eachOnce(3);
+      const starts = events(ctx.s, made.id).filter((e) => e.event === 'start');
+      assert(starts.length === 2 && argAfter(starts[1].args, '--resume') === made.id, `expected the mode change to resume ${made.id}: ${JSON.stringify(starts.map((s) => s.args))}`);
+    },
+  },
+  {
     name: 'new-session-chat-palette-close',
     prompt: 'E2E new session in a chat tab from the palette, closed unsent',
     async run(ctx) {
