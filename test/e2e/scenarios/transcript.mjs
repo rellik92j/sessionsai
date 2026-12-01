@@ -8,7 +8,7 @@
 // `Log` that built it.
 
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { assert, copied, events, frameWith, logPath, MARKDOWN_PREVIEW, markdownPreviewOpen, openCommandPalette, openTranscript, resetWorkbench, scrolledWebviews, sidebar, tab, textDiffOriginal, textDiffShows, transcript, waitFor, withEditorAssociations } from '../harness.mjs';
 
@@ -323,6 +323,69 @@ function makeCompareRepo(file) {
   git('commit', '-q', '-m', 'Add notes');
   writeFileSync(file, '# Notes\n\nhello world\n');
 }
+
+// ---------- open a commit the session made ----------
+
+const COMMIT_PROMPT = 'E2E transcript open a commit';
+const COMMIT_SUBJECT = 'Tidy the notes and the app';
+
+/** The repository the commit scenario's session worked in, by session id: its folder and the session's commit. */
+const commitRepos = new Map();
+
+/**
+ * Makes a repository of its own beside the work folder, as the sandbox is made: a first commit, then the session's,
+ * which changes `app.txt`, adds `added.txt`, deletes `gone.txt` and fixes a typo in `notes.md`. Returns its folder and
+ * the session's commit.
+ */
+function makeCommitRepo(cwd) {
+  const repo = path.join(path.dirname(cwd), 'e2e-commit-repo');
+  mkdirSync(repo, { recursive: true });
+  const git = (...args) =>
+    execFileSync('git', ['-c', 'user.name=E2E', '-c', 'user.email=e2e@example.invalid', '-c', 'commit.gpgsign=false', ...args], { cwd: repo, stdio: 'pipe' })
+      .toString()
+      .trim();
+  const write = (rel, text) => writeFileSync(path.join(repo, rel), text);
+  git('init', '-q');
+  write('app.txt', 'start\n');
+  write('gone.txt', 'old file\n');
+  write('notes.md', '# Notes\n\nhelo world\n');
+  git('add', '.');
+  git('commit', '-q', '-m', 'Start');
+  write('app.txt', 'start\nfinish\n');
+  write('added.txt', 'a new file\n');
+  write('notes.md', '# Notes\n\nhello world\n');
+  rmSync(path.join(repo, 'gone.txt'));
+  git('add', '-A');
+  git('commit', '-q', '-m', COMMIT_SUBJECT);
+  return { repo, hash: git('rev-parse', 'HEAD') };
+}
+
+/** The session ran in the repository and committed there; git commit's output names the commit. */
+function commitLog(log) {
+  const { hash } = commitRepos.get(log.id);
+  log.user(0, COMMIT_PROMPT);
+  const run = log.tool(5, 'Bash', { command: `git commit -am "${COMMIT_SUBJECT}"` });
+  log.result(6, run, `[main ${hash.slice(0, 7)}] ${COMMIT_SUBJECT}\n 4 files changed, 3 insertions(+), 2 deletions(-)`);
+  log.text(10, 'Committed.');
+}
+
+/**
+ * The entries of the multi-file changes editor in front: each file's name, and the text of its diff's original (left)
+ * and modified (right) editors, spaces as spaces. Monaco draws spaces as no-break spaces. Inline or side by side, both
+ * editors are in the page.
+ */
+const changesEntries = (page) =>
+  page.evaluate(() =>
+    [...document.querySelectorAll('.multiDiffEntry')].map((e) => {
+      // The editor's own lines, not the removed lines an inline diff draws in view zones, which have `.view-lines` too.
+      const side = (which) => (e.querySelector(`.monaco-diff-editor .editor.${which} .lines-content > .view-lines`)?.textContent || '').replace(/ /g, ' ');
+      return {
+        name: e.querySelector('.header .title.modified .label-name')?.textContent ?? e.querySelector('.header .file-path')?.textContent ?? '',
+        left: side('original'),
+        right: side('modified'),
+      };
+    }),
+  );
 
 // ---------- cost ----------
 
@@ -1010,6 +1073,83 @@ export default {
           await (await page(ctx)).click(`${row} .side-row`);
           await waitFor('notes.md to open in the markdown preview', () => markdownPreviewOpen(ctx.page), 10_000);
         });
+      },
+    },
+    {
+      // A commit in Session details opens in VS Code's multi-file changes editor (SA-170), one entry per file, while
+      // *.md opens in the markdown preview: the .md entry is a text diff all the same. The row's action shows the
+      // commit's message and stat.
+      name: 'transcript-commit-changes',
+      prompt: COMMIT_PROMPT,
+      log: (info) => {
+        const made = makeCommitRepo(info.cwd);
+        commitRepos.set(info.id, made);
+        return logOf({ ...info, cwd: made.repo }, commitLog);
+      },
+      async run(ctx) {
+        const { hash } = commitRepos.get(ctx.id);
+        const title = `${hash.slice(0, 7)} ${COMMIT_SUBJECT}`;
+        const openSide = async () => {
+          if (!(await (await page(ctx)).$eval('body', (b) => b.classList.contains('side-open')))) await (await page(ctx)).click('#side-toggle');
+          await waitFor('the details panel to open', async () => (await page(ctx)).isVisible('#side-body'));
+        };
+        const row = 'details[data-section="commits"] li.has-actions';
+        const openChanges = async () => {
+          await openTranscript(ctx);
+          await openSide();
+          const subjects = await text(ctx, `${row} .side-main`);
+          assert(subjects[0] === COMMIT_SUBJECT, `the commit row should be "${COMMIT_SUBJECT}": ${JSON.stringify(subjects)}`);
+          await (await page(ctx)).click(`${row} button[data-cmd="showCommit"]`);
+          // VS Code adds the file count to the title: "<hash> <subject> (4 files)".
+          const changesTab = ctx.page.locator('.tabs-container .tab', { hasText: title });
+          await waitFor(`the changes editor titled "${title}" to open`, async () => (await changesTab.count()) === 1, 10_000);
+          let entries = [];
+          await waitFor('the changes editor to list the four files with their text', async () => {
+            entries = await changesEntries(ctx.page);
+            return entries.length === 4 && entries.every((e) => e.right.trim() || e.left.trim());
+          }, 10_000).catch((err) => {
+            throw new Error(`${err.message}; the entries: ${JSON.stringify(entries)}`);
+          });
+          const byName = Object.fromEntries(entries.map((e) => [e.name, e]));
+          assert(JSON.stringify(Object.keys(byName).sort()) === JSON.stringify(['added.txt', 'app.txt', 'gone.txt', 'notes.md']), `the entries: ${JSON.stringify(entries)}`);
+          const { 'app.txt': app, 'added.txt': added, 'gone.txt': gone, 'notes.md': notes } = byName;
+          assert(app.left.includes('start') && !app.left.includes('finish') && app.right.includes('finish'), `app.txt is the parent's against the commit's: ${JSON.stringify(app)}`);
+          assert(!added.left.trim() && added.right.includes('a new file'), `added.txt has an empty left side: ${JSON.stringify(added)}`);
+          assert(gone.left.includes('old file') && !gone.right.trim(), `gone.txt has an empty right side: ${JSON.stringify(gone)}`);
+          assert(notes.left.includes('helo world') && notes.right.includes('hello world'), `notes.md is a text diff, the typo on the left and the fix on the right: ${JSON.stringify(notes)}`);
+          assert(!(await markdownPreviewOpen(ctx.page)), 'a markdown preview opened for the commit');
+        };
+        const openMessage = async () => {
+          // The changes editor took the transcript's place in its group, so the transcript comes back to the front.
+          await tab(ctx).click();
+          await openSide();
+          await (await page(ctx)).hover(row);
+          await (await page(ctx)).click(`${row} button[data-cmd="showCommitMessage"]`);
+          const shown = () => ctx.page.evaluate(() => [...document.querySelectorAll('.editor-instance .monaco-editor .view-lines')].map((v) => (v.textContent || '').replace(/ /g, ' ')).join('\n'));
+          await waitFor('the commit message and stat to open', async () => {
+            const t = await shown();
+            return t.includes(COMMIT_SUBJECT) && t.includes('4 files changed');
+          }, 10_000);
+        };
+        // The session ran in its repository, so the sidebar lists it in a project group of its own, which starts
+        // closed. Open it to reach the card, and close it again at the end.
+        const item = ctx.page.locator('.activitybar .action-item', { has: ctx.page.locator('[aria-label^="SessionsAI"]') }).first();
+        if (!/\bchecked\b/.test((await item.getAttribute('class')) ?? '')) await item.click();
+        const side = await frameWith(ctx.page, '#list.list', 'the sidebar');
+        const group = side.locator('.group').filter({ has: side.locator('.group-label', { hasText: /^e2e-commit-repo$/ }) });
+        const closed = async () => /\bcollapsed\b/.test((await group.getAttribute('class')) ?? '');
+        await group.waitFor({ timeout: 10_000 });
+        const wasClosed = await closed();
+        if (wasClosed) {
+          await group.locator('.group-header').click();
+          await waitFor('the e2e-commit-repo group to open', async () => !(await closed()));
+        }
+        try {
+          await withEditorAssociations(ctx, MARKDOWN_PREVIEW, openChanges);
+          await openMessage();
+        } finally {
+          if (wasClosed && !(await closed().catch(() => true))) await group.locator('.group-header').click().catch(() => undefined);
+        }
       },
     },
     {

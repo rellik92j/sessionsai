@@ -48,7 +48,7 @@ If you opened the transcript from a [search](sidebar-and-search.md#search), your
 The **Session details** panel (the sidebar button at the top right) lists what the session did:
 
 - files changed;
-- commits (click one for its diff);
+- commits (click one to see its changes);
 - pull requests;
 - its to-do list as it left it;
 - skills and slash commands;
@@ -61,7 +61,11 @@ The **Session details** panel (the sidebar button at the top right) lists what t
 
 Each subagent's row shows how many tool calls it made and the tokens it used (counted the same way as the **Tokens** tile). While a subagent is running, its row also shows what it is doing now, such as `Bash: npm test` or `Thinking…`, and keeps up as it works; the same step appears beside it in the [notice above the message box](#sessions-that-are-still-running). When it finishes, the step goes and the totals stay.
 
-Hover a changed file to compare it with how it was before the session (the last commit before the session started, against the file now), see only the session's own edits, or find the other sessions that changed it. The comparison opens in VS Code's text diff editor, even for a file type you have set to open in another editor, such as Markdown files in the preview, and shows inline or side by side as your **Diff Editor: Render Side By Side** setting says. Click a skill to find the other sessions that used it.
+Hover a changed file to compare it with how it was before the session (the last commit before the session started, against the file now), see only the session's own edits, or find the other sessions that changed it. The comparison opens in VS Code's text diff editor, even for a file type you have set to open in another editor, such as Markdown files in the preview, and shows inline or side by side as your **Diff Editor: Render Side By Side** setting says.
+
+Click a commit to open its changes in VS Code's multi-file changes editor, titled with the commit's short hash and subject. Each file the commit touched has its own diff, the file before the commit against the file in it: a new file has an empty left side, a deleted one an empty right side, and a renamed file is listed under its new name. A merge commit is compared with its first parent. Markdown files show as text diffs here too. To read the commit's message and see how many lines each file changed, hover the commit and click **Show commit message and stat**.
+
+Click a skill to find the other sessions that used it.
 
 ## The top bar
 

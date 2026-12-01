@@ -1660,8 +1660,9 @@ export class TranscriptPanels {
           }
           break;
         case 'showCommit':
+        case 'showCommitMessage':
           if (typeof msg.arg === 'string' && /^[0-9a-f]{7,40}$/.test(msg.arg)) {
-            showCommit(tab.session, msg.arg);
+            await (msg.command === 'showCommit' ? openCommitChanges : showCommitMessage)(tab.session, msg.arg);
           }
           break;
         case 'openUrl':
@@ -2789,21 +2790,107 @@ async function openSessionFile(session: SessionInfo, file: string): Promise<void
   await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(full));
 }
 
-/** `git show` of a commit the session made, run in the session's folder, opened as a read-only diff. */
-function showCommit(session: SessionInfo, hash: string): void {
+/**
+ * Runs git for a commit the session made, in the session's folder. Undefined, after telling the user why, when the
+ * session has no folder or git fails (no repository there, an unknown hash): the same messages whichever way the
+ * commit is opened.
+ */
+async function gitForCommit(session: SessionInfo, hash: string, args: string[]): Promise<{ cwd: string; out: string } | undefined> {
   const cwd = projectPath(session);
   if (!cwd) {
     vscode.window.showInformationMessage('This session has no folder to look the commit up in.');
+    return undefined;
+  }
+  return new Promise((resolve) => {
+    execFile('git', args, { cwd, timeout: 10_000, maxBuffer: 20 * 1024 * 1024 }, (err, stdout, stderr) => {
+      if (err) {
+        vscode.window.showInformationMessage(`Could not show commit ${hash} in ${cwd}: ${(stderr || err.message).trim()}`);
+        resolve(undefined);
+      } else {
+        resolve({ cwd, out: stdout });
+      }
+    });
+  });
+}
+
+/** One file a commit touched, from `git diff-tree --name-status -z`: its status letter, and its old path for a rename. */
+interface CommitFile {
+  status: string;
+  path: string;
+  from?: string;
+}
+
+/**
+ * Reads `git diff-tree -r -M --name-status -z` output: a status (`M`, `A`, `D`, `T`, `R100`, `C75`, ...) then the
+ * path, NUL-separated, and for a rename or copy the old path before the new one. An entry it can't read is skipped.
+ */
+function parseNameStatus(out: string): CommitFile[] {
+  const parts = out.split('\0');
+  const files: CommitFile[] = [];
+  for (let i = 0; i < parts.length; ) {
+    const status = parts[i++];
+    if (!/^[A-Z]\d*$/.test(status)) {
+      continue;
+    }
+    if (status[0] === 'R' || status[0] === 'C') {
+      const from = parts[i++];
+      const to = parts[i++];
+      if (from && to) {
+        files.push({ status: status[0], path: to, from });
+      }
+    } else {
+      const file = parts[i++];
+      if (file) {
+        files.push({ status: status[0], path: file });
+      }
+    }
+  }
+  return files;
+}
+
+/**
+ * Opens a commit the session made in VS Code's multi-file changes editor: one entry per file it touched, its first
+ * parent's version against the commit's, both read through the GIT_SCHEME provider. An added file has no left side and
+ * a deleted one no right side; a rename is listed under its new name. A root commit compares against nothing. Its
+ * entries are embedded text diffs, so an editor association (Markdown to the preview, say) doesn't apply to them.
+ */
+async function openCommitChanges(session: SessionInfo, hash: string): Promise<void> {
+  const head = await gitForCommit(session, hash, ['show', '-s', '--format=%H%x00%P%x00%s', hash]);
+  if (!head) {
     return;
   }
-  execFile('git', ['show', '--stat', '--patch', '--format=fuller', hash], { cwd, maxBuffer: 20 * 1024 * 1024 }, async (err, stdout, stderr) => {
-    if (err) {
-      vscode.window.showInformationMessage(`Could not show commit ${hash} in ${cwd}: ${(stderr || err.message).trim()}`);
-      return;
-    }
-    const doc = await vscode.workspace.openTextDocument({ content: stdout, language: 'diff' });
-    vscode.window.showTextDocument(doc, { preview: true });
-  });
+  const [full = hash, parents = '', ...subject] = head.out.replace(/\r?\n$/, '').split('\0');
+  // A merge compares against its first parent, as `git show --first-parent` does.
+  const parent = parents.split(' ').filter(Boolean)[0];
+  const top = await gitForCommit(session, hash, ['rev-parse', '--show-toplevel']);
+  const diff = top && (await gitForCommit(session, hash, ['diff-tree', '-r', '-M', '--no-commit-id', '--name-status', '-z', ...(parent ? [parent, full] : ['--root', full])]));
+  const root = top?.out.trim();
+  if (!root || !diff) {
+    return;
+  }
+  const short = full.slice(0, 7);
+  const files = parseNameStatus(diff.out);
+  if (!files.length) {
+    vscode.window.showInformationMessage(`Commit ${short} changes no files.`);
+    return;
+  }
+  const side = (rev: string, rel: string) => vscode.Uri.from({ scheme: GIT_SCHEME, path: `/${rel}`, query: JSON.stringify({ root, rev, rel }) });
+  const resources = files.map((f) => [
+    // The entry's own resource: the file in the working tree, which the entry's Open File opens.
+    vscode.Uri.file(path.join(root, ...f.path.split('/'))),
+    f.status === 'A' || !parent ? undefined : side(parent, f.from ?? f.path),
+    f.status === 'D' ? undefined : side(full, f.path),
+  ]);
+  await vscode.commands.executeCommand('vscode.changes', `${short} ${subject.join(' ')}`, resources);
+}
+
+/** A commit's message and the files it changed with their line counts (`git show --stat`), as a read-only document. */
+async function showCommitMessage(session: SessionInfo, hash: string): Promise<void> {
+  const shown = await gitForCommit(session, hash, ['show', '--stat', '--format=fuller', hash]);
+  if (shown) {
+    const doc = await vscode.workspace.openTextDocument({ content: shown.out, language: 'plaintext' });
+    await vscode.window.showTextDocument(doc, { preview: true });
+  }
 }
 
 /** The claudeSessions.pinTranscriptHeader setting: the header stays under the top bar while the page scrolls. */
@@ -3542,7 +3629,9 @@ export function renderSideSections(ins: SessionInsights, cwd: string, progress?:
       'Commits',
       ins.commits.map(
         (c) =>
-          `<li><button class="side-row" data-cmd="showCommit" data-arg="${escapeHtml(c.hash)}" title="Show commit ${escapeHtml(c.hash)}"><span class="side-main">${escapeHtml(c.subject)}</span><span class="side-sub"><code>${escapeHtml(c.hash.slice(0, 7))}</code>${c.branch ? ` · ${escapeHtml(c.branch)}` : ''}</span></button></li>`,
+          // The row opens the commit's changes; its hover action shows the message and the files' line counts.
+          `<li class="has-actions"><button class="side-row" data-cmd="showCommit" data-arg="${escapeHtml(c.hash)}" title="Open the changes of commit ${escapeHtml(c.hash)}"><span class="side-main">${escapeHtml(c.subject)}</span><span class="side-sub"><code>${escapeHtml(c.hash.slice(0, 7))}</code>${c.branch ? ` · ${escapeHtml(c.branch)}` : ''}</span></button>` +
+          `<span class="side-actions"><button class="icon-btn" data-cmd="showCommitMessage" data-arg="${escapeHtml(c.hash)}" title="Show commit message and stat"><i class="codicon codicon-note"></i></button></span></li>`,
       ).concat(
         ins.unresolvedCommits.map(
           (subject) =>

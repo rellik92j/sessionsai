@@ -134,6 +134,8 @@ function fakeVscode(state) {
       get textDocuments() {
         return state.textDocuments ?? [];
       },
+      // An untitled document's options ({ content, language }) are kept in state.opened, and stand for the document.
+      openTextDocument: async (options) => ((state.opened ??= []).push(options), options),
     },
     window: {
       registerWebviewViewProvider: (id, provider) => ((state.providers[id] = provider), disposable),
@@ -180,6 +182,7 @@ function fakeVscode(state) {
         return task({ report() {} }, token);
       },
       setStatusBarMessage() {},
+      showTextDocument: async () => undefined,
       // Tests answer quick picks by setting state.pick to a function of the items and options.
       showQuickPick: async (items, options) => state.pick?.(items, options),
       // A quick pick built by hand is answered the same way: state.pick gets its items and { title, placeHolder,
@@ -4413,6 +4416,132 @@ test('Compare with before the session opens a text diff, whatever editor the fil
     // The default text editor, not the markdown preview an association could name, and no layout: inline or side by
     // side stays the user's diffEditor.renderSideBySide.
     assert.deepEqual(d.options, { override: true });
+    assert.deepEqual(state.errors, []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("A session's commit opens in the multi-file changes editor, its message from the row's action (SA-170)", async () => {
+  // The long form of the temp folder, as in the compare test above: --show-toplevel spells out a short (8.3) name.
+  const root = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'claude-sessions-commit-'));
+  const projectsDir = path.join(root, 'claude');
+  const repo = path.join(root, 'repo');
+  const plain = path.join(root, 'plain');
+  const ID = '4d4d4d4d-1111-4222-8333-944455556666';
+  const PLAIN_ID = '4e4e4e4e-1111-4222-8333-944455556666';
+  try {
+    // A root commit; one that changes, adds, deletes and renames a file; and a merge of a side branch.
+    fs.mkdirSync(repo, { recursive: true });
+    fs.mkdirSync(plain, { recursive: true });
+    const run = (...args) =>
+      require('child_process')
+        .execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', ...args], { cwd: repo, stdio: 'pipe' })
+        .toString()
+        .trim();
+    const write = (rel, text) => (fs.mkdirSync(path.dirname(path.join(repo, rel)), { recursive: true }), fs.writeFileSync(path.join(repo, rel), text));
+    run('init', '-q');
+    write('a.txt', 'one\n');
+    write('b.txt', 'gone\n');
+    write('old.md', '# Notes\n\nThese lines stay the same through the rename.\nSo git sees it as one.\n');
+    run('add', '.');
+    run('commit', '-q', '-m', 'Start the notes');
+    const first = run('rev-parse', 'HEAD');
+    write('a.txt', 'one\ntwo\n');
+    write('c.txt', 'new\n');
+    fs.rmSync(path.join(repo, 'b.txt'));
+    fs.mkdirSync(path.join(repo, 'docs'));
+    run('mv', 'old.md', 'docs/notes.md');
+    run('add', '-A');
+    run('commit', '-q', '-m', 'Change, add, delete and rename');
+    const second = run('rev-parse', 'HEAD');
+    run('checkout', '-q', '-b', 'side');
+    write('side.txt', 'from the side\n');
+    run('add', '.');
+    run('commit', '-q', '-m', 'Side work');
+    run('checkout', '-q', '-');
+    write('a.txt', 'one\ntwo\nthree\n');
+    run('commit', '-q', '-am', 'Main work');
+    run('merge', '-q', '--no-ff', '-m', 'Merge the side work', 'side');
+    const merge = run('rev-parse', 'HEAD');
+    const at = new Date(Date.now() - 3600_000).toISOString();
+    // The session made the second commit; git commit's output names its hash, which puts it in Session details.
+    writeSession(path.join(projectsDir, 'C--repo'), ID, [
+      { type: 'user', message: { content: 'Commit the notes' }, cwd: repo, uuid: 'g-1', timestamp: at },
+      { type: 'assistant', message: { id: 'm1', content: [{ type: 'tool_use', id: 'toolu_g1', name: 'Bash', input: { command: 'git commit -am "Change, add, delete and rename"' } }] }, cwd: repo, uuid: 'g-2', timestamp: at },
+      { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'toolu_g1', content: `[main ${second.slice(0, 7)}] Change, add, delete and rename\n 4 files changed` }] }, cwd: repo, uuid: 'g-3', timestamp: at },
+    ]);
+    writeSession(path.join(projectsDir, 'C--plain'), PLAIN_ID, [{ type: 'user', message: { content: 'No repository here' }, cwd: plain, uuid: 'p-1', timestamp: at }]);
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none') },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    await activateWithSidebar(state);
+    const opened = [];
+    state.commands['vscode.changes'] = async (title, resources) => opened.push({ title, resources });
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ID}` });
+    const panel = state.panels[0];
+    // The Commits row opens the changes; its hover action shows the message.
+    await waitFor(() => /data-cmd="showCommitMessage"/.test(panel.webview.html), 'the commit row with its message action');
+    assert.match(panel.webview.html, new RegExp(`<li class="has-actions"><button class="side-row" data-cmd="showCommit" data-arg="${second.slice(0, 7)}"`));
+    const read = async (u) => (u ? (await state.contentProviders['sessionsai-git'].provideTextDocumentContent(u)).replace(/\r\n/g, '\n') : undefined);
+    // Each entry as [the file it opens, left text, right text], by the path the entry is listed under.
+    const entries = async (resources) =>
+      Object.fromEntries(
+        await Promise.all(resources.map(async ([file, left, right]) => [path.relative(repo, file.fsPath).split(path.sep).join('/'), [await read(left), await read(right)]])),
+      );
+
+    await panel.onMessage({ command: 'showCommit', arg: second.slice(0, 7) });
+    await waitFor(() => opened.length === 1, 'the changes editor to open');
+    assert.equal(opened[0].title, `${second.slice(0, 7)} Change, add, delete and rename`);
+    assert.deepEqual(await entries(opened[0].resources), {
+      'a.txt': ['one\n', 'one\ntwo\n'],
+      'b.txt': ['gone\n', undefined], // deleted: no right side
+      'c.txt': [undefined, 'new\n'], // added: no left side
+      'docs/notes.md': ['# Notes\n\nThese lines stay the same through the rename.\nSo git sees it as one.\n', '# Notes\n\nThese lines stay the same through the rename.\nSo git sees it as one.\n'],
+    });
+    // Both sides are read from the commit and its parent, by full hash, under the file's own path.
+    const renamed = opened[0].resources.find(([file]) => file.fsPath.endsWith('notes.md'));
+    assert.equal(renamed[1].scheme, 'sessionsai-git');
+    assert.deepEqual(JSON.parse(renamed[1].query).rev, first);
+    assert.equal(JSON.parse(renamed[1].query).rel, 'old.md');
+    assert.equal(renamed[2].path, '/docs/notes.md');
+    assert.equal(JSON.parse(renamed[2].query).rev, second);
+
+    // The root commit compares against nothing; the merge against its first parent, so only the side's file shows.
+    await panel.onMessage({ command: 'showCommit', arg: first });
+    await waitFor(() => opened.length === 2, 'the root commit to open');
+    assert.equal(opened[1].title, `${first.slice(0, 7)} Start the notes`);
+    assert.deepEqual(Object.keys(await entries(opened[1].resources)).sort(), ['a.txt', 'b.txt', 'old.md']);
+    assert.ok(opened[1].resources.every(([, left]) => left === undefined));
+    await panel.onMessage({ command: 'showCommit', arg: merge });
+    await waitFor(() => opened.length === 3, 'the merge to open');
+    assert.deepEqual(await entries(opened[2].resources), { 'side.txt': [undefined, 'from the side\n'] });
+    assert.equal(JSON.parse(opened[2].resources[0][2].query).rev, merge);
+
+    // The row's action shows the message and the stat, with no patch.
+    await panel.onMessage({ command: 'showCommitMessage', arg: second });
+    await waitFor(() => state.opened?.length === 1, 'the commit message to open');
+    assert.match(state.opened[0].content, /Change, add, delete and rename/);
+    assert.match(state.opened[0].content, /4 files changed/);
+    assert.doesNotMatch(state.opened[0].content, /^@@/m);
+
+    // An unknown hash, and a folder with no repository, give git's own reason, as before; nothing opens.
+    await panel.onMessage({ command: 'showCommit', arg: 'deadbeef' });
+    await waitFor(() => state.infos.length === 1, 'the unknown hash message');
+    assert.match(state.infos[0], new RegExp(`^Could not show commit deadbeef in ${repo.replace(/[\\.]/g, '\\$&')}: fatal: `));
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${PLAIN_ID}` });
+    await state.panels.at(-1).onMessage({ command: 'showCommit', arg: second });
+    await waitFor(() => state.infos.length === 2, 'the no-repository message');
+    assert.match(state.infos[1], /^Could not show commit [0-9a-f]{40} in .*plain: fatal: not a git repository/);
+    assert.equal(opened.length, 3);
     assert.deepEqual(state.errors, []);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
