@@ -725,7 +725,14 @@ body.hide-tools .tool-group { display: none; }
   box-shadow: 0 4px 14px -4px var(--vscode-widget-shadow, rgba(0, 0, 0, 0.5));
 }
 .quote-reply[hidden] { display: none; }
-.fab:hover { background: var(--subtle-2); }
+/* Floating buttons sit over the conversation, so the hover tint is layered over their opaque
+   background. A bare var(--subtle-2) is mostly transparent and lets the text behind show through. */
+.fab:hover,
+.quote-reply:hover {
+  background:
+    linear-gradient(var(--subtle-2), var(--subtle-2)),
+    var(--vscode-editorWidget-background, var(--vscode-editor-background));
+}
 /* New messages arrived below the part being read (a live update, see transcript.js). */
 .fab.has-new::after {
   content: '';
