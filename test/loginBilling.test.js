@@ -5,7 +5,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
-const { accountFromInitialize, accountFromInitKeySource, billingFrom, noApiKeyInUse, normalizeBilling, sameBilling, spendFromUsageReply } = require('../out/loginBilling');
+const { accountFromInitialize, accountFromInitKeySource, billingFrom, extraUsageFromUsageReply, noApiKeyInUse, normalizeBilling, sameBilling, spendFromUsageReply } = require('../out/loginBilling');
 const { limitsFromUsageReply } = require('../out/usageLimits');
 
 const lines = fs
@@ -85,21 +85,89 @@ test('a login that plainly uses no API key on firstParty clears an API billing l
 });
 
 test('a plan with figures is a plan, named by the account', () => {
-  assert.deepEqual(billingFrom(reply('usage-pro'), account('pro')), { billing: 'plan', kind: 'Claude Pro' });
-  assert.deepEqual(billingFrom(reply('usage-pro'), undefined), { billing: 'plan', kind: 'Claude Pro' });
-  // A real Pro reply's shape: windows, and spend and extra_usage blocks with numbers but off. The windows, as before.
+  // Extra usage on (an older shape, extra_usage only, in cents): the plan, with that figure (SA-161).
+  const proExtra = { used: 0, currency: 'USD', limit: 20, pct: 0 };
+  assert.deepEqual(billingFrom(reply('usage-pro'), account('pro')), { billing: 'plan', kind: 'Claude Pro', reported: proExtra });
+  assert.deepEqual(billingFrom(reply('usage-pro'), undefined), { billing: 'plan', kind: 'Claude Pro', reported: proExtra });
+  // A real Pro reply's shape: windows, and spend and extra_usage blocks with numbers but off. The windows, as before,
+  // and no figure.
   const pro = reply('usage-pro-extra-off');
   assert.deepEqual(billingFrom(pro, account('pro')), { billing: 'plan', kind: 'Claude Pro' });
   assert.equal(spendFromUsageReply(pro), undefined, 'extra usage off is no spend figure');
+  assert.equal(extraUsageFromUsageReply(pro), undefined);
   assert.deepEqual(limitsFromUsageReply(pro).windows.map((w) => [w.id, w.usedPct]), [['five_hour', 30], ['seven_day', 10]]);
-  // The same with extra usage on: still the plan and its windows (its extra-usage spend is not shown).
-  const on = structuredClone(pro);
-  on.rate_limits.spend.enabled = true;
-  on.rate_limits.extra_usage.is_enabled = true;
-  assert.deepEqual(billingFrom(on, account('pro')), { billing: 'plan', kind: 'Claude Pro' });
-  assert.deepEqual(limitsFromUsageReply(on).windows.map((w) => [w.id, w.usedPct]), [['five_hour', 30], ['seven_day', 10]]);
   // Pro and Max always have windows: one with none keeps the plan line, whatever extra usage it reports.
   assert.equal(billingFrom(reply('usage-pro-no-windows'), account('pro')), undefined);
+});
+
+test("a Pro or Max plan's extra usage while it is on: Claude Code's figure beside the windows, never because the blocks are there (SA-161)", () => {
+  // The real reply's shape with extra usage on: the figure from spend, with its disclaimer; the windows as before.
+  const on = reply('usage-max-extra-on');
+  assert.deepEqual(billingFrom(on, { subscriptionType: 'Claude Max', apiProvider: 'firstParty' }), {
+    billing: 'plan',
+    kind: 'Claude Max',
+    reported: { used: 12.5, currency: 'USD', limit: 50, pct: 25, note: 'Synthetic disclaimer about extra usage.' },
+  });
+  assert.equal(billingFrom(on, undefined).kind, 'Claude Max', 'named from subscription_type with no account');
+  assert.deepEqual(limitsFromUsageReply(on).windows.map((w) => [w.id, w.usedPct]), [['five_hour', 30], ['seven_day', 10]]);
+  // The monthly limit reached: marked so, whatever severity says.
+  assert.deepEqual(extraUsageFromUsageReply(reply('usage-max-extra-reached')), { used: 50, currency: 'USD', limit: 50, pct: 100, note: 'Synthetic disclaimer about extra usage.', reached: true });
+  // Reached while extra usage is off, as Claude Code's /usage shows it: a reached row only with a monthly limit known.
+  // The real Pro "off" reply with the limit reached (its $20.00 limit in both blocks): the figure, as reached.
+  const proOff = reply('usage-pro-extra-off');
+  const offAtLimit = structuredClone(proOff);
+  offAtLimit.rate_limits.extra_usage.spend_limit_reached = true;
+  assert.deepEqual(extraUsageFromUsageReply(offAtLimit), { used: 0, currency: 'USD', limit: 20, pct: 0, note: 'Synthetic disclaimer.', reached: true });
+  assert.equal(billingFrom(offAtLimit, account('pro')).reported.reached, true);
+  // The limit known from one block alone is enough.
+  const limitInSpendOnly = structuredClone(offAtLimit);
+  delete limitInSpendOnly.rate_limits.extra_usage.monthly_limit;
+  assert.equal(extraUsageFromUsageReply(limitInSpendOnly).reached, true, 'spend.limit alone');
+  const limitInExtraOnly = structuredClone(offAtLimit);
+  delete limitInExtraOnly.rate_limits.spend.limit;
+  assert.equal(extraUsageFromUsageReply(limitInExtraOnly).reached, true, 'extra_usage.monthly_limit alone');
+  // The same with no monthly limit (missing, null or zero in both blocks): no row.
+  for (const none of [undefined, null, 0]) {
+    const noLimit = structuredClone(offAtLimit);
+    noLimit.rate_limits.extra_usage.monthly_limit = none;
+    noLimit.rate_limits.spend.limit = none === 0 ? { amount_minor: 0, currency: 'USD', exponent: 2 } : none;
+    assert.equal(extraUsageFromUsageReply(noLimit), undefined, `reached while off, no limit (${none})`);
+    assert.deepEqual(billingFrom(noLimit, account('pro')), { billing: 'plan', kind: 'Claude Pro' });
+  }
+  // Off and not reached: no row, with or without a disabled_reason.
+  assert.equal(extraUsageFromUsageReply(proOff), undefined, 'off, not reached');
+  const offNoReason = structuredClone(proOff);
+  offNoReason.rate_limits.extra_usage.disabled_reason = null;
+  delete offNoReason.rate_limits.spend.disabled_reason;
+  assert.equal(extraUsageFromUsageReply(offNoReason), undefined, 'off with no reason, not reached');
+  // No monthly limit, in euros, from extra_usage alone: the amount, with no limit.
+  assert.deepEqual(billingFrom(reply('usage-pro-extra-unlimited'), account('pro')).reported, { used: 8.4, currency: 'EUR' });
+  // On, but with a reason it is off on either block: none, and the line is the windows alone.
+  assert.equal(extraUsageFromUsageReply(reply('usage-pro-extra-on-disabled-reason')), undefined);
+  assert.deepEqual(billingFrom(reply('usage-pro-extra-on-disabled-reason'), account('pro')), { billing: 'plan', kind: 'Claude Pro' });
+  const spendOff = structuredClone(on);
+  spendOff.rate_limits.spend.disabled_reason = 'synthetic_reason';
+  assert.equal(extraUsageFromUsageReply(spendOff), undefined, 'a reason on spend alone');
+  // Missing or malformed blocks: none, or the other block's figure.
+  const noBlocks = structuredClone(on);
+  delete noBlocks.rate_limits.extra_usage;
+  delete noBlocks.rate_limits.spend;
+  assert.deepEqual(billingFrom(noBlocks, account('pro')), { billing: 'plan', kind: 'Claude Pro' });
+  const nulls = structuredClone(on);
+  nulls.rate_limits.extra_usage = null;
+  nulls.rate_limits.spend = null;
+  assert.equal(extraUsageFromUsageReply(nulls), undefined);
+  const spendOnly = structuredClone(on);
+  delete spendOnly.rate_limits.extra_usage;
+  spendOnly.rate_limits.spend.used = { amount_minor: 1234, currency: 'jpy', exponent: 0 };
+  spendOnly.rate_limits.spend.limit = { amount_minor: 10000, currency: 'JPY', exponent: 0 };
+  assert.deepEqual(extraUsageFromUsageReply(spendOnly), { used: 1234, currency: 'JPY', limit: 10000, pct: 25, note: 'Synthetic disclaimer about extra usage.' });
+  const badSpend = structuredClone(on);
+  badSpend.rate_limits.spend.used = 'x';
+  assert.deepEqual(extraUsageFromUsageReply(badSpend), { used: 12.5, currency: 'USD', limit: 50, pct: 25 }, 'a bad spend amount falls back to extra_usage');
+  for (const junk of [undefined, null, 'x', [], {}, { rate_limits: 'x' }, { rate_limits: { extra_usage: [], spend: 7 } }]) {
+    assert.equal(extraUsageFromUsageReply(junk), undefined, JSON.stringify(junk));
+  }
 });
 
 test("an Enterprise seat billed by usage (a real reply's shape): Claude Code's own spend figure and limit, from rate_limits.spend", () => {
@@ -160,7 +228,13 @@ test('stored billing is read back only when usable, and compared without its tim
   const usage = { billing: 'usage', at: NOW, kind: 'Claude Enterprise, billed by usage', reported: { used: 1.5, currency: 'USD', limit: 10, pct: 15, note: 'A note.' } };
   assert.deepEqual(normalizeBilling(usage), usage);
   assert.deepEqual(normalizeBilling({ ...usage, reported: { used: 'x', currency: 'USD' } }), { billing: 'usage', at: NOW, kind: usage.kind }, 'a bad figure is dropped');
-  assert.deepEqual(normalizeBilling({ billing: 'api', at: NOW, reported: usage.reported }), { billing: 'api', at: NOW }, 'only usage billing has a figure');
+  assert.deepEqual(normalizeBilling({ billing: 'api', at: NOW, reported: usage.reported }), { billing: 'api', at: NOW }, 'API billing has no figure');
+  // A plan's extra usage (SA-161), reached or not; `reached` is kept only when true.
+  const plan = { billing: 'plan', at: NOW, kind: 'Claude Max', reported: { used: 50, currency: 'USD', limit: 50, pct: 100, reached: true } };
+  assert.deepEqual(normalizeBilling(plan), plan);
+  assert.deepEqual(normalizeBilling({ ...plan, reported: { used: 5, currency: 'USD', reached: 'yes' } }).reported, { used: 5, currency: 'USD' });
+  assert.equal(sameBilling(plan, { ...plan, reported: { ...plan.reported, reached: undefined } }), false, 'reaching the limit is a change');
+  assert.equal(sameBilling(plan, { billing: 'plan', kind: 'Claude Max' }), false, 'extra usage turned off is a change');
   for (const junk of [undefined, null, {}, { billing: 'api' }, { billing: 'free', at: NOW }, { billing: 'api', at: 'now' }]) {
     assert.equal(normalizeBilling(junk), undefined, JSON.stringify(junk));
   }

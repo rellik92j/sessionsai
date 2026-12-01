@@ -105,6 +105,37 @@ const usageLine = async (ctx) =>
     };
   });
 
+// ---------- a plan's extra usage on the Plan usage line (SA-161) ----------
+
+/** While this file says `on` or `off`, the stand-in's plan get_usage replies carry the extra usage blocks so. */
+const extraUsageFile = (ctx) => path.join(ctx.s.claudeConfig, 'e2e-extra-usage');
+
+/** The Plan usage line's rows in order, its Extra usage row, and the top bar's item, as the page draws them. */
+const planLine = async (ctx) =>
+  (await transcript(ctx)).evaluate(() => {
+    const box = document.getElementById('limits');
+    const strip = document.getElementById('strip-limits');
+    const extra = box?.querySelector('.limit[data-window="extra"]');
+    return {
+      title: box?.querySelector('.limits-title')?.textContent.trim() || '',
+      rows: box ? [...box.querySelectorAll('.limit')].map((el) => el.dataset.window) : [],
+      parts: box ? [...box.children].map((el) => el.textContent.trim().replace(/\s+/g, ' ')) : [],
+      five: box?.querySelector('.limit[data-window="five_hour"] .limit-pct')?.textContent,
+      week: box?.querySelector('.limit[data-window="seven_day"] .limit-pct')?.textContent,
+      extra: extra && {
+        label: extra.querySelector('.limit-label')?.textContent || '',
+        pct: extra.querySelector('.limit-pct')?.textContent || '',
+        amount: extra.querySelector('.limit-amount')?.textContent || '',
+        reset: extra.querySelector('.limit-reset')?.textContent || '',
+        level: extra.className.replace(/\b(limit|extra)\b/g, '').trim(),
+        bar: extra.querySelector('.meter span')?.style.width,
+        tip: extra.title,
+      },
+      checking: !!box?.querySelector('#limits-check')?.disabled,
+      strip: strip && !strip.hidden ? { text: strip.textContent.trim(), level: strip.className } : undefined,
+    };
+  });
+
 /**
  * The login is a subscription again (the stand-in's file gone): a `limits` turn's figures bring the plan line back in
  * place of the spend, and leave the window as the other scenarios expect it.
@@ -1570,6 +1601,122 @@ const SCENARIOS = [
         await setSetting(ctx, 'claudeSessions.apiSpendLimitUsd', undefined);
       }
       await backToPlan(ctx);
+    },
+  },
+  {
+    name: 'plan-extra-usage',
+    prompt: 'E2E plan extra usage on',
+    async run(ctx) {
+      writeFileSync(extraUsageFile(ctx), 'on');
+      let passed = false;
+      try {
+        const from = events(ctx.s).length;
+        await openTranscript(ctx);
+        await waitFor('the Plan usage line to offer Check now', async () => (await usageLine(ctx)).checkNow, 10_000);
+        // Check now on a plan with paid extra usage on: the windows, then Extra usage after them.
+        await click(ctx, '#limits-check');
+        await waitFor('the extra usage to show', async () => (await planLine(ctx)).extra?.pct === '25%', 15_000);
+        assert(events(ctx.s).some((e) => e.i >= from && e.event === 'usage-check-asked' && e.billing === 'plan'), 'the check was not answered as a plan');
+        let s = await planLine(ctx);
+        assert(s.title === 'Plan usage' && s.five === '23%' && s.week === '64%', `the windows: ${JSON.stringify(s)}`);
+        assert(JSON.stringify(s.rows) === '["five_hour","seven_day","extra"]', `the rows in order: ${JSON.stringify(s.rows)}`);
+        assert(
+          s.extra.label === 'Extra usage' && s.extra.amount === '$12.50 of $50.00' && s.extra.level === 'ok' && s.extra.bar === '25%' && /^resets /.test(s.extra.reset),
+          `the extra usage: ${JSON.stringify(s.extra)}`,
+        );
+        assert(/"A synthetic disclaimer for the e2e run\."/.test(s.extra.tip) && /\$12\.50 of \$50\.00 monthly limit \(25%\)/.test(s.extra.tip), `the tooltip reads "${s.extra.tip}"`);
+        // The top bar stays on the first window.
+        assert(s.strip?.text === '5h 23%', `the top bar item: ${JSON.stringify(s.strip)}`);
+        // In a narrow editor the row wraps between its parts: nothing in it sticks out of the line.
+        const narrow = await (await transcript(ctx)).evaluate(() => {
+          const box = document.getElementById('limits');
+          box.style.maxWidth = '240px';
+          const right = box.getBoundingClientRect().right;
+          const row = box.querySelector('.limit[data-window="extra"]');
+          const out = [row, ...row.children].filter((el) => el.getBoundingClientRect().right > right + 0.5).map((el) => el.className);
+          box.style.maxWidth = '';
+          return out;
+        });
+        assert(!narrow.length, `at 240 px these stick out of the line: ${JSON.stringify(narrow)}`);
+        // Posted to the page as the extension posts it, again on each poll in case a log read re-sends the figures.
+        const post = async (windows, extra) => {
+          const page = await transcript(ctx);
+          await page.evaluate(
+            ([windows, extra]) => {
+              const now = Date.now();
+              const d = new Date();
+              const resetsAt = new Date(d.getFullYear(), d.getMonth() + 1, 1).getTime();
+              const w = (id, label, usedPct, h) => ({ id, label, usedPct, resetsAt: now + h * 3600_000, reset: false });
+              const shown = windows === 'reset' ? [w('five_hour', '5-hour', 86, -1), w('seven_day', 'Weekly', 12, -2)] : [w('five_hour', '5-hour', 23, 2), w('seven_day', 'Weekly', 64, 50)];
+              window.postMessage({ type: 'limits', limits: { at: now, windows: shown, extra: { ...extra, at: now, resetsAt } } }, '*');
+            },
+            [windows, extra],
+          );
+          return planLine(ctx);
+        };
+        const extra = { used: 12.5, currency: 'USD', limit: 50, pct: 25, note: 'A synthetic disclaimer for the e2e run.' };
+        // Every window reset: the top bar shows the extra usage instead, coloured as on the line.
+        await waitFor('the top bar to show the extra usage', async () => (await post('reset', extra)).strip?.text === 'extra 25%', 5_000);
+        assert(/\bok\b/.test((await planLine(ctx)).strip.level), 'the top bar item is not green at 25%');
+        // The monthly limit reached: "reached", a full red bar, on the line and in the top bar.
+        const reached = { ...extra, used: 50, pct: 100, reached: true };
+        await waitFor('the limit to show as reached', async () => (await post('reset', reached)).extra?.pct === 'reached', 5_000);
+        s = await planLine(ctx);
+        assert(s.extra.level === 'high' && s.extra.bar === '100%' && s.extra.amount === '$50.00 of $50.00', `reached: ${JSON.stringify(s.extra)}`);
+        assert(s.strip?.text === 'extra reached' && /\bhigh\b/.test(s.strip.level), `the top bar item at the limit: ${JSON.stringify(s.strip)}`);
+        // No monthly limit, in euros: the amount alone, with no bar; the top bar back on the first window.
+        await waitFor('the amount with no limit', async () => (await post('windows', { used: 8.4, currency: 'EUR' })).extra?.amount === '€8.40', 5_000);
+        s = await planLine(ctx);
+        assert(!s.extra.pct && s.extra.bar === undefined && /no monthly limit/.test(s.extra.tip), `no limit: ${JSON.stringify(s.extra)}`);
+        assert(s.strip?.text === '5h 23%', `the top bar item: ${JSON.stringify(s.strip)}`);
+        passed = true;
+      } finally {
+        rmSync(extraUsageFile(ctx), { force: true });
+        // Leave none behind, even when the scenario failed midway: with the file gone, the next check's reply has no
+        // extra usage, which takes the stored figure off the line, so later scenarios in a full run never see the row.
+        const clear = async () => {
+          await waitFor('Check now to be free', async () => !(await planLine(ctx)).checking, 10_000);
+          await click(ctx, '#limits-check');
+          await waitFor('the extra usage to go', async () => !(await planLine(ctx)).extra, 15_000);
+        };
+        // After a failure, the failure is what the run reports, not a cleanup that could not finish.
+        await (passed ? clear() : clear().catch(() => {}));
+      }
+    },
+  },
+  {
+    name: 'plan-extra-usage-off',
+    prompt: 'E2E plan extra usage off',
+    async run(ctx) {
+      writeFileSync(extraUsageFile(ctx), 'off');
+      try {
+        // A chat's own get_usage after a `limits` turn: both blocks come with numbers, but off, with a disabled_reason.
+        await chatHere(await openTranscript(ctx));
+        await send(await transcript(ctx), 'Show the usage limits.');
+        await waitEvent(ctx.s, ctx.id, 'usage-asked', (e) => e.billing === 'plan', 30_000);
+        await waitFor('the windows to show', async () => !!(await planLine(ctx)).five, 10_000);
+        // The line stays exactly as a plan's: the windows, the age and Check now, and nothing about extra usage, for a
+        // while after the reply.
+        const deadline = Date.now() + 2_000;
+        while (Date.now() < deadline) {
+          const s = await planLine(ctx);
+          assert(!s.extra && !s.rows.includes('extra'), `extra usage shows while off: ${JSON.stringify(s)}`);
+          await new Promise((r) => setTimeout(r, 250));
+        }
+        const s = await planLine(ctx);
+        assert(JSON.stringify(s.rows) === '["five_hour","seven_day"]', `the rows: ${JSON.stringify(s.rows)}`);
+        assert(s.parts[0] === 'Plan usage' && s.parts.length === 5 && /^Read /.test(s.parts[3]) && s.parts[4] === 'Check now', `the line is ${JSON.stringify(s.parts)}`);
+        assert(/^5h \d+%$/.test(s.strip?.text ?? ''), `the top bar item: ${JSON.stringify(s.strip)}`);
+        // Check now's reply has them off too: still none.
+        const from = events(ctx.s).length;
+        await click(ctx, '#limits-check');
+        await waitFor('the check to be answered', () => events(ctx.s).some((e) => e.i >= from && e.event === 'usage-check-asked'), 15_000);
+        await waitFor('the check to end', async () => !(await planLine(ctx)).checking, 10_000);
+        assert(!(await planLine(ctx)).extra, 'extra usage shows after Check now');
+      } finally {
+        rmSync(extraUsageFile(ctx), { force: true });
+      }
+      await waitFor('the chat to be ready again', async () => /^Ready/.test(await chatState(ctx)), 30_000);
     },
   },
   {

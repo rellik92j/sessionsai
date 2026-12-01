@@ -29,13 +29,18 @@ export interface ReportedSpend {
   currency: string;
   /** Claude Code's own words about the figure (`spend.disclaimer`), for the tooltip. */
   note?: string;
+  /** The monthly spend limit has been reached (`extra_usage.spend_limit_reached`); a plan's extra usage only. */
+  reached?: boolean;
 }
 
 export interface BillingInfo {
   billing: Billing;
   /** What kind of login was detected, for the line: "API key", "Console login", "Claude Enterprise, billed by usage". */
   kind?: string;
-  /** Claude Code's own spend figure, when it reports one (`usage` only). */
+  /**
+   * Claude Code's own spend figure, when it reports one: a seat's spend (`usage`), or a plan's paid extra usage beyond
+   * its windows while that is on (`plan`, SA-161).
+   */
   reported?: ReportedSpend;
 }
 
@@ -165,6 +170,35 @@ export function spendFromUsageReply(response: unknown): ReportedSpend | undefine
   return out;
 }
 
+/**
+ * A plan's paid extra usage beyond its windows (SA-161), as Claude Code's own /usage shows it under "Usage credits":
+ * the spend figure spendFromUsageReply reads, marked `reached` when `extra_usage.spend_limit_reached` says the monthly
+ * limit is. Undefined while extra usage is off (not on, or turned off for a reason: `disabled_reason` on either block),
+ * with one exception: the limit reached while a monthly limit is known (`spend.limit` or `extra_usage.monthly_limit`),
+ * which shows as reached, as /usage does (`!is_enabled && !(reached && monthly_limit)` hides it). The server may turn
+ * extra usage off once the limit is hit, and that is when "reached" matters. A Pro reply carries both blocks with
+ * numbers even when it is off (doc section 11).
+ */
+export function extraUsageFromUsageReply(response: unknown): ReportedSpend | undefined {
+  const rl = obj(obj(response)?.rate_limits);
+  const e = obj(rl?.extra_usage);
+  const s = obj(rl?.spend);
+  const reached = e?.spend_limit_reached === true;
+  const offFor = (block: Record<string, unknown> | undefined) => {
+    const reason = block?.disabled_reason;
+    return typeof reason === 'string' && reason.trim() !== '';
+  };
+  const on = (e?.is_enabled === true || s?.enabled === true) && !offFor(e) && !offFor(s);
+  if (!on) {
+    const limitKnown = (amount(s?.limit)?.value ?? 0) > 0 || (finite(e?.monthly_limit) ?? 0) > 0;
+    if (!reached || !limitKnown) {
+      return undefined;
+    }
+  }
+  const spend = spendFromUsageReply(response);
+  return spend && reached ? { ...spend, reached: true } : spend;
+}
+
 /** The kind of API key, as the line names it. */
 function keyKind(source: string): string {
   switch (source) {
@@ -208,7 +242,7 @@ const WINDOWED_PLANS = new Set(['pro', 'max']);
  * How the login is billed, from a successful `get_usage` reply and what `initialize` (or `init`) said about the
  * account. Undefined when that does not decide it, which keeps today's plan line:
  *
- * - plan figures in the reply: `plan`;
+ * - plan figures in the reply: `plan`, with its paid extra usage while that is on (extraUsageFromUsageReply);
  * - a cloud provider (`apiProvider` not `firstParty`): `api`;
  * - a plan named in the reply (`subscription_type`), whose usage page answered (`rate_limits` an object) with no
  *   windows: `usage`, with Claude Code's spend figure when `extra_usage` has one. Never for Pro or Max, which always
@@ -224,7 +258,8 @@ export function billingFrom(response: unknown, account?: LoginAccount): BillingI
   }
   const sub = text(r.subscription_type)?.toLowerCase();
   if (limitsFromUsageReply(r)) {
-    return { billing: 'plan', ...(sub ? { kind: planName(sub, account) } : {}) };
+    const extra = extraUsageFromUsageReply(r);
+    return { billing: 'plan', ...(sub ? { kind: planName(sub, account) } : {}), ...(extra ? { reported: extra } : {}) };
   }
   const provider = account?.apiProvider;
   if (provider && provider !== 'firstParty') {
@@ -288,6 +323,9 @@ function normalizeSpend(v: unknown): ReportedSpend | undefined {
   if (note) {
     out.note = note;
   }
+  if (o.reached === true) {
+    out.reached = true;
+  }
   return out;
 }
 
@@ -303,7 +341,8 @@ export function normalizeBilling(v: unknown): StoredBilling | undefined {
   if (kind) {
     out.kind = kind;
   }
-  const reported = o.billing === 'usage' ? normalizeSpend(o.reported) : undefined;
+  // A seat's spend, or a plan's extra usage; an API-billed login has no figure of Claude Code's.
+  const reported = o.billing !== 'api' ? normalizeSpend(o.reported) : undefined;
   if (reported) {
     out.reported = reported;
   }
