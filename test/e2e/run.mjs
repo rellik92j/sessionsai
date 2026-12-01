@@ -9,10 +9,10 @@
 // name matches nothing. A failing scenario leaves a screenshot and the stand-in's events in .e2e-out/.
 // E2E_KEEP=1 keeps the sandbox folder (logs, settings, events) and prints where it is.
 
-import { readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { OUT, events, launch, makeSandbox, removeSandbox, resetOut, resetWorkbench, sessionIdFor } from './harness.mjs';
+import { OUT, events, launch, makeSandbox, removeSandbox, resetOut, resetWorkbench, seededFiles, sessionIdFor } from './harness.mjs';
 
 const SCENARIO_TIMEOUT_MS = 90_000;
 const RESET_TIMEOUT_MS = 20_000;
@@ -95,6 +95,19 @@ const s = makeSandbox(sandboxSessions);
 for (const p of chosenAreas.filter((p) => chosen.some((sc) => sc.area === p.area.name))) await p.area.seed?.(s);
 console.log(`Sandbox: ${s.dir}`);
 
+// Every seeded session file, checked after each scenario: a seeded log that vanishes mid-run (SA-182: Windows' temp
+// cleanup took the back-dated ones when the sandbox was in %TEMP%) fails the run by name, not as a dozen scenarios
+// that cannot find their sessions.
+const seeded = seededFiles(s);
+const lost = [];
+function checkSeeded(after) {
+  const gone = seeded.filter((f) => !lost.some((l) => l.file === f) && !existsSync(f));
+  if (!gone.length) return;
+  for (const file of gone) lost.push({ file, after });
+  const shown = gone.slice(0, 5).map((f) => path.relative(s.dir, f));
+  console.log(`LOST ${gone.length} seeded file${gone.length === 1 ? '' : 's'} after ${after}: ${shown.join(', ')}${gone.length > shown.length ? ', ...' : ''}`);
+}
+
 /** A failed scenario's events: its own session's, plus any session it names in `dumpIds` (one it works on but did not create). */
 function dumpEvents(s, sc) {
   const seen = new Set();
@@ -133,7 +146,15 @@ try {
       // Close whatever the failure left open (a menu, a dialog) so the next scenario starts clean.
       await page.keyboard.press('Escape').catch(() => undefined);
     }
+    checkSeeded(`${sc.area}/${sc.name}`);
   }
+  results.push({
+    area: 'harness',
+    name: 'seeded-logs',
+    ok: !lost.length,
+    ...(lost.length ? { error: `${lost.length} of ${seeded.length} seeded files went missing during the run, first after ${lost[0].after}`, lost } : {}),
+  });
+  console.log(lost.length ? `FAIL harness/seeded-logs: ${lost.length} of ${seeded.length} seeded files went missing` : `ok   harness/seeded-logs (${seeded.length} files kept)`);
 } catch (err) {
   console.error(`The harness could not run: ${err.stack || err.message}`);
   if (page) await page.screenshot({ path: path.join(OUT, 'harness.png') }).catch(() => undefined);
