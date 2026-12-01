@@ -1219,6 +1219,8 @@ body.has-composer .fab { bottom: calc(var(--composer-h, 110px) + 12px); }
 .slash-kind { margin-left: auto; flex: none; font-size: 11px; color: var(--muted); }
 .slash-item.active .slash-kind { color: inherit; opacity: 0.85; }
 .slash-item.terminal .slash-name { opacity: 0.75; }
+/* Under the rows while they are another folder's list (SA-187). */
+.slash-foot { padding: 4px 8px 2px; border-top: 1px solid var(--hairline); font-size: 11px; color: var(--muted); font-style: italic; }
 /* The @ menu: the session folder's files and folders, the name first and the folder it is in after it, dimmed. */
 .mention-menu .slash-item .codicon { flex: none; align-self: center; font-size: 14px; color: var(--muted); }
 .mention-menu .slash-item.active .codicon { color: inherit; }

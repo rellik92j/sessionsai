@@ -151,6 +151,31 @@ export function detailsFromInitialize(response: unknown): Record<string, Command
 }
 
 /**
+ * The list an `initialize` reply alone gives, with no turn's `init` (SA-187; doc section 18): every name in its
+ * `commands`, in its order, with their details. The reply does not say which names are skills or terminal commands,
+ * so a name counts as one when `skills` or `terminal` (what earlier lists said, and the folder's skill folders) has
+ * it. Undefined when the reply has no `commands` array.
+ */
+export function commandsFromInitialize(response: unknown, skills: Iterable<string> = [], terminal: Iterable<string> = []): ReportedCommands | undefined {
+  const list = response && typeof response === 'object' ? (response as Record<string, unknown>).commands : undefined;
+  if (!Array.isArray(list)) {
+    return undefined;
+  }
+  const commands = names(list.map((c) => (c && typeof c === 'object' ? (c as Record<string, unknown>).name : undefined))) ?? [];
+  const lower = (it: Iterable<string>) => new Set([...it].filter((n) => typeof n === 'string').map((n) => n.toLowerCase()));
+  const isSkill = lower(skills);
+  const isTerminal = lower(terminal);
+  return withDetails(
+    {
+      commands,
+      skills: commands.filter((n) => isSkill.has(n.toLowerCase())),
+      terminal: commands.filter((n) => isTerminal.has(n.toLowerCase())),
+    },
+    detailsFromInitialize(response),
+  );
+}
+
+/**
  * `reported` with the details of the names it lists, in its order (`init` and `initialize` list the same names);
  * as it is when there are none. Built the way normalizeReported reads it back, so sameReported holds after storage.
  */
@@ -274,4 +299,42 @@ export function loadReported(stored: unknown, folder: string): ReportedCommands 
   return stored && typeof stored === 'object' && Object.prototype.hasOwnProperty.call(stored, folder)
     ? normalizeReported((stored as Record<string, unknown>)[folder])
     : undefined;
+}
+
+/** Claude Code ends the description of a folder's own command or skill with ` (project)` (doc section 18). */
+const PROJECT_MARK = /\(project\)$/;
+
+/**
+ * What to show in a folder with no list of its own yet (SA-187): the newest stored list of any folder, since Claude
+ * Code's commands and the user's own skills are the same everywhere, without the names its descriptions mark as that
+ * folder's own. A list stored without details keeps every name, as nothing says which are the folder's. Undefined
+ * when nothing is stored.
+ */
+export function fallbackReported(stored: unknown): ReportedCommands | undefined {
+  if (!stored || typeof stored !== 'object') {
+    return undefined;
+  }
+  for (const v of Object.values(stored as Record<string, unknown>)) {
+    const r = normalizeReported(v);
+    if (!r) {
+      continue;
+    }
+    const keep = (n: string) => !PROJECT_MARK.test(own(r.details, n)?.description ?? '');
+    return withDetails({ commands: r.commands.filter(keep), skills: r.skills.filter(keep), terminal: r.terminal.filter(keep) }, r.details);
+  }
+  return undefined;
+}
+
+/** Every name any stored list says is a skill, and every one it says is a terminal command (commandsFromInitialize). */
+export function storedKinds(stored: unknown): { skills: string[]; terminal: string[] } {
+  const skills = new Set<string>();
+  const terminal = new Set<string>();
+  if (stored && typeof stored === 'object') {
+    for (const v of Object.values(stored as Record<string, unknown>)) {
+      const r = normalizeReported(v);
+      r?.skills.forEach((n) => skills.add(n));
+      r?.terminal.forEach((n) => terminal.add(n));
+    }
+  }
+  return { skills: [...skills], terminal: [...terminal] };
 }

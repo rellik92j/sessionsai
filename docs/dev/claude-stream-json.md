@@ -1469,8 +1469,8 @@ the reply.
    and `/remote-control`, `/clear`, `/reset` and `/new`), then Claude Code's names in its order, each tagged skill or
    command, and those in `terminal_slash_commands` tagged terminal ("may not work here"). Picking one puts `/name ` in
    the box and sends nothing. A command typed out in full still goes with one Enter.
-4. **Before SA-142, not used:** `initialize`. With nothing stored yet, the menu has Chat here's own commands until
-   the first turn's `init` comes. Copilot CLI tabs have no menu: Copilot reports no list, and Chat here handles no
+4. **Before SA-142, not used:** `initialize`. With nothing stored yet, the menu had Chat here's own commands until
+   the first turn's `init` came (SA-187 below changes that). Copilot CLI tabs have no menu: Copilot reports no list, and Chat here handles no
    command there.
 
 ### The `initialize` reply, probed again (SA-142)
@@ -1514,6 +1514,47 @@ and `withDetails` in `src/slashCommands.ts`):
    description, the terminal note and the aliases. Typing an alias finds its command, after the names typed out in
    full and before the names that start with the word, and the row shows which alias matched. An alias typed out in
    full goes with one Enter, as typed.
+
+### `initialize` with no turn: the list before the first message (SA-187)
+
+Tested on 2026-12-01 against `2.1.333`, the native `claude.exe` on Windows 11, with no model asked. A throwaway folder
+held one project skill (`.claude/skills/probe-skill/SKILL.md`) and one project command (`.claude/commands/probe-cmd.md`);
+the user's own skills and plugins were the machine's. The process was started there with `-p`, stream-json both ways,
+`--verbose`, `--no-session-persistence` and `--strict-mcp-config`, sent the `initialize` request alone and no user line,
+and its stdin closed 6 s later. Two runs; the driver and the folder were deleted afterwards.
+
+- **It answers with no turn.** The reply came about 0.5 s after the start, with all 80 names: the folder's skill and
+  command (each description ending ` (project)`), the user's skills (no suffix), plugin skills (`(plugin) …` at the
+  start of the description, some with an alias without the plugin's prefix), and the built-ins (`builtin: true`).
+  Entries had one field more than in section 18, `hostLineRunsOwn` (on `compact`), which the parser skips.
+- **No `init` comes without a turn.** In 6 s, stdout had the reply and, in the first run, a SessionStart hook's
+  `hook_started` and `hook_response`: the user's hooks run as the process starts.
+- **The reply does not say which names are skills.** A folder's skill and command look the same (`description`,
+  `argumentHint`); so do a user skill and a user command. Only `init`'s `skills` says, and only a turn brings one.
+- **`--settings '{"disableAllHooks":true}'`** (a JSON string as the value; no shell involved) stopped the hook events,
+  and the reply was the same 80 names, at 0.43 s.
+- **Nothing is written.** No folder for it appeared under `~/.claude/projects`, and with stdin closed the process exited
+  by itself with code 0.
+
+What the chat does with this (`src/commandProbe.ts`, and `commandsFromInitialize`, `fallbackReported` and
+`storedKinds` in `src/slashCommands.ts`):
+
+1. **A folder with no list** (nothing reported there, in this window or stored) shows the newest stored list of any
+   folder, without the names whose description ends in ` (project)` (that folder's own), marked in the menu "Not yet
+   confirmed for this folder". A list stored before SA-142 has no descriptions and keeps every name.
+2. **When the menu opens** in such a tab (a `/` typed), the page asks, and one short process runs in the session's
+   folder with `-p`, stream-json both ways, `--verbose`, `--no-session-persistence`, `--strict-mcp-config` and
+   `--settings '{"disableAllHooks":true}'`. It is sent `initialize` and nothing else; once the reply comes, its stdin
+   closes, and it is killed if still there 3 s later. Opening a tab starts nothing.
+3. **The reply is the folder's list**, stored as an `init`'s would be, and sent to the folder's open tabs. A name is
+   marked a skill when any stored list said so, or when `.claude/skills/<name>` exists in the folder or `skills/<name>`
+   under `CLAUDE_CONFIG_DIR` (else `~/.claude`). The first turn's `init` replaces the list with its own, as before. A
+   list a turn's `init` brought while the probe ran wins over the probe's.
+4. **One per folder at a time;** a second ask joins the running probe. One that fails (no executable, an exit before
+   the reply, a refusal, 20 s without a reply) is logged to the SessionsAI Chat output channel, the menu keeps the
+   provisional list and its mark, nothing shows in the chat, and that folder is not probed again for 10 minutes.
+5. **Never for Copilot CLI**, whose tabs have no `/` menu. MCP servers' prompts (`--strict-mcp-config` starts none)
+   are not in the probe's list; the first turn's `init` brings them.
 
 ## 19. `@path` mentions in a user turn
 

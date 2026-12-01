@@ -897,6 +897,9 @@
     // listbox (aria-activedescendant).
     const slashBox = document.getElementById('slash-menu');
     let slashCommands = (chat && chat.commands) || [];
+    // The rows are another folder's list, since Claude Code has not listed this folder's yet (SA-187): the menu says
+    // so, and opening it asks the extension for this folder's own, which comes as chatCommands.
+    let slashProvisional = !!(chat && chat.commandsProvisional);
     let slashRows = [];
     let slashActive = 0;
     let slashQuery = null;
@@ -968,6 +971,8 @@
         return;
       }
       if (q !== slashQuery) slashActive = 0;
+      // Opened (not typed on): a provisional list asks for this folder's own. The extension runs one probe at a time.
+      if (slashQuery === null && slashProvisional) vscode.postMessage({ command: 'slashCommands' });
       slashQuery = q;
       slashRows = slashMatches(q);
       if (!slashRows.length) {
@@ -994,7 +999,11 @@
             `</div>`
           );
         })
-        .join('');
+        .join('') +
+        // After the rows, so a row's index is still its place among the box's children.
+        (slashProvisional
+          ? `<div class="slash-foot" role="presentation" title="These are Claude Code's commands and your skills as another folder listed them. This folder's own show once Claude Code has listed them.">Not yet confirmed for this folder</div>`
+          : '');
       slashBox.hidden = false;
       input.setAttribute('aria-expanded', 'true');
       input.setAttribute('aria-activedescendant', `slash-opt-${slashActive}`);
@@ -1248,6 +1257,7 @@
       } else if (e.data?.type === 'chatCommands' && Array.isArray(e.data.commands)) {
         // Claude Code listed its commands anew (a turn's init): the open list follows.
         slashCommands = e.data.commands;
+        slashProvisional = !!e.data.provisional;
         renderSlash();
       } else if (e.data?.type === 'mentionFiles' && Array.isArray(e.data.entries)) {
         // The folder's list for the @ menu, asked for when an `@` was typed: an open (or waiting) list follows it.
