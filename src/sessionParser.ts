@@ -877,9 +877,9 @@ export function parseSession(
 
 /**
  * The error text Claude Code gives a tool call a PreToolUse hook refused: the hook's name (the event, then the
- * matcher after a colon), "hook error:", and its stderr (docs/dev/claude-stream-json.md section 17). The log keeps
- * nothing else about the hook, so this text is how a logged call is known to have been refused rather than to have
- * failed. A `<tool_use_error>` wrapper or an `Error:` prefix is allowed for, in case a build adds one.
+ * matcher after a colon), "hook error:", and the hook's reason: its stderr when it exits with code 2, or the reason
+ * in its JSON when it answers `permissionDecision: "deny"` or `decision: "block"` (docs/dev/claude-stream-json.md
+ * section 17). A `<tool_use_error>` wrapper or an `Error:` prefix is allowed for, in case a build adds one.
  */
 const HOOK_REFUSAL = /^\s*(?:<tool_use_error>)?\s*(?:Error:\s*)?PreToolUse(?::[^\n]*?)? hook error:/;
 
@@ -887,6 +887,14 @@ const HOOK_REFUSAL = /^\s*(?:<tool_use_error>)?\s*(?:Error:\s*)?PreToolUse(?::[^
 export function isHookRefusal(text: string): boolean {
   return HOOK_REFUSAL.test(text);
 }
+
+/**
+ * Whether a tool-result record says a hook refused its call: newer builds log `permissionDecision` beside the result
+ * (`decision: "reject"`, `source: "hook"`), whatever the hook's text says. Older logs have no such field, and an
+ * unknown shape is not a refusal.
+ */
+const hookRejected = (r: any): boolean =>
+  r?.permissionDecision?.decision === 'reject' && r.permissionDecision.source === 'hook';
 
 function stringifyToolContent(content: unknown): string {
   if (typeof content === 'string') {
@@ -1366,6 +1374,8 @@ export function parseTranscript(text: string, options: TranscriptOptions = {}): 
     if (Array.isArray(content) && content.some((p) => p?.type === 'tool_result')) {
       const orphans: TranscriptPart[] = [];
       const answered: TranscriptEntry[] = [];
+      // The record's permissionDecision is one for the record, so it speaks for a lone result only.
+      const rejectedByHook = hookRejected(r) && content.filter((p) => p?.type === 'tool_result').length === 1;
       for (const p of content) {
         if (p?.type !== 'tool_result' || handbackCalls.has(p.tool_use_id)) {
           continue;
@@ -1374,7 +1384,7 @@ export function parseTranscript(text: string, options: TranscriptOptions = {}): 
         const result = { text: truncate(full), isError: !!p.is_error };
         const call = typeof p.tool_use_id === 'string' ? toolUses.get(p.tool_use_id) : undefined;
         if (call) {
-          call.result = result.isError && isHookRefusal(full) ? { ...result, declined: true } : result;
+          call.result = result.isError && (rejectedByHook || isHookRefusal(full)) ? { ...result, declined: true } : result;
         } else {
           orphans.push({ kind: 'tool_result', ...result });
         }

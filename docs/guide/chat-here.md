@@ -160,7 +160,7 @@ Recent Claude Code versions only offer these tools for some models and accounts,
 
 When one of your Claude Code hooks runs during a chat and blocks something (a `PreToolUse` hook that refuses a command, say), a small line in the reply names the hook and gives its reason, for example "PreToolUse:Bash hook blocked this: …". The blocked tool call shows as declined, not failed, both while the reply runs and in the transcript once it is in the session log.
 
-The transcript does the same for sessions run in a terminal: a call a `PreToolUse` hook refused shows as declined, and the Session details panel does not count it as a failure.
+The transcript does the same for sessions run in a terminal: a call a `PreToolUse` hook refused (by exiting with code 2, or by answering `deny` in JSON) shows as declined, and the Session details panel does not count it as a failure.
 
 - A hook that fails without blocking gets a line with its exit code and error.
 - A hook that runs fine and prints something gets a quieter line.
