@@ -6,6 +6,7 @@ import * as path from 'path';
 import { KEPT_MESSAGE, type EditedAnswer } from './proposedEdit';
 import { toolHint } from './sessionParser';
 import { CommandDetail, commandsFromInit, detailsFromInitialize, initializeLine, ReportedCommands, withDetails } from './slashCommands';
+import { accountFromInitialize, accountFromInitKeySource, BillingInfo, billingFrom, LoginAccount, noApiKeyInUse } from './loginBilling';
 import { limitsFromRateLimitEvent, limitsFromUsageReply, UsageLimits, usageRequestLine } from './usageLimits';
 
 /**
@@ -864,7 +865,7 @@ export interface TurnEnd {
 export interface ApplyResult {
   reply?: string;
   turnEnd?: TurnEnd;
-  init?: { permissionMode?: string; model?: string; sessionId?: string; commands?: ReportedCommands };
+  init?: { permissionMode?: string; model?: string; sessionId?: string; commands?: ReportedCommands; apiKeySource?: string };
   /** A main-thread `assistant` event's usage: what that API request read from and wrote to the prompt cache. */
   request?: RequestUsage;
   /** The process answered one of the chat's own control requests (`control_response`). */
@@ -1247,7 +1248,13 @@ export class LiveChat {
           const commands = commandsFromInit(ev);
           return {
             changed: false,
-            init: { permissionMode: str(ev.permissionMode), model: str(ev.model), ...(sessionId ? { sessionId } : {}), ...(commands ? { commands } : {}) },
+            init: {
+              permissionMode: str(ev.permissionMode),
+              model: str(ev.model),
+              ...(sessionId ? { sessionId } : {}),
+              ...(commands ? { commands } : {}),
+              ...(str(ev.apiKeySource) ? { apiKeySource: str(ev.apiKeySource) } : {}),
+            },
           };
         }
         if (ev.subtype === 'permission_denied') {
@@ -1724,6 +1731,18 @@ export interface ChatOptions {
    */
   onLimits?: (limits: UsageLimits) => void;
   /**
+   * What a `get_usage` reply, with what the process's `initialize` reply (or its turn's `init`) said about the account,
+   * tells about how the login is billed (doc section 11, SA-160): a plan, or a login billed through the API or by
+   * usage. Not called when that does not decide it. Only asked for when onLimits is set.
+   */
+  onBilling?: (billing: BillingInfo) => void;
+  /**
+   * A `get_usage` reply that decided nothing came from a login that plainly uses no API key (a setup-token
+   * subscription, noApiKeyInUse): the login is a plan, whatever billing was learned earlier. Only asked for when
+   * onLimits is set.
+   */
+  onNoApiKey?: () => void;
+  /**
    * The slash commands and skills a turn's `init` listed (doc section 18), for the message box's `/` menu. When set,
    * each process is also sent `initialize` as it starts, and the lists carry the descriptions, argument hints and
    * aliases its reply gave; without a reply (an older CLI, a refusal) they are names only.
@@ -1922,6 +1941,8 @@ export class ClaudeChat implements SessionChat {
   private commandDetails?: Record<string, CommandDetail>;
   /** The list the running process's last `init` gave, for a reply that comes after it. */
   private initCommands?: ReportedCommands;
+  /** What the running process said about the login: its `initialize` reply's `account`, or its `init`'s key source. */
+  private account?: LoginAccount;
   /** When the chat last asked for the usage limits (0: never). */
   private usageAskedAt = 0;
   /** The model the user picked: every new process starts on it (`--model`), and a running one is switched to it. */
@@ -2486,6 +2507,7 @@ export class ClaudeChat implements SessionChat {
     this.commandDetails = undefined;
     this.initCommands = undefined;
     this.initializeRequest = undefined;
+    this.account = undefined;
     if (!this.opts.onCommands) {
       return;
     }
@@ -2502,6 +2524,8 @@ export class ClaudeChat implements SessionChat {
       return false;
     }
     this.initializeRequest = undefined;
+    // Its `account` says whether an API key is in use, which get_usage alone cannot tell (doc section 11).
+    this.account = (reply.ok ? accountFromInitialize(reply.response) : undefined) ?? this.account;
     const details = reply.ok ? detailsFromInitialize(reply.response) : undefined;
     if (!details) {
       this.opts.log(reply.ok ? 'initialize: no command list in the reply; the / menu has names only.' : `initialize refused: ${reply.error}`);
@@ -2660,10 +2684,17 @@ export class ClaudeChat implements SessionChat {
         changed = true;
       }
       if (r.control && this.usageRequests.delete(r.control.requestId)) {
-        // A refusal, or an account without plan limits, leaves the figures as they were.
+        // A refusal, or an account without plan limits, leaves the figures as they were. How the login is billed is
+        // passed on when the reply, with what the process said about the account, decides it.
         const limits = r.control.ok ? limitsFromUsageReply(r.control.response) : undefined;
         if (limits) {
           this.opts.onLimits?.(limits);
+        }
+        const billing = r.control.ok ? billingFrom(r.control.response, this.account) : undefined;
+        if (billing) {
+          this.opts.onBilling?.(billing);
+        } else if (r.control.ok && noApiKeyInUse(r.control.response, this.account)) {
+          this.opts.onNoApiKey?.();
         }
       }
       if (r.limits) {
@@ -2685,6 +2716,10 @@ export class ClaudeChat implements SessionChat {
         // The turn Claude Code runs for a message sent with Send now: the chat was kept busy for it (turnEnded).
         this.stopEarlyWait();
         this.requests = new Map();
+      }
+      if (r.init?.apiKeySource && !this.account?.apiKeySource) {
+        // A CLI that did not say in `initialize` still names the key source in every turn's `init` (`none` for no key).
+        this.account = { ...this.account, ...accountFromInitKeySource(r.init.apiKeySource) };
       }
       if (r.init) {
         this.initModel = r.init.model ?? this.initModel;

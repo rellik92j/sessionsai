@@ -63,7 +63,9 @@ import { diffBlocks, logSignature } from './transcriptUpdate';
 import { canResumeIn, ContinueTarget, isClaude, NO_FOLDER, sessionKey, SessionSource, SourceInfo, SOURCES, sourceOf } from './sources';
 import { UsageSummary } from './usage';
 import { autoCheckDue, shortReason, USAGE_AUTO_LOOK_MS, UsageChecker } from './usageCheck';
+import { Billing, BillingInfo, normalizeBilling, sameBilling, StoredBilling } from './loginBilling';
 import { LimitsView, limitsView, mergeLimits, normalizeLimits, UsageLimits } from './usageLimits';
+import { spendLimit, SpendView, spendView } from './apiSpend';
 
 type ToolPart = Extract<TranscriptPart, { kind: 'tool_use' }>;
 
@@ -379,6 +381,8 @@ export interface ChatHooks {
   live?: LiveSessions;
   /** Where the plan's usage limits last read are kept, so another window and the next start show them too. */
   limits?: { load(): unknown; save(limits: UsageLimits): void };
+  /** Where the login's billing last learned (plan or API) is kept, for the same reason (SA-160). */
+  billing?: { load(): unknown; save(billing: StoredBilling | undefined): void };
   /** Where the slash commands Claude Code last listed are kept, by folder, so the `/` menu has them before a chat runs. */
   commands?: { load(): unknown; save(stored: Record<string, ReportedCommands>): void };
   /**
@@ -401,6 +405,11 @@ function pendingCards(chat: SessionChat | undefined): PermissionPiece[] {
 function spendCapSetting(): number {
   const v = vscode.workspace.getConfiguration('claudeSessions').get<number>('keepWarm.spendCapUsd', DEFAULT_SPEND_CAP_USD);
   return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : DEFAULT_SPEND_CAP_USD;
+}
+
+/** The setting's monthly API spend limit, as set (claudeSessions.apiSpendLimitUsd); apiSpend's spendLimit reads it. */
+function spendLimitSetting(): unknown {
+  return vscode.workspace.getConfiguration('claudeSessions').get<number>('apiSpendLimitUsd');
 }
 
 /** The duration the keep-warm menu has selected, so Enter starts it (claudeSessions.keepWarm.defaultDuration). */
@@ -506,14 +515,24 @@ export class TranscriptPanels {
   private zoomSaved = this.zoom;
   /** The plan's usage limits as last read by any chat in this window. */
   private usageLimits?: UsageLimits;
+  /** The login's billing as last learned in this window: from a check, a chat's get_usage reply, or figures read. */
+  private billing?: StoredBilling;
+  /** This month's API spend as last sent to the pages (JSON), or 'null' for none: sent again only when it changes. */
+  private spendSent = 'null';
   /** The slash commands a chat in this window last saw Claude Code list, by folder (commandsFolder). */
   private readonly slashCommands = new Map<string, ReportedCommands>();
   /** "Check now" on the Plan usage line: one short CLI process at a time, started by a click or by autoCheckLimits. */
   private readonly usageChecker = new UsageChecker({ launch: usageCheckLaunch, spawn: spawnChat, log: (line) => logChat(line) });
   /** When a usage check was last started, by a click or by itself (or skipped for want of Claude Code). */
   private usageTriedAt?: number;
-  /** Looks every USAGE_AUTO_LOOK_MS whether the figures have got old enough to check by themselves. */
-  private readonly usageLookTimer = setInterval(() => this.autoCheckLimits(), USAGE_AUTO_LOOK_MS);
+  /**
+   * Looks every USAGE_AUTO_LOOK_MS whether the figures have got old enough to check by themselves, and whether this
+   * month's API spend has changed (a new month starts it again at $0).
+   */
+  private readonly usageLookTimer = setInterval(() => {
+    this.autoCheckLimits();
+    this.refreshSpend();
+  }, USAGE_AUTO_LOOK_MS);
   /** Keeps sessions' prompt caches warm (docs/dev/keep-alive.md section 9), started from a transcript's cache tile. */
   private readonly keepWarm: KeepWarm;
   /** Sessions keep-warm was started for in this window, by id: their logs are watched for the next turn's report. */
@@ -562,6 +581,8 @@ export class TranscriptPanels {
         this.keepWarm.observe(id);
         this.postKeepWarm(id);
       }
+      // A log that changed may have spent more this month.
+      this.refreshSpend();
     });
     // A process that opens, closes, goes busy or idle changes the notice without touching the log.
     hooks.live?.onDidChange(() => {
@@ -891,6 +912,85 @@ export class TranscriptPanels {
       // Not stored: the open tabs still show them.
     }
     this.postLimits({ type: 'limits', limits: limitsView(merged) });
+    // Plan figures from any source mean a subscription login when it was API-billed before: an API key gets no
+    // rate_limit_event. A seat billed by usage is left to get_usage, which says so with every check (gotBilling).
+    if (this.currentBilling() === 'api') {
+      this.gotBilling({ billing: 'plan' });
+    }
+  }
+
+  /** The login's billing last learned, and when: this window's, or the stored one when another window learned it later. */
+  private currentBillingRecord(): StoredBilling | undefined {
+    let stored: StoredBilling | undefined;
+    try {
+      stored = normalizeBilling(this.hooks.billing?.load());
+    } catch {
+      // Unreadable storage: this window's own still counts.
+    }
+    const own = this.billing;
+    return stored && (!own || stored.at > own.at) ? stored : own;
+  }
+
+  private currentBilling(): Billing | undefined {
+    return this.currentBillingRecord()?.billing;
+  }
+
+  /**
+   * A check, a chat's get_usage or figures read told how the login is billed: kept and stored with the time it was
+   * learned (which a check by itself counts from), and the spend line follows when it changed.
+   */
+  private gotBilling(info: BillingInfo): void {
+    const changed = !sameBilling(this.currentBillingRecord(), info);
+    this.billing = { ...info, at: Date.now() };
+    try {
+      this.hooks.billing?.save(this.billing);
+    } catch {
+      // Not stored: this window still knows.
+    }
+    if (changed) {
+      this.refreshSpend();
+    }
+  }
+
+  /**
+   * A check or a chat's get_usage found a login that plainly uses no API key (a setup-token subscription,
+   * noApiKeyInUse): the login is a plan, here and in storage, even when nothing was known before. So the line is the
+   * plan line, even with a spend limit set, until a later check finds API or usage billing. A `plan` already known is
+   * left as it is.
+   */
+  private gotNoApiKey(): void {
+    if (this.currentBilling() !== 'plan') {
+      this.gotBilling({ billing: 'plan' });
+    }
+  }
+
+  /**
+   * Whether the Plan usage line shows spend instead of plan windows: the login is known to be billed through the API
+   * or by usage, which has no windows; or nothing is known yet (no billing learned, no figures read) and a monthly
+   * spend limit is set, which only such a user has a reason to set.
+   */
+  private showsSpend(): boolean {
+    const billing = this.currentBilling();
+    return billing ? billing !== 'plan' : !this.currentLimits() && spendLimit(spendLimitSetting()) !== undefined;
+  }
+
+  /** This month's spend for the page, or undefined when the line shows plan windows. */
+  private currentSpend(): SpendView | undefined {
+    return this.showsSpend() ? spendView(this.model.allSessions, spendLimitSetting(), this.currentBillingRecord()) : undefined;
+  }
+
+  /**
+   * Sends every Claude Code tab this month's API spend when it differs from what was sent last: a log changed, the
+   * limit setting changed, the billing changed, or a new month began. Null when the line goes back to plan windows.
+   */
+  refreshSpend(): void {
+    const spend = this.currentSpend() ?? null;
+    const json = JSON.stringify(spend);
+    if (json === this.spendSent) {
+      return;
+    }
+    this.spendSent = json;
+    this.postLimits({ type: 'apiSpend', spend });
   }
 
   /** What Claude Code last listed after a `/` in the session's folder: from a chat in this window, or from storage. */
@@ -960,8 +1060,15 @@ export class TranscriptPanels {
     this.usageTriedAt = Date.now();
     this.postLimits({ type: 'limitsCheck', checking: true });
     const r = await check;
-    if (r.ok) {
+    if (r.ok && r.limits) {
       this.gotLimits(r.limits);
+    }
+    if (r.ok) {
+      // A plan; or billed through the API or by usage, and the line shows this month's spend instead of plan windows.
+      this.gotBilling(r.billing);
+    } else if (r.noApiKey) {
+      // A subscription with no figures to give (a setup-token): a plan, whatever was learned or set before.
+      this.gotNoApiKey();
     }
     // A long reason (a stderr line, a path) is cut to fit the line; the output channel has the whole of it. A check
     // that started by itself fails quietly: the reason is only in the output channel.
@@ -978,7 +1085,12 @@ export class TranscriptPanels {
       return;
     }
     const now = Date.now();
-    if (!autoCheckDue(now, this.currentLimits()?.at, this.usageTriedAt)) {
+    // A login billed through the API or by usage has no figures to bring up to date, but is checked as often, from when
+    // it was learned: that brings Claude Code's spend figure up to date, and a switch to a subscription brings the plan
+    // windows back.
+    const billing = this.currentBillingRecord();
+    const readAt = billing && billing.billing !== 'plan' ? billing.at : this.currentLimits()?.at;
+    if (!autoCheckDue(now, readAt, this.usageTriedAt)) {
       return;
     }
     const where = usageCheckLaunch();
@@ -1478,6 +1590,10 @@ export class TranscriptPanels {
             await this.checkLimits();
           }
           break;
+        case 'openSpendLimitSetting':
+          // The API spend line's "Set a monthly limit": the Settings editor, on that one setting.
+          await vscode.commands.executeCommand('workbench.action.openSettings', 'claudeSessions.apiSpendLimitUsd');
+          break;
         case 'chatPermission':
           // Allow, Allow for this session, Always allow, or Deny on a permission card. An answer to a card that is no
           // longer the open one changes nothing.
@@ -1711,6 +1827,8 @@ export class TranscriptPanels {
               launch: () => chatLaunch(tab.session, !!tab.draft),
               spawn: spawnChat,
               onLimits: (limits) => this.gotLimits(limits),
+              onBilling: (billing) => this.gotBilling(billing),
+              onNoApiKey: () => this.gotNoApiKey(),
               onCommands: (commands) => this.gotCommands(tab, commands),
             });
     }
@@ -2236,7 +2354,7 @@ export class TranscriptPanels {
             }
           : undefined,
       liveNotice: run ? undefined : this.liveHtml(tab),
-      limits: !run && isClaude(session) ? { view: limitsView(this.currentLimits()), checking: this.usageChecker.busy } : undefined,
+      limits: !run && isClaude(session) ? { view: limitsView(this.currentLimits()), checking: this.usageChecker.busy, spend: this.currentSpend() } : undefined,
       keepWarm: !run && !draft && isClaude(session) ? { view: this.keepWarmViewFor(session) } : undefined,
       draft,
       adoptedFrom: tab.adoptedFrom,
@@ -2729,9 +2847,9 @@ interface HtmlOptions {
   liveNotice?: string;
   /**
    * Show the plan's usage limits (a Claude Code session's own tab), starting with `view`, the figures last read; a chat
-   * sends newer ones as they come.
+   * sends newer ones as they come. With `spend`, the login is API-billed and the line shows this month's spend instead.
    */
-  limits?: { view?: LimitsView; checking?: boolean };
+  limits?: { view?: LimitsView; checking?: boolean; spend?: SpendView };
   /** What the session did, for the side panel; collected from `entries` when omitted. */
   insights?: SessionInsights;
   /** Search words for transcript.js to mark. */
@@ -3685,7 +3803,7 @@ function buildPage(session: SessionInfo, o: HtmlOptions, parts: PageParts): stri
   <h1>${escapeHtml(title)}</h1>
   <div class="chips">${parts.chips}</div>
   <div class="hero-stats" id="hero-stats">${parts.heroStats}</div>
-  ${o.limits ? `<div class="limits" id="limits" role="group" aria-label="Plan usage limits" data-limits="${escapeHtml(JSON.stringify(o.limits.view ?? null))}"${o.limits.checking ? ' data-checking="1"' : ''} hidden></div>` : ''}
+  ${o.limits ? `<div class="limits" id="limits" role="group" aria-label="Plan usage limits" data-limits="${escapeHtml(JSON.stringify(o.limits.view ?? null))}" data-spend="${escapeHtml(JSON.stringify(o.limits.spend ?? null))}"${o.limits.checking ? ' data-checking="1"' : ''} hidden></div>` : ''}
   ${
     toolCount
       ? `<label class="switch"><input type="checkbox" id="show-tools" data-tools-toggle checked><span class="track"><span class="thumb"></span></span><span data-tool-label>${parts.toolLabel}</span></label>`

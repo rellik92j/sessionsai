@@ -47,6 +47,7 @@ Every SessionsAI setting starts with `claudeSessions.`. Open them with **File > 
 | --- | --- | --- |
 | `claudeSessions.showThinking` | `false` | Show Claude's thinking blocks in transcripts. |
 | `claudeSessions.transcriptLineWidth` | `full` | How wide transcript text gets: `full` (the whole column), `comfortable` (about 95 characters) or `narrow` (about 75). Code and tool output always use the full column. |
+| `claudeSessions.apiSpendLimitUsd` | `0` | For a Claude Code login billed through the Claude API, or a plan billed by usage whose spend Claude Code doesn't report: the monthly limit, in US dollars, that the spend line under a transcript's stats measures this month's spend against. `0` means no limit. See [API billing](usage-and-cost.md#api-billing-api-spend). |
 | `claudeSessions.pinTranscriptHeader` | `false` | Keep a transcript's header (title, chips, stats and plan usage) in view while you scroll. The pin button in a transcript's top bar turns it on and off. |
 | `claudeSessions.transcriptZoom` | `100` | How big everything in a transcript tab is drawn, in percent, from 70 to 200. Ctrl+scroll in a transcript changes it. |
 | `claudeSessions.reuseTranscriptTab` | `true` | Reuse one preview tab for transcripts. When off, every transcript gets its own tab. |

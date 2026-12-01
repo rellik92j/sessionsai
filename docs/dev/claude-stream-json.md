@@ -680,7 +680,8 @@ under a second, no session log was written, and closing stdin then let the proce
   as `/usage` draws it.
 - `skip_behaviors: true` skips a scan of every local transcript from the last seven days, which the reply's
   `behaviors` section needs and a usage meter does not.
-- `rate_limits_available: false` (an API-key login, for one) means there is nothing to show.
+- `rate_limits_available: false` (an API-key login, for one) means there is nothing to show. See "How the login is
+  billed" below for how an API key is told apart from a subscription with no figures, and for a plan billed by usage.
 
 ### Outside a running chat
 
@@ -745,22 +746,123 @@ check by itself that fails puts no reason on the line either. A click (`src/usag
    - The login is still the user's, so the figures are the account's. `--bare` is not used: it skips keychain reads,
      which a subscription login needs.
 
-2. Writes `get_usage` (`skip_behaviors: true`) to stdin at once, without waiting for any output. When tried with
-   `2.1.332`, the `control_response` was the first stdout line, after about a second, and there was no `init` or other
-   event before it, since no turn runs.
+2. Writes `initialize` (`usage-check-initialize-N`, for the login's `account`, SA-160) and `get_usage`
+   (`skip_behaviors: true`) to stdin at once, without waiting for any output. When tried with `2.1.332`, the
+   `control_response` was the first stdout line, after about a second, and there was no `init` or other event before
+   it, since no turn runs.
 3. Takes the `control_response` with its own request id (`usage-check-N`) as the answer and skips every other line.
-   Then it closes stdin, and the process exits with code 0. One still running 3 s later is killed.
+   A reply with plan figures settles it at once. One without waits for the `initialize` reply too, up to 2 s
+   (`USAGE_CHECK_ACCOUNT_WAIT_MS`), since only the account tells an API key from a subscription's setup-token (next
+   section). Then it closes stdin, and the process exits with code 0. One still running 3 s later is killed.
 4. Stores and broadcasts the figures as a chat's are (step 3 above). On failure the old figures stay, and the line
    shows the reason for 15 s, on one line and cut to 120 characters (the output channel has the whole of it):
    - the CLI was not found or would not start;
    - an error reply (an older CLI: `Unsupported request: get_usage`);
-   - `rate_limits_available: false`;
+   - no plan figures, from a login that is neither billed through the API nor by usage (next section): a
+     subscription whose token has no profile scope, such as a setup-token, says "This login has no plan usage limits
+     to show." A login billed through the API or by usage is an answer, not a failure;
    - an exit before the answer, with the last stderr line;
    - no answer within 20 s, after which the process is killed.
 
 While a check runs, every Claude Code tab's button reads "Checking…" and is disabled, and a click that still gets
 through starts nothing. Closing the window kills a check's process that is still there, whether it has answered or
 not: the checker keeps hold of each process until its exit arrives, so one in the 3 s after its answer is killed too.
+
+### How the login is billed (SA-160)
+
+Findings for SA-160, against `2.1.333`, from four sources: the check command line above run with no turn in a
+throwaway `CLAUDE_CONFIG_DIR`, once with `ANTHROPIC_API_KEY` set to a made-up key and once with
+`CLAUDE_CODE_OAUTH_TOKEN` set to a made-up `sk-ant-oat01-` token (nothing could be billed; neither request calls the
+model); the CLI's bundled schema and code, where `initialize`'s `account` and `get_usage`'s reply are built; and
+sanitized replies the user ran on a real Pro login and on a real Claude Enterprise login billed by usage (billing
+descriptors only, every other value masked). Every value below is a placeholder.
+
+**`initialize`'s `account`.** Built from the login in use. For a cloud provider every field but `apiProvider` is
+absent. `tokenSource` is set for a setup-token, and otherwise only when the login is not a claude.ai subscriber.
+`apiKeySource` is set only when an API key is in use. `subscriptionType` is the plan's display name, and is set only
+for a claude.ai subscriber.
+
+| Login | `account` |
+|---|---|
+| API key (`ANTHROPIC_API_KEY`) | `{"tokenSource":"none","apiKeySource":"ANTHROPIC_API_KEY","apiProvider":"firstParty"}` (`tokenSource` is `claude.ai` when a claude.ai login is also stored, but the key is what is used) |
+| Console login (`/login`, a key Claude Code made and stores) | `{"email":…,"organization":…,"tokenSource":"none","apiKeySource":"/login managed key","apiProvider":"firstParty"}` (from the code) |
+| A key from `apiKeyHelper` | `{"tokenSource":"none","apiKeySource":"apiKeyHelper","apiProvider":"firstParty"}` (from the code) |
+| Bedrock, Vertex, Foundry | `{"apiProvider":"bedrock"}` (`vertex`, `foundry`, …; from the code and the schema's enum) |
+| Subscription with a setup-token (`CLAUDE_CODE_OAUTH_TOKEN`) | `{"tokenSource":"CLAUDE_CODE_OAUTH_TOKEN","apiProvider":"firstParty"}` |
+| Pro or Max (claude.ai login) | `{"email":…,"organization":…,"subscriptionType":"Claude Pro","apiProvider":"firstParty"}` |
+| Claude Enterprise (claude.ai login), billed by usage | `{"email":…,"organization":…,"subscriptionType":"Claude Enterprise","apiProvider":"firstParty"}` |
+
+A turn's `init` carries the same `apiKeySource` (`none` when no key is in use).
+
+**`get_usage`.** `subscription_type` is the claude.ai plan (`pro`, `max`, `team`, `enterprise`), and is null for
+any other login. `rate_limits_available` is true only for a claude.ai subscriber whose token has the profile scope.
+
+- An API key, a Console login, a key from `apiKeyHelper`, a cloud provider, **and a setup-token subscription** all
+  reply `"subscription_type": null, "rate_limits_available": false, "rate_limits": null`. A setup-token has the
+  inference scope only, and an OAuth token from the environment carries no plan, so it does not name one. This
+  reply alone cannot tell an API key from a subscription: only the `account` can (`apiKeySource`, `apiProvider`).
+- A stored claude.ai login whose token lacks the profile scope names its plan, with `rate_limits_available: false`.
+- Pro or Max: the windows as above, and `rate_limits.extra_usage` and `rate_limits.spend` (below) with numbers
+  **even when extra usage is off** (`is_enabled: false`, `enabled: false`, a `disabled_reason` on both). Neither
+  block counts by being there.
+- Claude Enterprise billed by usage: `subscription_type: "enterprise"`, `rate_limits_available: true`, and **every
+  window null**, with `limits: []`. The spend comes in two blocks, both on (`is_enabled: true`, `enabled: true`):
+  - `extra_usage`: `{is_enabled, monthly_limit, used_credits, utilization, currency, decimal_places, disabled_reason,
+    spend_limit_reached, …}`. The amounts are in minor units of `currency` ("cents for USD", says the schema), and
+    `utilization` was null.
+  - `spend`: `{used: {amount_minor, currency, exponent}, limit: {amount_minor, currency, exponent}, percent, severity,
+    enabled, disabled_reason, disclaimer, …}`. An amount is `amount_minor / 10^exponent`.
+- No reset time comes with either block. `monthly_limit` is named monthly, and Claude Code's own `/usage` draws Team and
+  Enterprise extra usage ("Usage credits") as starting again on the 1st of the next month, so the extension does too.
+- `rate_limit_event`: none is sent for an API key, but its absence proves nothing, since a subscription's events come
+  only when the figures change.
+
+An API-billed login has no spend figure anywhere: `rate_limits` is null, `session.total_cost_usd` is the check
+process's own session ($0), and a Console organisation's spend limit needs the Admin API (an admin key) to read.
+
+**How the extension decides** (`billingFrom` in `src/loginBilling.ts`, from a successful `get_usage` reply and the
+process's `account`, or its `init`'s `apiKeySource` when `initialize` gave none):
+
+1. Plan figures in the reply: `plan`.
+2. `apiProvider` other than `firstParty`: `api` (a cloud provider).
+3. A plan named, `rate_limits_available` not false, `rate_limits` an object, and no windows: `usage`. Not for `pro`
+   or `max`, which always have windows. Claude Code's figure is read from `spend`, or else `extra_usage`, only while
+   one is on or `spend_limit_reached` is set (`spendFromUsageReply`).
+4. No plan named, `rate_limits_available: false`, and an API key in use (`apiKeySource` set and not `none`): `api`,
+   named after the source: API key, Console login, API key from apiKeyHelper.
+5. Anything else, a setup-token subscription among them, decides nothing: the line is the plan line as before
+   (with no figures, the compact "Plan usage · Check now" row), and Check now says "This login has no plan usage
+   limits to show."
+
+**What the extension does with it.**
+
+1. Check now, a check by itself, or a chat's `get_usage` after a turn records the billing it decided (globalState
+   `usageBilling`, `{ billing, kind, reported?, at }`, the newer of two windows' winning). Plan figures from a
+   `rate_limit_event` turn a stored `api` into `plan` (an API key gets no events), but leave `usage` to `get_usage`.
+   Neither `api` nor `usage` is a failure: Check now shows no reason for them. A reply that decides nothing,
+   with `rate_limits_available: false`, from an `account` that plainly has no API key in use (`apiProvider`
+   `firstParty`, no `apiKeySource` or `none`: a setup-token subscription) records `plan` with no kind
+   (`noApiKeyInUse`), from Check now, a check by itself or a chat's `get_usage` alike, over a stored `api` or `usage`
+   or nothing stored; a stored `plan` is kept. Without that, an API key used before on this computer would keep the
+   spend line after a switch to a setup-token, whose check never succeeds, and so would a spend limit set in the
+   setting (item 4). A later `api` or `usage` result replaces it as any other does.
+2. While the billing is `api` or `usage`, the Plan usage line becomes a spend line: "API spend" or "Usage spend",
+   then the kind detected ("API key", "Console login", "Claude Enterprise, billed by usage"), with a tooltip saying
+   why there are no plan windows.
+   - With Claude Code's figure (`usage`): that amount, in its currency, against its limit and `percent`, labelled
+     "per Claude Code", with `spend.disclaimer` in the tooltip. With no limit reported, the amount alone: neither the
+     local sum nor the setting is mixed in. `severity` is not read: the bar uses the plan windows' thresholds.
+   - Otherwise this month's spend, summed from the cost the extension already works out per Claude Code session and
+     local day (`usage.daily`, at Claude API list prices), for the days of the current calendar month (`monthSpend` in
+     `src/apiSpend.ts`), labelled "on this computer". Copilot CLI and VS Code Chat sessions are left out.
+3. The setting's limit is `claudeSessions.apiSpendLimitUsd` (0, the default, means none). With a limit, the line has
+   a bar and a % coloured as the plan windows are, and when the month starts again; without one, the amount and a link
+   to the setting. The top bar's item shows `mo 25%`, or `mo $12.50` with no limit.
+4. With no billing learned and no figures read (before the first check), a limit set in the setting is taken to mean
+   an API-billed login, and the spend line shows at once, with no kind.
+5. A check by itself runs for a login billed through the API or by usage as it does for old plan figures (every 15
+   minutes while a transcript is in view), which brings Claude Code's figure up to date, and brings the plan windows
+   back after a switch to a subscription.
 
 ## 12. Images in a user turn
 

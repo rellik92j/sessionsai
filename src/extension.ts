@@ -30,6 +30,8 @@ const LIVE_MS = 3 * 60 * 1000;
 const LIVE_POLL_MS = 10_000;
 /** Where the plan usage limits a chat last read are kept (globalState), so every window and the next start show them. */
 const USAGE_LIMITS_KEY = 'usageLimits';
+/** Where the login's billing last learned (a subscription's plan, or API) is kept (globalState), for the same reason. */
+const USAGE_BILLING_KEY = 'usageBilling';
 /** Where the slash commands Claude Code last listed are kept, by folder (globalState), for the `/` menu in Chat here. */
 const SLASH_COMMANDS_KEY = 'slashCommands';
 
@@ -200,6 +202,10 @@ export function activate(context: vscode.ExtensionContext): void {
     limits: {
       load: () => context.globalState?.get(USAGE_LIMITS_KEY),
       save: (limits) => void context.globalState?.update(USAGE_LIMITS_KEY, limits),
+    },
+    billing: {
+      load: () => context.globalState?.get(USAGE_BILLING_KEY),
+      save: (billing) => void context.globalState?.update(USAGE_BILLING_KEY, billing),
     },
     commands: {
       load: () => context.globalState?.get(SLASH_COMMANDS_KEY),
@@ -450,6 +456,9 @@ export function activate(context: vscode.ExtensionContext): void {
       }
       if (e.affectsConfiguration(`${CONFIG}.pinTranscriptHeader`)) {
         transcripts.applyPinHeader();
+      }
+      if (e.affectsConfiguration(`${CONFIG}.apiSpendLimitUsd`)) {
+        transcripts.refreshSpend();
       }
       if (e.affectsConfiguration(`${CONFIG}.transcriptZoom`)) {
         transcripts.applyZoomSetting();

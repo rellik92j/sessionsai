@@ -1,12 +1,16 @@
 // "Check now" on the Plan usage line: one short `claude -p` process in stream-json mode, with no session, asked for
 // the plan's usage limits by a `get_usage` control request and then closed (docs/dev/claude-stream-json.md section
-// 11). Runs when the user clicks, and by itself when the figures have got old while a transcript is in view
-// (autoCheckDue). No VS Code imports here, so it can be unit-tested with plain Node.
+// 11). It also sends `initialize`, whose `account` tells an API key from a subscription's setup-token, which get the
+// same get_usage reply; a login billed through the API or by usage is an answer too (SA-160). Runs when the user
+// clicks, and by itself when the figures have got old while a transcript is in view (autoCheckDue). No VS Code imports
+// here, so it can be unit-tested with plain Node.
 
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import type { ChatChild, Spawner } from './claudeChat';
+import { accountFromInitialize, BillingInfo, billingFrom, LoginAccount, noApiKeyInUse } from './loginBilling';
+import { initializeLine } from './slashCommands';
 import { limitsFromUsageReply, UsageLimits, usageRequestLine } from './usageLimits';
 
 /**
@@ -35,6 +39,12 @@ export const USAGE_CHECK_EXIT_MS = 3_000;
 
 /** Each check runs in a new folder named this, under the temp folder, removed once the process has gone. */
 export const USAGE_CHECK_DIR_PREFIX = 'sessionsai-usage-';
+
+/**
+ * After get_usage has answered without plan figures, how long to wait for the `initialize` reply, which says whether
+ * an API key is in use. Claude Code answered it first when tried; an older CLI may not answer it at all.
+ */
+export const USAGE_CHECK_ACCOUNT_WAIT_MS = 2_000;
 
 /** A failure reason longer than this is cut on the Plan usage line; the output channel keeps the whole of it. */
 export const USAGE_CHECK_REASON_MAX = 120;
@@ -66,7 +76,12 @@ export function shortReason(text: string, max = USAGE_CHECK_REASON_MAX): string 
   return one.length <= max ? one : `${one.slice(0, max - 1).trimEnd()}…`;
 }
 
-export type UsageCheckResult = { ok: true; limits: UsageLimits } | { ok: false; error: string };
+/**
+ * A check's outcome: how the login is billed, with the plan's figures for a plan, or none for a login billed through
+ * the API or by usage, which has no windows (doc section 11); or why it failed. `noApiKey` marks a failure whose login
+ * plainly uses no API key (a setup-token subscription, noApiKeyInUse): the login is a plan, whatever was learned earlier.
+ */
+export type UsageCheckResult = { ok: true; billing: BillingInfo; limits?: UsageLimits } | { ok: false; error: string; noApiKey?: true };
 
 export interface UsageCheckOptions {
   /** The executable, or why there is none. Asked at each check. */
@@ -82,6 +97,7 @@ export interface UsageCheckOptions {
   log: (line: string) => void;
   timeoutMs?: number;
   exitMs?: number;
+  accountWaitMs?: number;
 }
 
 function obj(v: unknown): Record<string, unknown> | undefined {
@@ -116,7 +132,15 @@ export class UsageChecker {
       stop = this.run(resolve);
     }).then((r) => {
       this.running = undefined;
-      this.opts.log(r.ok ? `Usage check: ${r.limits.windows.map((w) => `${w.id} ${w.usedPct}%`).join(', ')}` : `Usage check failed: ${r.error}`);
+      this.opts.log(
+        !r.ok
+          ? `Usage check failed: ${r.error}`
+          : r.limits
+            ? `Usage check: ${r.limits.windows.map((w) => `${w.id} ${w.usedPct}%`).join(', ')}`
+            : r.billing.billing === 'usage'
+              ? `Usage check: ${r.billing.kind ?? 'billed by usage'}, no plan limits apply`
+              : `Usage check: API billing${r.billing.kind ? ` (${r.billing.kind})` : ''}, no plan limits apply`,
+      );
       return r;
     });
     this.running = { promise, stop };
@@ -167,12 +191,14 @@ export class UsageChecker {
       }
       killTimer = setTimeout(kill, this.opts.exitMs ?? USAGE_CHECK_EXIT_MS);
     };
+    let accountTimer: ReturnType<typeof setTimeout> | undefined;
     const settle = (r: UsageCheckResult) => {
       if (settled) {
         return;
       }
       settled = true;
       clearTimeout(timer);
+      clearTimeout(accountTimer);
       done(r);
     };
 
@@ -196,7 +222,17 @@ export class UsageChecker {
         this.opts.log(`Usage check: could not remove ${cwd}: ${(err as Error).message}`);
       }
     };
-    const id = `usage-check-${++this.seq}`;
+    const n = ++this.seq;
+    const id = `usage-check-${n}`;
+    const initId = `usage-check-initialize-${n}`;
+    /** What `initialize` said about the account: undefined until it answers, null for a reply without one or a refusal. */
+    let account: LoginAccount | null | undefined;
+    /** A get_usage reply without plan figures, waiting for the `initialize` reply to decide (accountWaitMs at most). */
+    let waiting: unknown;
+    const decide = () => {
+      settle(this.outcome(waiting, account ?? undefined));
+      letGo();
+    };
     this.opts.log(`Usage check: ${where.exe} ${USAGE_CHECK_ARGS.join(' ')} (in ${cwd})`);
     try {
       child = this.opts.spawn(where.exe, [...USAGE_CHECK_ARGS], cwd);
@@ -226,10 +262,27 @@ export class UsageChecker {
       while ((nl = buf.indexOf('\n')) >= 0) {
         const line = buf.slice(0, nl).trim();
         buf = buf.slice(nl + 1);
-        const r = line ? this.reply(line, id) : undefined;
-        if (r) {
-          settle(r);
-          letGo();
+        const reply = line ? controlReply(line) : undefined;
+        if (!reply || settled) {
+          continue;
+        }
+        if (reply.requestId === initId) {
+          account = reply.ok ? (accountFromInitialize(reply.response) ?? null) : null;
+          if (waiting !== undefined) {
+            decide();
+          }
+        } else if (reply.requestId === id) {
+          if (!reply.ok) {
+            settle({ ok: false, error: `Claude Code could not report usage: ${reply.error}` });
+            letGo();
+          } else if (limitsFromUsageReply(reply.response) || account !== undefined) {
+            // Figures need no account; and once `initialize` has answered, there is nothing to wait for.
+            waiting = reply.response;
+            decide();
+          } else {
+            waiting = reply.response ?? null;
+            accountTimer = setTimeout(decide, this.opts.accountWaitMs ?? USAGE_CHECK_ACCOUNT_WAIT_MS);
+          }
         }
       }
     });
@@ -246,6 +299,11 @@ export class UsageChecker {
     });
     proc.on('exit', (code, signal) => {
       gone();
+      if (waiting !== undefined) {
+        // get_usage had answered, and `initialize` never will now.
+        decide();
+        return;
+      }
       const how = signal ? `was stopped (${signal})` : `exited with code ${code}`;
       const why = stderrTail[stderrTail.length - 1];
       settle({ ok: false, error: `Claude Code ${how} before it answered${why ? `: ${why}` : '.'}` });
@@ -256,6 +314,8 @@ export class UsageChecker {
       kill();
     }, ms);
     try {
+      // `initialize` first, so its account is known when get_usage answers; neither waits for the other.
+      proc.stdin?.write(initializeLine(initId));
       proc.stdin?.write(usageRequestLine(id));
     } catch (err) {
       settle({ ok: false, error: `Could not ask Claude Code: ${(err as Error).message}` });
@@ -268,23 +328,39 @@ export class UsageChecker {
     };
   }
 
-  /** The answer to request `id` in one stdout line, or undefined for any other line (skipped, as is one not JSON). */
-  private reply(line: string, id: string): UsageCheckResult | undefined {
-    let ev: Record<string, unknown> | undefined;
-    try {
-      ev = obj(JSON.parse(line));
-    } catch {
-      return undefined;
+  /**
+   * What a successful get_usage reply, with what `initialize` said about the account, comes to: the plan's figures; a
+   * login billed through the API or by usage, which is an answer, not a failure; or neither (a subscription with no
+   * figures to give, such as one signed in with a setup-token), which has no plan usage limits to show.
+   */
+  private outcome(response: unknown, account: LoginAccount | undefined): UsageCheckResult {
+    const limits = limitsFromUsageReply(response);
+    const billing = billingFrom(response, account);
+    if (limits) {
+      return { ok: true, billing: billing ?? { billing: 'plan' }, limits };
     }
-    const r = obj(ev?.response);
-    if (ev?.type !== 'control_response' || r?.request_id !== id) {
-      return undefined;
+    if (billing && billing.billing !== 'plan') {
+      return { ok: true, billing };
     }
-    if (r.subtype === 'error') {
-      const error = typeof r.error === 'string' && r.error.trim() ? r.error.trim() : 'it refused the request';
-      return { ok: false, error: `Claude Code could not report usage: ${error}` };
-    }
-    const limits = limitsFromUsageReply(r.response);
-    return limits ? { ok: true, limits } : { ok: false, error: 'This login has no plan usage limits to show.' };
+    const error = 'This login has no plan usage limits to show.';
+    return noApiKeyInUse(response, account) ? { ok: false, error, noApiKey: true } : { ok: false, error };
   }
+}
+
+/** A control reply in one stdout line, or undefined for any other line (skipped, as is one not JSON). */
+function controlReply(line: string): { requestId: unknown; ok: true; response: unknown } | { requestId: unknown; ok: false; error: string } | undefined {
+  let ev: Record<string, unknown> | undefined;
+  try {
+    ev = obj(JSON.parse(line));
+  } catch {
+    return undefined;
+  }
+  const r = obj(ev?.response);
+  if (ev?.type !== 'control_response' || !r) {
+    return undefined;
+  }
+  if (r.subtype === 'error') {
+    return { requestId: r.request_id, ok: false, error: typeof r.error === 'string' && r.error.trim() ? r.error.trim() : 'it refused the request' };
+  }
+  return { requestId: r.request_id, ok: true, response: r.response };
 }

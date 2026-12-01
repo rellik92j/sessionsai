@@ -26,8 +26,11 @@
 //   anything else a slow reply: REPLY_LINES lines, one every LINE_MS
 //   "limits"      a slow reply that also sends a rate_limit_event (doc section 11) before its result: 42% of the
 //                 5-hour window in the first such turn, 86% in later ones, and 12% of the weekly window
-// A get_usage control request is answered with the figures the last rate_limit_event gave (none before one).
-// Started with no --resume and --no-session-persistence ("Check now"), it only answers get_usage; see below.
+// A get_usage control request is answered with the figures the last rate_limit_event gave (none before one), as a
+// subscription's; while <CLAUDE_CONFIG_DIR>/e2e-api-billing exists, as an API-key login's (apiBilled, SA-160), and
+// then the `initialize` reply carries that login's `account` and each init its `apiKeySource` (API_ACCOUNT).
+// Started with no --resume and --no-session-persistence ("Check now"), it only answers initialize (with the login's
+// account) and get_usage; see below.
 // A remote_control control request turns Remote Control on or off (docs/dev/claude-stream-json.md section 10), with a
 // synthetic link on example.invalid; it never connects anywhere.
 // `--model` and the set_model control request pick the model init and the assistant records report: an alias resolves
@@ -94,6 +97,17 @@ const SESSION_SUGGESTIONS = [
   { type: 'setMode', mode: 'acceptEdits', destination: 'session' },
 ];
 const eventsFile = process.env.SESSIONSAI_E2E_EVENTS;
+/**
+ * While this file is there, the login is API-billed (an API key, SA-160): get_usage says plan limits do not apply and
+ * names no subscription, as Claude Code's reply for such a login does (doc section 11). Otherwise it is a subscription.
+ */
+const apiBilled = () => existsSync(path.join(process.env.CLAUDE_CONFIG_DIR ?? '', 'e2e-api-billing'));
+/** An API-billed login's get_usage reply. A subscription's setup-token gets the same: the account tells them apart. */
+const API_USAGE = { session: { total_cost_usd: 0 }, subscription_type: null, rate_limits_available: false, rate_limits: null, behaviors: null };
+/** What `initialize` says about an API-key login (doc section 11): the key in use, and where it comes from. */
+const API_ACCOUNT = { tokenSource: 'none', apiKeySource: 'ANTHROPIC_API_KEY', apiProvider: 'firstParty' };
+/** What `initialize` says about the subscription login the stand-in otherwise is. */
+const PLAN_ACCOUNT = { subscriptionType: 'Claude Stand-in', apiProvider: 'firstParty' };
 
 function note(event, extra = {}) {
   if (eventsFile) {
@@ -136,8 +150,15 @@ if (!args.includes('--resume') && args.includes('--no-session-persistence') && a
       } catch {
         continue;
       }
+      if (msg.type === 'control_request' && msg.request?.subtype === 'initialize') {
+        // Sent with get_usage, for the login's account (SA-160).
+        const api = apiBilled();
+        record('usage-check-initialize', { billing: api ? 'api' : 'plan' });
+        process.stdout.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { commands: [], account: api ? API_ACCOUNT : PLAN_ACCOUNT } } }) + '\n');
+      }
       if (msg.type === 'control_request' && msg.request?.subtype === 'get_usage') {
-        record('usage-check-asked');
+        const api = apiBilled();
+        record('usage-check-asked', { billing: api ? 'api' : 'plan' });
         const window = (utilization, resets_at) => ({ utilization, resets_at, limit_dollars: null, used_dollars: null });
         process.stdout.write(
           JSON.stringify({
@@ -145,7 +166,9 @@ if (!args.includes('--resume') && args.includes('--no-session-persistence') && a
             response: {
               subtype: 'success',
               request_id: msg.request_id,
-              response: { session: { total_cost_usd: 0 }, rate_limits_available: true, rate_limits: { five_hour: window(23, reset(2)), seven_day: window(64, reset(50)), seven_day_opus: null }, behaviors: null },
+              response: api
+                ? API_USAGE
+                : { session: { total_cost_usd: 0 }, subscription_type: 'stand-in', rate_limits_available: true, rate_limits: { five_hour: window(23, reset(2)), seven_day: window(64, reset(50)), seven_day_opus: null }, behaviors: null },
             },
           }) + '\n',
         );
@@ -307,19 +330,25 @@ function rateLimitEvent() {
 
 /** A get_usage control request: the reply's shape, with percentages and ISO resets (doc section 11). */
 function usageReply(requestId) {
-  note('usage-asked');
+  const api = apiBilled();
+  note('usage-asked', { billing: api ? 'api' : 'plan' });
   const window = (used, reset) => ({ utilization: Math.round(used * 100), resets_at: new Date(reset * 1000).toISOString(), limit_dollars: null, used_dollars: null, remaining_dollars: null, locked_reason: null });
   out({
     type: 'control_response',
     response: {
       subtype: 'success',
       request_id: requestId,
-      response: {
-        session: { total_cost_usd: 0 },
-        rate_limits_available: !!usage,
-        rate_limits: usage ? { five_hour: window(usage.five, usage.fiveReset), seven_day: window(usage.week, usage.weekReset), seven_day_opus: null } : null,
-        behaviors: null,
-      },
+      // A subscription with no figures yet says it has none (a simplification: the real CLI has them from the start),
+      // but names its plan, so the extension does not take it for an API-billed login.
+      response: api
+        ? API_USAGE
+        : {
+            session: { total_cost_usd: 0 },
+            subscription_type: 'stand-in',
+            rate_limits_available: !!usage,
+            rate_limits: usage ? { five_hour: window(usage.five, usage.fiveReset), seven_day: window(usage.week, usage.weekReset), seven_day_opus: null } : null,
+            behaviors: null,
+          },
     },
   });
 }
@@ -779,6 +808,7 @@ async function runTurn(text, blocks) {
     skills: SKILLS,
     claude_code_version: VERSION,
     cwd,
+    ...(apiBilled() ? { apiKeySource: API_ACCOUNT.apiKeySource } : {}),
   });
   const uuid = logRecord({ type: 'user', message: { role: 'user', content }, promptId: randomUUID(), permissionMode, origin: { kind: 'human' } });
   await sleep(150);
@@ -862,7 +892,9 @@ function onLine(line) {
     // Answered at once, before any turn's init, as Claude Code does (section 18).
     note('initialize');
     const commands = SLASH_COMMANDS.map((name) => ({ name, ...COMMAND_DETAILS[name] }));
-    out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { commands, agents: [], models: [], claude_code_version: VERSION } } });
+    // An API-key login's account says so (SA-160); otherwise the reply is as it always was.
+    const account = apiBilled() ? { account: API_ACCOUNT } : {};
+    out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { commands, agents: [], models: [], claude_code_version: VERSION, ...account } } });
   } else if (msg.type === 'control_request' && msg.request?.subtype === 'get_usage') {
     usageReply(msg.request_id);
   } else if (msg.type === 'control_request' && msg.request?.subtype === 'remote_control') {
