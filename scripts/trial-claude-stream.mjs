@@ -17,6 +17,8 @@
 //   --suggest <types>        With allow: also send the request's `permission_suggestions` as `updatedPermissions`,
 //                            only those of these types (comma-separated: addRules,addDirectories,setMode; or all).
 //   --suggest-dest <dest>    Send those suggestions with this `destination` instead of their own (e.g. session).
+//   --plan-mode <mode>       With allow: answer an ExitPlanMode request with a `setMode` grant to this mode
+//                            (`destination: "session"`) in `updatedPermissions`, offered or not (SA-186).
 //   --burst                  Send every --say at once instead of one per `result`; stdin closes at the first `result`
 //                            that reports nothing queued (the queued turns still run).
 //   --initialize             Send an `initialize` control request before the first turn.
@@ -50,6 +52,7 @@ function parseArgs(argv) {
       case '--permissions': opts.permissions = next(); break;
       case '--suggest': opts.suggest = next().split(','); break;
       case '--suggest-dest': opts.suggestDest = next(); break;
+      case '--plan-mode': opts.planMode = next(); break;
       case '--initialize': opts.initialize = true; break;
       case '--burst': opts.burst = true; break;
       case '--log': opts.log = next(); break;
@@ -177,6 +180,9 @@ function answerPermission(msg) {
       .filter((s) => opts.suggest.includes('all') || opts.suggest.includes(s.type))
       .map((s) => (opts.suggestDest ? { ...s, destination: opts.suggestDest } : s));
     if (picked.length) response.updatedPermissions = picked;
+  }
+  if (opts.permissions === 'allow' && opts.planMode && req.tool_name === 'ExitPlanMode') {
+    response.updatedPermissions = [{ type: 'setMode', mode: opts.planMode, destination: 'session' }];
   }
   send({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response } });
 }

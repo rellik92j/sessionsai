@@ -736,6 +736,54 @@ async function longToolReply(started, n) {
 }
 
 /** A closing text block and the turn's result. */
+/**
+ * A "plan card" turn (SA-186): Claude asks to leave plan mode with ExitPlanMode, as a `can_use_tool` request, and waits.
+ * Approved, the process goes on in the mode a `setMode` grant names, else `default`, and says so in a `status` event
+ * before the tool result, as Claude Code does (docs/dev/claude-stream-json.md section 6a). A session whose log says "no
+ * auto mode" stays in `default` when approved into `auto`. Declined, it stays in plan mode.
+ */
+async function planReply(started, n) {
+  const messageId = `msg_e2e_${n}a`;
+  const toolUseId = `toolu_e2e_${n}`;
+  const requestId = `req-e2e-${n}`;
+  const input = { plan: '## Plan\n\n1. Write the stand-in file.\n2. Check it.', planFilePath: path.join(cwd, 'stand-in-plan.md') };
+  stream({ type: 'message_start', message: { id: messageId, role: 'assistant', model, content: [] } }, messageId);
+  stream({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: toolUseId, name: 'ExitPlanMode', input: {} } }, messageId);
+  finishBlock(messageId, { type: 'tool_use', id: toolUseId, name: 'ExitPlanMode', input }, 'tool_use');
+  stream({ type: 'content_block_stop', index: 0 }, messageId);
+  stream({ type: 'message_stop' }, messageId);
+  const answer = new Promise((resolve) => (turn.answer = { requestId, resolve }));
+  out({
+    type: 'control_request',
+    request_id: requestId,
+    request: { subtype: 'can_use_tool', tool_name: 'ExitPlanMode', display_name: 'ExitPlanMode', input, tool_use_id: toolUseId, requires_user_interaction: true },
+  });
+  note('plan-asked', { requestId });
+  const response = await answer;
+  turn.answer = undefined;
+  if (!response) {
+    return interrupted(started, messageId, '');
+  }
+  note('plan-answered', { behavior: response.behavior, message: response.message, updatedPermissions: response.updatedPermissions });
+  const allowed = response.behavior === 'allow';
+  if (allowed) {
+    const grant = (Array.isArray(response.updatedPermissions) ? response.updatedPermissions : []).find((g) => g.type === 'setMode' && g.destination === 'session');
+    permissionMode = grant?.mode ?? 'default';
+    if (permissionMode === 'auto' && readFileSync(logFile, 'utf8').includes('no auto mode')) {
+      permissionMode = 'default';
+      note('mode-refused', { asked: 'auto' });
+    }
+    out({ type: 'system', subtype: 'status', status: null, permissionMode, uuid: randomUUID(), session_id: sessionId });
+    note('mode-now', { permissionMode });
+  }
+  const toolResult = allowed
+    ? { type: 'tool_result', tool_use_id: toolUseId, content: 'User has approved your plan. You can now start coding.' }
+    : { type: 'tool_result', tool_use_id: toolUseId, content: String(response.message ?? 'Denied.'), is_error: true };
+  const uuid = logRecord({ type: 'user', message: { role: 'user', content: [toolResult] }, sourceToolAssistantUUID: lastUuid });
+  out({ type: 'user', message: { role: 'user', content: [toolResult] }, parent_tool_use_id: null, session_id: sessionId, uuid, timestamp: now() });
+  return closingText(started, `msg_e2e_${n}b`, allowed ? ['The plan is approved,', 'so I am starting on it.'] : ['The plan was not approved,', 'so I am still planning.']);
+}
+
 async function closingText(started, messageId, lines) {
   stream({ type: 'message_start', message: { id: messageId, role: 'assistant', model, content: [] } }, messageId);
   const { text, cut } = await streamText(messageId, 0, lines);
@@ -839,7 +887,9 @@ async function runTurn(text, blocks) {
   const uuid = logRecord({ type: 'user', message: { role: 'user', content }, promptId: randomUUID(), permissionMode, origin: { kind: 'human' } });
   await sleep(150);
   out({ type: 'user', message: { role: 'user', content }, session_id: sessionId, parent_tool_use_id: null, uuid, timestamp: now(), isReplay: true });
-  if (/question/i.test(text)) {
+  if (/\bplan card\b/i.test(text)) {
+    await planReply(started, n);
+  } else if (/question/i.test(text)) {
     await questionReply(started, n);
   } else if (/\bedit file\b/i.test(text)) {
     await editReply(started, n, /\bmarkdown\b/i.test(text));

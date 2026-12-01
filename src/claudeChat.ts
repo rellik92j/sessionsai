@@ -444,6 +444,31 @@ export type AllowScope = 'once' | 'session' | 'project';
 /** The CLI modes a `setMode` grant may switch to: the ones the picker can show. */
 const GRANTABLE_MODES = new Set(['acceptEdits', 'default', 'auto']);
 
+/**
+ * The modes a plan card can approve the plan into, as the terminal offers them (SA-186): Auto, Accept edits, or Ask me
+ * (Claude Code's `default`, what a plain approval leaves plan mode for). Each but Ask me goes as a `setMode` grant with
+ * the allow, which Claude Code applies in the same process (doc section 6a).
+ */
+export const PLAN_APPROVE_MODES = ['auto', 'acceptEdits', 'ask'] as const;
+export type PlanApproveMode = (typeof PLAN_APPROVE_MODES)[number];
+
+export const isPlanApproveMode = (v: unknown): v is PlanApproveMode => typeof v === 'string' && (PLAN_APPROVE_MODES as readonly string[]).includes(v);
+
+/**
+ * The approve choices a plan card offers, the first one its main button: the mode the chat was in `before` it entered
+ * plan mode when that is one of them (and offered), else Ask me; then the rest in the terminal's order. Auto only when
+ * `autoOffered`: this chat has not seen Claude Code refuse it.
+ */
+export function planApproveModes(before: PermissionMode | undefined, autoOffered: boolean): PlanApproveMode[] {
+  const offered = PLAN_APPROVE_MODES.filter((m) => m !== 'auto' || autoOffered);
+  const first = offered.find((m) => m === before) ?? 'ask';
+  return [first, ...offered.filter((m) => m !== first)];
+}
+
+/** What approving a plan into `mode` sends with the allow: a `setMode` grant, none for Ask me (doc section 6a). */
+export const planModeGrants = (mode: PlanApproveMode): SessionGrant[] =>
+  mode === 'ask' ? [] : [{ type: 'setMode', mode: cliPermissionMode(mode), destination: 'session' }];
+
 /** An `addRules` allow suggestion's well-formed rules; none for anything else. */
 function allowRules(s: Record<string, unknown> | undefined): PermissionRule[] {
   if (s?.type !== 'addRules' || s.behavior !== 'allow' || !Array.isArray(s.rules)) {
@@ -791,6 +816,10 @@ export interface PermissionPiece {
   questions?: AskQuestion[];
   /** The answers sent, by question text. */
   answers?: Record<string, string>;
+  /** A plan card's (ExitPlanMode) approve choices, its main button first (planApproveModes; SA-186). */
+  planModes?: PlanApproveMode[];
+  /** The mode a plan card approved the plan into. */
+  approvedMode?: PlanApproveMode;
   /** `cancelled`: Claude Code withdrew the request (`control_cancel_request`), answered on the Remote Control side. */
   state: 'pending' | 'allowed' | 'denied' | 'cancelled';
   /** Allowed with its grants, for the rest of the process. */
@@ -897,6 +926,8 @@ export interface ApplyResult {
   bridge?: string;
   /** A `rate_limit_event`: the plan's usage limits as they are now (doc section 11). */
   limits?: UsageLimits;
+  /** A `system`/`status` event's `permissionMode`: the mode the process switched to mid-turn (doc section 6a). */
+  mode?: string;
   /** The live pieces changed. */
   changed: boolean;
 }
@@ -984,6 +1015,11 @@ export class LiveChat {
    * nobody watches, so no request may ever raise a card.
    */
   declineAlways?: string;
+  /**
+   * The approve choices a new plan card offers (planApproveModes). ClaudeChat sets it from the mode before plan mode and
+   * whether Claude Code offers Auto; without it, Ask me comes first and every choice is offered.
+   */
+  planModes?: () => PlanApproveMode[];
 
   /** The cards still waiting for an answer, oldest first. Only the first can be answered: requests go in order. */
   pendingPermissions(): PermissionPiece[] {
@@ -994,10 +1030,16 @@ export class LiveChat {
    * The user's answer to a card: the reply line for the process, or undefined when the card is not the one waiting
    * (already answered, or a later one while an earlier is still open). `scope` `session` (or `true`) allows with the
    * card's grants, `project` with its `saveRules`; a card without them is allowed once. `cliMode` is the mode the
-   * process switches to with this answer, if it does: the grants' `setMode`, or `default` once a plan is approved (doc
-   * section 6a).
+   * process switches to with this answer, if it does: the grants' `setMode`, or the mode a plan is approved into (doc
+   * section 6a). A plan card is approved into `planMode`, Ask me when none is given; a mode the card does not offer
+   * answers nothing.
    */
-  answerLine(requestId: string, allow: boolean, scope: AllowScope | boolean = 'once'): { line: string; cliMode?: string } | undefined {
+  answerLine(
+    requestId: string,
+    allow: boolean,
+    scope: AllowScope | boolean = 'once',
+    planMode?: PlanApproveMode,
+  ): { line: string; cliMode?: string } | undefined {
     const card = this.pendingPermissions()[0];
     if (!card || card.requestId !== requestId) {
       return undefined;
@@ -1007,6 +1049,17 @@ export class LiveChat {
       // card is answered with answerQuestionsLine, or skipped.
       return undefined;
     }
+    if (allow && card.toolName === 'ExitPlanMode') {
+      // Approve and use Auto / accept edits / ask me (SA-186): a `setMode` grant with the allow switches the process
+      // as it leaves plan mode; with none it goes to `default` (doc section 6a).
+      const mode = planMode ?? 'ask';
+      if (card.planModes && !card.planModes.includes(mode)) {
+        return undefined;
+      }
+      card.state = 'allowed';
+      card.approvedMode = mode;
+      return { line: allowLine(card.requestId, card.input, planModeGrants(mode)), cliMode: cliPermissionMode(mode) };
+    }
     if (allow) {
       const how = scope === true ? 'session' : scope === false ? 'once' : scope;
       card.state = 'allowed';
@@ -1015,10 +1068,7 @@ export class LiveChat {
       card.forSession = !!grants || undefined;
       card.saved = !!saved || undefined;
       const setMode = grants?.find((g): g is Extract<SessionGrant, { type: 'setMode' }> => g.type === 'setMode');
-      return {
-        line: allowLine(card.requestId, card.input, grants ?? saved),
-        cliMode: setMode ? setMode.mode : card.toolName === 'ExitPlanMode' ? 'default' : undefined,
-      };
+      return { line: allowLine(card.requestId, card.input, grants ?? saved), cliMode: setMode?.mode };
     }
     return { line: this.denyCard(card, card.toolName === 'ExitPlanMode' ? PLAN_DENY_MESSAGE : card.questions ? ASK_SKIP_MESSAGE : USER_DENY_MESSAGE) };
   }
@@ -1091,8 +1141,8 @@ export class LiveChat {
   }
 
   /** answerLine's reply line alone. */
-  answer(requestId: string, allow: boolean, scope: AllowScope | boolean = 'once'): string | undefined {
-    return this.answerLine(requestId, allow, scope)?.line;
+  answer(requestId: string, allow: boolean, scope: AllowScope | boolean = 'once', planMode?: PlanApproveMode): string | undefined {
+    return this.answerLine(requestId, allow, scope, planMode)?.line;
   }
 
   /** Denies every open card with `message` (Stop, the chat ending), noting `why` on each; the reply lines, in order. */
@@ -1290,7 +1340,11 @@ export class LiveChat {
         if (ev.subtype === 'hook_response') {
           return { changed: this.hook(ev) };
         }
-        // hook_started, post_turn_summary, background_tasks_changed, status and the rest: nothing the chat shows.
+        if (ev.subtype === 'status' && str(ev.permissionMode)) {
+          // Claude Code says so at once when a grant or an approved plan switched its mode (doc section 6a).
+          return { changed: false, mode: str(ev.permissionMode) };
+        }
+        // hook_started, post_turn_summary, background_tasks_changed, other status events and the rest: nothing to show.
         return none;
       }
       default:
@@ -1481,6 +1535,7 @@ export class LiveChat {
       grants: grants.length ? grants : undefined,
       saveRules: saveRules.length ? saveRules : undefined,
       questions,
+      planModes: name === 'ExitPlanMode' ? (this.planModes?.() ?? planApproveModes(undefined, true)) : undefined,
       state: 'pending',
     });
     return { changed: true };
@@ -1723,6 +1778,11 @@ export interface ChatOptions {
   /** Where to start the process: the executable and the session's folder, or why it cannot start. Asked at each start. */
   launch: () => { exe: string; cwd?: string } | { error: string };
   mode: PermissionMode;
+  /**
+   * When `mode` is Plan: the mode the picker showed before Plan was picked, if the tab knows it. A plan card's main
+   * approve button goes back to it (SA-186); setMode keeps it up to date from then on.
+   */
+  beforePlan?: PermissionMode;
   /** The model the user picked (`--model` on every start); none leaves it to Claude Code, and no `--model` is passed. */
   model?: string;
   /** The effort level the user picked (`--effort` on every start); none leaves it to Claude Code, and no `--effort` is passed. */
@@ -1829,9 +1889,10 @@ export interface SessionChat {
   send(text: string, images?: ChatImage[]): void;
   /**
    * The user's answer to a permission card, `scope` `session` (or `true`) for "Allow for this session" and `project` for
-   * "Always allow"; false when nothing was waiting on it.
+   * "Always allow"; false when nothing was waiting on it. A plan card is approved into `planMode` (SA-186), Ask me when
+   * none is given.
    */
-  answer(requestId: string, allow: boolean, scope?: AllowScope | boolean): boolean;
+  answer(requestId: string, allow: boolean, scope?: AllowScope | boolean, planMode?: PlanApproveMode): boolean;
   /**
    * The user's answers on a question card (AskUserQuestion), as the page sent them; false when nothing was waiting on
    * it or they do not answer every question. Only a CLI that asks such questions implements this.
@@ -1947,6 +2008,18 @@ export class ClaudeChat implements SessionChat {
    * took; cleared then, so only a process that did not take it gets a notice.
    */
   private awaitingInitMode?: string;
+  /**
+   * The mode the picker showed when the user last picked Plan: a plan card's main approve button goes back to it
+   * (SA-186). None while the chat has been in Plan since it started.
+   */
+  private beforePlan?: PermissionMode;
+  /**
+   * Claude Code refused Auto in this chat: a process started in it reported another mode, or a plan approved into it
+   * left the process in another. Plan cards then offer no Auto (planApproveModes).
+   */
+  private autoRefused = false;
+  /** A plan was approved into this mode: the process's next mode report says whether it took it. */
+  private awaitingPlanMode?: string;
   /** The model the running process's `init` reported. */
   private initModel?: string;
   /** The running turn's API requests by message id, for onTurnEnd. */
@@ -2011,6 +2084,8 @@ export class ClaudeChat implements SessionChat {
     this.pickedEffort = isChatEffort(opts.effort) ? opts.effort : undefined;
     this.live.decline = opts.mode === 'deny' ? DENY_MESSAGE : undefined;
     this.live.declineAlways = opts.declineAll;
+    this.beforePlan = opts.beforePlan;
+    this.live.planModes = () => planApproveModes(this.beforePlan, !this.autoRefused);
   }
 
   get status(): ChatStatus {
@@ -2252,13 +2327,16 @@ export class ClaudeChat implements SessionChat {
    * session" (`scope` `session`) also sends the card's grants, which last as long as this process. "Always allow"
    * (`project`) sends its rules for `localSettings`, which Claude Code saves to the project's settings.local.json.
    */
-  answer(requestId: string, allow: boolean, scope: AllowScope | boolean = 'once'): boolean {
-    const answered = this.live.answerLine(requestId, allow, scope);
+  answer(requestId: string, allow: boolean, scope: AllowScope | boolean = 'once', planMode?: PlanApproveMode): boolean {
+    const plan = this.live.pendingPermissions()[0]?.toolName === 'ExitPlanMode';
+    const answered = this.live.answerLine(requestId, allow, scope, planMode);
     if (!answered) {
       return false;
     }
     this.write(answered.line);
     if (answered.cliMode) {
+      // A plan approved into a mode: Claude Code's next mode report says whether it took it (modeReported).
+      this.awaitingPlanMode = plan && answered.cliMode !== 'default' ? answered.cliMode : undefined;
       this.followCliMode(answered.cliMode);
     }
     this.opts.onChange();
@@ -2331,6 +2409,34 @@ export class ClaudeChat implements SessionChat {
       this.live.decline = undefined;
     }
     return true;
+  }
+
+  /**
+   * The process reported its mode: a turn's `init`, or a `status` event when it switched mid-turn. The picker follows it
+   * (followCliMode). After a plan approved into Auto or Accept edits, a report of another mode means Claude Code did not
+   * take it: the chat says so, and after a refused Auto its plan cards offer no Auto (SA-186). True when the picker's
+   * mode or the pieces changed.
+   */
+  private modeReported(cliMode: string): boolean {
+    const wanted = this.awaitingPlanMode;
+    this.awaitingPlanMode = undefined;
+    let changed = this.followCliMode(cliMode);
+    if (wanted && cliMode !== wanted) {
+      this.opts.log(`A plan was approved into ${wanted}, but Claude Code reports ${cliMode}.`);
+      if (wanted === 'auto') {
+        this.autoRefused = true;
+      }
+      const name = (cli: string) => {
+        const m = pickerMode(cli, this.mode);
+        return m ? MODE_NAMES[m] : cli;
+      };
+      this.live.notice(
+        `Claude Code went on in the "${name(cliMode)}" mode, not "${name(wanted)}": ${name(wanted)} may not be available to this Claude Code version or account.`,
+        'info',
+      );
+      changed = true;
+    }
+    return changed;
   }
 
   /**
@@ -2442,6 +2548,10 @@ export class ClaudeChat implements SessionChat {
       // Already the running process's mode, maybe by its own doing: now it is the user's pick too.
       this.picked = mode;
       return;
+    }
+    if (mode === 'plan') {
+      // A plan card's main approve button goes back to this mode (SA-186).
+      this.beforePlan = this.mode;
     }
     this.mode = mode;
     this.picked = mode;
@@ -2568,6 +2678,7 @@ export class ClaudeChat implements SessionChat {
     this.child = child;
     this.runningCliMode = cliPermissionMode(this.mode);
     this.awaitingInitMode = argPermissionMode(args);
+    this.awaitingPlanMode = undefined;
     this.initModel = undefined;
     this.stdout = '';
     this.stderrTail = [];
@@ -2845,8 +2956,12 @@ export class ClaudeChat implements SessionChat {
       if (r.init?.permissionMode) {
         this.awaitingInitMode = undefined;
       }
-      if (r.init?.permissionMode && this.followCliMode(r.init.permissionMode)) {
+      const reportedMode = r.init?.permissionMode ?? r.mode;
+      if (reportedMode && this.modeReported(reportedMode)) {
         changed = true;
+      }
+      if (asked === 'auto' && r.init?.permissionMode && r.init.permissionMode !== asked) {
+        this.autoRefused = true;
       }
       if (asked && r.init?.permissionMode && r.init.permissionMode !== asked) {
         // Claude Code did not take the mode it was started in. The picker follows it as for any init; this says why.

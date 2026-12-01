@@ -347,7 +347,7 @@ granted with `session` before, and one started with `--permission-mode default` 
 allowed with its input unchanged (no `updatedPermissions`). The model then started on the plan in the same turn, and
 its Write asked as it would in `default` (offering `setMode acceptEdits`). The next turn's `init` said
 `permissionMode: "default"`. So once a plan is approved, the process is no longer in plan mode, and a picker that
-still says Plan is wrong.
+still says Plan is wrong. An allow with a `setMode` grant leaves plan mode for that mode instead (SA-186, below).
 
 **What the chat does with this (SA-37):** a card whose request offers suggestions has a third button, **Allow for
 this session**. It sends every `addRules` (allow), `addDirectories` and `setMode` suggestion with `destination`
@@ -359,6 +359,48 @@ not the tab's: when the process ends (End chat, a restart, an exit), the picker 
 picked, and the next process starts in it. This holds for an approved plan too, so a tab set to Plan plans again in
 its next process. A plan is approved once, for one plan, and going back to the more restrictive mode the user chose
 never grants something they did not pick.
+
+### Approving a plan into a mode (SA-186)
+
+Tested on 2026-12-01 against Claude Code `2.1.333`, `--model haiku`, `--setting-sources project`,
+`--no-session-persistence`, `--permission-mode plan --permission-prompt-tool stdio`, in throwaway folders deleted
+afterwards. The driver's `--plan-mode <mode>` answers the `ExitPlanMode` request with a `setMode` grant that the request
+never offered. Two turns each: "make a short plan to create hello.txt, then carry it out", then a second task.
+
+**The request offers nothing to choose from.** As in SA-37, the `ExitPlanMode` request has no `permission_suggestions`:
+its keys were `subtype`, `tool_name`, `display_name`, `input` (`plan` and `planFilePath`), `tool_use_id` and
+`requires_user_interaction: true`. The terminal's choices (auto, accept edits, approve each edit) are the terminal's own.
+
+**A `setMode` grant with the allow switches the mode in the same process.** The reply:
+
+```json
+{"type":"control_response","response":{"subtype":"success","request_id":"<request-id>","response":{"behavior":"allow","updatedInput":{"plan":"…","planFilePath":"…"},"updatedPermissions":[{"type":"setMode","mode":"acceptEdits","destination":"session"}]}}}
+```
+
+| Grant sent | Right after the reply | Rest of the turn | Next turn, same process |
+|---|---|---|---|
+| `setMode` `acceptEdits` | `system`/`status` with `"permissionMode":"acceptEdits"`, before the tool result | The Write and Read of the plan ran unasked: `tool_result_meta` `source: "config"`, `reason_type: "mode"` | `init` said `permissionMode: "acceptEdits"`; a Write of another file ran unasked |
+| `setMode` `auto` | `system`/`status` with `"permissionMode":"auto"` | The same, unasked | `init` said `permissionMode: "auto"`; a Bash `mkdir` ran unasked |
+| none (SA-37) | | Asked as in `default` | `init` said `permissionMode: "default"` |
+
+The tool result Claude got was "User has approved your plan. You can now start coding. …" each time: the grant does
+not change what Claude is told. The `status` event looks like `{"type":"system","subtype":"status","status":null,
+"permissionMode":"auto","uuid":"…","session_id":"…"}`; the other `status` events of a turn (`"status":"requesting"`)
+carry no `permissionMode`. The `initialize` reply has `current_permission_mode` but nothing that says whether `auto` is
+offered.
+
+Not tested: a CLI or account without `auto` answering a `setMode` `auto` grant. The `status` event, then the next
+`init`, are what would show the mode it really runs in.
+
+**What the chat does with this (SA-186):** a plan card offers **Approve and use Auto**, **Approve and accept edits** and
+**Approve and ask me**, next to Keep planning. Auto and Accept edits send their `setMode` grant with
+`destination: "session"`; Ask me sends the plain allow, as before. The main button is the mode the picker showed when
+Plan was picked (kept per tab), else Ask me. Auto is left out once Claude Code has refused it in that chat: a process
+started with `--permission-mode auto` whose `init` reported another mode, or a plan approved into Auto after which the
+process reported another. The picker follows the approved mode at once, then every `status` event's `permissionMode`
+and every `init`; a report other than the approved mode adds a notice. As with any grant, the mode is the process's:
+the next process starts in the mode the user picked (Plan). The answered card says "Plan approved: Claude goes on in
+<mode>".
 
 ### Saving a rule to the project's local settings (SA-62)
 

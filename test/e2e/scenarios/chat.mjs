@@ -46,6 +46,52 @@ async function startedMode(ctx) {
   const start = await waitEvent(ctx.s, ctx.id, 'start', undefined, 10_000);
   return start.args[start.args.lastIndexOf('--permission-mode') + 1];
 }
+/**
+ * Approving a plan into a mode (SA-186): the picker is set to `before`, then Plan; the stand-in's plan card offers every
+ * approve choice with `before`'s first, and the one for `mode` is pressed. The stand-in gets the `setMode` grant, the
+ * picker and the card show `mode` (named `name`), and the next turn runs in the same process, in that mode.
+ */
+async function planApproveInto(ctx, before, mode, label, name) {
+  const frame = await openTranscript(ctx);
+  await chatHere(frame);
+  for (const m of before === 'ask' ? ['plan'] : [before, 'plan']) {
+    await (await transcript(ctx)).selectOption('#chat-mode', m);
+    await waitFor(`the picker to say ${m}`, async () => (await pickerMode(ctx)) === m, 5_000);
+  }
+  const from = eventMark(ctx);
+  await send(await transcript(ctx), 'Show me a plan card.');
+  await waitEvent(ctx.s, ctx.id, 'plan-asked', undefined, 10_000);
+  const card = '#chat-live .chat-permission.active';
+  await (await transcript(ctx)).waitForSelector(`${card} button[data-plan-mode]`, { timeout: 10_000 });
+  const buttons = await (await transcript(ctx)).$$eval(`${card} button[data-plan-mode]`, (bs) => bs.map((b) => `${b.dataset.planMode}:${b.classList.contains('primary')}:${b.textContent}`));
+  assert(
+    JSON.stringify(buttons.map((b) => b.split(':')[0]).sort()) === JSON.stringify(['acceptEdits', 'ask', 'auto']),
+    `the card does not offer Auto, Accept edits and Ask me: ${buttons.join(', ')}`,
+  );
+  assert(buttons[0].startsWith(`${before}:true:`), `the main approve button is not the mode before Plan (${before}): ${buttons.join(', ')}`);
+  assert(buttons.filter((b) => b.includes(':true:')).length === 1, `more than one main button: ${buttons.join(', ')}`);
+  assert(/Keep planning/.test(await liveText(ctx)), 'no Keep planning on the card');
+  const button = `${card} button[data-plan-mode="${mode}"]`;
+  const text = await (await transcript(ctx)).$eval(button, (el) => el.textContent || '');
+  assert(text.includes(label), `the ${mode} button says "${text}", not "${label}"`);
+  await click(ctx, button);
+  const answer = await waitEvent(ctx.s, ctx.id, 'plan-answered', undefined, 5_000);
+  assert(answer.behavior === 'allow', `the stand-in got "${answer.behavior}", not allow`);
+  const grants = answer.updatedPermissions ?? [];
+  assert(grants.length === 1 && grants[0].type === 'setMode' && grants[0].mode === mode && grants[0].destination === 'session', `the grants were ${JSON.stringify(grants)}`);
+  await waitFor(`the picker to show ${name}`, async () => (await pickerMode(ctx)) === mode, 5_000);
+  await waitFor('the card to say which mode it approved into', async () => new RegExp(`Plan approved: Claude goes on in ${name}`).test(await liveText(ctx)), 5_000);
+  await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.i >= from && e.how === 'completed', 15_000);
+  // The next turn runs in the same process, which reports the mode in its init: the picker stays on it.
+  await send(await transcript(ctx), 'Say hello after the plan.');
+  await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.i >= from && e.how === 'completed' && events(ctx.s, ctx.id).filter((x) => x.i >= from && x.event === 'turn-end').length >= 2, 15_000);
+  assert((await pickerMode(ctx)) === mode, `the picker left ${name} after the next turn: ${await pickerMode(ctx)}`);
+  const starts = events(ctx.s, ctx.id).filter((e) => e.i >= from && e.event === 'start');
+  assert(starts.length === 1, `expected one process for both turns, got ${starts.length} starts`);
+  assert(argAfter(starts[0].args, '--permission-mode') === 'plan', `the process started in ${argAfter(starts[0].args, '--permission-mode')}, not plan`);
+  assert(!/may not be available/.test(await liveText(ctx)), 'a fallback notice although Claude Code took the mode');
+}
+
 const chatState = async (ctx) => (await transcript(ctx)).$eval('#chat-state', (el) => el.textContent || '');
 /** Whether an editor's text (its `.view-lines`) shows `needle`: Monaco draws spaces as no-break spaces. */
 const editorShows = (text, needle) => (text || '').replace(/ /g, ' ').includes(needle);
@@ -2147,6 +2193,20 @@ const SCENARIOS = [
       } finally {
         await setSetting(ctx, 'claudeSessions.chatPermissionMode', undefined);
       }
+    },
+  },
+  {
+    name: 'plan-approve-auto',
+    prompt: 'E2E approve a plan into Auto',
+    async run(ctx) {
+      await planApproveInto(ctx, 'ask', 'auto', 'Approve and use Auto', 'Auto');
+    },
+  },
+  {
+    name: 'plan-approve-accept-edits',
+    prompt: 'E2E approve a plan into Accept edits',
+    async run(ctx) {
+      await planApproveInto(ctx, 'acceptEdits', 'acceptEdits', 'Approve and accept edits', 'Accept edits');
     },
   },
   {

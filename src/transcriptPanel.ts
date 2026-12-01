@@ -18,9 +18,11 @@ import {
   isChatModel,
   isClearCommand,
   isPermissionMode,
+  isPlanApproveMode,
   MAX_IMAGE_BYTES,
   MAX_IMAGES,
   MAX_MESSAGE_IMAGE_BYTES,
+  PermissionMode,
   PermissionPiece,
   RECENT_WRITE_MS,
   remoteCommand,
@@ -128,6 +130,11 @@ interface TranscriptTab {
    * only started in comes from the setting again, so a setting changed meanwhile reaches the next session.
    */
   chatModePicked?: boolean;
+  /**
+   * Claude Code only: the mode the picker showed when Plan was last picked in this tab. A plan card's main approve
+   * button goes back to it (SA-186), in this chat and in one the tab starts later.
+   */
+  chatBeforePlan?: PermissionMode;
   /**
    * The model picked in this tab's model picker (Claude Code only): every chat the tab starts passes it as `--model`,
    * and a running one switches to it from its next turn. None: Claude Code's own choice, and the picker shows the
@@ -351,6 +358,13 @@ export const canChatHere = (session: SessionInfo): boolean => isClaude(session) 
 /** A mode the session's chat takes, or undefined when `mode` is not one. */
 function chatModeFor(session: SessionInfo, mode: unknown): string | undefined {
   return sourceOf(session) === 'copilot-cli' ? (isCopilotMode(mode) ? mode : undefined) : isPermissionMode(mode) ? mode : undefined;
+}
+
+/** Plan picked over `shown`, the mode the picker showed: the tab remembers it for a plan card's main button (SA-186). */
+function notePlanPick(tab: { chatBeforePlan?: PermissionMode }, picked: string, shown: string): void {
+  if (picked === 'plan' && shown !== 'plan' && isPermissionMode(shown)) {
+    tab.chatBeforePlan = shown;
+  }
 }
 
 /**
@@ -1588,6 +1602,7 @@ export class TranscriptPanels {
         case 'chatMode': {
           const mode = chatModeFor(tab.session, msg.mode);
           if (mode) {
+            notePlanPick(tab, mode, (tab.chat ?? tab.ending)?.status.mode ?? tab.chatMode);
             tab.chatMode = mode;
             tab.chatModePicked = true;
             tab.chat?.setMode(mode);
@@ -1638,11 +1653,16 @@ export class TranscriptPanels {
           await vscode.commands.executeCommand('workbench.action.openSettings', 'claudeSessions.apiSpendLimitUsd');
           break;
         case 'chatPermission':
-          // Allow, Allow for this session, Always allow, or Deny on a permission card. An answer to a card that is no
-          // longer the open one changes nothing.
+          // Allow, Allow for this session, Always allow, or Deny on a permission card, or a plan card's approve choice
+          // (SA-186). An answer to a card that is no longer the open one changes nothing.
           if (
             typeof msg.requestId === 'string' &&
-            !(tab.chat ?? tab.ending)?.answer(msg.requestId, msg.allow === true, msg.project === true ? 'project' : msg.session === true ? 'session' : 'once')
+            !(tab.chat ?? tab.ending)?.answer(
+              msg.requestId,
+              msg.allow === true,
+              msg.project === true ? 'project' : msg.session === true ? 'session' : 'once',
+              isPlanApproveMode(msg.planMode) ? msg.planMode : undefined,
+            )
           ) {
             this.postChat(tab);
           }
@@ -1770,6 +1790,7 @@ export class TranscriptPanels {
     const sent = chatModeFor(session, mode);
     const picked = !!sent && sent !== ((tab.chat ?? tab.ending)?.status.mode ?? tab.chatMode);
     if (picked) {
+      notePlanPick(tab, sent, (tab.chat ?? tab.ending)?.status.mode ?? tab.chatMode);
       tab.chatMode = sent;
       tab.chatModePicked = true;
     }
@@ -1864,6 +1885,7 @@ export class TranscriptPanels {
                 }
               },
               mode: isPermissionMode(mode) ? mode : 'ask',
+              beforePlan: tab.chatBeforePlan,
               // A new session's tab included: the model picked before the first message applies from the first turn.
               model: tab.chatModel,
               effort: tab.chatEffort,
