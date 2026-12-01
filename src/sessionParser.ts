@@ -70,6 +70,23 @@ export type TranscriptPart =
       /** For edit-style tools: the replaced and replacement text. */
       diff?: { before: string; after: string };
       /**
+       * A Claude Code Edit, MultiEdit or Write: the change as its result logged it (`toolUseResult.structuredPatch`),
+       * hunks with line numbers and three lines of context. Undefined when the log has none (older Claude Code, a
+       * failed call, a Write that created the file), and for other sources.
+       */
+      patch?: PatchHunk[];
+      /**
+       * Lines of `patch` left out to keep the transcript small (MAX_PATCH_LINES, MAX_PATCH_TEXT): the hunks after the
+       * cut are dropped, and the hunk it falls in keeps its counts as logged but not all its `lines`.
+       */
+      patchOmitted?: number;
+      /**
+       * A Claude Code Edit, MultiEdit or Write: where the file as it was just before this call can be read, on demand
+       * (readFileBefore in loggedEdits.ts). The text is never kept here: it can be the whole file on every edit.
+       * Undefined when the log does not have it (a file of 10,000 characters or more, older Claude Code).
+       */
+      fileBefore?: FileBeforeRef;
+      /**
        * The user changed Claude's proposed Edit or Write before allowing it, and `input` and `diff` are what ran (from
        * the result's `toolUseResult`), not what the log's tool call asked for (Claude Code only).
        */
@@ -149,6 +166,117 @@ export interface LoggedImage {
   mediaType: string;
   /** The image's size in bytes, from its base64 length; 0 when the block has no base64 data. */
   bytes: number;
+}
+
+/**
+ * One hunk of an edit, as Claude Code logs it in `toolUseResult.structuredPatch`: where it starts in the file before
+ * and after (from 1) and how many lines it spans in each, and its lines, each prefixed ` ` (context), `-` or `+`.
+ */
+export interface PatchHunk {
+  oldStart: number;
+  oldLines: number;
+  newStart: number;
+  newLines: number;
+  lines: string[];
+}
+
+/**
+ * Where the file as it was before an edit is: `created`, the call created it, so it was empty; otherwise the log line
+ * of the call's result record (counted from 0, as LoggedImage's), whose `toolUseResult` has it as `originalFile`. The
+ * record's uuid, so a rewritten log is noticed rather than read at the wrong place.
+ */
+export type FileBeforeRef = { created: true } | { line: number; uuid?: string };
+
+/** The tools whose results carry a structuredPatch and the file before. */
+const PATCH_TOOLS: ReadonlySet<string> = new Set(['Edit', 'MultiEdit', 'Write']);
+/** Patch lines kept per call; a Write that replaced a large file has it all in one hunk. */
+export const MAX_PATCH_LINES = 2000;
+/** Patch characters kept per call, for files with very long lines. */
+export const MAX_PATCH_TEXT = 200_000;
+
+const isLineCount = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0;
+
+/**
+ * A `structuredPatch` as hunks, or undefined when it is missing, empty or not that shape: a hunk this does not know
+ * fails the whole patch, since a patch with a hunk missing would show a wrong change.
+ */
+export function patchHunks(value: unknown): PatchHunk[] | undefined {
+  if (!Array.isArray(value) || !value.length) {
+    return undefined;
+  }
+  const hunks: PatchHunk[] = [];
+  for (const h of value) {
+    if (
+      !h ||
+      typeof h !== 'object' ||
+      ![h.oldStart, h.oldLines, h.newStart, h.newLines].every(isLineCount) ||
+      !Array.isArray(h.lines) ||
+      !h.lines.every((l: unknown) => typeof l === 'string')
+    ) {
+      return undefined;
+    }
+    hunks.push({ oldStart: h.oldStart, oldLines: h.oldLines, newStart: h.newStart, newLines: h.newLines, lines: [...h.lines] });
+  }
+  return hunks;
+}
+
+/** The hunks cut to MAX_PATCH_LINES and MAX_PATCH_TEXT, with how many lines were left out. */
+function clipPatch(hunks: PatchHunk[]): { patch: PatchHunk[]; omitted: number } {
+  let lines = 0;
+  let chars = 0;
+  let omitted = 0;
+  const patch: PatchHunk[] = [];
+  for (const h of hunks) {
+    if (omitted) {
+      omitted += h.lines.length;
+      continue;
+    }
+    let keep = 0;
+    while (keep < h.lines.length && lines < MAX_PATCH_LINES && chars + h.lines[keep].length <= MAX_PATCH_TEXT) {
+      chars += h.lines[keep].length;
+      lines++;
+      keep++;
+    }
+    if (keep) {
+      patch.push(keep === h.lines.length ? h : { ...h, lines: h.lines.slice(0, keep) });
+    }
+    omitted += h.lines.length - keep;
+  }
+  return { patch, omitted };
+}
+
+/**
+ * The file before an edit, from its result record as logged: `originalFile` (Edit, Write; MultiEdit as Claude Code
+ * 1.x wrote it, `originalFileContents`). Undefined when it is not there: Claude Code leaves it out (null) for a file of
+ * more than 10,000 characters, and for a Write that created the file.
+ */
+export function originalFileOf(useResult: unknown): string | undefined {
+  if (!useResult || typeof useResult !== 'object' || Array.isArray(useResult)) {
+    return undefined;
+  }
+  const u = useResult as Record<string, unknown>;
+  return typeof u.originalFile === 'string' ? u.originalFile : typeof u.originalFileContents === 'string' ? u.originalFileContents : undefined;
+}
+
+/**
+ * The file before an edit, from the text of the log line its FileBeforeRef names, or undefined when that line no
+ * longer holds the call's result (the log was rewritten) or the result has no file before.
+ */
+export function fileBeforeFromLogLine(lineText: string, ref: FileBeforeRef): string | undefined {
+  if ('created' in ref) {
+    return '';
+  }
+  let r: any;
+  try {
+    // trim, as numberedRecords does: a byte-order mark on line 0, a `\r` from CRLF line ends.
+    r = JSON.parse(lineText.trim());
+  } catch {
+    return undefined;
+  }
+  if (!r || typeof r !== 'object' || (ref.uuid !== undefined && r.uuid !== ref.uuid)) {
+    return undefined;
+  }
+  return originalFileOf(r.toolUseResult);
 }
 
 /** The image types the transcript draws: the ones the API takes. Anything else keeps the placeholder. */
@@ -1246,6 +1374,35 @@ export function parseTranscript(text: string, options: TranscriptOptions = {}): 
     }
   };
 
+  /**
+   * An Edit, MultiEdit or Write's change with line numbers, and where to read the file before it, from its result's
+   * `toolUseResult`. As in showWhatRan, only a record with one tool result says which call that is for. The file
+   * before is only pointed at (the record's line), never kept: it is the whole file, on every edit.
+   */
+  const keepPatch = (content: any[], r: any, line: number) => {
+    const results = content.filter((p) => p?.type === 'tool_result');
+    const call = results.length === 1 && typeof results[0].tool_use_id === 'string' ? toolUses.get(results[0].tool_use_id) : undefined;
+    const u = r.toolUseResult;
+    if (!call || !PATCH_TOOLS.has(call.name) || results[0].is_error || !u || typeof u !== 'object' || Array.isArray(u)) {
+      return;
+    }
+    const hunks = patchHunks(u.structuredPatch);
+    if (hunks) {
+      const { patch, omitted } = clipPatch(hunks);
+      if (patch.length) {
+        call.patch = patch;
+      }
+      if (omitted) {
+        call.patchOmitted = omitted;
+      }
+    }
+    if (call.name === 'Write' && u.type === 'create') {
+      call.fileBefore = { created: true };
+    } else if (originalFileOf(u) !== undefined) {
+      call.fileBefore = typeof r.uuid === 'string' ? { line, uuid: r.uuid } : { line };
+    }
+  };
+
   // In a subagent's own log: its SubagentHandback calls, shown as its reply, whose "delivered" results are dropped.
   const handbackCalls = new Set<string>();
 
@@ -1462,6 +1619,7 @@ export function parseTranscript(text: string, options: TranscriptOptions = {}): 
       }
       answered.forEach((e) => place(e, owner));
       showWhatRan(content, r.toolUseResult);
+      keepPatch(content, r, line);
       continue;
     }
 
