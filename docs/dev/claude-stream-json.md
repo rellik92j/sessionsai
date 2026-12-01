@@ -1080,9 +1080,40 @@ and a `Stop` hook that printed a line. Four throwaway sessions; their logs, proj
   `"non_execution_kind":"permission-rule"`. The `result` lists it in `permission_denials`. Claude read the reason and
   said in its reply that a hook had blocked the command.
 - Nothing about hooks goes to the session's log beyond the error tool result, so the log alone cannot say a hook ran.
+  (2.1.333 adds a field to that result's record; see the next part.)
 
-A hook that answers in JSON on stdout (`decision: "block"`, `continue: false`, or `hookSpecificOutput.permissionDecision:
-"deny"`, with exit code 0) was not tried; the chat reads those as blocks too, from the same `stdout` field.
+#### A hook that refuses in JSON (SA-141)
+
+Tested on 2026-12-01 against `2.1.333`, the native `claude.exe` on Windows 11, `haiku`, with `-p`, stream-json output,
+`--include-hook-events`, `--setting-sources project`, `--strict-mcp-config` and `--allowedTools Bash`, in a throwaway
+folder whose one `PreToolUse` hook on `Bash` exited with code 0 after printing JSON on stdout. Three throwaway
+sessions, one each for `hookSpecificOutput.permissionDecision: "deny"` (with a `permissionDecisionReason`), the older
+`decision: "block"` (with a `reason`), and exit code 2 for comparison; their logs and folders were deleted afterwards.
+
+- **The hook event** is a `hook_response` with `exit_code` 0 and `outcome` `"success"`; the JSON is the `stdout` (and
+  the `output`), and `stderr` is empty, which is what `hookRun` reads a JSON block or deny from. `--allowedTools Bash`
+  does not override it: the hook runs first.
+- **The tool result** is the same error as for exit code 2, with the reason from the JSON where exit code 2 has
+  `[<command>]: <stderr>`, and no `[<command>]` part:
+
+  ```json
+  {"type":"tool_result","content":"PreToolUse:Bash hook error: <permissionDecisionReason>","is_error":true,"tool_use_id":"toolu_…"}
+  ```
+
+  `decision: "block"` gives the same shape with its `reason`. On stdout, `tool_result_meta` is the same as for exit
+  code 2 (`non_execution_kind` `permission-rule`, `permission_decision` `reject`/`hook`/`hook`), and the `result`
+  lists the call in `permission_denials`.
+- **The session's log** keeps that result as for exit code 2, plus, in this build, two fields beside it on the record,
+  for all three ways of refusing alike:
+
+  ```json
+  {"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"PreToolUse:Bash hook error: <reason>","is_error":true,"tool_use_id":"toolu_…"}]},"toolUseResult":"Error: PreToolUse:Bash hook error: <reason>","toolDenialKind":"permission-rule","permissionDecision":{"decision":"reject","source":"hook","reasonType":"hook","reasonCode":"hook:PreToolUse"},"…":"…"}
+  ```
+
+  The earlier check on `2.1.332` did not see `permissionDecision` in the log; it may have been there and missed, or be
+  new. Either way, older logs cannot be counted on to have it.
+
+`continue: false`, which stops Claude rather than refusing one call, was not tried.
 
 ### The to-do list
 
@@ -1127,8 +1158,10 @@ The `TaskCreate` result's `tool_use_result` is `{"task":{"id":"1","subject":…}
    `hook`) shows as declined, not failed. The log keeps the call (its `assistant` record) before the hook runs, so a
    log read during a slow hook drops the live row; the logged transcript then reads the refusal from the result
    alone: an error tool result whose text starts with `PreToolUse[:<matcher>] hook error:` (`isHookRefusal` in
-   `src/sessionParser.ts`, SA-140) is drawn as "Declined by a hook", not failed, and the Session details panel does
-   not count it as a failure. An unknown or broken hook event is skipped. A blocked or failed line goes
+   `src/sessionParser.ts`, SA-140), whether the hook exited with code 2 or refused in JSON, or whose record has
+   `permissionDecision` `{decision: "reject", source: "hook"}` (SA-141; read only when the record has one tool
+   result, since the field is one per record), is drawn as "Declined by a hook", not failed, and the Session details
+   panel does not count it as a failure. An unknown or broken hook event is skipped. A blocked or failed line goes
    when the next message is sent, also one sent from the queue, so queued turns do not pile them up; a keep-warm
    ping's error is never a hook line.
 
