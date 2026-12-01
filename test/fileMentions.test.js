@@ -98,8 +98,26 @@ test('the list is capped, keeping the shallowest entries, and says so', async (t
 
 test('the walk stops at its deadline with what it has', async (t) => {
   const root = folder(t, { 'a.txt': 'x', 'b/c.txt': 'x' });
-  const list = await listMentionFiles(root, { git: async () => null, timeoutMs: -1 });
+  const list = await listMentionFiles(root, { git: async () => null, walkMs: -1 });
   assert.deepEqual(list, { entries: [], truncated: true });
+});
+
+test('git listing nothing (a gitignored folder in a repository): the folder is walked', async (t) => {
+  const root = folder(t, { 'out/a.js': 'x', 'out/sub/b.js': 'x', 'node_modules/p/i.js': 'x' });
+  const list = await listMentionFiles(path.join(root, 'out'), { git: async () => '' });
+  assert.deepEqual(list, { entries: ['a.js', 'sub/', 'sub/b.js'], truncated: false });
+  // End to end with real git: a folder its parent repository ignores.
+  fs.writeFileSync(path.join(root, '.gitignore'), 'out/\n');
+  execFileSync('git', ['init', '-q'], { cwd: root, stdio: 'ignore' });
+  const real = await listMentionFiles(path.join(root, 'out'));
+  assert.deepEqual(real.entries, ['a.js', 'sub/', 'sub/b.js']);
+});
+
+test('a slow git does not use up the walk: the walk has its own budget', async (t) => {
+  const root = folder(t, { 'a.txt': 'x', 'b/c.txt': 'x' });
+  const git = async (_cwd, _args, ms) => (await new Promise((r) => setTimeout(r, 30)), ms === 20 ? null : 'wrong budget\0');
+  const list = await listMentionFiles(root, { git, gitMs: 20, walkMs: 5000 });
+  assert.deepEqual(list, { entries: ['a.txt', 'b/', 'b/c.txt'], truncated: false });
 });
 
 test('a missing folder, an empty path or a file gives an empty list, not an error', async (t) => {

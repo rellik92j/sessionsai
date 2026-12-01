@@ -8,8 +8,10 @@ import * as path from 'path';
 
 /** At most this many entries are offered: enough for any folder a person picks from by typing, small for the page. */
 export const MAX_MENTION_ENTRIES = 5000;
-/** How long the listing may take, git or the walk, before it stops with what it has. */
-export const MENTION_LIST_MS = 3000;
+/** How long git may take; past it the folder is walked instead. */
+export const MENTION_GIT_MS = 2000;
+/** How long the walk may take, its own budget (not what git left over), before it stops with what it has. */
+export const MENTION_WALK_MS = 2000;
 /** Folders the walk (no git) never goes into. */
 const SKIPPED = new Set(['.git', 'node_modules']);
 
@@ -22,7 +24,8 @@ export interface MentionList {
 
 export interface ListOptions {
   max?: number;
-  timeoutMs?: number;
+  gitMs?: number;
+  walkMs?: number;
   /** Runs git; a test passes its own. Resolves with stdout, or null when git failed (not a repository, no git). */
   git?: (cwd: string, args: string[], timeoutMs: number) => Promise<string | null>;
 }
@@ -89,21 +92,20 @@ async function walk(cwd: string, max: number, deadline: number): Promise<Mention
 
 /**
  * What the `@` menu offers for `cwd`: in a git repository, what `git ls-files` lists (so `.gitignore` is honoured) and
- * their folders; otherwise a walk of the folder. At most `max` entries, shallowest first. A folder that does not exist
+ * their folders; when git lists nothing or fails, a walk of the folder. At most `max` entries, shallowest first. A folder that does not exist
  * (or is not a folder) gives an empty list, never an error.
  */
 export async function listMentionFiles(cwd: string, o: ListOptions = {}): Promise<MentionList> {
   const max = o.max ?? MAX_MENTION_ENTRIES;
-  const timeoutMs = o.timeoutMs ?? MENTION_LIST_MS;
-  const deadline = Date.now() + timeoutMs;
   const stat = cwd ? await fs.stat(cwd).catch(() => undefined) : undefined;
   if (!stat?.isDirectory()) return { entries: [], truncated: false };
-  const all = await fromGit(cwd, o.git ?? runGit, timeoutMs);
-  if (all) {
+  const all = await fromGit(cwd, o.git ?? runGit, o.gitMs ?? MENTION_GIT_MS);
+  // Git listing nothing (a folder that is itself ignored, say) or failing (not a repository, too slow) walks instead.
+  if (all?.length) {
     all.sort(byDepthThenPath);
     return { entries: all.slice(0, max), truncated: all.length > max };
   }
-  const walked = await walk(cwd, max, deadline);
+  const walked = await walk(cwd, max, Date.now() + (o.walkMs ?? MENTION_WALK_MS));
   walked.entries.sort(byDepthThenPath);
   return walked;
 }
