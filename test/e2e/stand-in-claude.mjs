@@ -42,8 +42,10 @@
 // `--effort` and an apply_flag_settings control request with `effortLevel` set the level each assistant record logs as
 // its `effort` (doc section 16a), from the next turn; with neither, the records have none. The request is noted as
 // `effort-set`.
-// "unlogged replay" in a message (any script) makes its isReplay echo name a uuid other than its log record's, so the
-// chat can only find the prompt in the log by its text.
+// "unlogged replay" in a message (any script) makes its isReplay echo name a uuid other than its log record's, and
+// come before the record is written, so the chat can only find the prompt in the log by its text.
+// A message that starts with one of SKILLS is logged and echoed as the command's tags, with the skill's text after it
+// as a meta record, as Claude Code does.
 // "lingering" in a message (either script) makes the process wait LINGER_MS after its last turn ends and stdin has
 // closed, before it exits: a window in which the reply is over but the process is still there.
 // An interrupt control request stops either script where it is, as Claude Code does.
@@ -317,6 +319,10 @@ if (permissionMode === 'auto' && existsSync(logFile) && readFileSync(logFile, 'u
 const out = (ev) => process.stdout.write(JSON.stringify(ev) + '\n');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const now = () => new Date().toISOString();
+
+/** How Claude Code logs and replays a message that starts with `/name` (doc section 1): no args tag when there are none. */
+const commandTags = (name, args) =>
+  `<command-message>${name}</command-message>\n<command-name>/${name}</command-name>` + (args ? `\n<command-args>${args}</command-args>` : '');
 
 /** Appends one record to the session log, parented on the last one, and returns its uuid. */
 function logRecord(rec) {
@@ -950,11 +956,27 @@ async function runTurn(text, blocks) {
     cwd,
     ...(apiBilled() ? { apiKeySource: API_ACCOUNT.apiKeySource } : {}),
   });
-  const uuid = logRecord({ type: 'user', message: { role: 'user', content }, promptId: randomUUID(), permissionMode, origin: { kind: 'human' } });
-  await sleep(150);
-  // "unlogged replay": the replay names a uuid the log's record does not carry (SA-195).
-  const replayUuid = /\bunlogged replay\b/i.test(text) ? randomUUID() : uuid;
-  out({ type: 'user', message: { role: 'user', content }, session_id: sessionId, parent_tool_use_id: null, uuid: replayUuid, timestamp: now(), isReplay: true });
+  // A message that starts with one of the skills is logged and replayed as the command's tags, not as typed, and the
+  // skill's text follows it as a meta record (doc section 1).
+  const skill = !blocks && /^\/([\w:-]+)(?:\s+([\s\S]*))?$/.exec(text);
+  const said = skill && SKILLS.includes(skill[1]) ? commandTags(skill[1], skill[2]) : content;
+  const replay = (uuid) => out({ type: 'user', message: { role: 'user', content: said }, session_id: sessionId, parent_tool_use_id: null, uuid, timestamp: now(), isReplay: true });
+  // "unlogged replay": the replay names a uuid the log's record does not carry, and comes before the record is
+  // written, so no log read can find the prompt by its text before the replay names it (SA-195).
+  const unlogged = /\bunlogged replay\b/i.test(text);
+  if (unlogged) {
+    replay(randomUUID());
+    await sleep(150);
+  }
+  const uuid = logRecord({ type: 'user', message: { role: 'user', content: said }, promptId: randomUUID(), permissionMode, origin: { kind: 'human' } });
+  if (said !== content) {
+    const skillText = `Base directory for this skill: ${path.join(cwd, '.claude', 'skills', skill[1])}\n\nSynthetic skill text for the e2e run.`;
+    logRecord({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: skillText }] }, isMeta: true });
+  }
+  if (!unlogged) {
+    await sleep(150);
+    replay(uuid);
+  }
   if (/\bplan card\b/i.test(text)) {
     await planReply(started, n);
   } else if (/question/i.test(text)) {

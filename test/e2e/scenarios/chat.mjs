@@ -3133,8 +3133,8 @@ const SCENARIOS = [
       const since = eventMark(ctx);
       await sidebar(ctx);
       await ctx.page.locator(`.part.sidebar .action-label[aria-label^="${NEW_CHAT_TITLE}"]`).first().click();
-      // "unlogged replay": each prompt's replay names a uuid its log record does not carry, so only the log's record, by
-      // its text, can take the prompt out of the pending part (SA-195).
+      // "unlogged replay": each prompt's replay names a uuid its log record does not carry, and comes before the record,
+      // so only the log's record, by its text, can take the prompt out of the pending part (SA-195).
       const first = 'Start a session that runs for three turns, with an unlogged replay.';
       await send(await newSessionTab(ctx), first);
       const start = await waitFor('a claude process with no --resume', () => events(ctx.s).find((e) => e.i >= since && e.event === 'start'), 15_000);
@@ -3158,8 +3158,8 @@ const SCENARIOS = [
       };
       sent.push(first);
       await eachOnce(1);
-      // A turn with a tool call in it.
-      sent.push('Now run a long tool for the second turn, with an unlogged replay.');
+      // A turn with a tool call in it, from a message that starts with a skill: logged and echoed as the command's tags.
+      sent.push('/e2e-skill Now run a long tool for the second turn, with an unlogged replay.');
       await send(await transcript(made), sent.at(-1));
       await eachOnce(2);
       // Another mode: the process restarts, resuming the session the first one started.

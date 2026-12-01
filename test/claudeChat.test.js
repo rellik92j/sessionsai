@@ -204,6 +204,53 @@ test('a prompt replayed under its log uuid is not matched by text again, and a s
   assert.deepEqual(notes, []);
 });
 
+test('a prompt that starts with a skill leaves the pending part by the text its replay echoed (SA-195)', () => {
+  const live = new LiveChat();
+  const notes = [];
+  live.log = (line) => notes.push(line);
+  // Claude Code 2.1.333 logs, and replays, a message that starts with a skill as the command's tags, not as typed, and
+  // logs the skill's text after it as a meta record: real record shapes, synthetic text and ids.
+  const sessionId = 'c195c195-0000-4000-8000-000000000002';
+  const rec = (uuid, r) => JSON.stringify({ parentUuid: null, isSidechain: false, ...r, uuid, timestamp: new Date().toISOString(), sessionId, version: '2.1.333' });
+  const typed = '/intake-scaffold Make the folders.\nThen wait for me.';
+  const echoed = '<command-message>intake-scaffold</command-message>\n<command-name>/intake-scaffold</command-name>\n<command-args>Make the folders.\nThen wait for me.</command-args>';
+  live.addUser(typed, false);
+  const log = [
+    rec('rec-1', { promptId: 'prompt-1', type: 'user', message: { role: 'user', content: echoed }, permissionMode: 'default', promptSource: 'sdk' }),
+    rec('rec-2', { type: 'user', message: { role: 'user', content: [{ type: 'text', text: 'Base directory for this skill: C:\\work\\.claude\\skills\\intake-scaffold\n\nMake folders.' }] }, isMeta: true, sourceToolUseID: 'toolu-0' }),
+  ].join('\n');
+  // Read before the replay: the record's text is not the text typed, so nothing matches it yet.
+  assert.equal(live.forget(log + '\n'), false);
+  // The replay echoes the record's text, and names a uuid the log does not have.
+  live.apply({ type: 'user', message: { role: 'user', content: echoed }, session_id: sessionId, parent_tool_use_id: null, uuid: 'replay-1', timestamp: new Date().toISOString(), isReplay: true });
+  const message = { id: 'msg-1', role: 'assistant', content: [{ type: 'text', text: 'Folders made.' }] };
+  live.apply({ type: 'assistant', message, session_id: sessionId, parent_tool_use_id: null, uuid: 'rec-3' });
+  live.apply({ type: 'result', subtype: 'success', is_error: false, result: 'Folders made.', duration_ms: 5, session_id: sessionId });
+  live.forget(log + '\n' + rec('rec-3', { type: 'assistant', message }) + '\n');
+  assert.deepEqual(live.pieces, [], 'the skill prompt is logged, and still pending');
+  assert.equal(notes.length, 1, notes.join('\n'));
+  assert.match(notes[0], /replay named replay-1, which the log does not have; its record there is rec-1/);
+});
+
+test('a read that came before a prompt was logged writes no line about its replay, even when it matched by text (SA-195)', () => {
+  const live = new LiveChat();
+  const notes = [];
+  live.log = (line) => notes.push(line);
+  const rec = (uuid, content) => JSON.stringify({ type: 'user', message: { role: 'user', content }, uuid, timestamp: new Date().toISOString() });
+  // A record with these words that no bubble took (sent from elsewhere) comes before this prompt's own.
+  const earlier = rec('u-0', 'go on');
+  live.addUser('go on', false);
+  live.apply({ type: 'user', message: { role: 'user', content: 'go on' }, uuid: 'u-1', isReplay: true });
+  // The read came before u-1 was written: the bubble is matched to u-0 and goes, a little early.
+  assert.equal(live.forget(earlier + '\n'), true);
+  assert.deepEqual(live.pieces, []);
+  // The replay's uuid turns up in the next read: it was no mismatch, so nothing is said.
+  live.forget(earlier + '\n' + rec('u-1', 'go on') + '\n');
+  live.apply({ type: 'result', subtype: 'success', is_error: false, result: 'ok', duration_ms: 5 });
+  live.forget(earlier + '\n' + rec('u-1', 'go on') + '\n');
+  assert.deepEqual(notes, []);
+});
+
 test('a session id a shell could act on is refused before it is typed into a terminal', () => {
   for (const id of ['c0c0c0c0-0000-4000-8000-000000000001', 'agent-a2222222222222222', 'abc_DEF.9-x', '1.0']) {
     assert.equal(unsafeClaudeSessionId(id), undefined, `${id} is accepted`);
