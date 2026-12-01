@@ -2745,6 +2745,100 @@ const SCENARIOS = [
     },
   },
   {
+    name: 'slash-menu-mid-message',
+    prompt: 'E2E the / menu in the middle of a message',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, 'Hello before a skill mid-message.');
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 20_000);
+      const since = eventMark(ctx);
+      const f = await transcript(ctx);
+      const names = async () => JSON.stringify((await slashRows(ctx)).map((r) => r.name));
+      const cursor = () => f.$eval('#composer-input', (el) => el.selectionStart);
+      await f.click('#composer-input');
+      // A `/` after a word offers the skills only (SA-188): Claude Code runs a command only at the start of a message.
+      await ctx.page.keyboard.type('Please use /');
+      await waitFor('the / menu to open mid-message', () => slashOpen(ctx), 5_000);
+      const rows = await slashRows(ctx);
+      assert(rows.length && rows.every((r) => r.kind === 'skill'), `the mid-message menu lists more than skills: ${JSON.stringify(rows)}`);
+      assert(JSON.stringify(rows.map((r) => r.name)) === JSON.stringify(['/e2e-skill-notes', '/e2e-skill']), `the mid-message rows: ${JSON.stringify(rows)}`);
+      // Typing filters; Enter puts the name in place of the word, the text before it kept, nothing sent.
+      await ctx.page.keyboard.type('e2e-sk');
+      await waitFor('the list to filter', async () => (await names()) === JSON.stringify(['/e2e-skill-notes', '/e2e-skill']), 3_000);
+      await ctx.page.keyboard.press('ArrowDown');
+      await waitFor('ArrowDown to move', async () => (await slashActive(ctx)) === '/e2e-skill', 3_000);
+      await ctx.page.keyboard.press('Enter');
+      await waitFor('Enter to pick mid-message', async () => (await composerText(ctx)) === 'Please use /e2e-skill ', 3_000);
+      assert(!(await slashOpen(ctx)), 'the menu stayed open after Enter');
+      assert((await cursor()) === 'Please use /e2e-skill '.length, `the cursor is at ${await cursor()}`);
+      // A built-in command does not show mid-message: nothing matches, so no menu.
+      await ctx.page.keyboard.type('then /co');
+      await new Promise((r) => setTimeout(r, 300));
+      assert(!(await slashOpen(ctx)), 'the menu opened for a built-in command mid-message');
+      // At the end of a line with more lines below: the space goes in before the line break, and the cursor stays on
+      // the name's line, so what is typed next follows the name rather than starting the next line.
+      await f.fill('#composer-input', 'Use \nnext line');
+      await f.$eval('#composer-input', (el) => el.setSelectionRange(4, 4));
+      await ctx.page.keyboard.type('/e2e-skill-no');
+      await waitFor('the menu to open before a line break', async () => (await slashActive(ctx)) === '/e2e-skill-notes', 3_000);
+      await ctx.page.keyboard.press('Enter');
+      await waitFor('Enter to pick before a line break', async () => (await composerText(ctx)) === 'Use /e2e-skill-notes \nnext line', 3_000);
+      assert((await cursor()) === 'Use /e2e-skill-notes '.length, `the cursor is at ${await cursor()}`);
+      await ctx.page.keyboard.type('now');
+      await waitFor('the next word to follow the name', async () => (await composerText(ctx)) === 'Use /e2e-skill-notes now\nnext line', 3_000);
+      // In front of text already typed (on a later line): Tab picks, and the rest of the message stays after it.
+      await f.fill('#composer-input', 'First line.\n on this file');
+      await f.$eval('#composer-input', (el) => el.setSelectionRange(12, 12));
+      await ctx.page.keyboard.type('/e2e-skill');
+      await waitFor('the menu to open before the rest', async () => (await slashActive(ctx)) === '/e2e-skill', 3_000);
+      await ctx.page.keyboard.press('Tab');
+      await waitFor('Tab to pick', async () => (await composerText(ctx)) === 'First line.\n/e2e-skill on this file', 3_000);
+      assert((await cursor()) === 'First line.\n/e2e-skill '.length, `the cursor is at ${await cursor()}`);
+      assert(!(await slashOpen(ctx)), 'the menu stayed open after Tab');
+      // Escape closes it, and it stays closed while that word is typed on.
+      await f.$eval('#composer-input', (el) => el.setSelectionRange(el.value.length, el.value.length));
+      await ctx.page.keyboard.type(' and /e2');
+      await waitFor('the menu to open at the end', () => slashOpen(ctx), 3_000);
+      await ctx.page.keyboard.press('Escape');
+      await waitFor('Escape to close the menu', async () => !(await slashOpen(ctx)), 3_000);
+      await ctx.page.keyboard.type('e');
+      await new Promise((r) => setTimeout(r, 300));
+      assert(!(await slashOpen(ctx)), 'the menu opened again after Escape');
+      assert(!events(ctx.s, ctx.id).some((e) => e.i >= since && e.event === 'turn-start'), 'picking from the menu sent something');
+      // With the menu closed, Enter sends the message as it is.
+      await ctx.page.keyboard.press('Enter');
+      const text = 'First line.\n/e2e-skill on this file and /e2e';
+      await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.i >= since && e.text === text, 15_000);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.i >= since && e.how === 'completed', 20_000);
+    },
+  },
+  {
+    name: 'slash-menu-not-in-path',
+    prompt: 'E2E no / menu inside a path or link',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, 'Hello before typing paths.');
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 20_000);
+      const f = await transcript(ctx);
+      await f.click('#composer-input');
+      // A `/` inside a word, a path or a link opens nothing, even where the text after it would match a skill.
+      for (const typed of ['see src/e2e', ' and http://e2e', ' or ./e2e', ' x//e2e']) {
+        await ctx.page.keyboard.type(typed);
+        await new Promise((r) => setTimeout(r, 300));
+        assert(!(await slashOpen(ctx)), `the menu opened for "${await composerText(ctx)}"`);
+      }
+      // A path typed at the start of the box closes the menu at its second `/`.
+      await f.fill('#composer-input', '');
+      await ctx.page.keyboard.type('/e2e');
+      await waitFor('the menu to open for /e2e', () => slashOpen(ctx), 3_000);
+      await ctx.page.keyboard.type('/notes');
+      await waitFor('the second / to close the menu', async () => !(await slashOpen(ctx)), 3_000);
+      await f.fill('#composer-input', '');
+    },
+  },
+  {
     name: 'slash-menu-details',
     prompt: 'E2E the / menu descriptions and aliases',
     async run(ctx) {
