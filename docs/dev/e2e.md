@@ -117,6 +117,13 @@ the editors close, a window that still has no focus (closing a terminal can do i
 area. The reset has its own 20 s limit, and a reset that runs over fails its scenario with "the reset before the
 scenario took over 20s".
 
+Two things could stop the key from closing everything, and the reset handles both. An editor with unsaved text (the
+untitled one a commit's "message and stat" opens) asks whether to save it, and the reset answers Don't Save. And once,
+in a full run, the key stopped reaching the workbench at all after `transcript-compare-markdown` left a markdown
+preview open, and every later scenario's reset timed out. So when the editor area is not empty 4 s after the key, the reset puts
+focus on an editor tab and presses it again. If that fails too, the error names what had focus, the tabs still open
+and any dialog showing.
+
 The reason: Resume, Continue and Send open their terminal beside the active editor, so each one adds an editor group.
 Over a full run, the dozens of them squeezed the side bar to its narrowest. There a card's hover buttons are wider than the
 view, so Playwright scrolled the card under the sticky group header to click one, and `continue-card-button` failed in
