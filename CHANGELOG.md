@@ -4,6 +4,22 @@ All notable changes to SessionsAI (published as Claude Sessions before 0.4.0) ar
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 Numbers in parentheses are the pull requests that made each change. Each version heading links to its GitHub release, which has the release notes and the `.vsix` for installing that version with **Install from VSIX…**.
 
+## [0.5.101](https://github.com/rellik92j/sessionsai/releases/tag/v0.5.101) - 2026-12-01 (preview)
+
+### Added
+- **Choose how Claude goes on after a plan.** In Chat here, a plan card now offers **Approve and use Auto**, **Approve and accept edits** and **Approve and ask me**, as Claude Code's terminal does, instead of a single **Approve plan** that always went back to Ask me. The highlighted button is the mode the chat was in before you picked Plan. The mode picker switches at once, without restarting Claude Code, and the card says which mode Claude went on in. Auto is left out once Claude Code has refused it in that chat. (#211)
+- **Skills in the middle of a message.** In Chat here, a `/` at the start of a word later in the message, as in "tidy this up following /my-style", opens the / menu with your skills only. Picking one replaces just that word and keeps the rest of the message. Claude reads a skill named anywhere in the message and loads it itself. (#217)
+
+### Changed
+- **Chat here starts in your Claude Code settings' permission mode.** `claudeSessions.chatPermissionMode` has a new value, `claudeCode`, and it is now the default (it was `ask`). Until you pick a mode, a chat starts in the mode `permissions.defaultMode` gives in your Claude Code settings, or Ask me when none sets one. If you relied on every chat starting in Ask me while your Claude Code settings name another mode, set `claudeSessions.chatPermissionMode` to `ask`. Before the first message, the mode, model and effort pickers show what your Claude Code settings give, marked **(Claude Code default)**, and hovering says which file or environment variable it came from. (#215)
+- **The / menu lists your skills before a folder's first chat.** In a folder where no chat had run yet, a new session's tab included, the / menu showed only Chat here's own commands until the first message. It now starts with the list from another folder, marked "Not yet confirmed for this folder", and within a few seconds of opening it, asks Claude Code for this folder's own list without starting a session. (#212)
+- **Claude Opus 4.8 fast mode is costed at the standard rate**, following the synced price list. (#210)
+
+### Fixed
+- **Show commit message and stat closes without asking to save.** The commit's message and stat now open read-only, so closing the tab, or closing all editors, no longer asks whether to save changes you never made. (#216)
+- **A kept-warm session no longer says its prompt cache has expired.** While Keep warm runs, the line under the message box counts the cache as warm until its last refresh lapses, as the cache tile already did, and Send no longer defaults to a handoff because of it. (#218)
+- **Sent prompts no longer repeat below the reply in a new session's chat.** In a tab started with **New Session, Chat Here (Claude Code)**, every prompt sent could show again under Claude's latest reply as a pending bubble, one more after each turn. A sent prompt is now dropped once the session log has it. The cause wasn't reproduced, so if it happens again, the **SessionsAI Chat** output channel has a line to include in a report. (#219)
+
 ## [0.5.100](https://github.com/rellik92j/sessionsai/releases/tag/v0.5.100) - 2026-11-30 (preview)
 
 ### Added

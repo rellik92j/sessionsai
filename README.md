@@ -130,7 +130,7 @@ The settings people change most:
 | `claudeSessions.currentWorkspaceOnly` | `false` | Only show sessions from the open workspace folders. |
 | `claudeSessions.showThinking` | `false` | Include Claude's thinking blocks in the transcript view. |
 | `claudeSessions.terminalLocation` | `editor` | Open CLI terminals as an `editor` tab or in the bottom `panel`. |
-| `claudeSessions.chatPermissionMode` | `claudeCode` | The permission mode a Chat here chat starts in: by default the one your Claude Code settings give (it used to be `ask`). |
+| `claudeSessions.chatPermissionMode` | `claudeCode` | The permission mode a Chat here chat starts in: by default your Claude Code settings' mode (formerly `ask`). |
 | `claudeSessions.keepWarm.spendCapUsd` | `1` | The most one run of Keep warm may spend on a session, in US dollars. |
 
 [All settings →](docs/guide/settings.md)
