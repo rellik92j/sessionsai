@@ -55,8 +55,7 @@
     "cacheRead": 0.5,
     "cacheWrite5m": 6.25,
     "cacheWrite1h": 10,
-    "context": 1000000,
-    "fast": true
+    "context": 1000000
   },
   "opus-4-7": {
     "input": 5,
