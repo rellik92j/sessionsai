@@ -2192,32 +2192,57 @@ test('usage limits: a refused get_usage changes nothing; a chat without onLimits
   assert.deepEqual(usageRequests(b.spawns[0].child), []);
 });
 
-test('usage limits: a get_usage reply for an API-billed login reaches onApiBilling; a subscription with no figures does not (SA-160)', async () => {
-  const got = [];
-  let api = 0;
-  const { chat, spawns } = makeChat({ onLimits: (l) => got.push(l), onApiBilling: () => api++ });
+// ---------- how the login is billed (SA-160) ----------
+
+const billingFixture = readStream('login-billing.jsonl');
+/** A control reply from the login fixture, by its request id. */
+const billingReply = (id) => billingFixture.find((l) => l.type === 'control_response' && l.response.request_id === id);
+const billingInits = billingFixture.filter((l) => l.type === 'system' && l.subtype === 'init');
+
+/**
+ * A chat turn whose process answers `initialize` with the fixture's `account` (none when `name` is undefined), may
+ * send `init` and a rate_limit_event, then answers the get_usage after the turn with `usage`. Returns what reached
+ * onBilling and onLimits.
+ */
+async function billingTurn({ name, init, usage, event }) {
+  const billing = [];
+  const limits = [];
+  const { chat, spawns } = makeChat({ onLimits: (l) => limits.push(l), onBilling: (b) => billing.push(b), onCommands: () => undefined });
   chat.send('hi');
   await tick();
   const { child } = spawns[0];
+  const asked = child.controls().find((c) => c.type === 'control_request' && c.request.subtype === 'initialize');
+  if (name) child.say(withRequestId(billingReply(`initialize-${name}`), asked.request_id));
+  if (init) child.say(init);
+  if (event) child.say(event);
   child.say(result());
   await tick();
-  const [req] = usageRequests(child);
-  // `rate_limits_available: false` and no subscription: an API key or a Console login.
-  child.say(withRequestId(rlFixture[5], req.request_id));
-  assert.equal(api, 1);
-  assert.deepEqual(got, [], 'no figures');
+  child.say(withRequestId(billingReply(usage), usageRequests(child)[0].request_id));
+  return { billing, limits };
+}
 
-  // A subscription login that has no figures to give (`subscription_type` set) is not API-billed, nor is a refusal.
-  for (const reply of [rlFixture[7], rlFixture[6]]) {
-    const other = makeChat({ onLimits: (l) => got.push(l), onApiBilling: () => api++ });
-    other.chat.send('hi');
-    await tick();
-    other.spawns[0].child.say(result());
-    await tick();
-    other.spawns[0].child.say(withRequestId(reply, usageRequests(other.spawns[0].child)[0].request_id));
-  }
-  assert.equal(api, 1);
-  assert.deepEqual(got, []);
+test("usage limits: get_usage with initialize's account tells an API key from a setup-token subscription (SA-160)", async () => {
+  // `rate_limits_available: false`, no subscription, and an API key in use.
+  assert.deepEqual((await billingTurn({ name: 'api-key', usage: 'usage-no-plan' })).billing, [{ billing: 'api', kind: 'API key' }]);
+  assert.deepEqual((await billingTurn({ name: 'console', usage: 'usage-no-plan' })).billing, [{ billing: 'api', kind: 'Console login' }]);
+  assert.deepEqual((await billingTurn({ name: 'bedrock', usage: 'usage-no-plan' })).billing, [{ billing: 'api', kind: 'Amazon Bedrock' }]);
+  // The same reply for a setup-token subscription says nothing, even after a turn whose rate_limit_event had figures.
+  const token = await billingTurn({ name: 'setup-token', init: billingInits[1], event: rlFixture[0], usage: 'usage-no-plan' });
+  assert.deepEqual(token.billing, []);
+  assert.equal(token.limits.length, 1, "the event's figures still reach onLimits");
+  // A CLI whose initialize has no account: the key source a turn's init names decides it.
+  assert.deepEqual((await billingTurn({ name: 'no-account', init: billingInits[0], usage: 'usage-no-plan' })).billing, [{ billing: 'api', kind: 'API key' }]);
+  assert.deepEqual((await billingTurn({ name: 'no-account', init: billingInits[1], usage: 'usage-no-plan' })).billing, []);
+});
+
+test('usage limits: a plan says plan, and an Enterprise seat billed by usage brings its spend figure (SA-160)', async () => {
+  const pro = await billingTurn({ name: 'pro', usage: 'usage-pro' });
+  assert.deepEqual(pro.billing, [{ billing: 'plan', kind: 'Claude Pro' }]);
+  assert.equal(pro.limits.length, 1);
+  const ent = await billingTurn({ name: 'enterprise', usage: 'usage-enterprise-spend-limit' });
+  assert.deepEqual(ent.billing, [{ billing: 'usage', kind: 'Claude Enterprise, billed by usage', reported: { used: 125.5, currency: 'USD', limit: 500, pct: 25, note: 'Synthetic disclaimer about how spend is counted.' } }]);
+  assert.deepEqual(ent.limits, [], 'no windows');
+  assert.deepEqual((await billingTurn({ name: 'enterprise', usage: 'usage-enterprise-no-scope' })).billing, []);
 });
 
 test('usage limits: an ended chat does not ask as its last turn finishes', async () => {

@@ -1744,51 +1744,80 @@
     vscode.postMessage({ command: 'checkLimits' });
   });
 
-  /** "$1,234.50": US dollars with cents. */
-  const dollars = (v) => `$${Number(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  /** An amount of `currency`: "$1,234.50" for US dollars, "€12.00" for euros. */
+  const money = (v, currency) => {
+    try {
+      return Number(v).toLocaleString('en-US', { style: 'currency', currency });
+    } catch {
+      return `${Number(v).toFixed(2)} ${currency}`;
+    }
+  };
 
   /**
-   * The API spend line, in place of the plan windows: "API spend · This month [bar] 25% $12.50 of $50.00 resets Jan 1"
-   * with a limit, coloured as the windows are; "API spend · This month $12.50 · Set a monthly limit" without one. The
+   * The spend line, in place of the plan windows, for a login billed through the API or by usage: "API spend · API key
+   * · This month [bar] 25% $12.50 of $50.00 on this computer resets Jan 1" with a limit, coloured as the windows are;
+   * "API spend · API key · This month $12.50 on this computer · Set a monthly limit" without one. A plan seat billed by
+   * usage reads "Usage spend", and Claude Code's own figure, when it reports one, says "per Claude Code" instead. The
    * top bar shows "mo 25%", or "mo $12.50" with no limit.
    */
   function renderSpend(strip) {
     limitsBox.hidden = false;
     limitsBox.classList.remove('no-figures', 'stale');
     limitsBox.classList.add('spend');
-    limitsBox.setAttribute('aria-label', 'API spend this month');
-    const usd = Math.max(0, Number(spend.usd) || 0);
-    const limit = typeof spend.limitUsd === 'number' && spend.limitUsd > 0 ? spend.limitUsd : 0;
+    const title = spend.billing === 'usage' ? 'Usage spend' : 'API spend';
+    limitsBox.setAttribute('aria-label', `${title} this month`);
+    const fromClaude = spend.source === 'claude';
+    const currency = typeof spend.currency === 'string' && /^[A-Z]{3}$/.test(spend.currency) ? spend.currency : 'USD';
+    const amount = Math.max(0, Number(spend.amount) || 0);
+    const limit = typeof spend.limit === 'number' && spend.limit > 0 ? spend.limit : 0;
+    const kind = typeof spend.kind === 'string' ? spend.kind : '';
     const reset = typeof spend.resetsAt === 'number' ? resetText(spend.resetsAt) : '';
-    const where = 'Summed at Claude API list prices from the Claude Code sessions on this computer only: use on other computers, in other apps or in the Console is not counted.';
+    const note = fromClaude && typeof spend.note === 'string' && spend.note ? ` Claude Code adds: "${spend.note}"` : '';
+    const where = fromClaude
+      ? `Claude Code's own figure for this account, as its /usage shows it, so use on other computers counts too.${note}`
+      : 'Summed at Claude API list prices from the Claude Code sessions on this computer only: use on other computers, in other apps or in the Console is not counted.';
+    const source = `<span class="limit-source">${fromClaude ? 'per Claude Code' : 'on this computer'}</span>`;
+    const stripFrom = fromClaude ? "Claude Code's figure" : "from this computer's Claude Code sessions";
     let row;
     let stripText;
     let stripLevel = '';
     let stripTitle;
     if (limit) {
-      const pct = (usd / limit) * 100;
+      const pct = typeof spend.pct === 'number' && spend.pct >= 0 ? spend.pct : (amount / limit) * 100;
       const shown = Math.round(pct);
       const level = limitLevel(pct);
-      const tip = `This month: ${dollars(usd)} of the ${dollars(limit)} monthly limit (${shown}%)${typeof spend.resetsAt === 'number' ? `, starts again at $0 on ${new Date(spend.resetsAt).toLocaleDateString()}` : ''}. ${where} The limit is the claudeSessions.apiSpendLimitUsd setting.`;
+      const limitWhere = spend.limitFrom === 'claude' ? 'The limit is the one Claude Code reports for this account.' : 'The limit is the claudeSessions.apiSpendLimitUsd setting.';
+      const tip = `This month: ${money(amount, currency)} of the ${money(limit, currency)} monthly limit (${shown}%)${typeof spend.resetsAt === 'number' ? `, starts again at 0 on ${new Date(spend.resetsAt).toLocaleDateString()}` : ''}. ${where} ${limitWhere}`;
       row = `<span class="limit ${level}" data-window="month" title="${escText(tip)}">
         <span class="limit-label">This month</span>
         <span class="meter"><span data-fill="${Math.min(1, pct / 100).toFixed(4)}"></span></span>
         <span class="limit-pct">${shown}%</span>
-        <span class="limit-amount">${escText(dollars(usd))} of ${escText(dollars(limit))}</span>${reset ? `<span class="limit-reset">${escText(reset)}</span>` : ''}
+        <span class="limit-amount">${escText(money(amount, currency))} of ${escText(money(limit, currency))}</span>
+        ${source}${reset ? `<span class="limit-reset">${escText(reset)}</span>` : ''}
       </span>`;
       stripText = `mo ${shown}%`;
       stripLevel = level;
-      stripTitle = `API spend this month: ${dollars(usd)} of ${dollars(limit)} (${shown}%), from this computer's Claude Code sessions`;
+      stripTitle = `${title} this month: ${money(amount, currency)} of ${money(limit, currency)} (${shown}%), ${stripFrom}`;
     } else {
-      const tip = `This month: ${dollars(usd)}. ${where} Set a monthly limit to see it as a share of that.`;
+      // The setting's limit is in US dollars, so it is offered only for a figure in them.
+      const offer = currency === 'USD';
+      const tip = `This month: ${money(amount, currency)}. ${where}${offer ? ' Set a monthly limit to see it as a share of that.' : ''}`;
       row = `<span class="limit" data-window="month" title="${escText(tip)}">
         <span class="limit-label">This month</span>
-        <span class="limit-amount">${escText(dollars(usd))}</span>
-      </span><button class="limits-check" id="spend-limit-set" title="Open the claudeSessions.apiSpendLimitUsd setting">Set a monthly limit</button>`;
-      stripText = `mo ${dollars(usd)}`;
-      stripTitle = `API spend this month: ${dollars(usd)}, from this computer's Claude Code sessions`;
+        <span class="limit-amount">${escText(money(amount, currency))}</span>
+        ${source}
+      </span>${offer ? '<button class="limits-check" id="spend-limit-set" title="Open the claudeSessions.apiSpendLimitUsd setting">Set a monthly limit</button>' : ''}`;
+      stripText = `mo ${money(amount, currency)}`;
+      stripTitle = `${title} this month: ${money(amount, currency)}, ${stripFrom}`;
     }
-    limitsBox.innerHTML = `<span class="limits-title" title="This login is billed through the Claude API, which has no plan usage limits."><i class="codicon codicon-dashboard"></i>API spend</span>${row}`;
+    // Which kind of login was detected, so it is plain why the line shows spend and not plan windows.
+    const why =
+      spend.billing === 'usage'
+        ? `Claude Code reports this login as ${kind || 'a Claude plan billed by usage'}: no 5-hour or weekly limits apply, so the line shows this month's spend.`
+        : spend.billing === 'api'
+          ? `Claude Code reports this login as billed through the Claude API${kind ? ` (${kind})` : ''}, which has no plan usage limits.`
+          : 'No check has said yet how this login is billed. The line shows API spend because a monthly limit is set (claudeSessions.apiSpendLimitUsd).';
+    limitsBox.innerHTML = `<span class="limits-title" title="${escText(why)}"><i class="codicon codicon-dashboard"></i>${title}</span>${kind ? `<span class="limits-kind" title="${escText(why)}">${escText(kind)}</span>` : ''}${row}`;
     applyFills(limitsBox);
     if (strip) {
       strip.hidden = false;

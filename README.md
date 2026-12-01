@@ -30,7 +30,7 @@ Click a session to open its transcript: your prompts on the right, Claude's repl
 
 ![Usage stats above a transcript: context, prompt cache, cost and tokens, the cost breakdown expanded, and Plan usage with the 5-hour and weekly limits](docs/images/stats.png)
 
-The top of each transcript shows what Claude Code's status line shows while a session runs: how full the context is, whether the prompt cache is still warm, the cost at Claude API prices and the tokens used. **Plan usage** shows your 5-hour and weekly limits, or on API billing, this month's spend. If you'll come back to a session later, **Keep warm** stops its prompt cache from expiring meanwhile, so resuming stays cheap.
+The top of each transcript shows what Claude Code's status line shows while a session runs: how full the context is, whether the prompt cache is still warm, the cost at Claude API prices and the tokens used. **Plan usage** shows your 5-hour and weekly limits, or with API or usage billing, this month's spend. If you'll come back to a session later, **Keep warm** stops its prompt cache from expiring meanwhile, so resuming stays cheap.
 
 [More about usage, cost and Keep warm →](docs/guide/usage-and-cost.md)
 

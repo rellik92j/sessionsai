@@ -24,6 +24,16 @@ const fixture = fs
  * CLI's refusal, and a subscription login's with no figures to give.
  */
 const [REPLY, NO_LIMITS, REFUSED, NO_SCOPE] = fixture.filter((l) => l.type === 'control_response');
+/** The login fixture's control replies (initialize's account, get_usage), by request id. */
+const BILLING = Object.fromEntries(
+  fs
+    .readFileSync(path.join(__dirname, 'fixtures', 'claude-stream', 'login-billing.jsonl'), 'utf8')
+    .split('\n')
+    .filter(Boolean)
+    .map((l) => JSON.parse(l))
+    .filter((l) => l.type === 'control_response')
+    .map((l) => [l.response.request_id, l]),
+);
 
 function fakeSpawner({ exitOnEnd = true } = {}) {
   const spawns = [];
@@ -45,8 +55,12 @@ function fakeSpawner({ exitOnEnd = true } = {}) {
       child.killed = true;
       setImmediate(() => child.emit('exit', null, 'SIGTERM'));
     };
-    /** The request id the check wrote. */
-    child.requestId = () => JSON.parse(child.written[0]).request_id;
+    /** The id of the request the check wrote with this subtype. */
+    const idOf = (subtype) => child.written.map((l) => JSON.parse(l)).find((m) => m.request.subtype === subtype).request_id;
+    /** The get_usage request id the check wrote. */
+    child.requestId = () => idOf('get_usage');
+    /** Answers the check's `initialize` with one of the login fixture's replies (SA-160). */
+    child.account = (name) => child.say({ ...BILLING[`initialize-${name}`], response: { ...BILLING[`initialize-${name}`].response, request_id: idOf('initialize') } });
     /** Writes lines to stdout, split across chunks the way a pipe may. */
     child.say = (...lines) => {
       const text = lines.map((e) => (typeof e === 'string' ? e : JSON.stringify(e))).join('\n') + '\n';
@@ -64,7 +78,7 @@ function fakeSpawner({ exitOnEnd = true } = {}) {
 
 function makeChecker(overrides = {}, spawner = fakeSpawner()) {
   const logs = [];
-  const checker = new UsageChecker({ launch: () => ({ exe: '/bin/claude' }), tempRoot: ROOT, spawn: spawner.spawn, log: (l) => logs.push(l), ...overrides });
+  const checker = new UsageChecker({ launch: () => ({ exe: '/bin/claude' }), tempRoot: ROOT, spawn: spawner.spawn, log: (l) => logs.push(l), accountWaitMs: 30, ...overrides });
   return { checker, spawns: spawner.spawns, logs };
 }
 
@@ -86,7 +100,9 @@ test('a check starts claude with no session in a new folder of its own, asks get
   assert.ok(!args.some((a) => a.startsWith('--resume')), 'no session is resumed');
   for (const flag of ['--no-session-persistence', '--strict-mcp-config']) assert.ok(args.includes(flag), flag);
   assert.equal(args[args.indexOf('--setting-sources') + 1], 'project');
-  assert.deepEqual(JSON.parse(child.written[0]), { type: 'control_request', request_id: child.requestId(), request: { subtype: 'get_usage', skip_behaviors: true } });
+  // `initialize` first, for the account (SA-160), then get_usage, both at once.
+  assert.equal(JSON.parse(child.written[0]).request.subtype, 'initialize');
+  assert.deepEqual(JSON.parse(child.written[1]), { type: 'control_request', request_id: child.requestId(), request: { subtype: 'get_usage', skip_behaviors: true } });
   // Other lines, one not JSON and a reply to some other request come first: all skipped.
   child.say('not json', { type: 'system', subtype: 'unknown_thing' }, { ...REPLY, response: { ...REPLY.response, request_id: 'someone-else' } });
   await tick();
@@ -167,18 +183,56 @@ test('a check fails with the reason: no CLI, refused, no limits, early exit, and
   assert.equal(c.checker.busy, false);
 });
 
-test('an API-billed login is an answer, not a failure: no plan limits apply (SA-160)', async () => {
+test('an API-key login is an answer, not a failure: initialize says a key is in use (SA-160)', async () => {
+  const { checker, spawns, logs } = makeChecker();
+  let done = checker.check();
+  spawns[0].child.account('api-key');
+  spawns[0].child.answer(NO_LIMITS);
+  assert.deepEqual(await done, { ok: true, billing: { billing: 'api', kind: 'API key' } });
+  assert.equal(spawns[0].child.ended, true, 'stdin closed, as after any answer');
+  assert.ok(logs.includes('Usage check: API billing (API key), no plan limits apply'), logs.join('\n'));
+
+  // The account may come after get_usage's reply: the check waits for it.
+  done = checker.check();
+  spawns[1].child.answer(NO_LIMITS);
+  await tick();
+  assert.equal(checker.busy, true, 'waiting for the account');
+  spawns[1].child.account('console');
+  assert.deepEqual(await done, { ok: true, billing: { billing: 'api', kind: 'Console login' } });
+
+  // A plan's figures need no account.
+  const plan = checker.check();
+  spawns[2].child.answer(REPLY);
+  const r = await plan;
+  assert.deepEqual(r.ok && r.billing, { billing: 'plan', kind: 'Claude Plan-test' });
+  assert.equal(r.limits.windows.length, 2);
+});
+
+test('a setup-token subscription, which gets the same get_usage reply as an API key, has no plan limits to show (SA-160)', async () => {
+  const { checker, spawns } = makeChecker();
+  let done = checker.check();
+  spawns[0].child.account('setup-token');
+  spawns[0].child.answer(NO_LIMITS);
+  assert.deepEqual(await done, { ok: false, error: 'This login has no plan usage limits to show.' });
+  // An older CLI that never answers initialize, or refuses it: the same, once the short wait is over.
+  done = checker.check();
+  spawns[1].child.answer(NO_LIMITS);
+  assert.deepEqual(await done, { ok: false, error: 'This login has no plan usage limits to show.' });
+  done = checker.check();
+  const initId = JSON.parse(spawns[2].child.written[0]).request_id;
+  spawns[2].child.say({ type: 'control_response', response: { subtype: 'error', request_id: initId, error: 'Unsupported request: initialize' } });
+  spawns[2].child.answer(NO_LIMITS);
+  assert.deepEqual(await done, { ok: false, error: 'This login has no plan usage limits to show.' });
+});
+
+test("a seat billed by usage is an answer, with Claude Code's spend figure (SA-160)", async () => {
   const { checker, spawns, logs } = makeChecker();
   const done = checker.check();
-  spawns[0].child.answer(NO_LIMITS);
-  assert.deepEqual(await done, { ok: true, billing: 'api' });
-  assert.equal(spawns[0].child.ended, true, 'stdin closed, as after any answer');
-  assert.ok(logs.includes('Usage check: API billing, no plan limits apply'), logs.join('\n'));
-  // A plan's figures say plan.
-  const plan = checker.check();
-  spawns[1].child.answer(REPLY);
-  const r = await plan;
-  assert.equal(r.ok && r.billing, 'plan');
+  spawns[0].child.account('enterprise');
+  spawns[0].child.answer(BILLING['usage-enterprise-spend-limit']);
+  const r = await done;
+  assert.deepEqual(r, { ok: true, billing: { billing: 'usage', kind: 'Claude Enterprise, billed by usage', reported: { used: 125.5, currency: 'USD', limit: 500, pct: 25, note: 'Synthetic disclaimer about how spend is counted.' } } });
+  assert.ok(logs.includes('Usage check: Claude Enterprise, billed by usage, no plan limits apply'), logs.join('\n'));
 });
 
 test('a process that does not exit after answering is killed; dispose() kills a running check', async () => {

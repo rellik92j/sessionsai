@@ -1,0 +1,301 @@
+/**
+ * How the Claude Code login is billed, as far as the transcript's Plan usage line needs to know (SA-160): a plan with
+ * 5-hour and weekly windows, a login billed through the Claude API, or a Claude plan seat billed by usage. Read from
+ * the `get_usage` control reply and the `initialize` reply's `account` (or a turn's `init`), formats Claude Code owns
+ * (docs/dev/claude-stream-json.md section 11, "How the login is billed"): anything unknown is skipped, and a login that
+ * fits no rule is left undecided, which keeps the plan line.
+ */
+
+import { limitsFromUsageReply } from './usageLimits';
+
+/**
+ * `plan`: a Claude subscription with usage windows. `api`: billed per token through the Claude API (an API key, a
+ * Console login, a key from apiKeyHelper, or a cloud provider such as Bedrock or Vertex), which has no windows at all.
+ * `usage`: a Claude plan seat (Team, Enterprise) whose organisation is billed by usage, with no windows either.
+ */
+export type Billing = 'plan' | 'api' | 'usage';
+
+/**
+ * Claude Code's own figure for what the login has spent this billing period, from `get_usage`'s
+ * `rate_limits.extra_usage` (what /usage shows as "Usage credits"), in major units of `currency` (dollars, not cents).
+ */
+export interface ReportedSpend {
+  used: number;
+  /** The monthly limit Claude Code reports; absent when it reports none. */
+  limit?: number;
+  /** Claude Code's own % of the limit, 0–100 (it may pass 100); absent when it gives none. */
+  pct?: number;
+  /** ISO 4217 code, upper case. */
+  currency: string;
+  /** Claude Code's own words about the figure (`spend.disclaimer`), for the tooltip. */
+  note?: string;
+}
+
+export interface BillingInfo {
+  billing: Billing;
+  /** What kind of login was detected, for the line: "API key", "Console login", "Claude Enterprise, billed by usage". */
+  kind?: string;
+  /** Claude Code's own spend figure, when it reports one (`usage` only). */
+  reported?: ReportedSpend;
+}
+
+/** What `initialize`'s `account` (or a turn's `init`) says about the login. Every field is optional. */
+export interface LoginAccount {
+  /** The plan's display name for a claude.ai login: "Claude Pro", "Claude Enterprise". */
+  subscriptionType?: string;
+  /** Where the bearer token comes from when it is not a claude.ai login: `CLAUDE_CODE_OAUTH_TOKEN` (setup-token), `none`. */
+  tokenSource?: string;
+  /** Where the API key in use comes from: `ANTHROPIC_API_KEY`, `/login managed key` (a Console login), `apiKeyHelper`. */
+  apiKeySource?: string;
+  /** `firstParty`, or a cloud provider (`bedrock`, `vertex`, `foundry`, …). */
+  apiProvider?: string;
+}
+
+function obj(v: unknown): Record<string, unknown> | undefined {
+  return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined;
+}
+
+const finite = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
+
+/** A short string field, or undefined: empty, too long or another type is skipped. */
+function text(v: unknown, max = 80): string | undefined {
+  return typeof v === 'string' && v.trim() && v.length <= max ? v.trim() : undefined;
+}
+
+/** The login as `initialize`'s reply describes it (`response.account`); undefined when it has none. */
+export function accountFromInitialize(response: unknown): LoginAccount | undefined {
+  const a = obj(obj(response)?.account);
+  if (!a) {
+    return undefined;
+  }
+  const out: LoginAccount = {};
+  for (const k of ['subscriptionType', 'tokenSource', 'apiKeySource', 'apiProvider'] as const) {
+    const v = text(a[k]);
+    if (v) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+/** A turn's `init` names the API key source too (`none` with no key); the login as far as that goes. */
+export function accountFromInitKeySource(apiKeySource: string | undefined): LoginAccount | undefined {
+  const v = text(apiKeySource);
+  return v ? { apiKeySource: v } : undefined;
+}
+
+/** How many minor units make one of `currency` (100 for USD and EUR, 1 for JPY); 100 when it is unknown. */
+function minorPerMajor(currency: string): number {
+  try {
+    const digits = new Intl.NumberFormat('en-US', { style: 'currency', currency }).resolvedOptions().maximumFractionDigits ?? 2;
+    return 10 ** digits;
+  } catch {
+    return 100;
+  }
+}
+
+/** A currency code as sent, upper case; undefined when it is not three letters. */
+function currencyCode(v: unknown): string | undefined {
+  return typeof v === 'string' && /^[A-Za-z]{3}$/.test(v) ? v.toUpperCase() : undefined;
+}
+
+/** A small whole number of decimal places (an `exponent`, `decimal_places`), or undefined. */
+function places(v: unknown): number | undefined {
+  const n = finite(v);
+  return n !== undefined && Number.isInteger(n) && n >= 0 && n <= 6 ? n : undefined;
+}
+
+/** `{amount_minor, currency, exponent}` (the `spend` block's amounts) in major units, or undefined. */
+function amount(v: unknown): { value: number; currency: string } | undefined {
+  const o = obj(v);
+  const minor = finite(o?.amount_minor);
+  const currency = currencyCode(o?.currency);
+  if (!o || minor === undefined || minor < 0 || !currency) {
+    return undefined;
+  }
+  const exp = places(o.exponent);
+  return { value: minor / (exp !== undefined ? 10 ** exp : minorPerMajor(currency)), currency };
+}
+
+/**
+ * Claude Code's spend figure from a `get_usage` reply, only while extra usage is on (`spend.enabled`,
+ * `extra_usage.is_enabled`) or its limit has been reached (`extra_usage.spend_limit_reached`): both blocks come with
+ * numbers even when it is off, as on a Pro plan without extra usage. Read from `rate_limits.spend` (`used` and `limit`
+ * as `{amount_minor, currency, exponent}`, `percent`, `disclaimer`), or else from `rate_limits.extra_usage` (`used_credits`
+ * and `monthly_limit` in minor units of `currency`, with `decimal_places`). Undefined when there is neither.
+ */
+export function spendFromUsageReply(response: unknown): ReportedSpend | undefined {
+  const rl = obj(obj(response)?.rate_limits);
+  const e = obj(rl?.extra_usage);
+  const reached = e?.spend_limit_reached === true;
+  const s = obj(rl?.spend);
+  const used = s && (s.enabled === true || reached) ? amount(s.used) : undefined;
+  if (s && used) {
+    const out: ReportedSpend = { used: used.value, currency: used.currency };
+    const limit = amount(s.limit);
+    if (limit && limit.currency === used.currency && limit.value > 0) {
+      out.limit = limit.value;
+      const pct = finite(s.percent);
+      if (pct !== undefined && pct >= 0) {
+        out.pct = pct;
+      }
+    }
+    const note = text(s.disclaimer, 400);
+    if (note) {
+      out.note = note;
+    }
+    return out;
+  }
+  const usedMinor = finite(e?.used_credits);
+  if (!e || (e.is_enabled !== true && !reached) || usedMinor === undefined || usedMinor < 0) {
+    return undefined;
+  }
+  const code = currencyCode(e.currency) ?? 'USD';
+  const dp = places(e.decimal_places);
+  const per = dp !== undefined ? 10 ** dp : minorPerMajor(code);
+  const out: ReportedSpend = { used: usedMinor / per, currency: code };
+  const limitMinor = finite(e.monthly_limit);
+  if (limitMinor !== undefined && limitMinor > 0) {
+    out.limit = limitMinor / per;
+    const pct = finite(e.utilization);
+    if (pct !== undefined && pct >= 0) {
+      out.pct = pct;
+    }
+  }
+  return out;
+}
+
+/** The kind of API key, as the line names it. */
+function keyKind(source: string): string {
+  switch (source) {
+    case 'ANTHROPIC_API_KEY':
+      return 'API key';
+    case '/login managed key':
+      return 'Console login';
+    case 'apiKeyHelper':
+      return 'API key from apiKeyHelper';
+    default:
+      return `API key (${source})`;
+  }
+}
+
+/** A cloud provider's name, as the line names it. */
+function providerKind(provider: string): string {
+  switch (provider) {
+    case 'bedrock':
+      return 'Amazon Bedrock';
+    case 'vertex':
+      return 'Google Vertex AI';
+    case 'foundry':
+      return 'Microsoft Foundry';
+    default:
+      return `${provider} provider`;
+  }
+}
+
+/** The plan's name: the account's display name ("Claude Enterprise"), or one made from `subscription_type`. */
+function planName(sub: string, account: LoginAccount | undefined): string {
+  if (account?.subscriptionType && /^Claude\b/.test(account.subscriptionType)) {
+    return account.subscriptionType;
+  }
+  return `Claude ${sub[0].toUpperCase()}${sub.slice(1)}`;
+}
+
+/** Plans whose every login has 5-hour and weekly windows: one with none is not taken for usage billing. */
+const WINDOWED_PLANS = new Set(['pro', 'max']);
+
+/**
+ * How the login is billed, from a successful `get_usage` reply and what `initialize` (or `init`) said about the
+ * account. Undefined when that does not decide it, which keeps today's plan line:
+ *
+ * - plan figures in the reply: `plan`;
+ * - a cloud provider (`apiProvider` not `firstParty`): `api`;
+ * - a plan named in the reply (`subscription_type`), whose usage page answered (`rate_limits` an object) with no
+ *   windows: `usage`, with Claude Code's spend figure when `extra_usage` has one. Never for Pro or Max, which always
+ *   have windows: one with none keeps the plan line;
+ * - no plan named and `rate_limits_available: false`, with an API key in use (`apiKeySource` set and not `none`):
+ *   `api`. A token from `claude setup-token` (CLAUDE_CODE_OAUTH_TOKEN) gives the very same reply, but no API key: it is
+ *   a subscription, so it is left undecided.
+ */
+export function billingFrom(response: unknown, account?: LoginAccount): BillingInfo | undefined {
+  const r = obj(response);
+  if (!r) {
+    return undefined;
+  }
+  const sub = text(r.subscription_type)?.toLowerCase();
+  if (limitsFromUsageReply(r)) {
+    return { billing: 'plan', ...(sub ? { kind: planName(sub, account) } : {}) };
+  }
+  const provider = account?.apiProvider;
+  if (provider && provider !== 'firstParty') {
+    return { billing: 'api', kind: providerKind(provider) };
+  }
+  if (sub) {
+    if (r.rate_limits_available === false || !obj(r.rate_limits)) {
+      // No figures to give (a token without the profile scope), or the usage page did not answer: says nothing.
+      return undefined;
+    }
+    if (WINDOWED_PLANS.has(sub)) {
+      return undefined;
+    }
+    const reported = spendFromUsageReply(r);
+    return { billing: 'usage', kind: `${planName(sub, account)}, billed by usage`, ...(reported ? { reported } : {}) };
+  }
+  const key = account?.apiKeySource;
+  if (r.rate_limits_available === false && key && key !== 'none') {
+    return { billing: 'api', kind: keyKind(key) };
+  }
+  return undefined;
+}
+
+/** The billing as stored (globalState): what was learned, and when, so the newer of two windows' wins. */
+export interface StoredBilling extends BillingInfo {
+  at: number;
+}
+
+function normalizeSpend(v: unknown): ReportedSpend | undefined {
+  const o = obj(v);
+  const used = finite(o?.used);
+  if (!o || used === undefined || used < 0 || typeof o.currency !== 'string' || !/^[A-Z]{3}$/.test(o.currency)) {
+    return undefined;
+  }
+  const out: ReportedSpend = { used, currency: o.currency };
+  const limit = finite(o.limit);
+  if (limit !== undefined && limit > 0) {
+    out.limit = limit;
+    const pct = finite(o.pct);
+    if (pct !== undefined && pct >= 0) {
+      out.pct = pct;
+    }
+  }
+  const note = text(o.note, 400);
+  if (note) {
+    out.note = note;
+  }
+  return out;
+}
+
+/** Stored billing read back, field by field; undefined when it is not usable. */
+export function normalizeBilling(v: unknown): StoredBilling | undefined {
+  const o = obj(v);
+  const at = finite(o?.at);
+  if (!o || at === undefined || (o.billing !== 'plan' && o.billing !== 'api' && o.billing !== 'usage')) {
+    return undefined;
+  }
+  const out: StoredBilling = { billing: o.billing, at };
+  const kind = text(o.kind);
+  if (kind) {
+    out.kind = kind;
+  }
+  const reported = o.billing === 'usage' ? normalizeSpend(o.reported) : undefined;
+  if (reported) {
+    out.reported = reported;
+  }
+  return out;
+}
+
+/** The same billing, kind and figure, whenever each was learned. */
+export function sameBilling(a: BillingInfo | undefined, b: BillingInfo | undefined): boolean {
+  const key = (x: BillingInfo | undefined) => (x ? JSON.stringify([x.billing, x.kind ?? null, x.reported ?? null]) : '');
+  return key(a) === key(b);
+}

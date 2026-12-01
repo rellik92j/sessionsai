@@ -63,7 +63,8 @@ import { diffBlocks, logSignature } from './transcriptUpdate';
 import { canResumeIn, ContinueTarget, isClaude, NO_FOLDER, sessionKey, SessionSource, SourceInfo, SOURCES, sourceOf } from './sources';
 import { UsageSummary } from './usage';
 import { autoCheckDue, shortReason, USAGE_AUTO_LOOK_MS, UsageChecker } from './usageCheck';
-import { Billing, LimitsView, limitsView, mergeLimits, normalizeBilling, normalizeLimits, StoredBilling, UsageLimits } from './usageLimits';
+import { Billing, BillingInfo, normalizeBilling, sameBilling, StoredBilling } from './loginBilling';
+import { LimitsView, limitsView, mergeLimits, normalizeLimits, UsageLimits } from './usageLimits';
 import { spendLimit, SpendView, spendView } from './apiSpend';
 
 type ToolPart = Extract<TranscriptPart, { kind: 'tool_use' }>;
@@ -911,8 +912,11 @@ export class TranscriptPanels {
       // Not stored: the open tabs still show them.
     }
     this.postLimits({ type: 'limits', limits: limitsView(merged) });
-    // Plan figures mean a subscription login, even one that was API-billed before.
-    this.gotBilling('plan');
+    // Plan figures from any source mean a subscription login when it was API-billed before: an API key gets no
+    // rate_limit_event. A seat billed by usage is left to get_usage, which says so with every check (gotBilling).
+    if (this.currentBilling() === 'api') {
+      this.gotBilling({ billing: 'plan' });
+    }
   }
 
   /** The login's billing last learned, and when: this window's, or the stored one when another window learned it later. */
@@ -931,33 +935,36 @@ export class TranscriptPanels {
     return this.currentBillingRecord()?.billing;
   }
 
-  /** A check, a chat or figures read told the billing: kept, stored when it changed, and the spend line follows. */
-  private gotBilling(billing: Billing): void {
-    if (this.currentBilling() === billing) {
-      return;
-    }
-    this.billing = { billing, at: Date.now() };
+  /**
+   * A check, a chat's get_usage or figures read told how the login is billed: kept and stored with the time it was
+   * learned (which a check by itself counts from), and the spend line follows when it changed.
+   */
+  private gotBilling(info: BillingInfo): void {
+    const changed = !sameBilling(this.currentBillingRecord(), info);
+    this.billing = { ...info, at: Date.now() };
     try {
       this.hooks.billing?.save(this.billing);
     } catch {
       // Not stored: this window still knows.
     }
-    this.refreshSpend();
+    if (changed) {
+      this.refreshSpend();
+    }
   }
 
   /**
-   * Whether the Plan usage line shows API spend instead of plan windows: the login is known to be API-billed, or
-   * nothing is known yet (no billing learned, no figures read) and a monthly spend limit is set, which only an
-   * API-billed user has a reason to set.
+   * Whether the Plan usage line shows spend instead of plan windows: the login is known to be billed through the API
+   * or by usage, which has no windows; or nothing is known yet (no billing learned, no figures read) and a monthly
+   * spend limit is set, which only such a user has a reason to set.
    */
   private showsSpend(): boolean {
     const billing = this.currentBilling();
-    return billing ? billing === 'api' : !this.currentLimits() && spendLimit(spendLimitSetting()) !== undefined;
+    return billing ? billing !== 'plan' : !this.currentLimits() && spendLimit(spendLimitSetting()) !== undefined;
   }
 
-  /** This month's API spend for the page, or undefined when the line shows plan windows. */
+  /** This month's spend for the page, or undefined when the line shows plan windows. */
   private currentSpend(): SpendView | undefined {
-    return this.showsSpend() ? spendView(this.model.allSessions, spendLimitSetting()) : undefined;
+    return this.showsSpend() ? spendView(this.model.allSessions, spendLimitSetting(), this.currentBillingRecord()) : undefined;
   }
 
   /**
@@ -1041,11 +1048,12 @@ export class TranscriptPanels {
     this.usageTriedAt = Date.now();
     this.postLimits({ type: 'limitsCheck', checking: true });
     const r = await check;
-    if (r.ok && r.billing === 'plan') {
+    if (r.ok && r.limits) {
       this.gotLimits(r.limits);
-    } else if (r.ok) {
-      // API-billed: the line shows this month's spend instead of plan windows.
-      this.gotBilling('api');
+    }
+    if (r.ok) {
+      // A plan; or billed through the API or by usage, and the line shows this month's spend instead of plan windows.
+      this.gotBilling(r.billing);
     }
     // A long reason (a stderr line, a path) is cut to fit the line; the output channel has the whole of it. A check
     // that started by itself fails quietly: the reason is only in the output channel.
@@ -1062,10 +1070,11 @@ export class TranscriptPanels {
       return;
     }
     const now = Date.now();
-    // An API-billed login has no figures to bring up to date, but is checked as often, from when it was learned, so a
-    // switch to a subscription login brings the plan windows back.
+    // A login billed through the API or by usage has no figures to bring up to date, but is checked as often, from when
+    // it was learned: that brings Claude Code's spend figure up to date, and a switch to a subscription brings the plan
+    // windows back.
     const billing = this.currentBillingRecord();
-    const readAt = billing?.billing === 'api' ? billing.at : this.currentLimits()?.at;
+    const readAt = billing && billing.billing !== 'plan' ? billing.at : this.currentLimits()?.at;
     if (!autoCheckDue(now, readAt, this.usageTriedAt)) {
       return;
     }
@@ -1803,7 +1812,7 @@ export class TranscriptPanels {
               launch: () => chatLaunch(tab.session, !!tab.draft),
               spawn: spawnChat,
               onLimits: (limits) => this.gotLimits(limits),
-              onApiBilling: () => this.gotBilling('api'),
+              onBilling: (billing) => this.gotBilling(billing),
               onCommands: (commands) => this.gotCommands(tab, commands),
             });
     }

@@ -83,6 +83,10 @@ const usageLine = async (ctx) =>
     const icon = box?.querySelector('.limits-title .codicon');
     return {
       title: box?.querySelector('.limits-title')?.textContent.trim() || '',
+      /** The kind of login detected, and the title's tooltip saying why the line shows spend (SA-160). */
+      kind: box?.querySelector('.limits-kind')?.textContent.trim() || '',
+      why: box?.querySelector('.limits-title')?.title || '',
+      source: month?.querySelector('.limit-source')?.textContent.trim() || '',
       /** The line's parts, as their text. */
       parts: box ? [...box.children].map((el) => el.textContent.trim().replace(/\s+/g, ' ')) : [],
       amount: month?.querySelector('.limit-amount')?.textContent || '',
@@ -1471,7 +1475,10 @@ const SCENARIOS = [
         assert(events(ctx.s).some((e) => e.i >= from && e.event === 'usage-check-asked' && e.billing === 'api'), 'the check was not answered as an API-billed login');
         s = await usageLine(ctx);
         assert(/^\$\d[\d,]*\.\d\d$/.test(s.amount), `the amount reads "${s.amount}"`);
-        assert(JSON.stringify(s.parts) === JSON.stringify(['API spend', `This month ${s.amount}`, 'Set a monthly limit']), `the line is ${JSON.stringify(s.parts)}`);
+        assert(JSON.stringify(s.parts) === JSON.stringify(['API spend', 'API key', `This month ${s.amount} on this computer`, 'Set a monthly limit']), `the line is ${JSON.stringify(s.parts)}`);
+        // The kind of login detected (initialize's account: an API key in use), and why that means spend.
+        assert(s.kind === 'API key' && s.source === 'on this computer' && /billed through the Claude API \(API key\)/.test(s.why), `the kind of login: ${JSON.stringify(s)}`);
+        assert(events(ctx.s).some((e) => e.i >= from && e.event === 'usage-check-initialize'), 'the check did not send initialize');
         assert(!s.pct && s.bar === undefined && !s.checkNow, `no bar, no % and no Check now without a limit: ${JSON.stringify(s)}`);
         assert(/sessions on this computer only/.test(s.tip), `the tooltip reads "${s.tip}"`);
         assert(!s.empty && s.iconSize === '13px' && s.height < 40, `the spend line is not one compact row: ${JSON.stringify(s)}`);
@@ -1512,6 +1519,7 @@ const SCENARIOS = [
         await send(await transcript(ctx), 'Say something.');
         await waitEvent(ctx.s, ctx.id, 'usage-asked', (e) => e.billing === 'api', 30_000);
         await waitFor('the line to show the API spend', async () => (await usageLine(ctx)).title === 'API spend', 10_000);
+        assert((await usageLine(ctx)).kind === 'API key', 'the chat did not tell the API key from its initialize account');
         // A limit set in settings.json: the spend is drawn against it, with a bar, a % and when it starts again.
         await setSetting(ctx, 'claudeSessions.apiSpendLimitUsd', 1000);
         await waitFor('the line to measure the spend against $1,000.00', async () => / of \$1,000\.00$/.test((await usageLine(ctx)).amount), 10_000);
@@ -1520,12 +1528,17 @@ const SCENARIOS = [
         assert(/^mo \d+%$/.test(s.strip?.text ?? ''), `the top bar item: ${JSON.stringify(s.strip)}`);
         // Coloured as the plan windows are, by the rounded %: green under 50, yellow under 80, red from 80, here and in
         // the top bar. Posted to the page as the extension posts it, again on each poll in case a log read re-sends it.
-        const post = async (usd) => {
+        const post = async (usd, extra = {}) => {
           const page = await transcript(ctx);
-          await page.evaluate((usd) => {
-            const d = new Date();
-            window.postMessage({ type: 'apiSpend', spend: { usd, sessions: 1, limitUsd: 50, from: new Date(d.getFullYear(), d.getMonth(), 1).getTime(), resetsAt: new Date(d.getFullYear(), d.getMonth() + 1, 1).getTime() } }, '*');
-          }, usd);
+          await page.evaluate(
+            ([usd, extra]) => {
+              const d = new Date();
+              const month = { from: new Date(d.getFullYear(), d.getMonth(), 1).getTime(), resetsAt: new Date(d.getFullYear(), d.getMonth() + 1, 1).getTime() };
+              const spend = { source: 'local', amount: usd, currency: 'USD', limit: 50, limitFrom: 'setting', sessions: 1, ...month, billing: 'api', kind: 'API key', ...extra };
+              window.postMessage({ type: 'apiSpend', spend }, '*');
+            },
+            [usd, extra],
+          );
           return usageLine(ctx);
         };
         for (const [usd, pct, amount, level, bar] of [
@@ -1536,8 +1549,22 @@ const SCENARIOS = [
         ]) {
           await waitFor(`$${usd} to show as ${pct}`, async () => (await post(usd)).pct === pct, 5_000);
           s = await usageLine(ctx);
-          assert(s.amount === amount && s.level === level && Math.abs(parseFloat(s.bar) - bar) < 0.01, `at $${usd}: ${JSON.stringify(s)}`);          assert(s.strip?.text === `mo ${pct}` && new RegExp(`\\b${level}\\b`).test(s.strip.level), `the top bar item at $${usd}: ${JSON.stringify(s.strip)}`);
+          assert(s.amount === amount && s.level === level && Math.abs(parseFloat(s.bar) - bar) < 0.01, `at $${usd}: ${JSON.stringify(s)}`);
+          assert(s.strip?.text === `mo ${pct}` && new RegExp(`\\b${level}\\b`).test(s.strip.level), `the top bar item at $${usd}: ${JSON.stringify(s.strip)}`);
         }
+        // An Enterprise seat billed by usage whose spend Claude Code reports: "Usage spend", its kind, Claude Code's own
+        // figure, limit and % (25.1% shows as 25%), labelled as Claude Code's, not this computer's.
+        const enterprise = { source: 'claude', currency: 'USD', limit: 500, limitFrom: 'claude', pct: 25.1, sessions: undefined, billing: 'usage', kind: 'Claude Enterprise, billed by usage', note: 'A synthetic note.' };
+        await waitFor("Claude Code's figure to show", async () => (await post(125.5, enterprise)).title === 'Usage spend', 5_000);
+        s = await usageLine(ctx);
+        assert(
+          s.kind === 'Claude Enterprise, billed by usage' && s.amount === '$125.50 of $500.00' && s.pct === '25%' && s.level === 'ok' && s.source === 'per Claude Code',
+          `Claude Code's figure: ${JSON.stringify(s)}`,
+        );
+        assert(
+          /Claude Code's own figure/.test(s.tip) && /"A synthetic note\."/.test(s.tip) && /limit is the one Claude Code reports/.test(s.tip) && /no 5-hour or weekly limits/.test(s.why),
+          `the tooltips: ${JSON.stringify(s)}`,
+        );
       } finally {
         rmSync(apiBillingFile(ctx), { force: true });
         await setSetting(ctx, 'claudeSessions.apiSpendLimitUsd', undefined);

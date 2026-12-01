@@ -43,6 +43,34 @@ test('the limit setting: a positive number, anything else is none', () => {
   assert.equal(spendLimit(0.5), 0.5);
   for (const none of [0, -5, undefined, null, '50', NaN, Infinity]) assert.equal(spendLimit(none), undefined, String(none));
   const sessions = [session('a', { '2026-11-02': { 'opus-5-5': 12.5 } })];
-  assert.deepEqual(spendView(sessions, 50, NOW), { usd: 12.5, sessions: 1, from: new Date(2026, 10, 1).getTime(), resetsAt: new Date(2026, 11, 1).getTime(), limitUsd: 50 });
-  assert.equal('limitUsd' in spendView(sessions, 0, NOW), false, 'no limit set');
+  const month = { from: new Date(2026, 10, 1).getTime(), resetsAt: new Date(2026, 11, 1).getTime() };
+  // Nothing learned yet (a limit set before any check): the local sum, with no kind.
+  assert.deepEqual(spendView(sessions, 50, undefined, NOW), { source: 'local', amount: 12.5, currency: 'USD', limit: 50, limitFrom: 'setting', sessions: 1, ...month });
+  assert.equal('limit' in spendView(sessions, 0, undefined, NOW), false, 'no limit set');
+  // An API key: the local sum, named.
+  assert.deepEqual(spendView(sessions, 0, { billing: 'api', kind: 'API key', at: NOW }, NOW), { source: 'local', amount: 12.5, currency: 'USD', sessions: 1, ...month, billing: 'api', kind: 'API key' });
+});
+
+test("a seat billed by usage: Claude Code's own figure and limit when it reports them, else the local sum (SA-160)", () => {
+  const sessions = [session('a', { '2026-11-02': { 'opus-5-5': 12.5 } })];
+  const month = { from: new Date(2026, 10, 1).getTime(), resetsAt: new Date(2026, 11, 1).getTime() };
+  const kind = 'Claude Enterprise, billed by usage';
+  const usage = (reported) => ({ billing: 'usage', kind, at: NOW, ...(reported ? { reported } : {}) });
+  // Its own limit wins over the setting's.
+  assert.deepEqual(spendView(sessions, 50, usage({ used: 125.5, currency: 'USD', limit: 500, pct: 25.1 }), NOW), {
+    source: 'claude',
+    amount: 125.5,
+    currency: 'USD',
+    limit: 500,
+    limitFrom: 'claude',
+    pct: 25.1,
+    ...month,
+    billing: 'usage',
+    kind,
+  });
+  // No limit reported: the setting's, for a figure in US dollars only.
+  assert.deepEqual(spendView(sessions, 50, usage({ used: 42, currency: 'USD' }), NOW), { source: 'claude', amount: 42, currency: 'USD', limit: 50, limitFrom: 'setting', ...month, billing: 'usage', kind });
+  assert.deepEqual(spendView(sessions, 50, usage({ used: 42, currency: 'EUR' }), NOW), { source: 'claude', amount: 42, currency: 'EUR', ...month, billing: 'usage', kind });
+  // No figure reported: this computer's sessions.
+  assert.deepEqual(spendView(sessions, 0, usage(), NOW), { source: 'local', amount: 12.5, currency: 'USD', sessions: 1, ...month, billing: 'usage', kind });
 });
