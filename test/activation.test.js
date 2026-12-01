@@ -134,7 +134,8 @@ function fakeVscode(state) {
       get textDocuments() {
         return state.textDocuments ?? [];
       },
-      // An untitled document's options ({ content, language }) are kept in state.opened, and stand for the document.
+      // What a document is opened from (an untitled one's { content, language }, or a URI) is kept in state.opened,
+      // and stands for the document.
       openTextDocument: async (options) => ((state.opened ??= []).push(options), options),
     },
     window: {
@@ -4664,12 +4665,19 @@ test("A session's commit opens in the multi-file changes editor, its message fro
     assert.deepEqual(await entries(opened[2].resources), { 'side.txt': [undefined, 'from the side\n'] });
     assert.equal(JSON.parse(opened[2].resources[0][2].query).rev, merge);
 
-    // The row's action shows the message and the stat, with no patch.
+    // The row's action shows the message and the stat, with no patch, in a read-only document the extension serves
+    // rather than an untitled one, so its tab closes without asking to save (SA-190).
     await panel.onMessage({ command: 'showCommitMessage', arg: second });
     await waitFor(() => state.opened?.length === 1, 'the commit message to open');
-    assert.match(state.opened[0].content, /Change, add, delete and rename/);
-    assert.match(state.opened[0].content, /4 files changed/);
-    assert.doesNotMatch(state.opened[0].content, /^@@/m);
+    const message = state.opened[0];
+    assert.equal(message.scheme, 'sessionsai-git');
+    assert.equal(message.path, `/commit ${second.slice(0, 7)}`);
+    const shown = await read(message);
+    assert.match(shown, /Change, add, delete and rename/);
+    assert.match(shown, /4 files changed/);
+    assert.doesNotMatch(shown, /^@@/m);
+    // Served once from what the click read; read again (the tab restored in a new window), it runs git itself.
+    assert.equal(await read(message), shown);
 
     // An unknown hash, and a folder with no repository, give git's own reason, as before; nothing opens.
     await panel.onMessage({ command: 'showCommit', arg: 'deadbeef' });

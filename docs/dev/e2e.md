@@ -130,7 +130,7 @@ area. The reset has its own 20 s limit, and a reset that runs over fails its sce
 scenario took over 20s".
 
 Two things could stop the key from closing everything, and the reset handles both. An editor with unsaved text (the
-untitled one a commit's "message and stat" opens) asks whether to save it, and the reset answers Don't Save. And once,
+untitled one a session's edits of a file open in) asks whether to save it, and the reset answers Don't Save. And once,
 in a full run, the key stopped reaching the workbench at all after `transcript-compare-markdown` left a markdown
 preview open, and every later scenario's reset timed out. So when the editor area is not empty 4 s after the key, the reset puts
 focus on an editor tab and presses it again. If that fails too, the error names what had focus, the tabs still open

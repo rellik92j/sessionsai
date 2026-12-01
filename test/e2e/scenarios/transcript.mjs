@@ -1267,6 +1267,14 @@ export default {
             const t = await shown();
             return t.includes(COMMIT_SUBJECT) && t.includes('4 files changed');
           }, 10_000);
+          // It is a read-only document, not an untitled one: no unsaved dot, and closing its tab asks nothing (SA-190).
+          const messageTab = ctx.page.locator('.tabs-container .tab', { hasText: `commit ${hash.slice(0, 7)}` });
+          await waitFor('the message tab to show', async () => (await messageTab.count()) === 1, 5_000);
+          assert(!/\bdirty\b/.test((await messageTab.getAttribute('class')) ?? ''), 'the message tab is marked unsaved');
+          await messageTab.hover();
+          await messageTab.locator('.tab-actions .action-label').first().click();
+          await waitFor('the message tab to close', async () => (await messageTab.count()) === 0, 5_000);
+          assert((await ctx.page.locator('.monaco-dialog-box').count()) === 0, 'a dialog opened as the message tab closed');
         };
         // The session ran in its repository, so the sidebar lists it in a project group of its own, which starts
         // closed. Open it to reach the card, and close it again at the end.

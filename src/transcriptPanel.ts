@@ -2934,14 +2934,33 @@ function git(args: string[], cwd: string): Promise<string | undefined> {
 }
 
 /**
+ * `git show --stat` output that showCommitMessage has just read, by its URI's query, so the provider serves it without
+ * running git a second time. Served once, then dropped: a later read (the tab restored in a new window) runs git.
+ */
+const shownCommits = new Map<string, string>();
+
+/** The arguments showCommitMessage passes git for a commit's message and stat. */
+const commitMessageArgs = (hash: string) => ['show', '--stat', '--format=fuller', hash];
+
+/**
  * Serves a file as it was at a commit, for the left side of "compare with before the session". A file that didn't
  * exist then reads as empty. The query holds the repository root, the commit and the path inside the repository.
+ * A query with `show` instead holds a commit's message and stat (showCommitMessage): read-only, so its tab closes
+ * without asking to save.
  */
 export function registerGitContentProvider(): vscode.Disposable {
   return vscode.workspace.registerTextDocumentContentProvider(GIT_SCHEME, {
     async provideTextDocumentContent(uri) {
+      const kept = shownCommits.get(uri.query);
+      if (kept !== undefined) {
+        shownCommits.delete(uri.query);
+        return kept;
+      }
       try {
-        const { root, rev, rel } = JSON.parse(uri.query) as { root: string; rev: string; rel: string };
+        const { root, rev, rel, show } = JSON.parse(uri.query) as { root: string; rev?: string; rel?: string; show?: string };
+        if (show) {
+          return (await git(commitMessageArgs(show), root)) ?? '';
+        }
         return rev ? ((await git(['show', `${rev}:${rel}`], root)) ?? '') : '';
       } catch {
         return '';
@@ -3109,13 +3128,17 @@ async function openCommitChanges(session: SessionInfo, hash: string): Promise<vo
 }
 
 /**
- * A commit's message and the files it changed with their line counts (`git show --stat`), as a read-only document.
- * No timeout: on a very large commit the stat can take a while, and it is shown as is rather than parsed.
+ * A commit's message and the files it changed with their line counts (`git show --stat`), as a read-only document
+ * titled "commit <short hash>", served by the GIT_SCHEME provider: an untitled document would ask to be saved when
+ * closed. No timeout: on a very large commit the stat can take a while, and it is shown as is rather than parsed.
  */
 async function showCommitMessage(session: SessionInfo, hash: string): Promise<void> {
-  const shown = await gitForCommit(session, hash, ['show', '--stat', '--format=fuller', hash]);
+  const shown = await gitForCommit(session, hash, commitMessageArgs(hash));
   if (shown) {
-    const doc = await vscode.workspace.openTextDocument({ content: shown.out, language: 'plaintext' });
+    const query = JSON.stringify({ root: shown.cwd, show: hash });
+    shownCommits.set(query, shown.out);
+    const uri = vscode.Uri.from({ scheme: GIT_SCHEME, path: `/commit ${hash.slice(0, 7)}`, query });
+    const doc = await vscode.workspace.openTextDocument(uri);
     await vscode.window.showTextDocument(doc, { preview: true });
   }
 }

@@ -357,7 +357,7 @@ export async function resetWorkbench(page) {
   const groups = page.locator('.part.editor .editor-group-container');
   if ((await editors.count()) === 0 && (await groups.count()) <= 1) return;
   const closed = async () => {
-    // An editor with unsaved text (an untitled one, like a commit's message and stat) asks whether to save it before
+    // An editor with unsaved text (an untitled one, like the session's edits of a file) asks whether to save it before
     // it closes, and the dialog holds the close until it is answered. Nothing a scenario leaves open is meant to be kept.
     const dontSave = page.locator('.monaco-dialog-box .monaco-button', { hasText: /^Don.t Save$/ });
     if (await dontSave.count()) await dontSave.first().click();
