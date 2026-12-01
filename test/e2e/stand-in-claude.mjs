@@ -32,7 +32,8 @@
 // then the `initialize` reply carries that login's `account` and each init its `apiKeySource` (API_ACCOUNT). While
 // <CLAUDE_CONFIG_DIR>/e2e-extra-usage says `on` or `off`, a plan's reply also has the extra usage blocks (SA-161).
 // Started with no --resume and --no-session-persistence ("Check now"), it only answers initialize (with the login's
-// account) and get_usage; see below.
+// account) and get_usage; see below. Started so without --setting-sources (the `/` menu's probe, SA-187), it only
+// answers initialize with the commands below.
 // A remote_control control request turns Remote Control on or off (docs/dev/claude-stream-json.md section 10), with a
 // synthetic link on example.invalid; it never connects anywhere.
 // `--model` and the set_model control request pick the model init and the assistant records report: an alias resolves
@@ -155,6 +156,52 @@ function findLog() {
 // "Check now" on the Plan usage line starts claude with no session (no --resume, --no-session-persistence) just to
 // ask get_usage (docs/dev/claude-stream-json.md section 11). This mode answers that with fixed figures, 23% of the
 // 5-hour window and 64% of the weekly one, and exits when stdin closes. Its events carry no session id.
+// The `/` menu's probe (SA-187) starts it the same way, but in the session's own folder and without
+// `--setting-sources project`: it only answers `initialize`, with the same commands and details a chat's process lists,
+// and writes nothing. Its events are `commands-probe-start` (args, cwd), `commands-probe-initialize` and
+// `commands-probe-exit`, with no session id. While <CLAUDE_CONFIG_DIR>/e2e-commands-probe-fail exists, it writes a line
+// to stderr and exits with code 1 before answering, as a Claude Code that cannot start does.
+if (!args.includes('--resume') && args.includes('--no-session-persistence') && args.includes('-p') && !args.includes('--setting-sources')) {
+  const record = (event, extra = {}) => {
+    if (eventsFile) appendFileSync(eventsFile, JSON.stringify({ t: Date.now(), pid: process.pid, event, ...extra }) + '\n');
+  };
+  record('commands-probe-start', { args, cwd: process.cwd() });
+  if (existsSync(path.join(process.env.CLAUDE_CONFIG_DIR ?? '', 'e2e-commands-probe-fail'))) {
+    process.stderr.write('Error: the stand-in cannot start in this folder (e2e-commands-probe-fail)\n');
+    record('commands-probe-exit', { code: 1 });
+    process.exit(1);
+  }
+  let pending = '';
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', (chunk) => {
+    pending += chunk;
+    let nl;
+    while ((nl = pending.indexOf('\n')) >= 0) {
+      const line = pending.slice(0, nl).trim();
+      pending = pending.slice(nl + 1);
+      let msg;
+      try {
+        msg = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (msg.type === 'control_request' && msg.request?.subtype === 'initialize') {
+        record('commands-probe-initialize');
+        const commands = SLASH_COMMANDS.map((name) => ({ name, ...COMMAND_DETAILS[name] }));
+        process.stdout.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { commands, agents: [], models: [], claude_code_version: VERSION } } }) + '\n');
+      } else {
+        // Anything else would be a turn, which the probe never sends.
+        record('commands-probe-unexpected', { type: msg.type });
+      }
+    }
+  });
+  process.stdin.on('end', () => {
+    record('commands-probe-exit', { code: 0 });
+    process.exit(0);
+  });
+  await new Promise(() => {});
+}
+
 if (!args.includes('--resume') && args.includes('--no-session-persistence') && args.includes('-p')) {
   const record = (event, extra = {}) => {
     if (eventsFile) appendFileSync(eventsFile, JSON.stringify({ t: Date.now(), pid: process.pid, event, ...extra }) + '\n');

@@ -348,7 +348,7 @@ export class UsageChecker {
 }
 
 /** A control reply in one stdout line, or undefined for any other line (skipped, as is one not JSON). */
-function controlReply(line: string): { requestId: unknown; ok: true; response: unknown } | { requestId: unknown; ok: false; error: string } | undefined {
+export function controlReply(line: string): { requestId: unknown; ok: true; response: unknown } | { requestId: unknown; ok: false; error: string } | undefined {
   let ev: Record<string, unknown> | undefined;
   try {
     ev = obj(JSON.parse(line));

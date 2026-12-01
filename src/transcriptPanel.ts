@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'child_process';
 import { randomBytes } from 'crypto';
-import { existsSync, statSync } from 'fs';
+import { existsSync, readdirSync, statSync } from 'fs';
 import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
@@ -35,6 +35,7 @@ import { attentionMessage, chatAttention, ChatSeen } from './chatNotify';
 import { chatModes, chatSpeaker, chatStateMessage, liveTodos, NoticeButton, renderLive, renderTodos } from './chatView';
 import { COPILOT_EXECUTABLE, CopilotChat, DEFAULT_COPILOT_MODE, isCopilotMode } from './copilotChat';
 import { killTurnTree, turnSpawnOptions } from './copilotProcess';
+import { CommandsProber } from './commandProbe';
 import { listMentionFiles } from './fileMentions';
 import { escapeHtml, formatDateTime, formatTokens, formatUsd } from './format';
 import { collectInsights, editsAsDiff, FileTouch, SessionInsights, TodoStatus, TodoTracker, todoTracker, USER_MODIFIED_NOTE } from './insights';
@@ -61,7 +62,7 @@ import { PermissionDiffs } from './permissionDiff';
 import { diffFile } from './proposedEdit';
 import { imagesLabel, LoggedImage, LOGGED_IMAGE_TYPES, parseTranscript, SessionInfo, SubagentRun, TranscriptEntry, TranscriptPart, TurnStats } from './sessionParser';
 import { findSubagentRun, readSubagentRuns } from './sessionStore';
-import { loadReported, ReportedCommands, sameReported, SlashCommand, slashMenu, storedNewest, storeReported } from './slashCommands';
+import { commandsFromInitialize, fallbackReported, loadReported, ReportedCommands, sameReported, SlashCommand, slashMenu, storedKinds, storedNewest, storeReported } from './slashCommands';
 import { debounceWithMaxWait, progressCounts, SubagentProgress, SubagentProgressReader } from './subagentProgress';
 import { parseTranscriptAndTasks } from './transcripts';
 import { diffBlocks, logSignature } from './transcriptUpdate';
@@ -554,6 +555,8 @@ export class TranscriptPanels {
   private readonly slashCommands = new Map<string, ReportedCommands>();
   /** "Check now" on the Plan usage line: one short CLI process at a time, started by a click or by autoCheckLimits. */
   private readonly usageChecker = new UsageChecker({ launch: usageCheckLaunch, spawn: spawnChat, log: (line) => logChat(line) });
+  /** The `/` menu of a folder with no list yet: one short CLI process per folder, asked `initialize` (SA-187). */
+  private readonly commandsProber = new CommandsProber({ launch: usageCheckLaunch, spawn: spawnChat, log: (line) => logChat(line) });
   /** When a usage check was last started, by a click or by itself (or skipped for want of Claude Code). */
   private usageTriedAt?: number;
   /**
@@ -1058,13 +1061,77 @@ export class TranscriptPanels {
     }
   }
 
+  /** The stored lists of every folder, as globalState has them; undefined when there are none or they cannot be read. */
+  private storedCommands(): unknown {
+    try {
+      return this.hooks.commands?.load();
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * The `/` menu for a session (SA-187): what Claude Code listed in its folder; or, for a Claude Code session whose
+   * folder has no list yet, the newest list of any other folder without that folder's own names, marked provisional
+   * (the page says so, and asks for the folder's own list when `/` is typed).
+   */
+  private commandsMenu(session: SessionInfo): { commands: SlashCommand[]; provisional?: true } {
+    if (!isClaude(session)) {
+      return { commands: slashMenu(sourceOf(session)) };
+    }
+    const own = this.reportedCommands(session);
+    if (own || !commandsFolder(session)) {
+      return { commands: slashMenu('claude', own) };
+    }
+    return { commands: slashMenu('claude', fallbackReported(this.storedCommands())), provisional: true };
+  }
+
+  /**
+   * The page of a Claude Code tab whose folder has no list yet asks for one (`/` typed): one short process in the
+   * folder answers `initialize`, whose reply is the folder's list (SA-187). A probe that fails is logged, and the menu
+   * keeps what it shows. A list that a chat's `init` brought in the meantime wins.
+   */
+  private async probeCommands(tab: TranscriptTab): Promise<void> {
+    const session = tab.session;
+    const folder = commandsFolder(session);
+    // A chat of the tab's own has sent a message, so its turn's `init` brings the list: no second process for it.
+    if (tab.run || tab.chat || !isClaude(session) || !folder) {
+      return;
+    }
+    if (this.reportedCommands(session)) {
+      // The page was drawn before the folder's list came: it has it now.
+      panelPost(tab, { type: 'chatCommands', commands: this.commandsMenu(session).commands });
+      return;
+    }
+    const cwd = launchFolder(projectPath(session));
+    if (!cwd || !existsSync(cwd)) {
+      return;
+    }
+    const r = await this.commandsProber.probe(folder, cwd);
+    if (!r?.ok || this.reportedCommands(session)) {
+      return;
+    }
+    const kinds = storedKinds(this.storedCommands());
+    const reported = commandsFromInitialize(r.response, [...kinds.skills, ...skillFolders(cwd)], kinds.terminal);
+    if (!reported) {
+      logChat(`Commands probe in ${cwd}: the initialize reply has no commands list`);
+      return;
+    }
+    this.keepCommands(folder, reported);
+  }
+
   /** A chat's `init` listed the slash commands: kept, stored, and sent to every shown tab of a session in that folder. */
   private gotCommands(tab: TranscriptTab, reported: ReportedCommands): void {
     const folder = commandsFolder(tab.session);
-    if (!folder) {
-      return;
+    if (folder) {
+      this.keepCommands(folder, reported);
     }
-    const changed = !sameReported(this.reportedCommands(tab.session), reported);
+  }
+
+  /** The folder's list, from an `init` or a probe: kept, stored, and sent to every shown tab of a session there. */
+  private keepCommands(folder: string, reported: ReportedCommands): void {
+    const own = this.slashCommands.get(folder) ?? loadReported(this.storedCommands(), folder);
+    const changed = !own || !sameReported(own, reported);
     this.slashCommands.set(folder, reported);
     try {
       // Stored on every report, not only a changed one, so a folder in daily use stays among the newest kept.
@@ -1444,6 +1511,11 @@ export class TranscriptPanels {
             panelPost(tab, { type: 'mentionFiles', ...list });
           }
         }
+        return;
+      }
+      if (msg?.command === 'slashCommands') {
+        // `/` typed in a tab whose menu is another folder's list (SA-187): this folder's own, from a short probe.
+        await this.probeCommands(tab);
         return;
       }
       if (msg?.command === 'loadImages') {
@@ -2262,6 +2334,7 @@ export class TranscriptPanels {
     }
     clearInterval(this.usageLookTimer);
     this.usageChecker.dispose();
+    this.commandsProber.dispose();
     this.diffs.dispose();
     // Keep-warm stops with the window: a running ping is stopped, and the notes other windows read are written (and
     // waited for here, so they land before the host goes). The writes and the ping's exit share one limit, so a write
@@ -2399,6 +2472,7 @@ export class TranscriptPanels {
       // Opening a transcript while the figures are old checks at once (not a minute later), so the page starts as checking.
       this.autoCheckLimits();
     }
+    const menu = !run && canChatHere(session) ? this.commandsMenu(session) : undefined;
     const options: HtmlOptions = {
       subagent: run ? { name, agentId: run.agentId ?? '', agentType: run.agentType, description: run.description } : undefined,
       showThinking,
@@ -2417,7 +2491,8 @@ export class TranscriptPanels {
                   : '',
               state: chatStateMessage(shownChat?.status, tab.chatMode, tab.waiting?.length, !!tab.remoteStarting, shownModel(tab), shownEffort(tab)),
               todos: chatTodos(tab),
-              commands: slashMenu(sourceOf(session), isClaude(session) ? this.reportedCommands(session) : undefined),
+              commands: menu?.commands,
+              commandsProvisional: menu?.provisional,
             }
           : undefined,
       liveNotice: run ? undefined : this.liveHtml(tab),
@@ -2614,6 +2689,23 @@ function commandsFolder(session: SessionInfo): string | undefined {
   }
   const n = path.normalize(folder).replace(/[\\/]+$/, '');
   return process.platform === 'win32' ? n.toLowerCase() : n;
+}
+
+/**
+ * The names of the skills Claude Code finds in a folder by their folders: `.claude/skills/<name>` there, and `skills`
+ * under CLAUDE_CONFIG_DIR (or ~/.claude). An `initialize` reply does not say which names are skills (SA-187), so these
+ * help tell them from commands. A folder that cannot be read gives none.
+ */
+function skillFolders(cwd: string): string[] {
+  const out: string[] = [];
+  for (const dir of [path.join(cwd, '.claude', 'skills'), path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'skills')]) {
+    try {
+      out.push(...readdirSync(dir, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name));
+    } catch {
+      // No such folder.
+    }
+  }
+  return out;
 }
 
 /** Where the chat process starts: claude.exe (never a shell shim) in the session's own folder, or why it cannot. */
@@ -3009,7 +3101,7 @@ interface HtmlOptions {
    * Offer "Chat here" (a Claude Code session's own tab): the permission mode, and the chat's pending part and state
    * as they stand.
    */
-  chat?: { mode: string; live: string; state: ReturnType<typeof chatStateMessage>; todos?: string; commands?: SlashCommand[] };
+  chat?: { mode: string; live: string; state: ReturnType<typeof chatStateMessage>; todos?: string; commands?: SlashCommand[]; commandsProvisional?: true };
   /** The notice above the message box that the session is live in another process (renderLiveNotice); empty for none. */
   liveNotice?: string;
   /**
@@ -3413,6 +3505,8 @@ function composerData(session: SessionInfo, o: HtmlOptions) {
       todos: o.chat.todos ?? '',
       // The `/` menu's rows (slashCommands.ts): empty offers no menu.
       commands: o.chat.commands ?? [],
+      // The rows are another folder's, shown until this folder's own come (SA-187): the menu says so, and `/` asks.
+      commandsProvisional: o.chat.commandsProvisional,
       // The `@` menu of the folder's files (SA-124): Claude Code only, which reads a mentioned file in itself.
       mentions: own === 'claude' || undefined,
       // Who works in the background, and who replies, for the message box's and the chat bar's wording.

@@ -236,6 +236,87 @@ const slashActive = async (ctx) => (await transcript(ctx)).$eval('#slash-menu', 
 const mentionOpen = async (ctx) => (await transcript(ctx)).$eval('#mention-menu', (el) => !el.hidden);
 const mentionRows = async (ctx) => (await transcript(ctx)).$$eval('#mention-menu .slash-item', (els) => els.map((el) => el.dataset.path));
 const mentionActive = async (ctx) => (await transcript(ctx)).$eval('#mention-menu', (el) => el.querySelector('.slash-item.active')?.dataset.path || '');
+/** The menu's line saying its rows are another folder's (SA-187), or '' when it has none. */
+const slashFoot = async (frame) => frame.$eval('#slash-menu', (el) => el.querySelector('.slash-foot')?.textContent || '');
+/** A row's description (else Chat here's note) and kind tag, by its `/name`; null when the menu does not show it. */
+const slashRow = async (frame, name) =>
+  frame.$$eval(
+    '#slash-menu .slash-item',
+    (els, name) => {
+      const el = els.find((e) => e.querySelector('.slash-name')?.textContent === name);
+      return el ? { note: el.querySelector('.slash-note')?.textContent ?? null, kind: el.querySelector('.slash-kind')?.textContent ?? null } : null;
+    },
+    name,
+  );
+/** The `/` menu's probes (SA-187): their events carry no session, so they are read from all of them. */
+const probeEvents = (ctx, from) => events(ctx.s).filter((e) => e.i >= from && e.event.startsWith('commands-probe-'));
+/**
+ * A folder Chat here has never listed commands in: `unseen-<name>` in the work folder. Inside the window's workspace
+ * folder, its group in the sidebar starts expanded, so its card can be clicked; its list is its own, not the work
+ * folder's. A session logged there (unseenFolderLog) and these skill folders, which tell its skills from its commands.
+ */
+const unseenFolder = (work, name) => path.join(work, `unseen-${name}`);
+function makeUnseenFolder(ctx, name) {
+  const dir = unseenFolder(ctx.s.work, name);
+  for (const skill of ['e2e-skill', 'e2e-skill-notes']) {
+    mkdirSync(path.join(dir, '.claude', 'skills', skill), { recursive: true });
+    writeFileSync(path.join(dir, '.claude', 'skills', skill, 'SKILL.md'), `---\nname: ${skill}\ndescription: Synthetic skill for the e2e run.\n---\nSay hello.\n`);
+  }
+  return dir;
+}
+/** A two-record session log whose records name the unseen folder as their cwd. */
+const unseenFolderLog =
+  (name, prompt) =>
+  ({ id, cwd }) => {
+    const dayAgo = Date.now() - 24 * 3600 * 1000;
+    const common = { isSidechain: false, userType: 'external', entrypoint: 'cli', cwd: unseenFolder(cwd, name), sessionId: id, version: '2.1.332', gitBranch: 'main' };
+    const u1 = `${id.slice(0, 8)}-0000-4000-8000-000000000001`;
+    const records = [
+      { parentUuid: null, ...common, type: 'user', message: { role: 'user', content: prompt }, uuid: u1, timestamp: new Date(dayAgo).toISOString() },
+      {
+        parentUuid: u1,
+        ...common,
+        type: 'assistant',
+        message: { model: 'claude-stand-in', id: `msg_seed_${id.slice(-4)}`, type: 'message', role: 'assistant', content: [{ type: 'text', text: 'Ready when you are.' }], stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 3, output_tokens: 5 } },
+        uuid: `${id.slice(0, 8)}-0000-4000-8000-000000000002`,
+        timestamp: new Date(dayAgo + 2000).toISOString(),
+      },
+    ];
+    return records.map((r) => JSON.stringify(r)).join('\n') + '\n';
+  };
+/**
+ * New Session, Chat Here from the sidebar, then `/e2e` before the first message: the work folder's skills and
+ * commands, with descriptions, from the list an earlier chat stored for it or, run alone, from a probe. Nothing starts
+ * a chat or writes a session.
+ */
+async function newSessionSlashMenu(ctx) {
+  const from = eventMark(ctx);
+  const sessionFiles = claudeLogs(ctx);
+  await sidebar(ctx);
+  await ctx.page.locator(`.part.sidebar .action-label[aria-label^="${NEW_CHAT_TITLE}"]`).first().click();
+  const frame = await newSessionTab(ctx);
+  await frame.click('#composer-input');
+  await ctx.page.keyboard.type('/e2e');
+  await waitFor("the skill in the new tab's menu", async () => (await slashRow(await newSessionTab(ctx), '/e2e-skill'))?.note === 'Synthetic skill for the e2e run. (project)', 10_000);
+  const g = await newSessionTab(ctx);
+  assert((await slashRow(g, '/e2e-skill')).kind === 'skill', `the skill row: ${JSON.stringify(await slashRow(g, '/e2e-skill'))}`);
+  assert((await slashRow(g, '/e2e-command'))?.kind === 'command', 'the command is missing');
+  assert(!(await slashFoot(g)), 'the menu says it is not confirmed');
+  // A probe, if one ran, ran in the work folder, once, and has exited.
+  const started = probeEvents(ctx, from).filter((e) => e.event === 'commands-probe-start');
+  assert(started.length <= 1, `${started.length} probes started`);
+  if (started.length) {
+    assert(path.resolve(started[0].cwd).toLowerCase() === path.resolve(ctx.s.work).toLowerCase(), `the probe ran in ${started[0].cwd}`);
+    await waitFor('the probe to exit', () => probeEvents(ctx, from).some((e) => e.event === 'commands-probe-exit'), 10_000);
+  }
+  assert(!events(ctx.s).some((e) => e.i >= from && e.event === 'start'), 'the menu started Claude Code');
+  assert(JSON.stringify(claudeLogs(ctx)) === JSON.stringify(sessionFiles), 'a session log was written');
+  await g.fill('#composer-input', '');
+}
+
+/** While this file is there, the stand-in started as the `/` menu's probe exits with an error before answering. */
+const probeFailFile = (ctx) => path.join(ctx.s.claudeConfig, 'e2e-commands-probe-fail');
+
 /** Files for the `@` menu in the sandbox's work folder, every session's folder: one with a space in its path. */
 function writeMentionFiles(ctx) {
   mkdirSync(path.join(ctx.s.work, 'mention docs'), { recursive: true });
@@ -2675,6 +2756,106 @@ const SCENARIOS = [
       await f.press('#composer-input', 'Enter');
       await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.i >= since && e.text === '/greet', 15_000);
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.i >= since && e.how === 'completed', 20_000);
+    },
+  },
+  {
+    name: 'slash-menu-unseen-folder',
+    prompt: 'E2E the / menu in a folder with no list yet',
+    log: unseenFolderLog('probe', 'E2E the / menu in a folder with no list yet'),
+    async run(ctx) {
+      const dir = makeUnseenFolder(ctx, 'probe');
+      const from = eventMark(ctx);
+      const sessionFiles = claudeLogs(ctx);
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      // Opening the tab starts nothing: the probe waits for a `/`.
+      await new Promise((r) => setTimeout(r, 1_000));
+      assert(!probeEvents(ctx, from).length, `opening the tab started a probe: ${JSON.stringify(probeEvents(ctx, from))}`);
+      const f = await transcript(ctx);
+      await f.click('#composer-input');
+      await ctx.page.keyboard.type('/');
+      // At once, the menu: Chat here's own commands (and another folder's list, if one is stored), marked as not this
+      // folder's yet.
+      await waitFor('the / menu to open', () => slashOpen(ctx), 5_000);
+      // The probe answers within a few seconds: this folder's skills and commands, with Claude Code's descriptions,
+      // and the mark goes.
+      await waitFor('the folder\'s own skill in the menu', async () => (await slashRow(await transcript(ctx), '/e2e-skill'))?.note === 'Synthetic skill for the e2e run. (project)', 10_000);
+      const g = await transcript(ctx);
+      assert((await slashRow(g, '/e2e-skill')).kind === 'skill', `the skill row: ${JSON.stringify(await slashRow(g, '/e2e-skill'))}`);
+      const cmd = await slashRow(g, '/e2e-command');
+      assert(cmd?.kind === 'command' && cmd.note === 'Synthetic command that greets someone. (project)', `the command row: ${JSON.stringify(cmd)}`);
+      assert((await slashRows(ctx))[0].name === '/rc', "Chat here's own commands are not first");
+      assert(!(await slashFoot(g)), `the menu still says it is not confirmed: ${await slashFoot(g)}`);
+      // One process, in the session's folder, with no session and no turn: it wrote no log and has exited.
+      const started = probeEvents(ctx, from).filter((e) => e.event === 'commands-probe-start');
+      assert(started.length === 1, `${started.length} probes started`);
+      assert(path.resolve(started[0].cwd).toLowerCase() === path.resolve(dir).toLowerCase(), `the probe ran in ${started[0].cwd}`);
+      assert(started[0].args.includes('--no-session-persistence') && !started[0].args.includes('--resume'), `the probe's args: ${started[0].args.join(' ')}`);
+      await waitFor('the probe to exit', () => probeEvents(ctx, from).some((e) => e.event === 'commands-probe-exit'), 10_000);
+      assert(!probeEvents(ctx, from).some((e) => e.event === 'commands-probe-unexpected'), 'the probe was sent something other than initialize');
+      assert(JSON.stringify(claudeLogs(ctx)) === JSON.stringify(sessionFiles), `the probe wrote a session log: ${JSON.stringify(claudeLogs(ctx).filter((l) => !sessionFiles.includes(l)))}`);
+      assert(!events(ctx.s).some((e) => e.i >= from && e.event === 'start'), 'a chat process started');
+      // The folder has its list now: a `/` again starts nothing.
+      await g.fill('#composer-input', '');
+      await ctx.page.keyboard.type('/');
+      await waitFor('the / menu to open again', () => slashOpen(ctx), 5_000);
+      await new Promise((r) => setTimeout(r, 1_000));
+      assert(probeEvents(ctx, from).filter((e) => e.event === 'commands-probe-start').length === 1, 'a second probe started');
+      await (await transcript(ctx)).fill('#composer-input', '');
+    },
+  },
+  {
+    name: 'slash-menu-probe-fails',
+    prompt: 'E2E the / menu when the probe fails',
+    log: unseenFolderLog('probe-fails', 'E2E the / menu when the probe fails'),
+    async run(ctx) {
+      makeUnseenFolder(ctx, 'probe-fails');
+      writeFileSync(probeFailFile(ctx), '');
+      try {
+        const from = eventMark(ctx);
+        const frame = await openTranscript(ctx);
+        await chatHere(frame);
+        const f = await transcript(ctx);
+        await f.click('#composer-input');
+        await ctx.page.keyboard.type('/');
+        await waitFor('the / menu to open', () => slashOpen(ctx), 5_000);
+        assert((await slashFoot(f)) === 'Not yet confirmed for this folder', `the menu's mark: ${JSON.stringify(await slashFoot(f))}`);
+        await waitFor('the probe to fail', () => probeEvents(ctx, from).some((e) => e.event === 'commands-probe-exit' && e.code === 1), 10_000);
+        await new Promise((r) => setTimeout(r, 1_000));
+        // The menu stays as it was, still marked, with no project skill of another folder in it; the chat shows no error.
+        const g = await transcript(ctx);
+        assert(await slashOpen(ctx), 'the menu closed');
+        assert((await slashFoot(g)) === 'Not yet confirmed for this folder', 'the mark went');
+        assert((await slashRows(ctx))[0].name === '/rc', "Chat here's own commands are gone");
+        assert(!(await slashRow(g, '/e2e-skill')), "another folder's project skill is listed");
+        const live = await liveText(ctx);
+        assert(!/stand-in cannot start|Claude Code exited|could not/i.test(live), `the chat shows an error: ${live}`);
+        assert(!events(ctx.s).some((e) => e.i >= from && e.event === 'start'), 'a chat process started');
+        // A `/` again does not try again at once.
+        await g.fill('#composer-input', '');
+        await ctx.page.keyboard.type('/');
+        await waitFor('the / menu to open again', () => slashOpen(ctx), 5_000);
+        await new Promise((r) => setTimeout(r, 1_000));
+        assert(probeEvents(ctx, from).filter((e) => e.event === 'commands-probe-start').length === 1, 'the failed probe was tried again at once');
+        await (await transcript(ctx)).fill('#composer-input', '');
+      } finally {
+        rmSync(probeFailFile(ctx), { force: true });
+      }
+    },
+  },
+  {
+    name: 'slash-menu-new-session',
+    prompt: 'E2E the / menu in a new session tab',
+    async run(ctx) {
+      // The user's own skill folder, as Claude Code keeps it under CLAUDE_CONFIG_DIR: it tells the skill from the
+      // commands when a probe gives the list.
+      const userSkills = path.join(ctx.s.claudeConfig, 'skills');
+      mkdirSync(path.join(userSkills, 'e2e-skill'), { recursive: true });
+      try {
+        await newSessionSlashMenu(ctx);
+      } finally {
+        rmSync(userSkills, { recursive: true, force: true });
+      }
     },
   },
   {

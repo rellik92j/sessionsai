@@ -1,0 +1,202 @@
+// The `/` menu's probe (src/commandProbe.ts, SA-187): one short claude process in a folder with no list yet, asked
+// `initialize` and nothing else, against a fake child, and once against the e2e stand-in `claude`.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { EventEmitter } = require('events');
+const { spawn } = require('child_process');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { CommandsProber, COMMANDS_PROBE_ARGS } = require('../out/commandProbe');
+const { commandsFromInitialize } = require('../out/slashCommands');
+
+const fixture = fs
+  .readFileSync(path.join(__dirname, 'fixtures', 'claude-stream', 'commands-probe.jsonl'), 'utf8')
+  .split('\n')
+  .filter(Boolean)
+  .map((l) => JSON.parse(l));
+const REPLY = fixture.find((l) => l.type === 'control_response');
+
+function fakeSpawner() {
+  const spawns = [];
+  const spawn = (exe, args, cwd) => {
+    const child = new EventEmitter();
+    child.written = [];
+    child.ended = false;
+    child.killed = false;
+    child.stdin = Object.assign(new EventEmitter(), {
+      write: (s) => child.written.push(s),
+      end: () => {
+        child.ended = true;
+        setImmediate(() => child.emit('exit', 0, null));
+      },
+    });
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.kill = () => {
+      child.killed = true;
+      setImmediate(() => child.emit('exit', null, 'SIGTERM'));
+    };
+    child.requestId = () => JSON.parse(child.written[0]).request_id;
+    /** Writes lines to stdout, split across chunks the way a pipe may. */
+    child.say = (...lines) => {
+      const text = lines.map((e) => (typeof e === 'string' ? e : JSON.stringify(e))).join('\n') + '\n';
+      const mid = Math.floor(text.length / 2);
+      child.stdout.emit('data', Buffer.from(text.slice(0, mid)));
+      child.stdout.emit('data', Buffer.from(text.slice(mid)));
+    };
+    child.answer = (reply = REPLY) => child.say({ ...reply, response: { ...reply.response, request_id: child.requestId() } });
+    spawns.push({ exe, args, cwd, child });
+    return child;
+  };
+  return { spawns, spawn };
+}
+
+function makeProber(overrides = {}) {
+  const spawner = fakeSpawner();
+  const logs = [];
+  const prober = new CommandsProber({ launch: () => ({ exe: '/bin/claude' }), spawn: spawner.spawn, log: (l) => logs.push(l), ...overrides });
+  return { prober, spawns: spawner.spawns, logs };
+}
+
+const tick = () => new Promise((r) => setImmediate(r));
+
+test('a probe starts claude in the folder with no session, sends only initialize, and gives its reply', async () => {
+  const { prober, spawns } = makeProber();
+  const done = prober.probe('/work/demo', '/work/demo');
+  assert.equal(prober.busy('/work/demo'), true);
+  assert.equal(spawns.length, 1);
+  const { exe, args, cwd, child } = spawns[0];
+  assert.equal(exe, '/bin/claude');
+  assert.equal(cwd, '/work/demo', 'in the folder itself, for its own commands');
+  assert.deepEqual(args, [...COMMANDS_PROBE_ARGS]);
+  assert.ok(!args.some((a) => a.startsWith('--resume')), 'no session is resumed');
+  for (const flag of ['-p', '--no-session-persistence', '--strict-mcp-config']) assert.ok(args.includes(flag), flag);
+  assert.ok(!args.includes('--setting-sources'), "the user's settings apply, for their skills and plugins");
+  assert.deepEqual(JSON.parse(args[args.indexOf('--settings') + 1]), { disableAllHooks: true });
+  // One line, the initialize request, and never a user line: no turn runs, so no session is written.
+  assert.equal(child.written.length, 1);
+  assert.deepEqual(JSON.parse(child.written[0]), { type: 'control_request', request_id: child.requestId(), request: { subtype: 'initialize' } });
+  // Hook events, a line not JSON, and a reply to another request are skipped.
+  child.say(...fixture.filter((l) => l.type === 'system'), 'not json', { ...REPLY, response: { ...REPLY.response, request_id: 'someone-else' } });
+  await tick();
+  assert.equal(prober.busy('/work/demo'), true);
+  child.answer();
+  const r = await done;
+  assert.equal(r.ok, true);
+  assert.deepEqual(commandsFromInitialize(r.response).commands.slice(0, 3), ['user-skill', 'probe-skill', 'probe-cmd']);
+  // Then stdin closes and it exits by itself.
+  assert.equal(child.ended, true);
+  assert.equal(child.killed, false);
+  assert.equal(prober.busy('/work/demo'), false);
+  assert.equal(child.written.length, 1, 'nothing more was written');
+});
+
+test('one probe per folder at a time: a second ask joins the running one; another folder gets its own', async () => {
+  const { prober, spawns } = makeProber();
+  const a = prober.probe('/a', '/a');
+  assert.equal(prober.probe('/a', '/a'), a);
+  assert.equal(spawns.length, 1);
+  const b = prober.probe('/b', '/b');
+  assert.notEqual(b, a);
+  assert.equal(spawns.length, 2);
+  spawns[0].child.answer();
+  spawns[1].child.answer();
+  assert.equal((await a).ok, true);
+  assert.equal((await b).ok, true);
+  // Done: a later ask starts a new one.
+  prober.probe('/a', '/a');
+  assert.equal(spawns.length, 3);
+  spawns[2].child.answer();
+});
+
+test('a failed probe gives why, is logged, and is not tried again for that folder until retryMs has passed', async () => {
+  let now = 1_000;
+  const { prober, spawns, logs } = makeProber({ now: () => now, retryMs: 60_000 });
+  const first = prober.probe('/a', '/a');
+  spawns[0].child.stderr.emit('data', 'Error: something synthetic went wrong\n');
+  spawns[0].child.emit('exit', 1, null);
+  const r = await first;
+  assert.equal(r.ok, false);
+  assert.match(r.error, /exited with code 1 before it answered: Error: something synthetic went wrong/);
+  assert.ok(logs.some((l) => /Commands probe in \/a failed: .*code 1/.test(l)), logs.join('\n'));
+  now += 59_000;
+  assert.equal(prober.probe('/a', '/a'), undefined, 'too soon');
+  assert.equal(spawns.length, 1);
+  now += 2_000;
+  const again = prober.probe('/a', '/a');
+  assert.ok(again);
+  spawns[1].child.answer();
+  assert.equal((await again).ok, true);
+});
+
+test('a refusal, no executable, a spawn that throws, and no answer in time are failures', async () => {
+  {
+    const { prober, spawns } = makeProber();
+    const p = prober.probe('/a', '/a');
+    spawns[0].child.say({ type: 'control_response', response: { subtype: 'error', request_id: spawns[0].child.requestId(), error: 'Unsupported request: initialize' } });
+    const r = await p;
+    assert.deepEqual(r, { ok: false, error: 'Claude Code refused initialize: Unsupported request: initialize' });
+    assert.equal(spawns[0].child.ended, true);
+  }
+  {
+    const { prober, spawns } = makeProber({ launch: () => ({ error: 'Claude Code was not found.' }) });
+    assert.deepEqual(await prober.probe('/a', '/a'), { ok: false, error: 'Claude Code was not found.' });
+    assert.equal(spawns.length, 0);
+  }
+  {
+    const { prober } = makeProber({
+      spawn: () => {
+        throw new Error('spawn EINVAL');
+      },
+    });
+    assert.deepEqual(await prober.probe('/a', '/a'), { ok: false, error: 'Could not start Claude Code: spawn EINVAL' });
+  }
+  {
+    const { prober, spawns } = makeProber({ timeoutMs: 20 });
+    const r = await prober.probe('/a', '/a');
+    assert.equal(r.ok, false);
+    assert.match(r.error, /did not answer within 1s/);
+    assert.equal(spawns[0].child.killed, true);
+  }
+});
+
+test('dispose kills a running probe, and no probe starts after it', async () => {
+  const { prober, spawns } = makeProber();
+  const p = prober.probe('/a', '/a');
+  prober.dispose();
+  assert.equal(spawns[0].child.killed, true);
+  assert.equal((await p).ok, false);
+  assert.equal(prober.probe('/b', '/b'), undefined);
+  assert.equal(spawns.length, 1);
+});
+
+test('against the stand-in claude: the list comes back and no session log is written', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'commands-probe-'));
+  const config = path.join(root, 'config');
+  const folder = path.join(root, 'work');
+  fs.mkdirSync(config);
+  fs.mkdirSync(folder);
+  const eventsFile = path.join(root, 'events.jsonl');
+  const standIn = path.join(__dirname, 'e2e', 'stand-in-claude.mjs');
+  try {
+    const prober = new CommandsProber({
+      launch: () => ({ exe: standIn }),
+      spawn: (exe, args, cwd) => spawn(process.execPath, [exe, ...args], { cwd, stdio: 'pipe', windowsHide: true, env: { ...process.env, CLAUDE_CONFIG_DIR: config, SESSIONSAI_E2E_EVENTS: eventsFile } }),
+      log: () => undefined,
+    });
+    const r = await prober.probe(folder, folder);
+    assert.equal(r.ok, true, r.error);
+    const list = commandsFromInitialize(r.response, ['e2e-skill']);
+    assert.ok(list.commands.includes('e2e-skill') && list.commands.includes('compact'), JSON.stringify(list.commands));
+    assert.equal(list.details['e2e-command'].argumentHint, '<name>');
+    // The process has exited by itself once stdin closed.
+    const seen = () => fs.readFileSync(eventsFile, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l).event);
+    for (let i = 0; i < 100 && !seen().includes('commands-probe-exit'); i++) await new Promise((res) => setTimeout(res, 50));
+    assert.deepEqual(seen(), ['commands-probe-start', 'commands-probe-initialize', 'commands-probe-exit']);
+    // Nothing under the config folder: no projects folder, so no session log.
+    assert.deepEqual(fs.readdirSync(config), []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -201,7 +201,8 @@ Each row shows Claude Code's short description of the command and what it takes 
 Use the arrow keys and Enter or Tab, or click, to put a command in the box, ready for anything you want to add after it; nothing is sent until you send it. Escape closes the list. A command, or one of its other names, that you have typed out in full goes with one Enter, as before.
 
 - With an older Claude Code that does not report descriptions, the list shows names only.
-- Claude Code reports its list when a chat sends a message, so until a chat has run in a folder the list has only Chat here's own commands. After that it is remembered for the folder, also in new windows.
+- In a folder where no chat has run yet, a new session's tab included, the list starts with what another folder listed: Claude Code's own commands and your own skills, without that folder's project ones. It is marked "Not yet confirmed for this folder". Opening it asks Claude Code for this folder's own list in the background, without starting a session or sending anything, and within a few seconds the list becomes this folder's, project skills included. If Claude Code cannot be asked, the list stays as it is, and the **SessionsAI Chat** output channel says why.
+- Once a folder's list is known, it is remembered, also in new windows, and each message a chat sends brings it up to date.
 - Commands Claude Code marks as terminal commands are marked "terminal": some still work here, and the others say so in the reply.
 - Copilot CLI sessions have no list.
 

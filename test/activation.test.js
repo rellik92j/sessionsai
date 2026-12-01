@@ -2825,6 +2825,129 @@ setInterval(() => {}, 1000);
   }
 });
 
+test("Chat here: a folder with no list shows another folder's, marked, until a probe asked by the page brings its own (SA-187)", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-chat-'));
+  const projectsDir = path.join(root, 'claude');
+  const repo = path.join(root, 'repo');
+  const ID = '7d7d7d7d-1111-4222-8333-944455556666';
+  const sessionDir = path.join(projectsDir, 'C--repo');
+  // The probe's stand-in: it answers initialize with the folder's list and exits when stdin closes; any other line is
+  // noted, since the probe must send none.
+  const standIn = path.join(root, 'probe-stand-in.js');
+  const notes = path.join(root, 'probe-notes.txt');
+  fs.writeFileSync(
+    standIn,
+    `const fs = require('fs');
+const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+let buf = '';
+process.stdin.on('data', (d) => {
+  buf += d;
+  let i;
+  while ((i = buf.indexOf('\\n')) >= 0) {
+    const msg = JSON.parse(buf.slice(0, i));
+    buf = buf.slice(i + 1);
+    fs.appendFileSync(${JSON.stringify(notes)}, (msg.request?.subtype || msg.type) + '\\n');
+    if (msg.request?.subtype === 'initialize') {
+      out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { commands: [
+        { name: 'here-skill', description: 'A synthetic skill of this folder. (project)', argumentHint: '' },
+        { name: 'user-skill', description: 'A synthetic user skill.', argumentHint: '' },
+        { name: 'compact', description: 'Free up context', argumentHint: '', builtin: true },
+      ] } } });
+    }
+  }
+});
+process.stdin.on('end', () => process.exit(0));
+setInterval(() => {}, 1000);
+`,
+  );
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const spawned = [];
+  cp.spawn = (exe, args, opts) => {
+    if (exe !== process.execPath || !args.includes('--input-format')) {
+      return realSpawn(exe, args, opts);
+    }
+    const child = realSpawn(process.execPath, [standIn], opts);
+    spawned.push(Object.assign(child, { args, cwd: opts?.cwd }));
+    return child;
+  };
+  const composer = (html) => JSON.parse(/data-composer="([^"]*)"/.exec(html)[1].replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&'));
+  try {
+    fs.mkdirSync(path.join(repo, '.claude', 'skills', 'here-skill'), { recursive: true });
+    writeSession(sessionDir, ID, [
+      { type: 'user', message: { content: 'Start the probe test' }, cwd: repo, uuid: `s-${ID}-1`, timestamp: new Date().toISOString() },
+      { type: 'assistant', message: { id: `m-${ID}`, content: [{ type: 'text', text: 'Ready.' }] }, uuid: `s-${ID}-2`, timestamp: new Date().toISOString() },
+    ]);
+    const old = new Date(Date.now() - 60_000);
+    fs.utimesSync(path.join(sessionDir, `${ID}.jsonl`), old, old);
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none'), claudeCommand: process.execPath, reuseTranscriptTab: false },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+      // Another folder's list: its own skill (marked `(project)`), a user skill and a built-in.
+      memento: {
+        slashCommands: {
+          '/elsewhere': {
+            commands: ['their-skill', 'user-skill', 'compact'],
+            skills: ['their-skill', 'user-skill'],
+            terminal: [],
+            details: { 'their-skill': { description: 'Theirs. (project)' }, 'user-skill': { description: 'A synthetic user skill.' } },
+          },
+        },
+      },
+    };
+    await activateWithSidebar(state);
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ID}` });
+    const [panel] = state.panels;
+    // Drawn with the other folder's list, without its own skill, and marked; opening the tab started nothing.
+    const chat = composer(panel.webview.html).chat;
+    assert.deepEqual(chat.commands.map((c) => c.name), ['rc', 'remote-control', 'clear', 'reset', 'new', 'user-skill', 'compact']);
+    assert.equal(chat.commandsProvisional, true);
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(spawned.length, 0);
+
+    // `/` typed: the page asks, and one probe runs in the session's folder with no session.
+    const asked = panel.onMessage({ command: 'slashCommands' });
+    void panel.onMessage({ command: 'slashCommands' });
+    await asked;
+    assert.equal(spawned.length, 1, 'one probe for the folder');
+    assert.equal(path.resolve(spawned[0].cwd), path.resolve(repo));
+    assert.ok(spawned[0].args.includes('--no-session-persistence') && !spawned[0].args.includes('--resume'), spawned[0].args.join(' '));
+    const posts = () => state.panelPosts.filter((m) => m.type === 'chatCommands');
+    await waitFor(() => posts().length >= 1, 'the folder list');
+    const menu = posts().at(-1);
+    assert.equal(menu.provisional, undefined, 'no longer marked');
+    assert.deepEqual(menu.commands.map((c) => c.name).slice(5), ['here-skill', 'user-skill', 'compact']);
+    // here-skill has a skill folder; user-skill a stored list that says so.
+    assert.equal(menu.commands.find((c) => c.name === 'here-skill').kind, 'skill');
+    assert.equal(menu.commands.find((c) => c.name === 'user-skill').kind, 'skill');
+    assert.equal(menu.commands.find((c) => c.name === 'compact').kind, 'command');
+    assert.equal(menu.commands.find((c) => c.name === 'here-skill').description, 'A synthetic skill of this folder. (project)');
+    // Stored for the folder, newest first; the probe was sent initialize alone, and wrote no session log.
+    const stored = state.memento.slashCommands;
+    assert.equal(Object.keys(stored).length, 2);
+    assert.deepEqual(stored[Object.keys(stored)[0]].commands, ['here-skill', 'user-skill', 'compact']);
+    await waitFor(() => spawned[0].exitCode !== null, 'the probe to exit');
+    assert.equal(fs.readFileSync(notes, 'utf8'), 'initialize\n');
+    assert.deepEqual(fs.readdirSync(sessionDir), [`${ID}.jsonl`]);
+    // The folder has its list: the page asking again starts nothing.
+    await panel.onMessage({ command: 'slashCommands' });
+    assert.equal(spawned.length, 1);
+    await panel.dispose();
+    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
+    assert.deepEqual(state.errors, []);
+  } finally {
+    cp.spawn = realSpawn;
+    await stopStandInsAndRemove(root, spawned);
+  }
+});
+
 test("Chat here: the @ menu's list is the session folder's files, sent when the page asks, empty once the folder is gone (SA-124)", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-chat-'));
   const projectsDir = path.join(root, 'claude');

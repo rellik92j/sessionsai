@@ -8,7 +8,10 @@ const { EventEmitter } = require('events');
 const { ClaudeChat, LiveChat } = require('../out/claudeChat');
 const {
   commandsFromInit,
+  commandsFromInitialize,
   detailsFromInitialize,
+  fallbackReported,
+  storedKinds,
   loadReported,
   MAX_DESCRIPTION,
   MAX_FOLDERS,
@@ -343,4 +346,60 @@ test('no initialize without a menu to fill, and a process that dies after only t
     assert.deepEqual(got.at(-1), commandsFromInit(detailInit), 'no reply yet from this process: names only');
     await chat.stopNow(10);
   }
+});
+
+// ---------- a folder with no list yet (SA-187) ----------
+
+const probeReply = stream('commands-probe.jsonl').find((e) => e.type === 'control_response').response.response;
+
+test('an initialize reply alone gives the list: every valid name in order, with details; kinds from what is known', () => {
+  const r = commandsFromInitialize(probeReply, ['user-skill', 'PROBE-SKILL', 'demo-plugin:lint', 'not-listed'], ['color']);
+  assert.deepEqual(r.commands, ['user-skill', 'probe-skill', 'probe-cmd', 'demo-plugin:lint', 'code-review', 'clear', 'compact', 'color']);
+  // The reply does not say which are skills: those named as skills elsewhere are, matched without case.
+  assert.deepEqual(r.skills, ['user-skill', 'probe-skill', 'demo-plugin:lint']);
+  assert.deepEqual(r.terminal, ['color']);
+  assert.deepEqual(r.details['probe-cmd'], { description: 'A synthetic command for the fixture. (project)', argumentHint: '<name>' });
+  assert.deepEqual(r.details['demo-plugin:lint'].aliases, ['lint']);
+  // Stored and read back, it is the same list.
+  assert.ok(sameReported(normalizeReported(JSON.parse(JSON.stringify(r))), r));
+  // In the menu: Chat here's own first, a skill marked, and Chat here's /clear not repeated.
+  const menu = slashMenu('claude', r);
+  assert.deepEqual(menu.slice(0, 5).map((c) => c.name), ['rc', 'remote-control', 'clear', 'reset', 'new']);
+  assert.equal(menu.filter((c) => c.name === 'clear').length, 1);
+  assert.equal(menu.find((c) => c.name === 'probe-skill').kind, 'skill');
+  assert.equal(menu.find((c) => c.name === 'probe-cmd').kind, 'command');
+  // With nothing known, every name is a command.
+  assert.deepEqual(commandsFromInitialize(probeReply).skills, []);
+});
+
+test('an initialize reply without a commands list gives none', () => {
+  assert.equal(commandsFromInitialize(undefined), undefined);
+  assert.equal(commandsFromInitialize({ commands: 'x' }), undefined);
+  assert.equal(commandsFromInitialize({}), undefined);
+  assert.deepEqual(commandsFromInitialize({ commands: [] }), { commands: [], skills: [], terminal: [] });
+});
+
+test("the fallback is the newest stored list of any folder, without that folder's own names", () => {
+  const theirs = commandsFromInitialize(probeReply, ['user-skill', 'probe-skill'], ['color']);
+  const older = { commands: ['older-cmd'], skills: [], terminal: [] };
+  const stored = storeReported(storeReported({}, '/older', older), '/theirs', theirs);
+  const r = fallbackReported(stored);
+  // `(project)` names are the other folder's own: left out. Built-ins, the user's skills and plugins stay.
+  assert.deepEqual(r.commands, ['user-skill', 'demo-plugin:lint', 'code-review', 'clear', 'compact', 'color']);
+  assert.deepEqual(r.skills, ['user-skill']);
+  assert.deepEqual(r.terminal, ['color']);
+  assert.ok(!r.details['probe-cmd']);
+  // A list stored without details (before SA-142) keeps every name: nothing says which are the folder's.
+  assert.deepEqual(fallbackReported({ '/a': { commands: ['x', 'y'], skills: ['x'], terminal: [] } }), { commands: ['x', 'y'], skills: ['x'], terminal: [] });
+  // An entry of another shape is passed over; nothing stored gives none.
+  assert.deepEqual(fallbackReported({ '/bad': { commands: 'no' }, '/older': older }).commands, ['older-cmd']);
+  assert.equal(fallbackReported(undefined), undefined);
+  assert.equal(fallbackReported({}), undefined);
+  assert.equal(fallbackReported('text'), undefined);
+});
+
+test('the kinds known from every stored list', () => {
+  const stored = { '/a': { commands: ['s1', 'c1', 't1'], skills: ['s1'], terminal: ['t1'] }, '/b': { commands: ['s2'], skills: ['s2'], terminal: [] }, '/bad': 5 };
+  assert.deepEqual(storedKinds(stored), { skills: ['s1', 's2'], terminal: ['t1'] });
+  assert.deepEqual(storedKinds(undefined), { skills: [], terminal: [] });
 });
