@@ -31,7 +31,7 @@ helpers to open the sidebar, a transcript and a card's menu. So the same isolati
   shot shows `claude-opus-5-5` and a `git tag` command rather than the stand-in's own names.
 - The real `claude` and `copilot` CLIs cannot start. `claudeSessions.claudeCommand` and `copilotCommand` are plain
   `claude` and `copilot`, so a menu that shows the resume command shows what a user would see rather than the
-  harness's stub in the temp folder. Resume, Continue, Send in a terminal and New session start that command in a
+  harness's stub in the sandbox. Resume, Continue, Send in a terminal and New session start that command in a
   terminal, so the script makes sure the name finds nothing real:
   - A guard folder in the sandbox holds a `claude` and a `copilot` (`.cmd` files on Windows, shell scripts elsewhere)
     that log their name, print that the screenshot script never starts the real CLI, and exit 1. It is first on the

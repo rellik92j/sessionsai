@@ -6,7 +6,7 @@
 // The user's own VS Code, settings and ~/.claude are never read or written, and the real claude CLI is never run: the
 // chat starts the stand-in (SESSIONSAI_E2E_CLAUDE) and Resume's terminal runs a stub that only records it was called.
 
-import { copyFileSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync, existsSync } from 'node:fs';
+import { copyFileSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync, existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -44,7 +44,10 @@ export const sessionIdFor = (n) => `e2e00000-0000-4000-8000-${String(n).padStart
  * `source: 'copilot-cli'` is a GitHub Copilot CLI session instead, in the sandbox's COPILOT_HOME.
  */
 export function makeSandbox(sessions) {
-  const dir = mkdtempSync(path.join(os.tmpdir(), 'sessionsai-e2e-'));
+  const root = sandboxRoot();
+  mkdirSync(root, { recursive: true });
+  pruneSandboxes(root);
+  const dir = mkdtempSync(path.join(root, 'run-'));
   const s = {
     dir,
     userData: path.join(dir, 'user-data'),
@@ -127,7 +130,7 @@ export function makeSandbox(sessions) {
   if (process.platform === 'win32') {
     // Windows cannot run a script as a program, so the command is a copy of node.exe next to it (a hard link when the
     // volume allows) followed by the script. claudeCommand is split on whitespace unless it is a path that exists, so
-    // neither path may contain a space (the sandbox is in the temp folder, which does not).
+    // neither path may contain a space (the sandbox is under %LOCALAPPDATA%, which does not; see sandboxRoot).
     const exe = path.join(s.bin, 'claude-terminal.exe');
     try {
       linkSync(process.execPath, exe);
@@ -196,6 +199,12 @@ function vscodeEnv(s) {
   };
 }
 
+/** The e2e suite's own folder outside every checkout: `%LOCALAPPDATA%\sessionsai-e2e` on Windows, `~/.cache/sessionsai-e2e` elsewhere. */
+function e2eHome() {
+  const base = process.platform === 'win32' ? process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local') : path.join(os.homedir(), '.cache');
+  return path.join(base, 'sessionsai-e2e');
+}
+
 /**
  * Where the downloaded VS Code lives: one folder shared by every checkout and worktree, outside all of them (about
  * 1 GB, and its deep paths break `git worktree remove` on Windows when it sits inside one). SESSIONSAI_E2E_CACHE
@@ -203,8 +212,55 @@ function vscodeEnv(s) {
  */
 export function cacheDir() {
   if (process.env.SESSIONSAI_E2E_CACHE) return path.resolve(process.env.SESSIONSAI_E2E_CACHE);
-  const base = process.platform === 'win32' ? process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local') : path.join(os.homedir(), '.cache');
-  return path.join(base, 'sessionsai-e2e', 'vscode');
+  return path.join(e2eHome(), 'vscode');
+}
+
+/**
+ * Where each run's sandbox is made, beside the VS Code download. Not the temp folder: the seeded logs are back-dated by
+ * days to weeks, and Windows' temp cleanup (Storage Sense's "delete temporary files my apps aren't using") deletes
+ * files in %TEMP% that old, so a full run once lost its 9- and 40-day-old logs midway and a dozen sidebar and overview
+ * scenarios failed (SA-182). The path must contain no space (see the terminal stub in makeSandbox).
+ */
+export function sandboxRoot() {
+  return path.join(e2eHome(), 'sandboxes');
+}
+
+/** A sandbox folder untouched this long belongs to a run that died, or to an E2E_KEEP run, and is removed. */
+const SANDBOX_STALE_MS = 24 * 3600 * 1000;
+
+/**
+ * Removes sandboxes left by earlier runs: a run removes its own when it ends, but one that crashed or was killed, or
+ * kept with E2E_KEEP, stays, and outside the temp folder nothing else clears it. Only folders a day old go, so a run
+ * going on in another worktree keeps its sandbox.
+ */
+function pruneSandboxes(root) {
+  for (const name of readdirSync(root)) {
+    if (!name.startsWith('run-')) continue;
+    const dir = path.join(root, name);
+    try {
+      if (Date.now() - statSync(dir).mtimeMs > SANDBOX_STALE_MS) rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // Held open or removed by another run at the same moment: left for next time.
+    }
+  }
+}
+
+/** The folders a sandbox's seeded sessions are in: Claude Code's projects, Copilot CLI's session-state and VS Code Chat's user folder. */
+const seededDirs = (s) => [path.join(s.claudeConfig, 'projects'), path.join(s.copilot, 'session-state'), s.vscodeUser];
+
+/** Every file under the seeded sessions' folders, as the runner records them before VS Code starts. */
+export function seededFiles(s) {
+  const files = [];
+  const walk = (dir) => {
+    if (!existsSync(dir)) return;
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) walk(p);
+      else if (e.isFile()) files.push(p);
+    }
+  };
+  for (const d of seededDirs(s)) walk(d);
+  return files;
 }
 
 const LOCK_STALE_MS = 60_000;

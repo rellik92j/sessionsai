@@ -46,14 +46,26 @@ failure, `.e2e-out/` holds `<scenario>.png`, a screenshot of the window at the m
 it), and `<scenario>.events.json`, what the stand-in recorded. `E2E_KEEP=1` keeps the sandbox folder (settings,
 session logs, the events file) and prints its path.
 
+Each run's sandbox is a `run-*` folder in `%LOCALAPPDATA%\sessionsai-e2e\sandboxes` on Windows and
+`~/.cache/sessionsai-e2e/sandboxes` elsewhere, beside the VS Code download, and the run removes it when it ends. It is
+not in the temp folder: many seeded logs are back-dated by days or weeks, and Windows' temp cleanup (Storage Sense,
+"delete temporary files my apps aren't using") deletes files in `%TEMP%` that old, which once emptied a dozen sidebar
+and overview scenarios midway through a full run. A run first removes `run-*` folders a day old or more, left by a run
+that was killed or kept with `E2E_KEEP`, so a kept sandbox lasts about a day.
+
+The runner lists every file the sandbox seeded (Claude Code's `projects`, Copilot CLI's `session-state` and the VS Code
+Chat folder) before VS Code starts, and checks after each scenario that they are all still there. A seeded file that
+has gone prints `LOST <n> seeded files after <area>/<scenario>` with the first few paths, and the run ends with a
+failing `harness/seeded-logs` result, so a scenario that fails for want of its sessions points at the real cause.
+
 Windows is where it has been run. The harness has a POSIX terminal stub too, but has not been run on macOS or Linux.
 
 ## What keeps it isolated
 
 - **VS Code** is the copy in the shared cache folder above, started with a throwaway `--user-data-dir` and `--extensions-dir` in a
-  temp folder (`sessionsai-e2e-*`), so the user's own VS Code, settings and extensions are never touched. Environment
+  sandbox folder of the run's own, so the user's own VS Code, settings and extensions are never touched. Environment
   variables starting `VSCODE_` or `ELECTRON_` are dropped, so it cannot attach to a VS Code that is already running.
-- **Sessions** come from a temp `CLAUDE_CONFIG_DIR` holding one synthetic session per scenario. The settings point
+- **Sessions** come from a sandbox `CLAUDE_CONFIG_DIR` holding one synthetic session per scenario. The settings point
   `claudeSessions.projectsDir`, `copilotDir` and `vscodeUserDir` into the sandbox, so the real `~/.claude`, `~/.copilot`
   and VS Code chat folders are never read.
 - **`claudeSessions.sources`**, which tools' sessions the sidebar starts on, is set once for the whole run by
@@ -445,7 +457,7 @@ Area `transcript`, `test/e2e/scenarios/transcript.mjs`, reading a session as a c
 | `transcript-search-highlights` | Searching in the sidebar and opening the session into an empty editor area marks every match in message text (not in a tool call), starts at the first ("1 of 3", in view); the new tab takes the keyboard without a click, F3 and Shift+F3 move and wrap, Escape clears. No box around a webview is left scrolled (`scrolledWebviews`). |
 | `transcript-details-panel` | The panel's sections count and list changed files (with New), to-dos, skills and prompts; a section folds and opens; a folded one (Web) opens; clicking a prompt scrolls to it and flashes it, and leaves no box around a webview scrolled. |
 | `transcript-compare-markdown` | With `*.md` associated to the markdown preview (`withEditorAssociations`), a session that edited `notes.md` in a repository whose one commit is from before the session: Compare with before the session on its Changed files row opens `notes.md (at <commit>, before the session) ↔ now` as a text diff editor, the file then (`helo world`) on the left and now (`hello world`) on the right, with no markdown preview. The same row's file then opens in the preview, so the association held. |
-| `transcript-commit-changes` | A session that committed in a repository of its own, built in the sandbox's temp folder as the sandbox is made: a first commit, then the session's, which changes `app.txt`, adds `added.txt`, deletes `gone.txt` and fixes a typo in `notes.md`. The session's cwd is that repository, so its card is in a project group of its own, which the scenario opens and closes again. With `*.md` associated to the markdown preview (`withEditorAssociations`), the commit's row in Session details opens a multi-file changes editor titled `<short hash> <subject>`, with one entry per file: `app.txt` before and after, `added.txt` with an empty left side, `gone.txt` with an empty right side, and `notes.md` as a text diff (`helo world` against `hello world`), with no markdown preview. The row's hover action then opens the commit's message with its stat (`4 files changed`). |
+| `transcript-commit-changes` | A session that committed in a repository of its own, built in the sandbox's work folder as the sandbox is made: a first commit, then the session's, which changes `app.txt`, adds `added.txt`, deletes `gone.txt` and fixes a typo in `notes.md`. The session's cwd is that repository, so its card is in a project group of its own, which the scenario opens and closes again. With `*.md` associated to the markdown preview (`withEditorAssociations`), the commit's row in Session details opens a multi-file changes editor titled `<short hash> <subject>`, with one entry per file: `app.txt` before and after, `added.txt` with an empty left side, `gone.txt` with an empty right side, and `notes.md` as a text diff (`helo world` against `hello world`), with no markdown preview. The row's hover action then opens the commit's message with its stat (`4 files changed`). |
 | `transcript-prompt-cost` | Each prompt shows `$0.10 · 2m` style cost and duration beside it, and the details panel's prompts show the same figures. |
 | `transcript-live-update` | Records appended to an open session's log appear in the tab in place (the page is not rebuilt, the reader's scroll stays), the new-messages dot shows when scrolled up and clears on Jump to latest, and at the bottom the page follows along. |
 | `transcript-other-branch` | A reply appended to the log from a second writer, parented on the first answer, shows in place with the "other branch" pill, under the question it answers. |
