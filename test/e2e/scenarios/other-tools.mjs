@@ -573,6 +573,11 @@ const scenarios = [
         try {
           await selectText(frame, '.conversation .msg.assistant .md', 'Done, the guard now runs once.');
           await waitFor('Quote in reply to show', () => frame.$eval('#quote-reply', (b) => !b.hidden), 5_000);
+          // Hovered, the button stays opaque: the text behind it must not show through the label.
+          await frame.hover('#quote-reply');
+          const bg = await frame.$eval('#quote-reply', (b) => getComputedStyle(b).backgroundColor);
+          // rgb(...) is opaque; a see-through colour is rgba(..., a) or color(srgb ... / a).
+          assert(/^rgb\(/.test(bg) || /(,|\/)\s*(1|100%)\s*\)$/.test(bg), `Quote in reply is see-through on hover (${bg})`);
           await frame.click('#quote-reply');
           await waitFor('the quote to reach the box', async () => (await frame.inputValue('#composer-input')) === '> Done, the guard now runs once.\n\n', 5_000);
           await frame.fill('#composer-input', '');
