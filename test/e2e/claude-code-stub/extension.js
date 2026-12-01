@@ -4,7 +4,8 @@
 //
 // It also reports the `claudeSessions.*` user settings as VS Code sees them: a `settings` line when it starts and
 // another each time they change, with each setting's user (global) value. A scenario that edits settings.json waits
-// for that line rather than for a fixed time, since the extensions read the same configuration.
+// for that line rather than for a fixed time, since the extensions read the same configuration. A change to
+// `workbench.editorAssociations` is reported the same way, as an `editor-associations` line.
 
 const { appendFileSync } = require('node:fs');
 const vscode = require('vscode');
@@ -37,6 +38,10 @@ function activate(context) {
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (e.affectsConfiguration('claudeSessions')) {
         record({ event: 'settings', values: userSettings() });
+      }
+      // `withEditorAssociations` in harness.mjs waits for this, the same way, after it writes settings.json.
+      if (e.affectsConfiguration('workbench.editorAssociations')) {
+        record({ event: 'editor-associations', values: vscode.workspace.getConfiguration('workbench').inspect('editorAssociations')?.globalValue ?? {} });
       }
     }),
   );

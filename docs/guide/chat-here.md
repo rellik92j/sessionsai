@@ -70,6 +70,8 @@ A card for a file edit (Claude's Edit, MultiEdit or Write tools) has two more bu
 
 Answering the card in any way closes its diffs. Closing a diff yourself answers nothing. Closing the editable one drops your edits, and the card offers **Edit, then allow** again.
 
+Both diffs open in VS Code's text diff editor, even for a file type you have set to open in another editor, such as Markdown files in the preview. They show inline or side by side as your **Diff Editor: Render Side By Side** setting says.
+
 ### Allow for this session
 
 When Claude Code offers a standing permission for the request, the card also has **Allow for this session**. It lets the call run and grants what the card lists (for example every call of a tool, or access to a folder) for as long as this chat runs, so you aren't asked again. The grant ends when you close the tab, press **End chat** or change the permission mode, and nothing is written to your settings files.

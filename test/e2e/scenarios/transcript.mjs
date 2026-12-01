@@ -7,9 +7,10 @@
 // for a subagent's own log), written before VS Code starts. The ones that watch a log grow append to it through the
 // `Log` that built it.
 
-import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { assert, copied, events, frameWith, logPath, openCommandPalette, openTranscript, resetWorkbench, scrolledWebviews, sidebar, transcript, waitFor } from '../harness.mjs';
+import { assert, copied, events, frameWith, logPath, MARKDOWN_PREVIEW, markdownPreviewOpen, openCommandPalette, openTranscript, resetWorkbench, scrolledWebviews, sidebar, tab, textDiffOriginal, textDiffShows, transcript, waitFor, withEditorAssociations } from '../harness.mjs';
 
 // ---------- building logs ----------
 
@@ -286,6 +287,41 @@ function detailsLog(log) {
   log.text(65, `Caching added.\n\n${filler(20)}`);
   log.user(90, 'Third prompt: write it up.');
   log.text(95, `Written up.\n\n${filler(20)}`);
+}
+
+// ---------- compare a markdown file with before the session ----------
+
+const COMPARE_PROMPT = 'E2E transcript compare a markdown file';
+
+/** A markdown file in a repository of its own, beside the work folder: what the session edited. */
+const compareFile = (cwd) => path.join(path.dirname(cwd), 'e2e-compare-repo', 'notes.md');
+
+function compareLog(log) {
+  log.user(0, COMPARE_PROMPT);
+  const edit = log.tool(5, 'Edit', { file_path: compareFile(log.cwd), old_string: 'helo world', new_string: 'hello world' });
+  log.result(6, edit, 'Edited.');
+  log.text(10, 'The typo is fixed.');
+}
+
+/**
+ * Makes the repository for `compareFile`: one commit, dated before the session (its log starts 30 hours ago), with
+ * the file as it was, then the file as the session left it.
+ */
+function makeCompareRepo(file) {
+  const repo = path.dirname(file);
+  mkdirSync(repo, { recursive: true });
+  writeFileSync(file, '# Notes\n\nhelo world\n');
+  const date = new Date(Date.now() - 3 * 24 * 3600 * 1000).toISOString();
+  const git = (...args) =>
+    execFileSync('git', ['-c', 'user.name=E2E', '-c', 'user.email=e2e@example.invalid', '-c', 'commit.gpgsign=false', ...args], {
+      cwd: repo,
+      env: { ...process.env, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date },
+      stdio: 'pipe',
+    });
+  git('init', '-q');
+  git('add', '.');
+  git('commit', '-q', '-m', 'Add notes');
+  writeFileSync(file, '# Notes\n\nhello world\n');
 }
 
 // ---------- cost ----------
@@ -936,6 +972,44 @@ export default {
         // and before the page kept the click to itself, VS Code's own handling of it scrolled the box by 4 px.
         const boxes = await scrolledWebviews(ctx.page);
         assert(!boxes.length, `the jump left the workbench's box around a webview scrolled: ${JSON.stringify(boxes)}`);
+      },
+    },
+    {
+      // Compare with before the session on a .md file while *.md opens in the markdown preview (SA-172): the diff is
+      // VS Code's text diff editor, not two previews. Opening the file itself then shows the preview, so the
+      // association did hold in the window.
+      name: 'transcript-compare-markdown',
+      prompt: COMPARE_PROMPT,
+      log: (info) => logOf(info, compareLog),
+      async run(ctx) {
+        const file = compareFile(ctx.s.work);
+        makeCompareRepo(file);
+        const openSide = async () => {
+          if (!(await (await page(ctx)).$eval('body', (b) => b.classList.contains('side-open')))) await (await page(ctx)).click('#side-toggle');
+          await waitFor('the details panel to open', async () => (await page(ctx)).isVisible('#side-body'));
+        };
+        await withEditorAssociations(ctx, MARKDOWN_PREVIEW, async () => {
+          await openTranscript(ctx);
+          await openSide();
+          const row = 'details[data-section="changed"] li.has-actions';
+          assert(/notes\.md/.test((await text(ctx, row))[0] ?? ''), `the changed file should be notes.md: ${JSON.stringify(await text(ctx, row))}`);
+          // The row's actions show while it is hovered.
+          await (await page(ctx)).hover(row);
+          await (await page(ctx)).click(`${row} button[data-cmd="compareFile"]`);
+          const diffTab = ctx.page.locator('.tabs-container .tab', { hasText: 'notes.md (at ' });
+          await waitFor('the compare tab to open', async () => (await diffTab.count()) === 1, 10_000);
+          assert(/before the session\) ↔ now/.test((await diffTab.textContent()) ?? ''), `the compare tab is titled "${await diffTab.textContent()}"`);
+          await waitFor('a text diff editor with the file now on its right', () => textDiffShows(ctx.page, 'hello world'), 10_000);
+          const original = await textDiffOriginal(ctx.page);
+          assert(original.includes('helo world'), `the diff's left side should hold the file before the session: ${JSON.stringify(original)}`);
+          assert(!(await markdownPreviewOpen(ctx.page)), 'a markdown preview opened for the compare');
+          // The file itself, from the same row, does open in the preview: the association holds in this window. The
+          // compare took the transcript's place in its group, so the transcript's tab comes back to the front first.
+          await tab(ctx).click();
+          await openSide();
+          await (await page(ctx)).click(`${row} .side-row`);
+          await waitFor('notes.md to open in the markdown preview', () => markdownPreviewOpen(ctx.page), 10_000);
+        });
       },
     },
     {

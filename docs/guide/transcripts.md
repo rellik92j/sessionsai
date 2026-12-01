@@ -61,7 +61,7 @@ The **Session details** panel (the sidebar button at the top right) lists what t
 
 Each subagent's row shows how many tool calls it made and the tokens it used (counted the same way as the **Tokens** tile). While a subagent is running, its row also shows what it is doing now, such as `Bash: npm test` or `Thinking…`, and keeps up as it works; the same step appears beside it in the [notice above the message box](#sessions-that-are-still-running). When it finishes, the step goes and the totals stay.
 
-Hover a changed file to compare it with how it was before the session (the last commit before the session started, against the file now), see only the session's own edits, or find the other sessions that changed it. Click a skill to find the other sessions that used it.
+Hover a changed file to compare it with how it was before the session (the last commit before the session started, against the file now), see only the session's own edits, or find the other sessions that changed it. The comparison opens in VS Code's text diff editor, even for a file type you have set to open in another editor, such as Markdown files in the preview, and shows inline or side by side as your **Diff Editor: Render Side By Side** setting says. Click a skill to find the other sessions that used it.
 
 ## The top bar
 

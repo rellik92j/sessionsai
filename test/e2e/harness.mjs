@@ -564,6 +564,63 @@ export const logged = async (ctx, needle) =>
 /** The tab of the session's transcript in the editor area. */
 export const tab = (ctx) => ctx.page.locator('.tabs-container .tab', { hasText: ctx.title }).first();
 
+/** Markdown files open in the markdown preview, as a person can set in `workbench.editorAssociations` (SA-172). */
+export const MARKDOWN_PREVIEW = { '*.md': 'vscode.markdown.preview.editor' };
+
+/**
+ * Runs `fn` with `associations` as the test window's `workbench.editorAssociations` user setting, then removes the
+ * setting again, whether `fn` passed or not. Each change returns once VS Code has read it from settings.json: the
+ * Claude Code stub reports the setting as VS Code sees it (`editor-associations` events), and this waits for that
+ * rather than for a fixed time.
+ */
+export async function withEditorAssociations(ctx, associations, fn) {
+  const file = path.join(ctx.s.userData, 'User', 'settings.json');
+  const reported = () => events(ctx.s).filter((e) => e.event === 'editor-associations');
+  const set = async (value) => {
+    // The stub reports a change only once it has started, which its first `settings` line shows.
+    await waitFor('the Claude Code stub to start', () => events(ctx.s).some((e) => e.event === 'settings'), 20_000);
+    const since = reported().at(-1)?.i ?? -1;
+    const settings = JSON.parse(readFileSync(file, 'utf8'));
+    if (value === undefined) delete settings['workbench.editorAssociations'];
+    else settings['workbench.editorAssociations'] = value;
+    writeFileSync(file, JSON.stringify(settings, null, 2));
+    const want = JSON.stringify(value ?? {});
+    await waitFor(`VS Code to pick up workbench.editorAssociations = ${want}`, () => reported().some((e) => e.i > since && JSON.stringify(e.values) === want), 10_000);
+  };
+  await set(associations);
+  try {
+    return await fn();
+  } finally {
+    await set(undefined);
+  }
+}
+
+/**
+ * Whether the editor area shows VS Code's text diff editor with `needle` on its right (modified) side, its last
+ * `.view-lines` whether the diff is inline or side by side. A diff that opened in a custom editor, such as the markdown
+ * preview, has no `.monaco-diff-editor`. Monaco draws spaces as no-break spaces.
+ */
+export const textDiffShows = (page, needle) =>
+  page.evaluate((n) => {
+    const right = [...document.querySelectorAll('.monaco-diff-editor .view-lines')].at(-1);
+    if (!right) throw new Error('no text diff editor is open');
+    const text = (right.textContent || '').replace(/ /g, ' ');
+    if (!text.includes(n)) throw new Error(`the diff's right side shows ${JSON.stringify(text.slice(0, 200))}`);
+    return true;
+  }, needle);
+
+/** The text of the text diff editor's left (original) side, its first `.view-lines`, with spaces as spaces. */
+export const textDiffOriginal = (page) =>
+  page.evaluate(() => (document.querySelector('.monaco-diff-editor .view-lines')?.textContent || '').replace(/ /g, ' '));
+
+/** Whether a markdown preview is open: a webview whose page has the preview's `.markdown-body`. */
+export async function markdownPreviewOpen(page) {
+  for (const f of page.frames()) {
+    if (!f.isDetached() && (await f.$('.markdown-body').catch(() => null))) return true;
+  }
+  return false;
+}
+
 /**
  * Clicks `item`, an item (`.monaco-menu .action-item`) of a menu that is open, so that its action runs. Every e2e
  * click on a VS Code menu item goes through here.
