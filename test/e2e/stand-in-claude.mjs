@@ -37,6 +37,7 @@
 // synthetic link on example.invalid; it never connects anywhere.
 // `--model` and the set_model control request pick the model init and the assistant records report: an alias resolves
 // to claude-<alias>-stand-in, a name with "unknown" in it is refused, and with neither it is claude-stand-in.
+// With no --permission-mode, --model or --effort, the folder's `.claude/settings.json` decides each, if it sets one.
 // `--effort` and an apply_flag_settings control request with `effortLevel` set the level each assistant record logs as
 // its `effort` (doc section 16a), from the next turn; with neither, the records have none. The request is noted as
 // `effort-set`.
@@ -85,17 +86,33 @@ const args = process.argv.slice(2);
 // written only once the first message comes, before that turn's init names the session, as Claude Code does.
 const newSession = !args.includes('--resume') && !args.includes('--no-session-persistence');
 const sessionId = newSession ? randomUUID() : args[args.indexOf('--resume') + 1];
+/**
+ * The folder's project settings, `.claude/settings.json` (SA-86): with no flag for them, its `permissions.defaultMode`,
+ * `model` and `effortLevel` decide the mode, model and effort, as Claude Code's do. Only that one file is read; the
+ * sandbox has no user or managed settings, and no scenario but the one that writes it has the file.
+ */
+const projectSettings = (() => {
+  try {
+    const s = JSON.parse(readFileSync(path.join(process.cwd(), '.claude', 'settings.json'), 'utf8'));
+    return s && typeof s === 'object' ? s : {};
+  } catch {
+    return {};
+  }
+})();
 // A `setMode` grant (Allow for this session) changes it for the rest of the process, as Claude Code does.
-let permissionMode = args.includes('--permission-mode') ? args[args.indexOf('--permission-mode') + 1] : 'default';
+let permissionMode = args.includes('--permission-mode') ? args[args.indexOf('--permission-mode') + 1] : projectSettings.permissions?.defaultMode || 'default';
 /**
  * The full name an alias resolves to, as Claude Code resolves `sonnet` to `claude-sonnet-…` (doc section 16): a stand-in
  * name per family, and a name with `unknown` in it is refused, as Claude Code refuses a model it does not have.
  */
 const resolveModel = (m) => (/^(opus|sonnet|haiku|fable)$/.test(m) ? `claude-${m}-stand-in` : /unknown/.test(m) ? undefined : m);
 /** The model each turn runs on: `--model` resolved, else MODEL; a `set_model` control request changes it from the next turn. */
-let model = (args.includes('--model') && resolveModel(args[args.indexOf('--model') + 1])) || MODEL;
-/** The effort level each turn runs at: `--effort`, changed by apply_flag_settings; none leaves it off the records. */
-let effort = args.includes('--effort') ? args[args.indexOf('--effort') + 1] : undefined;
+let model = (args.includes('--model') ? resolveModel(args[args.indexOf('--model') + 1]) : projectSettings.model && resolveModel(projectSettings.model)) || MODEL;
+/**
+ * The effort level each turn runs at: `--effort`, else the project settings' `effortLevel`, changed by
+ * apply_flag_settings; none leaves it off the records.
+ */
+let effort = args.includes('--effort') ? args[args.indexOf('--effort') + 1] : projectSettings.effortLevel;
 /** `Bash(<rule>)` allow rules granted for this process by Allow for this session. */
 const sessionRules = new Set();
 /** What a "session" request offers: Claude Code's own suggestion shapes (doc section 6a). */

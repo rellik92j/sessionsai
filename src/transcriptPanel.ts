@@ -13,7 +13,9 @@ import {
   ChatMessage,
   CHAT_MODELS,
   ClaudeChat,
+  DEFAULT_PERMISSION_MODE,
   EFFORTS,
+  FOLLOW_CLAUDE_CODE,
   isChatEffort,
   isChatModel,
   isClearCommand,
@@ -24,6 +26,7 @@ import {
   MAX_MESSAGE_IMAGE_BYTES,
   PermissionMode,
   PermissionPiece,
+  pickerMode,
   RECENT_WRITE_MS,
   remoteCommand,
   resolveClaudeExecutable,
@@ -32,6 +35,7 @@ import {
   startingPermissionMode,
 } from './claudeChat';
 import { attentionMessage, chatAttention, ChatSeen } from './chatNotify';
+import { claudeDefaults, ClaudeDefaults, settingsFiles } from './claudeSettings';
 import { chatModes, chatSpeaker, chatStateMessage, liveTodos, NoticeButton, renderLive, renderTodos } from './chatView';
 import { COPILOT_EXECUTABLE, CopilotChat, DEFAULT_COPILOT_MODE, isCopilotMode } from './copilotChat';
 import { killTurnTree, turnSpawnOptions } from './copilotProcess';
@@ -130,6 +134,17 @@ interface TranscriptTab {
    * only started in comes from the setting again, so a setting changed meanwhile reaches the next session.
    */
   chatModePicked?: boolean;
+  /**
+   * Claude Code only: the tab's chats leave the mode to Claude Code's own settings (the setting's FOLLOW_CLAUDE_CODE,
+   * SA-86), so they start with no --permission-mode, and chatMode is what those settings give, a mode the picker has
+   * no entry for named as the CLI names it. Ends when a mode is picked.
+   */
+  chatFollows?: boolean;
+  /**
+   * Claude Code only: what its settings give a chat in the session's folder (mode, model, effort), read as the tab
+   * opens or switches session and again as a chat starts. The pickers show it until something is picked or reported.
+   */
+  chatDefaults?: ClaudeDefaults;
   /**
    * Claude Code only: the mode the picker showed when Plan was last picked in this tab. A plan card's main approve
    * button goes back to it (SA-186), in this chat and in one the tab starts later.
@@ -372,7 +387,7 @@ function notePlanPick(tab: { chatBeforePlan?: PermissionMode }, picked: string, 
  * in the tab, else the session's own from its log. None when nothing says (a new session before its first reply).
  */
 const shownModel = (tab: TranscriptTab): string | undefined =>
-  isClaude(tab.session) ? (tab.chat?.status.model ?? tab.chatModel ?? tab.session.model) : undefined;
+  isClaude(tab.session) ? (tab.chat?.status.model ?? tab.chatModel ?? (tab.chatDefaults?.model ? undefined : tab.session.model)) : undefined;
 
 /**
  * What the effort picker shows (Claude Code only): the level picked in the tab (none is Default), and the level the
@@ -380,6 +395,52 @@ const shownModel = (tab: TranscriptTab): string | undefined =>
  */
 const shownEffort = (tab: TranscriptTab): { picked?: string; used?: string } | undefined =>
   isClaude(tab.session) ? { picked: tab.chatEffort, used: tab.session.usage?.effort } : undefined;
+
+/**
+ * What Claude Code's settings give the tab's pickers (SA-86): whether the mode is theirs (no mode picked), and the model
+ * and effort a process with no --model or --effort runs on, each with where it came from. A Claude Code process started
+ * with no --model takes the settings' model on resume too, not the session's last (checked against 2.1.333), so the
+ * model picker shows it in place of the log's until a process reports one.
+ */
+function shownDefaults(tab: TranscriptTab) {
+  if (!isClaude(tab.session)) {
+    return undefined;
+  }
+  const status = (tab.chat ?? tab.ending)?.status;
+  const d = tab.chatDefaults;
+  return {
+    mode: status ? !!status.modeFromSettings : !!tab.chatFollows,
+    modeSource: status?.modeFromSettings || (!status && tab.chatFollows) ? d?.mode?.source : undefined,
+    model: d?.model,
+    effort: d?.effort,
+  };
+}
+
+/** What Claude Code's settings give a chat in the session's folder (Claude Code only), read now. */
+function readDefaults(session: SessionInfo): ClaudeDefaults | undefined {
+  if (!isClaude(session)) {
+    return undefined;
+  }
+  const folder = projectPath(session);
+  return claudeDefaults(settingsFiles(folder ? launchFolder(folder) : undefined));
+}
+
+/** The mode the picker shows for what Claude Code's settings give: a picker mode, or the CLI's name for one it lacks. */
+const settingsShownMode = (d: ClaudeDefaults | undefined): string => {
+  const cli = d?.mode?.value ?? 'default';
+  return pickerMode(cli, DEFAULT_PERMISSION_MODE) ?? cli;
+};
+
+/**
+ * Sets a tab's starting mode from the `claudeSessions.chatPermissionMode` setting, and reads Claude Code's settings for
+ * the session: as the tab opens, and as it switches to a session with no mode picked.
+ */
+function applyStartMode(tab: Pick<TranscriptTab, 'chatMode' | 'chatFollows' | 'chatDefaults'>, session: SessionInfo): void {
+  tab.chatDefaults = readDefaults(session);
+  const start = defaultChatMode(session);
+  tab.chatFollows = start === FOLLOW_CLAUDE_CODE;
+  tab.chatMode = tab.chatFollows ? settingsShownMode(tab.chatDefaults) : start;
+}
 
 /**
  * The to-do panel's contents (Claude Code's Chat here only): the list the log leaves, carried on through the calls of
@@ -394,8 +455,9 @@ function chatTodos(tab: TranscriptTab): string {
 }
 
 /**
- * The mode a new chat starts in: for Claude Code, the `claudeSessions.chatPermissionMode` setting ("Ask me" unless it
- * says otherwise), read as the tab opens or switches to the session; for Copilot CLI, which cannot ask, read only.
+ * The mode a new chat starts in: for Claude Code, the `claudeSessions.chatPermissionMode` setting (FOLLOW_CLAUDE_CODE,
+ * Claude Code's own settings, unless it names a mode), read as the tab opens or switches to the session; for Copilot
+ * CLI, which cannot ask, read only.
  */
 const defaultChatMode = (session: SessionInfo): string =>
   sourceOf(session) === 'copilot-cli'
@@ -1287,11 +1349,18 @@ export class TranscriptPanels {
       tab.session = session;
       // The preview tab may switch to a session of another tool, whose chat has other modes. A mode it only started in
       // is the setting's, read again for the new session; one the user picked stays. A chat's own tab never switches.
-      const kept = switched && !tab.chatModePicked ? undefined : chatModeFor(session, tab.chatMode);
+      const kept = switched && !tab.chatModePicked ? undefined : tab.chatFollows && !tab.chatModePicked ? tab.chatMode : chatModeFor(session, tab.chatMode);
       if (!kept) {
         tab.chatModePicked = false;
+        applyStartMode(tab, session);
+      } else {
+        tab.chatMode = kept;
+        // What Claude Code's settings give may have changed since the tab read them.
+        tab.chatDefaults = readDefaults(session);
+        if (tab.chatFollows && !tab.chat) {
+          tab.chatMode = settingsShownMode(tab.chatDefaults);
+        }
       }
-      tab.chatMode = kept ?? defaultChatMode(session);
       if (switched) {
         tab.notice = undefined;
         tab.remoteStarting = undefined;
@@ -1382,9 +1451,10 @@ export class TranscriptPanels {
       preview,
       run,
       queue: Promise.resolve(),
-      chatMode: defaultChatMode(session),
+      chatMode: '',
       focusMovesAtOpen: this.focusMoves,
     };
+    applyStartMode(tab, session);
     if (preview) {
       this.preview = tab;
     } else {
@@ -1605,6 +1675,7 @@ export class TranscriptPanels {
             notePlanPick(tab, mode, (tab.chat ?? tab.ending)?.status.mode ?? tab.chatMode);
             tab.chatMode = mode;
             tab.chatModePicked = true;
+            tab.chatFollows = false;
             tab.chat?.setMode(mode);
             this.postChat(tab);
           }
@@ -1793,6 +1864,7 @@ export class TranscriptPanels {
       notePlanPick(tab, sent, (tab.chat ?? tab.ending)?.status.mode ?? tab.chatMode);
       tab.chatMode = sent;
       tab.chatModePicked = true;
+      tab.chatFollows = false;
     }
     if (tab.waiting) {
       // Already waiting for an ended chat: this one goes after the others, with the new chat.
@@ -1869,6 +1941,11 @@ export class TranscriptPanels {
         onUnsent: (texts: string[], images?: ChatImage[]) => setTimeout(() => panelPost(tab, restoreMessage(texts, images)), 0),
         log: (line: string) => logChat(`${session.id.slice(0, 8)} ${line}`),
       };
+      if (tab.chatFollows) {
+        // Read again as the chat starts: the picker showed what the settings said when the tab last read them.
+        tab.chatDefaults = readDefaults(session);
+        tab.chatMode = settingsShownMode(tab.chatDefaults);
+      }
       const mode = tab.chatMode;
       tab.chat =
         sourceOf(session) === 'copilot-cli'
@@ -1885,6 +1962,8 @@ export class TranscriptPanels {
                 }
               },
               mode: isPermissionMode(mode) ? mode : 'ask',
+              // Following Claude Code's settings: no --permission-mode until a mode is picked (SA-86).
+              settingsMode: tab.chatFollows && isClaude(session) ? (tab.chatDefaults?.mode?.value ?? 'default') : undefined,
               beforePlan: tab.chatBeforePlan,
               // A new session's tab included: the model picked before the first message applies from the first turn.
               model: tab.chatModel,
@@ -2117,7 +2196,7 @@ export class TranscriptPanels {
     });
     // A card answered any way (or gone with its chat) takes its diff editors with it (SA-123).
     void this.diffs.settle(tab, new Set(pendingCards(chat).map((c) => c.requestId)));
-    panelPost(tab, chatStateMessage(status, tab.chatMode, waiting.length, !!tab.remoteStarting, shownModel(tab), shownEffort(tab)));
+    panelPost(tab, chatStateMessage(status, tab.chatMode, waiting.length, !!tab.remoteStarting, shownModel(tab), shownEffort(tab), shownDefaults(tab)));
   }
 
   /**
@@ -2415,7 +2494,7 @@ export class TranscriptPanels {
                 shownChat || tab.waiting?.length || tab.notice
                   ? renderLive(shownChat?.live.pieces ?? [], !!shownChat?.status.busy, tab.waiting, chatSpeaker(sourceOf(session)), tab.notice, noticeButton(tab.notice), !!shownChat?.status.sendNow, (rid) => this.diffs.state(tab, rid))
                   : '',
-              state: chatStateMessage(shownChat?.status, tab.chatMode, tab.waiting?.length, !!tab.remoteStarting, shownModel(tab), shownEffort(tab)),
+              state: chatStateMessage(shownChat?.status, tab.chatMode, tab.waiting?.length, !!tab.remoteStarting, shownModel(tab), shownEffort(tab), shownDefaults(tab)),
               todos: chatTodos(tab),
               commands: slashMenu(sourceOf(session), isClaude(session) ? this.reportedCommands(session) : undefined),
             }

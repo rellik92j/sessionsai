@@ -47,9 +47,13 @@ Closing the tab sends nothing. Closing the window gives a running reply a moment
 
 ## Permission modes and cards
 
-The bar above the box picks the permission mode: **Ask me** (the default), Accept edits, Plan, Auto, or **Decline prompts**. To start every chat in another mode, for example Auto, set `claudeSessions.chatPermissionMode`. If Claude Code does not take a mode (Auto where your Claude Code version or account does not offer it, say), the chat tells you and the picker shows the mode Claude Code runs in.
+The bar above the box picks the permission mode: **Ask me**, Accept edits, Plan, Auto, or **Decline prompts**.
 
-Changing between Ask me and Decline prompts takes effect at once; changing to any other mode restarts Claude Code between turns.
+Until you pick one, a chat starts in the mode your own Claude Code settings give: `permissions.defaultMode` in your managed settings, the project's `.claude/settings.local.json` or `.claude/settings.json`, or your `~/.claude/settings.json`, whichever Claude Code puts first. The picker shows that mode marked **(Claude Code default)**, and its tooltip says which file it came from. With no `defaultMode` anywhere, that is Ask me. A mode the picker has no entry for, such as `dontAsk` or `bypassPermissions`, shows under that name; you can't pick it here. Once the chat runs, the picker shows the mode Claude Code reports. Cards still ask you about anything the mode leaves to you.
+
+To start every chat in one mode whatever your Claude Code settings say, for example Auto, set `claudeSessions.chatPermissionMode`. Its default used to be Ask me; set it to `ask` to keep that. If Claude Code does not take a mode (Auto where your Claude Code version or account does not offer it, say), the chat tells you and the picker shows the mode Claude Code runs in.
+
+Changing between Ask me and Decline prompts takes effect at once; changing to any other mode restarts Claude Code between turns. A mode you pick holds for the rest of the chat, and for chats the tab starts afterwards.
 
 ### Permission cards
 
@@ -106,7 +110,7 @@ Decline prompts declines everything that needs approval without asking, with a n
 
 ## Model
 
-Next to the permission mode, the bar shows the model the chat runs on: the session's own model until you pick another, and once a chat runs, the one Claude Code reports (hover it for the full model name). Pick **Opus**, **Sonnet**, **Haiku** or **Fable** (each the latest of its family) to switch.
+Next to the permission mode, the bar shows the model the chat runs on: the session's own model until you pick another, and once a chat runs, the one Claude Code reports (hover it for the full model name). If your Claude Code settings name a model (`model` in a settings file, or the `ANTHROPIC_MODEL` environment variable), Claude Code starts on that one, so before the chat runs the picker shows it marked **(Claude Code default)**. Pick **Opus**, **Sonnet**, **Haiku** or **Fable** (each the latest of its family) to switch.
 
 The change applies from your next message, without restarting Claude Code; picked while Claude is replying, it takes effect once that reply is done. Every chat the tab starts afterwards, after **End chat** say, runs on the model you picked too. If Claude Code can't switch (your account doesn't offer that model, for example), the chat says so and stays on the model it had.
 
@@ -114,7 +118,7 @@ The pick belongs to the tab: it doesn't change your Claude Code settings, and ke
 
 ## Effort
 
-Next to the model, pick the effort level Claude works at: **Default** (whatever your Claude Code settings say), **low**, **medium**, **high**, **xhigh** or **max**, the same levels **New Claude Code Session…** offers. The picker starts on **Default**. The level the session's last reply ran at is marked **(last used)**.
+Next to the model, pick the effort level Claude works at: **Default** (whatever your Claude Code settings say), **low**, **medium**, **high**, **xhigh** or **max**, the same levels **New Claude Code Session…** offers. The picker starts on **Default**. If your Claude Code settings give a level (`effortLevel` in a settings file, or the `CLAUDE_CODE_EFFORT_LEVEL` environment variable), Default shows it, for example **low (Claude Code default)**. The level the session's last reply ran at is marked **(last used)**.
 
 As with the model, a new level applies from your next message without restarting Claude Code, and picked while Claude is replying, it takes effect once that reply is done. Every chat the tab starts afterwards uses it too. Pick **Default** again to go back to your Claude Code settings.
 
@@ -160,7 +164,7 @@ Turn it off with the button, **Turn off**, or `/rc off`. It also goes off when y
 
 It starts in your workspace folder; with several folders open you pick one, and with none you choose a folder. If the folder's `.claude/agents/` or your `~/.claude/agents/` has agents, you then pick which one the session starts as (passed as `claude --agent <name>`), or **Default** for none. The tab shows the agent you picked, and the session keeps it for every later message. With no agents there is no such step.
 
-The tab is empty, with the message box on Chat here and the permission picker set as for any chat: whatever mode you pick before the first message is the mode Claude Code starts in. The model and effort pickers show **Default** (whatever your Claude Code settings say) until you pick something, and a model or effort level picked before the first message is the one the session starts on.
+The tab is empty, with the message box on Chat here and the permission picker set as for any chat: whatever mode you pick before the first message is the mode Claude Code starts in. The model and effort pickers show **Default**, or the model and level your Claude Code settings give marked **(Claude Code default)**, until you pick something, and a model or effort level picked before the first message is the one the session starts on.
 
 Nothing runs until you send that first message, so closing the tab before then leaves no process and no session behind. The first message starts Claude Code in the background as Chat here does for an existing session. Once Claude Code has started the session, the tab becomes its transcript, named after your first prompt, and the session shows in the sidebar by itself. Until then the tab has no Resume, Continue or Remote Control, since there is no session yet to act on; they appear once it has started.
 

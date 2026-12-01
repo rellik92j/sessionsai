@@ -19,6 +19,7 @@ import {
   pickerMode,
   SessionGrant,
 } from './claudeChat';
+import { FromSettings, SettingsSource, SOURCE_NAMES } from './claudeSettings';
 import { COPILOT_MODES, CopilotMode } from './copilotChat';
 import { shortArgs, type SessionSource } from './sessionParser';
 import { escapeHtml, formatUsd } from './format';
@@ -562,11 +563,25 @@ export interface NoticeButton {
 }
 
 /**
+ * Where a value the pickers show came from, for their tooltips: a settings file, or the environment variable `envVar`.
+ * None: no settings file sets it, so it is Claude Code's built-in default.
+ */
+export function settingsSourceText(source: SettingsSource | undefined, envVar = 'an environment variable'): string {
+  return !source
+    ? "Claude Code's built-in default: none of its settings files sets one"
+    : source === 'env'
+      ? `from ${envVar}, which Claude Code takes over its settings files`
+      : `from ${SOURCE_NAMES[source]}`;
+}
+
+/**
  * The chat bar's state, as the page gets it. `waiting`: messages held until an ended chat has exited.
  * `remoteStarting`: Remote Control was asked for before a chat process was up (an ended one still finishing, or the
  * checks before a start), so it shows as turning on until that process has it. `model`: what the model picker shows,
  * when the tab knows better than `status` (a chat still finishing after End chat keeps the model it had). `effort`
  * (Claude Code only): the level the effort picker shows, none for Default, and the level the session last used.
+ * `defaults` (Claude Code only, SA-86): what its own settings give, which the pickers show labelled as Claude Code's
+ * default: the mode when no mode was picked, and the model and effort a process with no flag for them runs on.
  */
 export function chatStateMessage(
   status: ChatStatus | undefined,
@@ -575,6 +590,7 @@ export function chatStateMessage(
   remoteStarting = false,
   model?: string,
   effort?: { picked?: string; used?: string },
+  defaults?: { mode: boolean; modeSource?: SettingsSource; model?: FromSettings; effort?: FromSettings },
 ) {
   const t = status?.lastTurn;
   const last = t
@@ -593,6 +609,14 @@ export function chatStateMessage(
     finishing: !!status?.finishing,
     waiting,
     mode: status?.mode ?? mode,
+    // Claude Code only: the mode is what its own settings give, not a pick (no --permission-mode), and where it says so.
+    modeDefault: !!defaults?.mode,
+    modeSource: defaults?.mode ? settingsSourceText(defaults.modeSource) : undefined,
+    // Claude Code only: the model and effort its settings give, shown on the pickers' Default entries.
+    defaultModel: defaults?.model?.value,
+    defaultModelSource: defaults?.model ? settingsSourceText(defaults.model.source, 'ANTHROPIC_MODEL') : undefined,
+    defaultEffort: defaults?.effort?.value,
+    defaultEffortSource: defaults?.effort ? settingsSourceText(defaults.effort.source, 'CLAUDE_CODE_EFFORT_LEVEL') : undefined,
     // Claude Code only: the model picker's value, and the full name of the model the process reported, for its tooltip.
     model: model ?? status?.model,
     modelId: status?.modelId,

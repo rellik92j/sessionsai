@@ -23,15 +23,25 @@ export const isPermissionMode = (v: unknown): v is PermissionMode => typeof v ==
 /** The --permission-mode Claude Code runs in for a mode of the picker. */
 export const cliPermissionMode = (mode: PermissionMode): string => (mode === 'ask' || mode === 'deny' ? 'default' : mode);
 
-/** The mode a chat starts in when the `claudeSessions.chatPermissionMode` setting says nothing usable. */
+/** The picker's mode for Claude Code's own default mode (`default`), and for a mode the picker has no entry for. */
 export const DEFAULT_PERMISSION_MODE: PermissionMode = 'ask';
 
 /**
- * The mode a new Chat here chat with a Claude Code session starts in, from the `claudeSessions.chatPermissionMode`
- * setting: one of the picker's modes, or "Ask me" for a missing or unknown value. Every chat passes --permission-mode
- * explicitly (doc section 7), so Claude Code's own `permissions.defaultMode` never decides it.
+ * The `claudeSessions.chatPermissionMode` value that leaves the mode to Claude Code's own settings (SA-86): the chat
+ * starts with no --permission-mode, so `permissions.defaultMode` in the managed, project-local, project or user
+ * settings decides, by Claude Code's own precedence. The setting's default.
  */
-export const startingPermissionMode = (setting: unknown): PermissionMode => (isPermissionMode(setting) ? setting : DEFAULT_PERMISSION_MODE);
+export const FOLLOW_CLAUDE_CODE = 'claudeCode';
+
+/** What the `claudeSessions.chatPermissionMode` setting can name: one of the picker's modes, or FOLLOW_CLAUDE_CODE. */
+export type StartingMode = PermissionMode | typeof FOLLOW_CLAUDE_CODE;
+
+/**
+ * The mode a new Chat here chat with a Claude Code session starts in, from the `claudeSessions.chatPermissionMode`
+ * setting: one of the picker's modes, passed as --permission-mode, or FOLLOW_CLAUDE_CODE (no flag) for that value and
+ * for a missing or unknown one.
+ */
+export const startingPermissionMode = (setting: unknown): StartingMode => (isPermissionMode(setting) ? setting : FOLLOW_CLAUDE_CODE);
 
 /** The --permission-mode a command line asks for: the last one given, as the CLI takes the last of a repeated option. */
 export function argPermissionMode(args: readonly string[]): string | undefined {
@@ -254,9 +264,10 @@ export function resetHookEventsSupport(): void {
  * the session keeps the agent it started as. In print mode an agent Claude Code doesn't know is ignored, not refused.
  * `hookEvents` false leaves out `--include-hook-events`, for a CLI older than 2.1.89 that refuses it (hookEventsRefused).
  * `effort`, when the user picked one, is passed as `--effort` for both, as `model` is: a resumed process does not keep
- * the level an earlier one ran at (doc section 16a).
+ * the level an earlier one ran at (doc section 16a). No `mode` leaves out --permission-mode, so Claude Code's own
+ * settings decide it (FOLLOW_CLAUDE_CODE).
  */
-export function chatArgs(sessionId: string | undefined, mode: PermissionMode, model?: string, agent?: string, hookEvents = true, effort?: string): string[] {
+export function chatArgs(sessionId: string | undefined, mode: PermissionMode | undefined, model?: string, agent?: string, hookEvents = true, effort?: string): string[] {
   return [
     '-p',
     ...(sessionId === undefined ? [] : ['--resume', sessionId]),
@@ -272,8 +283,7 @@ export function chatArgs(sessionId: string | undefined, mode: PermissionMode, mo
     ...(hookEvents ? [HOOK_EVENTS_FLAG] : []),
     '--permission-prompt-tool',
     'stdio',
-    '--permission-mode',
-    cliPermissionMode(mode),
+    ...(mode ? ['--permission-mode', cliPermissionMode(mode)] : []),
     ...(model ? ['--model', model] : []),
     ...(effort ? ['--effort', effort] : []),
     ...(agent && sessionId === undefined ? ['--agent', agent] : []),
@@ -1777,7 +1787,14 @@ export interface ChatOptions {
   onSessionId?: (sessionId: string) => void;
   /** Where to start the process: the executable and the session's folder, or why it cannot start. Asked at each start. */
   launch: () => { exe: string; cwd?: string } | { error: string };
+  /** The mode the chat starts in, passed as --permission-mode. Not used when settingsMode is given. */
   mode: PermissionMode;
+  /**
+   * The chat follows Claude Code's own settings (FOLLOW_CLAUDE_CODE, SA-86): every process starts with no
+   * --permission-mode until the user picks a mode. This is the --permission-mode value those settings give (`default`
+   * when they name none), which the picker shows until a process's first `init` reports the one it really runs in.
+   */
+  settingsMode?: string;
   /**
    * When `mode` is Plan: the mode the picker showed before Plan was picked, if the tab knows it. A plan card's main
    * approve button goes back to it (SA-186); setMode keeps it up to date from then on.
@@ -1856,8 +1873,17 @@ export interface ChatStatus {
   sendNow?: boolean;
   /** Permission cards waiting for the user's answer: the turn is held until they are answered. */
   awaiting?: number;
-  /** The permission mode: a PermissionMode for Claude Code, a CopilotMode (copilotChat.ts) for Copilot CLI. */
+  /**
+   * The permission mode: a PermissionMode for Claude Code, a CopilotMode (copilotChat.ts) for Copilot CLI. A Claude Code
+   * chat that follows its settings can also be in a mode the picker has no entry for (`dontAsk`, `bypassPermissions`),
+   * named as the CLI names it.
+   */
   mode: string;
+  /**
+   * Claude Code only: no mode was picked, so the chat runs with no --permission-mode and `mode` is what Claude Code's own
+   * settings give (SA-86).
+   */
+  modeFromSettings?: boolean;
   /** The chat was ended during a turn: the reply finishes, then the process exits. */
   finishing?: boolean;
   /** The last finished turn. */
@@ -2001,7 +2027,21 @@ export class ClaudeChat implements SessionChat {
    * this session" grant, a plan approved) ends with the process that switched (doc section 6a).
    */
   private picked: PermissionMode;
-  /** The --permission-mode the running process was started with. */
+  /**
+   * No mode was picked: every process starts with no --permission-mode, and Claude Code's settings decide (SA-86).
+   * Picking a mode ends it for the rest of the chat.
+   */
+  private following: boolean;
+  /**
+   * While following: the --permission-mode value Claude Code's settings give, as the first `init` of the last process
+   * reported it (settingsMode until one has). A new process starts back in it.
+   */
+  private settingsMode = 'default';
+  /** The process's first `init` is still to come, and the chat is following: that report is the settings' mode. */
+  private settingsInitPending = false;
+  /** While following: the mode the process runs in when the picker has no entry for it (`dontAsk`, say). */
+  private unlisted?: string;
+  /** The --permission-mode the running process was started with, or runs in by Claude Code's settings. */
   private runningCliMode?: string;
   /**
    * The mode the running process's command line asks for (extraArgs included), until its first `init` says which mode it
@@ -2078,11 +2118,17 @@ export class ClaudeChat implements SessionChat {
 
   constructor(private readonly opts: ChatOptions) {
     this.sessionId = opts.sessionId;
-    this.mode = opts.mode;
-    this.picked = opts.mode;
+    this.following = opts.settingsMode !== undefined;
+    if (opts.settingsMode !== undefined) {
+      this.settingsMode = opts.settingsMode;
+    }
+    const start = this.following ? this.settingsPick() : { mode: opts.mode, unlisted: undefined };
+    this.mode = start.mode;
+    this.picked = start.mode;
+    this.unlisted = start.unlisted;
     this.pickedModel = isChatModel(opts.model) ? opts.model : undefined;
     this.pickedEffort = isChatEffort(opts.effort) ? opts.effort : undefined;
-    this.live.decline = opts.mode === 'deny' ? DENY_MESSAGE : undefined;
+    this.live.decline = this.mode === 'deny' ? DENY_MESSAGE : undefined;
     this.live.declineAlways = opts.declineAll;
     this.beforePlan = opts.beforePlan;
     this.live.planModes = () => planApproveModes(this.beforePlan, !this.autoRefused);
@@ -2095,7 +2141,8 @@ export class ClaudeChat implements SessionChat {
       queued: this.queue.length,
       sendNow: this.canSendNow || undefined,
       awaiting: this.live.pendingPermissions().length || undefined,
-      mode: this.mode,
+      mode: this.unlisted ?? this.mode,
+      modeFromSettings: this.following || undefined,
       finishing: (this.disposed && this.busy && !!this.child) || undefined,
       lastTurn: this.lastTurn,
       remote: { ...this.remote },
@@ -2400,7 +2447,17 @@ export class ClaudeChat implements SessionChat {
       return false;
     }
     const mode = pickerMode(cliMode, this.mode);
-    if (!mode || mode === this.mode) {
+    if (this.following) {
+      // Following Claude Code's settings, the picker shows whatever mode it runs in, one it has no entry for included.
+      const unlisted = mode ? undefined : cliMode;
+      if (unlisted === this.unlisted && (!mode || mode === this.mode)) {
+        return false;
+      }
+      this.unlisted = unlisted;
+      if (!mode || mode === this.mode) {
+        return true;
+      }
+    } else if (!mode || mode === this.mode) {
       return false;
     }
     this.mode = mode;
@@ -2440,10 +2497,31 @@ export class ClaudeChat implements SessionChat {
   }
 
   /**
+   * While following Claude Code's settings: the picker's mode for the mode they give, and that mode's CLI name when the
+   * picker has no entry for it (it then shows "Ask me" underneath, which only matters once the user picks another).
+   */
+  private settingsPick(): { mode: PermissionMode; unlisted?: string } {
+    const mode = pickerMode(this.settingsMode, DEFAULT_PERMISSION_MODE);
+    return mode ? { mode } : { mode: DEFAULT_PERMISSION_MODE, unlisted: this.settingsMode };
+  }
+
+  /**
    * The process that followCliMode followed is gone: the picker goes back to the mode the user picked, the one the next
    * process starts in. A grant's mode or an approved plan's never carries over to a new process.
    */
   private backToPicked(): void {
+    if (this.following) {
+      // A new process starts with no --permission-mode again: in the mode Claude Code's settings give.
+      const back = this.settingsPick();
+      this.picked = back.mode;
+      if (this.mode === back.mode && this.unlisted === back.unlisted) {
+        return;
+      }
+      this.opts.log(`Back to the mode Claude Code's settings give, ${this.settingsMode}: the process that switched to ${this.unlisted ?? this.mode} has ended.`);
+      this.mode = back.mode;
+      this.unlisted = back.unlisted;
+      return;
+    }
     if (this.mode === this.picked) {
       return;
     }
@@ -2544,11 +2622,19 @@ export class ClaudeChat implements SessionChat {
    * open cards are declined when switching to decline).
    */
   setMode(mode: PermissionMode): void {
-    if (mode === this.mode) {
+    // A pick ends following Claude Code's settings: every later process starts with --permission-mode for it.
+    const wasFollowing = this.following;
+    this.following = false;
+    this.settingsInitPending = false;
+    if (mode === this.mode && !this.unlisted) {
       // Already the running process's mode, maybe by its own doing: now it is the user's pick too.
       this.picked = mode;
+      if (wasFollowing) {
+        this.opts.onChange();
+      }
       return;
     }
+    this.unlisted = undefined;
     if (mode === 'plan') {
       // A plan card's main approve button goes back to this mode (SA-186).
       this.beforePlan = this.mode;
@@ -2659,7 +2745,10 @@ export class ClaudeChat implements SessionChat {
     this.backToPicked();
     const exe = where.exe;
     const hookEvents = !noHookEvents.has(exe);
-    const args = [...chatArgs(this.sessionId, this.mode, this.pickedModel, this.opts.agent, hookEvents, this.pickedEffort), ...(this.opts.extraArgs ?? [])];
+    const args = [
+      ...chatArgs(this.sessionId, this.following ? undefined : this.mode, this.pickedModel, this.opts.agent, hookEvents, this.pickedEffort),
+      ...(this.opts.extraArgs ?? []),
+    ];
     this.hookEventsRefused = false;
     // The new process starts on the picked model and effort, so nothing picked before is still to be sent or answered.
     this.modelAfterTurn = undefined;
@@ -2676,8 +2765,9 @@ export class ClaudeChat implements SessionChat {
       return false;
     }
     this.child = child;
-    this.runningCliMode = cliPermissionMode(this.mode);
+    this.runningCliMode = this.following ? this.settingsMode : cliPermissionMode(this.mode);
     this.awaitingInitMode = argPermissionMode(args);
+    this.settingsInitPending = this.following && !this.awaitingInitMode;
     this.awaitingPlanMode = undefined;
     this.initModel = undefined;
     this.stdout = '';
@@ -2955,6 +3045,16 @@ export class ClaudeChat implements SessionChat {
       const asked = r.init?.permissionMode ? this.awaitingInitMode : undefined;
       if (r.init?.permissionMode) {
         this.awaitingInitMode = undefined;
+        if (this.settingsInitPending && this.following) {
+          // Started with no --permission-mode: the first init says which mode Claude Code's settings give. It wins over
+          // what the extension read from them, and the next process the chat starts goes back to it.
+          if (r.init.permissionMode !== this.settingsMode) {
+            this.opts.log(`Claude Code's settings give the ${r.init.permissionMode} mode (the settings files read said ${this.settingsMode}).`);
+          }
+          this.settingsMode = r.init.permissionMode;
+          this.picked = this.settingsPick().mode;
+        }
+        this.settingsInitPending = false;
       }
       const reportedMode = r.init?.permissionMode ?? r.mode;
       if (reportedMode && this.modeReported(reportedMode)) {

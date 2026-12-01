@@ -29,6 +29,7 @@ const {
   pickerMode,
   argPermissionMode,
   DEFAULT_PERMISSION_MODE,
+  FOLLOW_CLAUDE_CODE,
   modeFallbackNotice,
   startingPermissionMode,
   remoteCommand,
@@ -2240,15 +2241,22 @@ test('Remote Control is per process: a mode-change restart turns it on again, an
   assert.equal(remoteRequests(spawns[2].child).length, 0);
 });
 
-test('claudeSessions.chatPermissionMode picks the mode a chat starts in; a missing or unknown value is "Ask me"', () => {
+test('claudeSessions.chatPermissionMode picks the mode a chat starts in; a missing or unknown value follows Claude Code', () => {
   for (const mode of ['ask', 'acceptEdits', 'plan', 'auto', 'deny']) {
     assert.equal(startingPermissionMode(mode), mode);
   }
-  // The default: what every chat started in before the setting existed.
-  assert.equal(DEFAULT_PERMISSION_MODE, 'ask');
+  // The default (SA-86): Claude Code's own settings decide, with no --permission-mode.
+  assert.equal(FOLLOW_CLAUDE_CODE, 'claudeCode');
+  assert.equal(startingPermissionMode('claudeCode'), 'claudeCode');
   for (const v of [undefined, null, '', 'default', 'bypassPermissions', 'dontAsk', 'Auto', 3, {}]) {
-    assert.equal(startingPermissionMode(v), 'ask', JSON.stringify(v));
+    assert.equal(startingPermissionMode(v), 'claudeCode', JSON.stringify(v));
   }
+  // The picker's mode for Claude Code's own default.
+  assert.equal(DEFAULT_PERMISSION_MODE, 'ask');
+  // An explicit "Ask me" still passes the flag.
+  assert.equal(argPermissionMode(chatArgs('s', startingPermissionMode('ask'))), 'default');
+  assert.ok(!chatArgs('s', undefined).includes('--permission-mode'), 'no mode: no flag');
+  assert.ok(!chatArgs(undefined, undefined).includes('--permission-mode'), 'a new session too');
   assert.equal(argPermissionMode(chatArgs('s', 'auto')), 'auto');
   assert.equal(argPermissionMode([...chatArgs('s', 'ask'), '--permission-mode', 'dontAsk']), 'dontAsk', 'the last one wins');
   assert.equal(argPermissionMode(['-p']), undefined);
@@ -2268,6 +2276,98 @@ test('a chat started in each mode launches Claude Code with it and shows it in t
     assert.equal(chat.status.mode, mode);
     assert.ok(!chat.live.pieces.some((p) => p.kind === 'notice'), `a notice for ${mode}`);
   }
+});
+
+test("a chat following Claude Code's settings starts with no mode, model or effort flag, and shows the settings' mode", async () => {
+  for (const sessionId of ['sess-0001', undefined]) {
+    const { chat, spawns } = makeChat({ sessionId, settingsMode: 'acceptEdits' });
+    // Before the first message, the picker shows what the settings give, marked as theirs.
+    assert.equal(chat.status.mode, 'acceptEdits');
+    assert.equal(chat.status.modeFromSettings, true);
+    chat.send('hi');
+    await tick();
+    const args = spawns[0].args;
+    for (const flag of ['--permission-mode', '--model', '--effort']) {
+      assert.ok(!args.includes(flag), `${flag} for ${sessionId ?? 'a new session'}: ${args.join(' ')}`);
+    }
+    spawns[0].child.say({ type: 'system', subtype: 'init', session_id: 'sess-0001', permissionMode: 'acceptEdits' });
+    assert.equal(chat.status.mode, 'acceptEdits');
+    assert.ok(!chat.live.pieces.some((p) => p.kind === 'notice'), 'no fallback notice: nothing was asked for');
+    // A permission request in a mode the chat did not pass still gets a card.
+    spawns[0].child.say({ type: 'control_request', request_id: 'r-1', request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'curl x' }, tool_use_id: 'toolu_B' } });
+    assert.equal(chat.live.pendingPermissions().length, 1);
+    assert.ok(!spawns[0].child.controls().some((m) => m.response?.request_id === 'r-1'), 'answered without the user');
+  }
+});
+
+test("following Claude Code's settings: a mode the picker lacks shows by its CLI name, and picking a mode ends following", async () => {
+  const { chat, spawns } = makeChat({ settingsMode: 'bypassPermissions' });
+  assert.equal(chat.status.mode, 'bypassPermissions');
+  chat.send('hi');
+  await tick();
+  assert.ok(!spawns[0].args.includes('--permission-mode'));
+  spawns[0].child.say({ type: 'system', subtype: 'init', session_id: 'sess-0001', permissionMode: 'bypassPermissions' });
+  spawns[0].child.say(result());
+  await tick();
+  assert.equal(chat.status.mode, 'bypassPermissions');
+  // Picking Ask me: the running process is in another mode, so it restarts in the picked one, flag and all.
+  chat.setMode('ask');
+  assert.equal(chat.status.mode, 'ask');
+  assert.equal(chat.status.modeFromSettings, undefined);
+  await tick();
+  await tick();
+  chat.send('again');
+  await tick();
+  await tick();
+  assert.equal(spawns.length, 2, 'restarted for the picked mode');
+  assert.equal(argPermissionMode(spawns[1].args), 'default');
+  // dontAsk the same way, from an init.
+  const other = makeChat({ settingsMode: 'default' });
+  assert.equal(other.chat.status.mode, 'ask');
+  other.chat.send('hi');
+  await tick();
+  other.spawns[0].child.say({ type: 'system', subtype: 'init', session_id: 'sess-0001', permissionMode: 'dontAsk' });
+  assert.equal(other.chat.status.mode, 'dontAsk', 'the picker shows the mode Claude Code reports, by its CLI name');
+});
+
+test("following Claude Code's settings: the first init wins over the files read, for this process and the next", async () => {
+  const { chat, spawns, logs } = makeChat({ settingsMode: 'default' });
+  assert.equal(chat.status.mode, 'ask');
+  chat.send('hi');
+  await tick();
+  // Settings the extension could not read (managed ones, say) put Claude Code in Plan.
+  spawns[0].child.say({ type: 'system', subtype: 'init', session_id: 'sess-0001', permissionMode: 'plan' });
+  assert.equal(chat.status.mode, 'plan');
+  assert.ok(logs.some((l) => /settings give the plan mode/.test(l)));
+  spawns[0].child.say(result());
+  await tick();
+  // The process exits: the next one starts with no flag again, and the picker keeps what Claude Code reported.
+  spawns[0].child.emit('exit', 0, null);
+  await tick();
+  chat.send('again');
+  await tick();
+  assert.equal(spawns.length, 2);
+  assert.ok(!spawns[1].args.includes('--permission-mode'));
+  assert.equal(chat.status.mode, 'plan');
+  assert.equal(chat.status.modeFromSettings, true);
+});
+
+test("following Claude Code's settings: picking the mode it already shows makes it a pick, with no restart", async () => {
+  const { chat, spawns } = makeChat({ settingsMode: 'default' });
+  chat.send('hi');
+  await tick();
+  spawns[0].child.say({ type: 'system', subtype: 'init', session_id: 'sess-0001', permissionMode: 'default' }, result());
+  await tick();
+  chat.setMode('ask');
+  assert.equal(chat.status.modeFromSettings, undefined);
+  chat.send('again');
+  await tick();
+  assert.equal(spawns.length, 1, 'the running process is already in it');
+  spawns[0].child.emit('exit', 0, null);
+  await tick();
+  chat.send('third');
+  await tick();
+  assert.equal(argPermissionMode(spawns[1].args), 'default', 'the next process passes the picked mode');
 });
 
 test('a mode Claude Code does not take falls back the way the picker follows any init, and the chat says so', async () => {

@@ -4097,7 +4097,8 @@ setInterval(() => {}, 1000);
     await chatSend('Run 2 calls');
     await waitFor(() => /data-perm="allow" data-request="q1"/.test(lastLive()) && /data-request="q2"/.test(lastLive()), 'two cards');
     const child = spawned[0];
-    assert.equal(child.args[child.args.indexOf('--permission-mode') + 1], 'default');
+    // The setting's default leaves the mode to Claude Code's settings (none here, so its own default): no flag at all.
+    assert.ok(!child.args.includes('--permission-mode'), child.args.join(' '));
     assert.match(lastLive(), /Claude wants to use <strong>Bash<\/strong>[\s\S]*echo q1/);
     assert.match(lastLive(), /Waiting: answer the request above first/);
     await waitFor(() => posted('chatState').at(-1)?.awaiting === 2, 'the chat bar to wait for an answer');
@@ -4969,6 +4970,86 @@ test('Chat here starts in the mode claudeSessions.chatPermissionMode names, read
     assert.deepEqual(state.errors, []);
   } finally {
     cp.spawn = realSpawn;
+    await stopStandInsAndRemove(root);
+  }
+});
+
+test("Chat here with the setting's default follows Claude Code's settings: no flags, and the pickers show what they give", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-follow-'));
+  const projectsDir = path.join(root, 'claude');
+  const repo = path.join(root, 'repo');
+  const id = '8a8a8a8a-1111-4222-8333-944455556671';
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const spawned = [];
+  cp.spawn = (exe, args, opts) => {
+    if (exe !== process.execPath || !args.includes('--input-format')) {
+      return realSpawn(exe, args, opts);
+    }
+    spawned.push(args);
+    return realSpawn(process.execPath, ['-e', ''], opts);
+  };
+  const savedEnv = { ANTHROPIC_MODEL: process.env.ANTHROPIC_MODEL, CLAUDE_CODE_EFFORT_LEVEL: process.env.CLAUDE_CODE_EFFORT_LEVEL };
+  delete process.env.ANTHROPIC_MODEL;
+  delete process.env.CLAUDE_CODE_EFFORT_LEVEL;
+  try {
+    fs.mkdirSync(path.join(repo, '.claude'), { recursive: true });
+    fs.writeFileSync(path.join(repo, '.claude', 'settings.json'), JSON.stringify({ model: 'haiku', effortLevel: 'low', permissions: { defaultMode: 'acceptEdits' } }));
+    const old = new Date(Date.now() - 60_000);
+    const log = path.join(projectsDir, 'C--repo', `${id}.jsonl`);
+    writeSession(path.dirname(log), id, [
+      { type: 'user', message: { content: 'Follow settings test' }, cwd: repo, uuid: 'fs-1', timestamp: old.toISOString() },
+      { type: 'assistant', message: { id: 'm1', model: 'claude-sonnet-5-5', content: [{ type: 'text', text: 'Ready.' }] }, uuid: 'fs-2', timestamp: old.toISOString() },
+    ]);
+    fs.utimesSync(log, old, old);
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none'), claudeCommand: process.execPath },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    await activateWithSidebar(state);
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${id}` });
+    const panel = state.panels[0];
+    const posted = (type) => state.panelPosts.filter((m) => m.type === type);
+    // Before any message: the page shows the project settings' mode, model and effort, marked as Claude Code's.
+    const html = panel.webview.html.replace(/&quot;/g, '"').replace(/&#39;/g, "'");
+    assert.match(html, /"chat":\{"mode":"acceptEdits"/);
+    assert.match(html, /"modeDefault":true/);
+    assert.match(html, /"modeSource":"from the project's \.claude\/settings\.json"/);
+    assert.match(html, /"defaultModel":"haiku"/);
+    assert.match(html, /"defaultEffort":"low"/);
+    assert.doesNotMatch(html, /"model":"claude-sonnet-5-5"/, "the log's model is not shown: Claude Code resumes on the settings' one");
+
+    // The page sends the mode it shows: not a pick, so the process gets none of the three flags.
+    await panel.onMessage({ command: 'chatSend', text: 'hello', permissionMode: 'acceptEdits' });
+    await waitFor(() => spawned.length === 1, 'Claude Code to start');
+    for (const flag of ['--permission-mode', '--model', '--effort']) {
+      assert.ok(!spawned[0].includes(flag), `${flag} in ${spawned[0].join(' ')}`);
+    }
+    await waitFor(() => posted('chatState').at(-1)?.running === false, 'the process to exit');
+    assert.equal(posted('chatState').at(-1).mode, 'acceptEdits');
+    assert.equal(posted('chatState').at(-1).modeDefault, true);
+
+    // A mode picked in the tab ends that: the next process starts in it, and the picker no longer marks it.
+    await panel.onMessage({ command: 'chatMode', mode: 'plan' });
+    assert.equal(posted('chatState').at(-1).modeDefault, false);
+    await panel.onMessage({ command: 'chatSend', text: 'again', permissionMode: 'plan' });
+    await waitFor(() => spawned.length === 2, 'Claude Code to start again');
+    assert.equal(spawned[1][spawned[1].lastIndexOf('--permission-mode') + 1], 'plan');
+    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
+    assert.deepEqual(state.errors, []);
+  } finally {
+    cp.spawn = realSpawn;
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
     await stopStandInsAndRemove(root);
   }
 });
