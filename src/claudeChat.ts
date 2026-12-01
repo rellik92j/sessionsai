@@ -1738,7 +1738,7 @@ export interface ChatOptions {
   onBilling?: (billing: BillingInfo) => void;
   /**
    * A `get_usage` reply that decided nothing came from a login that plainly uses no API key (a setup-token
-   * subscription, noApiKeyInUse): a billing learned earlier as API or by usage no longer holds. Only asked for when
+   * subscription, noApiKeyInUse): the login is a plan, whatever billing was learned earlier. Only asked for when
    * onLimits is set.
    */
   onNoApiKey?: () => void;

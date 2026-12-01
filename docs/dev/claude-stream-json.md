@@ -841,9 +841,11 @@ process's `account`, or its `init`'s `apiKeySource` when `initialize` gave none)
    `rate_limit_event` turn a stored `api` into `plan` (an API key gets no events), but leave `usage` to `get_usage`.
    Neither `api` nor `usage` is a failure: Check now shows no reason for them. A reply that decides nothing,
    with `rate_limits_available: false`, from an `account` that plainly has no API key in use (`apiProvider`
-   `firstParty`, no `apiKeySource` or `none`: a setup-token subscription) drops a stored `api` or `usage` back to
-   unknown (`noApiKeyInUse`), from Check now, a check by itself or a chat's `get_usage` alike. Without that, an API key
-   used before on this computer would keep the spend line after a switch to a setup-token, whose check never succeeds.
+   `firstParty`, no `apiKeySource` or `none`: a setup-token subscription) records `plan` with no kind
+   (`noApiKeyInUse`), from Check now, a check by itself or a chat's `get_usage` alike, over a stored `api` or `usage`
+   or nothing stored; a stored `plan` is kept. Without that, an API key used before on this computer would keep the
+   spend line after a switch to a setup-token, whose check never succeeds, and so would a spend limit set in the
+   setting (item 4). A later `api` or `usage` result replaces it as any other does.
 2. While the billing is `api` or `usage`, the Plan usage line becomes a spend line: "API spend" or "Usage spend",
    then the kind detected ("API key", "Console login", "Claude Enterprise, billed by usage"), with a tooltip saying
    why there are no plan windows.

@@ -2963,7 +2963,7 @@ setInterval(() => {}, 1000);
     assert.deepEqual(fresh.errors, []);
 
     // A subscription signed in with a setup-token gets the same get_usage reply as an API key, and keeps the plan line:
-    // Check now says it has no plan usage limits to show, as before, and no spend is shown or stored.
+    // Check now says it has no plan usage limits to show, as before, no spend is shown, and a plan is stored.
     setMode('token');
     const tokenState = makeState();
     await activateWithSidebar(tokenState);
@@ -2973,13 +2973,13 @@ setInterval(() => {}, 1000);
     assert.equal(tokenState.panelPosts.find((m) => m.type === 'limitsCheck' && m.checking === false).error, 'This login has no plan usage limits to show.');
     assert.equal(attr(tokenState.panels[0].webview.html, 'spend'), null);
     assert.deepEqual(tokenState.panelPosts.filter((m) => m.type === 'apiSpend'), []);
-    assert.equal(tokenState.memento.usageBilling, undefined);
+    assert.deepEqual(tokenState.memento.usageBilling && { ...tokenState.memento.usageBilling, at: 0 }, { billing: 'plan', at: 0 }, 'a plan, with no kind');
     await waitFor(() => !alive(spawned[3]), 'the setup-token check process to exit');
     await require(bundle).deactivate();
     assert.deepEqual(tokenState.errors, []);
 
     // An API key was used on this computer before, and the login is now a setup-token subscription: its check plainly
-    // finds no API key in use, so the stored API billing is forgotten and the line goes back to the compact plan row.
+    // finds no API key in use, so the stored API billing becomes a plan and the line goes back to the compact plan row.
     const switched = makeState();
     switched.memento.usageBilling = { billing: 'api', kind: 'API key', at: Date.now() - 60_000 };
     await activateWithSidebar(switched);
@@ -2988,13 +2988,35 @@ setInterval(() => {}, 1000);
     await switched.panels[0].onMessage({ command: 'checkLimits' });
     await waitFor(() => switched.panelPosts.some((m) => m.type === 'limitsCheck' && m.checking === false), 'the switched check to end');
     assert.equal(switched.panelPosts.find((m) => m.type === 'limitsCheck' && m.checking === false).error, 'This login has no plan usage limits to show.');
-    assert.equal(switched.memento.usageBilling, undefined, 'the stored API billing is gone');
+    assert.deepEqual({ ...switched.memento.usageBilling, at: 0 }, { billing: 'plan', at: 0 }, 'the stored API billing is now a plan, with no kind');
     assert.deepEqual(switched.panelPosts.filter((m) => m.type === 'apiSpend').map((m) => m.spend), [null], 'the spend line goes');
     await switched.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${IDS[1]}` });
     assert.equal(attr(switched.panels[1].webview.html, 'spend'), null, 'a tab opened now has the plan row');
     await waitFor(() => !alive(spawned[4]), 'the switched check process to exit');
     await require(bundle).deactivate();
     assert.deepEqual(switched.errors, []);
+
+    // A spend limit set and nothing known: the spend line shows at first. A setup-token check finds no API key in use,
+    // so the login is stored as a plan and the line is the plan row, the limit notwithstanding.
+    const limited = makeState({ apiSpendLimitUsd: 20 });
+    await activateWithSidebar(limited);
+    await limited.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${IDS[0]}` });
+    assert.equal(attr(limited.panels[0].webview.html, 'spend').limit, 20, 'the limit shows spend before anything is known');
+    await limited.panels[0].onMessage({ command: 'checkLimits' });
+    await waitFor(() => limited.panelPosts.some((m) => m.type === 'limitsCheck' && m.checking === false), 'the limited check to end');
+    assert.equal(limited.panelPosts.find((m) => m.type === 'limitsCheck' && m.checking === false).error, 'This login has no plan usage limits to show.');
+    assert.deepEqual({ ...limited.memento.usageBilling, at: 0 }, { billing: 'plan', at: 0 }, 'a plan is stored');
+    assert.deepEqual(limited.panelPosts.filter((m) => m.type === 'apiSpend').map((m) => m.spend), [null], 'the spend line goes');
+    await limited.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${IDS[1]}` });
+    assert.equal(attr(limited.panels[1].webview.html, 'spend'), null, 'a tab opened now has the plan row, limit or not');
+    // The limit changed: still the plan row.
+    limited.config.apiSpendLimitUsd = 30;
+    limited.changeConfig('apiSpendLimitUsd');
+    assert.deepEqual(limited.panelPosts.filter((m) => m.type === 'apiSpend').map((m) => m.spend), [null]);
+    await waitFor(() => !alive(spawned[5]), 'the limited check process to exit');
+    assert.equal(spawned.length, 6, 'no check started by itself');
+    await require(bundle).deactivate();
+    assert.deepEqual(limited.errors, []);
   } finally {
     cp.spawn = realSpawn;
     await stopStandInsAndRemove(root, spawned);

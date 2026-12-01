@@ -79,7 +79,7 @@ export function shortReason(text: string, max = USAGE_CHECK_REASON_MAX): string 
 /**
  * A check's outcome: how the login is billed, with the plan's figures for a plan, or none for a login billed through
  * the API or by usage, which has no windows (doc section 11); or why it failed. `noApiKey` marks a failure whose login
- * plainly uses no API key (a setup-token subscription, noApiKeyInUse): a billing learned earlier no longer holds.
+ * plainly uses no API key (a setup-token subscription, noApiKeyInUse): the login is a plan, whatever was learned earlier.
  */
 export type UsageCheckResult = { ok: true; billing: BillingInfo; limits?: UsageLimits } | { ok: false; error: string; noApiKey?: true };
 

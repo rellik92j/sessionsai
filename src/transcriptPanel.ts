@@ -954,21 +954,14 @@ export class TranscriptPanels {
 
   /**
    * A check or a chat's get_usage found a login that plainly uses no API key (a setup-token subscription,
-   * noApiKeyInUse): a billing learned earlier as `api` or `usage` goes back to unknown, here and in storage, so the
-   * line is the plan line again, as for any login not known yet. A `plan` is left as it is.
+   * noApiKeyInUse): the login is a plan, here and in storage, even when nothing was known before. So the line is the
+   * plan line, even with a spend limit set, until a later check finds API or usage billing. A `plan` already known is
+   * left as it is.
    */
-  private forgetBilling(): void {
-    const billing = this.currentBilling();
-    if (billing !== 'api' && billing !== 'usage') {
-      return;
+  private gotNoApiKey(): void {
+    if (this.currentBilling() !== 'plan') {
+      this.gotBilling({ billing: 'plan' });
     }
-    this.billing = undefined;
-    try {
-      this.hooks.billing?.save(undefined);
-    } catch {
-      // Not stored: this window still knows.
-    }
-    this.refreshSpend();
   }
 
   /**
@@ -1074,8 +1067,8 @@ export class TranscriptPanels {
       // A plan; or billed through the API or by usage, and the line shows this month's spend instead of plan windows.
       this.gotBilling(r.billing);
     } else if (r.noApiKey) {
-      // A subscription with no figures to give (a setup-token): an API billing learned earlier no longer holds.
-      this.forgetBilling();
+      // A subscription with no figures to give (a setup-token): a plan, whatever was learned or set before.
+      this.gotNoApiKey();
     }
     // A long reason (a stderr line, a path) is cut to fit the line; the output channel has the whole of it. A check
     // that started by itself fails quietly: the reason is only in the output channel.
@@ -1835,7 +1828,7 @@ export class TranscriptPanels {
               spawn: spawnChat,
               onLimits: (limits) => this.gotLimits(limits),
               onBilling: (billing) => this.gotBilling(billing),
-              onNoApiKey: () => this.forgetBilling(),
+              onNoApiKey: () => this.gotNoApiKey(),
               onCommands: (commands) => this.gotCommands(tab, commands),
             });
     }
