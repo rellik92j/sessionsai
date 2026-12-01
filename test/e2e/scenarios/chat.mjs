@@ -1608,6 +1608,7 @@ const SCENARIOS = [
     prompt: 'E2E plan extra usage on',
     async run(ctx) {
       writeFileSync(extraUsageFile(ctx), 'on');
+      let passed = false;
       try {
         const from = events(ctx.s).length;
         await openTranscript(ctx);
@@ -1668,13 +1669,19 @@ const SCENARIOS = [
         s = await planLine(ctx);
         assert(!s.extra.pct && s.extra.bar === undefined && /no monthly limit/.test(s.extra.tip), `no limit: ${JSON.stringify(s.extra)}`);
         assert(s.strip?.text === '5h 23%', `the top bar item: ${JSON.stringify(s.strip)}`);
+        passed = true;
       } finally {
         rmSync(extraUsageFile(ctx), { force: true });
+        // Leave none behind, even when the scenario failed midway: with the file gone, the next check's reply has no
+        // extra usage, which takes the stored figure off the line, so later scenarios in a full run never see the row.
+        const clear = async () => {
+          await waitFor('Check now to be free', async () => !(await planLine(ctx)).checking, 10_000);
+          await click(ctx, '#limits-check');
+          await waitFor('the extra usage to go', async () => !(await planLine(ctx)).extra, 15_000);
+        };
+        // After a failure, the failure is what the run reports, not a cleanup that could not finish.
+        await (passed ? clear() : clear().catch(() => {}));
       }
-      // Leave none behind: the next check, with no extra usage in the reply, takes it off the line.
-      await waitFor('Check now to be free', async () => !(await planLine(ctx)).checking, 10_000);
-      await click(ctx, '#limits-check');
-      await waitFor('the extra usage to go', async () => !(await planLine(ctx)).extra, 15_000);
     },
   },
   {

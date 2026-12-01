@@ -894,18 +894,23 @@ the code alone.
   nullable and optional. Everything else in `rate_limits`, `spend` among it, is the claude.ai usage endpoint's reply
   passed through, so its shape is only what the real replies showed (SA-160, above).
 - **Claude Code's own `/usage`** draws `extra_usage` as "Usage credits" for `pro`, `max`, `team` and `enterprise`
-  alike. While `is_enabled` is false (and the limit is not reached), it shows nothing, or with a feature flag a line
-  saying credits are off. With `monthly_limit: null` it reads "Unlimited" for Pro and Max (the amount spent for Team
-  and Enterprise). Otherwise a bar at `utilization`, or `used_credits / monthly_limit`, "X / Y spent", resetting on the
+  alike. While `is_enabled` is false it shows nothing, or with a feature flag a line saying credits are off. The one
+  exception, for Pro and Max behind a flag, is a reached limit with a monthly limit: `!is_enabled && !(reached &&
+  monthly_limit)` hides the block, reached being `spend_limit_reached` or `disabled_reason` `org_spend_cap_reached`.
+  With `monthly_limit: null` it reads "Unlimited" for Pro and Max (the amount spent for Team and Enterprise). Otherwise a bar at `utilization`, or `used_credits / monthly_limit`, "X / Y spent", resetting on the
   1st of next month, and "You've hit your monthly spend limit" when `spend_limit_reached` (or `disabled_reason`
   `org_spend_cap_reached`). It does not read `spend` or `severity`.
 
 **What the extension does** (`extraUsageFromUsageReply` in `src/loginBilling.ts`):
 
 1. A reply with plan windows records `plan` as before, now with `reported`: Claude Code's figure, read as for a seat
-   billed by usage (`spendFromUsageReply`: `spend`, or else `extra_usage`), only while extra usage is on. A
-   `disabled_reason` on either block counts as off, whatever `enabled` says, unless `spend_limit_reached` is set, which
-   is kept as `reached`. Both blocks come with numbers when off, so neither counts by being there.
+   billed by usage (`spendFromUsageReply`: `spend`, or else `extra_usage`), only while extra usage is on: `enabled` or
+   `is_enabled`, and no `disabled_reason` on either block (a reason counts as off, whatever `enabled` says). Both blocks
+   come with numbers when off, so neither counts by being there. `spend_limit_reached` marks the figure `reached`.
+   One case shows while off, as `/usage` does (user's choice, 2026-12-01): `spend_limit_reached` with a monthly limit
+   known (`spend.limit` or `extra_usage.monthly_limit` above 0) gives a reached figure, because the server may turn extra
+   usage off once the limit is hit, which is when "reached" matters. Reached while off with no monthly limit is no
+   figure.
 2. The figure travels with the billing (globalState `usageBilling`), not with the windows: only `get_usage` carries it,
    and a `rate_limit_event` that updates the windows leaves it as the last reply gave it. The page gets it as
    `extra` in the `limits` view, with the read time and `resetsAt`, the 1st of the month after it was read. A figure
@@ -915,9 +920,9 @@ the code alone.
    `spend.disclaimer` goes in the tooltip. `severity` is not read. The row may wrap between its parts in a narrow
    editor. The top bar's item stays on the first window, and shows the extra usage (`extra 25%`) only when every
    window has reset or none are known.
-4. With extra usage off or absent, the reply records `plan` with no figure, and the line is the windows alone, exactly
-   as before. That change of billing re-sends the `limits` view, so turning extra usage off takes the row away at the
-   next check.
+4. With extra usage off or absent (and not the reached case in point 1), the reply records `plan` with no figure, and
+   the line is the windows alone, exactly as before. That change of billing re-sends the `limits` view, so turning
+   extra usage off takes the row away at the next check.
 
 ## 12. Images in a user turn
 

@@ -112,11 +112,34 @@ test("a Pro or Max plan's extra usage while it is on: Claude Code's figure besid
   assert.deepEqual(limitsFromUsageReply(on).windows.map((w) => [w.id, w.usedPct]), [['five_hour', 30], ['seven_day', 10]]);
   // The monthly limit reached: marked so, whatever severity says.
   assert.deepEqual(extraUsageFromUsageReply(reply('usage-max-extra-reached')), { used: 50, currency: 'USD', limit: 50, pct: 100, note: 'Synthetic disclaimer about extra usage.', reached: true });
-  // Reached with extra usage turned off for it: still the figure, as reached.
-  const offAtLimit = structuredClone(reply('usage-max-extra-reached'));
-  Object.assign(offAtLimit.rate_limits.extra_usage, { is_enabled: false, disabled_reason: 'synthetic_reason' });
-  Object.assign(offAtLimit.rate_limits.spend, { enabled: false, disabled_reason: 'synthetic_reason' });
-  assert.equal(extraUsageFromUsageReply(offAtLimit).reached, true);
+  // Reached while extra usage is off, as Claude Code's /usage shows it: a reached row only with a monthly limit known.
+  // The real Pro "off" reply with the limit reached (its $20.00 limit in both blocks): the figure, as reached.
+  const proOff = reply('usage-pro-extra-off');
+  const offAtLimit = structuredClone(proOff);
+  offAtLimit.rate_limits.extra_usage.spend_limit_reached = true;
+  assert.deepEqual(extraUsageFromUsageReply(offAtLimit), { used: 0, currency: 'USD', limit: 20, pct: 0, note: 'Synthetic disclaimer.', reached: true });
+  assert.equal(billingFrom(offAtLimit, account('pro')).reported.reached, true);
+  // The limit known from one block alone is enough.
+  const limitInSpendOnly = structuredClone(offAtLimit);
+  delete limitInSpendOnly.rate_limits.extra_usage.monthly_limit;
+  assert.equal(extraUsageFromUsageReply(limitInSpendOnly).reached, true, 'spend.limit alone');
+  const limitInExtraOnly = structuredClone(offAtLimit);
+  delete limitInExtraOnly.rate_limits.spend.limit;
+  assert.equal(extraUsageFromUsageReply(limitInExtraOnly).reached, true, 'extra_usage.monthly_limit alone');
+  // The same with no monthly limit (missing, null or zero in both blocks): no row.
+  for (const none of [undefined, null, 0]) {
+    const noLimit = structuredClone(offAtLimit);
+    noLimit.rate_limits.extra_usage.monthly_limit = none;
+    noLimit.rate_limits.spend.limit = none === 0 ? { amount_minor: 0, currency: 'USD', exponent: 2 } : none;
+    assert.equal(extraUsageFromUsageReply(noLimit), undefined, `reached while off, no limit (${none})`);
+    assert.deepEqual(billingFrom(noLimit, account('pro')), { billing: 'plan', kind: 'Claude Pro' });
+  }
+  // Off and not reached: no row, with or without a disabled_reason.
+  assert.equal(extraUsageFromUsageReply(proOff), undefined, 'off, not reached');
+  const offNoReason = structuredClone(proOff);
+  offNoReason.rate_limits.extra_usage.disabled_reason = null;
+  delete offNoReason.rate_limits.spend.disabled_reason;
+  assert.equal(extraUsageFromUsageReply(offNoReason), undefined, 'off with no reason, not reached');
   // No monthly limit, in euros, from extra_usage alone: the amount, with no limit.
   assert.deepEqual(billingFrom(reply('usage-pro-extra-unlimited'), account('pro')).reported, { used: 8.4, currency: 'EUR' });
   // On, but with a reason it is off on either block: none, and the line is the windows alone.
