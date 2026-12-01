@@ -19,6 +19,8 @@
 //                 back for localSettings (Always allow) is only noted as `settings-write`, never written to a file
 //                 "remote answers" as well, with Remote Control on: the remote side answers the request first, so it
 //                 is withdrawn (control_cancel_request) and the tool runs
+//   "edit file"   an Edit of a file in the session's folder that asks for permission; allowed, it runs with the
+//                 answer's updatedInput, and says so when that differs from what it asked (SA-123)
 //   "long tool"   a Bash call that runs LONG_TOOL_MS; a user line written while it runs joins the turn at the tool
 //                 result (a queued_command attachment and a late replay), and one reply and one result answer all
 //   anything else a slow reply: REPLY_LINES lines, one every LINE_MS
@@ -41,7 +43,7 @@
 // SESSIONSAI_E2E_MODEL replaces claude-stand-in as the model with no --model, and SESSIONSAI_E2E_PERMISSION_INPUT (a
 // JSON object, `command` and `description`) replaces the Bash input the "permission" script asks about.
 
-import { appendFileSync, readdirSync, readFileSync, existsSync, mkdirSync } from 'node:fs';
+import { appendFileSync, readdirSync, readFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 
@@ -494,6 +496,65 @@ async function permissionReply(started, n, slowly, offer, remoteAnswers) {
   note('turn-end', { how: 'completed' });
 }
 
+/** What an "edit file" turn's file holds before Claude's Edit, and the Edit it asks for. */
+const EDIT_FILE_TEXT = 'alpha\nhelo world\nomega\n';
+const EDIT_ASK = { old_string: 'helo world', new_string: 'hello world' };
+
+/**
+ * An "edit file" turn (SA-123): Claude asks to Edit a file in the session's folder (`e2e-edit-<id end>.txt`, written
+ * with EDIT_FILE_TEXT first), as a `can_use_tool` request, and waits. Allowed, the Edit runs with `updatedInput`, as
+ * Claude Code's does: the file changes on disk, and an input other than the one asked for gets the tool result Claude
+ * Code gives then (doc section 6b), "The user modified your proposed changes before accepting them."
+ */
+async function editReply(started, n) {
+  const messageId = `msg_e2e_${n}a`;
+  const toolUseId = `toolu_e2e_${n}`;
+  const requestId = `req-e2e-${n}`;
+  const file = path.join(cwd, `e2e-edit-${sessionId.slice(-12)}.txt`);
+  writeFileSync(file, EDIT_FILE_TEXT);
+  const input = { file_path: file, ...EDIT_ASK, replace_all: false };
+  stream({ type: 'message_start', message: { id: messageId, role: 'assistant', model, content: [] } }, messageId);
+  stream({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: toolUseId, name: 'Edit', input: {} } }, messageId);
+  finishBlock(messageId, { type: 'tool_use', id: toolUseId, name: 'Edit', input }, 'tool_use');
+  stream({ type: 'content_block_stop', index: 0 }, messageId);
+  stream({ type: 'message_stop' }, messageId);
+  const answer = new Promise((resolve) => (turn.answer = { requestId, resolve }));
+  out({
+    type: 'control_request',
+    request_id: requestId,
+    request: { subtype: 'can_use_tool', tool_name: 'Edit', display_name: 'Edit', input, description: `Edit ${path.basename(file)}`, tool_use_id: toolUseId, permission_suggestions: [] },
+  });
+  note('edit-asked', { requestId, file });
+  const response = await answer;
+  turn.answer = undefined;
+  if (!response) {
+    return interrupted(started, messageId, '');
+  }
+  note('edit-answered', { behavior: response.behavior, message: response.message, updatedInput: response.updatedInput });
+  let toolResult;
+  let useResult;
+  if (response.behavior === 'allow') {
+    const used = response.updatedInput ?? input;
+    const before = readFileSync(file, 'utf8');
+    const at = before.indexOf(used.old_string);
+    const after = at < 0 ? before : before.slice(0, at) + used.new_string + before.slice(at + used.old_string.length);
+    writeFileSync(file, after);
+    const userModified = JSON.stringify(used) !== JSON.stringify(input);
+    toolResult = {
+      type: 'tool_result',
+      tool_use_id: toolUseId,
+      content: `The file ${file} has been updated successfully.${userModified ? '  The user modified your proposed changes before accepting them. .' : ''}`,
+    };
+    useResult = { filePath: file, oldString: used.old_string, newString: used.new_string, originalFile: before, structuredPatch: [], userModified, replaceAll: false };
+  } else {
+    toolResult = { type: 'tool_result', tool_use_id: toolUseId, content: String(response.message ?? 'Denied.'), is_error: true };
+    useResult = `Error: ${response.message}`;
+  }
+  const uuid = logRecord({ type: 'user', message: { role: 'user', content: [toolResult] }, toolUseResult: useResult, sourceToolAssistantUUID: lastUuid });
+  out({ type: 'user', message: { role: 'user', content: [toolResult] }, parent_tool_use_id: null, session_id: sessionId, uuid, timestamp: now(), tool_use_result: useResult });
+  return closingText(started, `msg_e2e_${n}b`, response.behavior === 'allow' ? ['The edit ran.'] : ['The edit was declined,', 'so I am carrying on without it.']);
+}
+
 /** The questions a "question" turn asks (AskUserQuestion), in Claude Code's shape (doc section 14). */
 const QUESTIONS = [
   { question: 'Which colour should the label be?', header: 'Colour', options: [{ label: 'Red', description: 'A warm label' }, { label: 'Blue', description: 'A cool label' }], multiSelect: false },
@@ -724,6 +785,8 @@ async function runTurn(text, blocks) {
   out({ type: 'user', message: { role: 'user', content }, session_id: sessionId, parent_tool_use_id: null, uuid, timestamp: now(), isReplay: true });
   if (/question/i.test(text)) {
     await questionReply(started, n);
+  } else if (/\bedit file\b/i.test(text)) {
+    await editReply(started, n);
   } else if (/permission/i.test(text)) {
     await permissionReply(started, n, /slowly/i.test(text), /session/i.test(text), /remote answers/i.test(text));
   } else if (/\blong tool\b/i.test(text)) {

@@ -43,6 +43,13 @@ async function startedMode(ctx) {
   return start.args[start.args.lastIndexOf('--permission-mode') + 1];
 }
 const chatState = async (ctx) => (await transcript(ctx)).$eval('#chat-state', (el) => el.textContent || '');
+/** Whether an editor's text (its `.view-lines`) shows `needle`: Monaco draws spaces as no-break spaces. */
+const editorShows = (text, needle) => (text || '').replace(/ /g, ' ').includes(needle);
+/**
+ * The diff editor's right (modified) side: its last `.view-lines`. The original side comes first, and in the inline
+ * view a narrow window gets, the removed lines' zone in between.
+ */
+const modifiedSide = (ctx) => ctx.page.locator('.monaco-diff-editor .view-lines').last();
 
 // ---------- a new session in a chat tab (New Session, Chat Here) ----------
 
@@ -1515,6 +1522,69 @@ const SCENARIOS = [
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
       assert(logText(ctx.s, ctx.id).includes('said: Use the scratch folder instead.'), 'the note is not in the logged tool result');
       await waitFor('the reply after the deny in the logged conversation', () => logged(ctx, 'carrying on without it'), 15_000);
+    },
+  },
+  {
+    // View diff on an Edit card (SA-123): a read-only diff of the file now against it with Claude's change opens in an
+    // editor tab named after the file, and Deny on the card closes it.
+    name: 'permission-edit-view-diff',
+    prompt: 'E2E view the diff of an edit',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, 'Edit file notes, please.');
+      const asked = await waitEvent(ctx.s, ctx.id, 'edit-asked');
+      const name = path.basename(asked.file);
+      const card = '#chat-live .chat-permission.active';
+      await (await transcript(ctx)).waitForSelector(`${card} button[data-perm-diff="view"]`, { timeout: 10_000 });
+      assert(await (await transcript(ctx)).$(`${card} button[data-perm-diff="edit"]`), 'the card has no Edit, then allow');
+      await click(ctx, `${card} button[data-perm-diff="view"]`);
+      const diffTab = ctx.page.locator('.tabs-container .tab', { hasText: `${name} (now) ↔ Claude's proposal` });
+      await waitFor('the diff tab to open', async () => (await diffTab.count()) === 1, 10_000);
+      await waitFor("the diff's right side to hold Claude's change", async () => editorShows(await modifiedSide(ctx).textContent(), 'hello world'), 10_000);
+      await click(ctx, `${card} button[data-perm="deny"]`);
+      const answer = await waitEvent(ctx.s, ctx.id, 'edit-answered', undefined, 5_000);
+      assert(answer.behavior === 'deny', `the stand-in got "${answer.behavior}", not deny`);
+      await waitFor('Deny to close the diff tab', async () => (await diffTab.count()) === 0, 10_000);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
+      assert(readFileSync(asked.file, 'utf8') === 'alpha\nhelo world\nomega\n', 'the denied edit changed the file');
+    },
+  },
+  {
+    // Edit, then allow on an Edit card (SA-123): the diff's right side is editable; Allow with my edits sends the text
+    // typed there, not saved, as the call's input, closes the diff without asking to save, and Claude is told.
+    name: 'permission-edit-then-allow',
+    prompt: 'E2E edit a proposed edit before allowing it',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, 'Edit file notes, please.');
+      const asked = await waitEvent(ctx.s, ctx.id, 'edit-asked');
+      const name = path.basename(asked.file);
+      const card = '#chat-live .chat-permission.active';
+      await (await transcript(ctx)).waitForSelector(`${card} button[data-perm-diff="edit"]`, { timeout: 10_000 });
+      await click(ctx, `${card} button[data-perm-diff="edit"]`);
+      const diffTab = ctx.page.locator('.tabs-container .tab', { hasText: `${name} (now) ↔ your edit of Claude's proposal` });
+      await waitFor('the editable diff tab to open', async () => (await diffTab.count()) === 1, 10_000);
+      await (await transcript(ctx)).waitForSelector(`${card} button[data-perm-diff="allow"]`, { timeout: 10_000 });
+      const right = modifiedSide(ctx);
+      await waitFor("the editable side to hold Claude's change", async () => editorShows(await right.textContent(), 'hello world'), 10_000);
+      await right.click();
+      await ctx.page.keyboard.press('Control+End');
+      await ctx.page.keyboard.type('typed by the user');
+      await waitFor('the typed text to show in the diff', async () => editorShows(await right.textContent(), 'typed by the user'), 5_000);
+      await click(ctx, `${card} button[data-perm-diff="allow"]`);
+      const answer = await waitEvent(ctx.s, ctx.id, 'edit-answered', undefined, 5_000);
+      assert(answer.behavior === 'allow', `the stand-in got "${answer.behavior}", not allow`);
+      const sent = answer.updatedInput ?? {};
+      assert(sent.file_path === asked.file, `the edited input names ${sent.file_path}`);
+      assert(/typed by the user/.test(sent.new_string ?? ''), `the edited input's new_string is ${JSON.stringify(sent.new_string)}`);
+      await waitFor('the diff tab to close, with no save prompt', async () => (await diffTab.count()) === 0, 10_000);
+      assert((await ctx.page.locator('.monaco-dialog-box').count()) === 0, 'a dialog opened as the diff closed');
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
+      const text = readFileSync(asked.file, 'utf8');
+      assert(text === 'alpha\nhello world\nomega\ntyped by the user', `the file holds ${JSON.stringify(text)}`);
+      assert(logText(ctx.s, ctx.id).includes('The user modified your proposed changes'), 'the logged tool result does not say the user changed it');
     },
   },
   {

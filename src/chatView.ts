@@ -21,6 +21,7 @@ import {
 import { COPILOT_MODES, CopilotMode } from './copilotChat';
 import { shortArgs, type SessionSource } from './sessionParser';
 import { escapeHtml, formatUsd } from './format';
+import { diffFile } from './proposedEdit';
 import { Todo, TodoStatus, TodoTracker } from './insights';
 import { renderMarkdown } from './markdown';
 
@@ -209,12 +210,41 @@ function denyNoteBox(rid: string, plan: boolean): string {
   );
 }
 
+/** What the tab knows of a card's diff editors (SA-123): an Edit, then allow diff is open, why the change won't apply. */
+export interface CardDiffState {
+  editing?: boolean;
+  problem?: string;
+}
+
+/**
+ * View diff and Edit, then allow on the waiting card of an Edit, MultiEdit or Write call (SA-123), or Allow with my
+ * edits while its editable diff is open; with a line saying why the change won't apply as proposed, once a diff has
+ * found that out.
+ */
+function diffActions(p: PermissionPiece, rid: string, diff: CardDiffState | undefined): string {
+  if (!diffFile(p.toolName, p.input)) {
+    return '';
+  }
+  const view = `<button class="btn" data-perm-diff="view" data-request="${rid}" title="Open a diff of the file now against the file with this change"><i class="codicon codicon-diff"></i><span>View diff</span></button>`;
+  const edit = diff?.editing
+    ? `<button class="btn" data-perm-diff="allow" data-request="${rid}" title="Let it run with the text in the diff's right side, saved or not. Claude is told you changed it, not how."><i class="codicon codicon-check"></i><span>Allow with my edits</span></button>`
+    : `<button class="btn" data-perm-diff="edit" data-request="${rid}" title="Open the diff with the proposed file editable on the right. Change it, then come back for Allow with my edits."><i class="codicon codicon-edit"></i><span>Edit, then allow</span></button>`;
+  const problem = diff?.problem
+    ? `<div class="perm-sub perm-diff-problem"><i class="codicon codicon-warning"></i>This change won't apply as proposed: ${escapeHtml(diff.problem)}.</div>`
+    : '';
+  const editing = diff?.editing
+    ? '<div class="perm-sub perm-diff-editing">Edit the right side of the diff, then press Allow with my edits. Closing the diff drops your edits.</div>'
+    : '';
+  return `<div class="perm-actions perm-diff-actions">${view}${edit}</div>${problem}${editing}`;
+}
+
 /**
  * A permission card: what Claude wants to run, with Allow and Deny while it is the one waiting (`active`), and Allow
  * for this session when the request offers grants Claude Code keeps for the running process, and Always allow when it
- * offers an allow rule for the project's settings.local.json (doc section 6a).
+ * offers an allow rule for the project's settings.local.json (doc section 6a). An Edit, MultiEdit or Write card also
+ * has View diff and Edit, then allow (diffActions).
  */
-function renderPermission(p: PermissionPiece, active: boolean): string {
+function renderPermission(p: PermissionPiece, active: boolean, diff?: CardDiffState): string {
   if (p.questions) {
     return renderQuestions(p, p.questions, active);
   }
@@ -247,7 +277,7 @@ function renderPermission(p: PermissionPiece, active: boolean): string {
       (grants ? `<div class="perm-sub perm-grants">For this session: ${escapeHtml(grants)}.</div>` : '') +
       (saves ? `<div class="perm-sub perm-save">Always allow saves <code>${escapeHtml(saves)}</code> to ${LOCAL_SETTINGS_FILE}.</div>` : '');
     foot = active
-      ? `<div class="perm-actions"><button class="btn primary" data-perm="allow" data-request="${rid}" title="${plan ? 'Approve the plan: Claude starts on it' : 'Let it run this once'}"><i class="codicon codicon-check"></i><span>${plan ? 'Approve plan' : 'Allow'}</span></button>${session}${always}<button class="btn" data-perm="deny" data-request="${rid}" title="${plan ? 'Keep planning: Claude waits for your feedback' : 'Decline it: Claude carries on without it'}"><i class="codicon codicon-close"></i><span>${plan ? 'Keep planning' : 'Deny'}</span></button>${denyNoteButton(rid, plan)}</div>${denyNoteBox(rid, plan)}${subs}`
+      ? `${diffActions(p, rid, diff)}<div class="perm-actions"><button class="btn primary" data-perm="allow" data-request="${rid}" title="${plan ? 'Approve the plan: Claude starts on it' : 'Let it run this once'}"><i class="codicon codicon-check"></i><span>${plan ? 'Approve plan' : 'Allow'}</span></button>${session}${always}<button class="btn" data-perm="deny" data-request="${rid}" title="${plan ? 'Keep planning: Claude waits for your feedback' : 'Decline it: Claude carries on without it'}"><i class="codicon codicon-close"></i><span>${plan ? 'Keep planning' : 'Deny'}</span></button>${denyNoteButton(rid, plan)}</div>${denyNoteBox(rid, plan)}${subs}`
       : '<div class="perm-outcome waiting"><i class="codicon codicon-history"></i><span>Waiting: answer the request above first.</span></div>';
   } else if (p.state === 'cancelled') {
     // Withdrawn by Claude Code: the Remote Control side answered it first. What it answered shows in the transcript.
@@ -259,7 +289,9 @@ function renderPermission(p: PermissionPiece, active: boolean): string {
         ? `Allowed for this session: ${grants}`
         : p.saved && saves
           ? `Allowed and saved to ${LOCAL_SETTINGS_FILE}: ${saves}`
-          : 'Allowed';
+          : p.edited
+            ? 'Allowed with your edits'
+            : 'Allowed';
     const icon = p.forSession ? 'check-all' : p.saved ? 'save' : 'check';
     foot = `<div class="perm-outcome allowed"><i class="codicon codicon-${icon}"></i><span>${escapeHtml(what)}</span></div>`;
   } else {
@@ -321,7 +353,7 @@ function renderQuestions(p: PermissionPiece, questions: readonly AskQuestion[], 
   return `<div class="chat-permission chat-ask ${p.state}${active ? ' active' : ''}" data-request="${rid}" role="group" aria-label="Questions from Claude"><div class="perm-head">${head}</div>${body}${foot}</div>`;
 }
 
-function renderPiece(p: LivePiece, activeRequest?: string): string {
+function renderPiece(p: LivePiece, activeRequest?: string, cardDiff?: (requestId: string) => CardDiffState | undefined): string {
   switch (p.kind) {
     case 'text':
       return p.text ? `<div class="md">${renderMarkdown(p.text, 'assistant')}</div>` : '';
@@ -339,7 +371,7 @@ function renderPiece(p: LivePiece, activeRequest?: string): string {
       }
       return `<div class="chat-notice ${p.tone}" role="${p.tone === 'error' ? 'alert' : 'status'}"><i class="codicon codicon-${p.tone === 'error' ? 'error' : 'info'}"></i><span>${escapeHtml(p.text)}</span></div>`;
     case 'permission':
-      return renderPermission(p, p.requestId === activeRequest);
+      return renderPermission(p, p.requestId === activeRequest, cardDiff?.(p.requestId));
     default:
       return '';
   }
@@ -376,6 +408,8 @@ export function renderLive(
   noticeButton?: NoticeButton,
   /** Queued bubbles offer Send now (status.sendNow: Claude Code, while a turn runs; SA-136). */
   sendNow = false,
+  /** What the tab knows of each card's diff editors, by request id (SA-123). */
+  cardDiff?: (requestId: string) => CardDiffState | undefined,
 ): string {
   const out: string[] = [];
   let reply: string[] = [];
@@ -408,7 +442,7 @@ export function renderLive(
           : '';
       out.push(`<div class="msg user chat-pending${p.queued ? ' queued' : p.early && !p.uuid ? ' sent-now' : ''}"><div class="msg-meta">${pill}You</div><div class="bubble">${userBody(p.text, p.images)}</div></div>`);
     } else {
-      reply.push(renderPiece(p, active));
+      reply.push(renderPiece(p, active, cardDiff));
     }
   }
   // Waiting for the first word: nothing of the reply shows yet.
