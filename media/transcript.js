@@ -292,7 +292,7 @@
       if (!chat || !chatBar) return;
       const s = chatStatus || {};
       chatBar.hidden = !(target === 'here' || s.running || s.busy || s.waiting);
-      if (chatMode.value !== s.mode) chatMode.value = s.mode;
+      renderMode(s);
       renderModel(s);
       renderEffort(s);
       const yours = s.waiting > 1 ? `Your ${s.waiting} messages start` : 'Your message starts';
@@ -323,10 +323,45 @@
           : 'Queue this message: it goes when the running turn ends (Enter)';
     }
 
+    /** What the pickers add to the entry that shows what Claude Code's own settings give (SA-86). */
+    const CLAUDE_DEFAULT = ' (Claude Code default)';
+
+    /**
+     * The permission-mode picker. With no mode picked (Claude Code only), the chat runs with no --permission-mode and
+     * the picker shows the mode Claude Code's settings give, marked as Claude Code's default; one the picker has no
+     * entry for (dontAsk, bypassPermissions) is added under its CLI name, and cannot be picked.
+     */
+    function renderMode(s) {
+      if (!chatMode) return;
+      const value = s.mode || '';
+      for (const o of [...chatMode.options]) {
+        if (o.dataset.unlisted && o.value !== value) o.remove();
+      }
+      if (value && ![...chatMode.options].some((o) => o.value === value)) {
+        const o = document.createElement('option');
+        o.value = value;
+        o.disabled = true;
+        o.dataset.unlisted = '1';
+        o.dataset.label = value;
+        o.title = 'A mode Claude Code runs in by its own settings. It cannot be picked here.';
+        chatMode.appendChild(o);
+      }
+      for (const o of chatMode.options) {
+        if (!o.dataset.label) o.dataset.label = o.textContent;
+        const text = `${o.dataset.label}${s.modeDefault && o.value === value ? CLAUDE_DEFAULT : ''}`;
+        if (o.textContent !== text) o.textContent = text;
+      }
+      if (chatMode.value !== value) chatMode.value = value;
+      chatMode.title = s.modeDefault
+        ? `No mode picked, so Claude Code's own settings decide it: ${s.modeSource || ''}. Picking a mode applies to this chat from the next message.`
+        : '';
+    }
+
     /**
      * The model picker (Claude Code only): the aliases, and the model the session runs on when it is none of them (a
      * full name, from init or the log), added as it first shows. With no model known yet (a new session before its
-     * first reply), "Default", which cannot be picked back once another is.
+     * first reply), "Default", which cannot be picked back once another is; when Claude Code's settings name a model,
+     * that entry names it as Claude Code's default.
      */
     function renderModel(s) {
       if (!chatModel) return;
@@ -335,11 +370,14 @@
         const o = document.createElement('option');
         o.value = value;
         o.textContent = value || 'Default';
-        if (!value) {
-          o.disabled = true;
-          o.title = 'Whatever your Claude Code settings say';
-        }
+        if (!value) o.disabled = true;
         chatModel.insertBefore(o, chatModel.firstChild);
+      }
+      const blank = [...chatModel.options].find((o) => o.value === '');
+      if (blank) {
+        const text = s.defaultModel ? `${s.defaultModel}${CLAUDE_DEFAULT}` : 'Default';
+        if (blank.textContent !== text) blank.textContent = text;
+        blank.title = s.defaultModel ? `The model Claude Code's settings give, ${s.defaultModelSource || ''}` : 'Whatever your Claude Code settings say';
       }
       if (chatModel.value !== value) chatModel.value = value;
       chatModelLabel.title =
@@ -356,9 +394,16 @@
       const used = s.usedEffort || '';
       for (const o of chatEffort.options) {
         const last = !!o.value && o.value === used;
-        const text = `${o.value || 'Default'}${last ? ' (last used)' : ''}`;
+        // Default: no --effort, so the level Claude Code's settings give, named when they give one (SA-86).
+        const text = o.value ? `${o.value}${last ? ' (last used)' : ''}` : s.defaultEffort ? `${s.defaultEffort}${CLAUDE_DEFAULT}` : 'Default';
         if (o.textContent !== text) o.textContent = text;
-        o.title = !o.value ? 'Whatever your Claude Code settings say' : last ? "The level this session's last request ran at" : '';
+        o.title = !o.value
+          ? s.defaultEffort
+            ? `The effort level Claude Code's settings give, ${s.defaultEffortSource || ''}`
+            : 'Whatever your Claude Code settings say'
+          : last
+            ? "The level this session's last request ran at"
+            : '';
       }
       const value = s.effort || '';
       if (chatEffort.value !== value) chatEffort.value = value;

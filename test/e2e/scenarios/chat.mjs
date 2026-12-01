@@ -119,6 +119,46 @@ const userBubbles = async (ctx, text) => (await transcript(ctx)).evaluate((t) =>
 /** The tab of a new session not started yet: its page's session key is the stand-in's, `claude:new-…`. */
 const newSessionTab = (ctx) => frameWith(ctx.page, 'body[data-session^="claude:new-"] #composer', 'the new session tab');
 
+// ---------- Claude Code's own settings (SA-86) ----------
+
+/**
+ * Runs `fn` with project settings in the sandbox's work folder that set a mode, a model and an effort, then removes
+ * them, so no other scenario sees them. The stand-in reads the same file when it gets no flag for them.
+ */
+async function withProjectSettings(ctx, fn) {
+  const dir = path.join(ctx.s.work, '.claude');
+  mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, 'settings.json');
+  writeFileSync(file, JSON.stringify({ permissions: { defaultMode: 'acceptEdits' }, model: 'haiku', effortLevel: 'low' }));
+  try {
+    await fn();
+  } finally {
+    rmSync(file, { force: true });
+  }
+}
+/** The permission-mode picker's selected entry, as it reads. */
+const modeOptionText = async (ctx) => (await transcript(ctx)).$eval('#chat-mode', (el) => el.selectedOptions[0]?.textContent || '');
+/** Before the first message, the three pickers show what the project settings give, marked as Claude Code's default. */
+async function expectSettingsPickers(frame) {
+  const picked = await frame.evaluate(() => {
+    const shown = (id) => {
+      const el = document.getElementById(id);
+      return { value: el.value, text: el.selectedOptions[0]?.textContent || '', title: el.title || '' };
+    };
+    return { mode: shown('chat-mode'), model: shown('chat-model'), effort: shown('chat-effort') };
+  });
+  assert(picked.mode.value === 'acceptEdits' && picked.mode.text === 'Accept edits (Claude Code default)', `the mode picker shows ${JSON.stringify(picked.mode)}`);
+  assert(/settings\.json/.test(picked.mode.title), `the mode picker does not say where it came from: ${picked.mode.title}`);
+  assert(picked.model.value === '' && picked.model.text === 'haiku (Claude Code default)', `the model picker shows ${JSON.stringify(picked.model)}`);
+  assert(picked.effort.value === '' && picked.effort.text === 'low (Claude Code default)', `the effort picker shows ${JSON.stringify(picked.effort)}`);
+}
+/** A process left the mode, model and effort to Claude Code's settings: none of the three flags. */
+function expectNoFlags(start) {
+  for (const flag of ['--permission-mode', '--model', '--effort']) {
+    assert(!start.args.includes(flag), `started with ${flag}: ${start.args.join(' ')}`);
+  }
+}
+
 // ---------- an API-billed login's spend on the Plan usage line (SA-160) ----------
 
 /** While this file is there, the stand-in's get_usage answers as an API-billed login's does. */
@@ -2180,8 +2220,9 @@ const SCENARIOS = [
       const all = events(ctx.s, ctx.id);
       assert(all.filter((e) => e.event === 'permission-asked').length === 1, 'asked again after Allow for this session');
       assert(all.filter((e) => e.event === 'start').length === 1, 'the process was restarted, which drops the session grants');
-      // The grant's mode ends with the process: after End chat the picker is back on the mode the user picked (Ask me),
-      // and the next chat in this tab starts in it, not in Accept edits.
+      // The grant's mode ends with the process: after End chat the picker is back on the mode Claude Code's settings give
+      // (none in the sandbox, so Ask me), and the next chat in this tab starts with no --permission-mode, not in Accept
+      // edits (SA-86).
       await click(ctx, '#chat-end');
       await waitEvent(ctx.s, ctx.id, 'exit', undefined, 10_000);
       await waitFor('the picker to go back to Ask me', async () => (await (await transcript(ctx)).$eval('#chat-mode', (el) => el.value)) === 'ask', 5_000);
@@ -2190,8 +2231,7 @@ const SCENARIOS = [
       const starts = events(ctx.s, ctx.id).filter((e) => e.event === 'start');
       assert(starts.length === 2, `expected a second process, got ${starts.length} starts`);
       const args = starts[1].args;
-      const mode = args[args.indexOf('--permission-mode') + 1];
-      assert(mode === 'default', `the next chat started in "${mode}", not the picked mode (default)`);
+      assert(!args.includes('--permission-mode'), `the next chat started in "${argAfter(args, '--permission-mode')}", not in the settings' mode (no flag)`);
     },
   },
   {
@@ -3083,6 +3123,54 @@ const SCENARIOS = [
       await waitFor('the first reply on Haiku in the log', () => logText(ctx.s, made.id).includes('"model":"claude-haiku-stand-in"'), 20_000);
       await waitFor('the chat to be ready', async () => /^Ready/.test(await chatState(made)), 20_000);
       assert((await pickerModel(made)) === 'haiku', `the picker says ${await pickerModel(made)} once the tab is the session's`);
+    },
+  },
+  {
+    name: 'claude-settings-new-session',
+    prompt: "E2E a new session in Claude Code's settings' mode, model and effort",
+    async run(ctx) {
+      await withProjectSettings(ctx, async () => {
+        const since = eventMark(ctx);
+        await openCommandPalette(ctx.page);
+        await ctx.page.keyboard.type(NEW_CHAT_TITLE);
+        const row = ctx.page.locator('.quick-input-list .monaco-list-row', { hasText: NEW_CHAT_TITLE }).first();
+        await row.waitFor({ state: 'visible', timeout: 10_000 });
+        await row.click();
+        const frame = await newSessionTab(ctx);
+        await expectSettingsPickers(frame);
+        const text = "Start a new session in the settings' mode.";
+        await send(frame, text);
+        const start = await waitFor('a claude process with no --resume', () => events(ctx.s).find((e) => e.i >= since && e.event === 'start'), 15_000);
+        expectNoFlags(start);
+        const made = { ...ctx, id: start.session, title: text };
+        await waitFor('the tab to become the new session', () => frameWith(ctx.page, `body[data-session="claude:${made.id}"] #composer`, 'the new session tab', 1_000).then(Boolean, () => false), 20_000, 300);
+        await waitFor('the chat to be ready', async () => /^Ready/.test(await chatState(made)), 20_000);
+        // The stand-in, as Claude Code, ran in the settings' mode and model, and its init said so.
+        assert((await pickerMode(made)) === 'acceptEdits', `the picker says ${await pickerMode(made)} after the first turn`);
+        await waitFor('the reply on the settings model in the log', () => logText(ctx.s, made.id).includes('"model":"claude-haiku-stand-in"'), 10_000);
+        assert(logText(ctx.s, made.id).includes('"effort":"low"'), 'the reply did not run at the settings effort');
+      });
+    },
+  },
+  {
+    name: 'claude-settings-continue',
+    prompt: "E2E continue a session in Claude Code's settings' mode, model and effort",
+    async run(ctx) {
+      await withProjectSettings(ctx, async () => {
+        const frame = await openTranscript(ctx);
+        await chatHere(frame);
+        await expectSettingsPickers(frame);
+        await send(frame, "Say hello in the settings' mode.");
+        expectNoFlags(await waitEvent(ctx.s, ctx.id, 'start', undefined, 10_000));
+        await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
+        assert((await pickerMode(ctx)) === 'acceptEdits', `the picker says ${await pickerMode(ctx)} after the turn`);
+        // Picking a mode ends following the settings: the mark goes, and the process restarts with the flag.
+        await (await transcript(ctx)).selectOption('#chat-mode', 'plan');
+        await waitFor('the mark to go', async () => !(await modeOptionText(ctx)).includes('Claude Code default'), 5_000);
+        await send(await transcript(ctx), 'Say hello in Plan.');
+        const second = await waitFor('a second claude process', () => events(ctx.s, ctx.id).filter((e) => e.event === 'start')[1], 15_000);
+        assert(argAfter(second.args, '--permission-mode') === 'plan', `the picked mode was not passed: ${second.args.join(' ')}`);
+      });
     },
   },
   {

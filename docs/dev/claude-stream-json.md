@@ -514,6 +514,22 @@ tool permission.
 Without `--setting-sources project` the user's own `defaultMode` applies (on the test machine, `auto`), so the
 extension should pass `--permission-mode` explicitly rather than inherit it.
 
+**Leaving it to the settings (SA-86).** The chat now does inherit it by default: `claudeSessions.chatPermissionMode`
+is `claudeCode` unless set otherwise, and then no `--permission-mode` is passed until the user picks a mode. Checked on
+2026-12-01 against `2.1.333`, a `--resume`d `-p` process with no `--permission-mode`, `--model` or `--effort`, in a
+throwaway folder (deleted afterwards):
+
+- A project `.claude/settings.json` with `permissions.defaultMode` `acceptEdits`, `model` `haiku` and `effortLevel`
+  `low` gave an `init` with `"permissionMode":"acceptEdits"` and `"model":"claude-haiku-5-5"`, and log records with
+  `"effort":"low"`. The session's last model (`sonnet`, from an earlier `--model sonnet` process) did **not** carry
+  over: the settings' model wins on resume (section 16 saw the last model only under `--setting-sources project`).
+- Adding `.claude/settings.local.json` with `defaultMode` `plan` gave `plan`: the local file wins over the project one.
+- `ANTHROPIC_MODEL=sonnet` and `CLAUDE_CODE_EFFORT_LEVEL=high` won over the files' `haiku` and `low`.
+
+The extension reads the same files read-only (`src/claudeSettings.ts`: managed `managed-settings.json` and its
+`managed-settings.d/`, the project's `settings.local.json` and `settings.json`, then `settings.json` under
+`CLAUDE_CONFIG_DIR` or `~/.claude`) only to fill the pickers before the first `init`; the first `init` then wins.
+
 ## 8. Windows: `.cmd` shims and a session open twice
 
 **Spawn `claude.exe` directly.** The native installer puts `claude.exe` on the PATH (`~/.local/bin`), and spawning it
@@ -1248,7 +1264,9 @@ process it starts as `--model`.
    CLI). It offers the four aliases, as **New Claude Code Session…** does, plus the model the session runs on when that
    is a full name: before a chat, the session's from its log; once a chat runs, what its last `init` or `set_model`
    reply reported. Until something is picked it shows that model. A new session's tab, with no model known yet, shows a
-   **Default** entry that cannot be picked back. The tooltip names the full name the process last reported.
+   **Default** entry that cannot be picked back. The tooltip names the full name the process last reported. When
+   Claude Code's settings name a model (section 7, SA-86), that entry shows it as "(Claude Code default)" in place of
+   the log's model, since a process with no `--model` starts on it.
 2. **Picking a model** passes it as `--model` to every process the tab starts (`chatArgs`), so a new session's tab
    applies it from the first turn (section 15), and a process restarted for a permission-mode change or after End chat
    keeps it. A running process is switched with `set_model`: at once between turns, or once the running turn's
