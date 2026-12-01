@@ -231,6 +231,8 @@
     const chatMode = document.getElementById('chat-mode');
     const chatModel = document.getElementById('chat-model');
     const chatModelLabel = document.getElementById('chat-model-label');
+    const chatEffort = document.getElementById('chat-effort');
+    const chatEffortLabel = document.getElementById('chat-effort-label');
     const chatState = document.getElementById('chat-state');
     const chatStop = document.getElementById('chat-stop');
     const chatEnd = document.getElementById('chat-end');
@@ -292,6 +294,7 @@
       chatBar.hidden = !(target === 'here' || s.running || s.busy || s.waiting);
       if (chatMode.value !== s.mode) chatMode.value = s.mode;
       renderModel(s);
+      renderEffort(s);
       const yours = s.waiting > 1 ? `Your ${s.waiting} messages start` : 'Your message starts';
       const who = chat.assistant || 'Claude';
       chatState.textContent = s.finishing
@@ -342,6 +345,25 @@
       chatModelLabel.title =
         `Model for Claude Code in this chat${s.modelId ? `: now ${s.modelId}` : ''}. ` +
         'A change applies from the next message, with no restart, and every chat this tab starts later uses it too.';
+    }
+
+    /**
+     * The effort picker (Claude Code only): Default (no --effort, so Claude Code's settings decide), then the levels.
+     * The level the session's last request ran at, from its log, is marked as last used.
+     */
+    function renderEffort(s) {
+      if (!chatEffort || !chatEffort.options.length) return;
+      const used = s.usedEffort || '';
+      for (const o of chatEffort.options) {
+        const last = !!o.value && o.value === used;
+        const text = `${o.value || 'Default'}${last ? ' (last used)' : ''}`;
+        if (o.textContent !== text) o.textContent = text;
+        o.title = !o.value ? 'Whatever your Claude Code settings say' : last ? "The level this session's last request ran at" : '';
+      }
+      const value = s.effort || '';
+      if (chatEffort.value !== value) chatEffort.value = value;
+      chatEffortLabel.title =
+        'Effort level for Claude Code in this chat. A change applies from the next message, with no restart, and every chat this tab starts later uses it too.';
     }
 
     /**
@@ -535,6 +557,11 @@
         chatModel.addEventListener('change', () => {
           if (chatModel.value) vscode.postMessage({ command: 'chatModel', model: chatModel.value });
         });
+      }
+      if (chatEffort && chat.efforts) {
+        chatEffort.innerHTML = ['', ...chat.efforts].map((e) => `<option value="${esc(e)}">${esc(e || 'Default')}</option>`).join('');
+        renderEffort(chatStatus || {});
+        chatEffort.addEventListener('change', () => vscode.postMessage({ command: 'chatEffort', effort: chatEffort.value }));
       }
       // A button on the tab's own notice (Show Terminal): the extension acts on it.
       chatLive?.addEventListener('click', (e) => {

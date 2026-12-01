@@ -1133,8 +1133,8 @@ wait for before it, and the log is already on disk when it comes.
    a dialog when none is open. The tab holds a stand-in session (`draftSession`, id `new-…`, no log) and starts nothing.
    Closing it before the first message leaves no process and no file.
 2. **The first message** starts `chatArgs(undefined, mode)`: the same flags as Chat here with `--resume` left out, the
-   permission mode the picker shows included, so it applies from the first turn. So is the model picked in the tab
-   (`--model`, section 16).
+   permission mode the picker shows included, so it applies from the first turn. So are the model and the effort
+   picked in the tab (`--model`, section 16; `--effort`, section 16a).
 3. **The first `init` that names a session** gives the chat its id (`ChatOptions.onSessionId`, called once). Every later
    process of that chat, after a permission-mode change or End chat, resumes that id; it never starts a second session.
    An id a shell could act on (`unsafeClaudeSessionId`) is not taken. A resumed chat is never told an id, so a `/clear`
@@ -1217,6 +1217,64 @@ process it starts as `--model`.
    with `-`, at most 100 characters), though the chat runs with no shell.
 5. **Keep-warm is unchanged:** its one-shot ping runs with no `--model` and stops if `init` reports another model than
    the log's (keep-alive doc), so a model picked in a chat never reaches it.
+
+## 16a. The effort: `--effort` and the `apply_flag_settings` control request
+
+Finding for SA-164, tested on 2026-11-30 against `2.1.333`, the native `claude.exe` on Windows 11, `--model sonnet`,
+with the chat's own flags (`--replay-user-messages --permission-prompt-tool stdio --permission-mode default`) plus
+`--setting-sources project --strict-mcp-config`, in fresh throwaway folders: one process started with `--effort low`
+and three turns, then two `--resume`d processes, and a second session of two turns with every stdout event and log
+record listed. Both sessions and their project folders were deleted afterwards.
+
+**How it is reported.** Nothing on stdout names the level: the `assistant` events and `result` do not mention effort,
+and `init` gives no level (the CLI's schema describes only an internal `per_turn_effort_active` flag there). The log
+does: each `assistant` record carries a top-level `"effort"` (`"effort":"low"`), which is where the transcript's model
+chip and `usage.effort` read it from.
+
+**There is no `set_effort` request.** The binary has no control request subtype with "effort" in its name. The effort
+is a setting (`effortLevel`), and the SDK's `apply_flag_settings` request merges settings into the session-scoped flag
+layer, so that is what changes it mid-process:
+
+```json
+{"type":"control_request","request_id":"effort-1","request":{"subtype":"apply_flag_settings","settings":{"effortLevel":"high"}}}
+```
+
+```json
+{"type":"control_response","response":{"subtype":"success","request_id":"effort-1"}}
+```
+
+- The reply came at once, between turns, with no API call and nothing else on stdout (no `user` echo, unlike
+  `set_model`). It names nothing.
+- **The next turn runs at it:** its `assistant` record logged `"effort":"high"` in the same process, after
+  `"effort":"low"` for the turn before. Nothing restarted.
+- **`"effortLevel":null`** clears it: the next turn logged the account's default for the model (`medium` here).
+- **An unknown level is not refused:** `"effortLevel":"bogus"` got the same empty success. The chat only ever sends one
+  of the levels its picker offers, so this does not matter to it.
+- The switch writes nothing to the log by itself: between the two turns' records there was no command record, caveat
+  or `<local-command-stdout>`, unlike `set_model`. The transcript shows no trace of it beyond the next reply's level.
+
+**On resume.** A `--resume`d process with no `--effort` ran at the default (`medium`), whatever the earlier process
+ran at; one started with `--resume … --effort medium` ran at `medium`. So the level is per process, and a picked one has
+to go on every process the chat starts.
+
+**Not tried:** `apply_flag_settings` sent halfway through a turn, so the chat never sends one then; and how an older CLI
+without the request answers it.
+
+### What the chat does with this (SA-164)
+
+1. **An effort picker** sits next to the model picker in the chat bar of a Claude Code session (not Copilot CLI), in a
+   new session's tab too. It offers **Default** and the levels **New Claude Code Session…** offers (`EFFORTS`, one list
+   for both). It shows Default until a level is picked, since a process started with no `--effort` runs at Claude
+   Code's own level. The level the session's last request ran at (`usage.effort`, from the log) is marked
+   "(last used)".
+2. **Picking a level** passes it as `--effort` to every process the tab starts (`chatArgs`): a new session's first,
+   and every `--resume` after a permission-mode change or End chat. A running process is set with
+   `apply_flag_settings`: at once between turns, or once the running turn's `result` is in (before the next queued
+   message is written), never halfway through a turn. **Default** sends `"effortLevel":null` and passes no `--effort`.
+3. **A refusal** (an older CLI that does not know the request) restarts the process between turns instead, with
+   `--resume` and the new `--effort`, as a permission-mode change does.
+4. **The pick belongs to the tab,** as the model's does: a preview tab that switches to another session drops it, and a
+   pinned tab keeps it. Keep-warm's ping passes no `--effort`.
 
 ## 17. Hook events and the to-do list
 

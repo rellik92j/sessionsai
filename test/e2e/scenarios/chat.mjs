@@ -15,6 +15,10 @@ const liveText = async (ctx) => (await transcript(ctx)).$eval('#chat-live', (el)
 const pickerMode = async (ctx) => (await transcript(ctx)).$eval('#chat-mode', (el) => el.value);
 const pickerModel = async (ctx) => (await transcript(ctx)).$eval('#chat-model', (el) => el.value);
 const modelTitle = async (ctx) => (await transcript(ctx)).$eval('#chat-model-label', (el) => el.title || '');
+const pickerEffort = async (ctx) => (await transcript(ctx)).$eval('#chat-effort', (el) => el.value);
+/** The effort picker's options as they read: Default, then each level, the session's last one marked. */
+const effortOptions = async (frame) => frame.$$eval('#chat-effort option', (os) => os.map((o) => `${o.value}=${o.textContent}`));
+const argAfter = (args, flag) => (args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined);
 
 /**
  * Sets (or with undefined removes) one `claudeSessions.*` user setting in the sandbox's settings.json, and returns
@@ -2838,6 +2842,82 @@ const SCENARIOS = [
       await waitFor('the first reply on Haiku in the log', () => logText(ctx.s, made.id).includes('"model":"claude-haiku-stand-in"'), 20_000);
       await waitFor('the chat to be ready', async () => /^Ready/.test(await chatState(made)), 20_000);
       assert((await pickerModel(made)) === 'haiku', `the picker says ${await pickerModel(made)} once the tab is the session's`);
+    },
+  },
+  {
+    name: 'effort-picker',
+    prompt: 'E2E pick the effort in Chat here',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      // Default first, then the levels New Claude Code Session… offers; nothing picked yet.
+      const options = await effortOptions(frame);
+      assert(JSON.stringify(options) === JSON.stringify(['=Default', 'low=low', 'medium=medium', 'high=high', 'xhigh=xhigh', 'max=max']), `the picker offers ${JSON.stringify(options)}`);
+      assert((await pickerEffort(ctx)) === '', `the picker shows ${await pickerEffort(ctx)}, not Default`);
+      await send(frame, 'Say hello at the default effort.');
+      const start = await waitEvent(ctx.s, ctx.id, 'start', undefined, 10_000);
+      assert(!start.args.includes('--effort'), `Default, yet started with ${start.args.join(' ')}`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
+      // Between turns: the running process is set at once, with no restart, and the next turn runs at it.
+      await (await transcript(ctx)).selectOption('#chat-effort', 'high');
+      const set = await waitEvent(ctx.s, ctx.id, 'effort-set', undefined, 5_000);
+      assert(set.effort === 'high' && !set.busy, `apply_flag_settings ${JSON.stringify(set)}`);
+      await send(await transcript(ctx), 'Say hello at high effort.');
+      await waitFor('the second turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 2, 20_000);
+      await waitFor('the reply at high effort in the log', () => logText(ctx.s, ctx.id).includes('"effort":"high"'), 10_000);
+      assert((await pickerEffort(ctx)) === 'high', `the picker says ${await pickerEffort(ctx)} after the turn`);
+      // The log now says the session last ran at high: the picker marks it.
+      await waitFor('the picker to mark high as last used', async () => (await effortOptions(await transcript(ctx))).includes('high=high (last used)'), 10_000);
+      // During a turn: the request waits for the turn to end.
+      await send(await transcript(ctx), 'A third reply, picked over.');
+      await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => /third reply/.test(e.text), 10_000);
+      await (await transcript(ctx)).selectOption('#chat-effort', 'low');
+      const late = await waitEvent(ctx.s, ctx.id, 'effort-set', (e) => e.effort === 'low', 20_000);
+      const third = events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end')[2];
+      assert(third && !late.busy && late.i > third.i, 'the effort reached the process halfway through the turn');
+      assert(events(ctx.s, ctx.id).filter((e) => e.event === 'start').length === 1, 'picking an effort restarted Claude Code');
+      // End chat: the next chat resumes the session at the picked effort.
+      await waitFor('the chat to be ready', async () => /^Ready/.test(await chatState(ctx)), 10_000);
+      await click(ctx, '#chat-end');
+      await waitEvent(ctx.s, ctx.id, 'exit', undefined, 10_000);
+      await send(await transcript(ctx), 'Back after End chat.');
+      const again = await waitFor('a second claude process', () => events(ctx.s, ctx.id).filter((e) => e.event === 'start')[1], 15_000);
+      assert(again.args.includes('--resume') && argAfter(again.args, '--effort') === 'low', `the next chat started with ${again.args.join(' ')}`);
+      await waitFor('the fourth turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 4, 20_000);
+      // Back to Default: the running process goes back to Claude Code's own level.
+      await (await transcript(ctx)).selectOption('#chat-effort', '');
+      const reset = await waitEvent(ctx.s, ctx.id, 'effort-set', (e) => e.effort === null, 5_000);
+      assert(!reset.busy, 'Default reached the process during a turn');
+      assert((await pickerEffort(ctx)) === '', `the picker says ${await pickerEffort(ctx)} after Default`);
+    },
+  },
+  {
+    name: 'new-session-chat-effort',
+    prompt: 'E2E new session in a chat tab at a picked effort',
+    async run(ctx) {
+      const since = eventMark(ctx);
+      await openCommandPalette(ctx.page);
+      await ctx.page.keyboard.type(NEW_CHAT_TITLE);
+      const row = ctx.page.locator('.quick-input-list .monaco-list-row', { hasText: NEW_CHAT_TITLE }).first();
+      await row.waitFor({ state: 'visible', timeout: 10_000 });
+      await row.click();
+      const frame = await newSessionTab(ctx);
+      // A new session has no level of its own yet: Default, with nothing marked.
+      assert((await frame.$eval('#chat-effort', (el) => el.value)) === '', 'a new session does not show Default');
+      const options = await effortOptions(frame);
+      assert(!options.some((o) => /last used/.test(o)), `a new session marks a level: ${JSON.stringify(options)}`);
+      await frame.selectOption('#chat-effort', 'max');
+      const text = 'Start a new session at max effort.';
+      await send(frame, text);
+      const start = await waitFor('a claude process with no --resume', () => events(ctx.s).find((e) => e.i >= since && e.event === 'start'), 15_000);
+      assert(!start.args.includes('--resume'), `started with --resume: ${start.args.join(' ')}`);
+      assert(argAfter(start.args, '--effort') === 'max', `the first turn did not start at max: ${start.args.join(' ')}`);
+      assert(!events(ctx.s, start.session).some((e) => e.event === 'effort-set'), 'an effort request for a process started at it');
+      const made = { ...ctx, id: start.session, title: text };
+      await waitFor('the tab to become the new session', () => frameWith(ctx.page, `body[data-session="claude:${made.id}"] #composer`, 'the new session tab', 1_000).then(Boolean, () => false), 20_000, 300);
+      await waitFor('the first reply at max effort in the log', () => logText(ctx.s, made.id).includes('"effort":"max"'), 20_000);
+      await waitFor('the chat to be ready', async () => /^Ready/.test(await chatState(made)), 20_000);
+      assert((await pickerEffort(made)) === 'max', `the picker says ${await pickerEffort(made)} once the tab is the session's`);
     },
   },
   {
