@@ -198,11 +198,13 @@ Hook lines need Claude Code 2.1.89 or later; with an older Claude Code the chat 
 
 ## Slash commands and skills: the / menu
 
-Type `/` at the start of an empty message box to see what can follow it: first the commands Chat here handles itself (`/rc`, `/clear` and their other names), then the slash commands and skills Claude Code lists for this folder, your project's own included, each marked as a skill or a command.
+Type `/` at the start of the message box to see what can follow it: first the commands Chat here handles itself (`/rc`, `/clear` and their other names), then the slash commands and skills Claude Code lists for this folder, your project's own included, each marked as a skill or a command.
+
+Later in a message, a `/` at the start of a word (after a space or a new line) opens the list with skills only, as in "tidy this up following /my-style". Claude Code runs a command only when the message starts with it, but Claude reads a skill named anywhere in the message and loads it itself. A few of Claude Code's built-in skills are meant for you to run and are not loaded this way; start the message with those. A `/` inside a word, a path or a link (`src/app`, `http://`) opens nothing.
 
 Each row shows Claude Code's short description of the command and what it takes after its name, such as `<name>`; hover a row for the full description and the command's other names. Keep typing to narrow the list. Typing one of a command's other names, such as `/review` for `/code-review`, finds it too.
 
-Use the arrow keys and Enter or Tab, or click, to put a command in the box, ready for anything you want to add after it; nothing is sent until you send it. Escape closes the list. A command, or one of its other names, that you have typed out in full goes with one Enter, as before.
+Use the arrow keys and Enter or Tab, or click, to put a command in place of what you typed after the `/`, ready for anything you want to add after it; the rest of your message stays as it is, and nothing is sent until you send it. Escape closes the list. A command, or one of its other names, that you have typed out in full goes with one Enter, as before.
 
 - With an older Claude Code that does not report descriptions, the list shows names only.
 - In a folder where no chat has run yet, a new session's tab included, the list starts with what another folder listed: Claude Code's own commands and your own skills, without that folder's project ones. It is marked "Not yet confirmed for this folder". Opening it asks Claude Code for this folder's own list in the background, without starting a session or sending anything, and within a few seconds the list becomes this folder's, project skills included. If Claude Code cannot be asked, the list stays as it is, and the **SessionsAI Chat** output channel says why.

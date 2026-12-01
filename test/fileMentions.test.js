@@ -7,7 +7,7 @@ const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
 const { listMentionFiles, MAX_MENTION_ENTRIES } = require('../out/fileMentions');
-const { insertMention, mentionAt, mentionText, rankMentions, typedInFull, MAX_ROWS } = require('../media/mentions.js');
+const { insertMention, insertSlash, mentionAt, mentionText, rankMentions, slashAt, typedInFull, MAX_ROWS } = require('../media/mentions.js');
 
 /** A new temp folder holding `files` (relative path => text), removed after the test. */
 function folder(t, files) {
@@ -166,6 +166,37 @@ test('picking puts the mention and a space at the cursor, replacing what was typ
   assert.deepEqual(insertMention('@sr', 0, 3, 'src/'), { text: '@src ', cursor: 5 });
   // Text before the @ is kept as it is.
   assert.deepEqual(insertMention('first line\n@', 11, 12, 'a.txt'), { text: 'first line\n@a.txt ', cursor: 18 });
+});
+
+// ---------- the / menu's word (SA-188) ----------
+
+test('a / opens the / menu at the start of the box or of a later word, never inside a word, path or link', () => {
+  assert.deepEqual(slashAt('/', 1), { start: 0, query: '' });
+  assert.deepEqual(slashAt('/Co', 3), { start: 0, query: 'Co' });
+  assert.deepEqual(slashAt('please use /e2e', 15), { start: 11, query: 'e2e' });
+  assert.deepEqual(slashAt('line one\n/sk', 12), { start: 9, query: 'sk' });
+  assert.deepEqual(slashAt('tab\t/', 5), { start: 4, query: '' });
+  // The cursor at the end of the word, with more of the message after it.
+  assert.deepEqual(slashAt('use /sk on this', 7), { start: 4, query: 'sk' });
+  assert.deepEqual(slashAt('/co and more', 3), { start: 0, query: 'co' });
+  // A path, a link, a second slash, a finished word, a cursor inside the word: none.
+  assert.equal(slashAt('see src/a', 9), null);
+  assert.equal(slashAt('http://', 7), null);
+  assert.equal(slashAt('open http://x', 13), null);
+  assert.equal(slashAt('/src/a', 6), null);
+  assert.equal(slashAt('a //', 4), null);
+  assert.equal(slashAt('/compact ', 9), null);
+  assert.equal(slashAt('use /skill now', 7), null);
+  assert.equal(slashAt('ab /cd', 2), null);
+});
+
+test('picking puts /name and a space in place of the word, keeping the rest of the message', () => {
+  assert.deepEqual(insertSlash('/co', 0, 3, 'compact'), { text: '/compact ', cursor: 9 });
+  assert.deepEqual(insertSlash('please use /e2', 11, 14, 'e2e-skill'), { text: 'please use /e2e-skill ', cursor: 22 });
+  // Text after the word stays, with one space between; the cursor lands after the name and its space.
+  assert.deepEqual(insertSlash('use /sk on this', 4, 7, 'skill-a'), { text: 'use /skill-a on this', cursor: 13 });
+  assert.deepEqual(insertSlash('use /sk\nnext line', 4, 7, 'skill-a'), { text: 'use /skill-a\nnext line', cursor: 13 });
+  assert.deepEqual(insertSlash('first line\n/', 11, 12, 'skill-a'), { text: 'first line\n/skill-a ', cursor: 20 });
 });
 
 test('the menu ranks names that start with the text, then paths, then anywhere, then letters in order', () => {

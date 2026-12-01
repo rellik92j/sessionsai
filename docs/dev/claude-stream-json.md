@@ -1525,7 +1525,7 @@ the reply.
 2. **By folder.** A project's own commands come from its folder, so the extension keeps the newest list per folder,
    in memory and in globalState (at most 30 folders). A tab drawn later, also in the next window, starts with it.
    Every turn's `init` repeats the list, and only a change is sent to the open tabs of that folder.
-3. **The menu.** `/` at the start of an empty box in Chat here opens it: first what Chat here handles itself (`/rc`
+3. **The menu.** `/` at the start of an empty box in Chat here opens it (SA-188 below adds a `/` later in the message): first what Chat here handles itself (`/rc`
    and `/remote-control`, `/clear`, `/reset` and `/new`), then Claude Code's names in its order, each tagged skill or
    command, and those in `terminal_slash_commands` tagged terminal ("may not work here"). Picking one puts `/name ` in
    the box and sends nothing. A command typed out in full still goes with one Enter.
@@ -1615,6 +1615,48 @@ What the chat does with this (`src/commandProbe.ts`, and `commandsFromInitialize
    provisional list and its mark, nothing shows in the chat, and that folder is not probed again for 10 minutes.
 5. **Never for Copilot CLI**, whose tabs have no `/` menu. MCP servers' prompts (`--strict-mcp-config` starts none)
    are not in the probe's list; the first turn's `init` brings them.
+
+### A `/name` later in the message (SA-188)
+
+Tested on 2026-12-01 against `2.1.333`, the native `claude.exe` on Windows 11, `haiku`, `--setting-sources project`,
+`-p`, stream-json both ways, `--verbose`, `--replay-user-messages`, `--no-session-persistence`, `--strict-mcp-config`
+and `--settings '{"disableAllHooks":true}'`, in a throwaway folder with one project skill (`probe-skill`, whose text
+asks for a codeword) and one project command (`probe-cmd`, another codeword). Eight one-turn runs with nothing saved;
+the folder and its outputs were deleted afterwards.
+
+**Claude Code expands a `/name` only at the start of the message.** `/probe-skill` alone came back on the replay as
+`<command-message>probe-skill</command-message>\n<command-name>/probe-skill</command-name>` and was answered with the
+codeword, with no tool call, even with the Skill tool disallowed. Anywhere else the text goes to the model as typed
+(the replay is the text unchanged), and what happens is up to Claude:
+
+| Sent | What came back |
+|---|---|
+| `Hi there. Please use /probe-skill now.`, Skill tool disallowed | No expansion. Claude looked for the skill with Glob and Read and found its file. |
+| The same, Skill tool allowed (the default; it asked no permission) | Claude called `Skill` with `{"skill":"probe-skill"}`; the result `Launching skill: probe-skill` and the skill's text as a synthetic (`isSynthetic`) user message followed, and it answered with the codeword. |
+| `Write one sentence about rain in the style /probe-skill asks for.` | The same `Skill` call, from a looser mention. |
+| `Ok so /probe-cmd please` (a project command) | `Skill` with `{"skill":"probe-cmd"}`: the command's text was loaded the same way. |
+| `Before anything, use /dataviz. …` (a bundled skill, `builtin: true` in `initialize`) | Loaded with `Skill`. |
+| `Something seems off here, please /debug it. …` (a built-in skill, in `init`'s `skills`) | Not loaded: Claude said there was no `/debug` skill in its list. |
+| `Tell me a fact about rain. Then /compact` | No `compact_boundary`; Claude answered and said `/compact` is a command only the user can run. |
+
+So a skill named later in a message is loaded by Claude, through its Skill tool, which needs no permission; a built-in
+command is not run. A folder's or the user's own commands load the same way, but `init` does not list them among the
+skills, and neither `init` nor `initialize` says which built-in skills Claude may load itself (`debug` and `dataviz`
+are both `builtin: true` and both in `skills`).
+
+What the chat does with this (`slashAt` and `insertSlash` in `media/mentions.js`, `slashTyped` in
+`media/transcript.js`):
+
+1. **Where.** The menu opens for the `/word` the cursor is at the end of: a `/` at the start of the box or after
+   whitespace, then no whitespace and no second `/` up to the cursor, and whitespace or the end of the
+   box after it. A `/` in a word, a path or a link (`src/a`, `http://`) opens nothing.
+2. **What.** At the start of the box, the whole list, as before. Later, the rows Claude Code's `init` marks as skills
+   only (none of Chat here's own, no commands), so built-in commands, which would not run, are not offered. A tab
+   whose list has no skills opens no menu mid-message. The few built-in skills Claude will not load itself are
+   offered too, since nothing in the lists tells them apart; the user guide says to start the message with those.
+3. **Picking** replaces only the `/word` with `/name` and a space (no second space when one follows), keeps the rest of
+   the message, and leaves the cursor after it. Escape closes the menu for that word; Enter on a name typed out in
+   full, or with the menu closed, sends.
 
 ## 19. `@path` mentions in a user turn
 

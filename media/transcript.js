@@ -937,12 +937,15 @@
 
     // ---------- the / menu (Chat here) ----------
 
-    // A `/` at the start of an otherwise empty box opens a list of what can follow it: Chat here's own commands and the
-    // slash commands and skills Claude Code last listed in this folder (slashCommands.ts). Typing filters it; the arrow
-    // keys move, Enter or Tab puts the command in the box (nothing is sent), and Escape closes it. A command typed out
-    // in full still goes with one Enter, as before the list. The box keeps the keyboard throughout, and the list is its
-    // listbox (aria-activedescendant).
+    // A `/` at the start of the box opens a list of what can follow it: Chat here's own commands and the slash commands
+    // and skills Claude Code last listed in this folder (slashCommands.ts). A `/` at the start of a later word opens it
+    // with the skills only (SA-188): Claude Code runs a command only at the start of a message, and a skill named later
+    // is one Claude loads itself (docs/dev/claude-stream-json.md section 18). Typing filters it; the arrow keys move,
+    // Enter or Tab puts the name in place of the word (nothing is sent), and Escape closes it. A name typed out in full
+    // still goes with one Enter, as before the list. The box keeps the keyboard throughout, and the list is its listbox
+    // (aria-activedescendant). The text handling is media/mentions.js.
     const slashBox = document.getElementById('slash-menu');
+    const slashText = window.SessionsMentions;
     let slashCommands = (chat && chat.commands) || [];
     // The rows are another folder's list, since Claude Code has not listed this folder's yet (SA-187): the menu says
     // so, and opening it asks the extension for this folder's own, which comes as chatCommands.
@@ -950,16 +953,20 @@
     let slashRows = [];
     let slashActive = 0;
     let slashQuery = null;
-    /** Escape closed it: it stays closed until the box no longer holds a lone `/word`. */
-    let slashDismissed = false;
+    /** Where the `/` Escape closed the list at: it stays closed while the cursor is still in that word. */
+    let slashDismissed = -1;
     const SLASH_KIND = { chat: 'Chat here', skill: 'skill', command: 'command' };
 
-    /** The word after the `/`, lower case, while the box holds only `/word` and the cursor is at its end; else null. */
+    /**
+     * The `/word` the cursor is at the end of (`{ start, query }`, the query lower case), when the box offers the menu
+     * for it; else null. A `/` anywhere but the start of the box offers it only when there are skills to list.
+     */
     function slashTyped() {
-      if (!slashBox || target !== 'here' || !slashCommands.length) return null;
-      const v = input.value;
-      const m = /^\/([^\s/]*)$/.exec(v);
-      return m && input.selectionStart === v.length && input.selectionEnd === v.length ? m[1].toLowerCase() : null;
+      if (!slashBox || !slashText || target !== 'here' || !slashCommands.length) return null;
+      if (input.selectionStart !== input.selectionEnd) return null;
+      const m = slashText.slashAt(input.value, input.selectionStart);
+      if (!m || (m.start > 0 && !slashCommands.some((c) => c.kind === 'skill'))) return null;
+      return { start: m.start, query: m.query.toLowerCase() };
     }
 
     /** The command's aliases (other names Claude Code takes for it), lower case. */
@@ -982,13 +989,14 @@
      * even when a longer name with the same start is listed ahead of it (a project skill `context-loader` before the
      * built-in `context`).
      */
-    function slashMatches(q) {
+    function slashMatches(q, skillsOnly) {
       const exact = [];
       const exactAlias = [];
       const starts = [];
       const aliasStarts = [];
       const within = [];
       for (const c of slashCommands) {
+        if (skillsOnly && c.kind !== 'skill') continue;
         const n = c.name.toLowerCase();
         const aliases = slashAliases(c);
         if (n === q) exact.push(c);
@@ -1010,18 +1018,19 @@
     }
 
     function renderSlash() {
-      const q = slashTyped();
-      if (q === null) slashDismissed = false;
-      if (q === null || slashDismissed || document.activeElement !== input) {
+      const typed = slashTyped();
+      if (!typed) slashDismissed = -1;
+      if (!typed || typed.start === slashDismissed || document.activeElement !== input) {
         slashQuery = null;
         closeSlash();
         return;
       }
+      const q = typed.query;
       if (q !== slashQuery) slashActive = 0;
       // Opened (not typed on): a provisional list asks for this folder's own. The extension runs one probe at a time.
       if (slashQuery === null && slashProvisional) vscode.postMessage({ command: 'slashCommands' });
       slashQuery = q;
-      slashRows = slashMatches(q);
+      slashRows = slashMatches(q, typed.start > 0);
       if (!slashRows.length) {
         closeSlash();
         return;
@@ -1062,13 +1071,15 @@
       }
     }
 
-    /** Puts `/name ` in the box, ready for its arguments; nothing is sent. */
+    /** Puts `/name ` in place of the `/word` typed, ready for its arguments, the rest of the box kept; nothing is sent. */
     function pickSlash(i) {
       const c = slashRows[i];
-      if (!c) return;
-      input.value = `/${c.name} `;
+      const typed = slashTyped();
+      if (!c || !typed) return;
+      const done = slashText.insertSlash(input.value, typed.start, input.selectionStart, c.name);
+      input.value = done.text;
       input.focus();
-      input.setSelectionRange(input.value.length, input.value.length);
+      input.setSelectionRange(done.cursor, done.cursor);
       closeSlash();
       saveDraft();
       grow();
@@ -1088,7 +1099,7 @@
       } else if ((e.key === 'Enter' && !e.shiftKey) || (e.key === 'Tab' && !e.shiftKey)) {
         pickSlash(slashActive);
       } else if (e.key === 'Escape') {
-        slashDismissed = true;
+        slashDismissed = slashTyped()?.start ?? -1;
         closeSlash();
         e.stopPropagation();
       } else {
@@ -1110,7 +1121,7 @@
       input.setAttribute('aria-expanded', 'false');
       input.addEventListener('focus', renderSlash);
       input.addEventListener('blur', closeSlash);
-      // The cursor moved off the end of `/word` (a click, Home): the list goes.
+      // The cursor moved off the end of the `/word` (a click, Home): the list goes.
       input.addEventListener('keyup', (e) => {
         if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') renderSlash();
       });
