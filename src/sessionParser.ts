@@ -70,6 +70,11 @@ export type TranscriptPart =
       /** For edit-style tools: the replaced and replacement text. */
       diff?: { before: string; after: string };
       /**
+       * The user changed Claude's proposed Edit or Write before allowing it, and `input` and `diff` are what ran (from
+       * the result's `toolUseResult`), not what the log's tool call asked for (Claude Code only).
+       */
+      userModified?: true;
+      /**
        * `declined`: the call never ran because a PreToolUse hook refused it (`isError` is still true, as the log has
        * it). Drawn as declined rather than failed.
        */
@@ -944,6 +949,38 @@ export function shortArgs(input: unknown): Record<string, string> | undefined {
   return Object.keys(out).length ? out : undefined;
 }
 
+/** An edit-style tool input's replaced and replacement text, for the transcript's Change pane. */
+function editDiff(input: any): { before: string; after: string } | undefined {
+  return typeof input?.old_string === 'string' && typeof input?.new_string === 'string'
+    ? { before: truncate(input.old_string), after: truncate(input.new_string) }
+    : undefined;
+}
+
+/**
+ * The input an Edit or Write actually ran with, when the user changed Claude's proposal before allowing it (Allow with
+ * my edits, or Claude Code's own editable diff). The log's tool call keeps the proposal; only its result's
+ * `toolUseResult` has, with `userModified: true`, what was applied: `oldString`/`newString` for an Edit, `content` for
+ * a Write (docs/dev/claude-stream-json.md section 6b). Undefined for anything else, a shape this does not know
+ * included, so the call shows as proposed.
+ */
+export function appliedInput(input: unknown, useResult: unknown): Record<string, unknown> | undefined {
+  if (!input || typeof input !== 'object' || Array.isArray(input) || !useResult || typeof useResult !== 'object') {
+    return undefined;
+  }
+  const i = input as Record<string, unknown>;
+  const u = useResult as Record<string, unknown>;
+  if (u.userModified !== true) {
+    return undefined;
+  }
+  if (typeof i.old_string === 'string' && typeof i.new_string === 'string') {
+    return typeof u.oldString === 'string' && typeof u.newString === 'string' ? { ...i, old_string: u.oldString, new_string: u.newString } : undefined;
+  }
+  if (typeof i.content === 'string' && typeof u.content === 'string') {
+    return { ...i, content: u.content };
+  }
+  return undefined;
+}
+
 export function truncate(text: string, max = MAX_TOOL_TEXT): string {
   return text.length > max ? text.slice(0, max) + `\n… (${text.length - max} more characters)` : text;
 }
@@ -1122,6 +1159,8 @@ export function parseTranscript(text: string, options: TranscriptOptions = {}): 
   };
   // tool_use parts by id, so results (logged later as user messages) can be attached to their call.
   const toolUses = new Map<string, Extract<TranscriptPart, { kind: 'tool_use' }>>();
+  // Each call's input as logged, Claude's proposal, in case its result says the user changed it (see appliedInput).
+  const proposals = new Map<ToolUsePart, unknown>();
   // The entry each tool call went into, for runs whose call never got a result.
   const callEntries = new Map<string, TranscriptEntry>();
   /**
@@ -1178,6 +1217,24 @@ export function parseTranscript(text: string, options: TranscriptOptions = {}): 
           durationMs: start !== undefined && t.last !== undefined && t.last >= start ? t.last - start : undefined,
         };
       }
+    }
+  };
+
+  /**
+   * An Edit or Write the user changed before allowing it shows what ran rather than Claude's proposal. A record's
+   * `toolUseResult` belongs to its one tool result; one carrying several cannot say which, so none is changed.
+   */
+  const showWhatRan = (content: any[], useResult: unknown) => {
+    const calls = content.filter((p) => p?.type === 'tool_result').map((p) => (typeof p.tool_use_id === 'string' ? toolUses.get(p.tool_use_id) : undefined));
+    const call = calls.length === 1 ? calls[0] : undefined;
+    const applied = call ? appliedInput(proposals.get(call), useResult) : undefined;
+    // A call's proposal is needed only until its result is in.
+    calls.forEach((c) => c && proposals.delete(c));
+    if (call && applied) {
+      call.input = truncate(JSON.stringify(applied, null, 2));
+      call.args = shortArgs(applied);
+      call.diff = editDiff(applied);
+      call.userModified = true;
     }
   };
 
@@ -1240,13 +1297,11 @@ export function parseTranscript(text: string, options: TranscriptOptions = {}): 
             hint: toolHint(p.input),
             input: truncate(JSON.stringify(p.input ?? {}, null, 2)),
             args: shortArgs(p.input),
-            diff:
-              typeof p.input?.old_string === 'string' && typeof p.input?.new_string === 'string'
-                ? { before: truncate(p.input.old_string), after: truncate(p.input.new_string) }
-                : undefined,
+            diff: editDiff(p.input),
           };
           if (part.id) {
             toolUses.set(part.id, part);
+            proposals.set(part, p.input);
           }
           parts.push(part);
         }
@@ -1396,6 +1451,7 @@ export function parseTranscript(text: string, options: TranscriptOptions = {}): 
         place({ role: 'tool', timestamp: r.timestamp, parts: orphans }, owner);
       }
       answered.forEach((e) => place(e, owner));
+      showWhatRan(content, r.toolUseResult);
       continue;
     }
 

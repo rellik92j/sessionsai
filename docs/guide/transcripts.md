@@ -7,6 +7,7 @@ Click a session in the sidebar to open its transcript. Your prompts are on the r
 ## Reading a session
 
 - Each tool call is a compact row with a ✓ or ✗. Click it to see the input and output. File edits show as a red/green diff.
+- If you changed a Claude Code edit or new file before allowing it (with [Edit, then allow](chat-here.md#see-and-change-a-file-edit-before-you-allow-it), or in the Claude Code extension's own diff), its row shows what was actually written, not what Claude proposed. The row is marked **edited by you**, and opened it says "You changed Claude's proposal before allowing it. This is what ran." The session's own edits of that file, from [Session details](#session-details), show the same text with the same note.
 - Hide tool calls to read just the conversation, or jump straight to the latest message.
 - Each prompt shows what Claude's reply to it cost at API prices and how long it took, beside the prompt and in the Session details prompt list, with a bar against the costliest one.
 - Claude's thinking blocks are hidden unless you turn on `claudeSessions.showThinking`.

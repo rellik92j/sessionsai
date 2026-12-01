@@ -33,7 +33,7 @@ import { COPILOT_EXECUTABLE, CopilotChat, DEFAULT_COPILOT_MODE, isCopilotMode } 
 import { killTurnTree, turnSpawnOptions } from './copilotProcess';
 import { listMentionFiles } from './fileMentions';
 import { escapeHtml, formatDateTime, formatTokens, formatUsd } from './format';
-import { collectInsights, editsAsDiff, FileTouch, SessionInsights, TodoStatus, TodoTracker, todoTracker } from './insights';
+import { collectInsights, editsAsDiff, FileTouch, SessionInsights, TodoStatus, TodoTracker, todoTracker, USER_MODIFIED_NOTE } from './insights';
 import { cacheExpiry, COORD_MS, DEFAULT_SPEND_CAP_USD, KeepWarm, KeptWarm, MIN_LEFT_MS, lastWarmed, SessionCacheState, sessionCacheState, SharedState } from './keepWarm';
 import {
   canStartKeepWarm,
@@ -2878,9 +2878,11 @@ function renderTool(p: ToolPart): string {
       : failed
         ? '<i class="codicon codicon-error status error" title="Failed"></i>'
         : '<i class="codicon codicon-check status ok" title="Succeeded"></i>';
+  // An Edit or Write the user changed before allowing it: what ran is shown, with a note saying so.
+  const edited = p.userModified ? `<div class="tool-edited-note"><i class="codicon codicon-edit"></i><span>${escapeHtml(USER_MODIFIED_NOTE)}</span></div>` : '';
   const input = p.diff
-    ? `<div class="pane-label">Change</div><div class="diff"><pre class="del">${escapeHtml(p.diff.before)}</pre><pre class="add">${escapeHtml(p.diff.after)}</pre></div>`
-    : `<div class="pane-label">Input</div><pre>${escapeHtml(p.input)}</pre>`;
+    ? `${edited}<div class="pane-label">Change</div><div class="diff"><pre class="del">${escapeHtml(p.diff.before)}</pre><pre class="add">${escapeHtml(p.diff.after)}</pre></div>`
+    : `${edited}<div class="pane-label">Input</div><pre>${escapeHtml(p.input)}</pre>`;
   const output = p.result
     ? `<div class="pane-label">${declined ? 'Declined by a hook' : p.result.isError ? 'Error' : 'Output'} <span>${lineCount(p.result.text)} lines</span></div><pre class="${p.result.isError ? 'error' : ''}">${escapeHtml(p.result.text || '(empty)')}</pre>`
     : '';
@@ -2890,6 +2892,7 @@ function renderTool(p: ToolPart): string {
         <i class="codicon codicon-${toolIcon(p.name)} tool-icon"></i>
         <span class="tool-name">${escapeHtml(toolLabel(p.name))}</span>
         ${p.hint ? `<span class="tool-hint">${escapeHtml(p.hint)}</span>` : '<span class="tool-hint"></span>'}
+        ${p.userModified ? `<span class="tool-edited" title="${escapeHtml(USER_MODIFIED_NOTE)}"><i class="codicon codicon-edit"></i>edited by you</span>` : ''}
         ${status}
       </summary>
       <div class="tool-body">${input}${output}</div>

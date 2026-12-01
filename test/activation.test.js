@@ -1667,6 +1667,49 @@ test('a prompt typed while Claude was mid-turn renders as a user message marked 
   }
 });
 
+test('an Edit or Write the user changed before allowing it renders what ran, with a note (SA-157)', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-user-modified-'));
+  const projectsDir = path.join(root, 'claude');
+  const ID = '6b6b6b6b-2222-4333-8444-955566667777';
+  try {
+    fs.mkdirSync(path.join(projectsDir, 'C--repo'), { recursive: true });
+    fs.copyFileSync(path.join(__dirname, 'fixtures', 'claude-code', 'user-modified-edits.jsonl'), path.join(projectsDir, 'C--repo', `${ID}.jsonl`));
+    relocate(projectsDir, 'C:\\repo', path.join(root, 'repo'));
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none') },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    await activateWithSidebar(state);
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ID}` });
+    const html = state.panels[0].webview.html;
+    const rows = [...html.matchAll(/<details class="tool[^"]*">([\s\S]*?)<\/details>/g)].map((m) => m[1]);
+    assert.equal(rows.length, 3);
+    const [edit, write, plain] = rows;
+    // The Edit: the applied text, not Claude's proposal, flagged in the row and noted in its body.
+    assert.match(edit, /<span class="tool-edited" title="You changed Claude&#39;s proposal before allowing it\. This is what ran\.">/);
+    assert.match(edit, /<div class="tool-edited-note">[\s\S]*?This is what ran\.<\/span><\/div><div class="pane-label">Change<\/div>/);
+    assert.match(edit, /<pre class="add">farewell world\n<\/pre>/);
+    assert.doesNotMatch(edit, /goodbye world/);
+    // The Write: the content it wrote.
+    assert.match(write, /class="tool-edited"/);
+    assert.match(write, /The version the user kept\./);
+    assert.doesNotMatch(write, /A first draft/);
+    // An Edit allowed as proposed has no note.
+    assert.doesNotMatch(plain, /tool-edited/);
+    assert.match(plain, /<pre class="add"># Project notes<\/pre>/);
+    assert.deepEqual(state.errors, []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('a logged call a PreToolUse hook refused renders as declined, not failed (SA-140)', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-hook-refused-'));
   const projectsDir = path.join(root, 'claude');

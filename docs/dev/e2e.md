@@ -387,6 +387,7 @@ Area `transcript`, `test/e2e/scenarios/transcript.mjs`, reading a session as a c
 |---|---|
 | `transcript-tool-rows` | The tool group says "3 tool calls · 1 failed"; rows start closed, show a check or the failure mark; opening an edit shows its diff (removed and added sides), a command its input and output, a failed one its error; a click closes a row again. |
 | `transcript-hide-tool-calls` | The Tool calls switch hides every tool row, keeps the replies, and turns both the hero and the top bar switch off; it is put back at the end. |
+| `transcript-user-modified-edit` | An Edit whose logged result says the user changed it (`toolUseResult.userModified`): the closed row is marked "edited by you" with a tooltip; opened, it shows the note "You changed Claude's proposal before allowing it. This is what ran." and the applied text from the result, not Claude's proposal. |
 | `transcript-jump-to-latest` | A transcript opens at its bottom with no jump button; scrolled up, the button shows, and clicking it goes back to the bottom. |
 | `transcript-mid-turn-and-session-messages` | A prompt logged as a queued command shows with the "sent mid-turn" pill (a typed one does not); another session's message is a card with its sender, "session message" pill and text. |
 | `transcript-subagent-run` | A subagent block in the session has Open run; it opens the run's own log with no message box and a Back to session button, which returns to the session. |
