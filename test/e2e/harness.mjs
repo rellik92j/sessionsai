@@ -300,6 +300,13 @@ export async function resetWorkbench(page) {
   const editors = page.locator('.part.editor .tabs-container .tab');
   const groups = page.locator('.part.editor .editor-group-container');
   if ((await editors.count()) === 0 && (await groups.count()) <= 1) return;
+  const closed = async () => {
+    // An editor with unsaved text (an untitled one, like a commit's message and stat) asks whether to save it before
+    // it closes, and the dialog holds the close until it is answered. Nothing a scenario leaves open is meant to be kept.
+    const dontSave = page.locator('.monaco-dialog-box .monaco-button', { hasText: /^Don.t Save$/ });
+    if (await dontSave.count()) await dontSave.first().click();
+    return (await editors.count()) === 0 && (await groups.count()) <= 1;
+  };
   // Take the keyboard out of any webview first. Pressed in a transcript, the key's keydown closes the tab and its
   // webview goes with it before the keyups: the window was then left with focus nowhere, and a scenario once hung
   // here until its time ran out. Blurring the webview's iframe puts focus on the workbench, which stays.
@@ -307,7 +314,32 @@ export async function resetWorkbench(page) {
     if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
   });
   await page.keyboard.press(RESET_PRESS);
-  await waitFor('every editor and editor group to close', async () => (await editors.count()) === 0 && (await groups.count()) <= 1, 10_000);
+  try {
+    await waitFor('every editor and editor group to close', closed, 4_000);
+    return afterReset(page);
+  } catch {}
+  // The key did not reach the workbench. Seen after a markdown preview was the last editor opened: the keyboard stayed
+  // in a webview frame and every later scenario's reset timed out the same way (SA-183). Put focus on an editor tab,
+  // which is the workbench's own page and opens nothing, and press again.
+  await page.evaluate(() => {
+    document.activeElement?.blur?.();
+    document.querySelector('.part.editor .tabs-container .tab')?.focus();
+  });
+  await page.keyboard.press(RESET_PRESS);
+  await waitFor('every editor and editor group to close', closed, 6_000).catch(async (err) => {
+    const state = await page.evaluate(() => ({
+      hasFocus: document.hasFocus(),
+      active: document.activeElement ? `${document.activeElement.tagName}.${String(document.activeElement.className).slice(0, 80)}` : null,
+      tabs: [...document.querySelectorAll('.part.editor .tabs-container .tab')].map((t) => (t.textContent || '').trim().slice(0, 60)),
+      dialog: (document.querySelector('.monaco-dialog-box')?.textContent || '').trim().slice(0, 160) || null,
+    })).catch(() => ({}));
+    throw new Error(`${err.message}; the workbench: ${JSON.stringify(state)}`);
+  });
+  return afterReset(page);
+}
+
+/** The end of resetWorkbench, once every editor is closed. */
+async function afterReset(page) {
   // Closing a terminal can still leave the window with focus nowhere; a click on the empty editor area gives it back.
   if (!(await page.evaluate(() => document.hasFocus()))) await page.locator('.part.editor').click();
 }
