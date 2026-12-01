@@ -4148,7 +4148,9 @@ setInterval(() => {}, 1000);
 });
 
 test('Compare with before the session opens a text diff, whatever editor the file type is associated with (SA-172)', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-compare-'));
+  // The long form of the temp folder: on a Windows runner it is a short (8.3) name, which git's --show-toplevel spells
+  // out in full, and the file's path inside the repository then comes out wrong (SA-174).
+  const root = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'claude-sessions-compare-'));
   const projectsDir = path.join(root, 'claude');
   const repo = path.join(root, 'repo');
   const notes = path.join(repo, 'docs', 'notes.md');
