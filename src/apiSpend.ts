@@ -21,7 +21,7 @@ export interface SpendView {
   currency: string;
   /** The monthly limit, in `currency`; absent when there is none. */
   limit?: number;
-  /** Where the limit comes from: Claude Code, or the claudeSessions.apiSpendLimitUsd setting. */
+  /** Where the limit comes from: Claude Code (`claude` figures), or the claudeSessions.apiSpendLimitUsd setting (`local`). */
   limitFrom?: 'claude' | 'setting';
   /** Claude Code's own % of its limit, when it gives one; otherwise the page works it out. */
   pct?: number;
@@ -85,8 +85,8 @@ export function spendLimit(v: unknown): number | undefined {
 
 /**
  * The view the page draws. With Claude Code's own figure (a seat billed by usage that reports one), that figure and
- * its limit, or the setting's limit when it reports none and the figure is in US dollars. Otherwise this month's local
- * sum, against the setting's limit when one is set. `billing` is what was learned, if anything: a limit set before any
+ * its limit, if it reports one; the setting is not used. Otherwise this month's local sum, against the setting's
+ * limit when one is set. `billing` is what was learned, if anything: a limit set before any
  * check has said is shown against the local sum with no kind.
  */
 export function spendView(sessions: readonly SessionInfo[], limit: unknown, billing?: StoredBilling, now = Date.now()): SpendView {
@@ -94,14 +94,13 @@ export function spendView(sessions: readonly SessionInfo[], limit: unknown, bill
   const who = billing && billing.billing !== 'plan' ? { billing: billing.billing, ...(billing.kind ? { kind: billing.kind } : {}) } : {};
   const reported = billing?.billing === 'usage' ? billing.reported : undefined;
   if (reported) {
-    const own = reported.limit !== undefined;
-    const lim = own ? reported.limit : reported.currency === 'USD' ? setting : undefined;
+    // Claude Code's figure stands on its own: the setting, which is for a local sum, is not mixed in.
     return {
       source: 'claude',
       amount: reported.used,
       currency: reported.currency,
-      ...(lim !== undefined ? { limit: lim, limitFrom: own ? ('claude' as const) : ('setting' as const) } : {}),
-      ...(own && reported.pct !== undefined ? { pct: reported.pct } : {}),
+      ...(reported.limit !== undefined ? { limit: reported.limit, limitFrom: 'claude' as const } : {}),
+      ...(reported.limit !== undefined && reported.pct !== undefined ? { pct: reported.pct } : {}),
       // Claude Code's own /usage draws this figure as monthly, starting again on the 1st (doc section 11).
       from: monthStart(now),
       resetsAt: monthStart(now, 1),

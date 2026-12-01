@@ -844,8 +844,8 @@ process's `account`, or its `init`'s `apiKeySource` when `initialize` gave none)
    then the kind detected ("API key", "Console login", "Claude Enterprise, billed by usage"), with a tooltip saying
    why there are no plan windows.
    - With Claude Code's figure (`usage`): that amount, in its currency, against its limit and `percent`, labelled
-     "per Claude Code", with `spend.disclaimer` in the tooltip. With no limit reported, the setting's, for a figure in
-     US dollars. `severity` is not read: the bar uses the plan windows' thresholds.
+     "per Claude Code", with `spend.disclaimer` in the tooltip. With no limit reported, the amount alone: neither the
+     local sum nor the setting is mixed in. `severity` is not read: the bar uses the plan windows' thresholds.
    - Otherwise this month's spend, summed from the cost the extension already works out per Claude Code session and
      local day (`usage.daily`, at Claude API list prices), for the days of the current calendar month (`monthSpend` in
      `src/apiSpend.ts`), labelled "on this computer". Copilot CLI and VS Code Chat sessions are left out.

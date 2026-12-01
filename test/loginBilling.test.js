@@ -70,6 +70,12 @@ test('a plan with figures is a plan, named by the account', () => {
   assert.deepEqual(billingFrom(pro, account('pro')), { billing: 'plan', kind: 'Claude Pro' });
   assert.equal(spendFromUsageReply(pro), undefined, 'extra usage off is no spend figure');
   assert.deepEqual(limitsFromUsageReply(pro).windows.map((w) => [w.id, w.usedPct]), [['five_hour', 30], ['seven_day', 10]]);
+  // The same with extra usage on: still the plan and its windows (its extra-usage spend is not shown).
+  const on = structuredClone(pro);
+  on.rate_limits.spend.enabled = true;
+  on.rate_limits.extra_usage.is_enabled = true;
+  assert.deepEqual(billingFrom(on, account('pro')), { billing: 'plan', kind: 'Claude Pro' });
+  assert.deepEqual(limitsFromUsageReply(on).windows.map((w) => [w.id, w.usedPct]), [['five_hour', 30], ['seven_day', 10]]);
   // Pro and Max always have windows: one with none keeps the plan line, whatever extra usage it reports.
   assert.equal(billingFrom(reply('usage-pro-no-windows'), account('pro')), undefined);
 });

@@ -51,7 +51,7 @@ test('the limit setting: a positive number, anything else is none', () => {
   assert.deepEqual(spendView(sessions, 0, { billing: 'api', kind: 'API key', at: NOW }, NOW), { source: 'local', amount: 12.5, currency: 'USD', sessions: 1, ...month, billing: 'api', kind: 'API key' });
 });
 
-test("a seat billed by usage: Claude Code's own figure and limit when it reports them, else the local sum (SA-160)", () => {
+test("a seat billed by usage: Claude Code's own figure and limit when it reports them, never the setting's; else the local sum (SA-160)", () => {
   const sessions = [session('a', { '2026-11-02': { 'opus-5-5': 12.5 } })];
   const month = { from: new Date(2026, 10, 1).getTime(), resetsAt: new Date(2026, 11, 1).getTime() };
   const kind = 'Claude Enterprise, billed by usage';
@@ -68,8 +68,8 @@ test("a seat billed by usage: Claude Code's own figure and limit when it reports
     billing: 'usage',
     kind,
   });
-  // No limit reported: the setting's, for a figure in US dollars only.
-  assert.deepEqual(spendView(sessions, 50, usage({ used: 42, currency: 'USD' }), NOW), { source: 'claude', amount: 42, currency: 'USD', limit: 50, limitFrom: 'setting', ...month, billing: 'usage', kind });
+  // No limit reported: the amount alone, whatever the setting says; and Claude Code's note goes along.
+  assert.deepEqual(spendView(sessions, 50, usage({ used: 42, currency: 'USD', note: 'A note.' }), NOW), { source: 'claude', amount: 42, currency: 'USD', ...month, billing: 'usage', kind, note: 'A note.' });
   assert.deepEqual(spendView(sessions, 50, usage({ used: 42, currency: 'EUR' }), NOW), { source: 'claude', amount: 42, currency: 'EUR', ...month, billing: 'usage', kind });
   // No figure reported: this computer's sessions.
   assert.deepEqual(spendView(sessions, 0, usage(), NOW), { source: 'local', amount: 12.5, currency: 'USD', sessions: 1, ...month, billing: 'usage', kind });

@@ -1799,8 +1799,8 @@
       stripLevel = level;
       stripTitle = `${title} this month: ${money(amount, currency)} of ${money(limit, currency)} (${shown}%), ${stripFrom}`;
     } else {
-      // The setting's limit is in US dollars, so it is offered only for a figure in them.
-      const offer = currency === 'USD';
+      // The setting's limit is only for the local sum: Claude Code's own figure is shown as it reports it.
+      const offer = !fromClaude;
       const tip = `This month: ${money(amount, currency)}. ${where}${offer ? ' Set a monthly limit to see it as a share of that.' : ''}`;
       row = `<span class="limit" data-window="month" title="${escText(tip)}">
         <span class="limit-label">This month</span>
