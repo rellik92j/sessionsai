@@ -1,6 +1,8 @@
 # Publish a GitHub release's .vsix to the VS Code Marketplace with trusted publishing (OIDC): no PAT, no secret.
 # The publish job runs in the `marketplace` environment, so it waits for a required reviewer to approve it.
-# One-time setup, and how to publish an existing release by hand: docs/dev/release.md.
+# A stable release goes to the stable channel; a preview (PATCH 100 or more, a GitHub pre-release, a .vsix packaged with
+# --pre-release) goes to the pre-release channel. scripts/release-channel.mjs holds that rule.
+# One-time setup, the numbering, and how to publish an existing release by hand: docs/dev/release.md.
 name: Publish to Marketplace
 
 on:
@@ -9,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag to publish, for example v0.4.14
+        description: Release tag to publish, for example v0.4.14 (stable) or v0.5.100 (preview)
         required: true
         type: string
 
@@ -29,9 +31,8 @@ env:
 jobs:
   # Everything that can be checked without a Marketplace credential, before anyone is asked to approve.
   check:
-    # Pre-releases are skipped: neither the vsce README nor the VS Code publishing docs say whether --oidc covers them.
-    # A release event never fires for a draft. A dispatch run for a draft or pre-release fails in "Find the release".
-    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    # Full releases and pre-releases both run. A release event never fires for a draft, and a dispatch run for a draft
+    # fails in "Find the release".
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     # actions: read lets the job token read the marketplace environment's protection rules; GitHub lists that
@@ -46,6 +47,7 @@ jobs:
       tag: ${{ steps.release.outputs.tag }}
       asset: ${{ steps.release.outputs.asset }}
       sha256: ${{ steps.vsix.outputs.sha256 }}
+      channel: ${{ steps.channel.outputs.channel }}
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
@@ -79,8 +81,13 @@ jobs:
             echo "::error::No GitHub release for tag $TAG."
             exit 1
           fi
-          if [[ "$state" != "false false" ]]; then
-            echo "::error::Release $TAG is a draft or a pre-release (isDraft isPrerelease: $state). Only full releases are published."
+          read -r is_draft is_prerelease <<< "$state"
+          if [[ "$is_draft" != "false" ]]; then
+            echo "::error::Release $TAG is a draft. Publish the GitHub release first."
+            exit 1
+          fi
+          if [[ "$is_prerelease" != "true" && "$is_prerelease" != "false" ]]; then
+            echo "::error::Could not tell whether release $TAG is a pre-release (isPrerelease: $is_prerelease)."
             exit 1
           fi
           mkdir -p "$RUNNER_TEMP/release"
@@ -96,6 +103,7 @@ jobs:
             echo "tag=$TAG"
             echo "version=$version"
             echo "asset=$asset"
+            echo "prerelease=$is_prerelease"
           } >> "$GITHUB_OUTPUT"
 
       - name: Check the .vsix matches the tag
@@ -123,7 +131,36 @@ jobs:
           # From stdin: given a path with a backslash in it, sha256sum prefixes the hash with one.
           sha256=$(sha256sum < "$VSIX" | cut -d' ' -f1)
           echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
-          echo "Ready to publish $publisher.$name $vsix_version (sha256 $sha256)."
+          echo "The .vsix is $publisher.$name $vsix_version (sha256 $sha256)."
+
+      # Only the channel script is needed. For a release event this is the tagged commit, and for a manual run the
+      # branch it was started from: the same commit this workflow file was read from, so the two always agree.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/release-channel.mjs
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+
+      # The number, the GitHub release's pre-release flag and the .vsix's own pre-release property must all say the same
+      # channel. The .vsix decides what the Marketplace does, because vsce uploads it unchanged.
+      - name: Check the release channel
+        id: channel
+        env:
+          PRERELEASE: ${{ steps.release.outputs.prerelease }}
+          VSIX: ${{ runner.temp }}/release/${{ steps.release.outputs.asset }}
+        run: |
+          if ! unzip -p "$VSIX" extension.vsixmanifest > "$RUNNER_TEMP/extension.vsixmanifest"; then
+            echo "::error::The .vsix has no extension.vsixmanifest."
+            exit 1
+          fi
+          channel=$(node scripts/release-channel.mjs --tag "$TAG" --github-prerelease "$PRERELEASE" \
+            --vsix-manifest "$RUNNER_TEMP/extension.vsixmanifest")
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+          echo "Ready to publish $TAG to the $channel channel."
 
   publish:
     needs: check
@@ -145,6 +182,7 @@ jobs:
       TAG: ${{ needs.check.outputs.tag }}
       ASSET: ${{ needs.check.outputs.asset }}
       SHA256: ${{ needs.check.outputs.sha256 }}
+      CHANNEL: ${{ needs.check.outputs.channel }}
     steps:
       # vsce 4 needs Node 22 or later.
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -164,6 +202,16 @@ jobs:
           fi
 
       # The exact release asset, never a rebuild. Run from the temp folder so no package.json or .npmrc is nearby.
+      # With --packagePath, --pre-release changes nothing in the upload: vsce only refuses a .vsix that was not packaged
+      # with --pre-release. The check job has already matched the .vsix to the channel, and the hash above pins it.
       - name: Publish
         working-directory: ${{ runner.temp }}/release
-        run: npx --yes "@vscode/vsce@$VSCE_VERSION" publish --oidc --packagePath "$ASSET"
+        run: |
+          case "$CHANNEL" in
+            stable) npx --yes "@vscode/vsce@$VSCE_VERSION" publish --oidc --packagePath "$ASSET" ;;
+            preview) npx --yes "@vscode/vsce@$VSCE_VERSION" publish --oidc --packagePath "$ASSET" --pre-release ;;
+            *)
+              echo "::error::Unknown release channel '$CHANNEL'."
+              exit 1
+              ;;
+          esac

@@ -83,11 +83,12 @@ See [`docs/dev/e2e.md`](docs/dev/e2e.md) for how it stays isolated, the stand-in
 - [`keep-alive.md`](docs/dev/keep-alive.md): keeping a session's prompt cache warm.
 - [`e2e.md`](docs/dev/e2e.md): the end-to-end tests.
 - [`screenshots.md`](docs/dev/screenshots.md): retaking the screenshots in `docs/images/`.
-- [`release.md`](docs/dev/release.md): publishing a release to the Marketplace.
+- [`release.md`](docs/dev/release.md): version numbers, and publishing a release or a preview to the Marketplace.
 
 `scripts/` holds developer scripts, not part of the extension: they are not bundled or packaged.
 
 - `check-package.mjs` checks what the `.vsix` would contain (see below).
+- `release-channel.mjs` says whether a release is stable or a preview from its number, and checks that its GitHub release and `.vsix` agree. The publish workflow runs it (see [`release.md`](docs/dev/release.md)).
 - `sync-prices.mjs` refreshes `src/prices.json`.
 - `screenshots.mjs` retakes the screenshots in `docs/images/` over the sample sessions `screenshots/sample-sessions.mjs` writes (see [`screenshots.md`](docs/dev/screenshots.md)).
 - `trial-claude-stream.mjs` and `trial-keep-warm.mjs` are the trial drivers behind `claude-stream-json.md` and `keep-alive.md`. They call the real `claude` CLI.
@@ -103,7 +104,7 @@ Every pull request to `main`, and every push to it, runs `.github/workflows/test
 Two more workflows run outside pull requests:
 
 - `sync-prices.yml` runs weekly, refreshes `src/prices.json` and opens a pull request when prices changed.
-- `publish-marketplace.yml` publishes a GitHub release's `.vsix` to the Marketplace once a maintainer approves the run. See [`docs/dev/release.md`](docs/dev/release.md).
+- `publish-marketplace.yml` publishes a GitHub release's `.vsix` to the Marketplace once a maintainer approves the run, a GitHub pre-release to the Marketplace's pre-release channel. See [`docs/dev/release.md`](docs/dev/release.md).
 
 The file-list check is `scripts/check-package.mjs`, and it also runs on every local `vsce package` or `npm run package` (through `vscode:prepublish`). Packaging stops if a required file is missing (`README.md`, the bundle, the codicon font and stylesheet, or any file in `media/` that git tracks), or if sources, tests, scripts, docs, source maps, `.claude/`, `.tmp/` or any other gitignored local-only file would ship. CI's clean checkout never has those local-only folders, so there it only catches a `.vscodeignore` rule going missing. Files actually sitting in them are caught only by the local run, on the machine where releases are packaged.
 
