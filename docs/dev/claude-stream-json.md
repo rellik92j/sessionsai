@@ -440,6 +440,13 @@ that asked. Text the same as the proposal sends the input unchanged. Text the sa
 edited back) would be an `old_string` equal to its `new_string`, which Edit rejects, so the card is denied instead with
 "The user reviewed the change and kept the file as it is."
 
+**What the transcript does with this (SA-157):** `parseTranscript` shows an Edit or Write whose result record's
+`toolUseResult` has `userModified: true` with what ran: the call's input with `old_string`/`new_string` taken from
+`oldString`/`newString` (Edit), or `content` from `content` (Write), and `userModified` set on the tool part. The row is
+marked "edited by you", and the session's edits (`editsAsDiff`) carry the same text with a note. Anything else, a
+missing field or a record holding more than one tool result (whose `toolUseResult` could belong to either) included,
+leaves the call as proposed. A MultiEdit is left as proposed too: its result's shape when edited is not recorded here.
+
 ## 7. How `--permission-mode` combines with the above
 
 Each mode was run on a fresh session with `--permission-prompt-tool stdio` and a host that denies everything, asking

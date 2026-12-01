@@ -15,8 +15,11 @@ export interface FileTouch {
   count: number;
   /** A tool created or overwrote it whole, rather than editing part of it. */
   written?: boolean;
-  /** The replaced and replacement text of each edit, in order (truncated like the transcript's diffs). */
-  edits?: { before: string; after: string }[];
+  /**
+   * The replaced and replacement text of each edit, in order (truncated like the transcript's diffs). `userModified`:
+   * the user changed Claude's proposal before allowing it, and this is what ran.
+   */
+  edits?: { before: string; after: string; userModified?: true }[];
 }
 
 export interface Commit {
@@ -259,7 +262,7 @@ export function collectInsights(entries: TranscriptEntry[]): SessionInsights {
           touch.written = true;
         }
         if (p.diff) {
-          (touch.edits ??= []).push(p.diff);
+          (touch.edits ??= []).push(p.userModified ? { ...p.diff, userModified: true } : p.diff);
         }
       }
 
@@ -324,6 +327,9 @@ export function collectInsights(entries: TranscriptEntry[]): SessionInsights {
   };
 }
 
+/** Said of an Edit or Write the user changed before allowing it, wherever it is shown with what ran. */
+export const USER_MODIFIED_NOTE = "You changed Claude's proposal before allowing it. This is what ran.";
+
 /**
  * The session's edits of one file as a unified-diff-style document, for when there is no repository to compare
  * against. Each edit is a hunk of the replaced and replacement text; whole-file writes are noted, not shown.
@@ -335,6 +341,9 @@ export function editsAsDiff(file: FileTouch): string {
   }
   (file.edits ?? []).forEach((edit, i) => {
     lines.push(`@@ edit ${i + 1} of ${file.edits!.length} @@`);
+    if (edit.userModified) {
+      lines.push(`# ${USER_MODIFIED_NOTE}`);
+    }
     for (const l of edit.before.split('\n')) {
       lines.push(`-${l}`);
     }

@@ -172,6 +172,32 @@ function toolsLog(cwd, log, prompt) {
 
 const TOOLS_PROMPT = 'E2E transcript tool rows';
 const HIDE_PROMPT = 'E2E transcript hide tool calls';
+const EDITED_PROMPT = 'E2E transcript edit the user changed';
+
+/**
+ * An Edit the user changed before allowing it: the tool call keeps Claude's proposal ("goodbye world"), and only the
+ * result's toolUseResult has what ran ("farewell world"), as docs/dev/claude-stream-json.md section 6b describes.
+ */
+function editedLog(cwd, log) {
+  const file = path.join(cwd, 'greet.txt');
+  log.user(0, EDITED_PROMPT);
+  const edit = log.tool(5, 'Edit', { file_path: file, old_string: 'helo world', new_string: 'goodbye world', replace_all: false });
+  log.result(9, edit, `The file ${file} has been updated successfully.  The user modified your proposed changes before accepting them. .`, {
+    extra: {
+      toolUseResult: {
+        filePath: file,
+        oldString: 'helo world\n',
+        newString: 'farewell world\n',
+        originalFile: 'helo world\nsecond line\n',
+        structuredPatch: [{ oldStart: 1, oldLines: 2, newStart: 1, newLines: 2, lines: ['-helo world', '+farewell world', ' second line'] }],
+        userModified: true,
+        replaceAll: false,
+        contentNotInModelContext: true,
+      },
+    },
+  });
+  log.text(12, 'The greeting is changed.');
+}
 
 // ---------- search ----------
 
@@ -629,6 +655,29 @@ export default {
           if (await again.$eval('body', (b) => b.classList.contains('hide-tools'))) await again.click('.hero .switch');
         }
         await waitFor('the tool calls to show again', async () => (await page(ctx)).isVisible('.tool-group'));
+      },
+    },
+    {
+      name: 'transcript-user-modified-edit',
+      prompt: EDITED_PROMPT,
+      log: (info) => logOf(info, (log) => editedLog(info.cwd, log)),
+      async run(ctx) {
+        await openTranscript(ctx);
+        const row = (await page(ctx)).locator('details.tool').first();
+        // The closed row already says the user changed it.
+        const flag = row.locator('summary .tool-edited');
+        assert((await flag.count()) === 1, 'the row is marked as edited by you');
+        const title = await flag.getAttribute('title');
+        assert(/You changed Claude's proposal before allowing it/.test(title ?? ''), `the mark's tooltip should explain it; it says "${title}"`);
+        await row.locator('summary').click();
+        await waitFor('the edited row to open', async () => row.evaluate((el) => el.open));
+        const note = await row.locator('.tool-edited-note').innerText();
+        assert(/You changed Claude's proposal before allowing it\. This is what ran\./.test(note), `the body should carry the note; it says "${note}"`);
+        // What ran, not what Claude proposed.
+        const added = await row.locator('.diff pre.add').innerText();
+        assert(/farewell world/.test(added), `the change should show the applied text; it shows "${added}"`);
+        const body = await row.locator('.tool-body').innerText();
+        assert(!/goodbye world/.test(body), `the proposal should not show; the body is "${body}"`);
       },
     },
     {
