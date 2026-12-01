@@ -91,12 +91,13 @@
 
   /**
    * The text with the `/word` typed from `start` to `cursor` replaced by `/name` and a space, the rest of the text
-   * kept: `{ text, cursor }`, the cursor just after the space (no second space when one follows already).
+   * kept: `{ text, cursor }`, the cursor just after the space. No second space when a space or tab follows already;
+   * before a line break the space is still added, so the cursor stays on the name's line.
    */
   function insertSlash(text, start, cursor, name) {
     const before = text.slice(0, start);
     const after = text.slice(cursor).replace(/^[^\s]*/, '');
-    const gap = /^\s/.test(after) ? '' : ' ';
+    const gap = /^[ \t]/.test(after) ? '' : ' ';
     return { text: `${before}/${name}${gap}${after}`, cursor: before.length + name.length + 2 };
   }
 

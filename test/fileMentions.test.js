@@ -195,7 +195,10 @@ test('picking puts /name and a space in place of the word, keeping the rest of t
   assert.deepEqual(insertSlash('please use /e2', 11, 14, 'e2e-skill'), { text: 'please use /e2e-skill ', cursor: 22 });
   // Text after the word stays, with one space between; the cursor lands after the name and its space.
   assert.deepEqual(insertSlash('use /sk on this', 4, 7, 'skill-a'), { text: 'use /skill-a on this', cursor: 13 });
-  assert.deepEqual(insertSlash('use /sk\nnext line', 4, 7, 'skill-a'), { text: 'use /skill-a\nnext line', cursor: 13 });
+  assert.deepEqual(insertSlash('use /sk\ton this', 4, 7, 'skill-a'), { text: 'use /skill-a\ton this', cursor: 13 });
+  // Before a line break the space is added, so the cursor stays on the name's line, ahead of the break.
+  assert.deepEqual(insertSlash('use /sk\nnext line', 4, 7, 'skill-a'), { text: 'use /skill-a \nnext line', cursor: 13 });
+  assert.deepEqual(insertSlash('use /sk\r\nnext line', 4, 7, 'skill-a'), { text: 'use /skill-a \r\nnext line', cursor: 13 });
   assert.deepEqual(insertSlash('first line\n/', 11, 12, 'skill-a'), { text: 'first line\n/skill-a ', cursor: 20 });
 });
 

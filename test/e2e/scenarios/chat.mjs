@@ -2776,6 +2776,17 @@ const SCENARIOS = [
       await ctx.page.keyboard.type('then /co');
       await new Promise((r) => setTimeout(r, 300));
       assert(!(await slashOpen(ctx)), 'the menu opened for a built-in command mid-message');
+      // At the end of a line with more lines below: the space goes in before the line break, and the cursor stays on
+      // the name's line, so what is typed next follows the name rather than starting the next line.
+      await f.fill('#composer-input', 'Use \nnext line');
+      await f.$eval('#composer-input', (el) => el.setSelectionRange(4, 4));
+      await ctx.page.keyboard.type('/e2e-skill-no');
+      await waitFor('the menu to open before a line break', async () => (await slashActive(ctx)) === '/e2e-skill-notes', 3_000);
+      await ctx.page.keyboard.press('Enter');
+      await waitFor('Enter to pick before a line break', async () => (await composerText(ctx)) === 'Use /e2e-skill-notes \nnext line', 3_000);
+      assert((await cursor()) === 'Use /e2e-skill-notes '.length, `the cursor is at ${await cursor()}`);
+      await ctx.page.keyboard.type('now');
+      await waitFor('the next word to follow the name', async () => (await composerText(ctx)) === 'Use /e2e-skill-notes now\nnext line', 3_000);
       // In front of text already typed (on a later line): Tab picks, and the rest of the message stays after it.
       await f.fill('#composer-input', 'First line.\n on this file');
       await f.$eval('#composer-input', (el) => el.setSelectionRange(12, 12));

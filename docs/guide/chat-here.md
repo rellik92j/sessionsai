@@ -200,7 +200,7 @@ Hook lines need Claude Code 2.1.89 or later; with an older Claude Code the chat 
 
 Type `/` at the start of the message box to see what can follow it: first the commands Chat here handles itself (`/rc`, `/clear` and their other names), then the slash commands and skills Claude Code lists for this folder, your project's own included, each marked as a skill or a command.
 
-Later in a message, a `/` at the start of a word (after a space or a new line) opens the list with skills only, as in "tidy this up following /my-style". Claude Code runs a command only when the message starts with it, but Claude reads a skill named anywhere in the message and loads it itself. A few of Claude Code's built-in skills are meant for you to run and are not loaded this way; start the message with those. A `/` inside a word, a path or a link (`src/app`, `http://`) opens nothing.
+Later in a message, a `/` at the start of a word (after a space or a new line) opens the list with skills only, as in "tidy this up following /my-style". Claude Code runs a command only when the message starts with it, but Claude reads a skill named anywhere in the message and loads it itself. A few of Claude Code's built-in skills, such as `/debug`, are meant for you to run and are not loaded this way; start the message with those. A `/` inside a word, a path or a link (`src/app`, `http://`) opens nothing.
 
 Each row shows Claude Code's short description of the command and what it takes after its name, such as `<name>`; hover a row for the full description and the command's other names. Keep typing to narrow the list. Typing one of a command's other names, such as `/review` for `/code-review`, finds it too.
 

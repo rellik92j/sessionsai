@@ -1654,8 +1654,8 @@ What the chat does with this (`slashAt` and `insertSlash` in `media/mentions.js`
    only (none of Chat here's own, no commands), so built-in commands, which would not run, are not offered. A tab
    whose list has no skills opens no menu mid-message. The few built-in skills Claude will not load itself are
    offered too, since nothing in the lists tells them apart; the user guide says to start the message with those.
-3. **Picking** replaces only the `/word` with `/name` and a space (no second space when one follows), keeps the rest of
-   the message, and leaves the cursor after it. Escape closes the menu for that word; Enter on a name typed out in
+3. **Picking** replaces only the `/word` with `/name` and a space (no second space when a space or tab follows; before a
+   line break the space goes in, so the cursor stays on that line), keeps the rest of the message, and leaves the cursor after it. Escape closes the menu for that word; Enter on a name typed out in
    full, or with the menu closed, sends.
 
 ## 19. `@path` mentions in a user turn
