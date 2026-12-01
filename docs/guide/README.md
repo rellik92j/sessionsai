@@ -11,5 +11,6 @@ SessionsAI lists your Claude Code, GitHub Copilot CLI and VS Code Chat sessions 
 | [Chat here](chat-here.md) | Chatting with a session in its transcript tab: queued messages, Stop and End chat, permission modes and cards, model, notifications, images, Quote in reply, Remote Control, new sessions, the to-do list, hooks, `/clear`, the `/` menu, the `@` menu, and Copilot CLI chats |
 | [Copilot CLI and VS Code Chat](copilot-and-vscode-chat.md) | Source chips, resuming and continuing these sessions, what is for Claude Code only, and where the sessions are read from |
 | [Settings](settings.md) | Every setting, with its default |
+| [Pre-release versions](pre-release-versions.md) | Trying new features before they reach a regular release, and switching back |
 
 To build or change SessionsAI itself, see [CONTRIBUTING.md](../../CONTRIBUTING.md).

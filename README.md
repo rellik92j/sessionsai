@@ -86,7 +86,7 @@ To install SessionsAI:
 
 2. Click the **SessionsAI** icon in the Activity Bar.
 
-VS Code keeps it up to date on its own.
+VS Code keeps it up to date on its own. To try new features early, switch to the [pre-release version](docs/guide/pre-release-versions.md).
 
 If you installed an earlier version from a `.vsix` file, uninstall that one first. It was published as `local.claude-sessions`, so VS Code treats it as a different extension and won't update it.
 
