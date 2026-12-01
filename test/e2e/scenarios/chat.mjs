@@ -69,6 +69,66 @@ const userBubbles = async (ctx, text) => (await transcript(ctx)).evaluate((t) =>
 /** The tab of a new session not started yet: its page's session key is the stand-in's, `claude:new-…`. */
 const newSessionTab = (ctx) => frameWith(ctx.page, 'body[data-session^="claude:new-"] #composer', 'the new session tab');
 
+// ---------- an API-billed login's spend on the Plan usage line (SA-160) ----------
+
+/** While this file is there, the stand-in's get_usage answers as an API-billed login's does. */
+const apiBillingFile = (ctx) => path.join(ctx.s.claudeConfig, 'e2e-api-billing');
+
+/** The Plan usage line and the top bar's item as the page draws them, for an API-billed login or a plan. */
+const usageLine = async (ctx) =>
+  (await transcript(ctx)).evaluate(() => {
+    const box = document.getElementById('limits');
+    const strip = document.getElementById('strip-limits');
+    const month = box?.querySelector('.limit[data-window="month"]');
+    const icon = box?.querySelector('.limits-title .codicon');
+    return {
+      title: box?.querySelector('.limits-title')?.textContent.trim() || '',
+      /** The line's parts, as their text. */
+      parts: box ? [...box.children].map((el) => el.textContent.trim().replace(/\s+/g, ' ')) : [],
+      amount: month?.querySelector('.limit-amount')?.textContent || '',
+      pct: month?.querySelector('.limit-pct')?.textContent || '',
+      level: month ? month.className.replace('limit', '').trim() : '',
+      bar: month?.querySelector('.meter span')?.style.width,
+      reset: month?.querySelector('.limit-reset')?.textContent || '',
+      tip: month?.title || '',
+      setLimit: !!box?.querySelector('#spend-limit-set'),
+      checkNow: !!box?.querySelector('#limits-check'),
+      five: box?.querySelector('.limit[data-window="five_hour"] .limit-pct')?.textContent,
+      height: box ? box.getBoundingClientRect().height : 0,
+      iconSize: icon ? getComputedStyle(icon).fontSize : '',
+      empty: !!box?.classList.contains('empty'),
+      strip: strip && !strip.hidden ? { text: strip.textContent.trim(), level: strip.className } : undefined,
+    };
+  });
+
+/**
+ * The login is a subscription again (the stand-in's file gone): a `limits` turn's figures bring the plan line back in
+ * place of the spend, and leave the window as the other scenarios expect it.
+ */
+async function backToPlan(ctx) {
+  await chatHere(await openTranscript(ctx));
+  // The page may be rebuilt as the tab comes back (a new frame), so a send that finds its frame gone is tried again
+  // on the new one. Sent during a reply, it waits for that reply and then runs as the next turn.
+  await waitFor(
+    'the message to be sent',
+    async () => {
+      try {
+        await send(await transcript(ctx), 'Show the usage limits.');
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    10_000,
+  );
+  await waitFor('the plan line to come back', async () => {
+    const s = await usageLine(ctx);
+    return s.title === 'Plan usage' && !!s.five;
+  }, 30_000);
+  assert(!(await usageLine(ctx)).amount, 'the spend is still on the line');
+  await waitFor('the chat to be ready again', async () => /^Ready/.test(await chatState(ctx)), 30_000);
+}
+
 /** Waits until part of the reply has streamed into the pending part, and the turn is still running. */
 async function midReply(ctx) {
   await waitFor('the reply to start streaming in', async () => (await liveText(ctx)).includes(FIRST_LINE));
@@ -1388,6 +1448,101 @@ const SCENARIOS = [
       assert(!events(ctx.s, ctx.id).some((e) => e.i >= from && e.event === 'start'), 'a chat process started for the session');
       await waitFor('the check process to exit', () => checks(from).some((e) => e.event === 'usage-check-exit'), 10_000);
       await waitFor('the check folder to be removed', () => !existsSync(dir), 5_000);
+    },
+  },
+  {
+    name: 'api-spend-no-limit',
+    prompt: 'E2E API spend with no limit',
+    async run(ctx) {
+      writeFileSync(apiBillingFile(ctx), '');
+      try {
+        const from = events(ctx.s).length;
+        await openTranscript(ctx);
+        await waitFor('the Plan usage line to offer Check now', async () => (await usageLine(ctx)).checkNow, 10_000);
+        // With no figures yet (alone on a fresh sandbox), the line is one compact row: not the empty conversation's
+        // big centred placeholder, with its 32 px icon and 60 px of padding above and below.
+        let s = await usageLine(ctx);
+        if (!s.five) {
+          assert(!s.empty && s.iconSize === '13px' && s.height < 40, `the line with no figures: ${JSON.stringify(s)}`);
+        }
+        // Check now finds an API-billed login: the line shows this month's spend instead, with no limit set.
+        await click(ctx, '#limits-check');
+        await waitFor('the line to show the API spend', async () => (await usageLine(ctx)).title === 'API spend', 15_000);
+        assert(events(ctx.s).some((e) => e.i >= from && e.event === 'usage-check-asked' && e.billing === 'api'), 'the check was not answered as an API-billed login');
+        s = await usageLine(ctx);
+        assert(/^\$\d[\d,]*\.\d\d$/.test(s.amount), `the amount reads "${s.amount}"`);
+        assert(JSON.stringify(s.parts) === JSON.stringify(['API spend', `This month ${s.amount}`, 'Set a monthly limit']), `the line is ${JSON.stringify(s.parts)}`);
+        assert(!s.pct && s.bar === undefined && !s.checkNow, `no bar, no % and no Check now without a limit: ${JSON.stringify(s)}`);
+        assert(/sessions on this computer only/.test(s.tip), `the tooltip reads "${s.tip}"`);
+        assert(!s.empty && s.iconSize === '13px' && s.height < 40, `the spend line is not one compact row: ${JSON.stringify(s)}`);
+        assert(s.strip?.text === `mo ${s.amount}` && !/\b(ok|mid|high)\b/.test(s.strip.level), `the top bar item: ${JSON.stringify(s.strip)}`);
+        // Set a monthly limit opens the Settings editor on the setting.
+        await click(ctx, '#spend-limit-set');
+        await waitFor(
+          'the Settings editor on claudeSessions.apiSpendLimitUsd',
+          async () => ((await ctx.page.locator('.settings-editor .settings-header').first().textContent({ timeout: 1_000 }).catch(() => '')) || '').includes('apiSpendLimitUsd'),
+          10_000,
+        );
+        // VS Code opens it as a modal editor over the window: Escape (twice, as the first may only leave the search
+        // box) closes it, so the sidebar can be clicked again.
+        await waitFor(
+          'the Settings editor to close',
+          async () => {
+            if (!(await ctx.page.locator('.settings-editor').count())) return true;
+            await ctx.page.keyboard.press('Escape');
+            return false;
+          },
+          10_000,
+          500,
+        );
+      } finally {
+        rmSync(apiBillingFile(ctx), { force: true });
+      }
+      await backToPlan(ctx);
+    },
+  },
+  {
+    name: 'api-spend-with-limit',
+    prompt: 'E2E API spend against a limit',
+    async run(ctx) {
+      writeFileSync(apiBillingFile(ctx), '');
+      try {
+        // A chat's own get_usage after its turn finds the API-billed login too.
+        await chatHere(await openTranscript(ctx));
+        await send(await transcript(ctx), 'Say something.');
+        await waitEvent(ctx.s, ctx.id, 'usage-asked', (e) => e.billing === 'api', 30_000);
+        await waitFor('the line to show the API spend', async () => (await usageLine(ctx)).title === 'API spend', 10_000);
+        // A limit set in settings.json: the spend is drawn against it, with a bar, a % and when it starts again.
+        await setSetting(ctx, 'claudeSessions.apiSpendLimitUsd', 1000);
+        await waitFor('the line to measure the spend against $1,000.00', async () => / of \$1,000\.00$/.test((await usageLine(ctx)).amount), 10_000);
+        let s = await usageLine(ctx);
+        assert(/^\d+%$/.test(s.pct) && /^resets /.test(s.reset) && s.bar !== undefined && !s.setLimit && !s.checkNow, `the line with a limit: ${JSON.stringify(s)}`);
+        assert(/^mo \d+%$/.test(s.strip?.text ?? ''), `the top bar item: ${JSON.stringify(s.strip)}`);
+        // Coloured as the plan windows are, by the rounded %: green under 50, yellow under 80, red from 80, here and in
+        // the top bar. Posted to the page as the extension posts it, again on each poll in case a log read re-sends it.
+        const post = async (usd) => {
+          const page = await transcript(ctx);
+          await page.evaluate((usd) => {
+            const d = new Date();
+            window.postMessage({ type: 'apiSpend', spend: { usd, sessions: 1, limitUsd: 50, from: new Date(d.getFullYear(), d.getMonth(), 1).getTime(), resetsAt: new Date(d.getFullYear(), d.getMonth() + 1, 1).getTime() } }, '*');
+          }, usd);
+          return usageLine(ctx);
+        };
+        for (const [usd, pct, amount, level, bar] of [
+          [12.5, '25%', '$12.50 of $50.00', 'ok', 25],
+          [24.8, '50%', '$24.80 of $50.00', 'mid', 49.6],
+          [39.8, '80%', '$39.80 of $50.00', 'high', 79.6],
+          [61, '122%', '$61.00 of $50.00', 'high', 100],
+        ]) {
+          await waitFor(`$${usd} to show as ${pct}`, async () => (await post(usd)).pct === pct, 5_000);
+          s = await usageLine(ctx);
+          assert(s.amount === amount && s.level === level && Math.abs(parseFloat(s.bar) - bar) < 0.01, `at $${usd}: ${JSON.stringify(s)}`);          assert(s.strip?.text === `mo ${pct}` && new RegExp(`\\b${level}\\b`).test(s.strip.level), `the top bar item at $${usd}: ${JSON.stringify(s.strip)}`);
+        }
+      } finally {
+        rmSync(apiBillingFile(ctx), { force: true });
+        await setSetting(ctx, 'claudeSessions.apiSpendLimitUsd', undefined);
+      }
+      await backToPlan(ctx);
     },
   },
   {

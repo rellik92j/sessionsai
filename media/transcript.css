@@ -283,6 +283,7 @@ body.header-pinned .topbar { box-shadow: none; background: var(--vscode-editor-b
 .limit.reset { --limit: var(--vscode-descriptionForeground); }
 .limit .meter span { background: var(--limit); }
 .limit-pct { font-weight: 600; color: var(--limit); }
+.limit-amount { color: var(--vscode-foreground); }
 .limits-age { font-size: 11.5px; }
 .limits.stale .limit { opacity: 0.6; }
 .limits-check {

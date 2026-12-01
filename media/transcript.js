@@ -1686,6 +1686,14 @@
   } catch {
     // Malformed attribute: none shown until a chat reads them.
   }
+  // For an API-billed login, which has no plan windows: this month's spend from the sessions on this machine, and the
+  // monthly limit from the setting when one is set (SA-160). While it is set, the line shows it instead of the windows.
+  let spend = null;
+  try {
+    spend = JSON.parse(limitsBox?.dataset.spend || 'null');
+  } catch {
+    // Malformed attribute: the plan line until the extension sends the spend.
+  }
   /** Read this recently, the figures count as current and no age is shown. */
   const LIMITS_FRESH_MS = 60_000;
   /** Older than this, they are dimmed. */
@@ -1724,6 +1732,10 @@
     return `${button}${checkError ? `<span class="limits-error" role="status">${escText(checkError)}</span>` : ''}`;
   }
   limitsBox?.addEventListener('click', (e) => {
+    if (e.target instanceof Element && e.target.closest('#spend-limit-set')) {
+      vscode.postMessage({ command: 'openSpendLimitSetting' });
+      return;
+    }
     const b = e.target instanceof Element ? e.target.closest('#limits-check') : null;
     if (!b || checking) return;
     checking = true;
@@ -1732,17 +1744,78 @@
     vscode.postMessage({ command: 'checkLimits' });
   });
 
+  /** "$1,234.50": US dollars with cents. */
+  const dollars = (v) => `$${Number(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+  /**
+   * The API spend line, in place of the plan windows: "API spend · This month [bar] 25% $12.50 of $50.00 resets Jan 1"
+   * with a limit, coloured as the windows are; "API spend · This month $12.50 · Set a monthly limit" without one. The
+   * top bar shows "mo 25%", or "mo $12.50" with no limit.
+   */
+  function renderSpend(strip) {
+    limitsBox.hidden = false;
+    limitsBox.classList.remove('no-figures', 'stale');
+    limitsBox.classList.add('spend');
+    limitsBox.setAttribute('aria-label', 'API spend this month');
+    const usd = Math.max(0, Number(spend.usd) || 0);
+    const limit = typeof spend.limitUsd === 'number' && spend.limitUsd > 0 ? spend.limitUsd : 0;
+    const reset = typeof spend.resetsAt === 'number' ? resetText(spend.resetsAt) : '';
+    const where = 'Summed at Claude API list prices from the Claude Code sessions on this computer only: use on other computers, in other apps or in the Console is not counted.';
+    let row;
+    let stripText;
+    let stripLevel = '';
+    let stripTitle;
+    if (limit) {
+      const pct = (usd / limit) * 100;
+      const shown = Math.round(pct);
+      const level = limitLevel(pct);
+      const tip = `This month: ${dollars(usd)} of the ${dollars(limit)} monthly limit (${shown}%)${typeof spend.resetsAt === 'number' ? `, starts again at $0 on ${new Date(spend.resetsAt).toLocaleDateString()}` : ''}. ${where} The limit is the claudeSessions.apiSpendLimitUsd setting.`;
+      row = `<span class="limit ${level}" data-window="month" title="${escText(tip)}">
+        <span class="limit-label">This month</span>
+        <span class="meter"><span data-fill="${Math.min(1, pct / 100).toFixed(4)}"></span></span>
+        <span class="limit-pct">${shown}%</span>
+        <span class="limit-amount">${escText(dollars(usd))} of ${escText(dollars(limit))}</span>${reset ? `<span class="limit-reset">${escText(reset)}</span>` : ''}
+      </span>`;
+      stripText = `mo ${shown}%`;
+      stripLevel = level;
+      stripTitle = `API spend this month: ${dollars(usd)} of ${dollars(limit)} (${shown}%), from this computer's Claude Code sessions`;
+    } else {
+      const tip = `This month: ${dollars(usd)}. ${where} Set a monthly limit to see it as a share of that.`;
+      row = `<span class="limit" data-window="month" title="${escText(tip)}">
+        <span class="limit-label">This month</span>
+        <span class="limit-amount">${escText(dollars(usd))}</span>
+      </span><button class="limits-check" id="spend-limit-set" title="Open the claudeSessions.apiSpendLimitUsd setting">Set a monthly limit</button>`;
+      stripText = `mo ${dollars(usd)}`;
+      stripTitle = `API spend this month: ${dollars(usd)}, from this computer's Claude Code sessions`;
+    }
+    limitsBox.innerHTML = `<span class="limits-title" title="This login is billed through the Claude API, which has no plan usage limits."><i class="codicon codicon-dashboard"></i>API spend</span>${row}`;
+    applyFills(limitsBox);
+    if (strip) {
+      strip.hidden = false;
+      strip.className = `strip-limits${stripLevel ? ` ${stripLevel}` : ''}`;
+      strip.title = stripTitle;
+      strip.innerHTML = `<i class="codicon codicon-dashboard"></i>${escText(stripText)}`;
+    }
+  }
+
   function renderLimits() {
     if (!limitsBox) return;
     const strip = document.getElementById('strip-limits');
+    if (spend && typeof spend === 'object') {
+      renderSpend(strip);
+      return;
+    }
+    limitsBox.classList.remove('spend');
+    limitsBox.setAttribute('aria-label', 'Plan usage limits');
     const now = Date.now();
     const windows = (Array.isArray(limits?.windows) ? limits.windows : []).filter((w) => typeof w?.usedPct === 'number');
     // A window whose reset has passed no longer holds the figure it had: it shows as reset, not as that figure. The
     // extension marks one that had passed when it sent them; one that passes while the page is open is caught here.
     const isReset = (w) => w.reset === true || (typeof w.resetsAt === 'number' && w.resetsAt <= now);
-    // With no figures, the line is just the way to get some.
+    // With no figures, the line is just the way to get some. (Not the class "empty", which is the empty
+    // conversation's big centred placeholder.)
     limitsBox.hidden = false;
-    limitsBox.classList.toggle('empty', !windows.length);
+    limitsBox.classList.toggle('no-figures', !windows.length);
     if (strip) strip.hidden = !windows.length;
     if (!windows.length) {
       limitsBox.classList.remove('stale');
@@ -1785,6 +1858,9 @@
   window.addEventListener('message', (e) => {
     if (e.data?.type === 'limits') {
       limits = e.data.limits ?? null;
+      renderLimits();
+    } else if (e.data?.type === 'apiSpend') {
+      spend = e.data.spend ?? null;
       renderLimits();
     } else if (e.data?.type === 'limitsCheck') {
       checking = e.data.checking === true;

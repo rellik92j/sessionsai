@@ -566,6 +566,12 @@
           "default": true,
           "markdownDescription": "Show a notification when a **Chat here** reply finishes, or when a permission, plan or question card is waiting for you, while its transcript tab is not the active tab of a focused window. The notification's **Show** button brings the tab back. A turn you stopped yourself is not notified."
         },
+        "claudeSessions.apiSpendLimitUsd": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "markdownDescription": "For a Claude Code login billed through the Claude API (an API key or a Console account), which has no plan usage limits: the monthly spend limit, in US dollars, that a transcript's **API spend** line measures this month's spend against, with a bar. `0` means no limit, and the line shows the spend alone. The spend is summed at Claude API list prices from the Claude Code sessions on this computer only, so set the same limit as your Console spend limit, or lower to leave room for use elsewhere."
+        },
         "claudeSessions.keepWarm.spendCapUsd": {
           "type": "number",
           "default": 1,

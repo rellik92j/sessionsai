@@ -27,6 +27,16 @@ The figures belong to your account, not to one session, so every Claude Code tra
 
 While a Claude Code transcript is open and in view, the figures refresh by themselves once they are more than 15 minutes old, so working in a terminal doesn't leave them hours behind. Click **Check now** on the Plan usage line to read them fresh at any time: it asks Claude Code for them in a second or so, without starting a chat or touching a session.
 
+#### API billing: API spend
+
+If Claude Code is billed through the Claude API (an API key, or a Claude Console login) rather than a Pro or Max plan, there are no 5-hour or weekly limits. Once Claude Code says so, after **Check now** or a reply in [Chat here](chat-here.md), the line becomes **API spend**: what your Claude Code sessions have cost so far this calendar month, at Claude API list prices.
+
+To see it against a budget, set a monthly limit in `claudeSessions.apiSpendLimitUsd` (the line's **Set a monthly limit** link opens the setting). The line then shows a bar, the share of the limit used, and when the month starts again. The bar is coloured as the plan's are, and the top bar shows it as `mo 25%`. With no limit set, the line shows the amount alone. If you set a limit before Claude Code has been asked, the line shows API spend straight away.
+
+Claude Code doesn't report your account's actual spend or its Console spend limit, so the figure is summed from the Claude Code sessions on this computer only. Use on other computers, in other apps or straight through the API isn't counted. Set the limit to match your Console spend limit, or lower to leave room for that other use.
+
+If you switch to a Pro or Max login, the plan's windows come back the next time Claude Code is asked.
+
 ### The compact bar
 
 When you scroll down into the conversation, a one-line version of the stats stays in the bar at the top, with the 5-hour figure and the switch for showing tool calls. Click it to go back to the top.

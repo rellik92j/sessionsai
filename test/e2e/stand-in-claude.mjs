@@ -26,7 +26,8 @@
 //   anything else a slow reply: REPLY_LINES lines, one every LINE_MS
 //   "limits"      a slow reply that also sends a rate_limit_event (doc section 11) before its result: 42% of the
 //                 5-hour window in the first such turn, 86% in later ones, and 12% of the weekly window
-// A get_usage control request is answered with the figures the last rate_limit_event gave (none before one).
+// A get_usage control request is answered with the figures the last rate_limit_event gave (none before one), as a
+// subscription's; while <CLAUDE_CONFIG_DIR>/e2e-api-billing exists, as an API-key login's (apiBilled, SA-160).
 // Started with no --resume and --no-session-persistence ("Check now"), it only answers get_usage; see below.
 // A remote_control control request turns Remote Control on or off (docs/dev/claude-stream-json.md section 10), with a
 // synthetic link on example.invalid; it never connects anywhere.
@@ -94,6 +95,13 @@ const SESSION_SUGGESTIONS = [
   { type: 'setMode', mode: 'acceptEdits', destination: 'session' },
 ];
 const eventsFile = process.env.SESSIONSAI_E2E_EVENTS;
+/**
+ * While this file is there, the login is API-billed (an API key, SA-160): get_usage says plan limits do not apply and
+ * names no subscription, as Claude Code's reply for such a login does (doc section 11). Otherwise it is a subscription.
+ */
+const apiBilled = () => existsSync(path.join(process.env.CLAUDE_CONFIG_DIR ?? '', 'e2e-api-billing'));
+/** An API-billed login's get_usage reply. */
+const API_USAGE = { session: { total_cost_usd: 0 }, subscription_type: null, rate_limits_available: false, rate_limits: null, behaviors: null };
 
 function note(event, extra = {}) {
   if (eventsFile) {
@@ -137,7 +145,8 @@ if (!args.includes('--resume') && args.includes('--no-session-persistence') && a
         continue;
       }
       if (msg.type === 'control_request' && msg.request?.subtype === 'get_usage') {
-        record('usage-check-asked');
+        const api = apiBilled();
+        record('usage-check-asked', { billing: api ? 'api' : 'plan' });
         const window = (utilization, resets_at) => ({ utilization, resets_at, limit_dollars: null, used_dollars: null });
         process.stdout.write(
           JSON.stringify({
@@ -145,7 +154,9 @@ if (!args.includes('--resume') && args.includes('--no-session-persistence') && a
             response: {
               subtype: 'success',
               request_id: msg.request_id,
-              response: { session: { total_cost_usd: 0 }, rate_limits_available: true, rate_limits: { five_hour: window(23, reset(2)), seven_day: window(64, reset(50)), seven_day_opus: null }, behaviors: null },
+              response: api
+                ? API_USAGE
+                : { session: { total_cost_usd: 0 }, subscription_type: 'stand-in', rate_limits_available: true, rate_limits: { five_hour: window(23, reset(2)), seven_day: window(64, reset(50)), seven_day_opus: null }, behaviors: null },
             },
           }) + '\n',
         );
@@ -307,19 +318,25 @@ function rateLimitEvent() {
 
 /** A get_usage control request: the reply's shape, with percentages and ISO resets (doc section 11). */
 function usageReply(requestId) {
-  note('usage-asked');
+  const api = apiBilled();
+  note('usage-asked', { billing: api ? 'api' : 'plan' });
   const window = (used, reset) => ({ utilization: Math.round(used * 100), resets_at: new Date(reset * 1000).toISOString(), limit_dollars: null, used_dollars: null, remaining_dollars: null, locked_reason: null });
   out({
     type: 'control_response',
     response: {
       subtype: 'success',
       request_id: requestId,
-      response: {
-        session: { total_cost_usd: 0 },
-        rate_limits_available: !!usage,
-        rate_limits: usage ? { five_hour: window(usage.five, usage.fiveReset), seven_day: window(usage.week, usage.weekReset), seven_day_opus: null } : null,
-        behaviors: null,
-      },
+      // A subscription with no figures yet says it has none (a simplification: the real CLI has them from the start),
+      // but names its plan, so the extension does not take it for an API-billed login.
+      response: api
+        ? API_USAGE
+        : {
+            session: { total_cost_usd: 0 },
+            subscription_type: 'stand-in',
+            rate_limits_available: !!usage,
+            rate_limits: usage ? { five_hour: window(usage.five, usage.fiveReset), seven_day: window(usage.week, usage.weekReset), seven_day_opus: null } : null,
+            behaviors: null,
+          },
     },
   });
 }

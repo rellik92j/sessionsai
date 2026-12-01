@@ -6,7 +6,7 @@ import * as path from 'path';
 import { KEPT_MESSAGE, type EditedAnswer } from './proposedEdit';
 import { toolHint } from './sessionParser';
 import { CommandDetail, commandsFromInit, detailsFromInitialize, initializeLine, ReportedCommands, withDetails } from './slashCommands';
-import { limitsFromRateLimitEvent, limitsFromUsageReply, UsageLimits, usageRequestLine } from './usageLimits';
+import { billingFromUsageReply, limitsFromRateLimitEvent, limitsFromUsageReply, UsageLimits, usageRequestLine } from './usageLimits';
 
 /**
  * The permission modes the chat's picker offers. `ask` and `deny` both run Claude Code in its `default` mode and differ
@@ -1724,6 +1724,11 @@ export interface ChatOptions {
    */
   onLimits?: (limits: UsageLimits) => void;
   /**
+   * A `get_usage` reply said the login is API-billed: no plan limits apply and it names no subscription (doc section
+   * 11). Only asked for when onLimits is set.
+   */
+  onApiBilling?: () => void;
+  /**
    * The slash commands and skills a turn's `init` listed (doc section 18), for the message box's `/` menu. When set,
    * each process is also sent `initialize` as it starts, and the lists carry the descriptions, argument hints and
    * aliases its reply gave; without a reply (an older CLI, a refusal) they are names only.
@@ -2660,10 +2665,12 @@ export class ClaudeChat implements SessionChat {
         changed = true;
       }
       if (r.control && this.usageRequests.delete(r.control.requestId)) {
-        // A refusal, or an account without plan limits, leaves the figures as they were.
+        // A refusal, or an account without plan limits, leaves the figures as they were. An API-billed login says so.
         const limits = r.control.ok ? limitsFromUsageReply(r.control.response) : undefined;
         if (limits) {
           this.opts.onLimits?.(limits);
+        } else if (r.control.ok && billingFromUsageReply(r.control.response) === 'api') {
+          this.opts.onApiBilling?.();
         }
       }
       if (r.limits) {

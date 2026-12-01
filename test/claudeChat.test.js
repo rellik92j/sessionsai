@@ -2192,6 +2192,34 @@ test('usage limits: a refused get_usage changes nothing; a chat without onLimits
   assert.deepEqual(usageRequests(b.spawns[0].child), []);
 });
 
+test('usage limits: a get_usage reply for an API-billed login reaches onApiBilling; a subscription with no figures does not (SA-160)', async () => {
+  const got = [];
+  let api = 0;
+  const { chat, spawns } = makeChat({ onLimits: (l) => got.push(l), onApiBilling: () => api++ });
+  chat.send('hi');
+  await tick();
+  const { child } = spawns[0];
+  child.say(result());
+  await tick();
+  const [req] = usageRequests(child);
+  // `rate_limits_available: false` and no subscription: an API key or a Console login.
+  child.say(withRequestId(rlFixture[5], req.request_id));
+  assert.equal(api, 1);
+  assert.deepEqual(got, [], 'no figures');
+
+  // A subscription login that has no figures to give (`subscription_type` set) is not API-billed, nor is a refusal.
+  for (const reply of [rlFixture[7], rlFixture[6]]) {
+    const other = makeChat({ onLimits: (l) => got.push(l), onApiBilling: () => api++ });
+    other.chat.send('hi');
+    await tick();
+    other.spawns[0].child.say(result());
+    await tick();
+    other.spawns[0].child.say(withRequestId(reply, usageRequests(other.spawns[0].child)[0].request_id));
+  }
+  assert.equal(api, 1);
+  assert.deepEqual(got, []);
+});
+
 test('usage limits: an ended chat does not ask as its last turn finishes', async () => {
   const { chat, spawns } = makeChat({ onLimits: () => undefined });
   chat.send('hi');

@@ -1,13 +1,14 @@
 // "Check now" on the Plan usage line: one short `claude -p` process in stream-json mode, with no session, asked for
 // the plan's usage limits by a `get_usage` control request and then closed (docs/dev/claude-stream-json.md section
-// 11). Runs when the user clicks, and by itself when the figures have got old while a transcript is in view
-// (autoCheckDue). No VS Code imports here, so it can be unit-tested with plain Node.
+// 11). An API-billed login's reply, that no plan limits apply, is an answer too (SA-160). Runs when the user clicks,
+// and by itself when the figures have got old while a transcript is in view (autoCheckDue). No VS Code imports here,
+// so it can be unit-tested with plain Node.
 
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import type { ChatChild, Spawner } from './claudeChat';
-import { limitsFromUsageReply, UsageLimits, usageRequestLine } from './usageLimits';
+import { billingFromUsageReply, limitsFromUsageReply, UsageLimits, usageRequestLine } from './usageLimits';
 
 /**
  * The check's command line. No `--resume`, so no session is opened, and `--no-session-persistence`, so none is written.
@@ -66,7 +67,11 @@ export function shortReason(text: string, max = USAGE_CHECK_REASON_MAX): string 
   return one.length <= max ? one : `${one.slice(0, max - 1).trimEnd()}…`;
 }
 
-export type UsageCheckResult = { ok: true; limits: UsageLimits } | { ok: false; error: string };
+/**
+ * A check's outcome: the plan's figures; or that the login is API-billed, so no plan limits apply and there are none
+ * to give (doc section 11); or why it failed.
+ */
+export type UsageCheckResult = { ok: true; billing: 'plan'; limits: UsageLimits } | { ok: true; billing: 'api' } | { ok: false; error: string };
 
 export interface UsageCheckOptions {
   /** The executable, or why there is none. Asked at each check. */
@@ -116,7 +121,13 @@ export class UsageChecker {
       stop = this.run(resolve);
     }).then((r) => {
       this.running = undefined;
-      this.opts.log(r.ok ? `Usage check: ${r.limits.windows.map((w) => `${w.id} ${w.usedPct}%`).join(', ')}` : `Usage check failed: ${r.error}`);
+      this.opts.log(
+        !r.ok
+          ? `Usage check failed: ${r.error}`
+          : r.billing === 'api'
+            ? 'Usage check: API billing, no plan limits apply'
+            : `Usage check: ${r.limits.windows.map((w) => `${w.id} ${w.usedPct}%`).join(', ')}`,
+      );
       return r;
     });
     this.running = { promise, stop };
@@ -285,6 +296,10 @@ export class UsageChecker {
       return { ok: false, error: `Claude Code could not report usage: ${error}` };
     }
     const limits = limitsFromUsageReply(r.response);
-    return limits ? { ok: true, limits } : { ok: false, error: 'This login has no plan usage limits to show.' };
+    if (limits) {
+      return { ok: true, billing: 'plan', limits };
+    }
+    // An API key or a Console login: no plan limits apply. That is an answer, not a failure.
+    return billingFromUsageReply(r.response) === 'api' ? { ok: true, billing: 'api' } : { ok: false, error: 'This login has no plan usage limits to show.' };
   }
 }

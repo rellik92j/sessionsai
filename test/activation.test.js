@@ -2800,6 +2800,134 @@ setInterval(() => {}, 1000);
   }
 });
 
+test("Plan usage: an API-billed login's check turns the line into this month's API spend, against the limit setting (SA-160)", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-chat-'));
+  const projectsDir = path.join(root, 'claude');
+  const repo = path.join(root, 'repo');
+  const IDS = ['6e6e6e6e-1111-4222-8333-944455556666', '6e6e6e6e-2222-4222-8333-944455556666'];
+  // A stand-in for claude.exe that only answers get_usage: as an API-key login does (doc section 11), or with a
+  // plan's figures once the flag file is there.
+  const planFlag = path.join(root, 'plan');
+  const standIn = path.join(root, 'stand-in.js');
+  fs.writeFileSync(
+    standIn,
+    `const fs = require('fs');
+let buf = '';
+const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+process.stdin.on('data', (d) => {
+  buf += d;
+  let i;
+  while ((i = buf.indexOf('\\n')) >= 0) {
+    const msg = JSON.parse(buf.slice(0, i));
+    buf = buf.slice(i + 1);
+    if (msg.type !== 'control_request' || msg.request.subtype !== 'get_usage') continue;
+    const response = fs.existsSync(${JSON.stringify(planFlag)})
+      ? { subscription_type: 'plan-test', rate_limits_available: true, rate_limits: { five_hour: { utilization: 17, resets_at: new Date(Date.now() + 3600_000).toISOString() } }, behaviors: null }
+      : { session: { total_cost_usd: 0 }, subscription_type: null, rate_limits_available: false, rate_limits: null, behaviors: null };
+    out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response } });
+  }
+});
+process.stdin.on('end', () => setTimeout(() => process.exit(0), 50));
+setInterval(() => {}, 1000);
+`,
+  );
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const spawned = [];
+  cp.spawn = (exe, args, opts) => {
+    if (exe !== process.execPath || !args.includes('--input-format')) {
+      return realSpawn(exe, args, opts);
+    }
+    const child = realSpawn(process.execPath, [standIn], opts);
+    spawned.push(child);
+    return child;
+  };
+  const alive = (child) => child.exitCode === null && child.signalCode === null;
+  const attr = (html, name) => JSON.parse(new RegExp(`id="limits"[^>]*data-${name}="([^"]*)"`).exec(html)[1].replace(/&quot;/g, '"').replace(/&amp;/g, '&'));
+  try {
+    fs.mkdirSync(repo);
+    for (const id of IDS) {
+      writeSession(path.join(projectsDir, 'C--repo'), id, [
+        { type: 'user', message: { content: `Start the API spend test ${id.slice(9, 13)}` }, cwd: repo, uuid: `p-${id}-1`, timestamp: new Date().toISOString() },
+        { type: 'assistant', message: { id: `m-${id}`, model: 'claude-opus-5-5', content: [{ type: 'text', text: 'Ready.' }], usage: { input_tokens: 1000, output_tokens: 500 } }, uuid: `p-${id}-2`, timestamp: new Date().toISOString() },
+      ]);
+    }
+    const makeState = (config = {}) => ({
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none'), claudeCommand: process.execPath, reuseTranscriptTab: false, ...config },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+      memento: {},
+    });
+    const bundle = path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js');
+    const state = makeState();
+    await activateWithSidebar(state);
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${IDS[0]}` });
+    const [panel] = state.panels;
+    // Nothing known yet: the plan line, with no spend.
+    assert.equal(attr(panel.webview.html, 'spend'), null);
+    const spendPosts = () => state.panelPosts.filter((m) => m.type === 'apiSpend');
+
+    // Check now: the login is API-billed. That is no failure, and the line shows this month's spend, with no limit.
+    await panel.onMessage({ command: 'checkLimits' });
+    await waitFor(() => state.panelPosts.some((m) => m.type === 'limitsCheck' && m.checking === false), 'the check to end');
+    assert.equal(state.panelPosts.find((m) => m.type === 'limitsCheck' && m.checking === false).error, undefined, 'no reason shown');
+    assert.equal(state.memento.usageBilling.billing, 'api', 'stored for the next window');
+    assert.equal(spendPosts().length, 1);
+    const first = spendPosts()[0].spend;
+    assert.equal(first.sessions, 2, 'both sessions spent this month');
+    assert.ok(first.usd > 0, `spent ${first.usd}`);
+    assert.equal('limitUsd' in first, false);
+    assert.ok(first.resetsAt > Date.now() && new Date(first.resetsAt).getDate() === 1, 'resets on the 1st of next month');
+    assert.equal(state.panelPosts.filter((m) => m.type === 'limits').length, 0, 'no plan figures');
+
+    // A limit set: the line follows at once, and a tab opened now starts with it.
+    state.config.apiSpendLimitUsd = 50;
+    state.changeConfig('apiSpendLimitUsd');
+    assert.equal(spendPosts().length, 2);
+    assert.equal(spendPosts()[1].spend.limitUsd, 50);
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${IDS[1]}` });
+    assert.equal(attr(state.panels[1].webview.html, 'spend').limitUsd, 50);
+    // Nothing changed: nothing more is sent.
+    state.changeConfig('apiSpendLimitUsd');
+    assert.equal(spendPosts().length, 2);
+
+    // "Set a monthly limit" opens the Settings editor on the setting.
+    const opened = [];
+    state.commands['workbench.action.openSettings'] = (q) => opened.push(q);
+    await panel.onMessage({ command: 'openSpendLimitSetting' });
+    assert.deepEqual(opened, ['claudeSessions.apiSpendLimitUsd']);
+
+    // The login moved to a plan: the next check's figures bring the plan line back, and the spend goes.
+    await waitFor(() => !alive(spawned[0]), 'the first check process to exit');
+    fs.writeFileSync(planFlag, '');
+    await panel.onMessage({ command: 'checkLimits' });
+    await waitFor(() => state.panelPosts.some((m) => m.type === 'limits'), 'the plan figures');
+    assert.equal(spendPosts().at(-1).spend, null);
+    assert.equal(state.memento.usageBilling.billing, 'plan');
+    await waitFor(() => !alive(spawned[1]), 'the second check process to exit');
+    await require(bundle).deactivate();
+    assert.deepEqual(state.errors, []);
+
+    // A new window that knows nothing yet, with a limit set: the spend line, which only an API-billed user sets it for.
+    const fresh = makeState({ apiSpendLimitUsd: 20 });
+    await activateWithSidebar(fresh);
+    await fresh.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${IDS[0]}` });
+    assert.equal(attr(fresh.panels[0].webview.html, 'spend').limitUsd, 20);
+    assert.equal(spawned.length, 2, 'no check started by itself');
+    await require(bundle).deactivate();
+    assert.deepEqual(fresh.errors, []);
+  } finally {
+    cp.spawn = realSpawn;
+    await stopStandInsAndRemove(root, spawned);
+  }
+});
+
 test('New Session, Chat Here: a tab that starts nothing until its first message, which starts claude with no --resume; the tab then becomes the session it started', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-new-'));
   const projectsDir = path.join(root, 'claude');

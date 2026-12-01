@@ -19,8 +19,11 @@ const fixture = fs
   .split('\n')
   .filter(Boolean)
   .map((l) => JSON.parse(l));
-/** The fixture's get_usage replies: with figures, with none for this login, and an older CLI's refusal. */
-const [REPLY, NO_LIMITS, REFUSED] = fixture.filter((l) => l.type === 'control_response');
+/**
+ * The fixture's get_usage replies: with figures, an API-billed login's (no plan limits, no subscription), an older
+ * CLI's refusal, and a subscription login's with no figures to give.
+ */
+const [REPLY, NO_LIMITS, REFUSED, NO_SCOPE] = fixture.filter((l) => l.type === 'control_response');
 
 function fakeSpawner({ exitOnEnd = true } = {}) {
   const spawns = [];
@@ -143,10 +146,10 @@ test('a check fails with the reason: no CLI, refused, no limits, early exit, and
   c.spawns[0].child.answer(REFUSED);
   assert.deepEqual(await done, { ok: false, error: 'Claude Code could not report usage: Unsupported request: get_usage' });
 
-  // An API-key login has no plan limits.
+  // A subscription login with no figures to give (no profile scope) has no plan limits to show.
   c = makeChecker();
   done = c.checker.check();
-  c.spawns[0].child.answer(NO_LIMITS);
+  c.spawns[0].child.answer(NO_SCOPE);
   assert.deepEqual(await done, { ok: false, error: 'This login has no plan usage limits to show.' });
 
   // The process exits before it answers: the last stderr line says why.
@@ -162,6 +165,20 @@ test('a check fails with the reason: no CLI, refused, no limits, early exit, and
   assert.deepEqual(await done, { ok: false, error: 'Claude Code did not answer within 1s.' });
   assert.equal(c.spawns[0].child.killed, true);
   assert.equal(c.checker.busy, false);
+});
+
+test('an API-billed login is an answer, not a failure: no plan limits apply (SA-160)', async () => {
+  const { checker, spawns, logs } = makeChecker();
+  const done = checker.check();
+  spawns[0].child.answer(NO_LIMITS);
+  assert.deepEqual(await done, { ok: true, billing: 'api' });
+  assert.equal(spawns[0].child.ended, true, 'stdin closed, as after any answer');
+  assert.ok(logs.includes('Usage check: API billing, no plan limits apply'), logs.join('\n'));
+  // A plan's figures say plan.
+  const plan = checker.check();
+  spawns[1].child.answer(REPLY);
+  const r = await plan;
+  assert.equal(r.ok && r.billing, 'plan');
 });
 
 test('a process that does not exit after answering is killed; dispose() kills a running check', async () => {

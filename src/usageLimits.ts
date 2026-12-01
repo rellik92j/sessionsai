@@ -137,6 +137,43 @@ export function limitsFromUsageReply(response: unknown, now = Date.now()): Usage
 }
 
 /**
+ * How the login is billed, as far as the Plan usage line needs to know: `plan`, a Claude subscription with usage
+ * windows, or `api`, billed per token (an API key, a Console login, Bedrock or Vertex), which has no windows at all.
+ */
+export type Billing = 'plan' | 'api';
+
+/**
+ * What a `get_usage` reply says about the billing (doc section 11): `plan` when it has plan limits, `api` when it says
+ * plan limits do not apply (`rate_limits_available: false`) and names no subscription (`subscription_type` null or
+ * absent). Undefined otherwise: a subscription login that has no figures to give (missing profile scope) is not
+ * API-billed, and a reply of any other shape says nothing either way.
+ */
+export function billingFromUsageReply(response: unknown): Billing | undefined {
+  const r = obj(response);
+  if (!r) {
+    return undefined;
+  }
+  if (r.rate_limits_available === true || limitsFromUsageReply(r)) {
+    return 'plan';
+  }
+  const sub = r.subscription_type;
+  return r.rate_limits_available === false && (sub === null || sub === undefined || sub === '') ? 'api' : undefined;
+}
+
+/** The billing as stored (globalState): which, and when it was learned, so the newer of two windows' wins. */
+export interface StoredBilling {
+  billing: Billing;
+  at: number;
+}
+
+/** Stored billing read back; undefined when it is not usable. */
+export function normalizeBilling(v: unknown): StoredBilling | undefined {
+  const o = obj(v);
+  const at = finite(o?.at);
+  return o && at !== undefined && (o.billing === 'plan' || o.billing === 'api') ? { billing: o.billing, at } : undefined;
+}
+
+/**
  * The newest figures: `next`'s windows, and `prev`'s for any window `next` does not mention (an event carries only
  * some), unless `prev` is newer. A window whose reset has passed by `now` is dropped either way.
  */

@@ -3,7 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
-const { limitsFromRateLimitEvent, limitsFromUsageReply, limitsView, mergeLimits, normalizeLimits, usageRequestLine, windowLabel } = require('../out/usageLimits');
+const { billingFromUsageReply, limitsFromRateLimitEvent, limitsFromUsageReply, limitsView, mergeLimits, normalizeBilling, normalizeLimits, usageRequestLine, windowLabel } = require('../out/usageLimits');
 
 const lines = fs
   .readFileSync(path.join(__dirname, 'fixtures', 'claude-stream', 'rate-limits.jsonl'), 'utf8')
@@ -52,6 +52,27 @@ test('a get_usage reply gives the same windows: used % as sent, reset from the I
   assert.equal(limitsFromUsageReply(lines[5].response.response, NOW), undefined, 'rate_limits_available: false');
   assert.equal(limitsFromUsageReply(undefined, NOW), undefined);
   assert.equal(limitsFromUsageReply({ rate_limits: { five_hour: { utilization: 250 } } }, NOW).windows[0].usedPct, 100, 'clamped to 100');
+});
+
+test('a get_usage reply tells an API-billed login from a plan (SA-160)', () => {
+  assert.equal(billingFromUsageReply(lines[4].response.response), 'plan', 'figures');
+  // An API key or a Console login: plan limits do not apply and there is no subscription.
+  assert.equal(billingFromUsageReply(lines[5].response.response), 'api');
+  assert.equal(billingFromUsageReply({ rate_limits_available: false }), 'api', 'subscription_type absent');
+  // A subscription that has no figures to give (missing profile scope) is not API-billed.
+  assert.equal(billingFromUsageReply(lines[7].response.response), undefined);
+  assert.equal(billingFromUsageReply({ rate_limits_available: true, rate_limits: null, subscription_type: 'max' }), 'plan', 'limits apply, none read yet');
+  for (const junk of [undefined, null, 'x', [], {}, { rate_limits_available: 'no' }]) {
+    assert.equal(billingFromUsageReply(junk), undefined, JSON.stringify(junk));
+  }
+});
+
+test('stored billing is read back only when usable', () => {
+  assert.deepEqual(normalizeBilling({ billing: 'api', at: NOW }), { billing: 'api', at: NOW });
+  assert.deepEqual(normalizeBilling({ billing: 'plan', at: NOW, extra: 1 }), { billing: 'plan', at: NOW });
+  for (const junk of [undefined, null, {}, { billing: 'api' }, { billing: 'free', at: NOW }, { billing: 'api', at: 'now' }]) {
+    assert.equal(normalizeBilling(junk), undefined, JSON.stringify(junk));
+  }
 });
 
 test('the request line asks for usage without the scan of local transcripts', () => {
