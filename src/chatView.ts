@@ -15,6 +15,7 @@ import {
   PermissionMode,
   PermissionPiece,
   PermissionRule,
+  PlanApproveMode,
   pickerMode,
   SessionGrant,
 } from './claudeChat';
@@ -210,6 +211,36 @@ function denyNoteBox(rid: string, plan: boolean): string {
   );
 }
 
+/** Each approve choice on a plan card (SA-186): its button's label and tooltip. */
+export const PLAN_APPROVE_LABELS: Record<PlanApproveMode, { label: string; title: string }> = {
+  auto: {
+    label: 'Approve and use Auto',
+    title: "Approve the plan: Claude starts on it in Auto, where Claude Code's own classifier decides what runs and nothing is asked",
+  },
+  acceptEdits: {
+    label: 'Approve and accept edits',
+    title: 'Approve the plan: Claude starts on it in Accept edits, where file edits in the session folder run without asking',
+  },
+  ask: {
+    label: 'Approve and ask me',
+    title: 'Approve the plan: Claude starts on it in Ask me, where edits and commands that need approval ask you here first',
+  },
+};
+
+/**
+ * A plan card's approve buttons: one per mode it offers (planModes), the first the main one. The mode lasts as long as
+ * the chat's process, as an Allow for this session grant does; the next process starts in the mode the picker was set to.
+ */
+function planApproveButtons(p: PermissionPiece, rid: string): string {
+  const note = ' The permission picker shows it while this chat process runs; a new one starts in the mode you picked.';
+  return (p.planModes ?? ['ask'])
+    .map(
+      (m, i) =>
+        `<button class="btn${i === 0 ? ' primary' : ''}" data-perm="allow" data-plan-mode="${m}" data-request="${rid}" title="${escapeHtml(PLAN_APPROVE_LABELS[m].title + '.' + note)}"><i class="codicon codicon-check"></i><span>${PLAN_APPROVE_LABELS[m].label}</span></button>`,
+    )
+    .join('');
+}
+
 /** What the tab knows of a card's diff editors (SA-123): an Edit, then allow diff is open, why the change won't apply. */
 export interface CardDiffState {
   editing?: boolean;
@@ -276,15 +307,20 @@ function renderPermission(p: PermissionPiece, active: boolean, diff?: CardDiffSt
     const subs =
       (grants ? `<div class="perm-sub perm-grants">For this session: ${escapeHtml(grants)}.</div>` : '') +
       (saves ? `<div class="perm-sub perm-save">Always allow saves <code>${escapeHtml(saves)}</code> to ${LOCAL_SETTINGS_FILE}.</div>` : '');
+    const allow = plan
+      ? planApproveButtons(p, rid)
+      : `<button class="btn primary" data-perm="allow" data-request="${rid}" title="Let it run this once"><i class="codicon codicon-check"></i><span>Allow</span></button>`;
     foot = active
-      ? `${diffActions(p, rid, diff)}<div class="perm-actions"><button class="btn primary" data-perm="allow" data-request="${rid}" title="${plan ? 'Approve the plan: Claude starts on it' : 'Let it run this once'}"><i class="codicon codicon-check"></i><span>${plan ? 'Approve plan' : 'Allow'}</span></button>${session}${always}<button class="btn" data-perm="deny" data-request="${rid}" title="${plan ? 'Keep planning: Claude waits for your feedback' : 'Decline it: Claude carries on without it'}"><i class="codicon codicon-close"></i><span>${plan ? 'Keep planning' : 'Deny'}</span></button>${denyNoteButton(rid, plan)}</div>${denyNoteBox(rid, plan)}${subs}`
+      ? `${diffActions(p, rid, diff)}<div class="perm-actions">${allow}${session}${always}<button class="btn" data-perm="deny" data-request="${rid}" title="${plan ? 'Keep planning: Claude waits for your feedback' : 'Decline it: Claude carries on without it'}"><i class="codicon codicon-close"></i><span>${plan ? 'Keep planning' : 'Deny'}</span></button>${denyNoteButton(rid, plan)}</div>${denyNoteBox(rid, plan)}${subs}`
       : '<div class="perm-outcome waiting"><i class="codicon codicon-history"></i><span>Waiting: answer the request above first.</span></div>';
   } else if (p.state === 'cancelled') {
     // Withdrawn by Claude Code: the Remote Control side answered it first. What it answered shows in the transcript.
     foot = `<div class="perm-outcome cancelled"><i class="codicon codicon-remote"></i><span>${escapeHtml(p.why ?? 'Answered elsewhere.')}</span></div>`;
   } else if (p.state === 'allowed') {
     const what = plan
-      ? 'Plan approved'
+      ? p.approvedMode
+        ? `Plan approved: Claude goes on in ${MODE_LABELS[p.approvedMode].label}`
+        : 'Plan approved'
       : p.forSession && grants
         ? `Allowed for this session: ${grants}`
         : p.saved && saves

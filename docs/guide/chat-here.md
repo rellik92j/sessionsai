@@ -84,7 +84,15 @@ The file is meant for you alone and is normally kept out of git. If your project
 
 ### Plans and questions
 
-In Plan mode the plan itself comes as a card, with **Approve plan** and **Keep planning**, and **Keep planning with note…** to tell Claude what to change in the plan.
+In Plan mode the plan itself comes as a card. As in Claude Code's terminal, you pick how Claude goes on once you approve it:
+
+- **Approve and use Auto**: Claude starts on the plan in Auto, where Claude Code's own classifier decides what runs. Offered unless Claude Code has refused Auto in this chat (your version or account may not have it).
+- **Approve and accept edits**: file edits in the session folder run without asking; anything else asks you.
+- **Approve and ask me**: everything that needs approval asks you first.
+
+The highlighted button is the mode the chat was in before you picked Plan, or Ask me. The mode picker switches to the mode you approved into, and the card says which one it was. The switch happens in the running chat, without restarting it, and lasts as long as the chat runs: after **End chat**, the next chat starts in Plan again. If Claude Code doesn't take the mode, the picker shows the one it runs in and the chat says so.
+
+**Keep planning** sends Claude back to planning, and **Keep planning with note…** tells it what to change in the plan.
 
 When Claude asks you questions before it goes on (its AskUserQuestion tool, common when planning), they come as a card too, in every mode but Decline prompts: each question with its choices, check boxes where more than one may be picked, and **Other** with a box for your own answer. **Send answers** sends them once every question has one, and Claude carries on with them; **Skip** answers nothing and Claude carries on without.
 

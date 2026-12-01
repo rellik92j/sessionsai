@@ -589,6 +589,8 @@
           allow: perm === 'allow' || perm === 'session' || perm === 'project',
           session: perm === 'session',
           project: perm === 'project',
+          // A plan card's approve buttons name the mode Claude goes on in (SA-186).
+          planMode: b.dataset.planMode,
         });
       });
       // View diff / Edit, then allow / Allow with my edits on an Edit or Write card (SA-123): the extension opens the diff

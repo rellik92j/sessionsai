@@ -23,6 +23,9 @@ const {
   ONE_SHOT_ARGS,
   ONE_SHOT_DENY_MESSAGE,
   PLAN_DENY_MESSAGE,
+  isPlanApproveMode,
+  planApproveModes,
+  planModeGrants,
   pickerMode,
   argPermissionMode,
   DEFAULT_PERMISSION_MODE,
@@ -836,7 +839,7 @@ test('"Ask me": each request shows a card, answered in order; Allow and Deny rep
   assert.deepEqual(live.pieces, []);
 });
 
-test('plan mode: ExitPlanMode shows the plan with Approve plan and Keep planning', () => {
+test('plan mode: ExitPlanMode shows the plan with the approve choices and Keep planning', () => {
   const events = readStream('plan.jsonl');
   for (const approve of [true, false]) {
     const live = new LiveChat();
@@ -847,15 +850,186 @@ test('plan mode: ExitPlanMode shows the plan with Approve plan and Keep planning
     const html = renderLive(live.pieces, true);
     assert.match(html, /Claude has a plan/);
     assert.match(html, /<strong>greeting<\/strong>/, 'the plan is rendered as markdown');
-    assert.match(html, /Approve plan/);
+    assert.match(html, /Approve and ask me/);
     assert.match(html, /Keep planning/);
     const reply = JSON.parse(live.answer('req-plan', approve));
     assert.deepEqual(
       reply.response.response,
       approve ? { behavior: 'allow', updatedInput: { plan: '## Plan\n\n1. Add a **greeting** module.\n2. Test it.' } } : { behavior: 'deny', message: PLAN_DENY_MESSAGE },
     );
-    assert.match(renderLive(live.pieces, true), approve ? /Plan approved/ : /Plan not approved/);
+    assert.match(renderLive(live.pieces, true), approve ? /Plan approved: Claude goes on in Ask me/ : /Plan not approved/);
   }
+});
+
+// ---------- Approving a plan into a mode (SA-186) ----------
+
+test('the approve choices a plan card offers: the mode before Plan first, Auto only when offered', () => {
+  assert.deepEqual(planApproveModes(undefined, true), ['ask', 'auto', 'acceptEdits']);
+  assert.deepEqual(planApproveModes('ask', true), ['ask', 'auto', 'acceptEdits']);
+  assert.deepEqual(planApproveModes('auto', true), ['auto', 'acceptEdits', 'ask']);
+  assert.deepEqual(planApproveModes('acceptEdits', true), ['acceptEdits', 'auto', 'ask']);
+  // Decline prompts and Plan itself are no approve choice: Ask me comes first.
+  assert.deepEqual(planApproveModes('deny', true), ['ask', 'auto', 'acceptEdits']);
+  assert.deepEqual(planApproveModes('plan', true), ['ask', 'auto', 'acceptEdits']);
+  // Auto refused: never offered, and a chat that was in Auto falls back to Ask me.
+  assert.deepEqual(planApproveModes('auto', false), ['ask', 'acceptEdits']);
+  assert.deepEqual(planApproveModes('acceptEdits', false), ['acceptEdits', 'ask']);
+  assert.deepEqual(planModeGrants('ask'), []);
+  assert.deepEqual(planModeGrants('auto'), [{ type: 'setMode', mode: 'auto', destination: 'session' }]);
+  assert.ok(isPlanApproveMode('acceptEdits') && !isPlanApproveMode('plan') && !isPlanApproveMode('deny') && !isPlanApproveMode(undefined));
+});
+
+test('a plan approved into Auto, Accept edits or Ask me: the reply line and the mode it switches to', () => {
+  const events = readStream('plan-approve-mode.jsonl');
+  const input = { plan: '## Plan\n\n1. Write hello.txt.', planFilePath: '/home/user/.claude/plans/a-test-plan.md' };
+  const cases = [
+    ['auto', [{ type: 'setMode', mode: 'auto', destination: 'session' }], 'auto', 'Auto'],
+    ['acceptEdits', [{ type: 'setMode', mode: 'acceptEdits', destination: 'session' }], 'acceptEdits', 'Accept edits'],
+    ['ask', undefined, 'default', 'Ask me'],
+  ];
+  for (const [mode, grants, cliMode, name] of cases) {
+    const live = new LiveChat();
+    live.planModes = () => planApproveModes('acceptEdits', true);
+    for (const ev of events.slice(0, 5)) {
+      assert.equal(live.apply(ev).reply, undefined);
+    }
+    const card = live.pendingPermissions()[0];
+    assert.deepEqual(card.planModes, ['acceptEdits', 'auto', 'ask']);
+    const html = renderLive(live.pieces, true);
+    // The main button is the mode before Plan; every choice names its mode for the page.
+    assert.match(html, /class="btn primary" data-perm="allow" data-plan-mode="acceptEdits"[^>]*>.*?Approve and accept edits/);
+    assert.match(html, /data-plan-mode="auto"[^>]*>.*?Approve and use Auto/);
+    assert.match(html, /data-plan-mode="ask"[^>]*>.*?Approve and ask me/);
+    assert.equal((html.match(/btn primary/g) ?? []).length, 1);
+    const answered = live.answerLine('req-plan-mode', true, 'once', mode);
+    assert.equal(answered.cliMode, cliMode, mode);
+    const response = JSON.parse(answered.line).response.response;
+    assert.deepEqual(response, grants ? { behavior: 'allow', updatedInput: input, updatedPermissions: grants } : { behavior: 'allow', updatedInput: input });
+    assert.equal(card.approvedMode, mode);
+    assert.match(renderLive(live.pieces, false), new RegExp(`perm-outcome allowed[^]*Plan approved: Claude goes on in ${name}`));
+  }
+  // The status event Claude Code sends as it switches is a mode report; the others are skipped.
+  const live = new LiveChat();
+  const results = events.map((ev) => live.apply(ev));
+  assert.deepEqual(results[1], { changed: false });
+  assert.deepEqual(results[5], { changed: false, mode: 'auto' });
+  assert.deepEqual(results[7], { changed: false });
+  assert.deepEqual(live.apply({ type: 'system', subtype: 'status', permissionMode: 7 }), { changed: false });
+});
+
+test('a plan card does not take a mode it does not offer, and offers no Auto when auto is refused', () => {
+  const live = new LiveChat();
+  live.planModes = () => planApproveModes(undefined, false);
+  for (const ev of readStream('plan-approve-mode.jsonl').slice(0, 5)) {
+    live.apply(ev);
+  }
+  const html = renderLive(live.pieces, true);
+  assert.doesNotMatch(html, /data-plan-mode="auto"/);
+  assert.doesNotMatch(html, /Approve and use Auto/);
+  assert.match(html, /class="btn primary" data-perm="allow" data-plan-mode="ask"/);
+  assert.equal(live.answerLine('req-plan-mode', true, 'once', 'auto'), undefined, 'Auto is not on the card');
+  assert.equal(live.pendingPermissions().length, 1, 'still waiting');
+  assert.equal(live.answerLine('req-plan-mode', true, 'once', 'acceptEdits').cliMode, 'acceptEdits');
+});
+
+test('a chat approves a plan into the mode picked: the picker shows it, and the process is not restarted', async () => {
+  const modeArg = (spawn) => spawn.args[spawn.args.indexOf('--permission-mode') + 1];
+  for (const [mode, cliMode] of [
+    ['auto', 'auto'],
+    ['acceptEdits', 'acceptEdits'],
+    ['ask', 'default'],
+  ]) {
+    const h = makeChat({ mode: 'plan' });
+    h.chat.send('Plan a hello file, then make it.');
+    await tick();
+    const child = h.spawns[0].child;
+    const events = readStream('plan-approve-mode.jsonl');
+    child.say(...events.slice(0, 5));
+    assert.equal(h.chat.status.mode, 'plan');
+    // Started in Plan: nothing came before it, so Ask me is the main button.
+    assert.deepEqual(h.chat.live.pendingPermissions()[0].planModes, ['ask', 'auto', 'acceptEdits']);
+    assert.equal(h.chat.answer('req-plan-mode', true, 'once', mode), true);
+    assert.equal(h.chat.status.mode, mode, 'the picker shows the mode at once');
+    const reply = child.controls().find((m) => m.type === 'control_response');
+    assert.deepEqual(reply.response.response.updatedPermissions, mode === 'ask' ? undefined : [{ type: 'setMode', mode: cliMode, destination: 'session' }]);
+    // Claude Code agrees: the status event, then the next turn's init.
+    child.say({ type: 'system', subtype: 'status', status: null, permissionMode: cliMode, session_id: 'sess-0004' });
+    child.say(result());
+    await tick();
+    h.chat.send('Go on.');
+    await tick();
+    child.say({ type: 'system', subtype: 'init', session_id: 'sess-0004', permissionMode: cliMode });
+    assert.equal(h.chat.status.mode, mode);
+    assert.equal(child.ended, false, 'no restart: the process switched itself');
+    assert.equal(h.spawns.length, 1);
+    assert.ok(!h.chat.live.pieces.some((p) => p.kind === 'notice'), mode);
+    // The mode is the process's: the next one plans again.
+    child.say(result());
+    await tick();
+    child.emit('exit', 0, null);
+    assert.equal(h.chat.status.mode, 'plan');
+    h.chat.send('Next.');
+    await tick();
+    assert.equal(modeArg(h.spawns[1]), 'plan');
+  }
+});
+
+test('the main approve button is the mode the chat was in before Plan was picked', async () => {
+  const h = makeChat({ mode: 'ask' });
+  h.chat.setMode('acceptEdits');
+  h.chat.setMode('plan');
+  h.chat.send('Plan it.');
+  await tick();
+  h.spawns[0].child.say(...readStream('plan-approve-mode.jsonl').slice(0, 5));
+  assert.deepEqual(h.chat.live.pendingPermissions()[0].planModes, ['acceptEdits', 'auto', 'ask']);
+  assert.match(renderLive(h.chat.live.pieces, true), /class="btn primary" data-perm="allow" data-plan-mode="acceptEdits"/);
+
+  const a = makeChat({ mode: 'auto' });
+  a.chat.setMode('plan');
+  a.chat.send('Plan it.');
+  await tick();
+  a.spawns[0].child.say(...readStream('plan-approve-mode.jsonl').slice(0, 5));
+  assert.deepEqual(a.chat.live.pendingPermissions()[0].planModes, ['auto', 'acceptEdits', 'ask']);
+
+  // Picked before the chat started: the tab passes it on.
+  const t = makeChat({ mode: 'plan', beforePlan: 'auto' });
+  t.chat.send('Plan it.');
+  await tick();
+  t.spawns[0].child.say(...readStream('plan-approve-mode.jsonl').slice(0, 5));
+  assert.deepEqual(t.chat.live.pendingPermissions()[0].planModes, ['auto', 'acceptEdits', 'ask']);
+});
+
+test('Auto is not offered once Claude Code refused it, at the start or after a plan approved into it', async () => {
+  // Started in Auto, init reports default: the next plan card has no Auto, and Ask me leads.
+  const a = makeChat({ mode: 'auto' });
+  a.chat.send('hi');
+  await tick();
+  const aChild = a.spawns[0].child;
+  aChild.say({ type: 'system', subtype: 'init', session_id: 's', permissionMode: 'default' });
+  aChild.say(result());
+  await tick();
+  a.chat.setMode('plan');
+  await tick();
+  a.chat.send('Plan it.');
+  await tick();
+  a.spawns.at(-1).child.say(...readStream('plan-approve-mode.jsonl').slice(0, 5));
+  assert.deepEqual(a.chat.live.pendingPermissions()[0].planModes, ['ask', 'acceptEdits']);
+
+  // A plan approved into Auto, and Claude Code reports default: the picker follows, the chat says so, no Auto next time.
+  const b = makeChat({ mode: 'plan' });
+  b.chat.send('Plan it.');
+  await tick();
+  const bChild = b.spawns[0].child;
+  bChild.say(...readStream('plan-approve-mode.jsonl').slice(0, 5));
+  b.chat.answer('req-plan-mode', true, 'once', 'auto');
+  assert.equal(b.chat.status.mode, 'auto');
+  bChild.say({ type: 'system', subtype: 'status', status: null, permissionMode: 'default', session_id: 'sess-0004' });
+  assert.equal(b.chat.status.mode, 'ask');
+  const notice = b.chat.live.pieces.find((p) => p.kind === 'notice');
+  assert.match(notice.text, /went on in the "Ask me" mode, not "Auto"/);
+  assert.ok(b.logs.some((l) => /approved into auto, but Claude Code reports default/.test(l)));
+  bChild.say({ type: 'control_request', request_id: 'req-plan-2', request: { subtype: 'can_use_tool', tool_name: 'ExitPlanMode', input: { plan: 'Again.' }, tool_use_id: 'toolu_Y2' } });
+  assert.deepEqual(b.chat.live.pendingPermissions()[0].planModes, ['ask', 'acceptEdits']);
 });
 
 // ---------- Deny with note (SA-118) ----------
