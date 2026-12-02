@@ -4,6 +4,28 @@ All notable changes to SessionsAI (published as Claude Sessions before 0.4.0) ar
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 Numbers in parentheses are the pull requests that made each change. Each version heading links to its GitHub release, which has the release notes and the `.vsix` for installing that version with **Install from VSIX…**.
 
+## [0.5.102](https://github.com/rellik92j/sessionsai/releases/tag/v0.5.102) - 2026-12-01 (preview)
+
+### Added
+- **Open one edit in VS Code's diff editor.** An Edit, MultiEdit or Write row in a transcript has **Open diff** at the right of its Change label. It opens that edit in VS Code's diff editor beside the transcript, titled with the file and which of the session's edits of it this is, such as "app.ts, edit 1 of 2". When Claude Code logged the file as it was before the edit, the diff shows the whole file before and after; otherwise it shows the replaced text against the replacement, and the title ends with "changed text only". It needs neither git nor the file on disk. (#238)
+- **Settings and the new-chat permission mode from the sidebar.** The Sessions view's … menu now ends with **Settings**, which opens SessionsAI's settings, and **Permission Mode for New Chats…**, which lists **Claude Code's settings** (with the mode they give right now) and each permission mode, the current one marked. A pick sets `claudeSessions.chatPermissionMode` in your user settings and applies to chats started after it. Both are in the command palette too. (#231)
+
+### Changed
+- **Compact mode, model and effort pickers.** In Chat here, the permission mode, model and effort pickers are now chips as wide as what they show, such as "Auto", "Opus 5.5" and "Medium", so the chat bar no longer wraps at ordinary widths. Click a chip, or press Enter, Space or Down Arrow on it, to open its list. "(Claude Code default)", "(last used)" and a model's full name show in the list and in the chip's tooltip. Model names are shortened readably, Amazon Bedrock and gateway model ids included, and the effort level Claude Code calls `xhigh` now reads **Extra high**. (#240)
+- **Show this session's edits opens a side-by-side diff.** In Session details, this action on a changed file now opens VS Code's diff editor beside the transcript: the file just before the session first changed it against the file as the session's last change left it, with the file's syntax highlighting and no git needed. It is now offered for a file the session wrote whole, too. When the log does not record the file before the edits, it opens the list of edits as before, with a line at the top saying why. The tooltips of this action and **Compare with before the session** now say how the two differ. (#239)
+- **The / menu picks up skills added since a folder's last chat.** A skill added to a folder that already had a chat showed in the / menu only after a message was sent. Opening the menu now also checks the folder's list with Claude Code in the background, once per window, and the menu updates in place. (#236)
+
+### Fixed
+- **Chat here follows your Claude Code settings' permission mode after an update.** After updating SessionsAI with **Restart Extensions** rather than reloading the window, VS Code kept the old default of `claudeSessions.chatPermissionMode`, so new chats started in Ask me even when your Claude Code settings named another mode. Only a value you set yourself now overrides Claude Code's settings. When Claude Code starts a chat in another mode than its settings give, such as Auto it refused, the chat says so. (#232)
+- **The mode picker's tooltip names no settings file for a mode Claude Code chose itself.** When Claude Code reports a different mode from the one your settings files give, the tooltip says so instead of naming the file. (#233)
+- **A plan card in a chat started in Plan by the setting leads with Approve and ask me.** Its main button could be the mode an earlier Plan pick in the same tab had been made over, such as **Approve and use Auto**. (#226)
+- **The monthly spend starts again at 00:00 UTC on the 1st.** On the Plan usage line, the monthly spend and the **Extra usage** row reset at local midnight. They now reset when Anthropic's billing month does, and show that moment in your local time, such as "resets Dec 31, 5:00 PM" in UTC-7. This month's total counts each request in its UTC month. (#230)
+- **The Extra usage row says reached only with a monthly limit**, as Claude Code's `/usage` does, and then reads "$X of $Y". An organisation's spend cap that has been reached now shows as reached too. (#235)
+- **A picked effort level is no longer lost on an older Claude Code.** When Claude Code refused to change the effort level during a turn, a permission mode change in that turn could cancel the restart at the new level. The restart now always happens after the turn, and also when Claude Code does not answer the change within 10 seconds. (#229)
+- **The Still running in this chat notice fits a narrow editor.** In a split editor each row stays on one line: the current step is hidden (hover the name to see it), and **Open run** shows as its icon. (#237)
+- **Picking a file in the @ menu at the end of a line keeps the cursor on that line.** It used to land at the start of the next line. (#223)
+- **Long file edits open faster in a transcript**, and a new empty file reads "(empty file)" under its Change label. (#224)
+
 ## [0.5.101](https://github.com/rellik92j/sessionsai/releases/tag/v0.5.101) - 2026-12-01 (preview)
 
 ### Added
