@@ -639,6 +639,9 @@ const cacheView = async (ctx) =>
 
 const KEPT_WARM_PAST_LOG_PROMPT = 'E2E transcript kept warm past the log expiry';
 const EXPIRED = /The prompt cache has expired/;
+/** The line under the box for a terminal target: Send resumes this session there, or starts a new one with a handoff. */
+const RESUMES = /Resumes this session in /;
+const HANDOFF = /with a handoff/;
 
 /**
  * A session whose last request was ten minutes ago and wrote a 5-minute cache of 150k tokens: by the log alone the
@@ -1766,16 +1769,32 @@ export default {
         // The log's 5-minute cache lapsed 5 minutes ago, on a 150k context: the line under the box says so.
         await waitFor('the line under the box to say the cache has expired', async () => EXPIRED.test(await composerLine(ctx)));
         assert((await cacheView(ctx)).value === 'Expired', `the tile: ${(await cacheView(ctx)).value}`);
+        // Chat here always continues this session, so Send's default only shows on a target that resumes it in a
+        // terminal: there, the expired cache on a context this large makes the default a handoff.
+        const frame = await page(ctx);
+        if (await frame.$eval('#composer-menu', (m) => m.hidden)) await frame.click('#composer-more');
+        await frame.click('#composer-menu [data-target="claude"]');
+        await waitFor('the line to offer a handoff for the expired cache', async () => {
+          const line = await composerLine(ctx);
+          return HANDOFF.test(line) && EXPIRED.test(line);
+        });
         // Keep-warm's refresh lands, as the extension posts it: the log never sees it, so only keep-warm's expiry moves.
-        // The line drops the expired reason, and the tile counts down from the refresh, without a reload.
+        // The default goes back to resuming this session, the line drops the expired reason, and the tile counts down
+        // from the refresh, all without a reload.
         await postKeepWarm(ctx, { active: true, state: 'warm', expiresAt: 40 * 60_000, spent: '$0.0274 of $1.00 this run', pings: 1 });
-        await waitFor('the line to stop saying the cache has expired', async () => !EXPIRED.test(await composerLine(ctx)));
+        await waitFor('the line to resume this session', async () => RESUMES.test(await composerLine(ctx)));
+        let line = await composerLine(ctx);
+        assert(!HANDOFF.test(line) && !EXPIRED.test(line), `the default while kept warm: ${line}`);
         let v = await cacheView(ctx);
         assert(v.value === 'Kept warm until you stop' && /^\d+m left · \$0\.0274 of \$1\.00 this run/.test(v.sub), `the tile while kept warm: ${JSON.stringify(v)}`);
-        assert(!/with a handoff/.test(await composerLine(ctx)), `the default is not a handoff: ${await composerLine(ctx)}`);
-        // Keep-warm stops, and its last refresh has lapsed too: the line says the cache has expired again.
+        // Keep-warm stops, and its last refresh has lapsed too: the default is a handoff again, for the expired cache.
         await postKeepWarm(ctx, { active: false, expiresAt: -60_000, spent: '$0.0274 of $1.00 this run', pings: 1, note: { text: 'Stopped keeping the cache warm.', tone: 'info' } });
-        await waitFor('the line to say the cache has expired again', async () => EXPIRED.test(await composerLine(ctx)));
+        await waitFor('the line to offer a handoff again', async () => {
+          const l = await composerLine(ctx);
+          return HANDOFF.test(l) && EXPIRED.test(l);
+        });
+        line = await composerLine(ctx);
+        assert(!RESUMES.test(line), `the default after keep-warm stopped: ${line}`);
         v = await cacheView(ctx);
         assert(v.value === 'Expired' && !v.stop, `the tile after keep-warm stopped: ${JSON.stringify(v)}`);
         assertNoPing(ctx);
