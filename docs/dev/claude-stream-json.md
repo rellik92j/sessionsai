@@ -1345,7 +1345,13 @@ without the request answers it.
    `apply_flag_settings`: at once between turns, or once the running turn's `result` is in (before the next queued
    message is written), never halfway through a turn. **Default** sends `"effortLevel":null` and passes no `--effort`.
 3. **A refusal** (an older CLI that does not know the request) restarts the process between turns instead, with
-   `--resume` and the new `--effort`, as a permission-mode change does.
+   `--resume` and the new `--effort`, as a permission-mode change does. A refusal that comes during a turn restarts it
+   once that turn's `result` is in. That restart has its own flag, so a permission mode Claude Code switches to in the
+   same turn (a plan approved, say) cannot cancel it, as it can cancel a restart for a mode the user picked (SA-177).
+   **No reply** within 10 s (`EFFORT_REPLY_WAIT_MS`) counts as a refusal too. How a CLI older than the request answers
+   it was not tried: it may answer with an error, as the chat expects for `get_usage` (section 11), or stay silent, and
+   the wait covers the second case. It is long enough for a process that is still starting up. A reply that comes after
+   it is only logged, and the restart goes ahead.
 4. **The pick belongs to the tab,** as the model's does: a preview tab that switches to another session drops it, and a
    pinned tab keeps it. Keep-warm's ping passes no `--effort`.
 

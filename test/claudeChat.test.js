@@ -2991,6 +2991,115 @@ test('a CLI that refuses the effort request is restarted between turns, and the 
   assert.ok(!spawns[1].child.ended);
 });
 
+/** A chat whose effort request, picked during the first turn, went out after it and is waiting while 'second' runs. */
+async function effortSentBeforeTurn(overrides = {}) {
+  const h = makeChat(overrides);
+  h.chat.send('first');
+  await tick();
+  h.chat.setEffort('xhigh');
+  h.chat.send('second');
+  h.spawns[0].child.say(result());
+  await tick();
+  const [req] = effortRequests(h.spawns[0].child);
+  assert.ok(req, 'the effort request went once the first turn ended');
+  assert.equal(h.chat.status.busy, true, "and 'second' is running");
+  return { ...h, req, child: h.spawns[0].child };
+}
+
+test('an effort refusal during a turn still restarts after it when Claude Code changes its own mode in that turn', async () => {
+  const { chat, spawns, req, child } = await effortSentBeforeTurn();
+  child.say(effortReply(false, req.request_id));
+  await tick();
+  assert.equal(child.ended, false, 'never halfway through a turn');
+  assert.equal(chat.status.sendNow, undefined, 'a restart is due, so no Send now');
+  // Claude Code goes into Plan by itself and back out of it into the mode the picker shows, all in this turn.
+  child.say({ type: 'system', subtype: 'status', status: null, permissionMode: 'plan', session_id: 'sess-0001' });
+  child.say({ type: 'system', subtype: 'status', status: null, permissionMode: 'default', session_id: 'sess-0001' });
+  chat.send('third');
+  child.say(result());
+  await tick();
+  assert.ok(child.ended, 'the process that kept the old effort is closed');
+  await tick();
+  await tick();
+  assert.equal(spawns.length, 2);
+  assert.equal(argEffort(spawns[1].args), 'xhigh', 'the next process starts at the picked effort');
+  assert.deepEqual(spawns[1].child.users(), ['third']);
+});
+
+test('an effort refusal during a turn still restarts after it when the user picks back the mode the process runs in', async () => {
+  const { chat, spawns, req, child } = await effortSentBeforeTurn();
+  child.say(effortReply(false, req.request_id));
+  // A pick that needs a restart, then one that does not: the effort's restart stays due.
+  chat.setMode('acceptEdits');
+  chat.setMode('ask');
+  child.say(result());
+  await tick();
+  assert.ok(child.ended);
+  chat.send('third');
+  await tick();
+  await tick();
+  assert.equal(argEffort(spawns[1].args), 'xhigh');
+});
+
+test('an effort request with no reply is taken as refused: the process restarts between turns with --effort', async () => {
+  // Between turns: the process closes once the wait is over.
+  const idle = makeChat({ effortReplyWaitMs: 20 });
+  idle.chat.send('hi');
+  await tick();
+  idle.spawns[0].child.say(result());
+  await tick();
+  idle.chat.setEffort('low');
+  assert.equal(effortRequests(idle.spawns[0].child).length, 1);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.ok(idle.spawns[0].child.ended, 'no reply: the process is closed');
+  assert.ok(idle.logs.some((l) => /no reply to the effort/i.test(l)));
+  idle.chat.send('again');
+  await tick();
+  await tick();
+  assert.equal(argEffort(idle.spawns[1].args), 'low');
+  assert.deepEqual(effortRequests(idle.spawns[1].child), []);
+
+  // During a turn: the restart waits for the turn's result. A late reply after that changes nothing.
+  const { chat, spawns, req, child, logs } = await effortSentBeforeTurn({ effortReplyWaitMs: 20 });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(child.ended, false, 'never halfway through a turn');
+  child.say(effortReply(true, req.request_id));
+  assert.ok(logs.some((l) => /after the chat gave up/.test(l)));
+  child.say(result());
+  await tick();
+  assert.ok(child.ended, 'closed once the turn is over');
+  chat.send('third');
+  await tick();
+  await tick();
+  assert.equal(argEffort(spawns[1].args), 'xhigh');
+
+  // A reply in time settles it: no restart once the wait is over.
+  const ok = makeChat({ effortReplyWaitMs: 20 });
+  ok.chat.send('hi');
+  await tick();
+  ok.spawns[0].child.say(result());
+  await tick();
+  ok.chat.setEffort('high');
+  ok.spawns[0].child.say(effortReply(true, effortRequests(ok.spawns[0].child)[0].request_id));
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(ok.spawns[0].child.ended, false);
+
+  // A process that is restarted anyway drops the wait: the new one starts at the level.
+  const gone = makeChat({ effortReplyWaitMs: 20 });
+  gone.chat.send('hi');
+  await tick();
+  gone.spawns[0].child.say(result());
+  await tick();
+  gone.chat.setEffort('max');
+  gone.chat.setMode('acceptEdits');
+  gone.chat.send('again');
+  await tick();
+  await tick();
+  assert.equal(gone.spawns.length, 2);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(gone.spawns[1].child.ended, false, "the old process's wait does not close the new one");
+});
+
 test('an effort picked with no process up, or while one closes, goes on the next start as --effort', async () => {
   const { chat, spawns } = makeChat();
   chat.setEffort('low');
