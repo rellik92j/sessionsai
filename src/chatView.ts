@@ -575,6 +575,12 @@ export function settingsSourceText(source: SettingsSource | undefined, envVar = 
 }
 
 /**
+ * Where the mode a chat following Claude Code's settings runs in came from, for the picker's tooltip, once Claude Code
+ * reports another mode than the one its settings files give (SA-209): no file says it, so none is named.
+ */
+export const REPORTED_MODE_SOURCE = 'Claude Code reports this mode, not the one its settings files give';
+
+/**
  * The chat bar's state, as the page gets it. `waiting`: messages held until an ended chat has exited.
  * `remoteStarting`: Remote Control was asked for before a chat process was up (an ended one still finishing, or the
  * checks before a start), so it shows as turning on until that process has it. `model`: what the model picker shows,
@@ -582,6 +588,7 @@ export function settingsSourceText(source: SettingsSource | undefined, envVar = 
  * (Claude Code only): the level the effort picker shows, none for Default, and the level the session last used.
  * `defaults` (Claude Code only, SA-86): what its own settings give, which the pickers show labelled as Claude Code's
  * default: the mode when no mode was picked, and the model and effort a process with no flag for them runs on.
+ * `defaults.modeReported`: the mode is one Claude Code reported, not the one its settings files give.
  */
 export function chatStateMessage(
   status: ChatStatus | undefined,
@@ -590,7 +597,7 @@ export function chatStateMessage(
   remoteStarting = false,
   model?: string,
   effort?: { picked?: string; used?: string },
-  defaults?: { mode: boolean; modeSource?: SettingsSource; model?: FromSettings; effort?: FromSettings },
+  defaults?: { mode: boolean; modeSource?: SettingsSource; modeReported?: boolean; model?: FromSettings; effort?: FromSettings },
 ) {
   const t = status?.lastTurn;
   const last = t
@@ -611,7 +618,7 @@ export function chatStateMessage(
     mode: status?.mode ?? mode,
     // Claude Code only: the mode is what its own settings give, not a pick (no --permission-mode), and where it says so.
     modeDefault: !!defaults?.mode,
-    modeSource: defaults?.mode ? settingsSourceText(defaults.modeSource) : undefined,
+    modeSource: defaults?.mode ? (defaults.modeReported ? REPORTED_MODE_SOURCE : settingsSourceText(defaults.modeSource)) : undefined,
     // Claude Code only: the model and effort its settings give, shown on the pickers' Default entries.
     defaultModel: defaults?.model?.value,
     defaultModelSource: defaults?.model ? settingsSourceText(defaults.model.source, 'ANTHROPIC_MODEL') : undefined,

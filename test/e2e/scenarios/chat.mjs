@@ -3387,6 +3387,9 @@ const SCENARIOS = [
         const frame = await openTranscript(ctx);
         await chatHere(frame);
         assert((await modeOptionText(ctx)) === 'Auto (Claude Code default)', `the picker reads ${await modeOptionText(ctx)} before the first message`);
+        const modeTitle = async () => (await transcript(ctx)).$eval('#chat-mode', (el) => el.title || '');
+        const before = await modeTitle();
+        assert(/from your ~\/\.claude\/settings\.json/.test(before), `the mode picker does not name the user's settings: ${before}`);
         await send(frame, 'Say hello.');
         const start = await waitEvent(ctx.s, ctx.id, 'start', undefined, 10_000);
         assert(!start.args.includes('--permission-mode'), `started with --permission-mode: ${start.args.join(' ')}`);
@@ -3394,6 +3397,11 @@ const SCENARIOS = [
         // The picker follows Claude Code to the mode it runs in, and the chat says why.
         await waitFor('the picker to fall back to Ask me', async () => (await pickerMode(ctx)) === 'ask', 10_000);
         await waitFor('the chat to say the settings\' Auto was not taken', async () => /started in the "Ask me" mode, not the "Auto" mode its settings files give/.test(await liveText(ctx)), 5_000);
+        // The tooltip no longer names the file, which gives Auto, not Ask me (SA-209).
+        const after = await modeTitle();
+        assert(/Claude Code reports this mode, not the one its settings files give/.test(after), `the mode picker's tooltip reads: ${after}`);
+        assert(!/settings\.json/.test(after), `the mode picker still names a settings file: ${after}`);
+        assert((await modeOptionText(ctx)) === 'Ask me (Claude Code default)', `the picker reads ${await modeOptionText(ctx)} after the fallback`);
       });
     },
   },
