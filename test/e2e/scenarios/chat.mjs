@@ -4,7 +4,7 @@
 
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { assert, chatHere, click, clickMenuItem, events, frameWith, logPath, logText, logged, MARKDOWN_PREVIEW, markdownPreviewOpen, modal, openCommandPalette, openTranscript, resetWorkbench, send, sidebar, sidebarMenu, tab, textDiffShows, transcript, waitEvent, waitFor, withEditorAssociations } from '../harness.mjs';
+import { assert, chatHere, chatPicker, chatPickerEntries, chatPickerText, click, clickMenuItem, events, frameWith, logPath, logText, logged, MARKDOWN_PREVIEW, markdownPreviewOpen, modal, openCommandPalette, openTranscript, pickChatOption, resetWorkbench, send, sidebar, sidebarMenu, tab, textDiffShows, transcript, waitEvent, waitFor, withEditorAssociations } from '../harness.mjs';
 
 const FIRST_LINE = 'Line 2 of the stand-in reply.';
 const LAST_LINE = 'Line 12 of the stand-in reply. Done.';
@@ -12,12 +12,13 @@ const LAST_LINE = 'Line 12 of the stand-in reply. Done.';
 // The page is rebuilt (a new frame) when the transcript's shape changes, a tool call for one, so everything below
 // looks the frame up again rather than holding on to one.
 const liveText = async (ctx) => (await transcript(ctx)).$eval('#chat-live', (el) => el.textContent || '');
-const pickerMode = async (ctx) => (await transcript(ctx)).$eval('#chat-mode', (el) => el.value);
-const pickerModel = async (ctx) => (await transcript(ctx)).$eval('#chat-model', (el) => el.value);
-const modelTitle = async (ctx) => (await transcript(ctx)).$eval('#chat-model-label', (el) => el.title || '');
-const pickerEffort = async (ctx) => (await transcript(ctx)).$eval('#chat-effort', (el) => el.value);
-/** The effort picker's options as they read: Default, then each level, the session's last one marked. */
-const effortOptions = async (frame) => frame.$$eval('#chat-effort option', (os) => os.map((o) => `${o.value}=${o.textContent}`));
+// The pickers are chips with a list (SA-212); the harness's chatPicker* helpers read and drive them.
+const pickerMode = async (ctx) => (await chatPicker(await transcript(ctx), 'mode')).value;
+const pickerModel = async (ctx) => (await chatPicker(await transcript(ctx), 'model')).value;
+const modelTitle = async (ctx) => (await chatPicker(await transcript(ctx), 'model')).title;
+const pickerEffort = async (ctx) => (await chatPicker(await transcript(ctx), 'effort')).value;
+/** The effort picker's entries as its list reads: Default, then each level, the session's last one marked. */
+const effortOptions = async (frame) => (await chatPickerEntries(frame, 'effort')).map((o) => `${o.value}=${o.text}`);
 const argAfter = (args, flag) => (args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined);
 
 /**
@@ -55,7 +56,7 @@ async function planApproveInto(ctx, before, mode, label, name) {
   const frame = await openTranscript(ctx);
   await chatHere(frame);
   for (const m of before === 'ask' ? ['plan'] : [before, 'plan']) {
-    await (await transcript(ctx)).selectOption('#chat-mode', m);
+    await pickChatOption(await transcript(ctx), 'mode', m);
     await waitFor(`the picker to say ${m}`, async () => (await pickerMode(ctx)) === m, 5_000);
   }
   const from = eventMark(ctx);
@@ -161,14 +162,14 @@ const quickPickTitle = async (page) => ((await page.locator('.quick-input-widget
 // ---------- Claude Code's own settings (SA-86) ----------
 
 /**
- * Runs `fn` with project settings in the sandbox's work folder that set a mode, a model and an effort, then removes
- * them, so no other scenario sees them. The stand-in reads the same file when it gets no flag for them.
+ * Runs `fn` with project settings in the sandbox's work folder that set a mode, a model and an effort (or `settings`),
+ * then removes them, so no other scenario sees them. The stand-in reads the same file when it gets no flag for them.
  */
-async function withProjectSettings(ctx, fn) {
+async function withProjectSettings(ctx, fn, settings = { permissions: { defaultMode: 'acceptEdits' }, model: 'haiku', effortLevel: 'low' }) {
   const dir = path.join(ctx.s.work, '.claude');
   mkdirSync(dir, { recursive: true });
   const file = path.join(dir, 'settings.json');
-  writeFileSync(file, JSON.stringify({ permissions: { defaultMode: 'acceptEdits' }, model: 'haiku', effortLevel: 'low' }));
+  writeFileSync(file, JSON.stringify(settings));
   try {
     await fn();
   } finally {
@@ -188,21 +189,23 @@ async function withUserAutoSettings(ctx, fn) {
     rmSync(file, { force: true });
   }
 }
-/** The permission-mode picker's selected entry, as it reads. */
-const modeOptionText = async (ctx) => (await transcript(ctx)).$eval('#chat-mode', (el) => el.selectedOptions[0]?.textContent || '');
-/** Before the first message, the three pickers show what the project settings give, marked as Claude Code's default. */
+/** The permission-mode picker's entry as its tooltip names it, with its note ("Auto (Claude Code default)"). */
+const modeOptionText = async (ctx) => chatPickerText(await transcript(ctx), 'mode');
+/**
+ * Before the first message, the three pickers show what the project settings give: the chip its short name only, and
+ * the tooltip and the open list marked as Claude Code's default (SA-212).
+ */
 async function expectSettingsPickers(frame) {
-  const picked = await frame.evaluate(() => {
-    const shown = (id) => {
-      const el = document.getElementById(id);
-      return { value: el.value, text: el.selectedOptions[0]?.textContent || '', title: el.title || '' };
-    };
-    return { mode: shown('chat-mode'), model: shown('chat-model'), effort: shown('chat-effort') };
-  });
-  assert(picked.mode.value === 'acceptEdits' && picked.mode.text === 'Accept edits (Claude Code default)', `the mode picker shows ${JSON.stringify(picked.mode)}`);
+  const shown = async (which) => ({ ...(await chatPicker(frame, which)), text: await chatPickerText(frame, which) });
+  const picked = { mode: await shown('mode'), model: await shown('model'), effort: await shown('effort') };
+  const expect = { mode: ['acceptEdits', 'Accept edits'], model: ['', 'Haiku'], effort: ['', 'Low'] };
+  for (const [which, [value, label]] of Object.entries(expect)) {
+    const p = picked[which];
+    assert(p.value === value && p.label === label && p.text === `${label} (Claude Code default)`, `the ${which} picker shows ${JSON.stringify(p)}`);
+    const selected = (await chatPickerEntries(frame, which)).find((e) => e.selected);
+    assert(selected?.text === `${label} (Claude Code default)`, `the ${which} picker's list marks ${JSON.stringify(selected)}`);
+  }
   assert(/settings\.json/.test(picked.mode.title), `the mode picker does not say where it came from: ${picked.mode.title}`);
-  assert(picked.model.value === '' && picked.model.text === 'haiku (Claude Code default)', `the model picker shows ${JSON.stringify(picked.model)}`);
-  assert(picked.effort.value === '' && picked.effort.text === 'low (Claude Code default)', `the effort picker shows ${JSON.stringify(picked.effort)}`);
 }
 /** A process left the mode, model and effort to Claude Code's settings: none of the three flags. */
 function expectNoFlags(start) {
@@ -1129,11 +1132,14 @@ const COPILOT_SCENARIOS = [
     async run(ctx) {
       const frame = await openTranscript(ctx);
       await chatHere(frame);
-      const modes = await frame.$$eval('#chat-mode option', (els) => els.map((o) => o.textContent));
+      const modes = (await chatPickerEntries(frame, 'mode')).map((o) => o.text);
       assert(JSON.stringify(modes) === JSON.stringify(['Read only', 'Allow edits', 'Allow all tools']), `the picker offers ${JSON.stringify(modes)}`);
-      assert((await frame.$eval('#chat-mode', (el) => el.value)) === 'read', 'read only is not the default');
+      const shown = await chatPicker(frame, 'mode');
+      assert(shown.value === 'read' && shown.name === 'Tool permissions: Read only', `read only is not the default: ${JSON.stringify(shown)}`);
+      // Copilot CLI has the permission picker only.
+      assert(!(await frame.$('#chat-model')) && !(await frame.$('#chat-effort')), 'a Copilot CLI tab offers a model or effort picker');
       // Allow edits: the call runs.
-      await frame.selectOption('#chat-mode', 'edits');
+      await pickChatOption(frame, 'mode', 'edits');
       await send(frame, 'Make an edit.');
       const first = await waitEvent(ctx.s, ctx.id, 'start');
       assert(first.args.includes('--allow-tool=write') && !first.args.includes('--allow-all-tools'), `started with ${JSON.stringify(first.args)}`);
@@ -1141,7 +1147,7 @@ const COPILOT_SCENARIOS = [
       assert(allowed.allowed === true, 'the edit was declined with Allow edits');
       await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
       // Read only: the same call is declined, and the tab says what would let it run.
-      await (await transcript(ctx)).selectOption('#chat-mode', 'read');
+      await pickChatOption(await transcript(ctx), 'mode', 'read');
       await send(await transcript(ctx), 'Make an edit again.');
       await waitFor('a second turn', () => starts(ctx).length === 2, 10_000);
       assert(!starts(ctx)[1].args.some((a) => a.startsWith('--allow')), `read only started with ${JSON.stringify(starts(ctx)[1].args)}`);
@@ -2359,7 +2365,7 @@ const SCENARIOS = [
       assert(!events(ctx.s, ctx.id).some((e) => e.event === 'settings-write'), 'a grant went to a settings file');
       await waitFor('the card to say it was allowed for the session', async () => /Allowed for this session/.test(await liveText(ctx)), 5_000);
       // The process is in Accept edits now, and the picker says so.
-      await waitFor('the picker to follow to Accept edits', async () => (await (await transcript(ctx)).$eval('#chat-mode', (el) => el.value)) === 'acceptEdits', 5_000);
+      await waitFor('the picker to follow to Accept edits', async () => (await pickerMode(ctx)) === 'acceptEdits', 5_000);
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
       // The same command again in the same chat: no card, the grant holds, and the process was not restarted.
       await send(await transcript(ctx), 'Run that permission command again.');
@@ -2373,7 +2379,7 @@ const SCENARIOS = [
       // edits (SA-86).
       await click(ctx, '#chat-end');
       await waitEvent(ctx.s, ctx.id, 'exit', undefined, 10_000);
-      await waitFor('the picker to go back to Ask me', async () => (await (await transcript(ctx)).$eval('#chat-mode', (el) => el.value)) === 'ask', 5_000);
+      await waitFor('the picker to go back to Ask me', async () => (await pickerMode(ctx)) === 'ask', 5_000);
       await send(await transcript(ctx), 'Say hello in the next chat.');
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed' && events(ctx.s, ctx.id).filter((x) => x.event === 'turn-end').length >= 3, 15_000);
       const starts = events(ctx.s, ctx.id).filter((e) => e.event === 'start');
@@ -2412,7 +2418,7 @@ const SCENARIOS = [
       await waitEvent(ctx.s, ctx.id, 'settings-write', undefined, 5_000);
       await waitFor('the card to say the rule was saved', async () => /Allowed and saved to \.claude\/settings\.local\.json: Bash\(echo \*\)/.test(await liveText(ctx)), 5_000);
       // No mode switch was sent, so the picker stays on Ask me.
-      const mode = await (await transcript(ctx)).$eval('#chat-mode', (el) => el.value);
+      const mode = await pickerMode(ctx);
       assert(mode === 'ask', `the picker moved to "${mode}"`);
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
     },
@@ -2433,7 +2439,7 @@ const SCENARIOS = [
         assert((await pickerMode(ctx)) === 'auto', `the picker left Auto: ${await pickerMode(ctx)}`);
         assert(!/may not be available/.test(await liveText(ctx)), 'a fallback notice although Claude Code took the mode');
         // A mode picked in the tab is the chat's alone: the setting stays Auto.
-        await (await transcript(ctx)).selectOption('#chat-mode', 'plan');
+        await pickChatOption(await transcript(ctx), 'mode', 'plan');
         await waitFor('the picker to say Plan', async () => (await pickerMode(ctx)) === 'plan', 5_000);
         const saved = JSON.parse(readFileSync(path.join(ctx.s.userData, 'User', 'settings.json'), 'utf8'));
         assert(saved['claudeSessions.chatPermissionMode'] === 'auto', `the picker changed the setting to ${saved['claudeSessions.chatPermissionMode']}`);
@@ -2531,7 +2537,7 @@ const SCENARIOS = [
         const since = eventMark(ctx);
         await ctx.page.locator(`.part.sidebar .action-label[aria-label^="${NEW_CHAT_TITLE}"]`).first().click();
         const frame = await newSessionTab(ctx);
-        await waitFor('the new chat to start on Accept edits', async () => (await frame.$eval('#chat-mode', (el) => el.value)) === 'acceptEdits', 5_000);
+        await waitFor('the new chat to start on Accept edits', async () => (await chatPicker(frame, 'mode')).value === 'acceptEdits', 5_000);
         await send(frame, 'Start a session in the mode the menu picked.');
         const start = await waitFor('a claude process with no --resume', () => events(ctx.s).find((e) => e.i >= since && e.event === 'start'), 15_000);
         assert(argAfter(start.args, '--permission-mode') === 'acceptEdits', `started with --permission-mode ${argAfter(start.args, '--permission-mode')}, not acceptEdits`);
@@ -3381,7 +3387,7 @@ const SCENARIOS = [
       assert(/Your first message starts a new Claude Code session/.test(await frame.$eval('#composer-status', (el) => el.textContent || '')), 'the line under the box does not say the first message starts the session');
       assert((await ctx.page.locator('.tabs-container .tab', { hasText: 'New session' }).count()) === 1, 'no tab titled New session');
       // The permission mode picked before the first message is the one Claude Code starts in.
-      await frame.selectOption('#chat-mode', 'acceptEdits');
+      await pickChatOption(frame, 'mode', 'acceptEdits');
       await new Promise((r) => setTimeout(r, 1_500));
       assert(!events(ctx.s).some((e) => e.i >= since && e.event === 'start'), 'a claude process started before the first message');
       const text = 'Start a brand-new session and tell me twelve lines.';
@@ -3455,7 +3461,7 @@ const SCENARIOS = [
       await send(await transcript(made), sent.at(-1));
       await eachOnce(2);
       // Another mode: the process restarts, resuming the session the first one started.
-      await (await transcript(made)).selectOption('#chat-mode', 'acceptEdits');
+      await pickChatOption(await transcript(made), 'mode', 'acceptEdits');
       await waitFor('the picker to say acceptEdits', async () => (await pickerMode(made)) === 'acceptEdits', 5_000);
       sent.push('And a third turn after the mode change, with an unlogged replay.');
       await send(await transcript(made), sent.at(-1));
@@ -3494,7 +3500,7 @@ const SCENARIOS = [
       const frame = await openTranscript(ctx);
       await chatHere(frame);
       // Before any chat: the session's own model from its log, then the aliases.
-      const options = await frame.$$eval('#chat-model option', (os) => os.map((o) => o.value));
+      const options = (await chatPickerEntries(frame, 'model')).map((o) => o.value);
       assert(JSON.stringify(options) === JSON.stringify(['claude-stand-in', 'opus', 'sonnet', 'haiku', 'fable']), `the picker offers ${JSON.stringify(options)}`);
       assert((await pickerModel(ctx)) === 'claude-stand-in', `the picker shows ${await pickerModel(ctx)}, not the log's model`);
       await send(frame, 'Say hello on the model it has.');
@@ -3502,10 +3508,12 @@ const SCENARIOS = [
       assert(!start.args.includes('--model'), `nothing picked, yet started with ${start.args.join(' ')}`);
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
       // Between turns: the running process is switched at once, with no restart, and the next turn runs on it.
-      await (await transcript(ctx)).selectOption('#chat-model', 'sonnet');
+      await pickChatOption(await transcript(ctx), 'model', 'sonnet');
       const set = await waitEvent(ctx.s, ctx.id, 'model-set', undefined, 5_000);
       assert(set.model === 'sonnet' && !set.busy, `set_model ${JSON.stringify(set)}`);
-      await waitFor('the picker tooltip to name the resolved model', async () => /now claude-sonnet-stand-in/.test(await modelTitle(ctx)), 5_000);
+      await waitFor('the picker tooltip to name the resolved model', async () => /runs on claude-sonnet-stand-in now/.test(await modelTitle(ctx)), 5_000);
+      const chip = await chatPicker(await transcript(ctx), 'model');
+      assert(chip.label === 'Sonnet' && chip.name === 'Model: Sonnet', `the chip reads ${JSON.stringify(chip)}`);
       await send(await transcript(ctx), 'Say hello on Sonnet.');
       await waitFor('the second turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 2, 20_000);
       await waitFor('the reply on Sonnet in the log', () => logText(ctx.s, ctx.id).includes('"model":"claude-sonnet-stand-in"'), 10_000);
@@ -3513,7 +3521,7 @@ const SCENARIOS = [
       // During a turn: set_model waits for the turn to end.
       await send(await transcript(ctx), 'A third reply, picked over.');
       await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => /third reply/.test(e.text), 10_000);
-      await (await transcript(ctx)).selectOption('#chat-model', 'haiku');
+      await pickChatOption(await transcript(ctx), 'model', 'haiku');
       const late = await waitEvent(ctx.s, ctx.id, 'model-set', (e) => e.model === 'haiku', 20_000);
       const third = events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end')[2];
       assert(third && !late.busy && late.i > third.i, 'set_model reached the process halfway through the turn');
@@ -3541,9 +3549,10 @@ const SCENARIOS = [
       await row.click();
       const frame = await newSessionTab(ctx);
       // No model known yet: Default, which cannot be picked back.
-      assert((await frame.$eval('#chat-model', (el) => el.value)) === '', 'a new session shows a model before any is known');
-      assert(await frame.$eval('#chat-model option[value=""]', (o) => o.disabled && o.textContent === 'Default'), 'no disabled Default entry');
-      await frame.selectOption('#chat-model', 'haiku');
+      assert((await chatPicker(frame, 'model')).value === '', 'a new session shows a model before any is known');
+      const blank = (await chatPickerEntries(frame, 'model')).find((o) => o.value === '');
+      assert(blank && blank.disabled && blank.text === 'Default', `no disabled Default entry: ${JSON.stringify(blank)}`);
+      await pickChatOption(frame, 'model', 'haiku');
       const text = 'Start a new session on Haiku.';
       await send(frame, text);
       const start = await waitFor('a claude process with no --resume', () => events(ctx.s).find((e) => e.i >= since && e.event === 'start'), 15_000);
@@ -3597,7 +3606,7 @@ const SCENARIOS = [
         await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
         assert((await pickerMode(ctx)) === 'acceptEdits', `the picker says ${await pickerMode(ctx)} after the turn`);
         // Picking a mode ends following the settings: the mark goes, and the process restarts with the flag.
-        await (await transcript(ctx)).selectOption('#chat-mode', 'plan');
+        await pickChatOption(await transcript(ctx), 'mode', 'plan');
         await waitFor('the mark to go', async () => !(await modeOptionText(ctx)).includes('Claude Code default'), 5_000);
         await send(await transcript(ctx), 'Say hello in Plan.');
         const second = await waitFor('a second claude process', () => events(ctx.s, ctx.id).filter((e) => e.event === 'start')[1], 15_000);
@@ -3615,8 +3624,8 @@ const SCENARIOS = [
         await ctx.page.locator(`.part.sidebar .action-label[aria-label^="${NEW_CHAT_TITLE}"]`).first().click();
         const frame = await newSessionTab(ctx);
         // Before any message: Auto, from the user's settings, marked as Claude Code's default.
-        const shown = await frame.$eval('#chat-mode', (el) => ({ value: el.value, text: el.selectedOptions[0]?.textContent || '', title: el.title || '' }));
-        assert(shown.value === 'auto' && shown.text === 'Auto (Claude Code default)', `the mode picker shows ${JSON.stringify(shown)}`);
+        const shown = { ...(await chatPicker(frame, 'mode')), text: await chatPickerText(frame, 'mode') };
+        assert(shown.value === 'auto' && shown.label === 'Auto' && shown.text === 'Auto (Claude Code default)', `the mode picker shows ${JSON.stringify(shown)}`);
         assert(/~\/\.claude\/settings\.json/.test(shown.title), `the mode picker does not say it came from the user's settings: ${shown.title}`);
         const text = "Start a new session in the user settings' mode.";
         await send(frame, text);
@@ -3639,7 +3648,7 @@ const SCENARIOS = [
         const frame = await openTranscript(ctx);
         await chatHere(frame);
         assert((await modeOptionText(ctx)) === 'Auto (Claude Code default)', `the picker reads ${await modeOptionText(ctx)} before the first message`);
-        const modeTitle = async () => (await transcript(ctx)).$eval('#chat-mode', (el) => el.title || '');
+        const modeTitle = async () => (await chatPicker(await transcript(ctx), 'mode')).title;
         const before = await modeTitle();
         assert(/from your ~\/\.claude\/settings\.json/.test(before), `the mode picker does not name the user's settings: ${before}`);
         await send(frame, 'Say hello.');
@@ -3665,14 +3674,14 @@ const SCENARIOS = [
       await chatHere(frame);
       // Default first, then the levels New Claude Code Session… offers; nothing picked yet.
       const options = await effortOptions(frame);
-      assert(JSON.stringify(options) === JSON.stringify(['=Default', 'low=low', 'medium=medium', 'high=high', 'xhigh=xhigh', 'max=max']), `the picker offers ${JSON.stringify(options)}`);
+      assert(JSON.stringify(options) === JSON.stringify(['=Default', 'low=Low', 'medium=Medium', 'high=High', 'xhigh=Extra high', 'max=Max']), `the picker offers ${JSON.stringify(options)}`);
       assert((await pickerEffort(ctx)) === '', `the picker shows ${await pickerEffort(ctx)}, not Default`);
       await send(frame, 'Say hello at the default effort.');
       const start = await waitEvent(ctx.s, ctx.id, 'start', undefined, 10_000);
       assert(!start.args.includes('--effort'), `Default, yet started with ${start.args.join(' ')}`);
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
       // Between turns: the running process is set at once, with no restart, and the next turn runs at it.
-      await (await transcript(ctx)).selectOption('#chat-effort', 'high');
+      await pickChatOption(await transcript(ctx), 'effort', 'high');
       const set = await waitEvent(ctx.s, ctx.id, 'effort-set', undefined, 5_000);
       assert(set.effort === 'high' && !set.busy, `apply_flag_settings ${JSON.stringify(set)}`);
       await send(await transcript(ctx), 'Say hello at high effort.');
@@ -3680,11 +3689,13 @@ const SCENARIOS = [
       await waitFor('the reply at high effort in the log', () => logText(ctx.s, ctx.id).includes('"effort":"high"'), 10_000);
       assert((await pickerEffort(ctx)) === 'high', `the picker says ${await pickerEffort(ctx)} after the turn`);
       // The log now says the session last ran at high: the picker marks it.
-      await waitFor('the picker to mark high as last used', async () => (await effortOptions(await transcript(ctx))).includes('high=high (last used)'), 10_000);
+      await waitFor('the picker to mark high as last used', async () => (await effortOptions(await transcript(ctx))).includes('high=High (last used)'), 10_000);
+      assert((await chatPickerText(await transcript(ctx), 'effort')) === 'High (last used)', 'the tooltip does not mark High as last used');
+      assert((await chatPicker(await transcript(ctx), 'effort')).label === 'High', 'the chip shows more than the level');
       // During a turn: the request waits for the turn to end.
       await send(await transcript(ctx), 'A third reply, picked over.');
       await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => /third reply/.test(e.text), 10_000);
-      await (await transcript(ctx)).selectOption('#chat-effort', 'low');
+      await pickChatOption(await transcript(ctx), 'effort', 'low');
       const late = await waitEvent(ctx.s, ctx.id, 'effort-set', (e) => e.effort === 'low', 20_000);
       const third = events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end')[2];
       assert(third && !late.busy && late.i > third.i, 'the effort reached the process halfway through the turn');
@@ -3698,7 +3709,7 @@ const SCENARIOS = [
       assert(again.args.includes('--resume') && argAfter(again.args, '--effort') === 'low', `the next chat started with ${again.args.join(' ')}`);
       await waitFor('the fourth turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 4, 20_000);
       // Back to Default: the running process goes back to Claude Code's own level.
-      await (await transcript(ctx)).selectOption('#chat-effort', '');
+      await pickChatOption(await transcript(ctx), 'effort', '');
       const reset = await waitEvent(ctx.s, ctx.id, 'effort-set', (e) => e.effort === null, 5_000);
       assert(!reset.busy, 'Default reached the process during a turn');
       assert((await pickerEffort(ctx)) === '', `the picker says ${await pickerEffort(ctx)} after Default`);
@@ -3716,10 +3727,10 @@ const SCENARIOS = [
       await row.click();
       const frame = await newSessionTab(ctx);
       // A new session has no level of its own yet: Default, with nothing marked.
-      assert((await frame.$eval('#chat-effort', (el) => el.value)) === '', 'a new session does not show Default');
+      assert((await chatPicker(frame, 'effort')).value === '', 'a new session does not show Default');
       const options = await effortOptions(frame);
       assert(!options.some((o) => /last used/.test(o)), `a new session marks a level: ${JSON.stringify(options)}`);
-      await frame.selectOption('#chat-effort', 'max');
+      await pickChatOption(frame, 'effort', 'max');
       const text = 'Start a new session at max effort.';
       await send(frame, text);
       const start = await waitFor('a claude process with no --resume', () => events(ctx.s).find((e) => e.i >= since && e.event === 'start'), 15_000);
@@ -3731,6 +3742,139 @@ const SCENARIOS = [
       await waitFor('the first reply at max effort in the log', () => logText(ctx.s, made.id).includes('"effort":"max"'), 20_000);
       await waitFor('the chat to be ready', async () => /^Ready/.test(await chatState(made)), 20_000);
       assert((await pickerEffort(made)) === 'max', `the picker says ${await pickerEffort(made)} once the tab is the session's`);
+    },
+  },
+  {
+    name: 'chat-pickers-keyboard',
+    prompt: 'E2E pick the mode, model and effort with the keyboard',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      const keys = ctx.page.keyboard;
+      const focused = () => frame.evaluate(() => ({ id: document.activeElement?.id || '', value: document.activeElement?.dataset?.value }));
+      const menuOpen = () => frame.$eval('#chat-pick-menu', (m) => !m.hidden);
+      // The chips are as wide as their short names, side by side on one line.
+      const chips = await frame.$$eval('.chat-pick', (bs) => bs.map((b) => ({ id: b.id, top: Math.round(b.getBoundingClientRect().top), width: b.getBoundingClientRect().width })));
+      assert(chips.length === 3 && chips.every((c) => c.top === chips[0].top && c.width < 200), `the chips are not compact and on one line: ${JSON.stringify(chips)}`);
+      // Mode: Enter opens the list on the mode shown; ArrowDown and Enter pick the next; the focus goes back to the chip.
+      await frame.focus('#chat-mode');
+      await keys.press('Enter');
+      await waitFor('the mode list to open', menuOpen, 5_000);
+      assert((await frame.$eval('#chat-mode', (b) => b.getAttribute('aria-expanded'))) === 'true', 'the chip does not say its list is open');
+      assert((await frame.$eval('#chat-pick-menu', (m) => `${m.getAttribute('role')}:${m.getAttribute('aria-label')}`)) === 'listbox:Permission mode', 'the list is not named');
+      assert((await focused()).value === 'ask', `the focus is on ${JSON.stringify(await focused())}, not the mode shown`);
+      await keys.press('ArrowDown');
+      assert((await focused()).value === 'acceptEdits', `ArrowDown went to ${JSON.stringify(await focused())}`);
+      await keys.press('Enter');
+      await waitFor('the mode list to close', async () => !(await menuOpen()), 5_000);
+      assert((await focused()).id === 'chat-mode', `the focus went to ${JSON.stringify(await focused())}, not the chip`);
+      await waitFor('the chip to show Accept edits', async () => (await chatPicker(frame, 'mode')).name === 'Permission mode: Accept edits', 5_000);
+      // Model: ArrowDown opens it too, on the session's own model; two down is Sonnet.
+      await frame.focus('#chat-model');
+      await keys.press('ArrowDown');
+      await waitFor('the model list to open', menuOpen, 5_000);
+      assert((await focused()).value === 'claude-stand-in', `the focus is on ${JSON.stringify(await focused())}, not the session's model`);
+      await keys.press('ArrowDown');
+      await keys.press('ArrowDown');
+      await keys.press('Enter');
+      await waitFor('the chip to show Sonnet', async () => (await chatPicker(frame, 'model')).name === 'Model: Sonnet', 5_000);
+      assert((await focused()).id === 'chat-model', `the focus went to ${JSON.stringify(await focused())}, not the chip`);
+      // Effort: Space opens it; Escape closes it with nothing picked; then Home, ArrowDown and Enter pick low.
+      await frame.focus('#chat-effort');
+      await keys.press('Space');
+      await waitFor('the effort list to open', menuOpen, 5_000);
+      await keys.press('Escape');
+      await waitFor('the effort list to close on Escape', async () => !(await menuOpen()), 5_000);
+      assert((await focused()).id === 'chat-effort' && (await chatPicker(frame, 'effort')).value === '', 'Escape picked something or lost the focus');
+      await keys.press('Space');
+      await waitFor('the effort list to open again', menuOpen, 5_000);
+      await keys.press('End');
+      assert((await focused()).value === 'max', `End went to ${JSON.stringify(await focused())}`);
+      await keys.press('Home');
+      await keys.press('ArrowDown');
+      await keys.press('Enter');
+      await waitFor('the chip to show Low', async () => (await chatPicker(frame, 'effort')).name === 'Effort: Low', 5_000);
+      // Tab closes an open list with nothing picked, and carries on from its chip, out of the list.
+      await keys.press('Enter');
+      await waitFor('the effort list to open on Enter', menuOpen, 5_000);
+      await keys.press('Tab');
+      await waitFor('the effort list to close on Tab', async () => !(await menuOpen()), 5_000);
+      const afterTab = await frame.evaluate(() => {
+        const a = document.activeElement;
+        return { body: !a || a === document.body, inList: !!a && !!a.closest('#chat-pick-menu') };
+      });
+      assert(!afterTab.body && !afterTab.inList, `Tab left the focus ${afterTab.body ? 'lost' : 'in the closed list'}`);
+      assert((await frame.$eval('#chat-effort', (b) => b.getAttribute('aria-expanded'))) === 'false', 'the chip still says its list is open after Tab');
+      assert((await chatPicker(frame, 'effort')).value === 'low', 'Tab picked something');
+      // The focus moving to the message box with no click closes the list too. Edit on a queued message does that: the
+      // extension puts the message back in the box with the focus (chatRestore), which is sent here as it sends it.
+      await frame.focus('#chat-mode');
+      await keys.press('ArrowDown');
+      await waitFor('the mode list to open on ArrowDown', menuOpen, 5_000);
+      const back = 'Back in the box from the queue.';
+      await frame.evaluate((text) => window.postMessage({ type: 'chatRestore', text, focus: true }, '*'), back);
+      await waitFor('the message back in the box', async () => (await composerText(ctx)) === back, 5_000);
+      await waitFor('the list to close as the box takes the focus', async () => !(await menuOpen()), 5_000);
+      assert((await focused()).id === 'composer-input', `the focus went to ${JSON.stringify(await focused())}, not the box`);
+      assert((await frame.$eval('#chat-mode', (b) => b.getAttribute('aria-expanded'))) === 'false', 'the chip still says its list is open after the box took the focus');
+      await frame.fill('#composer-input', '');
+      // A click outside closes an open list.
+      await frame.click('#chat-mode');
+      await waitFor('the mode list to open on a click', menuOpen, 5_000);
+      await frame.click('#composer-status');
+      await waitFor('the list to close on a click outside', async () => !(await menuOpen()), 5_000);
+      assert((await frame.$eval('#chat-mode', (b) => b.getAttribute('aria-expanded'))) === 'false', 'the chip still says its list is open');
+      // What was picked is what the chat starts with.
+      await send(frame, 'Say hello with what the keyboard picked.');
+      const start = await waitEvent(ctx.s, ctx.id, 'start', undefined, 10_000);
+      const got = ['--permission-mode', '--model', '--effort'].map((f) => argAfter(start.args, f));
+      assert(JSON.stringify(got) === JSON.stringify(['acceptEdits', 'sonnet', 'low']), `the chat started with ${start.args.join(' ')}`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
+    },
+  },
+  {
+    name: 'chat-picker-unlisted-mode',
+    prompt: "E2E a mode Claude Code's settings give that the picker cannot set",
+    async run(ctx) {
+      await withProjectSettings(
+        ctx,
+        async () => {
+          const frame = await openTranscript(ctx);
+          await chatHere(frame);
+          // dontAsk has no entry of its own: the chip shows it by its CLI name, as Claude Code's default.
+          const chip = await chatPicker(frame, 'mode');
+          assert(chip.value === 'dontAsk' && chip.label === 'dontAsk' && chip.name === 'Permission mode: dontAsk', `the mode chip reads ${JSON.stringify(chip)}`);
+          assert((await chatPickerText(frame, 'mode')) === 'dontAsk (Claude Code default)', `the mode tooltip reads ${await chatPickerText(frame, 'mode')}`);
+          // In the list: shown checked, greyed out, and not pickable; the picker's own modes still are.
+          const entries = await chatPickerEntries(frame, 'mode');
+          const unlisted = entries.find((e) => e.value === 'dontAsk');
+          assert(unlisted && unlisted.selected && unlisted.disabled, `the list shows dontAsk as ${JSON.stringify(unlisted)}`);
+          assert(entries.filter((e) => e.value !== 'dontAsk').every((e) => !e.disabled), `another mode cannot be picked: ${JSON.stringify(entries)}`);
+          const looks = await (async () => {
+            await frame.click('#chat-mode');
+            await waitFor('the mode list to open', () => frame.$eval('#chat-pick-menu', (m) => !m.hidden), 5_000);
+            const got = await frame.$eval('#chat-pick-menu button[data-value="dontAsk"]', (b) => ({ aria: b.getAttribute('aria-disabled'), opacity: Number(getComputedStyle(b).opacity) }));
+            // The keys pass over it: End and Home land on the modes that can be picked.
+            await ctx.page.keyboard.press('Home');
+            got.home = await frame.evaluate(() => document.activeElement?.dataset?.value);
+            await ctx.page.keyboard.press('End');
+            got.end = await frame.evaluate(() => document.activeElement?.dataset?.value);
+            // A click on it picks nothing and leaves the list open.
+            await frame.click('#chat-pick-menu button[data-value="dontAsk"]', { force: true });
+            got.stillOpen = await frame.$eval('#chat-pick-menu', (m) => !m.hidden);
+            return got;
+          })();
+          assert(looks.aria === 'true' && looks.opacity < 1, `dontAsk is not shown greyed out: ${JSON.stringify(looks)}`);
+          assert(looks.home !== 'dontAsk' && looks.end !== 'dontAsk' && looks.home && looks.end, `the keys landed on ${JSON.stringify(looks)}`);
+          assert(looks.stillOpen && (await chatPicker(frame, 'mode')).value === 'dontAsk', 'a click on dontAsk picked it or closed the list');
+          // Picking one of the picker's own modes takes dontAsk out of the list.
+          await frame.click('#chat-pick-menu button[data-value="plan"]');
+          await waitFor('the chip to show Plan', async () => (await chatPicker(frame, 'mode')).value === 'plan', 5_000);
+          const after = (await chatPickerEntries(frame, 'mode')).map((e) => e.value);
+          assert(!after.includes('dontAsk'), `dontAsk is still in the list: ${JSON.stringify(after)}`);
+        },
+        { permissions: { defaultMode: 'dontAsk' } },
+      );
     },
   },
   {

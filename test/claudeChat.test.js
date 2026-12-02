@@ -50,7 +50,7 @@ const {
   unsafeClaudeSessionId,
   userLine,
 } = require('../out/claudeChat');
-const { renderLive, chatStateMessage, permissionDetail } = require('../out/chatView');
+const { renderLive, chatStateMessage, permissionDetail, shortModelName } = require('../out/chatView');
 
 const fixture = fs
   .readFileSync(path.join(__dirname, 'fixtures', 'claude-stream', 'turn.jsonl'), 'utf8')
@@ -2853,6 +2853,71 @@ test('picking a model between turns switches the running process with set_model,
   // The same model again sends nothing.
   chat.setModel('sonnet');
   assert.equal(modelRequests(child).length, 1);
+});
+
+test("the model picker's chip shows a short, readable name made from the model's full name (SA-212)", () => {
+  // Synthetic names in each shape Claude Code and the providers use.
+  const cases = [
+    ['claude-opus-5-5', 'Opus 5.5'],
+    ['claude-sonnet-4-6[1m]', 'Sonnet 4.6 (1M)'],
+    ['claude-haiku-4-5-20251001', 'Haiku 4.5'],
+    ['claude-opus-4-20250514', 'Opus 4'],
+    ['claude-3-5-sonnet-20241022', 'Sonnet 3.5'],
+    ['claude-3-opus-latest', 'Opus 3'],
+    ['us.anthropic.claude-sonnet-4-5-20250929-v1:0', 'Sonnet 4.5'],
+    ['anthropic.claude-opus-4-1-20250805-v1:0', 'Opus 4.1'],
+    ['claude-opus-4-1@20250805', 'Opus 4.1'],
+    ['CLAUDE-FABLE-2-0', 'Fable 2.0'],
+    // Dotted versions, as gateways write them.
+    ['claude-sonnet-4.5', 'Sonnet 4.5'],
+    ['claude-opus-4.1', 'Opus 4.1'],
+    ['claude-3.7-sonnet', 'Sonnet 3.7'],
+    ['claude-2.1', 'Claude 2.1'],
+    // A gateway's or proxy's prefix.
+    ['anthropic/claude-sonnet-4.5', 'Sonnet 4.5'],
+    ['some-gateway/anthropic/claude-opus-4-1', 'Opus 4.1'],
+    // Bedrock ARNs: an inference profile and a foundation model by their model; an application profile by its own id.
+    ['arn:aws:bedrock:us-east-1:000000000000:inference-profile/us.anthropic.claude-sonnet-4-5-20250929-v1:0', 'Sonnet 4.5'],
+    ['arn:aws:bedrock:us-west-2::foundation-model/anthropic.claude-opus-4-1-20250805-v1:0', 'Opus 4.1'],
+    ['arn:aws:bedrock:eu-west-1:000000000000:inference-profile/global.anthropic.claude-haiku-4-5-20251001-v1:0[1m]', 'Haiku 4.5 (1M)'],
+    ['arn:aws:bedrock:us-east-1:000000000000:application-inference-profile/abc123def456', 'Bedrock profile abc123def456'],
+    // Suffixes that say something stay as a tag.
+    ['claude-sonnet-4-5-thinking', 'Sonnet 4.5 (Thinking)'],
+    ['anthropic/claude-3.7-sonnet:thinking', 'Sonnet 3.7 (Thinking)'],
+    ['anthropic/claude-sonnet-4.5:beta', 'Sonnet 4.5 (Beta)'],
+    ['claude-opus-5-5-preview', 'Opus 5.5 (Preview)'],
+    ['some-gateway/claude-haiku-4.5:free', 'Haiku 4.5 (Free)'],
+    ['claude-sonnet-4-5-thinking[1m]', 'Sonnet 4.5 (Thinking, 1M)'],
+    // The aliases go by the picker's own labels, and the ones Claude Code takes besides.
+    ['opus', 'Opus'],
+    ['sonnet[1m]', 'Sonnet (1M)'],
+    ['haiku', 'Haiku'],
+    ['fable', 'Fable'],
+    ['opusplan', 'Opus Plan'],
+    ['opusplan[1m]', 'Opus Plan (1M)'],
+    ['default', 'Default'],
+    // Anything else, made readable from the name itself: never cut, never left as it is.
+    ['gpt-5-codex', 'GPT 5 Codex'],
+    ['my-proxy/foo_model-2', 'Foo Model 2'],
+    ['gpt-4-1-mini', 'GPT 4.1 Mini'],
+    ['gpt-test-1', 'GPT Test 1'],
+    ['claude-stand-in', 'Claude Stand In'],
+    ['claude-sonnet-stand-in', 'Claude Sonnet Stand In'],
+    ['claude-opus-5-5-extra', 'Claude Opus 5.5 Extra'],
+    ['gpt-4o-2024-08-06', 'GPT 4o'],
+    ['', ''],
+  ];
+  for (const [id, short] of cases) assert.equal(shortModelName(id), short, id);
+  for (const [id] of cases) assert.ok(!shortModelName(id).includes('…'), `${id} was cut`);
+  // The page gets the short names with the full ones.
+  const s = chatStateMessage(undefined, 'ask', 0, false, 'claude-opus-5-5', undefined, { mode: false, model: { value: 'claude-sonnet-4-6[1m]', source: 'user' } });
+  assert.equal(s.model, 'claude-opus-5-5');
+  assert.equal(s.modelLabel, 'Opus 5.5');
+  assert.equal(s.defaultModel, 'claude-sonnet-4-6[1m]');
+  assert.equal(s.defaultModelLabel, 'Sonnet 4.6 (1M)');
+  const none = chatStateMessage(undefined, 'ask');
+  assert.equal(none.modelLabel, undefined);
+  assert.equal(none.defaultModelLabel, undefined);
 });
 
 test('a model picked during a turn is sent once the turn ends, before the queued message', async () => {

@@ -637,6 +637,54 @@ export async function chatHere(frame) {
   await waitFor('the chat bar to show', () => frame.$eval('#chat-bar', (el) => !el.hidden));
 }
 
+// The Chat here pickers (SA-212) are chips that open a list in the chat bar's #chat-pick-menu. `which` is `mode`,
+// `model` or `effort`, so the chip is #chat-<which>. Scenarios go through these rather than the page's markup.
+
+/** What a Chat here picker shows: its value, the chip's short name, its tooltip and its accessible name. */
+export const chatPicker = (frame, which) =>
+  frame.$eval(`#chat-${which}`, (b) => ({
+    value: b.dataset.value ?? '',
+    label: b.querySelector('.chat-pick-label')?.textContent || '',
+    title: b.title || '',
+    name: b.getAttribute('aria-label') || '',
+  }));
+
+/** The first line of a picker's tooltip, after its name: what it shows with its notes ("Auto (Claude Code default)"). */
+export const chatPickerText = async (frame, which) => (await chatPicker(frame, which)).title.split('\n')[0].replace(/^[^:]*: /, '');
+
+/** Opens a picker's list with a click, unless it is open already, and returns once it shows. */
+export async function openChatPicker(frame, which) {
+  if (await frame.$eval(`#chat-${which}`, (b) => b.getAttribute('aria-expanded') !== 'true')) await frame.click(`#chat-${which}`);
+  await frame.waitForSelector('#chat-pick-menu:not([hidden])', { timeout: 5_000 });
+}
+
+/**
+ * A picker's entries as its list shows them: each one's value, its text with its note ("low (last used)"), the full
+ * model name beside it, whether it can be picked, and whether it is the one shown. Escape closes the list again.
+ */
+export async function chatPickerEntries(frame, which) {
+  await openChatPicker(frame, which);
+  const entries = await frame.$$eval('#chat-pick-menu button[data-pick]', (bs) =>
+    bs.map((b) => ({
+      value: b.dataset.value ?? '',
+      text: b.querySelector('.pick-text')?.textContent || '',
+      detail: b.querySelector('.pick-detail')?.textContent || '',
+      disabled: b.disabled,
+      selected: b.getAttribute('aria-selected') === 'true',
+    })),
+  );
+  await frame.page().keyboard.press('Escape');
+  await waitFor(`the ${which} picker's list to close`, () => frame.$eval('#chat-pick-menu', (m) => m.hidden), 5_000);
+  return entries;
+}
+
+/** Picks `value` in a Chat here picker with the mouse, as a person would: the chip, then the entry. */
+export async function pickChatOption(frame, which, value) {
+  await openChatPicker(frame, which);
+  await frame.click(`#chat-pick-menu button[data-value="${value}"]`, { timeout: 5_000 });
+  await waitFor(`the ${which} picker's list to close`, () => frame.$eval('#chat-pick-menu', (m) => m.hidden), 5_000);
+}
+
 /** Types `text` in the message box and sends it with Enter. */
 export async function send(frame, text) {
   await frame.fill('#composer-input', text);

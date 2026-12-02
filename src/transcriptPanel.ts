@@ -3782,10 +3782,21 @@ function renderComposer(session: SessionInfo, o: HtmlOptions): string {
     : 'Permission mode for Claude Code in this chat. Changing it restarts Claude Code between turns.';
   // Claude's to-do list sits with the message box, pinned at the bottom, so it never fights the pinned header at the top.
   const todos = o.chat && !copilot ? `<section class="chat-todos" id="chat-todos" aria-label="Claude's to-do list" hidden></section>\n  ` : '';
+  // The pickers are chips (SA-212): an icon, the current value's short name and a ▾, sized to that name. Each opens
+  // its list in the one chat-pick-menu, which transcript.js fills; `data-role` names the picker for screen readers
+  // ("Permission mode: Auto") and its tooltip, which `data-about` ends.
+  const chip = (id: string, icon: string, role: string, about: string) =>
+    `<button type="button" class="chat-pick" id="${id}" aria-haspopup="listbox" aria-expanded="false" aria-controls="chat-pick-menu" data-role="${role}" data-about="${escapeHtml(about)}"><i class="codicon codicon-${icon}" aria-hidden="true"></i><span class="chat-pick-label"></span><i class="codicon codicon-chevron-down chat-pick-caret" aria-hidden="true"></i></button>`;
+  const pickers =
+    chip('chat-mode', 'shield', copilot ? 'Tool permissions' : 'Permission mode', modeTitle) +
+    (copilot
+      ? ''
+      : chip('chat-model', 'hubot', 'Model', 'A change applies from the next message, with no restart, and every chat this tab starts later uses it too.') +
+        chip('chat-effort', 'dashboard', 'Effort', 'A change applies from the next message, with no restart, and every chat this tab starts later uses it too.'));
   const chatBar = o.chat
     ? `${todos}<div class="chat-bar" id="chat-bar" hidden>
-    <label class="chat-mode" title="${modeTitle}"><i class="codicon codicon-shield"></i><select id="chat-mode" aria-label="${copilot ? 'Tool permissions' : 'Permission mode'}"></select></label>
-    ${copilot ? '' : '<label class="chat-mode chat-model" id="chat-model-label"><i class="codicon codicon-hubot"></i><select id="chat-model" aria-label="Model"></select></label><label class="chat-mode chat-effort" id="chat-effort-label"><i class="codicon codicon-dashboard"></i><select id="chat-effort" aria-label="Effort"></select></label>'}
+    ${pickers}
+    <div class="composer-menu chat-pick-menu" id="chat-pick-menu" role="listbox" hidden></div>
     <span class="chat-state" id="chat-state" aria-live="polite"></span>
     <button class="btn" id="chat-stop" title="${copilot ? 'Stop the running turn: ends its Copilot CLI process' : 'Stop the running turn'}" hidden><i class="codicon codicon-debug-stop"></i><span>Stop</span></button>
     ${copilot || o.draft ? '' : '<button class="btn" id="chat-remote" aria-pressed="false" hidden><i class="codicon codicon-remote"></i><span>Remote Control</span></button>'}

@@ -608,6 +608,12 @@ test('bundled extension activates, fills the sidebar, and renders a transcript',
     assert.equal(box.chat.mode, 'ask', '"Ask me" by default');
     assert.match(state.panels[0].webview.html, /id="chat-live"/);
     assert.match(state.panels[0].webview.html, /id="chat-mode"/);
+    // The pickers are chips that open a list (SA-212), in the one composer-menu of the chat bar, not native selects.
+    for (const [id, role] of [['chat-mode', 'Permission mode'], ['chat-model', 'Model'], ['chat-effort', 'Effort']]) {
+      assert.match(state.panels[0].webview.html, new RegExp(`<button type="button" class="chat-pick" id="${id}" aria-haspopup="listbox" aria-expanded="false" aria-controls="chat-pick-menu" data-role="${role}"`));
+    }
+    assert.match(state.panels[0].webview.html, /<div class="composer-menu chat-pick-menu" id="chat-pick-menu" role="listbox" hidden>/);
+    assert.doesNotMatch(state.panels[0].webview.html, /<select/);
     // The model picker (SA-119): the aliases, and the session's own model from its log until one is picked.
     assert.match(state.panels[0].webview.html, /id="chat-model"/);
     assert.deepEqual(box.chat.models.map((m) => m.id), ['opus', 'sonnet', 'haiku', 'fable']);
@@ -1237,6 +1243,7 @@ test('Copilot CLI and VS Code Chat sessions: source chips, filters, search, tran
     // No model or effort picker: those are Claude Code's alone.
     assert.equal(copilotBox.chat.models, null);
     assert.doesNotMatch(html, /id="chat-model"/);
+    assert.match(html, /class="chat-pick" id="chat-mode"[^>]*data-role="Tool permissions"/);
     assert.equal(copilotBox.chat.efforts, null);
     assert.doesNotMatch(html, /id="chat-effort"/);
     assert.equal(copilotBox.chat.tool, 'GitHub Copilot CLI');
