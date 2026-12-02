@@ -3920,6 +3920,9 @@ setInterval(() => {}, 1000);
     assert.match(warnings.pop(), held, 'still held while its process exits');
     assert.equal(await chatSend('third'), 'sent');
     await ending;
+    // The waiting message starts its process once the old one has exited, which can land after `ending` settles on
+    // a slow machine, so wait for it rather than expect it already there.
+    await waitFor(() => spawned.length >= 3, 'the waiting message to start its process');
     assert.equal(spawned.length, 3);
     assert.ok(spawned[2].earlierExited, 'the new process started after the old one exited');
     await turnDone();
