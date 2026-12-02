@@ -254,9 +254,8 @@
     const chatBar = document.getElementById('chat-bar');
     const chatMode = document.getElementById('chat-mode');
     const chatModel = document.getElementById('chat-model');
-    const chatModelLabel = document.getElementById('chat-model-label');
     const chatEffort = document.getElementById('chat-effort');
-    const chatEffortLabel = document.getElementById('chat-effort-label');
+    const pickMenu = document.getElementById('chat-pick-menu');
     const chatState = document.getElementById('chat-state');
     const chatStop = document.getElementById('chat-stop');
     const chatEnd = document.getElementById('chat-end');
@@ -292,7 +291,7 @@
       if (target === 'here') {
         // A full context or a cold cache is worth knowing, but chatting here is still this session.
         const why = reason();
-        const picked = chat && chatMode ? chat.modes.find((m) => m.id === chatMode.value) : null;
+        const picked = chat && modePick ? chat.modes.find((m) => m.id === modePick.value) : null;
         const approval = (picked && picked.note) || 'tools that need approval ask you here first.';
         const tool = (chat && chat.tool) || 'Claude Code';
         const what = chat && chat.draft ? `Your first message starts a new ${tool} session in this folder, and you chat with it in this tab.` : 'Chats with this session in this tab.';
@@ -317,6 +316,7 @@
       if (!chat || !chatBar) return;
       const s = chatStatus || {};
       chatBar.hidden = !(target === 'here' || s.running || s.busy || s.waiting);
+      if (chatBar.hidden) closePicker(false);
       renderMode(s);
       renderModel(s);
       renderEffort(s);
@@ -348,8 +348,39 @@
           : 'Queue this message: it goes when the running turn ends (Enter)';
     }
 
+    // ---------- the pickers: permission mode, model, effort (SA-212) ----------
+
+    // Each is a chip: its icon, the short name of what it shows, and a ▾. Opening one lists its entries in the chat
+    // bar's chat-pick-menu, a composer-menu like the Send ⌃ menu, with the notes the chip leaves out ("(Claude Code
+    // default)", "(last used)", a model's full name); the chip's tooltip has them too. A picker is
+    // `{ chip, entries, value, lines }`: `entries` as the list shows them (`{ value, label, note, detail, title,
+    // disabled }`), `value` the one the chip shows, and `lines` what its tooltip says after the first line.
+
     /** What the pickers add to the entry that shows what Claude Code's own settings give (SA-86). */
-    const CLAUDE_DEFAULT = ' (Claude Code default)';
+    const CLAUDE_DEFAULT = '(Claude Code default)';
+    const capital = (v) => (v ? v.charAt(0).toUpperCase() + v.slice(1) : v);
+    const newPicker = (chip, entries, value) => (chip ? { chip, entries, value, lines: [] } : null);
+    const modePick = chat ? newPicker(chatMode, chat.modes.map((m) => ({ value: m.id, label: m.label, title: m.title })), chat.mode) : null;
+    const modelPick =
+      chat && chat.models ? newPicker(chatModel, chat.models.map((m) => ({ value: m.id, label: m.label, title: `${m.id}: the latest ${m.label} model` })), '') : null;
+    const effortPick = chat && chat.efforts ? newPicker(chatEffort, ['', ...chat.efforts].map((e) => ({ value: e, label: e ? capital(e) : 'Default' })), '') : null;
+    /** The picker whose list is open, if one is. */
+    let openPick = null;
+    let pickHtml = '';
+
+    /** The chip as its picker stands: the short name, the accessible name, and the tooltip with the rest. */
+    function renderChip(p) {
+      const e = p.entries.find((x) => x.value === p.value);
+      const label = e ? e.label : p.value || 'Default';
+      const role = p.chip.dataset.role;
+      const text = p.chip.querySelector('.chat-pick-label');
+      if (text.textContent !== label) text.textContent = label;
+      p.chip.dataset.value = p.value;
+      p.chip.setAttribute('aria-label', `${role}: ${label}`);
+      const head = `${role}: ${label}${e && e.note ? ` ${e.note}` : ''}${e && e.detail ? `, ${e.detail}` : ''}`;
+      p.chip.title = [head, ...p.lines, p.chip.dataset.about].filter(Boolean).join('\n');
+      if (openPick === p) renderPickMenu();
+    }
 
     /**
      * The permission-mode picker. With no mode picked (Claude Code only), the chat runs with no --permission-mode and
@@ -357,57 +388,46 @@
      * entry for (dontAsk, bypassPermissions) is added under its CLI name, and cannot be picked.
      */
     function renderMode(s) {
-      if (!chatMode) return;
-      const value = s.mode || '';
-      for (const o of [...chatMode.options]) {
-        if (o.dataset.unlisted && o.value !== value) o.remove();
+      if (!modePick) return;
+      const value = s.mode || modePick.value;
+      modePick.entries = modePick.entries.filter((e) => !e.unlisted || e.value === value);
+      if (value && !modePick.entries.some((e) => e.value === value)) {
+        modePick.entries.push({ value, label: value, unlisted: true, disabled: true, title: 'A mode Claude Code runs in by its own settings. It cannot be picked here.' });
       }
-      if (value && ![...chatMode.options].some((o) => o.value === value)) {
-        const o = document.createElement('option');
-        o.value = value;
-        o.disabled = true;
-        o.dataset.unlisted = '1';
-        o.dataset.label = value;
-        o.title = 'A mode Claude Code runs in by its own settings. It cannot be picked here.';
-        chatMode.appendChild(o);
-      }
-      for (const o of chatMode.options) {
-        if (!o.dataset.label) o.dataset.label = o.textContent;
-        const text = `${o.dataset.label}${s.modeDefault && o.value === value ? CLAUDE_DEFAULT : ''}`;
-        if (o.textContent !== text) o.textContent = text;
-      }
-      if (chatMode.value !== value) chatMode.value = value;
-      chatMode.title = s.modeDefault
-        ? `No mode picked, so Claude Code's own settings decide it: ${s.modeSource || ''}. Picking a mode applies to this chat from the next message.`
-        : '';
+      for (const e of modePick.entries) e.note = s.modeDefault && e.value === value ? CLAUDE_DEFAULT : '';
+      modePick.value = value;
+      modePick.lines = s.modeDefault
+        ? [`No mode picked, so Claude Code's own settings decide it: ${s.modeSource || ''}. Picking a mode applies to this chat from the next message.`]
+        : [];
+      renderChip(modePick);
     }
+
+    /** A model's full name, for the list and the tooltip, when its short name is not simply an alias's. */
+    const modelDetail = (v, label) => (v && label !== v && !chat.models.some((m) => m.id === v) ? v : '');
 
     /**
      * The model picker (Claude Code only): the aliases, and the model the session runs on when it is none of them (a
-     * full name, from init or the log), added as it first shows. With no model known yet (a new session before its
-     * first reply), "Default", which cannot be picked back once another is; when Claude Code's settings name a model,
-     * that entry names it as Claude Code's default.
+     * full name, from init or the log), added as it first shows under its short name ("Opus 5.5"). With no model known
+     * yet (a new session before its first reply), "Default", which cannot be picked back once another is; when Claude
+     * Code's settings name a model, that entry names it as Claude Code's default.
      */
     function renderModel(s) {
-      if (!chatModel) return;
+      if (!modelPick) return;
       const value = s.model || '';
-      if (![...chatModel.options].some((o) => o.value === value)) {
-        const o = document.createElement('option');
-        o.value = value;
-        o.textContent = value || 'Default';
-        if (!value) o.disabled = true;
-        chatModel.insertBefore(o, chatModel.firstChild);
+      if (!modelPick.entries.some((e) => e.value === value)) {
+        const label = value ? s.modelLabel || value : 'Default';
+        modelPick.entries.unshift({ value, label, detail: modelDetail(value, label), disabled: !value });
       }
-      const blank = [...chatModel.options].find((o) => o.value === '');
+      const blank = modelPick.entries.find((e) => e.value === '');
       if (blank) {
-        const text = s.defaultModel ? `${s.defaultModel}${CLAUDE_DEFAULT}` : 'Default';
-        if (blank.textContent !== text) blank.textContent = text;
+        blank.label = s.defaultModel ? s.defaultModelLabel || s.defaultModel : 'Default';
+        blank.note = s.defaultModel ? CLAUDE_DEFAULT : '';
+        blank.detail = s.defaultModel ? modelDetail(s.defaultModel, blank.label) : '';
         blank.title = s.defaultModel ? `The model Claude Code's settings give, ${s.defaultModelSource || ''}` : 'Whatever your Claude Code settings say';
       }
-      if (chatModel.value !== value) chatModel.value = value;
-      chatModelLabel.title =
-        `Model for Claude Code in this chat${s.modelId ? `: now ${s.modelId}` : ''}. ` +
-        'A change applies from the next message, with no restart, and every chat this tab starts later uses it too.';
+      modelPick.value = value;
+      modelPick.lines = [s.modelId ? `Claude Code in this chat runs on ${s.modelId} now.` : ''];
+      renderChip(modelPick);
     }
 
     /**
@@ -415,25 +435,133 @@
      * The level the session's last request ran at, from its log, is marked as last used.
      */
     function renderEffort(s) {
-      if (!chatEffort || !chatEffort.options.length) return;
+      if (!effortPick) return;
       const used = s.usedEffort || '';
-      for (const o of chatEffort.options) {
-        const last = !!o.value && o.value === used;
-        // Default: no --effort, so the level Claude Code's settings give, named when they give one (SA-86).
-        const text = o.value ? `${o.value}${last ? ' (last used)' : ''}` : s.defaultEffort ? `${s.defaultEffort}${CLAUDE_DEFAULT}` : 'Default';
-        if (o.textContent !== text) o.textContent = text;
-        o.title = !o.value
-          ? s.defaultEffort
-            ? `The effort level Claude Code's settings give, ${s.defaultEffortSource || ''}`
-            : 'Whatever your Claude Code settings say'
-          : last
-            ? "The level this session's last request ran at"
-            : '';
+      for (const e of effortPick.entries) {
+        if (!e.value) {
+          // Default: no --effort, so the level Claude Code's settings give, named when they give one (SA-86).
+          e.label = s.defaultEffort ? capital(s.defaultEffort) : 'Default';
+          e.note = s.defaultEffort ? CLAUDE_DEFAULT : '';
+          e.title = s.defaultEffort ? `The effort level Claude Code's settings give, ${s.defaultEffortSource || ''}` : 'Whatever your Claude Code settings say';
+        } else {
+          const last = e.value === used;
+          e.note = last ? '(last used)' : '';
+          e.title = last ? "The level this session's last request ran at" : '';
+        }
       }
-      const value = s.effort || '';
-      if (chatEffort.value !== value) chatEffort.value = value;
-      chatEffortLabel.title =
-        'Effort level for Claude Code in this chat. A change applies from the next message, with no restart, and every chat this tab starts later uses it too.';
+      effortPick.value = s.effort || '';
+      renderChip(effortPick);
+    }
+
+    /** The open picker's list: its name, then each entry, the one shown checked; the focus stays on its entry. */
+    function renderPickMenu() {
+      const p = openPick;
+      if (!p) return;
+      const html =
+        `<div class="menu-label" role="presentation">${esc(p.chip.dataset.role)}</div>` +
+        p.entries
+          .map((e, i) => {
+            const on = e.value === p.value;
+            return (
+              `<button type="button" role="option" aria-selected="${on}" data-pick="${i}" data-value="${esc(e.value)}"${e.disabled ? ' disabled aria-disabled="true"' : ''}${e.title ? ` title="${esc(e.title)}"` : ''}>` +
+              `<i class="codicon codicon-${on ? 'check' : 'blank'}"></i>` +
+              `<span class="pick-text"><span class="pick-label">${esc(e.label)}</span>${e.note ? ` <span class="pick-note">${esc(e.note)}</span>` : ''}</span>` +
+              (e.detail ? `<span class="pick-detail">${esc(e.detail)}</span>` : '') +
+              `</button>`
+            );
+          })
+          .join('');
+      if (html === pickHtml) return;
+      const focused = pickMenu.contains(document.activeElement) ? document.activeElement.dataset.value : undefined;
+      pickHtml = html;
+      pickMenu.innerHTML = html;
+      if (focused !== undefined) [...pickMenu.querySelectorAll('button:not([disabled])')].find((b) => b.dataset.value === focused)?.focus();
+    }
+
+    /** Opens `p`'s list above its chip, with the focus on the entry it shows (or the first that can be picked). */
+    function openPicker(p) {
+      closePicker(false);
+      setMenu(false);
+      openPick = p;
+      pickHtml = '';
+      renderPickMenu();
+      pickMenu.setAttribute('aria-label', p.chip.dataset.role);
+      pickMenu.hidden = false;
+      p.chip.setAttribute('aria-expanded', 'true');
+      // Under the chip's left edge, kept inside the bar.
+      pickMenu.style.left = `${Math.max(0, Math.min(p.chip.offsetLeft, chatBar.clientWidth - pickMenu.offsetWidth))}px`;
+      (pickMenu.querySelector('button[aria-selected="true"]:not([disabled])') || pickMenu.querySelector('button:not([disabled])'))?.focus();
+    }
+
+    /** Closes the open list; `refocus` puts the focus back on its chip. */
+    function closePicker(refocus) {
+      const p = openPick;
+      if (!p) return;
+      openPick = null;
+      pickHtml = '';
+      pickMenu.hidden = true;
+      pickMenu.innerHTML = '';
+      p.chip.setAttribute('aria-expanded', 'false');
+      if (refocus) p.chip.focus();
+    }
+
+    /** An entry picked: the chip shows it at once, and the extension applies it as the select's change did. */
+    function choose(p, value) {
+      p.value = value;
+      renderChip(p);
+      if (p === modePick) {
+        vscode.postMessage({ command: 'chatMode', mode: value });
+        describe();
+      } else if (p === modelPick) {
+        if (value) vscode.postMessage({ command: 'chatModel', model: value });
+      } else if (p === effortPick) {
+        vscode.postMessage({ command: 'chatEffort', effort: value });
+      }
+    }
+
+    if (pickMenu) {
+      for (const p of [modePick, modelPick, effortPick]) {
+        if (!p) continue;
+        p.chip.addEventListener('click', () => (openPick === p ? closePicker(true) : openPicker(p)));
+        p.chip.addEventListener('keydown', (e) => {
+          if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+            e.preventDefault();
+            if (openPick !== p) openPicker(p);
+          }
+        });
+      }
+      pickMenu.addEventListener('click', (e) => {
+        const b = e.target.closest('button[data-pick]');
+        const p = openPick;
+        if (!b || b.disabled || !p) return;
+        const entry = p.entries[Number(b.dataset.pick)];
+        closePicker(true);
+        if (entry && entry.value !== p.value) choose(p, entry.value);
+      });
+      pickMenu.addEventListener('keydown', (e) => {
+        const items = [...pickMenu.querySelectorAll('button:not([disabled])')];
+        const i = items.indexOf(document.activeElement);
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          closePicker(true);
+        } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+          e.preventDefault();
+          items[(i + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length]?.focus();
+        } else if (e.key === 'Home' || e.key === 'End') {
+          e.preventDefault();
+          (e.key === 'Home' ? items[0] : items.at(-1))?.focus();
+        } else if (e.key === 'Tab') {
+          // The focus goes back to the chip, and Tab carries on from there.
+          closePicker(true);
+        }
+      });
+      document.addEventListener('click', (e) => {
+        if (!openPick || e.target.closest('#chat-pick-menu, .chat-pick')) return;
+        // A click on nothing that takes the focus leaves it on the chip, not lost with the list.
+        const lost = !document.activeElement || document.activeElement === document.body || pickMenu.contains(document.activeElement);
+        closePicker(lost);
+      });
     }
 
     /**
@@ -615,24 +743,9 @@
     }
 
     if (chat && chatMode) {
-      chatMode.innerHTML = chat.modes.map((m) => `<option value="${esc(m.id)}" title="${esc(m.title)}">${esc(m.label)}</option>`).join('');
-      chatMode.value = chat.mode;
-      chatMode.addEventListener('change', () => {
-        vscode.postMessage({ command: 'chatMode', mode: chatMode.value });
-        describe();
-      });
-      if (chatModel && chat.models) {
-        chatModel.innerHTML = chat.models.map((m) => `<option value="${esc(m.id)}" title="${esc(`${m.id}: the latest ${m.label} model`)}">${esc(m.label)}</option>`).join('');
-        renderModel(chatStatus || {});
-        chatModel.addEventListener('change', () => {
-          if (chatModel.value) vscode.postMessage({ command: 'chatModel', model: chatModel.value });
-        });
-      }
-      if (chatEffort && chat.efforts) {
-        chatEffort.innerHTML = ['', ...chat.efforts].map((e) => `<option value="${esc(e)}">${esc(e || 'Default')}</option>`).join('');
-        renderEffort(chatStatus || {});
-        chatEffort.addEventListener('change', () => vscode.postMessage({ command: 'chatEffort', effort: chatEffort.value }));
-      }
+      renderMode(chatStatus || {});
+      renderModel(chatStatus || {});
+      renderEffort(chatStatus || {});
       // A button on the tab's own notice (Show Terminal): the extension acts on it.
       chatLive?.addEventListener('click', (e) => {
         const b = e.target.closest('button[data-notice]');
@@ -898,7 +1011,7 @@
       setMenu(false);
       if (target === 'here') {
         const sent = images.length ? images.map((im) => ({ mediaType: im.mediaType, data: im.data })) : undefined;
-        vscode.postMessage({ command: 'chatSend', text, images: sent, permissionMode: chatMode ? chatMode.value : undefined });
+        vscode.postMessage({ command: 'chatSend', text, images: sent, permissionMode: modePick ? modePick.value : undefined });
         return;
       }
       vscode.postMessage({ command: 'send', text, target, mode: mode(), pickModel: !!pickModel });

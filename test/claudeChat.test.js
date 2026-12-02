@@ -50,7 +50,7 @@ const {
   unsafeClaudeSessionId,
   userLine,
 } = require('../out/claudeChat');
-const { renderLive, chatStateMessage, permissionDetail } = require('../out/chatView');
+const { renderLive, chatStateMessage, permissionDetail, shortModelName } = require('../out/chatView');
 
 const fixture = fs
   .readFileSync(path.join(__dirname, 'fixtures', 'claude-stream', 'turn.jsonl'), 'utf8')
@@ -2853,6 +2853,42 @@ test('picking a model between turns switches the running process with set_model,
   // The same model again sends nothing.
   chat.setModel('sonnet');
   assert.equal(modelRequests(child).length, 1);
+});
+
+test("the model picker's chip shows a short name made from the model's full name (SA-212)", () => {
+  // Synthetic names in each shape Claude Code and the providers use.
+  const cases = [
+    ['claude-opus-5-5', 'Opus 5.5'],
+    ['claude-sonnet-4-6[1m]', 'Sonnet 4.6 (1M)'],
+    ['claude-haiku-4-5-20251001', 'Haiku 4.5'],
+    ['claude-opus-4-20250514', 'Opus 4'],
+    ['claude-3-5-sonnet-20241022', 'Sonnet 3.5'],
+    ['claude-3-opus-latest', 'Opus 3'],
+    ['us.anthropic.claude-sonnet-4-5-20250929-v1:0', 'Sonnet 4.5'],
+    ['anthropic.claude-opus-4-1-20250805-v1:0', 'Opus 4.1'],
+    ['claude-opus-4-1@20250805', 'Opus 4.1'],
+    ['CLAUDE-FABLE-2-0', 'Fable 2.0'],
+    // The aliases go by the picker's own labels.
+    ['opus', 'Opus'],
+    ['sonnet[1m]', 'Sonnet (1M)'],
+    ['haiku', 'Haiku'],
+    // Anything else shows as it is.
+    ['claude-stand-in', 'claude-stand-in'],
+    ['claude-sonnet-stand-in', 'claude-sonnet-stand-in'],
+    ['gpt-test-1', 'gpt-test-1'],
+    ['claude-opus-5-5-extra', 'claude-opus-5-5-extra'],
+    ['', ''],
+  ];
+  for (const [id, short] of cases) assert.equal(shortModelName(id), short, id);
+  // The page gets the short names with the full ones.
+  const s = chatStateMessage(undefined, 'ask', 0, false, 'claude-opus-5-5', undefined, { mode: false, model: { value: 'claude-sonnet-4-6[1m]', source: 'user' } });
+  assert.equal(s.model, 'claude-opus-5-5');
+  assert.equal(s.modelLabel, 'Opus 5.5');
+  assert.equal(s.defaultModel, 'claude-sonnet-4-6[1m]');
+  assert.equal(s.defaultModelLabel, 'Sonnet 4.6 (1M)');
+  const none = chatStateMessage(undefined, 'ask');
+  assert.equal(none.modelLabel, undefined);
+  assert.equal(none.defaultModelLabel, undefined);
 });
 
 test('a model picked during a turn is sent once the turn ends, before the queued message', async () => {

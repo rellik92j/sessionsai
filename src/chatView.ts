@@ -3,6 +3,7 @@
 
 import {
   AskQuestion,
+  CHAT_MODELS,
   ChatMessage,
   ChatStatus,
   LivePiece,
@@ -66,6 +67,35 @@ export const COPILOT_MODE_LABELS: Record<CopilotMode, { label: string; title: st
     note: 'every tool runs without asking, shell commands included.',
   },
 };
+
+/**
+ * The model picker's short name for a model (SA-212): an alias's label (`opus` → "Opus"), or the family and version of
+ * a full name (`claude-opus-5-5` → "Opus 5.5", `claude-3-5-sonnet-20241022` → "Sonnet 3.5"), with "(1M)" for the
+ * 1M-context variant (`[1m]`). A provider's prefix and suffix (`us.anthropic.…-v1:0`, `…@20250514`) and a date stamp
+ * are dropped. Anything else comes back as it is, so an unknown name still shows.
+ */
+export function shortModelName(id: string): string {
+  if (typeof id !== 'string' || !id) return '';
+  const oneM = /\[1m\]$/i.test(id);
+  let rest = oneM ? id.slice(0, -4) : id;
+  const tail = oneM ? ' (1M)' : '';
+  const alias = CHAT_MODELS.find((m) => m.id === rest.toLowerCase());
+  if (alias) return alias.label + tail;
+  rest = rest
+    .replace(/^(?:[a-z]{2,6}\.)?anthropic\./i, '')
+    .replace(/-v\d+(?::\d+)?$/i, '')
+    .replace(/@\d{8}$/, '')
+    .replace(/-(?:\d{8}|latest)$/i, '');
+  const cap = (w: string) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase();
+  const version = (major: string, minor?: string) => (minor ? `${major}.${minor}` : major);
+  // claude-<family>-<major>[-<minor>], as names have gone since Claude 4.
+  let m = /^claude-([a-z]+)-(\d{1,2})(?:-(\d{1,2}))?$/i.exec(rest);
+  if (m) return `${cap(m[1])} ${version(m[2], m[3])}${tail}`;
+  // claude-<major>[-<minor>]-<family>, as they went before.
+  m = /^claude-(\d{1,2})(?:-(\d{1,2}))?-([a-z]+)$/i.exec(rest);
+  if (m) return `${cap(m[3])} ${version(m[1], m[2])}${tail}`;
+  return id;
+}
 
 /** The picker's modes for a session's tool. */
 export const chatModes = (source: SessionSource = 'claude') =>
@@ -600,6 +630,7 @@ export function chatStateMessage(
   defaults?: { mode: boolean; modeSource?: SettingsSource; modeReported?: boolean; model?: FromSettings; effort?: FromSettings },
 ) {
   const t = status?.lastTurn;
+  const shownModel = model ?? status?.model;
   const last = t
     ? t.interrupted
       ? 'Last turn stopped'
@@ -621,11 +652,14 @@ export function chatStateMessage(
     modeSource: defaults?.mode ? (defaults.modeReported ? REPORTED_MODE_SOURCE : settingsSourceText(defaults.modeSource)) : undefined,
     // Claude Code only: the model and effort its settings give, shown on the pickers' Default entries.
     defaultModel: defaults?.model?.value,
+    // Its short name, for the closed picker (SA-212): the full name stays in the open menu and the tooltip.
+    defaultModelLabel: defaults?.model?.value ? shortModelName(defaults.model.value) : undefined,
     defaultModelSource: defaults?.model ? settingsSourceText(defaults.model.source, 'ANTHROPIC_MODEL') : undefined,
     defaultEffort: defaults?.effort?.value,
     defaultEffortSource: defaults?.effort ? settingsSourceText(defaults.effort.source, 'CLAUDE_CODE_EFFORT_LEVEL') : undefined,
     // Claude Code only: the model picker's value, and the full name of the model the process reported, for its tooltip.
-    model: model ?? status?.model,
+    model: shownModel,
+    modelLabel: shownModel ? shortModelName(shownModel) : undefined,
     modelId: status?.modelId,
     // Claude Code only: the effort picker's value ('' for Default), and the level to mark as the session's last.
     effort: effort?.picked ?? '',
