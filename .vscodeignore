@@ -13,6 +13,8 @@ tsconfig.json
 # Scratch files the release-manager writes in its worktree (notes, test .vsix) while preparing a release.
 .tmp/**
 releases/**
+# Drafts workers write for the user at the worktree root (untracked, never meant to ship).
+drafts/**
 docs/**
 CONTRIBUTING.md
 .gitignore
