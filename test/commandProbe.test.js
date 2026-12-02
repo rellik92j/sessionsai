@@ -197,6 +197,12 @@ test('against the stand-in claude: the list comes back and no session log is wri
     // Nothing under the config folder: no projects folder, so no session log.
     assert.deepEqual(fs.readdirSync(config), []);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    // On Windows the stand-in can still hold its folder for a moment after it exits (EPERM), so retry, and never let
+    // a cleanup error replace the test's own result.
+    try {
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    } catch (err) {
+      console.warn(`Left the test folder ${root} behind: ${err.code ?? err.message}`);
+    }
   }
 });
