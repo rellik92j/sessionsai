@@ -37,7 +37,7 @@ Everything the extension runs is bundled into `dist/extension.js` by esbuild. Th
 | `src/claudeChat.ts`, `src/chatView.ts` | Chat here: the long-lived `claude -p --resume` process and its permission requests, and what the tab shows below the transcript (the streaming reply, permission cards, waiting messages, hook notices, and the to-do panel above the chat bar) |
 | `src/chatNotify.ts` | Chat here notifications: which finished replies and waiting cards are new since the tab was last looked at |
 | `src/slashCommands.ts` | The `/` menu in Chat here: Claude Code's slash commands and skills with their descriptions, and the commands Chat here handles itself |
-| `src/commandProbe.ts` | The `/` menu of a folder with no list yet: one short `claude -p` process in the folder, with no session, that asks `initialize` for the folder's commands and skills |
+| `src/commandProbe.ts` | The `/` menu before a tab's first message: one short `claude -p` process in the folder, with no session, that asks `initialize` for the folder's commands and skills (for a folder with no list yet, and once per window for one with a stored list) |
 | `src/copilotChat.ts` | Chat here for Copilot CLI sessions: one `copilot --resume=<id> --output-format json` process per message, its JSON output, and the tool allowances each mode grants |
 | `src/copilotProcess.ts` | Starting and stopping one Copilot CLI turn's process tree, so **Stop** also ends the commands Copilot started |
 | `src/launchFolder.ts` | The folder a CLI is started in (on Windows, with the drive letter in upper case, as Claude Code keys its project settings and checks agent worktrees by it; see `docs/dev/claude-stream-json.md` section 8) |

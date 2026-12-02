@@ -1709,7 +1709,19 @@ What the chat does with this (`src/commandProbe.ts`, and `commandsFromInitialize
    the reply, a refusal, 20 s without a reply) is logged to the SessionsAI Chat output channel, the menu keeps the
    provisional list and its mark, nothing shows in the chat, and that folder is not probed again for 10 minutes.
 5. **Never for Copilot CLI**, whose tabs have no `/` menu. MCP servers' prompts (`--strict-mcp-config` starts none)
-   are not in the probe's list; the first turn's `init` brings them.
+   are not in the probe's list; the first turn's `init` brings them, and a probe after that keeps them (point 7).
+6. **A folder with a stored list is checked too (SA-193),** so a skill added to `.claude/skills/` since the list was
+   stored shows before the first message. When the menu opens in a tab whose chat has not started, the page asks once,
+   and the same probe runs, at most once per folder per window, answered or not. The menu shows the stored list at
+   once and is sent the reply only when it differs; it updates in place, open or not. A list a turn's `init` brought
+   in this window while the probe ran wins. A probe that fails is logged, the stored list stays, and nothing shows in
+   the chat. A tab whose chat has started asks nothing, since each turn's `init` brings the list.
+7. **The MCP prompts of the list the reply replaces stay** (`withMcpPrompts`). Claude Code names an MCP server's prompt
+   `mcp__<server>__<prompt>` in `slash_commands`, as its own code builds the command's name (read in the `2.1.33x`
+   bundle; not run against a server with prompts). The probe starts no MCP server, so its reply never has them. Each
+   one in the folder's list that the reply lacks goes back after the name it followed there, with its description,
+   and the "differs" check runs after that, so a folder whose list has not changed is sent nothing and stores the
+   same list. A turn's `init` still replaces the whole list, so a prompt that is gone goes then.
 
 ### A `/name` later in the message (SA-188)
 

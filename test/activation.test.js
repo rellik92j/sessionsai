@@ -3043,6 +3043,180 @@ setInterval(() => {}, 1000);
   }
 });
 
+test("Chat here: a folder's stored / list is checked by a probe once per window when / is typed, and the menu follows a reply that differs (SA-193)", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-chat-'));
+  const projectsDir = path.join(root, 'claude');
+  const folders = { repo: path.join(root, 'repo'), same: path.join(root, 'same'), broken: path.join(root, 'broken') };
+  // Two sessions in repo, one each in the others.
+  const IDS = {
+    repo: '7d7d7d7d-1111-4222-8333-944455556601',
+    repo2: '7d7d7d7d-1111-4222-8333-944455556602',
+    same: '7d7d7d7d-1111-4222-8333-944455556603',
+    broken: '7d7d7d7d-1111-4222-8333-944455556604',
+  };
+  // The probe's stand-in: in `broken` it fails before answering; elsewhere it lists here-skill, late-skill (a skill
+  // added since the list was stored) and a built-in, and no MCP prompt, as the probe starts no MCP server. A chat's
+  // turn (a user line) gets an init that lists the same three.
+  const standIn = path.join(root, 'probe-stand-in.js');
+  const reply = { commands: [
+    { name: 'here-skill', description: 'A synthetic skill of this folder. (project)', argumentHint: '' },
+    { name: 'late-skill', description: 'A synthetic skill added later. (project)', argumentHint: '' },
+    { name: 'compact', description: 'Free up context', argumentHint: '', builtin: true },
+  ] };
+  fs.mkdirSync(root, { recursive: true });
+  fs.writeFileSync(
+    standIn,
+    `const path = require('path');
+if (path.basename(process.cwd()) === 'broken') {
+  process.stderr.write('Error: synthetic failure\\n');
+  process.exit(1);
+}
+let buf = '';
+process.stdin.on('data', (d) => {
+  buf += d;
+  let i;
+  while ((i = buf.indexOf('\\n')) >= 0) {
+    const msg = JSON.parse(buf.slice(0, i));
+    buf = buf.slice(i + 1);
+    if (msg.request?.subtype === 'initialize') {
+      process.stdout.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: ${JSON.stringify(reply)} } }) + '\\n');
+    } else if (msg.type === 'user') {
+      process.stdout.write(JSON.stringify({ type: 'system', subtype: 'init', session_id: ${JSON.stringify(IDS.repo)}, model: 'claude-test', permissionMode: 'default', slash_commands: ['here-skill', 'late-skill', 'compact'], skills: ['here-skill', 'late-skill'], terminal_slash_commands: [] }) + '\\n');
+      process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'ok', duration_ms: 5 }) + '\\n');
+    }
+  }
+});
+process.stdin.on('end', () => setTimeout(() => process.exit(0), 50));
+setInterval(() => {}, 1000);
+`,
+  );
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const spawned = [];
+  cp.spawn = (exe, args, opts) => {
+    if (exe !== process.execPath || !args.includes('--input-format')) {
+      return realSpawn(exe, args, opts);
+    }
+    const child = realSpawn(process.execPath, [standIn], opts);
+    spawned.push(Object.assign(child, { args, cwd: opts?.cwd }));
+    return child;
+  };
+  const composer = (html) => JSON.parse(/data-composer="([^"]*)"/.exec(html)[1].replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&'));
+  const key = (dir) => (process.platform === 'win32' ? path.normalize(dir).toLowerCase() : path.normalize(dir));
+  const { commandsFromInitialize } = require('../out/slashCommands');
+  try {
+    for (const [name, dir] of Object.entries(folders)) {
+      for (const skill of ['here-skill', 'late-skill']) fs.mkdirSync(path.join(dir, '.claude', 'skills', skill), { recursive: true });
+      for (const id of Object.keys(IDS).filter((k) => k.replace(/2$/, '') === name).map((k) => IDS[k])) {
+        const sessionDir = path.join(projectsDir, `C--${name}`);
+        writeSession(sessionDir, id, [
+          { type: 'user', message: { content: `Start the refresh test ${id.slice(-2)}` }, cwd: dir, uuid: `s-${id}-1`, timestamp: new Date().toISOString() },
+          { type: 'assistant', message: { id: `m-${id}`, content: [{ type: 'text', text: 'Ready.' }] }, uuid: `s-${id}-2`, timestamp: new Date().toISOString() },
+        ]);
+        const old = new Date(Date.now() - 60_000);
+        fs.utimesSync(path.join(sessionDir, `${id}.jsonl`), old, old);
+      }
+    }
+    // Stored by an earlier window's chats, each with an MCP prompt the probe does not list: repo's and broken's lists
+    // from before late-skill was added; same's as the probe will find it.
+    const prompt = { description: 'Summarize a synthetic doc (MCP)', argumentHint: '<doc>' };
+    const before = {
+      commands: ['here-skill', 'mcp__docs__summarize', 'compact'],
+      skills: ['here-skill'],
+      terminal: [],
+      details: { 'here-skill': { description: 'A synthetic skill of this folder. (project)' }, mcp__docs__summarize: prompt },
+    };
+    const probed = JSON.parse(JSON.stringify(commandsFromInitialize(reply, ['here-skill', 'late-skill'])));
+    const sameBefore = { ...probed, commands: [...probed.commands, 'mcp__docs__summarize'], details: { ...probed.details, mcp__docs__summarize: prompt } };
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none'), claudeCommand: process.execPath, reuseTranscriptTab: false },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+      memento: {
+        slashCommands: {
+          [key(folders.repo)]: before,
+          [key(folders.same)]: sameBefore,
+          [key(folders.broken)]: before,
+        },
+      },
+    };
+    const posts = () => state.panelPosts.filter((m) => m.type === 'chatCommands');
+    await activateWithSidebar(state);
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${IDS.repo}` });
+    const [panel] = state.panels;
+    // Drawn with the stored list at once, not marked; opening the tab started nothing.
+    const chat = composer(panel.webview.html).chat;
+    assert.deepEqual(chat.commands.map((c) => c.name).slice(5), ['here-skill', 'mcp__docs__summarize', 'compact']);
+    assert.equal(chat.commandsProvisional, undefined);
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(spawned.length, 0);
+
+    // `/` typed: one probe in the folder; its reply differs, so the menu follows it in place and it is stored. The
+    // stored MCP prompt, which the probe cannot list, stays where it was, in the menu and in storage.
+    await panel.onMessage({ command: 'slashCommands', provisional: false });
+    assert.equal(spawned.length, 1, 'one probe for the folder');
+    assert.equal(path.resolve(spawned[0].cwd), path.resolve(folders.repo));
+    assert.equal(posts().length, 1, 'the menu is sent the new list');
+    const menu = posts()[0];
+    assert.equal(menu.provisional, undefined);
+    assert.deepEqual(menu.commands.map((c) => c.name).slice(5), ['here-skill', 'mcp__docs__summarize', 'late-skill', 'compact']);
+    assert.equal(menu.commands.find((c) => c.name === 'late-skill').kind, 'skill');
+    assert.equal(menu.commands.find((c) => c.name === 'late-skill').description, 'A synthetic skill added later. (project)');
+    assert.equal(menu.commands.find((c) => c.name === 'mcp__docs__summarize').description, prompt.description);
+    assert.deepEqual(state.memento.slashCommands[key(folders.repo)].commands, ['here-skill', 'mcp__docs__summarize', 'late-skill', 'compact']);
+    assert.deepEqual(state.memento.slashCommands[key(folders.repo)].details.mcp__docs__summarize, prompt);
+
+    // Once per folder per window: the same tab asking again, and another tab in the folder, start nothing.
+    await panel.onMessage({ command: 'slashCommands', provisional: false });
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${IDS.repo2}` });
+    const second = state.panels[1];
+    assert.deepEqual(composer(second.webview.html).chat.commands.map((c) => c.name).slice(5), ['here-skill', 'mcp__docs__summarize', 'late-skill', 'compact'], 'a tab drawn later has the new list');
+    await second.onMessage({ command: 'slashCommands', provisional: false });
+    assert.equal(spawned.length, 1, 'the folder was probed again');
+    assert.equal(posts().length, 1);
+
+    // A reply the same as the stored list but for its MCP prompt: probed, but the menu is sent nothing, and the stored
+    // list is as it was.
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${IDS.same}` });
+    await state.panels[2].onMessage({ command: 'slashCommands', provisional: false });
+    assert.equal(spawned.length, 2);
+    assert.equal(posts().length, 1, 'an unchanged list was sent');
+    assert.deepEqual(state.memento.slashCommands[key(folders.same)], sameBefore);
+
+    // A probe that fails: the stored list stays as it was, nothing is sent, no error is shown, and it is not tried again.
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${IDS.broken}` });
+    const broken = state.panels[3];
+    await broken.onMessage({ command: 'slashCommands', provisional: false });
+    assert.equal(spawned.length, 3);
+    assert.deepEqual(state.memento.slashCommands[key(folders.broken)], before);
+    assert.equal(posts().length, 1);
+    assert.equal(state.panelPosts.filter((m) => /error|fail/i.test(m.type)).length, 0, JSON.stringify(state.panelPosts.map((m) => m.type)));
+    await broken.onMessage({ command: 'slashCommands', provisional: false });
+    assert.equal(spawned.length, 3, 'the failed folder was probed again');
+
+    // A chat's turn in repo: its init, which lists no MCP prompt, replaces the whole list, so the prompt goes.
+    await panel.onMessage({ command: 'chatSend', text: 'hello' });
+    await waitFor(() => posts().length >= 2 && !posts().at(-1).commands.some((c) => c.name === 'mcp__docs__summarize'), 'the init list without the prompt');
+    assert.ok(spawned[3].args.includes('--resume'), 'a chat, not a probe');
+    assert.deepEqual(posts().at(-1).commands.map((c) => c.name).slice(5), ['here-skill', 'late-skill', 'compact']);
+    assert.deepEqual(state.memento.slashCommands[key(folders.repo)].commands, ['here-skill', 'late-skill', 'compact']);
+    await waitFor(() => state.panelPosts.filter((m) => m.type === 'chatState').at(-1)?.busy === false, 'the turn to end');
+
+    for (const p of state.panels) await p.dispose();
+    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
+    assert.deepEqual(state.errors, []);
+  } finally {
+    cp.spawn = realSpawn;
+    await stopStandInsAndRemove(root, spawned);
+  }
+});
+
 test("Chat here: the @ menu's list is the session folder's files, sent when the page asks, empty once the folder is gone (SA-124)", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-chat-'));
   const projectsDir = path.join(root, 'claude');

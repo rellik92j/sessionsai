@@ -4,7 +4,7 @@
 
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { assert, chatHere, click, clickMenuItem, events, frameWith, logPath, logText, logged, MARKDOWN_PREVIEW, markdownPreviewOpen, modal, openCommandPalette, openTranscript, send, sidebar, sidebarMenu, tab, textDiffShows, transcript, waitEvent, waitFor, withEditorAssociations } from '../harness.mjs';
+import { assert, chatHere, click, clickMenuItem, events, frameWith, logPath, logText, logged, MARKDOWN_PREVIEW, markdownPreviewOpen, modal, openCommandPalette, openTranscript, resetWorkbench, send, sidebar, sidebarMenu, tab, textDiffShows, transcript, waitEvent, waitFor, withEditorAssociations } from '../harness.mjs';
 
 const FIRST_LINE = 'Line 2 of the stand-in reply.';
 const LAST_LINE = 'Line 12 of the stand-in reply. Done.';
@@ -3216,6 +3216,61 @@ const SCENARIOS = [
       } finally {
         rmSync(userSkills, { recursive: true, force: true });
       }
+    },
+  },
+  {
+    name: 'slash-menu-skill-added',
+    prompt: 'E2E the / menu after a skill is added',
+    log: unseenFolderLog('skill-added', 'E2E the / menu after a skill is added'),
+    async run(ctx) {
+      const dir = makeUnseenFolder(ctx, 'skill-added');
+      const late = path.join(dir, '.claude', 'skills', 'e2e-skill-late');
+      // The folder names an MCP server, so a chat lists its prompt; the probe, which starts no MCP server, does not.
+      const prompt = '/mcp__e2e-docs__summarize';
+      writeFileSync(path.join(dir, '.mcp.json'), JSON.stringify({ mcpServers: { 'e2e-docs': { command: 'e2e-none' } } }));
+      // A turn first, so its init stores the folder's list, with the MCP prompt and before the new skill is there.
+      let frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, 'Hello before the skill is added.');
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 20_000);
+      // The tab closes, which ends its chat, and the skill is added to the folder.
+      await resetWorkbench(ctx.page);
+      await waitEvent(ctx.s, ctx.id, 'exit', () => true, 10_000);
+      mkdirSync(late, { recursive: true });
+      writeFileSync(path.join(late, 'SKILL.md'), '---\nname: e2e-skill-late\ndescription: Synthetic skill added after the list was stored.\n---\nSay hello.\n');
+      // A new chat in the folder: the stored list shows at once, unmarked, and a `/` checks it in the background.
+      const from = eventMark(ctx);
+      frame = await openTranscript(ctx);
+      await chatHere(frame);
+      const f = await transcript(ctx);
+      await f.click('#composer-input');
+      await ctx.page.keyboard.type('/e2e');
+      await waitFor('the / menu to open', () => slashOpen(ctx), 5_000);
+      assert(await slashRow(f, '/e2e-skill'), 'the stored list is not shown');
+      assert(await slashRow(f, prompt), 'the stored MCP prompt is not shown');
+      assert(!(await slashFoot(f)), `the stored list is marked: ${await slashFoot(f)}`);
+      // The probe's reply has the new skill: the open menu shows it in place, as a skill with its description.
+      await waitFor('the added skill in the open menu', async () => (await slashRow(await transcript(ctx), '/e2e-skill-late'))?.note === 'Synthetic skill added after the list was stored. (project)', 10_000);
+      const g = await transcript(ctx);
+      assert(await slashOpen(ctx), 'the menu closed');
+      assert((await slashRow(g, '/e2e-skill-late')).kind === 'skill', `the new row: ${JSON.stringify(await slashRow(g, '/e2e-skill-late'))}`);
+      // The probe's reply has no MCP prompt, and the stored one stays, as a command with its description.
+      const kept = await slashRow(g, prompt);
+      assert(kept?.note === 'Synthetic prompt of the e2e-docs MCP server' && kept.kind !== 'skill', `the MCP prompt after the probe: ${JSON.stringify(kept)}`);
+      assert((await composerText(ctx)) === '/e2e', `the box changed: ${JSON.stringify(await composerText(ctx))}`);
+      // One probe, in the folder, and no chat started; no message was sent.
+      const started = probeEvents(ctx, from).filter((e) => e.event === 'commands-probe-start');
+      assert(started.length === 1, `${started.length} probes started`);
+      assert(path.resolve(started[0].cwd).toLowerCase() === path.resolve(dir).toLowerCase(), `the probe ran in ${started[0].cwd}`);
+      await waitFor('the probe to exit', () => probeEvents(ctx, from).some((e) => e.event === 'commands-probe-exit'), 10_000);
+      assert(!events(ctx.s).some((e) => e.i >= from && e.event === 'start'), 'a chat process started');
+      // The folder was checked in this window: a `/` again starts nothing.
+      await g.fill('#composer-input', '');
+      await ctx.page.keyboard.type('/');
+      await waitFor('the / menu to open again', () => slashOpen(ctx), 5_000);
+      await new Promise((r) => setTimeout(r, 1_000));
+      assert(probeEvents(ctx, from).filter((e) => e.event === 'commands-probe-start').length === 1, 'a second probe started');
+      await (await transcript(ctx)).fill('#composer-input', '');
     },
   },
   {

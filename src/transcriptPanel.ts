@@ -69,7 +69,7 @@ import { PermissionDiffs } from './permissionDiff';
 import { diffFile } from './proposedEdit';
 import { imagesLabel, LoggedImage, LOGGED_IMAGE_TYPES, parseTranscript, SessionInfo, SubagentRun, TranscriptEntry, TranscriptPart, TurnStats } from './sessionParser';
 import { findSubagentRun, readSubagentRuns } from './sessionStore';
-import { commandsFromInitialize, fallbackReported, loadReported, ReportedCommands, sameReported, SlashCommand, slashMenu, storedKinds, storedNewest, storeReported } from './slashCommands';
+import { commandsFromInitialize, fallbackReported, loadReported, ReportedCommands, sameReported, SlashCommand, slashMenu, storedKinds, storedNewest, storeReported, withMcpPrompts } from './slashCommands';
 import { debounceWithMaxWait, progressCounts, SubagentProgress, SubagentProgressReader } from './subagentProgress';
 import { parseTranscriptAndTasks } from './transcripts';
 import { diffBlocks, logSignature } from './transcriptUpdate';
@@ -639,8 +639,13 @@ export class TranscriptPanels {
   private readonly slashCommands = new Map<string, ReportedCommands>();
   /** "Check now" on the Plan usage line: one short CLI process at a time, started by a click or by autoCheckLimits. */
   private readonly usageChecker = new UsageChecker({ launch: usageCheckLaunch, spawn: spawnChat, log: (line) => logChat(line) });
-  /** The `/` menu of a folder with no list yet: one short CLI process per folder, asked `initialize` (SA-187). */
+  /** The `/` menu's probe: one short CLI process per folder at a time, asked `initialize` (SA-187, SA-193). */
   private readonly commandsProber = new CommandsProber({ launch: usageCheckLaunch, spawn: spawnChat, log: (line) => logChat(line) });
+  /**
+   * The folders a probe was started for in this window, answered or not. A folder with a list is probed again only
+   * when it is not in here, so once per window at most (SA-193); one with no list yet follows the prober's own retry.
+   */
+  private readonly commandsChecked = new Set<string>();
   /** When a usage check was last started, by a click or by itself (or skipped for want of Claude Code). */
   private usageTriedAt?: number;
   /**
@@ -1176,28 +1181,43 @@ export class TranscriptPanels {
   }
 
   /**
-   * The page of a Claude Code tab whose folder has no list yet asks for one (`/` typed): one short process in the
-   * folder answers `initialize`, whose reply is the folder's list (SA-187). A probe that fails is logged, and the menu
-   * keeps what it shows. A list that a chat's `init` brought in the meantime wins.
+   * `/` typed in a Claude Code tab with no chat of its own yet: one short process in the folder answers `initialize`,
+   * whose reply is the folder's list. For a folder with no list, so the menu shows this folder's own (SA-187); for one
+   * with a stored list, at most once per folder in this window, so a skill added since shows before the next message
+   * (SA-193). The menu shows what it has meanwhile and follows a reply that differs. A probe that fails is logged, and
+   * the list stays as it was. A list that a chat's `init` brought in the meantime wins. `provisional`: the page shows
+   * another folder's list.
    */
-  private async probeCommands(tab: TranscriptTab): Promise<void> {
+  private async probeCommands(tab: TranscriptTab, provisional: boolean): Promise<void> {
     const session = tab.session;
     const folder = commandsFolder(session);
     // A chat of the tab's own has sent a message, so its turn's `init` brings the list: no second process for it.
     if (tab.run || tab.chat || !isClaude(session) || !folder) {
       return;
     }
-    if (this.reportedCommands(session)) {
-      // The page was drawn before the folder's list came: it has it now.
-      panelPost(tab, { type: 'chatCommands', commands: this.commandsMenu(session).commands });
-      return;
+    const had = !!this.reportedCommands(session);
+    if (had) {
+      if (provisional) {
+        // The page was drawn before the folder's list came: it has it now.
+        panelPost(tab, { type: 'chatCommands', commands: this.commandsMenu(session).commands });
+      }
+      if (this.commandsChecked.has(folder)) {
+        return;
+      }
     }
     const cwd = launchFolder(projectPath(session));
     if (!cwd || !existsSync(cwd)) {
       return;
     }
-    const r = await this.commandsProber.probe(folder, cwd);
-    if (!r?.ok || this.reportedCommands(session)) {
+    const before = this.slashCommands.get(folder);
+    const probe = this.commandsProber.probe(folder, cwd);
+    if (!probe) {
+      return;
+    }
+    this.commandsChecked.add(folder);
+    const r = await probe;
+    // A chat's `init` that came meanwhile is newer than what the probe asked for.
+    if (!r.ok || (had ? this.slashCommands.get(folder) !== before : this.reportedCommands(session))) {
       return;
     }
     const kinds = storedKinds(this.storedCommands());
@@ -1206,7 +1226,8 @@ export class TranscriptPanels {
       logChat(`Commands probe in ${cwd}: the initialize reply has no commands list`);
       return;
     }
-    this.keepCommands(folder, reported);
+    // The probe starts no MCP server: the list it replaces keeps its MCP prompts until a chat's `init` says otherwise.
+    this.keepCommands(folder, withMcpPrompts(reported, this.reportedCommands(session)));
   }
 
   /** A chat's `init` listed the slash commands: kept, stored, and sent to every shown tab of a session in that folder. */
@@ -1611,8 +1632,9 @@ export class TranscriptPanels {
         return;
       }
       if (msg?.command === 'slashCommands') {
-        // `/` typed in a tab whose menu is another folder's list (SA-187): this folder's own, from a short probe.
-        await this.probeCommands(tab);
+        // `/` typed: this folder's own list from a short probe, when the menu is another folder's (SA-187) or this
+        // folder's stored one has not been checked in this window (SA-193).
+        await this.probeCommands(tab, msg.provisional === true);
         return;
       }
       if (msg?.command === 'loadImages') {
