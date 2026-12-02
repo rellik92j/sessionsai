@@ -3,7 +3,8 @@
 // No VS Code imports here so it can be unit-tested with plain Node.
 
 import { promises as fs } from 'fs';
-import { fileBeforeFromLogLine, FileBeforeRef, TranscriptEntry, TranscriptPart } from './sessionParser';
+import { DIFF_TOOLS, proposedContent } from './proposedEdit';
+import { fileBeforeFromLogLine, FileBeforeRef, LogRecordRef, originalFileOf, PatchHunk, patchHunks, TranscriptEntry, TranscriptPart } from './sessionParser';
 import { fileAccess, filePathOf } from './tools';
 
 type ToolPart = Extract<TranscriptPart, { kind: 'tool_use' }>;
@@ -98,4 +99,166 @@ export async function readFilesBeforeSession(logFile: string, entries: readonly 
 /** The file as it was before the session's first change of it; see readFilesBeforeSession. */
 export async function readFileBeforeSession(logFile: string, entries: readonly TranscriptEntry[], path: string): Promise<string | undefined> {
   return (await readFilesBeforeSession(logFile, entries, [path]))[0];
+}
+
+// ---------- one edit as a diff (SA-168) ----------
+
+/** The two sides of one edit's diff, and whether they are the changed text alone (`span`) rather than the whole file. */
+export interface EditSides {
+  before: string;
+  after: string;
+  span: boolean;
+}
+
+/** What stands between two hunks, or two edits of a MultiEdit, on both sides of a diff of the changed text alone. */
+const BETWEEN = '⋯';
+
+const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+
+/**
+ * Whether a tool row offers to open its change in VS Code's diff editor: an Edit, MultiEdit or Write (or another
+ * source's call with a replaced and replacement text) on a named file, with an id to ask for it by, that did not fail.
+ */
+export function canOpenEditDiff(p: ToolPart): boolean {
+  return !!p.id && !p.result?.isError && !!filePathOf(p.args) && (DIFF_TOOLS.has(p.name) || !!p.diff);
+}
+
+/** The record's `toolUseResult`, from the text of the line `ref` names, or undefined when that line is not it any more. */
+function useResultFromLogLine(lineText: string, ref: LogRecordRef): Record<string, unknown> | undefined {
+  let r: any;
+  try {
+    // trim, as numberedRecords does: a byte-order mark on line 0, a `\r` from CRLF line ends.
+    r = JSON.parse(lineText.trim());
+  } catch {
+    return undefined;
+  }
+  if (!isRecord(r) || (ref.uuid !== undefined && r.uuid !== ref.uuid)) {
+    return undefined;
+  }
+  return isRecord(r.toolUseResult) ? r.toolUseResult : undefined;
+}
+
+/**
+ * What the call ran with, whole: its result's `oldString`/`newString` (Edit), `content` (Write) or `edits`
+ * (MultiEdit), which are what was applied, the user's version included (SA-157); otherwise its input as the transcript
+ * kept it, when that is whole (a cut input is not JSON any more).
+ */
+function ranWith(call: ToolPart, u: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
+  if (u) {
+    if (call.name === 'Write' && typeof u.content === 'string') {
+      return { content: u.content };
+    }
+    if (call.name === 'Edit' && typeof u.oldString === 'string' && typeof u.newString === 'string') {
+      return { old_string: u.oldString, new_string: u.newString, replace_all: u.replaceAll === true };
+    }
+    if (call.name === 'MultiEdit' && Array.isArray(u.edits)) {
+      return { edits: u.edits };
+    }
+  }
+  try {
+    const input = JSON.parse(call.input);
+    return isRecord(input) ? input : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The lines of logged hunks before and after, context on both sides, with BETWEEN between hunks. */
+function hunkSides(hunks: readonly PatchHunk[]): { before: string; after: string } {
+  const a: string[] = [];
+  const b: string[] = [];
+  hunks.forEach((h, i) => {
+    if (i) {
+      a.push(BETWEEN);
+      b.push(BETWEEN);
+    }
+    for (const line of h.lines) {
+      if (line[0] === ' ' || line[0] === '-') {
+        a.push(line.slice(1));
+      }
+      if (line[0] === ' ' || line[0] === '+') {
+        b.push(line.slice(1));
+      }
+    }
+  });
+  return { before: a.length ? `${a.join('\n')}\n` : '', after: b.length ? `${b.join('\n')}\n` : '' };
+}
+
+/**
+ * One edit's diff, from the call and its result record's `toolUseResult` (`u`, when the log has it):
+ * - with the file before it (`originalFile`, or empty for a Write that created the file), the whole file before
+ *   against the whole file after: the call applied to it (proposedContent, as Claude Code's Edit applies it), or the
+ *   Write's content;
+ * - otherwise the changed text alone (`span`): an Edit's old text against its new text, a MultiEdit's edits one after
+ *   another, a Write's logged hunks, or the replaced and replacement text the transcript kept.
+ * Undefined when there is nothing to show: a Write over a file the log has neither the file before nor hunks for.
+ */
+export function editSides(call: ToolPart, u: Record<string, unknown> | undefined): EditSides | undefined {
+  const input = ranWith(call, u);
+  const created = !!call.fileBefore && 'created' in call.fileBefore;
+  const before = created ? '' : u && originalFileOf(u);
+  if (before !== undefined && input) {
+    const done = proposedContent(call.name, input, created ? undefined : before);
+    if (done && !done.problem) {
+      return { before, after: done.content, span: false };
+    }
+  }
+  const str = (v: unknown) => (typeof v === 'string' ? v : undefined);
+  if (input && call.name !== 'Write') {
+    const oldText = str(input.old_string);
+    const newText = str(input.new_string);
+    if (oldText !== undefined && newText !== undefined) {
+      return { before: oldText, after: newText, span: true };
+    }
+    if (Array.isArray(input.edits)) {
+      const edits = input.edits.filter((e): e is Record<string, string> => isRecord(e) && typeof e.old_string === 'string' && typeof e.new_string === 'string');
+      if (edits.length) {
+        const join = (key: string) => edits.map((e) => e[key].replace(/\n$/, '')).join(`\n${BETWEEN}\n`);
+        return { before: join('old_string'), after: join('new_string'), span: true };
+      }
+    }
+  }
+  const hunks = (u && patchHunks(u.structuredPatch)) ?? (call.patch?.length ? call.patch : undefined);
+  if (call.name === 'Write' && hunks) {
+    return { ...hunkSides(hunks), span: true };
+  }
+  if (call.diff) {
+    return { before: call.diff.before, after: call.diff.after, span: true };
+  }
+  return undefined;
+}
+
+/** One edit's diff (editSides), reading its result record from the log at `logFile` when the call says where it is. */
+export async function readEditSides(logFile: string, call: ToolPart): Promise<EditSides | undefined> {
+  let u: Record<string, unknown> | undefined;
+  const ref = call.resultRef;
+  if (ref) {
+    try {
+      const line = (await readLines(logFile, [ref.line])).get(ref.line);
+      u = line === undefined ? undefined : useResultFromLogLine(line, ref);
+    } catch {
+      // The log cannot be read: what the transcript kept is shown.
+    }
+  }
+  return editSides(call, u);
+}
+
+/** The last part of a path, whichever separator it uses (a Windows session's log read elsewhere). */
+const baseName = (file: string) => file.split(/[\\/]/).filter(Boolean).pop() ?? file;
+
+/**
+ * An edit's diff title: the file's name, which of the transcript's edits of it this is (by `calls`, the ones that offer
+ * a diff, in order), and, when the diff is of the changed text alone, that it is.
+ */
+export function editDiffTitle(calls: readonly ToolPart[], call: ToolPart, span: boolean): string {
+  const file = filePathOf(call.args) ?? '';
+  const same = calls.filter((c) => filePathOf(c.args) === file);
+  const n = same.indexOf(call) + 1;
+  const which = n ? `, edit ${n} of ${same.length}` : '';
+  return `${baseName(file)}${which}${span ? ', changed text only' : ''}`;
+}
+
+/** The calls of `entries` that offer a diff (canOpenEditDiff), in order. */
+export function editDiffCalls(entries: readonly TranscriptEntry[]): ToolPart[] {
+  return entries.flatMap((e) => e.parts.filter((p): p is ToolPart => p.kind === 'tool_use' && canOpenEditDiff(p)));
 }

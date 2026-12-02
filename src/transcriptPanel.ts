@@ -61,6 +61,7 @@ import {
 import { LiveProcess, LiveSessions, LiveTaskProgress, liveWarning, readRunningTasks, renderLiveNotice, RunningTask, settleWaitingFromDisk, tasksOf } from './liveSessions';
 import { launchFolder } from './launchFolder';
 import { changeCounts, editChange, renderChange } from './lineDiff';
+import { canOpenEditDiff, editDiffCalls, editDiffTitle, readEditSides } from './loggedEdits';
 import { fixImageRanges, readLoggedImages } from './loggedImages';
 import { renderMarkdown } from './markdown';
 import { projectName, projectPath, SessionModel } from './model';
@@ -79,6 +80,7 @@ import { Billing, BillingInfo, normalizeBilling, sameBilling, StoredBilling } fr
 import { LimitsView, limitsView, mergeLimits, normalizeLimits, UsageLimits } from './usageLimits';
 import { spendLimit, SpendView, spendView } from './apiSpend';
 import { openTextDiff } from './textDiff';
+import { filePathOf } from './tools';
 
 type ToolPart = Extract<TranscriptPart, { kind: 'tool_use' }>;
 
@@ -188,6 +190,11 @@ interface TranscriptTab {
    * image by that id when its thumbnail comes into view, and only these are read (readLoggedImages).
    */
   images?: { file: string; byId: Map<string, LoggedImage> };
+  /**
+   * The edits as last drawn that offer Open diff, in order, and the log they are in. The page asks for one by its tool
+   * call's id, and its text is read from the log only then (openEditDiff).
+   */
+  edits?: { file: string; calls: ToolPart[] };
   /**
    * A new Claude Code session not started yet (New Session, Chat Here): `session` is a stand-in (draftSession) with no
    * log, and no process runs until the first message. `sessionId` is set once that process's `init` names the session;
@@ -1878,6 +1885,11 @@ export class TranscriptPanels {
             vscode.env.openExternal(vscode.Uri.parse(msg.arg));
           }
           break;
+        case 'openEditDiff':
+          if (typeof msg.arg === 'string') {
+            await openEditDiff(tab, msg.arg);
+          }
+          break;
         case 'compareFile':
         case 'showEdits': {
           const file = tab.insights?.changed.find((f) => f.path === msg.arg);
@@ -2629,6 +2641,7 @@ export class TranscriptPanels {
     tab.sideHtml = parts.side;
     tab.shown = { file, sig, blocks: parts.blocks, shape: parts.shape };
     tab.images = { file, byId: promptImages(entries) };
+    tab.edits = { file, calls: editDiffCalls(entries) };
     this.watchRun(tab);
     this.watchSubagents(tab);
     if (forgot && !full && shown && shown.shape === parts.shape) {
@@ -3027,6 +3040,57 @@ async function compareWithBeforeSession(session: SessionInfo, file: string): Pro
   return true;
 }
 
+const EDIT_SCHEME = 'sessionsai-edit';
+/** The sides of the edit diffs opened (openEditDiff), by their URIs' query, oldest first. */
+const editTexts = new Map<string, string>();
+/** Sides kept for the provider: the last 20 diffs. VS Code keeps an open document's text itself. */
+const MAX_EDIT_TEXTS = 40;
+/** What a side no longer kept reads as: a diff tab restored in a new window, say. */
+const EDIT_TEXT_GONE = "This edit's text is not loaded any more. Open its diff again from the transcript.";
+
+/** Serves the two sides of an edit's diff: read-only text, so the tab closes without asking to save. */
+export function registerEditContentProvider(): vscode.Disposable {
+  return vscode.workspace.registerTextDocumentContentProvider(EDIT_SCHEME, {
+    provideTextDocumentContent: (uri) => editTexts.get(uri.query) ?? EDIT_TEXT_GONE,
+  });
+}
+
+/**
+ * Opens one logged edit, by its tool call's id among those the tab last drew, in VS Code's text diff editor beside the
+ * transcript: the file just before the call against just after it, or, when the log does not have the file before,
+ * the changed text alone (readEditSides). Both sides are served from memory under the file's own path, so the diff has
+ * the file's language, and nothing on disk or in git is needed: the file may be gone.
+ */
+async function openEditDiff(tab: TranscriptTab, id: string): Promise<void> {
+  const shown = tab.edits;
+  const call = shown?.calls.find((c) => c.id === id);
+  const file = call && filePathOf(call.args);
+  if (!shown || !call || !file) {
+    return;
+  }
+  const sides = await readEditSides(shown.file, call);
+  if (!sides) {
+    vscode.window.showInformationMessage("The log has neither the file before this edit nor its changed text, so there is no diff to show.");
+    return;
+  }
+  // The file's full path, with forward slashes, as a URI path: "/C:/repo/app.ts" on Windows.
+  const uriPath = `/${resolveSessionPath(tab.session, file).replace(/\\/g, '/').replace(/^\/+/, '')}`;
+  const side = (which: 'before' | 'after') => {
+    // The query names the log, the call and what the side holds, so a reopened diff that now has the file before
+    // is not the open span-only document VS Code would otherwise reuse.
+    const query = JSON.stringify({ log: shown.file, id, side: which, span: sides.span });
+    editTexts.delete(query);
+    editTexts.set(query, sides[which]);
+    return vscode.Uri.from({ scheme: EDIT_SCHEME, path: uriPath, query });
+  };
+  const left = side('before');
+  const right = side('after');
+  while (editTexts.size > MAX_EDIT_TEXTS) {
+    editTexts.delete(editTexts.keys().next().value as string);
+  }
+  await openTextDiff(left, right, editDiffTitle(shown.calls, call, sides.span), { preview: true, viewColumn: vscode.ViewColumn.Beside });
+}
+
 /** The session's own edits of a file as a diff document; also the fallback when there is no repository. */
 async function showSessionEdits(file: FileTouch): Promise<void> {
   if (!file.edits?.length && !file.written) {
@@ -3386,8 +3450,13 @@ function renderTool(p: ToolPart): string {
   const change = editChange(p);
   const counts = change && changeCounts(change);
   const tally = counts ? [counts.removed ? `−${counts.removed}` : '', counts.added ? `+${counts.added}` : ''].filter(Boolean).join(' ') : '';
+  // The change in VS Code's own diff editor: the whole file before and after when the log has it.
+  const openDiff =
+    change && canOpenEditDiff(p)
+      ? `<button class="tool-open-diff" data-cmd="openEditDiff" data-arg="${escapeHtml(p.id ?? '')}" title="Open this edit in VS Code's diff editor"><i class="codicon codicon-diff"></i>Open diff</button>`
+      : '';
   const input = change
-    ? `${edited}<div class="pane-label">Change${tally ? ` <span>${tally}</span>` : ''}</div>${renderChange(change)}`
+    ? `${edited}<div class="pane-label">Change${tally ? ` <span>${tally}</span>` : ''}${openDiff}</div>${renderChange(change)}`
     : `${edited}<div class="pane-label">Input</div><pre>${escapeHtml(p.input)}</pre>`;
   const output = p.result
     ? `<div class="pane-label">${declined ? 'Declined by a hook' : p.result.isError ? 'Error' : 'Output'} <span>${lineCount(p.result.text)} lines</span></div><pre class="${p.result.isError ? 'error' : ''}">${escapeHtml(p.result.text || '(empty)')}</pre>`

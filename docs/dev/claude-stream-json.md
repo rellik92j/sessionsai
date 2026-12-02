@@ -1833,3 +1833,11 @@ where the file before is (`fileBefore`): `{ created: true }` for a Write that cr
 record's log line and uuid. The text itself is never kept, since it is the whole file on every edit; `readFileBefore`
 and `readFileBeforeSession` (`src/loggedEdits.ts`) read it from that line when a diff needs it. As with SA-157, only a
 result record holding one tool result is used.
+
+**What Open diff does with this (SA-168):** a call whose result logged hunks or the file before also keeps that record's
+line and uuid (`resultRef`), since its `oldString`/`newString`, `content` or `edits` are whole, and the tool part's
+`input` and `diff` keep only 4,000 characters. `readEditSides` reads that one line when a row's Open diff is clicked.
+With the file before, the right side is the call applied to it (`proposedContent`, from the result's fields, so a
+user-modified edit shows what ran); otherwise the diff is the changed text alone: an Edit's old against new text, a
+MultiEdit's edits one after another, or an overwriting Write's hunks. An old-style record (neither field) keeps no
+`resultRef` and parses as before.
