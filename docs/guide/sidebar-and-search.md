@@ -30,7 +30,7 @@ Sessions from an agent team often all carry the agent's name (several called "Pr
 - **Workspace** shows only the sessions started in the folders you have open in this window.
 - **Source chips** under the search box filter by tool (Claude Code, Copilot CLI, VS Code Chat). See [Copilot CLI and VS Code Chat](copilot-and-vscode-chat.md#source-chips).
 
-The sidebar's `…` menu has the same choices: **Group by Project**, **Group by Date**, **Show Only Current Workspace** and **Show All Projects**. They set `claudeSessions.groupBy` and `claudeSessions.currentWorkspaceOnly`, so the choice holds for new windows too.
+The sidebar's `…` menu has the same choices: **Group by Project**, **Group by Date**, **Show Only Current Workspace** and **Show All Projects**. They set `claudeSessions.groupBy` and `claudeSessions.currentWorkspaceOnly`, so the choice holds for new windows too. At the end of the menu, **Settings** opens SessionsAI's settings, and **Permission Mode for New Chats…** picks the mode a new Chat here chat starts in (see [Chat here](chat-here.md#permission-modes-and-cards)).
 
 ## Buttons at the top of the sidebar
 

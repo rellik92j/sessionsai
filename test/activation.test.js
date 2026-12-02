@@ -109,11 +109,19 @@ function fakeVscode(state) {
               : k in (state.registeredDefaults ?? {})
                 ? state.registeredDefaults[k]
                 : d,
-        // What the user set is the user settings' value (state.config); nothing is set per workspace or folder.
-        inspect: (k) => ({ key: `claudeSessions.${k}`, defaultValue: state.registeredDefaults?.[k], globalValue: state.config?.[k] }),
-        // Writes are kept in state.updates, and read back by get, as a real setting would be.
-        update: async (k, v) => {
+        // What the user set is the user settings' value (state.config). A test adds a value set in another place
+        // ({ workspaceValue, ... }) in state.inspect[key], as a setting set in more than one place.
+        inspect: (k) => ({
+          key: `claudeSessions.${k}`,
+          defaultValue: state.registeredDefaults?.[k],
+          globalValue: state.config?.[k],
+          ...(state.inspect?.[k] ?? {}),
+        }),
+        // Writes are kept in state.updates (and where they went, in state.updateTargets), and read back by get, as a
+        // real setting would be.
+        update: async (k, v, target) => {
           (state.updates ??= []).push([k, v]);
+          (state.updateTargets ??= []).push(target);
           if (v === undefined) delete (state.config ??= {})[k];
           else (state.config ??= {})[k] = v;
           // As VS Code does, the change is reported before the write's promise settles; only where a test asks.
@@ -6789,5 +6797,112 @@ test('window close waits at most 3 s for a keep-warm globalState write that neve
     assert.deepEqual(state.errors, []);
   } finally {
     fs.rmSync(projectsDir, { recursive: true, force: true });
+  }
+});
+
+test("The Sessions view's … menu: Settings opens this extension's settings, and Permission Mode for New Chats… writes the user setting new chats start in (SA-208)", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-new-chat-mode-'));
+  const projectsDir = path.join(root, 'claude');
+  const repo = path.join(root, 'repo');
+  const id = '8d8d8d8d-1111-4222-8333-944455556661';
+  const userSettings = path.join(process.env.CLAUDE_CONFIG_DIR, 'settings.json');
+  try {
+    // The one workspace folder's project settings start chats in Accept edits; the user's, in Auto.
+    fs.mkdirSync(path.join(repo, '.claude'), { recursive: true });
+    fs.writeFileSync(path.join(repo, '.claude', 'settings.json'), JSON.stringify({ permissions: { defaultMode: 'acceptEdits' } }));
+    fs.writeFileSync(userSettings, JSON.stringify({ permissions: { defaultMode: 'auto' } }));
+    const old = new Date(Date.now() - 60_000);
+    writeSession(path.join(projectsDir, 'C--repo'), id, [
+      { type: 'user', message: { content: 'New chat mode test' }, cwd: repo, uuid: 'ncm-1', timestamp: old.toISOString() },
+      { type: 'assistant', message: { id: 'm1', content: [{ type: 'text', text: 'Ready.' }] }, uuid: 'ncm-2', timestamp: old.toISOString() },
+    ]);
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none'), chatPermissionMode: 'plan' },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    const { vscode } = await activateWithSidebar(state);
+    const folder = (p) => ({ name: path.basename(p), uri: { ...vscode.Uri.file(p), scheme: 'file' } });
+    vscode.workspace.workspaceFolders = [folder(repo)];
+
+    // Settings opens the Settings editor on this extension's settings, by the id package.json gives it.
+    const opened = [];
+    state.commands['workbench.action.openSettings'] = (query) => opened.push(query);
+    await state.commands['claudeSessions.openSettings']();
+    const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
+    assert.deepEqual(opened, [`@ext:${pkg.publisher}.${pkg.name}`]);
+
+    // The picker: Claude Code's settings first, saying what the folder's settings give, then the five modes, with
+    // the setting's mode marked and active, so Enter keeps it.
+    let shown;
+    const choose = async (label) => {
+      state.pick = (items, options) => ((shown = { items, options }), label && items.find((i) => i.label === label));
+      await state.commands['claudeSessions.chooseNewChatPermissionMode']();
+    };
+    await choose('Auto');
+    assert.deepEqual(
+      shown.items.map((i) => [i.label, i.description]),
+      [
+        ["Claude Code's settings", undefined],
+        ['Ask me', undefined],
+        ['Accept edits', undefined],
+        ['Plan', 'current'],
+        ['Auto', undefined],
+        ['Decline prompts', undefined],
+      ],
+    );
+    assert.equal(shown.items[0].detail, "Accept edits, from the project's .claude/settings.json");
+    assert.equal(shown.options.title, 'Permission Mode for New Chats');
+    assert.deepEqual(shown.options.activeItems.map((i) => i.label), ['Plan']);
+    // The pick is written to the user settings.
+    assert.deepEqual(state.updates, [['chatPermissionMode', 'auto']]);
+    assert.deepEqual(state.updateTargets, [vscode.ConfigurationTarget.Global]);
+    assert.equal(state.config.chatPermissionMode, 'auto');
+
+    // A transcript opened now starts its chat in the mode picked.
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${id}` });
+    assert.equal(/&quot;chat&quot;:\{&quot;mode&quot;:&quot;(\w+)&quot;/.exec(state.panels[0].webview.html)?.[1], 'auto');
+
+    // Dismissed, nothing is written.
+    await choose(undefined);
+    assert.deepEqual(shown.options.activeItems.map((i) => i.label), ['Auto']);
+    assert.equal(state.updates.length, 1);
+
+    // Claude Code's settings removes the setting, its default. With no single workspace folder, the detail is the
+    // user's settings, and says a project may set another.
+    vscode.workspace.workspaceFolders = [];
+    await choose("Claude Code's settings");
+    assert.equal(shown.items[0].detail, "Auto, from your ~/.claude/settings.json; a project's own .claude settings can set another");
+    assert.deepEqual(state.updates.at(-1), ['chatPermissionMode', undefined]);
+    assert.ok(!('chatPermissionMode' in state.config));
+    await choose(undefined);
+    assert.deepEqual(shown.items.filter((i) => i.description === 'current').map((i) => i.label), ["Claude Code's settings"]);
+    // With nothing set, an earlier version's registered default (Ask me, as after Restart Extensions) is not the
+    // current row: a new chat ignores it too, and follows Claude Code's settings (SA-207).
+    state.registeredDefaults = { chatPermissionMode: 'ask' };
+    await choose(undefined);
+    assert.deepEqual(shown.items.filter((i) => i.description === 'current').map((i) => i.label), ["Claude Code's settings"]);
+    assert.deepEqual(shown.options.activeItems.map((i) => i.label), ["Claude Code's settings"]);
+    assert.deepEqual(state.infos, []);
+
+    // A workspace's own value still wins in this window: the pick is saved, and the user is told.
+    state.inspect = { chatPermissionMode: { workspaceValue: 'deny' } };
+    await choose('Accept edits');
+    assert.deepEqual(state.updates.at(-1), ['chatPermissionMode', 'acceptEdits']);
+    assert.equal(state.infos.length, 1);
+    assert.match(state.infos[0], /this workspace's own claudeSessions\.chatPermissionMode \(deny\) still applies/);
+    // The workspace's value is the one a new chat here starts in, so it is the row marked current.
+    await choose(undefined);
+    assert.deepEqual(shown.items.filter((i) => i.description === 'current').map((i) => i.label), ['Decline prompts']);
+    assert.deepEqual(state.errors, []);
+  } finally {
+    fs.rmSync(userSettings, { force: true });
+    await stopStandInsAndRemove(root);
   }
 });

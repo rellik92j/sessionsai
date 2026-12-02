@@ -4,7 +4,7 @@
 
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { assert, chatHere, click, events, frameWith, logPath, logText, logged, MARKDOWN_PREVIEW, markdownPreviewOpen, modal, openCommandPalette, openTranscript, send, sidebar, sidebarMenu, tab, textDiffShows, transcript, waitEvent, waitFor, withEditorAssociations } from '../harness.mjs';
+import { assert, chatHere, click, clickMenuItem, events, frameWith, logPath, logText, logged, MARKDOWN_PREVIEW, markdownPreviewOpen, modal, openCommandPalette, openTranscript, send, sidebar, sidebarMenu, tab, textDiffShows, transcript, waitEvent, waitFor, withEditorAssociations } from '../harness.mjs';
 
 const FIRST_LINE = 'Line 2 of the stand-in reply.';
 const LAST_LINE = 'Line 12 of the stand-in reply. Done.';
@@ -118,6 +118,45 @@ const claudeLogs = (ctx) => {
 const userBubbles = async (ctx, text) => (await transcript(ctx)).evaluate((t) => [...document.querySelectorAll('.msg.user')].filter((m) => (m.textContent || '').includes(t)).length, text);
 /** The tab of a new session not started yet: its page's session key is the stand-in's, `claude:new-…`. */
 const newSessionTab = (ctx) => frameWith(ctx.page, 'body[data-session^="claude:new-"] #composer', 'the new session tab');
+
+// ---------- the Sessions view's … menu (SA-208) ----------
+
+const NEW_CHAT_MODE_TITLE = 'Permission Mode for New Chats';
+/** The Sessions view's … (More Actions) button, in the side bar's title. */
+const viewMenuButton = (page) => page.locator('.part.sidebar .title-actions a.action-label.codicon-toolbar-more').first();
+/** The rows of the menu showing, top to bottom: each item's label, and `---` for a separator. */
+const menuRows = (page) =>
+  page.locator('.monaco-menu .actions-container').first().evaluate((ul) =>
+    [...ul.children].map((li) =>
+      li.querySelector('.separator') || li.classList.contains('separator') ? '---' : (li.querySelector('.action-label')?.textContent || '').trim(),
+    ),
+  );
+/** Opens the Sessions view's … menu and returns its rows (see menuRows); the menu stays open. */
+async function openViewMenu(ctx) {
+  await sidebar(ctx);
+  await viewMenuButton(ctx.page).click();
+  await ctx.page.locator('.monaco-menu .action-item').first().waitFor({ state: 'visible', timeout: 10_000 });
+  return menuRows(ctx.page);
+}
+/** Picks `label` in the … menu (see clickMenuItem). */
+async function viewMenuPick(ctx, label) {
+  await openViewMenu(ctx);
+  const item = ctx.page.locator('.monaco-menu .action-item').filter({ has: ctx.page.locator('.action-label', { hasText: new RegExp(`^\\s*${label}\\s*$`) }) }).first();
+  await clickMenuItem(item, { what: `"${label}" in the Sessions view's … menu` });
+}
+/** The rows of the picker showing: label, description, detail, and whether it is the one Enter picks. */
+const quickPickRows = (page) =>
+  page.locator('.quick-input-list .monaco-list-row').evaluateAll((rows) =>
+    rows.map((r) => ({
+      label: (r.querySelector('.label-name')?.textContent || '').replace(/\s+/g, ' ').trim(),
+      description: (r.querySelector('.label-description')?.textContent || '').replace(/\s+/g, ' ').trim(),
+      // The detail is the row's second line, an icon label of its own.
+      detail: (r.querySelector('.quick-input-list-label-meta, .quick-input-list-detail')?.textContent || '').replace(/\s+/g, ' ').trim(),
+      text: (r.textContent || '').replace(/\s+/g, ' ').trim(),
+      focused: r.classList.contains('focused'),
+    })),
+  );
+const quickPickTitle = async (page) => ((await page.locator('.quick-input-widget .quick-input-title').first().textContent({ timeout: 1_000 }).catch(() => '')) || '').trim();
 
 // ---------- Claude Code's own settings (SA-86) ----------
 
@@ -2341,6 +2380,84 @@ const SCENARIOS = [
         // It names the modes as the picker does.
         await waitFor('the chat to say Auto was not taken', async () => /started in the "Ask me" mode, not the "Auto" mode/.test(await liveText(ctx)), 5_000);
       } finally {
+        await setSetting(ctx, 'claudeSessions.chatPermissionMode', undefined);
+      }
+    },
+  },
+  {
+    name: 'settings-from-sidebar-menu',
+    prompt: 'E2E the sidebar menu opens the settings',
+    async run(ctx) {
+      // The … menu ends with a group of its own: Settings, then Permission Mode for New Chats….
+      const rows = await openViewMenu(ctx);
+      const at = rows.indexOf('Settings');
+      assert(at > 0 && rows[at + 1] === `${NEW_CHAT_MODE_TITLE}…` && at + 2 === rows.length, `the … menu reads ${JSON.stringify(rows)}`);
+      assert(rows[at - 1] === '---' && rows.indexOf('Show All Projects') < at, `Settings is not in a group of its own after the filters: ${JSON.stringify(rows)}`);
+      await ctx.page.keyboard.press('Escape');
+      await ctx.page.locator('.monaco-menu').first().waitFor({ state: 'hidden', timeout: 10_000 }).catch(() => undefined);
+      // Settings opens the Settings editor on SessionsAI's settings alone.
+      await viewMenuPick(ctx, 'Settings');
+      await waitFor(
+        "the Settings editor on SessionsAI's settings",
+        async () => ((await ctx.page.locator('.settings-editor .settings-header').first().textContent({ timeout: 1_000 }).catch(() => '')) || '').includes('@ext:rellik92j.sessionsai'),
+        10_000,
+      );
+      await waitFor(
+        'the Settings editor to list Chat Permission Mode',
+        async () => ((await ctx.page.locator('.settings-editor .settings-body').first().textContent({ timeout: 1_000 }).catch(() => '')) || '').includes('Chat Permission Mode'),
+        10_000,
+      );
+      // Escape (twice, as the first may only leave the search box) closes it, so the sidebar can be clicked again.
+      await waitFor(
+        'the Settings editor to close',
+        async () => {
+          if (!(await ctx.page.locator('.settings-editor').count())) return true;
+          await ctx.page.keyboard.press('Escape');
+          return false;
+        },
+        10_000,
+        500,
+      );
+    },
+  },
+  {
+    name: 'new-chat-mode-from-sidebar-menu',
+    prompt: 'E2E the sidebar menu picks the mode new chats start in',
+    async run(ctx) {
+      const file = path.join(ctx.s.userData, 'User', 'settings.json');
+      await setSetting(ctx, 'claudeSessions.chatPermissionMode', undefined);
+      try {
+        await viewMenuPick(ctx, `${NEW_CHAT_MODE_TITLE}…`);
+        await waitFor('the Permission Mode for New Chats picker', async () => (await quickPickTitle(ctx.page)).includes(NEW_CHAT_MODE_TITLE) && (await quickPickRows(ctx.page)).length === 6, 10_000);
+        // Claude Code's settings first, marked current and the row Enter picks, with what they give now; then the modes.
+        const rows = await quickPickRows(ctx.page);
+        assert(
+          JSON.stringify(rows.map((r) => r.label)) === JSON.stringify(["Claude Code's settings", 'Ask me', 'Accept edits', 'Plan', 'Auto', 'Decline prompts']),
+          `the picker lists ${JSON.stringify(rows.map((r) => r.label))}`,
+        );
+        assert(rows[0].description === 'current' && rows[0].focused && rows.slice(1).every((r) => !r.description), `the current row: ${JSON.stringify(rows)}`);
+        assert(/^(Ask me: none of your Claude Code settings sets a mode|.+, from .+)$/.test(rows[0].detail), `Claude Code's row says "${rows[0].detail}" (the row reads "${rows[0].text}")`);
+        // Accept edits is written to the user settings.
+        const row = ctx.page.locator('.quick-input-list .monaco-list-row').filter({ has: ctx.page.locator('.label-name', { hasText: /^\s*Accept edits\s*$/ }) }).first();
+        await row.click();
+        await waitFor('the setting to be saved', () => JSON.parse(readFileSync(file, 'utf8'))['claudeSessions.chatPermissionMode'] === 'acceptEdits', 10_000);
+        await waitFor('VS Code to report the setting', () => events(ctx.s).some((e) => e.event === 'settings' && e.values.chatPermissionMode === 'acceptEdits'), 10_000);
+        // The picker opened again marks it.
+        await viewMenuPick(ctx, `${NEW_CHAT_MODE_TITLE}…`);
+        await waitFor('the picker to mark Accept edits', async () => (await quickPickRows(ctx.page)).some((r) => r.label === 'Accept edits' && r.description === 'current' && r.focused), 10_000);
+        await ctx.page.keyboard.press('Escape');
+        await waitFor('the picker to close', async () => !(await ctx.page.locator('.quick-input-widget').isVisible()), 5_000);
+        // A new chat opened now starts in it.
+        const since = eventMark(ctx);
+        await ctx.page.locator(`.part.sidebar .action-label[aria-label^="${NEW_CHAT_TITLE}"]`).first().click();
+        const frame = await newSessionTab(ctx);
+        await waitFor('the new chat to start on Accept edits', async () => (await frame.$eval('#chat-mode', (el) => el.value)) === 'acceptEdits', 5_000);
+        await send(frame, 'Start a session in the mode the menu picked.');
+        const start = await waitFor('a claude process with no --resume', () => events(ctx.s).find((e) => e.i >= since && e.event === 'start'), 15_000);
+        assert(argAfter(start.args, '--permission-mode') === 'acceptEdits', `started with --permission-mode ${argAfter(start.args, '--permission-mode')}, not acceptEdits`);
+        await waitEvent(ctx.s, start.session, 'turn-end', (e) => e.how === 'completed', 30_000);
+      } finally {
+        if (await ctx.page.locator('.quick-input-widget').isVisible()) await ctx.page.keyboard.press('Escape');
         await setSetting(ctx, 'claudeSessions.chatPermissionMode', undefined);
       }
     },
