@@ -175,6 +175,53 @@ export function commandsFromInitialize(response: unknown, skills: Iterable<strin
   );
 }
 
+/** Claude Code names an MCP server's prompt `mcp__<server>__<prompt>` (doc section 18). */
+const MCP_PROMPT = /^mcp__/i;
+
+/**
+ * A probe's list for a folder (`probed`), with the MCP prompts of the list it replaces (`kept`) put back (SA-193). The
+ * probe starts no MCP server, so its list never has them, though the folder's chats do. Each goes back after the name
+ * it followed in `kept` that the probe also lists (first, when none), with what `kept` said of it, so a folder whose
+ * list has not changed gets back exactly `kept`. A prompt the probe itself lists is not added twice. A chat's next
+ * `init` replaces the whole list, which drops a prompt that is gone.
+ */
+export function withMcpPrompts(probed: ReportedCommands, kept: ReportedCommands | undefined): ReportedCommands {
+  const have = new Set(probed.commands.map((n) => n.toLowerCase()));
+  const after = new Map<string, string[]>();
+  let anchor = '';
+  let extra = 0;
+  for (const name of kept?.commands ?? []) {
+    const key = name.toLowerCase();
+    if (have.has(key)) {
+      anchor = key;
+    } else if (MCP_PROMPT.test(name)) {
+      after.set(anchor, [...(after.get(anchor) ?? []), name]);
+      extra++;
+    }
+  }
+  if (!kept || !extra) {
+    return probed;
+  }
+  let commands = [...(after.get('') ?? [])];
+  for (const name of probed.commands) {
+    commands.push(name, ...(after.get(name.toLowerCase()) ?? []));
+  }
+  commands = commands.slice(0, MAX_NAMES);
+  const added = new Set(commands.filter((n) => !have.has(n.toLowerCase())).map((n) => n.toLowerCase()));
+  const from = (probedNames: string[], keptNames: string[]) => {
+    const is = new Set([...probedNames, ...keptNames.filter((n) => added.has(n.toLowerCase()))].map((n) => n.toLowerCase()));
+    return commands.filter((n) => is.has(n.toLowerCase()));
+  };
+  const details: Record<string, CommandDetail> = {};
+  for (const name of commands) {
+    const d = added.has(name.toLowerCase()) ? own(kept.details, name) : own(probed.details, name);
+    if (d) {
+      details[name] = d;
+    }
+  }
+  return withDetails({ commands, skills: from(probed.skills, kept.skills), terminal: from(probed.terminal, kept.terminal) }, details);
+}
+
 /**
  * `reported` with the details of the names it lists, in its order (`init` and `initialize` list the same names);
  * as it is when there are none. Built the way normalizeReported reads it back, so sameReported holds after storage.

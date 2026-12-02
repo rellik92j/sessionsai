@@ -3225,7 +3225,10 @@ const SCENARIOS = [
     async run(ctx) {
       const dir = makeUnseenFolder(ctx, 'skill-added');
       const late = path.join(dir, '.claude', 'skills', 'e2e-skill-late');
-      // A turn first, so its init stores the folder's list, before the new skill is there.
+      // The folder names an MCP server, so a chat lists its prompt; the probe, which starts no MCP server, does not.
+      const prompt = '/mcp__e2e-docs__summarize';
+      writeFileSync(path.join(dir, '.mcp.json'), JSON.stringify({ mcpServers: { 'e2e-docs': { command: 'e2e-none' } } }));
+      // A turn first, so its init stores the folder's list, with the MCP prompt and before the new skill is there.
       let frame = await openTranscript(ctx);
       await chatHere(frame);
       await send(frame, 'Hello before the skill is added.');
@@ -3244,12 +3247,16 @@ const SCENARIOS = [
       await ctx.page.keyboard.type('/e2e');
       await waitFor('the / menu to open', () => slashOpen(ctx), 5_000);
       assert(await slashRow(f, '/e2e-skill'), 'the stored list is not shown');
+      assert(await slashRow(f, prompt), 'the stored MCP prompt is not shown');
       assert(!(await slashFoot(f)), `the stored list is marked: ${await slashFoot(f)}`);
       // The probe's reply has the new skill: the open menu shows it in place, as a skill with its description.
       await waitFor('the added skill in the open menu', async () => (await slashRow(await transcript(ctx), '/e2e-skill-late'))?.note === 'Synthetic skill added after the list was stored. (project)', 10_000);
       const g = await transcript(ctx);
       assert(await slashOpen(ctx), 'the menu closed');
       assert((await slashRow(g, '/e2e-skill-late')).kind === 'skill', `the new row: ${JSON.stringify(await slashRow(g, '/e2e-skill-late'))}`);
+      // The probe's reply has no MCP prompt, and the stored one stays, as a command with its description.
+      const kept = await slashRow(g, prompt);
+      assert(kept?.note === 'Synthetic prompt of the e2e-docs MCP server' && kept.kind !== 'skill', `the MCP prompt after the probe: ${JSON.stringify(kept)}`);
       assert((await composerText(ctx)) === '/e2e', `the box changed: ${JSON.stringify(await composerText(ctx))}`);
       // One probe, in the folder, and no chat started; no message was sent.
       const started = probeEvents(ctx, from).filter((e) => e.event === 'commands-probe-start');

@@ -21,6 +21,7 @@ const {
   storedNewest,
   storeReported,
   withDetails,
+  withMcpPrompts,
 } = require('../out/slashCommands');
 
 const stream = (name) =>
@@ -396,6 +397,35 @@ test("the fallback is the newest stored list of any folder, without that folder'
   assert.equal(fallbackReported(undefined), undefined);
   assert.equal(fallbackReported({}), undefined);
   assert.equal(fallbackReported('text'), undefined);
+});
+
+// ---------- a stored list checked by a probe (SA-193) ----------
+
+test("a probe's list keeps the MCP prompts of the list it replaces, where they were, with what was said of them", () => {
+  const probed = commandsFromInitialize(probeReply, ['user-skill', 'probe-skill'], ['color']);
+  // A chat's list: the same, with two MCP prompts (one after probe-cmd, one first) and an old skill the probe lacks.
+  const commands = [...probed.commands];
+  commands.splice(commands.indexOf('probe-cmd') + 1, 0, 'mcp__docs__summarize');
+  const kept = withDetails(
+    { commands: ['mcp__Docs__Lookup', ...commands, 'gone-skill'], skills: [...probed.skills, 'gone-skill'], terminal: probed.terminal },
+    { ...probed.details, mcp__docs__summarize: { description: 'Summarize a synthetic doc (MCP)', argumentHint: '<doc>' }, 'gone-skill': { description: 'Removed. (project)' } },
+  );
+  const r = withMcpPrompts(probed, kept);
+  // The prompts are back where they were; a name that is not an MCP prompt and the probe lacks stays gone.
+  assert.deepEqual(r.commands, ['mcp__Docs__Lookup', ...commands]);
+  assert.deepEqual(r.skills, probed.skills);
+  assert.deepEqual(r.details.mcp__docs__summarize, { description: 'Summarize a synthetic doc (MCP)', argumentHint: '<doc>' });
+  assert.deepEqual(slashMenu('claude', r).find((c) => c.name === 'mcp__docs__summarize').kind, 'command');
+  // An unchanged folder gets back exactly the list it had, stored and read back too, so nothing is sent.
+  const unchanged = withMcpPrompts(probed, normalizeReported(JSON.parse(JSON.stringify(r))));
+  assert.ok(sameReported(unchanged, r));
+  // A probe that lists a prompt itself (another CLI) is not doubled; with nothing to keep, the probe's list is as it was.
+  assert.equal(withMcpPrompts(kept, kept), kept);
+  assert.deepEqual(withMcpPrompts({ commands: ['MCP__S__P'], skills: [], terminal: [] }, { commands: ['mcp__s__p'], skills: [], terminal: [] }).commands, ['MCP__S__P']);
+  assert.equal(withMcpPrompts(probed, undefined), probed);
+  assert.equal(withMcpPrompts(probed, { commands: ['other'], skills: [], terminal: [] }), probed);
+  // Nothing the probe lists before them: the prompts go first.
+  assert.deepEqual(withMcpPrompts({ commands: ['new'], skills: [], terminal: [] }, { commands: ['old', 'mcp__s__p'], skills: [], terminal: [] }).commands, ['mcp__s__p', 'new']);
 });
 
 test('the kinds known from every stored list', () => {

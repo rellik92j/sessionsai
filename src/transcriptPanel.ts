@@ -68,7 +68,7 @@ import { PermissionDiffs } from './permissionDiff';
 import { diffFile } from './proposedEdit';
 import { imagesLabel, LoggedImage, LOGGED_IMAGE_TYPES, parseTranscript, SessionInfo, SubagentRun, TranscriptEntry, TranscriptPart, TurnStats } from './sessionParser';
 import { findSubagentRun, readSubagentRuns } from './sessionStore';
-import { commandsFromInitialize, fallbackReported, loadReported, ReportedCommands, sameReported, SlashCommand, slashMenu, storedKinds, storedNewest, storeReported } from './slashCommands';
+import { commandsFromInitialize, fallbackReported, loadReported, ReportedCommands, sameReported, SlashCommand, slashMenu, storedKinds, storedNewest, storeReported, withMcpPrompts } from './slashCommands';
 import { debounceWithMaxWait, progressCounts, SubagentProgress, SubagentProgressReader } from './subagentProgress';
 import { parseTranscriptAndTasks } from './transcripts';
 import { diffBlocks, logSignature } from './transcriptUpdate';
@@ -1219,7 +1219,8 @@ export class TranscriptPanels {
       logChat(`Commands probe in ${cwd}: the initialize reply has no commands list`);
       return;
     }
-    this.keepCommands(folder, reported);
+    // The probe starts no MCP server: the list it replaces keeps its MCP prompts until a chat's `init` says otherwise.
+    this.keepCommands(folder, withMcpPrompts(reported, this.reportedCommands(session)));
   }
 
   /** A chat's `init` listed the slash commands: kept, stored, and sent to every shown tab of a session in that folder. */
