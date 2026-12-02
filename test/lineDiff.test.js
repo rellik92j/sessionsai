@@ -187,6 +187,30 @@ test('the rendered diff: a gutter when numbered, signs, marked words, escaped te
   assert.match(renderChange({ rows: [], numbered: true, omittedLines: 1 }), /^<div class="diff-more">… 1 more line<\/div>$/);
 });
 
+test('words are marked only on the rows a clipped diff shows', () => {
+  // A patch at the parser's cap: 1,000 removed lines, then the 1,000 that replaced them.
+  const lines = [...Array.from({ length: 1000 }, (_, i) => `-let value${i} = 1;`), ...Array.from({ length: 1000 }, (_, i) => `+let value${i} = 2;`)];
+  const c = editChange({ kind: 'tool_use', name: 'Edit', input: '{}', patch: [{ oldStart: 1, oldLines: 1000, newStart: 1, newLines: 1000, lines }] });
+  assert.ok(c.rows.every((r) => !r.words), 'making the rows marks nothing');
+  const html = renderChange(c);
+  const shown = (html.match(/<tr /g) || []).length;
+  assert.equal(shown, 200);
+  const marked = c.rows.map((r, i) => (r.words ? i : -1)).filter((i) => i >= 0);
+  assert.ok(marked.length > 0 && marked.every((i) => i < shown), 'only shown rows carry words');
+  assert.equal((html.match(/<span class="w">/g) || []).length, marked.length);
+  // The shown rows are marked as they were when every row was.
+  assert.match(html, /<td class="code">let value0 = <span class="w">1<\/span>;<\/td>/);
+});
+
+test('a created file with no content says so', () => {
+  const write = { kind: 'tool_use', name: 'Write', input: JSON.stringify({ file_path: 'C:\\repo\\empty.txt', content: '' }, null, 2), fileBefore: { created: true } };
+  const c = editChange(write);
+  assert.equal(c.empty, true);
+  assert.match(renderChange(c), /^<div class="diff-more">\(empty file\)<\/div>$/);
+  const filled = editChange({ ...write, input: JSON.stringify({ content: 'x' }, null, 2) });
+  assert.doesNotMatch(renderChange(filled), /empty file/);
+});
+
 test('counts: lines removed and added, when the rows hold the whole change', () => {
   assert.deepEqual(changeCounts({ rows: textRows('a\nb', 'a\nc\nd'), numbered: false }), { removed: 1, added: 2 });
   assert.equal(changeCounts({ rows: [], numbered: true, omittedLines: 3 }), undefined);
