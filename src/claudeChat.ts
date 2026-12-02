@@ -43,6 +43,23 @@ export type StartingMode = PermissionMode | typeof FOLLOW_CLAUDE_CODE;
  */
 export const startingPermissionMode = (setting: unknown): StartingMode => (isPermissionMode(setting) ? setting : FOLLOW_CLAUDE_CODE);
 
+/** The parts of VS Code's `inspect()` of a setting that say where the user set it. */
+export interface InspectedSetting {
+  globalValue?: unknown;
+  workspaceValue?: unknown;
+  workspaceFolderValue?: unknown;
+}
+
+/**
+ * The value a user set for a setting, from VS Code's `inspect()`: the folder's, else the workspace's, else the user's
+ * settings. Never the default VS Code has registered for it, which `get` falls back to. After an update applied with
+ * Restart Extensions rather than a window reload, VS Code keeps the replaced version's default until the window reloads
+ * (checked against 1.148): `claudeSessions.chatPermissionMode` read with `get` gave 0.5.100's `ask` under 0.5.101, whose
+ * default is `claudeCode`, so every chat started in Ask me (SA-207). Unset, startingPermissionMode gives the default.
+ */
+export const userSetValue = (inspected: InspectedSetting | undefined): unknown =>
+  inspected?.workspaceFolderValue ?? inspected?.workspaceValue ?? inspected?.globalValue;
+
 /** The --permission-mode a command line asks for: the last one given, as the CLI takes the last of a repeated option. */
 export function argPermissionMode(args: readonly string[]): string | undefined {
   const i = args.lastIndexOf('--permission-mode');
@@ -74,6 +91,27 @@ export function modeFallbackNotice(asked: string, reported: string, followed: bo
     `Claude Code started in the "${name(reported)}" mode, not the "${name(asked)}" mode this chat asked for: ` +
     `${name(asked)} may not be available to this Claude Code version or account.` +
     (followed ? ' The permission picker now shows the mode it runs in.' : '')
+  );
+}
+
+/**
+ * What the chat says when a process started with no --permission-mode (following Claude Code's settings, SA-86) reports
+ * another mode in its first `init` than the one the settings files read gave (`read`): Claude Code did not take that
+ * mode, or a setting the chat does not read chose another. The picker shows `reported` from then on (SA-207). Both are
+ * --permission-mode values, named as the picker names them; one the picker has no entry for keeps its CLI name.
+ */
+export function settingsFallbackNotice(read: string, reported: string): string {
+  const name = (cli: string) => {
+    const m = pickerMode(cli, DEFAULT_PERMISSION_MODE);
+    return m ? MODE_NAMES[m] : cli;
+  };
+  const why =
+    read === 'default'
+      ? 'a setting this chat does not read chose it'
+      : `${name(read)} may not be available to this Claude Code version or account, or a setting this chat does not read chose another mode`;
+  return (
+    `Claude Code started in the "${name(reported)}" mode, not the "${name(read)}" mode its settings files give: ${why}. ` +
+    'The permission picker now shows the mode it runs in.'
   );
 }
 
@@ -3178,6 +3216,11 @@ export class ClaudeChat implements SessionChat {
           // what the extension read from them, and the next process the chat starts goes back to it.
           if (r.init.permissionMode !== this.settingsMode) {
             this.opts.log(`Claude Code's settings give the ${r.init.permissionMode} mode (the settings files read said ${this.settingsMode}).`);
+            // The picker showed what the files gave, and now moves: the chat says why (SA-207).
+            if (!this.opts.declineAll) {
+              this.live.notice(settingsFallbackNotice(this.settingsMode, r.init.permissionMode), 'info');
+            }
+            changed = true;
           }
           this.settingsMode = r.init.permissionMode;
           this.picked = this.settingsPick().mode;

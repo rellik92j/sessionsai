@@ -38,7 +38,8 @@
 // synthetic link on example.invalid; it never connects anywhere.
 // `--model` and the set_model control request pick the model init and the assistant records report: an alias resolves
 // to claude-<alias>-stand-in, a name with "unknown" in it is refused, and with neither it is claude-stand-in.
-// With no --permission-mode, --model or --effort, the folder's `.claude/settings.json` decides each, if it sets one.
+// With no --permission-mode, --model or --effort, the folder's `.claude/settings.json` decides each, if it sets one;
+// for the mode, `<CLAUDE_CONFIG_DIR>/settings.json` (the user's settings) decides next.
 // `--effort` and an apply_flag_settings control request with `effortLevel` set the level each assistant record logs as
 // its `effort` (doc section 16a), from the next turn; with neither, the records have none. The request is noted as
 // `effort-set`.
@@ -91,21 +92,27 @@ const args = process.argv.slice(2);
 // written only once the first message comes, before that turn's init names the session, as Claude Code does.
 const newSession = !args.includes('--resume') && !args.includes('--no-session-persistence');
 const sessionId = newSession ? randomUUID() : args[args.indexOf('--resume') + 1];
-/**
- * The folder's project settings, `.claude/settings.json` (SA-86): with no flag for them, its `permissions.defaultMode`,
- * `model` and `effortLevel` decide the mode, model and effort, as Claude Code's do. Only that one file is read; the
- * sandbox has no user or managed settings, and no scenario but the one that writes it has the file.
- */
-const projectSettings = (() => {
+/** A settings file's object, or {} when it is missing or not one. */
+const readSettings = (file) => {
   try {
-    const s = JSON.parse(readFileSync(path.join(process.cwd(), '.claude', 'settings.json'), 'utf8'));
+    const s = JSON.parse(readFileSync(file, 'utf8'));
     return s && typeof s === 'object' ? s : {};
   } catch {
     return {};
   }
-})();
+};
+/**
+ * The folder's project settings, `.claude/settings.json` (SA-86): with no flag for them, its `permissions.defaultMode`,
+ * `model` and `effortLevel` decide the mode, model and effort, as Claude Code's do. The user's settings,
+ * `<CLAUDE_CONFIG_DIR>/settings.json`, decide the mode when the project's do not set one (SA-207). Only those two files
+ * are read; the sandbox has no managed settings, and no scenario but the ones that write them has either file.
+ */
+const projectSettings = readSettings(path.join(process.cwd(), '.claude', 'settings.json'));
+const userSettings = readSettings(path.join(process.env.CLAUDE_CONFIG_DIR ?? '', 'settings.json'));
 // A `setMode` grant (Allow for this session) changes it for the rest of the process, as Claude Code does.
-let permissionMode = args.includes('--permission-mode') ? args[args.indexOf('--permission-mode') + 1] : projectSettings.permissions?.defaultMode || 'default';
+let permissionMode = args.includes('--permission-mode')
+  ? args[args.indexOf('--permission-mode') + 1]
+  : projectSettings.permissions?.defaultMode || userSettings.permissions?.defaultMode || 'default';
 /**
  * The full name an alias resolves to, as Claude Code resolves `sonnet` to `claude-sonnet-…` (doc section 16): a stand-in
  * name per family, and a name with `unknown` in it is refused, as Claude Code refuses a model it does not have.

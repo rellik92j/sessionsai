@@ -31,7 +31,9 @@ const {
   DEFAULT_PERMISSION_MODE,
   FOLLOW_CLAUDE_CODE,
   modeFallbackNotice,
+  settingsFallbackNotice,
   startingPermissionMode,
+  userSetValue,
   remoteCommand,
   isClearCommand,
   remoteControlLine,
@@ -2415,6 +2417,19 @@ test('Remote Control is per process: a mode-change restart turns it on again, an
   assert.equal(remoteRequests(spawns[2].child).length, 0);
 });
 
+test("only a value the user set counts, never the default VS Code has registered (an earlier version's, SA-207)", () => {
+  // After Restart Extensions, inspect() still reports 0.5.100's default; the setting is left unset, so Claude Code decides.
+  assert.equal(userSetValue({ defaultValue: 'ask' }), undefined);
+  assert.equal(startingPermissionMode(userSetValue({ defaultValue: 'ask' })), 'claudeCode');
+  assert.equal(startingPermissionMode(userSetValue(undefined)), 'claudeCode');
+  // A value set in the user's settings, the workspace's or the folder's: the most specific one.
+  assert.equal(userSetValue({ defaultValue: 'claudeCode', globalValue: 'ask' }), 'ask');
+  assert.equal(userSetValue({ globalValue: 'ask', workspaceValue: 'plan' }), 'plan');
+  assert.equal(userSetValue({ globalValue: 'ask', workspaceValue: 'plan', workspaceFolderValue: 'auto' }), 'auto');
+  // `claudeCode` set by hand is a value like any other.
+  assert.equal(startingPermissionMode(userSetValue({ defaultValue: 'ask', globalValue: 'claudeCode' })), 'claudeCode');
+});
+
 test('claudeSessions.chatPermissionMode picks the mode a chat starts in; a missing or unknown value follows Claude Code', () => {
   for (const mode of ['ask', 'acceptEdits', 'plan', 'auto', 'deny']) {
     assert.equal(startingPermissionMode(mode), mode);
@@ -2513,6 +2528,13 @@ test("following Claude Code's settings: the first init wins over the files read,
   spawns[0].child.say({ type: 'system', subtype: 'init', session_id: 'sess-0001', permissionMode: 'plan' });
   assert.equal(chat.status.mode, 'plan');
   assert.ok(logs.some((l) => /settings give the plan mode/.test(l)));
+  // The picker moved: the chat says why (SA-207).
+  const notices = chat.live.pieces.filter((p) => p.kind === 'notice');
+  assert.deepEqual(
+    notices.map((n) => n.text),
+    [settingsFallbackNotice('default', 'plan')],
+  );
+  assert.match(notices[0].text, /started in the "Plan" mode, not the "Ask me" mode its settings files give: a setting this chat does not read chose it\. The permission picker now shows/);
   spawns[0].child.say(result());
   await tick();
   // The process exits: the next one starts with no flag again, and the picker keeps what Claude Code reported.
@@ -2524,6 +2546,39 @@ test("following Claude Code's settings: the first init wins over the files read,
   assert.ok(!spawns[1].args.includes('--permission-mode'));
   assert.equal(chat.status.mode, 'plan');
   assert.equal(chat.status.modeFromSettings, true);
+  // The next process reports what the last one did: nothing new to explain.
+  spawns[1].child.say({ type: 'system', subtype: 'init', session_id: 'sess-0001', permissionMode: 'plan' });
+  assert.equal(chat.live.pieces.filter((p) => p.kind === 'notice').length, 0);
+});
+
+test("following Claude Code's settings: Auto from them that Claude Code does not take moves the picker, and the chat says why", async () => {
+  // The user's settings give Auto; this Claude Code or account does not offer it, so it starts in its default.
+  const { chat, spawns } = makeChat({ settingsMode: 'auto' });
+  assert.equal(chat.status.mode, 'auto');
+  assert.equal(chat.status.modeFromSettings, true);
+  chat.send('hi');
+  await tick();
+  assert.ok(!spawns[0].args.includes('--permission-mode'));
+  spawns[0].child.say({ type: 'system', subtype: 'init', session_id: 'sess-0001', permissionMode: 'default' });
+  assert.equal(chat.status.mode, 'ask', 'the picker shows the mode Claude Code runs in');
+  assert.equal(chat.status.modeFromSettings, true, 'still nothing picked');
+  const notices = chat.live.pieces.filter((p) => p.kind === 'notice');
+  assert.deepEqual(
+    notices.map((n) => n.text),
+    [settingsFallbackNotice('auto', 'default')],
+  );
+  assert.match(
+    notices[0].text,
+    /^Claude Code started in the "Ask me" mode, not the "Auto" mode its settings files give: Auto may not be available to this Claude Code version or account, or a setting this chat does not read chose another mode\. The permission picker now shows the mode it runs in\.$/,
+  );
+  // A mode the picker has no entry for keeps its CLI name.
+  assert.match(settingsFallbackNotice('auto', 'dontAsk'), /started in the "dontAsk" mode, not the "Auto" mode/);
+  // A keep-warm ping is watched by nobody: no notice.
+  const ping = makeChat({ settingsMode: 'auto', declineAll: 'no' });
+  ping.chat.send('ping');
+  await tick();
+  ping.spawns[0].child.say({ type: 'system', subtype: 'init', session_id: 'sess-0001', permissionMode: 'default' });
+  assert.equal(ping.chat.live.pieces.filter((p) => p.kind === 'notice').length, 0);
 });
 
 test("following Claude Code's settings: picking the mode it already shows makes it a pick, with no restart", async () => {
