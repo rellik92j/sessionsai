@@ -903,7 +903,8 @@ any other login. `rate_limits_available` is true only for a claude.ai subscriber
   - `spend`: `{used: {amount_minor, currency, exponent}, limit: {amount_minor, currency, exponent}, percent, severity,
     enabled, disabled_reason, disclaimer, …}`. An amount is `amount_minor / 10^exponent`.
 - No reset time comes with either block. `monthly_limit` is named monthly, and Claude Code's own `/usage` draws Team and
-  Enterprise extra usage ("Usage credits") as starting again on the 1st of the next month, so the extension does too.
+  Enterprise extra usage ("Usage credits") as starting again on the 1st of the next month. Which moment of the 1st is
+  in "The month boundary (SA-185)" below: 00:00 UTC, not local midnight.
 - `rate_limit_event`: none is sent for an API key, but its absence proves nothing, since a subscription's events come
   only when the figures change.
 
@@ -943,8 +944,8 @@ process's `account`, or its `init`'s `apiKeySource` when `initialize` gave none)
      "per Claude Code", with `spend.disclaimer` in the tooltip. With no limit reported, the amount alone: neither the
      local sum nor the setting is mixed in. `severity` is not read: the bar uses the plan windows' thresholds.
    - Otherwise this month's spend, summed from the cost the extension already works out per Claude Code session and
-     local day (`usage.daily`, at Claude API list prices), for the days of the current calendar month (`monthSpend` in
-     `src/apiSpend.ts`), labelled "on this computer". Copilot CLI and VS Code Chat sessions are left out.
+     request (`usage.monthly`, by UTC month, at Claude API list prices), for the current month in UTC (`monthSpend` in
+     `src/apiSpend.ts`, SA-185), labelled "on this computer". Copilot CLI and VS Code Chat sessions are left out.
 3. The setting's limit is `claudeSessions.apiSpendLimitUsd` (0, the default, means none). With a limit, the line has
    a bar and a % coloured as the plan windows are, and when the month starts again; without one, the amount and a link
    to the setting. The top bar's item shows `mo 25%`, or `mo $12.50` with no limit.
@@ -984,8 +985,9 @@ the code alone.
    figure.
 2. The figure travels with the billing (globalState `usageBilling`), not with the windows: only `get_usage` carries it,
    and a `rate_limit_event` that updates the windows leaves it as the last reply gave it. The page gets it as
-   `extra` in the `limits` view, with the read time and `resetsAt`, the 1st of the month after it was read. A figure
-   read last month shows as reset, as a window past its reset does.
+   `extra` in the `limits` view, with the read time and `resetsAt`: 00:00 UTC on the 1st of the month after it was
+   read, or the reset a `rate_limit_event` reported (`monthReset`, next section). A figure read last month shows as
+   reset, as a window past its reset does.
 3. The Plan usage line adds **Extra usage** after the windows: the %, a bar coloured by the windows' thresholds, "$12.50
    of $50.00" and when it resets; the amount alone with no limit; "reached" and a full red bar at the limit.
    `spend.disclaimer` goes in the tooltip. `severity` is not read. The row may wrap between its parts in a narrow
@@ -994,6 +996,59 @@ the code alone.
 4. With extra usage off or absent (and not the reached case in point 1), the reply records `plan` with no figure, and
    the line is the windows alone, exactly as before. That change of billing re-sends the `limits` view, so turning
    extra usage off takes the row away at the next check.
+
+### The month boundary (SA-185)
+
+Findings for SA-185, against `2.1.333`, from the CLI's bundled schema and code, and from what the user saw in Claude
+Desktop on a Claude Enterprise login billed by usage: "$0 of $250 spent · Spend limit · Resets Thu, Dec 31, 5:00 PM
+MST". 5:00 PM MST on Dec 31 is **00:00 UTC on Jan 1**.
+
+**What Claude Code reports.**
+
+- `get_usage`: no reset time for a monthly figure. `extra_usage` and `spend` carry none (above), and the windows'
+  `resets_at` are for the 5-hour and weekly windows only.
+- `initialize`: nothing about resets.
+- `rate_limit_event`: `rate_limit_info.overageResetsAt`, **Unix seconds**, optional. The schema types it as an
+  integer, beside `overageStatus` and `overageDisabledReason`. The CLI fills it from the API's
+  `anthropic-ratelimit-unified-overage-reset` response header, and its own messages use it ("You're out of usage
+  credits · resets …"). It is the only reset time Claude Code passes on for paid usage beyond the plan. It comes only
+  in an event, so only from a chat (or a check that runs a turn, which Check now does not), and only when the API sent
+  the header. The schema says the event is "always absent for API-key, Bedrock, and Vertex sessions". The refusal
+  records (`usage_limit_reached`, `model_requires_usage_credits`) carry it too, read from the same headers.
+- Claude Code's own `/usage` does **not** use it for "Usage credits". It draws the reset as
+  `new Date(now.getFullYear(), now.getMonth() + 1, 1)`, which is local midnight on the 1st. That disagrees with Claude
+  Desktop for anyone not in UTC.
+
+**The boundary for each figure.**
+
+| Figure | Boundary |
+|---|---|
+| Enterprise or Team spend limit (`usage` billing, "Usage spend" per Claude Code) | 00:00 UTC on the 1st, from Claude Desktop's wording above. `overageResetsAt` from an event when one came |
+| Pro or Max extra usage ("Extra usage") | Taken to be the same: the same `extra_usage` block, the same overage headers. `overageResetsAt` when one came |
+| `claudeSessions.apiSpendLimitUsd`, the extension's own budget for the local sum | 00:00 UTC on the 1st. It stands in for a Console spend limit, and the Console's usage and cost figures are in UTC. One boundary for every monthly line also keeps them consistent |
+
+**What the extension does.**
+
+1. `monthReset(at, reported)` in `src/usageLimits.ts`: when a monthly figure read at `at` starts again. It is
+   `reported` (the stored `overageResetsAt`) when that ends the cycle `at` falls in, and otherwise 00:00 UTC on the
+   1st of the next month (`utcMonthStart` in `src/usage.ts`). It ends that cycle when it is after `at` and `at` is
+   no earlier than one calendar month before it (same UTC day and time, or the last day of a shorter month). A
+   reported time further off is not this figure's reset: the end of a suspension (`org_level_disabled_until`), or
+   the next month's reset learned after the figure was read. A figure read on Oct 31 with Dec 1 reported later
+   still ends on Nov 1, so on Nov 15 it shows as reset rather than as November's.
+2. `limitsFromRateLimitEvent` keeps `overageResetsAt` on the figures (`UsageLimits.overageResetsAt`). An event with
+   only that, and no window it knows, gives figures with no windows, which add nothing to the line. `mergeLimits` keeps
+   the newest that is still to come, and `normalizeLimits` reads it back from globalState.
+3. The Extra usage row resets at `monthReset(read time, overageResetsAt)`, and so does Claude Code's own figure on the
+   Usage spend line, with its read time taken as now.
+4. The local sum always runs from 00:00 UTC on the 1st to the next one, whatever was reported. Its sum has to be split
+   at the same moment. A local day cannot be split there: in UTC-7 the boundary falls at 5 PM. So `UsageCollector`
+   also sums each request's cost by its UTC month (`usage.monthly`, `utcMonthKey`), and `monthSpend` reads that. The
+   split is exact to the request, timed from when it was sent (`usage.ts`). `usage.daily` stays by local day for the
+   overview.
+5. The page says a monthly reset with the local day and time, as Claude Desktop does: "resets Dec 31, 5:00 PM" in
+   UTC-7 and "resets Jan 1, 10:00 AM" in UTC+10 (`monthResetText` in `media/resetText.js`). The windows keep their
+   shorter wording. The local sum's tooltip says that the month runs in UTC.
 
 ## 12. Images in a user turn
 

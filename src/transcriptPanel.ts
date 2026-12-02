@@ -1027,6 +1027,8 @@ export class TranscriptPanels {
     if (this.currentBilling() === 'api') {
       this.gotBilling({ billing: 'plan' });
     }
+    // An event's overage reset is when Claude Code's spend figure starts again; sent only when that changed it.
+    this.refreshSpend();
   }
 
   /** The login's billing last learned, and when: this window's, or the stored one when another window learned it later. */
@@ -1088,12 +1090,15 @@ export class TranscriptPanels {
    */
   private showsSpend(): boolean {
     const billing = this.currentBilling();
-    return billing ? billing !== 'plan' : !this.currentLimits() && spendLimit(spendLimitSetting()) !== undefined;
+    return billing ? billing !== 'plan' : !this.currentLimits()?.windows.length && spendLimit(spendLimitSetting()) !== undefined;
   }
 
-  /** This month's spend for the page, or undefined when the line shows plan windows. */
+  /**
+   * This month's spend for the page, or undefined when the line shows plan windows. Claude Code's figure resets when a
+   * rate_limit_event last said the overage does, if one did.
+   */
   private currentSpend(): SpendView | undefined {
-    return this.showsSpend() ? spendView(this.model.allSessions, spendLimitSetting(), this.currentBillingRecord()) : undefined;
+    return this.showsSpend() ? spendView(this.model.allSessions, spendLimitSetting(), this.currentBillingRecord(), Date.now(), this.currentLimits()?.overageResetsAt) : undefined;
   }
 
   /**
@@ -2593,6 +2598,7 @@ export class TranscriptPanels {
       css: webview.asWebviewUri(vscode.Uri.joinPath(this.mediaUri, 'transcript.css')).toString(),
       js: webview.asWebviewUri(vscode.Uri.joinPath(this.mediaUri, 'transcript.js')).toString(),
       mentionsJs: webview.asWebviewUri(vscode.Uri.joinPath(this.mediaUri, 'mentions.js')).toString(),
+      resetTextJs: webview.asWebviewUri(vscode.Uri.joinPath(this.mediaUri, 'resetText.js')).toString(),
     };
     const parts = pageParts(session, entries, options);
     const shown = tab.shown;
@@ -3245,6 +3251,8 @@ interface HtmlOptions {
   js: string;
   /** media/mentions.js, which transcript.js uses for the `@` menu; the page loads it first. */
   mentionsJs?: string;
+  /** media/resetText.js, the Plan usage line's reset wording; the page loads it before transcript.js too. */
+  resetTextJs?: string;
 }
 
 const CLAUDE_MARK = `<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><g stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M12 3.5v17M3.5 12h17M6 6l12 12M18 6L6 18"/></g></svg>`;
@@ -4193,7 +4201,7 @@ ${o.chat && !sub ? '<section class="chat-live" id="chat-live" aria-label="Chat i
 ${sub ? '' : renderComposer(session, o)}
 ${renderSide(parts.side)}
 <button class="fab" id="jump" title="Jump to latest"><i class="codicon codicon-arrow-down"></i></button>
-${o.mentionsJs ? `<script nonce="${nonce}" src="${o.mentionsJs}"></script>\n` : ''}<script nonce="${nonce}" src="${o.js}"></script>
+${o.resetTextJs ? `<script nonce="${nonce}" src="${o.resetTextJs}"></script>\n` : ''}${o.mentionsJs ? `<script nonce="${nonce}" src="${o.mentionsJs}"></script>\n` : ''}<script nonce="${nonce}" src="${o.js}"></script>
 </body>
 </html>`;
 }

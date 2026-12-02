@@ -3,7 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
-const { limitsFromRateLimitEvent, limitsFromUsageReply, limitsView, mergeLimits, normalizeLimits, usageRequestLine, windowLabel } = require('../out/usageLimits');
+const { limitsFromRateLimitEvent, limitsFromUsageReply, limitsView, mergeLimits, monthReset, normalizeLimits, usageRequestLine, windowLabel } = require('../out/usageLimits');
 
 const lines = fs
   .readFileSync(path.join(__dirname, 'fixtures', 'claude-stream', 'rate-limits.jsonl'), 'utf8')
@@ -107,18 +107,106 @@ test('a window whose reset has passed is marked reset, even read back with no ne
   assert.equal(limitsView({ at: 0, windows: [{ id: 'five_hour', usedPct: 5 }] }, Date.parse('2030-01-01')).windows[0].reset, false);
 });
 
-test("a plan's extra usage goes with the windows, starting again on the 1st after it was read (SA-161)", () => {
+test("a plan's extra usage goes with the windows, starting again at 00:00 UTC on the 1st after it was read (SA-161, SA-185)", () => {
   const limits = limitsFromRateLimitEvent(lines[0], NOW);
-  const readAt = new Date(2026, 10, 30, 15, 0).getTime();
+  const readAt = Date.parse('2026-11-30T15:00:00Z');
   const extra = { used: 12.5, currency: 'USD', limit: 50, pct: 25, at: readAt };
   const v = limitsView(limits, NOW, extra);
   assert.deepEqual(v.windows.map((w) => w.id), ['five_hour', 'seven_day'], 'the windows as before');
   assert.equal(v.at, limits.at, "the windows' read time");
-  assert.deepEqual(v.extra, { ...extra, resetsAt: new Date(2026, 11, 1).getTime() });
+  assert.deepEqual(v.extra, { ...extra, resetsAt: Date.UTC(2026, 11, 1) });
   // Without it, the view is exactly as before.
   assert.deepEqual(limitsView(limits, NOW, undefined), limitsView(limits, NOW));
   assert.equal('extra' in limitsView(limits, NOW), false);
   // No windows known: the extra usage alone, with its own read time.
   const alone = limitsView(undefined, NOW, extra);
   assert.deepEqual([alone.windows, alone.at, alone.extra.used], [[], readAt, 12.5]);
+});
+
+/**
+ * Runs `fn` with the process in time zone `tz`, then puts the zone back. It is put back by assigning the zone it was in:
+ * deleting TZ leaves Node's cached zone where it was.
+ */
+function inZone(tz, fn) {
+  const before = process.env.TZ || Intl.DateTimeFormat().resolvedOptions().timeZone;
+  process.env.TZ = tz;
+  try {
+    return fn();
+  } finally {
+    process.env.TZ = before;
+  }
+}
+
+test('a monthly figure resets at 00:00 UTC on the 1st, not local midnight, in UTC-7 and UTC+10 (SA-185)', () => {
+  const JAN_1 = Date.UTC(2027, 0, 1);
+  for (const [tz, local] of [
+    ['America/Phoenix', [2026, 11, 31, 17]],
+    ['Australia/Brisbane', [2027, 0, 1, 10]],
+  ]) {
+    inZone(tz, () => {
+      // Read late on Dec 31 local time in UTC-7 (still December in UTC), and early on Jan 1 local in UTC+10 (still
+      // December in UTC): either way the figure is December's.
+      for (const at of [Date.parse('2026-12-31T22:00:00Z'), Date.parse('2026-12-31T15:00:00Z'), Date.parse('2026-12-01T00:00:00Z')]) {
+        assert.equal(monthReset(at), JAN_1, `${tz}, read at ${new Date(at).toISOString()}`);
+      }
+      // Read a minute after the reset: January's, starting again on Feb 1.
+      assert.equal(monthReset(JAN_1 + 60_000), Date.UTC(2027, 1, 1), tz);
+      const d = new Date(JAN_1);
+      assert.deepEqual([d.getFullYear(), d.getMonth(), d.getDate(), d.getHours()], local, `${tz}: the reset in local time`);
+      // The view the page gets: the same instant, for a figure read in either zone's last local evening.
+      const v = limitsView(undefined, JAN_1 - 3600_000, { used: 1, currency: 'USD', at: JAN_1 - 3600_000 });
+      assert.equal(v.extra.resetsAt, JAN_1, tz);
+    });
+  }
+});
+
+test("a rate_limit_event's overageResetsAt is kept, and the extra usage resets then when it fits (SA-185)", () => {
+  const JAN_1 = Date.UTC(2027, 0, 1);
+  const withWindows = limitsFromRateLimitEvent(lines[8], NOW);
+  assert.deepEqual(withWindows, { at: NOW, windows: [{ id: 'five_hour', usedPct: 42, resetsAt: 1795000000 * 1000, status: 'allowed' }], overageResetsAt: JAN_1 });
+  // An event with only the overage (no window it knows): no windows, the reset alone.
+  assert.deepEqual(limitsFromRateLimitEvent(lines[9], NOW), { at: NOW, windows: [], overageResetsAt: JAN_1 });
+  // Not Unix seconds: skipped, and with nothing else in the event, no figures at all.
+  assert.equal(limitsFromRateLimitEvent(lines[10], NOW), undefined);
+  // Stored and read back; a later event without it keeps it while it is to come, and drops it once it has passed.
+  assert.deepEqual(normalizeLimits(JSON.parse(JSON.stringify(withWindows))), withWindows);
+  assert.deepEqual(normalizeLimits({ at: NOW, windows: [], overageResetsAt: JAN_1 }), { at: NOW, windows: [], overageResetsAt: JAN_1 });
+  assert.equal(normalizeLimits({ at: NOW, windows: [], overageResetsAt: 'soon' }), undefined);
+  const later = limitsFromRateLimitEvent(lines[0], NOW + 1000);
+  assert.equal(mergeLimits(withWindows, later, NOW + 1000).overageResetsAt, JAN_1);
+  assert.equal('overageResetsAt' in mergeLimits(withWindows, later, JAN_1 + 1), false, 'passed');
+  // A windows-only figure merged with an overage-only event keeps the windows.
+  const merged = mergeLimits(limitsFromUsageReply(lines[4].response.response, NOW), limitsFromRateLimitEvent(lines[9], NOW + 1000), NOW + 1000);
+  assert.deepEqual([merged.windows.map((w) => w.id), merged.overageResetsAt], [['five_hour', 'seven_day'], JAN_1]);
+  // An overage reset alone is no window to show.
+  assert.equal(limitsView({ at: NOW, windows: [], overageResetsAt: JAN_1 }, NOW), undefined);
+  // The extra usage takes the reported reset when it falls after the read and ends the cycle the read falls in.
+  const extra = { used: 12.5, currency: 'USD', at: NOW };
+  const reported = Date.parse('2026-12-01T08:00:00Z');
+  assert.equal(limitsView({ ...withWindows, overageResetsAt: reported }, NOW, extra).extra.resetsAt, reported);
+  assert.equal(monthReset(NOW, reported), reported);
+  for (const unfit of [NOW - 1, NOW, NOW + 32 * 86_400_000, NaN, undefined]) {
+    assert.equal(monthReset(NOW, unfit), Date.UTC(2026, 11, 1), String(unfit));
+  }
+});
+
+test("a reported reset is taken only for the month the figure was read in, not the next one (SA-185)", () => {
+  // Read on Oct 31; the reset reported later is November's end (Dec 1). October's figure ends on Nov 1, so on Nov 15 it
+  // shows as reset, not as November's.
+  const oct31 = Date.parse('2026-10-31T12:00:00Z');
+  const dec1 = Date.UTC(2026, 11, 1);
+  assert.equal(monthReset(oct31, dec1), Date.UTC(2026, 10, 1));
+  const v = limitsView({ at: oct31, windows: [], overageResetsAt: dec1 }, Date.parse('2026-11-15T12:00:00Z'), { used: 40, currency: 'USD', limit: 50, at: oct31 });
+  assert.equal(v.extra.resetsAt, Date.UTC(2026, 10, 1));
+  // Read on Jan 29, before a short February: March 1 ends February's cycle, not January's.
+  const jan29 = Date.parse('2027-01-29T12:00:00Z');
+  assert.equal(monthReset(jan29, Date.UTC(2027, 2, 1)), Date.UTC(2027, 1, 1));
+  // A read inside the cycle the reported reset ends still takes it, including one not on the 1st, and one read right at
+  // the cycle's start.
+  assert.equal(monthReset(Date.parse('2027-02-01T00:00:00Z'), Date.UTC(2027, 2, 1)), Date.UTC(2027, 2, 1));
+  assert.equal(monthReset(Date.parse('2027-02-20T00:00:00Z'), Date.UTC(2027, 2, 15, 8)), Date.UTC(2027, 2, 15, 8));
+  assert.equal(monthReset(Date.parse('2027-02-15T07:59:59Z'), Date.UTC(2027, 2, 15, 8)), Date.UTC(2027, 2, 1), 'before that cycle began');
+  // A reset on the 31st: the cycle began on the last day of the shorter month before it, not past its end.
+  assert.equal(monthReset(Date.parse('2027-03-01T00:00:00Z'), Date.UTC(2027, 2, 31)), Date.UTC(2027, 2, 31));
+  assert.equal(monthReset(Date.parse('2027-02-27T00:00:00Z'), Date.UTC(2027, 2, 31)), Date.UTC(2027, 2, 1));
 });

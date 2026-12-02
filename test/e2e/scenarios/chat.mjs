@@ -227,6 +227,18 @@ const planLine = async (ctx) =>
   });
 
 /**
+ * What a monthly row should say about its reset (SA-185): 00:00 UTC on the 1st of next month, in the page's own time
+ * and locale with the day and the time, as "resets Dec 31, 5:00 PM". Worked out here from the date, not from
+ * media/resetText.js, so a page that resets at local midnight, or leaves out the time, does not match.
+ */
+const monthResetShown = async (ctx) =>
+  (await transcript(ctx)).evaluate(() => {
+    const d = new Date();
+    const at = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1));
+    return `resets ${at.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${at.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`;
+  });
+
+/**
  * The login is a subscription again (the stand-in's file gone): a `limits` turn's figures bring the plan line back in
  * place of the spend, and leave the window as the other scenarios expect it.
  */
@@ -1727,6 +1739,10 @@ const SCENARIOS = [
         await waitFor('the line to measure the spend against $1,000.00', async () => / of \$1,000\.00$/.test((await usageLine(ctx)).amount), 10_000);
         let s = await usageLine(ctx);
         assert(/^\d+%$/.test(s.pct) && /^resets /.test(s.reset) && s.bar !== undefined && !s.setLimit && !s.checkNow, `the line with a limit: ${JSON.stringify(s)}`);
+        // It starts again at 00:00 UTC on the 1st, said in local time with the day and the time (SA-185).
+        const expected = await monthResetShown(ctx);
+        assert(s.reset === expected && /, \d{1,2}:\d{2}/.test(s.reset), `the reset reads "${s.reset}", not "${expected}"`);
+        assert(/counted in UTC/.test(s.tip), `the tooltip does not say the month runs in UTC: ${s.tip}`);
         assert(/^mo \d+%$/.test(s.strip?.text ?? ''), `the top bar item: ${JSON.stringify(s.strip)}`);
         // Coloured as the plan windows are, by the rounded %: green under 50, yellow under 80, red from 80, here and in
         // the top bar. Posted to the page as the extension posts it, again on each poll in case a log read re-sends it.
@@ -1735,7 +1751,7 @@ const SCENARIOS = [
           await page.evaluate(
             ([usd, extra]) => {
               const d = new Date();
-              const month = { from: new Date(d.getFullYear(), d.getMonth(), 1).getTime(), resetsAt: new Date(d.getFullYear(), d.getMonth() + 1, 1).getTime() };
+              const month = { from: Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1), resetsAt: Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1) };
               const spend = { source: 'local', amount: usd, currency: 'USD', limit: 50, limitFrom: 'setting', sessions: 1, ...month, billing: 'api', kind: 'API key', ...extra };
               window.postMessage({ type: 'apiSpend', spend }, '*');
             },
@@ -1792,7 +1808,7 @@ const SCENARIOS = [
         assert(s.title === 'Plan usage' && s.five === '23%' && s.week === '64%', `the windows: ${JSON.stringify(s)}`);
         assert(JSON.stringify(s.rows) === '["five_hour","seven_day","extra"]', `the rows in order: ${JSON.stringify(s.rows)}`);
         assert(
-          s.extra.label === 'Extra usage' && s.extra.amount === '$12.50 of $50.00' && s.extra.level === 'ok' && s.extra.bar === '25%' && /^resets /.test(s.extra.reset),
+          s.extra.label === 'Extra usage' && s.extra.amount === '$12.50 of $50.00' && s.extra.level === 'ok' && s.extra.bar === '25%' && s.extra.reset === (await monthResetShown(ctx)),
           `the extra usage: ${JSON.stringify(s.extra)}`,
         );
         assert(/"A synthetic disclaimer for the e2e run\."/.test(s.extra.tip) && /\$12\.50 of \$50\.00 monthly limit \(25%\)/.test(s.extra.tip), `the tooltip reads "${s.extra.tip}"`);
@@ -1816,7 +1832,7 @@ const SCENARIOS = [
             ([windows, extra]) => {
               const now = Date.now();
               const d = new Date();
-              const resetsAt = new Date(d.getFullYear(), d.getMonth() + 1, 1).getTime();
+              const resetsAt = Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1);
               const w = (id, label, usedPct, h) => ({ id, label, usedPct, resetsAt: now + h * 3600_000, reset: false });
               const shown = windows === 'reset' ? [w('five_hour', '5-hour', 86, -1), w('seven_day', 'Weekly', 12, -2)] : [w('five_hour', '5-hour', 23, 2), w('seven_day', 'Weekly', 64, 50)];
               window.postMessage({ type: 'limits', limits: { at: now, windows: shown, extra: { ...extra, at: now, resetsAt } } }, '*');
