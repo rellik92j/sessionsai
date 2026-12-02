@@ -149,7 +149,8 @@ interface TranscriptTab {
   chatDefaults?: ClaudeDefaults;
   /**
    * Claude Code only: the mode the picker showed when Plan was last picked in this tab. A plan card's main approve
-   * button goes back to it (SA-186), in this chat and in one the tab starts later.
+   * button goes back to it (SA-186), in this chat and in one the tab starts later. Forgotten when the tab's mode comes
+   * from the setting again (applyStartMode).
    */
   chatBeforePlan?: PermissionMode;
   /**
@@ -435,9 +436,11 @@ const settingsShownMode = (d: ClaudeDefaults | undefined): string => {
 
 /**
  * Sets a tab's starting mode from the `claudeSessions.chatPermissionMode` setting, and reads Claude Code's settings for
- * the session: as the tab opens, and as it switches to a session with no mode picked.
+ * the session: as the tab opens, and as it switches to a session with no mode picked. A Plan picked earlier in the tab
+ * no longer stands, so a chat that starts in Plan from the setting approves its plan into Ask me (SA-189).
  */
-function applyStartMode(tab: Pick<TranscriptTab, 'chatMode' | 'chatFollows' | 'chatDefaults'>, session: SessionInfo): void {
+function applyStartMode(tab: Pick<TranscriptTab, 'chatMode' | 'chatFollows' | 'chatDefaults' | 'chatBeforePlan'>, session: SessionInfo): void {
+  tab.chatBeforePlan = undefined;
   tab.chatDefaults = readDefaults(session);
   const start = defaultChatMode(session);
   tab.chatFollows = start === FOLLOW_CLAUDE_CODE;

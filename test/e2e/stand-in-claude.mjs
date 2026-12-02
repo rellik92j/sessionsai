@@ -807,7 +807,6 @@ async function longToolReply(started, n) {
   return closingText(started, `msg_e2e_${n}b`, lines);
 }
 
-/** A closing text block and the turn's result. */
 /**
  * A "plan card" turn (SA-186): Claude asks to leave plan mode with ExitPlanMode, as a `can_use_tool` request, and waits.
  * Approved, the process goes on in the mode a `setMode` grant names, else `default`, and says so in a `status` event
@@ -856,6 +855,7 @@ async function planReply(started, n) {
   return closingText(started, `msg_e2e_${n}b`, allowed ? ['The plan is approved,', 'so I am starting on it.'] : ['The plan was not approved,', 'so I am still planning.']);
 }
 
+/** A closing text block and the turn's result. */
 async function closingText(started, messageId, lines) {
   stream({ type: 'message_start', message: { id: messageId, role: 'assistant', model, content: [] } }, messageId);
   const { text, cut } = await streamText(messageId, 0, lines);

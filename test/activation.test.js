@@ -5108,6 +5108,123 @@ test('Chat here starts in the mode claudeSessions.chatPermissionMode names, read
   }
 });
 
+test('A chat that starts in Plan from the setting approves its plan into Ask me, whatever Plan was once picked over in the tab (SA-189)', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-plan-start-'));
+  const projectsDir = path.join(root, 'claude');
+  const copilotDir = path.join(root, 'copilot');
+  const repo = path.join(root, 'repo');
+  const A = '8b8b8b8b-1111-4222-8333-944455556661';
+  const B = '8b8b8b8b-1111-4222-8333-944455556662';
+  const C = 'c2c2c2c2-1111-4222-8333-944455556666';
+  // A stand-in for claude.exe: a message naming "a plan" asks to approve one and holds the turn; any other ends at once.
+  const standIn = path.join(root, 'stand-in.js');
+  fs.writeFileSync(
+    standIn,
+    `let buf = '';
+const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+process.stdin.on('data', (d) => {
+  buf += d;
+  let i;
+  while ((i = buf.indexOf('\\n')) >= 0) {
+    const msg = JSON.parse(buf.slice(0, i));
+    buf = buf.slice(i + 1);
+    if (msg.type === 'user' && /a plan/.test(msg.message.content)) {
+      out({ type: 'control_request', request_id: 'p1', request: { subtype: 'can_use_tool', tool_name: 'ExitPlanMode', input: { plan: 'Do it' }, tool_use_id: 'toolu_p1' } });
+    } else if (msg.type === 'user') {
+      out({ type: 'result', subtype: 'success', is_error: false, result: 'ok', duration_ms: 5 });
+    }
+  }
+});
+process.stdin.on('end', () => setTimeout(() => process.exit(0), 100));
+setInterval(() => {}, 1000);
+`,
+  );
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const spawned = [];
+  cp.spawn = (exe, args, opts) => {
+    if (exe !== process.execPath || !args.includes('--input-format')) {
+      return realSpawn(exe, args, opts);
+    }
+    const child = realSpawn(process.execPath, [standIn], opts);
+    spawned.push({ args, child });
+    return child;
+  };
+  try {
+    fs.mkdirSync(repo);
+    const old = new Date(Date.now() - 60_000);
+    for (const [i, id] of [A, B].entries()) {
+      const log = path.join(projectsDir, 'C--repo', `${id}.jsonl`);
+      writeSession(path.dirname(log), id, [
+        { type: 'user', message: { content: `Plan start test ${i}` }, cwd: repo, uuid: `ps-${i}-1`, timestamp: old.toISOString() },
+        { type: 'assistant', message: { id: `m${i}`, content: [{ type: 'text', text: 'Ready.' }] }, uuid: `ps-${i}-2`, timestamp: old.toISOString() },
+      ]);
+      fs.utimesSync(log, old, old);
+    }
+    const sessionDir = path.join(copilotDir, 'session-state', C);
+    fs.mkdirSync(sessionDir, { recursive: true });
+    fs.writeFileSync(path.join(sessionDir, 'workspace.yaml'), `id: ${C}\ncwd: ${repo}\nsummary: "Copilot detour"\n`);
+    const copilotLog = path.join(sessionDir, 'events.jsonl');
+    fs.writeFileSync(
+      copilotLog,
+      [
+        { type: 'session.start', data: { sessionId: C, version: 1, producer: 'copilot-agent', copilotVersion: '1.0.0', context: { cwd: repo } }, id: 'e-1', timestamp: old.toISOString() },
+        { type: 'user.message', data: { content: 'Copilot detour' }, id: 'e-2', timestamp: old.toISOString() },
+        { type: 'assistant.message', data: { messageId: 'm0', content: 'Ready.', toolRequests: [] }, id: 'e-3', timestamp: old.toISOString() },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join('\n') + '\n',
+    );
+    fs.utimesSync(copilotLog, old, old);
+    const state = {
+      projectsDir,
+      config: { copilotDir, vscodeUserDir: path.join(root, 'none'), claudeCommand: process.execPath, chatPermissionMode: 'auto' },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    await activateWithSidebar(state);
+    const open = (key) => state.commands['claudeSessions.openTranscript']({ sessionKey: key });
+    const pageMode = (panel) => /&quot;chat&quot;:\{&quot;mode&quot;:&quot;(\w+)&quot;/.exec(panel.webview.html)?.[1];
+    const posted = (type) => state.panelPosts.filter((m) => m.type === type);
+
+    // The preview tab opens in Auto, and Plan is picked over it: the tab remembers Auto for a plan card.
+    await open(`claude:${A}`);
+    const preview = state.panels[0];
+    assert.equal(pageMode(preview), 'auto');
+    await preview.onMessage({ command: 'chatMode', mode: 'plan' });
+    // The setting now says Plan. The tab passes through a Copilot CLI session, which has no Plan, so the pick is
+    // dropped, and back on a Claude Code session the tab starts in Plan from the setting, with no Plan picked.
+    state.config.chatPermissionMode = 'plan';
+    await open(`copilot-cli:${C}`);
+    assert.equal(state.panels.length, 1, 'the preview tab was reused');
+    assert.equal(pageMode(preview), 'read');
+    await open(`claude:${B}`);
+    assert.equal(state.panels.length, 1, 'the preview tab was reused again');
+    assert.equal(pageMode(preview), 'plan');
+
+    // The chat starts in Plan, and its plan card's main button is Ask me, not the Auto Plan was once picked over.
+    state.panelPosts.length = 0;
+    await preview.onMessage({ command: 'chatSend', text: 'Write a plan', permissionMode: 'plan' });
+    await waitFor(() => spawned.length === 1, 'Claude Code to start');
+    assert.equal(spawned[0].args[spawned[0].args.lastIndexOf('--permission-mode') + 1], 'plan');
+    const lastLive = () => posted('chatLive').at(-1)?.html ?? '';
+    await waitFor(() => /data-request="p1"/.test(lastLive()), 'the plan card');
+    assert.match(lastLive(), /class="btn primary" data-perm="allow" data-plan-mode="ask"/);
+    assert.equal((lastLive().match(/btn primary/g) ?? []).length, 1);
+    await preview.onMessage({ command: 'chatStop' });
+    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
+    assert.deepEqual(state.errors, []);
+  } finally {
+    cp.spawn = realSpawn;
+    await stopStandInsAndRemove(root, spawned.map((s) => s.child));
+  }
+});
+
 test("Chat here with the setting's default follows Claude Code's settings: no flags, and the pickers show what they give", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-follow-'));
   const projectsDir = path.join(root, 'claude');
