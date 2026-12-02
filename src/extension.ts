@@ -5,13 +5,15 @@ import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { AgentInfo, claudeNewSessionArgs, claudeResumeArgs, claudeStartArgs, listAgents, Overrides, userAgentsDir } from './agents';
-import { EFFORTS, unsafeClaudeSessionId } from './claudeChat';
+import { EFFORTS, unsafeClaudeSessionId, userSetValue } from './claudeChat';
+import { claudeDefaults, settingsFiles } from './claudeSettings';
 import { unsafeCopilotSessionId } from './copilotChat';
 import { formatRelative, isInside } from './format';
 import { buildHandoff, collectHandoffFacts, collectTranscriptFacts } from './handoff';
 import { launchFolder } from './launchFolder';
 import { liveLabel, LiveSessions, liveWarning, readRunningTasks, registryDirFor, tasksOf } from './liveSessions';
 import { GroupBy, projectName, projectPath, SessionModel, workspaceFolderPaths } from './model';
+import { NewChatModeItem, newChatModeItems, settingValueFor } from './newChatMode';
 import { isEmptyQuery, parseQuery } from './query';
 import { SessionInfo, SessionSource } from './sessionParser';
 import { defaultCopilotDir, defaultProjectsDir, defaultVsCodeUserDirs, SessionStore, SourceRoots, sortTime, writeCustomTitle } from './sessionStore';
@@ -24,6 +26,8 @@ import { ComposerTarget, registerGitContentProvider, timeOfDay, TranscriptPanels
 
 const CONFIG = 'claudeSessions';
 const CLAUDE_CODE_EXTENSION = 'anthropic.claude-code';
+/** This extension's id (publisher.name in package.json), as the Settings editor's `@ext:` filter takes it. */
+const EXTENSION_ID = 'rellik92j.sessionsai';
 /** A session written to this recently counts as active (matches the sidebar's live dot). */
 const LIVE_MS = 3 * 60 * 1000;
 /** How often Claude Code's registry of running sessions is re-read, to notice a process that has gone without a trace. */
@@ -1009,7 +1013,62 @@ export function activate(context: vscode.ExtensionContext): void {
     return picked?.session;
   };
 
+  /**
+   * Permission Mode for New Chats… (SA-208): picks `claudeSessions.chatPermissionMode`, written to the user settings.
+   * The first row says what Claude Code's own settings give now, read for the one workspace folder a new chat would
+   * start in (with several or none, the managed and user settings only). A chat already open keeps its mode. The row
+   * marked current is the one a new chat reads (transcriptPanel's defaultChatMode): only a value the user set counts,
+   * never the default VS Code has registered, which can be an earlier version's (userSetValue, SA-207).
+   */
+  const chooseNewChatMode = async (): Promise<void> => {
+    const folders = (vscode.workspace.workspaceFolders ?? []).filter((f) => f.uri.scheme === 'file');
+    const folder = folders.length === 1 ? launchFolder(folders[0].uri.fsPath) : undefined;
+    const inspected = config().inspect?.<string>('chatPermissionMode');
+    const setting = inspected ? userSetValue(inspected) : config().get<string>('chatPermissionMode');
+    const rows = newChatModeItems(setting, claudeDefaults(settingsFiles(folder)), !!folder);
+    type Item = vscode.QuickPickItem & { row: NewChatModeItem };
+    const items: Item[] = rows.map((row) => ({ label: row.label, description: row.description, detail: row.detail, row }));
+    const qp = vscode.window.createQuickPick<Item>();
+    qp.title = 'Permission Mode for New Chats';
+    qp.placeholder = 'The mode a new Chat here chat with a Claude Code session starts in; an open chat keeps its own';
+    qp.matchOnDetail = true;
+    qp.items = items;
+    const current = items.find((i) => i.row.current);
+    if (current) {
+      qp.activeItems = [current];
+    }
+    const picked = await new Promise<NewChatModeItem | undefined>((resolve) => {
+      let choice: NewChatModeItem | undefined;
+      qp.onDidAccept(() => {
+        choice = (qp.selectedItems[0] ?? qp.activeItems[0])?.row;
+        qp.hide();
+      });
+      qp.onDidHide(() => {
+        qp.dispose();
+        resolve(choice);
+      });
+      qp.show();
+    });
+    if (!picked) {
+      return;
+    }
+    await setConfig('chatPermissionMode', settingValueFor(picked.value));
+    // A workspace's own value still wins over the user setting in this window, so say so rather than seem to do nothing.
+    const where = config().inspect?.<string>('chatPermissionMode');
+    const local = where?.workspaceFolderValue ?? where?.workspaceValue;
+    if (local !== undefined && local !== settingValueFor(picked.value)) {
+      vscode.window.showInformationMessage(
+        `Saved in your user settings, but this workspace's own claudeSessions.chatPermissionMode (${local}) still applies to new chats here.`,
+      );
+    }
+  };
+
   context.subscriptions.push(
+    // The Sessions view's … menu: this extension's settings, and the mode new chats start in (SA-208).
+    vscode.commands.registerCommand('claudeSessions.openSettings', () =>
+      vscode.commands.executeCommand('workbench.action.openSettings', `@ext:${EXTENSION_ID}`),
+    ),
+    vscode.commands.registerCommand('claudeSessions.chooseNewChatPermissionMode', () => chooseNewChatMode()),
     // Keep-warm (docs/dev/keep-alive.md section 9). The sidebar's right-click entries get the card's session; the
     // palette's pick one, or list the kept-warm sessions.
     vscode.commands.registerCommand('claudeSessions.keepWarm', withClaudeSession('Keeping the prompt cache warm', (s) => transcripts.keepWarmMenu(s))),

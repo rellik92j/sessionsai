@@ -223,6 +223,17 @@
         "command": "claudeSessions.stopKeepingSessionsWarm",
         "title": "Stop Keeping Sessions Warm",
         "category": "SessionsAI"
+      },
+      {
+        "command": "claudeSessions.openSettings",
+        "title": "Settings",
+        "category": "SessionsAI",
+        "icon": "$(settings-gear)"
+      },
+      {
+        "command": "claudeSessions.chooseNewChatPermissionMode",
+        "title": "Permission Mode for New Chats…",
+        "category": "SessionsAI"
       }
     ],
     "keybindings": [
@@ -279,6 +290,16 @@
           "command": "claudeSessions.showAll",
           "when": "view == claudeSessions.list",
           "group": "2_filter@2"
+        },
+        {
+          "command": "claudeSessions.openSettings",
+          "when": "view == claudeSessions.list",
+          "group": "3_settings@1"
+        },
+        {
+          "command": "claudeSessions.chooseNewChatPermissionMode",
+          "when": "view == claudeSessions.list",
+          "group": "3_settings@2"
         }
       ],
       "commandPalette": [

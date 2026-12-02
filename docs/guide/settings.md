@@ -1,6 +1,6 @@
 # Settings
 
-Every SessionsAI setting starts with `claudeSessions.`. Open them with **File > Preferences > Settings** and search for **SessionsAI**, or edit your `settings.json`.
+Every SessionsAI setting starts with `claudeSessions.`. Open them with **Settings** in the sidebar's `…` menu (or **SessionsAI: Settings** in the Command Palette), which shows only SessionsAI's settings. You can also use **File > Preferences > Settings** and search for **SessionsAI**, or edit your `settings.json`.
 
 ## The sidebar
 
@@ -31,7 +31,7 @@ Every SessionsAI setting starts with `claudeSessions.`. Open them with **File > 
 
 | Setting | Default | Description |
 | --- | --- | --- |
-| `claudeSessions.chatPermissionMode` | `claudeCode` | The permission mode Chat here starts a Claude Code chat in. `claudeCode`, the default, uses the mode your Claude Code settings give (`permissions.defaultMode`, or Ask me when none sets one), shown in the picker as **(Claude Code default)**; see [Permission modes and cards](chat-here.md#permission-modes-and-cards). The default used to be `ask`. Any other value starts every chat in that mode, whatever your Claude Code settings say: `ask` (Ask me), `acceptEdits`, `plan`, `auto` or `deny` (Decline prompts). It applies to chats started after you change it; the picker still changes the mode of a running chat. |
+| `claudeSessions.chatPermissionMode` | `claudeCode` | The permission mode Chat here starts a Claude Code chat in. `claudeCode`, the default, uses the mode your Claude Code settings give (`permissions.defaultMode`, or Ask me when none sets one), shown in the picker as **(Claude Code default)**; see [Permission modes and cards](chat-here.md#permission-modes-and-cards). The default used to be `ask`. Any other value starts every chat in that mode, whatever your Claude Code settings say: `ask` (Ask me), `acceptEdits`, `plan`, `auto` or `deny` (Decline prompts). It applies to chats started after you change it; the picker still changes the mode of a running chat. **Permission Mode for New Chats…** in the sidebar's `…` menu sets it too. |
 | `claudeSessions.chatNotifications` | `true` | Notify when a Chat here reply finishes or a permission, plan or question card is waiting, while its transcript tab isn't the active tab of a focused window. The notification's **Show** button brings the tab back. |
 
 ## Keep warm
