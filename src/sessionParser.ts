@@ -87,6 +87,12 @@ export type TranscriptPart =
        */
       fileBefore?: FileBeforeRef;
       /**
+       * A Claude Code Edit, MultiEdit or Write whose result logged a structuredPatch or the file before: where that
+       * result record is, for the edit's whole old and new text (`toolUseResult`), which `input` and `diff` keep only
+       * the first 4,000 characters of. Read on demand (readEditSides in loggedEdits.ts) when its diff is opened.
+       */
+      resultRef?: LogRecordRef;
+      /**
        * The user changed Claude's proposed Edit or Write before allowing it, and `input` and `diff` are what ran (from
        * the result's `toolUseResult`), not what the log's tool call asked for (Claude Code only).
        */
@@ -185,7 +191,10 @@ export interface PatchHunk {
  * of the call's result record (counted from 0, as LoggedImage's), whose `toolUseResult` has it as `originalFile`. The
  * record's uuid, so a rewritten log is noticed rather than read at the wrong place.
  */
-export type FileBeforeRef = { created: true } | { line: number; uuid?: string };
+export type FileBeforeRef = { created: true } | LogRecordRef;
+
+/** A record of the log: its line (counted from 0, as LoggedImage's), and its uuid, so a rewritten log is noticed. */
+export type LogRecordRef = { line: number; uuid?: string };
 
 /** The tools whose results carry a structuredPatch and the file before. */
 const PATCH_TOOLS: ReadonlySet<string> = new Set(['Edit', 'MultiEdit', 'Write']);
@@ -1396,10 +1405,15 @@ export function parseTranscript(text: string, options: TranscriptOptions = {}): 
         call.patchOmitted = omitted;
       }
     }
+    const at: LogRecordRef = typeof r.uuid === 'string' ? { line, uuid: r.uuid } : { line };
     if (call.name === 'Write' && u.type === 'create') {
       call.fileBefore = { created: true };
     } else if (originalFileOf(u) !== undefined) {
-      call.fileBefore = typeof r.uuid === 'string' ? { line, uuid: r.uuid } : { line };
+      call.fileBefore = at;
+    }
+    // Only a result as new as this shape: one without either (older Claude Code) parses as it always did.
+    if (hunks || call.fileBefore) {
+      call.resultRef = at;
     }
   };
 

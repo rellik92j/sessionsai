@@ -1893,7 +1893,7 @@ test('an Edit or Write the user changed before allowing it renders what ran, wit
     const [edit, write, plain] = rows;
     // The Edit: the applied text, not Claude's proposal, flagged in the row and noted in its body.
     assert.match(edit, /<span class="tool-edited" title="You changed Claude&#39;s proposal before allowing it\. This is what ran\.">/);
-    assert.match(edit, /<div class="tool-edited-note">[\s\S]*?This is what ran\.<\/span><\/div><div class="pane-label">Change <span>−1 \+1<\/span><\/div>/);
+    assert.match(edit, /<div class="tool-edited-note">[\s\S]*?This is what ran\.<\/span><\/div><div class="pane-label">Change <span>−1 \+1<\/span><button class="tool-open-diff"[^>]*>[\s\S]*?<\/button><\/div>/);
     // As a line diff from the logged hunks (SA-167): numbered, with the line after it as context.
     assert.match(edit, /<tr class="add"><td class="ln"><\/td><td class="ln">1<\/td><td class="sign">\+<\/td><td class="code"><span class="w">farewell<\/span> world<\/td><\/tr>/);
     assert.match(edit, /<tr class="ctx"><td class="ln">2<\/td><td class="ln">2<\/td><td class="sign"> <\/td><td class="code">second line<\/td><\/tr>/);
@@ -1905,6 +1905,81 @@ test('an Edit or Write the user changed before allowing it renders what ran, wit
     // An Edit allowed as proposed has no note.
     assert.doesNotMatch(plain, /tool-edited/);
     assert.match(plain, /<tr class="add"><td class="ln"><\/td><td class="ln">1<\/td><td class="sign">\+<\/td><td class="code"># <span class="w">Project notes<\/span><\/td><\/tr>/);
+    assert.deepEqual(state.errors, []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Open diff on an edit's row opens it in VS Code's text diff editor, with no git and no file on disk (SA-168)", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-edit-diff-'));
+  const projectsDir = path.join(root, 'claude');
+  const repo = path.join(root, 'repo');
+  const ID = '7c7c7c7c-2222-4333-8444-955566667777';
+  try {
+    fs.mkdirSync(path.join(projectsDir, 'C--repo'), { recursive: true });
+    fs.copyFileSync(path.join(__dirname, 'fixtures', 'claude-code', 'edit-patches.jsonl'), path.join(projectsDir, 'C--repo', `${ID}.jsonl`));
+    // The files the session edited are not on disk, and the folder is no repository.
+    relocate(projectsDir, 'C:\\repo', repo);
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none') },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    await activateWithSidebar(state);
+    const diffs = [];
+    state.commands['vscode.diff'] = async (left, right, title, options) => diffs.push({ left, right, title, options });
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ID}` });
+    const panel = state.panels[0];
+    // Every edit row offers it: the Edit, the MultiEdit, both Writes, the Edit of a large file and the old-style one.
+    const ids = [...panel.webview.html.matchAll(/<button class="tool-open-diff" data-cmd="openEditDiff" data-arg="([^"]+)"/g)].map((m) => m[1]);
+    assert.deepEqual(ids, [
+      'toolu_01PatchEditFixture000001',
+      'toolu_01PatchMultiEditFixture01',
+      'toolu_01PatchWriteCreateFixture1',
+      'toolu_01PatchWriteUpdateFixture1',
+      'toolu_01PatchEditLargeFixture01',
+      'toolu_01PatchEditOldStyleFixture',
+    ]);
+    const provider = state.contentProviders['sessionsai-edit'];
+    const open = async (id) => {
+      await panel.onMessage({ command: 'openEditDiff', arg: id });
+      await waitFor(() => diffs.length > 0, `the diff of ${id} to open`);
+      const d = diffs.pop();
+      return { ...d, before: await provider.provideTextDocumentContent(d.left), after: await provider.provideTextDocumentContent(d.right) };
+    };
+    // With the file before: the whole file before the call against the whole file after it.
+    const edit = await open('toolu_01PatchEditFixture000001');
+    assert.equal(edit.title, 'app.ts, edit 1 of 2');
+    assert.equal(edit.left.scheme, 'sessionsai-edit');
+    assert.equal(edit.right.scheme, 'sessionsai-edit');
+    // Both sides keep the file's path, so its name and language.
+    const appPath = `/${path.join(repo, 'app.ts').replace(/\\/g, '/').replace(/^\/+/, '')}`;
+    assert.equal(edit.left.path, appPath);
+    assert.equal(edit.right.path, appPath);
+    assert.notEqual(edit.left.query, edit.right.query);
+    assert.match(edit.before, /^const a = 1;\nconst b = 2;\n[\s\S]*ONLY-IN-THE-FILE-BEFORE/);
+    assert.equal(edit.after, edit.before.replace('const b = 2;', 'const b = 20;'));
+    // A text diff beside the transcript whatever the file type's editor association (SA-172), and no layout: inline or
+    // side by side stays the user's diffEditor.renderSideBySide.
+    assert.deepEqual(edit.options, { preview: true, viewColumn: -2, override: true });
+    assert.equal((await open('toolu_01PatchMultiEditFixture01')).title, 'app.ts, edit 2 of 2');
+    const created = await open('toolu_01PatchWriteCreateFixture1');
+    assert.equal(created.title, 'notes.md, edit 1 of 1');
+    assert.deepEqual([created.before, created.after], ['', '# Notes\n\nA first draft.\n']);
+    // Without it: the old text against the new text alone, and the title says so.
+    const large = await open('toolu_01PatchEditLargeFixture01');
+    assert.equal(large.title, 'large.ts, edit 1 of 1, changed text only');
+    assert.deepEqual([large.before, large.after], ['const limit = 5;', 'const limit = 50;']);
+    // An id the page did not draw opens nothing.
+    await panel.onMessage({ command: 'openEditDiff', arg: 'toolu_not_drawn' });
+    assert.equal(diffs.length, 0);
     assert.deepEqual(state.errors, []);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

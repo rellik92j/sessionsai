@@ -22,7 +22,7 @@ import { parseTranscriptFor } from './transcripts';
 import { OverviewPanel } from './overviewPanel';
 import { SidebarView } from './sidebarView';
 import { keptWarmStatus, keptWarmSummary } from './keepWarmView';
-import { ComposerTarget, registerGitContentProvider, timeOfDay, TranscriptPanels } from './transcriptPanel';
+import { ComposerTarget, registerEditContentProvider, registerGitContentProvider, timeOfDay, TranscriptPanels } from './transcriptPanel';
 
 const CONFIG = 'claudeSessions';
 const CLAUDE_CODE_EXTENSION = 'anthropic.claude-code';
@@ -1091,6 +1091,7 @@ export function activate(context: vscode.ExtensionContext): void {
       typeof query === 'string' ? sidebar.searchFor(query) : sidebar.focusSearch(),
     ),
     registerGitContentProvider(),
+    registerEditContentProvider(),
     vscode.commands.registerCommand('claudeSessions.searchForFile', (uri?: unknown) => {
       // From the Explorer or a tab's context menu the file comes as an argument; from the palette, the active editor.
       const target = isUri(uri) ? uri : vscode.window.activeTextEditor?.document.uri;

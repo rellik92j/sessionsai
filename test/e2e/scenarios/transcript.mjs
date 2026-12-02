@@ -238,9 +238,9 @@ function patchLog(cwd, log) {
 const NOTES = '# Release notes\n\n- Faster start-up\n- A health check\n';
 
 /** A Write that created a file (`type: "create"`, an empty structuredPatch) and one that overwrote it (`type: "update"`). */
-function writeLog(cwd, log) {
+function writeLog(cwd, log, prompt = WRITE_PROMPT) {
   const file = path.join(cwd, 'NOTES.md');
-  log.user(0, WRITE_PROMPT);
+  log.user(0, prompt);
   const create = log.tool(5, 'Write', { file_path: file, content: NOTES });
   log.result(8, create, `File created successfully at: ${file}`, { extra: { toolUseResult: { type: 'create', filePath: file, content: NOTES, structuredPatch: [], originalFile: null } } });
   const after = NOTES.replace('- A health check', '- A /health check');
@@ -257,6 +257,48 @@ function writeLog(cwd, log) {
     },
   });
   log.text(20, 'The notes are written.');
+}
+
+const EDIT_DIFF_PROMPT = 'E2E transcript open an edit in the diff editor';
+const EDIT_DIFF_MD_PROMPT = 'E2E transcript open a markdown edit in the diff editor';
+const APP_BEFORE = 'export const name = "app";\nconst port = 3000;\n// a line far from the change\nexport {};\n';
+
+/**
+ * Two Edits of one file that is not on disk, in no repository: the first logs the file before it (`originalFile`), the
+ * second does not, as for a file of 10,000 characters or more (docs/dev/claude-stream-json.md section 20).
+ */
+function editDiffLog(cwd, log) {
+  const file = path.join(cwd, 'gone', 'app.ts');
+  log.user(0, EDIT_DIFF_PROMPT);
+  const first = log.tool(5, 'Edit', { file_path: file, old_string: 'const port = 3000;', new_string: 'const port = 8080;', replace_all: false });
+  log.result(8, first, `The file ${file} has been updated successfully.`, {
+    extra: {
+      toolUseResult: {
+        filePath: file,
+        oldString: 'const port = 3000;',
+        newString: 'const port = 8080;',
+        originalFile: APP_BEFORE,
+        structuredPatch: [{ oldStart: 1, oldLines: 4, newStart: 1, newLines: 4, lines: [' export const name = "app";', '-const port = 3000;', '+const port = 8080;', ' // a line far from the change', ' export {};'] }],
+        userModified: false,
+        replaceAll: false,
+      },
+    },
+  });
+  const second = log.tool(12, 'Edit', { file_path: file, old_string: 'export const name = "app";', new_string: 'export const name = "server";', replace_all: false });
+  log.result(15, second, `The file ${file} has been updated successfully.`, {
+    extra: {
+      toolUseResult: {
+        filePath: file,
+        oldString: 'export const name = "app";',
+        newString: 'export const name = "server";',
+        originalFile: null,
+        structuredPatch: [{ oldStart: 1, oldLines: 2, newStart: 1, newLines: 2, lines: ['-export const name = "app";', '+export const name = "server";', ' const port = 8080;'] }],
+        userModified: false,
+        replaceAll: false,
+      },
+    },
+  });
+  log.text(20, 'The app is renamed and listens on 8080.');
 }
 
 // ---------- search ----------
@@ -939,6 +981,56 @@ export default {
         assert(JSON.stringify(overwrote) === JSON.stringify(diff), `the overwrite should show as ${JSON.stringify(diff)}; it shows ${JSON.stringify(overwrote)}`);
         // Neither shows its input as JSON any more.
         assert(!/"content":/.test(await (await row(0)).locator('.tool-body').innerText()), 'the new file is not shown as its JSON input');
+      },
+    },
+    {
+      // Open diff on an edit's row (SA-168): VS Code's text diff editor beside the transcript, with no git and no file
+      // on disk. With the file before logged, the whole file before and after; without it, the changed text alone.
+      name: 'transcript-open-edit-diff',
+      prompt: EDIT_DIFF_PROMPT,
+      log: (info) => logOf(info, (log) => editDiffLog(info.cwd, log)),
+      async run(ctx) {
+        await openTranscript(ctx);
+        const openDiff = async (i, title) => {
+          const row = (await page(ctx)).locator('details.tool').nth(i);
+          await row.locator('summary').click();
+          await waitFor(`tool row ${i + 1} to open`, async () => row.evaluate((el) => el.open));
+          await row.locator('button[data-cmd="openEditDiff"]').click();
+          const diffTab = ctx.page.locator('.tabs-container .tab', { hasText: title });
+          await waitFor(`the diff tab "${title}" to open`, async () => (await diffTab.count()) === 1, 10_000);
+        };
+        await openDiff(0, 'app.ts, edit 1 of 2');
+        await waitFor('a text diff editor with the file after the edit on its right', () => textDiffShows(ctx.page, 'const port = 8080;'), 10_000);
+        // The whole file: a line the edit did not touch is on both sides.
+        await textDiffShows(ctx.page, '// a line far from the change');
+        const whole = await textDiffOriginal(ctx.page);
+        assert(whole.includes('const port = 3000;') && whole.includes('// a line far from the change'), `the left side should be the whole file before the edit: ${JSON.stringify(whole)}`);
+        // The second edit's log has no file before: the old text against the new text alone, and the title says so.
+        await openDiff(1, 'app.ts, edit 2 of 2, changed text only');
+        await waitFor("a text diff editor with the edit's new text on its right", () => textDiffShows(ctx.page, 'export const name = "server";'), 10_000);
+        const span = await textDiffOriginal(ctx.page);
+        assert(span.includes('export const name = "app";') && !span.includes('const port'), `the left side should be the replaced text alone: ${JSON.stringify(span)}`);
+      },
+    },
+    {
+      // The same on a .md file while *.md opens in the markdown preview: a text diff all the same (SA-172).
+      name: 'transcript-open-edit-diff-markdown',
+      prompt: EDIT_DIFF_MD_PROMPT,
+      log: (info) => logOf(info, (log) => writeLog(info.cwd, log, EDIT_DIFF_MD_PROMPT)),
+      async run(ctx) {
+        await withEditorAssociations(ctx, MARKDOWN_PREVIEW, async () => {
+          await openTranscript(ctx);
+          // The Write that overwrote NOTES.md, which logs the file before it.
+          const row = (await page(ctx)).locator('details.tool').nth(1);
+          await row.locator('summary').click();
+          await waitFor('the Write row to open', async () => row.evaluate((el) => el.open));
+          await row.locator('button[data-cmd="openEditDiff"]').click();
+          const diffTab = ctx.page.locator('.tabs-container .tab', { hasText: 'NOTES.md, edit 2 of 2' });
+          await waitFor('the diff tab to open', async () => (await diffTab.count()) === 1, 10_000);
+          await waitFor('a text diff editor with the new line on its right', () => textDiffShows(ctx.page, '- A /health check'), 10_000);
+          assert((await textDiffOriginal(ctx.page)).includes('- A health check'), 'the left side should be the file before the Write');
+          assert(!(await markdownPreviewOpen(ctx.page)), 'a markdown preview opened for the diff');
+        });
       },
     },
     {
