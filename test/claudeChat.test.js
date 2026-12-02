@@ -251,6 +251,57 @@ test('a read that came before a prompt was logged writes no line about its repla
   assert.deepEqual(notes, []);
 });
 
+test('nothing a replay left on the chat outlives its bubble when the turn is interrupted (SA-200)', () => {
+  const live = new LiveChat();
+  const notes = [];
+  live.log = (line) => notes.push(line);
+  // Real record shapes, cut down; synthetic text and ids.
+  const sessionId = 'c200c200-0000-4000-8000-000000000001';
+  const lines = [];
+  const record = (uuid, r) => lines.push(JSON.stringify({ parentUuid: null, isSidechain: false, ...r, uuid, timestamp: new Date().toISOString(), sessionId, version: '2.1.333' }));
+  const log = () => lines.join('\n') + '\n';
+  const replay = (text, uuid) => live.apply({ type: 'user', message: { role: 'user', content: text }, session_id: sessionId, parent_tool_use_id: null, uuid, timestamp: new Date().toISOString(), isReplay: true });
+  const stopped = (n) => {
+    const message = { id: `msg-${n}`, role: 'assistant', content: [{ type: 'text', text: '1\n2\n3' }], stop_reason: null };
+    record(`asst-${n}`, { type: 'assistant', message });
+    live.apply({ type: 'assistant', message, session_id: sessionId, parent_tool_use_id: null, uuid: `asst-${n}` });
+    const content = [{ type: 'text', text: '[Request interrupted by user]' }];
+    record(`int-${n}`, { type: 'user', message: { role: 'user', content } });
+    live.apply({ type: 'user', message: { role: 'user', content }, session_id: sessionId, parent_tool_use_id: null, uuid: `int-${n}` });
+    live.interrupting = true;
+    const end = live.apply({ type: 'result', subtype: 'error_during_execution', is_error: true, stop_reason: null, terminal_reason: 'aborted_streaming', session_id: sessionId }).turnEnd;
+    assert.equal(end.interrupted, true);
+  };
+  const records = () => Object.entries(live).filter(([, v]) => v instanceof Map && v.size).map(([k, v]) => `${k}: ${[...v.keys()]}`);
+
+  // Turn 1: the replay names a uuid the log does not have, and the turn is stopped mid-reply.
+  live.addUser('Count to 100.', false);
+  record('rec-1', { type: 'user', message: { role: 'user', content: 'Count to 100.' }, promptSource: 'sdk' });
+  replay('Count to 100.', 'replay-1');
+  stopped(1);
+  live.forget(log());
+  assert.deepEqual(live.pieces, [], 'the stopped prompt is still pending');
+  // Its replay came before the turn ended, so the first read after the stop is late enough to say so.
+  assert.equal(notes.length, 1, notes.join('\n'));
+  assert.match(notes[0], /replay named replay-1, which the log does not have; its record there is rec-1/);
+  assert.deepEqual(records(), []);
+
+  // Turn 2: the replay names the log's own uuid, and a message sent with Send now is taken in before the stop.
+  live.addUser('Count to 200.', false);
+  record('rec-2', { type: 'user', message: { role: 'user', content: 'Count to 200.' }, promptSource: 'sdk' });
+  replay('Count to 200.', 'rec-2');
+  live.addUser('Only the even ones.', true);
+  assert.equal(live.sendEarly(live.pieces.find((p) => p.kind === 'user' && p.queued).id, 1), 0);
+  replay('Only the even ones.', 'replay-3');
+  live.addUser('And then stop.', true);
+  live.dropQueued();
+  stopped(2);
+  live.forget(log());
+  assert.deepEqual(live.pieces, [], 'a stopped turn left a bubble behind');
+  assert.deepEqual(records(), []);
+  assert.equal(notes.length, 1, notes.join('\n'));
+});
+
 test('a session id a shell could act on is refused before it is typed into a terminal', () => {
   for (const id of ['c0c0c0c0-0000-4000-8000-000000000001', 'agent-a2222222222222222', 'abc_DEF.9-x', '1.0']) {
     assert.equal(unsafeClaudeSessionId(id), undefined, `${id} is accepted`);
