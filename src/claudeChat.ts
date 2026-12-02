@@ -2883,7 +2883,7 @@ export class ClaudeChat implements SessionChat {
     this.effortAfterTurn = false;
     this.effortRestart = false;
     this.dropEffortRequests();
-    this.opts.log(`Starting:${where.exe} ${args.join(' ')}${where.cwd ? ` (in ${where.cwd})` : ''}`);
+    this.opts.log(`Starting: ${where.exe} ${args.join(' ')}${where.cwd ? ` (in ${where.cwd})` : ''}`);
     let child: ChatChild;
     try {
       child = this.opts.spawn(where.exe, args, where.cwd);
