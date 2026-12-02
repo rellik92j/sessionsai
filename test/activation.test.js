@@ -6261,6 +6261,114 @@ test("keep-warm from the transcript: the cache tile's and timer's menu, start an
   }
 });
 
+test("keep-warm's refresh moves the message box's cache expiry past the log's, which never sees it", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-keep-warm-ping-'));
+  const projectsDir = path.join(root, 'claude');
+  const repo = path.join(root, 'repo');
+  const ID = 'e5e5e5e5-1111-4222-8333-944455556666';
+  // A stand-in for claude.exe: answers the one user message (the refresh) with a result, and exits when stdin ends.
+  const standIn = path.join(root, 'stand-in.js');
+  fs.writeFileSync(
+    standIn,
+    `let buf = '';
+process.stdin.on('data', (d) => {
+  buf += d;
+  let i;
+  while ((i = buf.indexOf('\\n')) >= 0) {
+    const line = buf.slice(0, i);
+    buf = buf.slice(i + 1);
+    if (line.includes('"type":"user"')) process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'ok', duration_ms: 1 }) + '\\n');
+  }
+});
+process.stdin.on('end', () => setTimeout(() => process.exit(0), 20));
+setInterval(() => {}, 1000);
+`,
+  );
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const spawned = [];
+  cp.spawn = (exe, args, opts) => {
+    if (exe !== process.execPath || !args.includes('--input-format')) {
+      return realSpawn(exe, args, opts);
+    }
+    const child = realSpawn(process.execPath, [standIn], opts);
+    spawned.push(Object.assign(child, { args }));
+    return child;
+  };
+  try {
+    fs.mkdirSync(repo);
+    // The last request wrote a 5-minute cache three and a half minutes ago: by the log, it expires in 90 s, and the
+    // first refresh is due already (2 minutes before the expiry).
+    const at = new Date(Date.now() - 210_000);
+    const ts = at.toISOString();
+    const log = path.join(projectsDir, 'C--repo', `${ID}.jsonl`);
+    writeSession(path.dirname(log), ID, [
+      { type: 'user', message: { content: 'Keep-warm refresh test' }, cwd: repo, uuid: `${ID}-1`, timestamp: ts },
+      {
+        type: 'assistant',
+        message: {
+          id: `m-${ID}`,
+          model: 'claude-opus-5-5',
+          content: [{ type: 'text', text: 'Done.' }],
+          usage: { input_tokens: 10, cache_creation_input_tokens: 30_000, cache_creation: { ephemeral_5m_input_tokens: 30_000 }, cache_read_input_tokens: 0, output_tokens: 50 },
+        },
+        cwd: repo,
+        uuid: `${ID}-2`,
+        timestamp: ts,
+      },
+    ]);
+    // A log written just now has another writer, and keep-warm would skip the refresh.
+    fs.utimesSync(log, at, at);
+    const logExpires = at.getTime() + 5 * 60_000;
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none'), claudeCommand: process.execPath },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    const { vscode } = await activateWithSidebar(state);
+    const warnings = [];
+    vscode.window.showWarningMessage = async (m) => (warnings.push(m), undefined);
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ID}` }, [], true);
+    const panel = state.panels[0];
+    const box = () =>
+      JSON.parse(/data-composer="([^"]*)"/.exec(panel.webview.html)[1].replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&'));
+    assert.equal(box().cacheExpires, logExpires, 'before any refresh, the log says when the cache expires');
+
+    const views = () => state.panelPosts.filter((m) => m.type === 'keepWarm').map((m) => m.view);
+    state.pick = (items) => items.find((i) => i.label === 'Keep warm for 1 hour');
+    await panel.onMessage({ command: 'keepWarmMenu' });
+    assert.equal(views().at(-1)?.active, true, 'keep-warm started');
+    // The refresh runs (after the claim's few seconds) and succeeds: the cache now expires 5 minutes after it.
+    await waitFor(() => views().at(-1)?.pings === 1, 'the refresh to run', 30_000);
+    const v = views().at(-1);
+    assert.equal(v.active, true);
+    assert.equal(v.state, 'warm');
+    assert.equal(spawned.length, 1, 'one refresh process');
+    assert.ok(spawned[0].args.includes('--no-session-persistence'), 'the refresh leaves the log alone');
+    assert.ok(v.expiresAt > logExpires + 60_000, `the refresh moved the expiry past the log's: ${v.expiresAt - logExpires} ms`);
+
+    // A page drawn now starts its message box from keep-warm's expiry, not the log's, which the refresh never reached.
+    await panel.onMessage({ command: 'refresh' });
+    await waitFor(() => /data-keep-warm-view="[^"]*&quot;pings&quot;:1/.test(panel.webview.html), 'the page to carry the view');
+    assert.equal(box().cacheExpires, v.expiresAt, "the message box judges the cache by keep-warm's refresh");
+
+    await panel.onMessage({ command: 'keepWarmStop' });
+    assert.equal(views().at(-1).active, false);
+    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
+    assert.deepEqual(warnings, []);
+    assert.deepEqual(state.errors, []);
+  } finally {
+    cp.spawn = realSpawn;
+    await stopStandInsAndRemove(root, spawned);
+  }
+});
+
 test('keep-warm from the sidebar, the command palette and the status bar, with the default duration', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-keep-warm-entry-'));
   const projectsDir = path.join(root, 'claude');
