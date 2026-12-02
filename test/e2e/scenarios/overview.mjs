@@ -707,7 +707,10 @@ const scenarios = [
         const cacheTag = a.locator('.tag.cache');
         assert(/^\d+m$/.test(clean(await cacheTag.textContent())), `the warm cache shows "${clean(await cacheTag.textContent())}", not minutes left`);
         const left = Number(clean(await cacheTag.textContent()).replace('m', ''));
-        assert(left >= 40 && left <= 55, `a 1-hour cache last used about nine minutes ago has ${left} minutes left`);
+        // Worked out from the clock now, not from NOW: the area can start many minutes after the seeds were written.
+        const expected = 60 - (Date.now() - lastTime(byId[AUTH])) / MIN;
+        assert(expected > 1, `the 1-hour cache has run out by the time the scenario checks it (${Math.round(expected)} minutes left)`);
+        assert(Math.abs(left - expected) <= 2, `a 1-hour cache last used ${Math.round(60 - expected)} minutes ago has ${left} minutes left, not about ${Math.round(expected)}`);
         assert(clean(await a.locator('.tag.agent').textContent()) === 'planner', 'the card does not show its agent');
         // Half full is shown but not warned about, and an expired cache is not shown at all.
         const c = card(frame, CACHE);
