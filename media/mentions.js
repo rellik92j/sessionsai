@@ -36,7 +36,8 @@
     const quoted = text[start + 1] === '"';
     const after = text.slice(cursor).replace(quoted ? /^[^"\n]*"?/ : /^[^\s]*/, '');
     const mention = mentionText(String(rel).replace(/\/$/, ''));
-    const gap = /^\s/.test(after) ? '' : ' ';
+    // No second space when a space or tab follows; before a line break one is added, so the cursor stays on the line.
+    const gap = /^[ \t]/.test(after) ? '' : ' ';
     return { text: `${before}${mention}${gap}${after}`, cursor: before.length + mention.length + 1 };
   }
 

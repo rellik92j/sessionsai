@@ -3039,6 +3039,17 @@ const SCENARIOS = [
       await new Promise((r) => setTimeout(r, 300));
       assert(!(await mentionOpen(ctx)), 'an @ inside a word opened the menu');
       assert(!events(ctx.s, ctx.id).some((e) => e.i >= since && e.event === 'turn-start'), 'picking from the menu sent something');
+      // At the end of a line with more lines below: the space goes in before the line break, and the cursor stays on
+      // the mention's line, so what is typed next follows the mention rather than starting the next line.
+      await f.fill('#composer-input', 'Read \nnext line');
+      await f.$eval('#composer-input', (el) => el.setSelectionRange(5, 5));
+      await ctx.page.keyboard.type('@mention-no');
+      await waitFor('the @ menu to open before a line break', async () => (await mentionActive(ctx)) === 'mention-notes.md', 5_000);
+      await ctx.page.keyboard.press('Enter');
+      await waitFor('Enter to pick before a line break', async () => (await composerText(ctx)) === 'Read @mention-notes.md \nnext line', 3_000);
+      assert((await f.$eval('#composer-input', (el) => el.selectionStart)) === 'Read @mention-notes.md '.length, 'the cursor left the mention\'s line');
+      await ctx.page.keyboard.type('now');
+      await waitFor('the next word to follow the mention', async () => (await composerText(ctx)) === 'Read @mention-notes.md now\nnext line', 3_000);
       // A message that ends with a path typed out in full goes with one Enter (the menu is open on it), and the turn has
       // the mentions as picked.
       await f.fill('#composer-input', typed.trim());
