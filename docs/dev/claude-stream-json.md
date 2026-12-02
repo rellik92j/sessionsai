@@ -1710,6 +1710,12 @@ What the chat does with this (`src/commandProbe.ts`, and `commandsFromInitialize
    provisional list and its mark, nothing shows in the chat, and that folder is not probed again for 10 minutes.
 5. **Never for Copilot CLI**, whose tabs have no `/` menu. MCP servers' prompts (`--strict-mcp-config` starts none)
    are not in the probe's list; the first turn's `init` brings them.
+6. **A folder with a stored list is checked too (SA-193),** so a skill added to `.claude/skills/` since the list was
+   stored shows before the first message. When the menu opens in a tab whose chat has not started, the page asks once,
+   and the same probe runs, at most once per folder per window, answered or not. The menu shows the stored list at
+   once and is sent the reply only when it differs; it updates in place, open or not. A list a turn's `init` brought
+   in this window while the probe ran wins. A probe that fails is logged, the stored list stays, and nothing shows in
+   the chat. A tab whose chat has started asks nothing, since each turn's `init` brings the list.
 
 ### A `/name` later in the message (SA-188)
 

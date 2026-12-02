@@ -975,6 +975,9 @@
     // The rows are another folder's list, since Claude Code has not listed this folder's yet (SA-187): the menu says
     // so, and opening it asks the extension for this folder's own, which comes as chatCommands.
     let slashProvisional = !!(chat && chat.commandsProvisional);
+    // This folder's own list has been asked to be checked once from this page (SA-193): a skill added since it was
+    // stored then shows before the first message. The extension checks a folder once per window at most.
+    let slashChecked = false;
     let slashRows = [];
     let slashActive = 0;
     let slashQuery = null;
@@ -1052,8 +1055,13 @@
       }
       const q = typed.query;
       if (q !== slashQuery) slashActive = 0;
-      // Opened (not typed on): a provisional list asks for this folder's own. The extension runs one probe at a time.
-      if (slashQuery === null && slashProvisional) vscode.postMessage({ command: 'slashCommands' });
+      // Opened (not typed on): a provisional list asks for this folder's own, each time; this folder's stored list asks
+      // once to be checked. The menu shows what it has meanwhile, and chatCommands updates it in place. The extension
+      // runs one probe per folder at a time, and none once the tab's own chat has started.
+      if (slashQuery === null && (slashProvisional || !slashChecked)) {
+        vscode.postMessage({ command: 'slashCommands', provisional: slashProvisional });
+        slashChecked = true;
+      }
       slashQuery = q;
       slashRows = slashMatches(q, typed.start > 0);
       if (!slashRows.length) {

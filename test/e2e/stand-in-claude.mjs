@@ -189,9 +189,27 @@ function findLog() {
 // and writes nothing. Its events are `commands-probe-start` (args, cwd), `commands-probe-initialize` and
 // `commands-probe-exit`, with no session id. While <CLAUDE_CONFIG_DIR>/e2e-commands-probe-fail exists, it writes a line
 // to stderr and exits with code 1 before answering, as a Claude Code that cannot start does.
+// A skill folder in the folder's `.claude/skills` that SLASH_COMMANDS does not name (one a scenario added, SA-193) is
+// listed too, first, with its SKILL.md description marked ` (project)`, as Claude Code lists a project's own skills.
 if (!args.includes('--resume') && args.includes('--no-session-persistence') && args.includes('-p') && !args.includes('--setting-sources')) {
   const record = (event, extra = {}) => {
     if (eventsFile) appendFileSync(eventsFile, JSON.stringify({ t: Date.now(), pid: process.pid, event, ...extra }) + '\n');
+  };
+  const folderSkills = () => {
+    const dir = path.join(process.cwd(), '.claude', 'skills');
+    const names = existsSync(dir) ? readdirSync(dir, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name) : [];
+    return names
+      .filter((name) => !SLASH_COMMANDS.includes(name))
+      .map((name) => {
+        let text = '';
+        try {
+          text = readFileSync(path.join(dir, name, 'SKILL.md'), 'utf8');
+        } catch {
+          // No SKILL.md: the name alone.
+        }
+        const description = /^description:\s*(.+)$/m.exec(text)?.[1].trim() || 'Synthetic skill.';
+        return { name, description: `${description} (project)`, argumentHint: '' };
+      });
   };
   record('commands-probe-start', { args, cwd: process.cwd() });
   if (existsSync(path.join(process.env.CLAUDE_CONFIG_DIR ?? '', 'e2e-commands-probe-fail'))) {
@@ -215,7 +233,7 @@ if (!args.includes('--resume') && args.includes('--no-session-persistence') && a
       }
       if (msg.type === 'control_request' && msg.request?.subtype === 'initialize') {
         record('commands-probe-initialize');
-        const commands = SLASH_COMMANDS.map((name) => ({ name, ...COMMAND_DETAILS[name] }));
+        const commands = [...folderSkills(), ...SLASH_COMMANDS.map((name) => ({ name, ...COMMAND_DETAILS[name] }))];
         process.stdout.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { commands, agents: [], models: [], claude_code_version: VERSION } } }) + '\n');
       } else {
         // Anything else would be a turn, which the probe never sends.

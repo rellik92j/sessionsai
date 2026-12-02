@@ -1,8 +1,9 @@
-// The `/` menu of a Chat here tab in a folder with no list of its own yet (SA-187): one short `claude -p` process in
-// that folder, with no session and no turn, asked only the `initialize` control request, whose reply lists every
-// command and skill the folder has, with their descriptions (docs/dev/claude-stream-json.md section 18). Started when
-// the page asks, as `/` is typed, at most one per folder at a time. No VS Code imports here, so it can be unit-tested
-// with plain Node.
+// The `/` menu of a Chat here tab before its first message: one short `claude -p` process in the session's folder,
+// with no session and no turn, asked only the `initialize` control request, whose reply lists every command and skill
+// the folder has, with their descriptions (docs/dev/claude-stream-json.md section 18). Started when the page asks, as
+// `/` is typed, at most one per folder at a time: for a folder with no list of its own yet (SA-187), and once per
+// window for one with a stored list (SA-193, decided in transcriptPanel.ts). No VS Code imports here, so it can be
+// unit-tested with plain Node.
 
 import type { ChatChild, Spawner } from './claudeChat';
 import { initializeLine } from './slashCommands';
