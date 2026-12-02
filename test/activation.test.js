@@ -1986,6 +1986,77 @@ test("Open diff on an edit's row opens it in VS Code's text diff editor, with no
   }
 });
 
+test("Show this session's edits opens a file's whole change in the text diff editor, or says why it cannot (SA-169)", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-whole-change-'));
+  const projectsDir = path.join(root, 'claude');
+  const repo = path.join(root, 'repo');
+  const ID = '7c7c7c7c-3333-4333-8444-955566667777';
+  try {
+    fs.mkdirSync(path.join(projectsDir, 'C--repo'), { recursive: true });
+    fs.copyFileSync(path.join(__dirname, 'fixtures', 'claude-code', 'edit-patches.jsonl'), path.join(projectsDir, 'C--repo', `${ID}.jsonl`));
+    // The files the session changed are not on disk, and the folder is no repository.
+    relocate(projectsDir, 'C:\\repo', repo);
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none') },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    await activateWithSidebar(state);
+    const diffs = [];
+    state.commands['vscode.diff'] = async (left, right, title, options) => diffs.push({ left, right, title, options });
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ID}` });
+    const panel = state.panels[0];
+    await waitFor(() => /data-cmd="showEdits"/.test(panel.webview.html), "the changed files with Show this session's edits");
+    // Offered where the log has the file before the first change or the edits' text, so for the files a Write created
+    // or overwrote too. Both actions' tooltips say where they read from and up to when.
+    const offered = [...panel.webview.html.matchAll(/data-cmd="showEdits" data-arg="([^"]+)"/g)].map((m) => path.basename(m[1]));
+    assert.deepEqual(offered, ['app.ts', 'notes.md', 'config.json', 'large.ts', 'old.txt']);
+    assert.match(panel.webview.html, /data-cmd="compareFile"[^>]*title="Compare with before the session: [^"]*from git, so changes made since show too"/);
+    assert.match(panel.webview.html, /data-cmd="showEdits"[^>]*title="Show this session's edits: [^"]*from the session's log, so changes made since do not show"/);
+    const provider = state.contentProviders['sessionsai-edit'];
+    const show = async (name) => {
+      await panel.onMessage({ command: 'showEdits', arg: path.join(repo, name) });
+    };
+    const open = async (name) => {
+      await show(name);
+      await waitFor(() => diffs.length > 0, `the whole change of ${name} to open`);
+      const d = diffs.pop();
+      return { ...d, before: await provider.provideTextDocumentContent(d.left), after: await provider.provideTextDocumentContent(d.right) };
+    };
+    // A file the session edited twice: the file before the first edit against the file after the second.
+    const app = await open('app.ts');
+    assert.equal(app.title, 'app.ts (before the session) ↔ after its 2 changes');
+    const appPath = `/${path.join(repo, 'app.ts').replace(/\\/g, '/').replace(/^\/+/, '')}`;
+    assert.deepEqual([app.left.scheme, app.left.path, app.right.scheme, app.right.path], ['sessionsai-edit', appPath, 'sessionsai-edit', appPath]);
+    assert.match(app.before, /^const a = 1;\nconst b = 2;\n[\s\S]*const d = 4;/);
+    assert.equal(app.after, app.before.replace('const b = 2;', 'const b = 20;').replace('const d = 4;', 'const d = 40;').replace('const f = 6;', 'const f = 60;'));
+    // A text diff beside the transcript whatever the file type's editor association (SA-172).
+    assert.deepEqual(app.options, { preview: true, viewColumn: -2, override: true });
+    // A file it created: empty before.
+    const notes = await open('notes.md');
+    assert.equal(notes.title, 'notes.md (new in the session) ↔ after its change');
+    assert.deepEqual([notes.before, notes.after], ['', '# Notes\n\nA first draft.\n']);
+    // No file before the first edit: the edits as a diff-text document, which says why.
+    const before = (state.opened ?? []).length;
+    await show('large.ts');
+    await waitFor(() => (state.opened ?? []).length > before, 'the edits as a diff-text document');
+    const doc = state.opened.at(-1);
+    assert.equal(doc.language, 'diff');
+    assert.match(doc.content, /^--- .*large\.ts \(before the session's edits\)\n\+\+\+ .*\n# This log does not record the file before the edits, /);
+    assert.match(doc.content, /-const limit = 5;\n\+const limit = 50;/);
+    assert.equal(diffs.length, 0);
+    assert.deepEqual(state.errors, []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('a logged call a PreToolUse hook refused renders as declined, not failed (SA-140)', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-hook-refused-'));
   const projectsDir = path.join(root, 'claude');

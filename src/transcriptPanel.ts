@@ -61,7 +61,7 @@ import {
 import { LiveProcess, LiveSessions, LiveTaskProgress, liveWarning, readRunningTasks, renderLiveNotice, RunningTask, settleWaitingFromDisk, tasksOf } from './liveSessions';
 import { launchFolder } from './launchFolder';
 import { changeCounts, editChange, renderChange } from './lineDiff';
-import { canOpenEditDiff, editDiffCalls, editDiffTitle, readEditSides } from './loggedEdits';
+import { canOpenEditDiff, changesByFile, editDiffCalls, editDiffTitle, readEditSides, readWholeChange, wholeChangeTitle } from './loggedEdits';
 import { fixImageRanges, readLoggedImages } from './loggedImages';
 import { renderMarkdown } from './markdown';
 import { projectName, projectPath, SessionModel } from './model';
@@ -192,9 +192,10 @@ interface TranscriptTab {
   images?: { file: string; byId: Map<string, LoggedImage> };
   /**
    * The edits as last drawn that offer Open diff, in order, and the log they are in. The page asks for one by its tool
-   * call's id, and its text is read from the log only then (openEditDiff).
+   * call's id, and its text is read from the log only then (openEditDiff). `changes`: every change of each changed
+   * file, by its path, for the diff of the session's whole change of one (showSessionEdits).
    */
-  edits?: { file: string; calls: ToolPart[] };
+  edits?: { file: string; calls: ToolPart[]; changes: Map<string, ToolPart[]> };
   /**
    * A new Claude Code session not started yet (New Session, Chat Here): `session` is a stand-in (draftSession) with no
    * log, and no process runs until the first message. `sessionId` is set once that process's `init` names the session;
@@ -1895,7 +1896,7 @@ export class TranscriptPanels {
           const file = tab.insights?.changed.find((f) => f.path === msg.arg);
           if (file) {
             if (msg.command === 'showEdits' || !(await compareWithBeforeSession(tab.session, file.path))) {
-              showSessionEdits(file);
+              await showSessionEdits(tab, file);
             }
           }
           break;
@@ -2641,7 +2642,7 @@ export class TranscriptPanels {
     tab.sideHtml = parts.side;
     tab.shown = { file, sig, blocks: parts.blocks, shape: parts.shape };
     tab.images = { file, byId: promptImages(entries) };
-    tab.edits = { file, calls: editDiffCalls(entries) };
+    tab.edits = { file, calls: editDiffCalls(entries), changes: changesByFile(entries) };
     this.watchRun(tab);
     this.watchSubagents(tab);
     if (forgot && !full && shown && shown.shape === parts.shape) {
@@ -3073,31 +3074,59 @@ async function openEditDiff(tab: TranscriptTab, id: string): Promise<void> {
     vscode.window.showInformationMessage("The log has neither the file before this edit nor its changed text, so there is no diff to show.");
     return;
   }
+  // The query names the log, the call and what the side holds, so a reopened diff that now has the file before is not
+  // the open span-only document VS Code would otherwise reuse.
+  const [left, right] = editSidesUris(tab.session, file, { log: shown.file, id, span: sides.span }, sides);
+  await openTextDiff(left, right, editDiffTitle(shown.calls, call, sides.span), { preview: true, viewColumn: vscode.ViewColumn.Beside });
+}
+
+/**
+ * The two sides of a diff served from memory (registerEditContentProvider), under the file's own path so the diff has
+ * the file's language. `key` names what the diff is of; each side's query is it with the side added.
+ */
+function editSidesUris(session: SessionInfo, file: string, key: Record<string, unknown>, sides: { before: string; after: string }): [vscode.Uri, vscode.Uri] {
   // The file's full path, with forward slashes, as a URI path: "/C:/repo/app.ts" on Windows.
-  const uriPath = `/${resolveSessionPath(tab.session, file).replace(/\\/g, '/').replace(/^\/+/, '')}`;
+  const uriPath = `/${resolveSessionPath(session, file).replace(/\\/g, '/').replace(/^\/+/, '')}`;
   const side = (which: 'before' | 'after') => {
-    // The query names the log, the call and what the side holds, so a reopened diff that now has the file before
-    // is not the open span-only document VS Code would otherwise reuse.
-    const query = JSON.stringify({ log: shown.file, id, side: which, span: sides.span });
+    const query = JSON.stringify({ ...key, side: which });
     editTexts.delete(query);
     editTexts.set(query, sides[which]);
     return vscode.Uri.from({ scheme: EDIT_SCHEME, path: uriPath, query });
   };
-  const left = side('before');
-  const right = side('after');
+  const uris: [vscode.Uri, vscode.Uri] = [side('before'), side('after')];
   while (editTexts.size > MAX_EDIT_TEXTS) {
     editTexts.delete(editTexts.keys().next().value as string);
   }
-  await openTextDiff(left, right, editDiffTitle(shown.calls, call, sides.span), { preview: true, viewColumn: vscode.ViewColumn.Beside });
+  return uris;
 }
 
-/** The session's own edits of a file as a diff document; also the fallback when there is no repository. */
-async function showSessionEdits(file: FileTouch): Promise<void> {
+/** Said at the top of the session's edits as a diff-text document when the log lacks the file before them. */
+const NO_FILE_BEFORE_NOTE = "This log does not record the file before the edits, so each edit's replaced and replacement text is shown alone.";
+/** Said there when it lacks the file between two of them, and a later edit does not apply to what the earlier ones left. */
+const NO_FILE_BETWEEN_NOTE = "This log does not record the file between two of the edits, so each edit's replaced and replacement text is shown alone.";
+
+/**
+ * The session's whole change of a file, in VS Code's text diff editor beside the transcript: the file before the
+ * session's first change of it (empty for a file it created) against the file as its last change left it, both read
+ * from the log (readWholeChange) and served from memory, so neither git nor the file on disk is needed. When the log
+ * does not have what that needs (older Claude Code, a file of 10,000 characters or more, Copilot CLI), the edits as a
+ * diff-text document, which says why. Also the fallback of Compare with before the session when there is no repository.
+ */
+async function showSessionEdits(tab: TranscriptTab, file: FileTouch): Promise<void> {
+  const shown = tab.edits;
+  const calls = shown?.changes.get(file.path);
+  const change = shown && calls?.length ? await readWholeChange(shown.file, calls) : { missing: 'before' as const };
+  if (shown && !('missing' in change)) {
+    const [left, right] = editSidesUris(tab.session, file.path, { log: shown.file, whole: file.path, changes: change.changes }, change);
+    await openTextDiff(left, right, wholeChangeTitle(file.path, change), { preview: true, viewColumn: vscode.ViewColumn.Beside });
+    return;
+  }
   if (!file.edits?.length && !file.written) {
     vscode.window.showInformationMessage('The log has no edits recorded for this file.');
     return;
   }
-  const doc = await vscode.workspace.openTextDocument({ content: editsAsDiff(file), language: 'diff' });
+  const why = 'missing' in change && change.missing === 'between' ? NO_FILE_BETWEEN_NOTE : NO_FILE_BEFORE_NOTE;
+  const doc = await vscode.workspace.openTextDocument({ content: editsAsDiff(file, why), language: 'diff' });
   await vscode.window.showTextDocument(doc, { preview: true });
 }
 
@@ -3935,6 +3964,10 @@ function sideSection(id: string, icon: string, title: string, rows: string[], op
 
 const countBadge = (n: number) => (n > 1 ? `<span class="side-badge">×${n}</span>` : '');
 
+/** The tooltips of a changed file's two diffs, which say how they differ. */
+const COMPARE_TITLE = 'Compare with before the session: the file at the last commit before the session against the file now, from git, so changes made since show too';
+const SHOW_EDITS_TITLE = "Show this session's edits: the file before the session's first edit against after its last, from the session's log, so changes made since do not show";
+
 /**
  * The session's side panel: what it changed and committed, what it used, and its prompts to jump between.
  * Every list comes from the transcript, so it shows what the log records, not what is on disk now.
@@ -3945,13 +3978,14 @@ export function renderSideSections(ins: SessionInsights, cwd: string, progress?:
     const name = rel.split('/').pop() ?? rel;
     const dir = rel.slice(0, rel.length - name.length).replace(/\/$/, '');
     const arg = escapeHtml(f.path);
-    // Changed files can be compared with how they were before the session, show just the session's edits, or find
-    // the other sessions that changed them.
+    // Changed files can be compared with how they were before the session (from git, up to now), show just the
+    // session's edits (from its log), or find the other sessions that changed them. The edits need either the
+    // replaced text of each or the file before the first (SA-169).
     const actions = changed
       ? `<span class="side-actions">` +
-        `<button class="icon-btn" data-cmd="compareFile" data-arg="${arg}" title="Compare with before the session"><i class="codicon codicon-git-compare"></i></button>` +
-        (f.edits?.length
-          ? `<button class="icon-btn" data-cmd="showEdits" data-arg="${arg}" title="Show this session's edits"><i class="codicon codicon-diff"></i></button>`
+        `<button class="icon-btn" data-cmd="compareFile" data-arg="${arg}" title="${COMPARE_TITLE}"><i class="codicon codicon-git-compare"></i></button>` +
+        (f.edits?.length || f.beforeLogged
+          ? `<button class="icon-btn" data-cmd="showEdits" data-arg="${arg}" title="${SHOW_EDITS_TITLE}"><i class="codicon codicon-diff"></i></button>`
           : '') +
         `<button class="icon-btn" data-cmd="searchSidebar" data-arg="${escapeHtml(searchValue('file', name))}" title="Find sessions that changed ${escapeHtml(name)}"><i class="codicon codicon-search"></i></button>` +
         `</span>`
