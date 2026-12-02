@@ -1921,6 +1921,8 @@ export interface ChatOptions {
   onCommands?: (commands: ReportedCommands) => void;
   /** EARLY_TURN_WAIT_MS, shorter in tests. */
   earlyTurnWaitMs?: number;
+  /** EFFORT_REPLY_WAIT_MS, shorter in tests. */
+  effortReplyWaitMs?: number;
 }
 
 /** One finished turn, for onTurnEnd. */
@@ -2055,6 +2057,14 @@ export const USAGE_ASK_MS = 30_000;
 export const EARLY_TURN_WAIT_MS = 10_000;
 
 /**
+ * How long an `apply_flag_settings` effort request may go unanswered before the chat takes it as refused and restarts
+ * the process between turns (doc section 16a). A CLI that knows it answers at once; one that does not is expected to
+ * answer with an error, as older ones do for `get_usage`, and this covers one that stays silent instead. Long enough
+ * for a process that is still starting up.
+ */
+export const EFFORT_REPLY_WAIT_MS = 10_000;
+
+/**
  * One chat: a `claude` process kept between turns, the messages waiting for it, and what the tab shows meanwhile.
  * Messages go one turn at a time; one typed during a turn waits here (shown as queued) until the turn's `result`, so a
  * mode change can restart the process between turns. Send now (sendNow) writes one of them early, on the user's say. Stop sends the interrupt control request and never kills; the
@@ -2068,7 +2078,13 @@ export class ClaudeChat implements SessionChat {
   private child?: ChatChild;
   private queue: ChatMessage[] = [];
   private busy = false;
+  /** A permission-mode change needs a new process after the running turn; a mode the process switched to may cancel it. */
   private restartAfterTurn = false;
+  /**
+   * The running process did not take the effort picked (refused, or no reply): it restarts after the running turn, with
+   * `--effort`. Kept apart from restartAfterTurn, so that no permission-mode change cancels it (SA-177).
+   */
+  private effortRestart = false;
   private closing?: Promise<void>;
   /** Closes stdin and arms the kill timer; waiting for the running turn's result while it is set. */
   private letGo?: () => void;
@@ -2169,8 +2185,13 @@ export class ClaudeChat implements SessionChat {
   private pickedEffort?: string;
   /** An effort picked during a turn: `apply_flag_settings` goes once the turn has ended (doc section 16a). */
   private effortAfterTurn = false;
-  /** The chat's own effort requests waiting for their reply, by request id: the level asked for. */
-  private effortRequests = new Map<string, string | undefined>();
+  /**
+   * The chat's own effort requests waiting for their reply, by request id: the level asked for, and the timer that takes
+   * the request as refused if no reply comes (EFFORT_REPLY_WAIT_MS).
+   */
+  private effortRequests = new Map<string, { effort: string | undefined; timer: ReturnType<typeof setTimeout> }>();
+  /** Effort requests the chat took as refused for want of a reply: a reply that still comes is only logged. */
+  private effortGivenUp = new Set<string>();
 
   /** The session the next process resumes; undefined until a new session's first `init` names it. */
   private sessionId: string | undefined;
@@ -2315,8 +2336,11 @@ export class ClaudeChat implements SessionChat {
   private sendEffort(): void {
     this.effortAfterTurn = false;
     const id = `effort-${++this.requestSeq}`;
-    this.effortRequests.set(id, this.pickedEffort);
-    this.write(setEffortLine(id, this.pickedEffort));
+    const effort = this.pickedEffort;
+    const timer = setTimeout(() => this.effortUnanswered(id), this.opts.effortReplyWaitMs ?? EFFORT_REPLY_WAIT_MS);
+    timer.unref?.();
+    this.effortRequests.set(id, { effort, timer });
+    this.write(setEffortLine(id, effort));
   }
 
   /**
@@ -2324,24 +2348,57 @@ export class ClaudeChat implements SessionChat {
    * `apply_flag_settings`) restarts the process between turns instead, so the next one starts with `--effort`.
    */
   private effortReply(c: ControlReply): boolean {
-    if (!this.effortRequests.has(c.requestId)) {
-      return false;
-    }
-    const asked = this.effortRequests.get(c.requestId);
-    this.effortRequests.delete(c.requestId);
-    if (c.ok) {
-      this.opts.log(`Claude Code set the effort to ${asked ?? 'its default'}.`);
+    if (this.effortGivenUp.delete(c.requestId)) {
+      this.opts.log(`Claude Code answered the effort request after the chat gave up on it (${c.ok ? 'success' : c.error}): the restart stays.`);
       return true;
     }
-    this.opts.log(`Claude Code did not take the effort ${asked ?? 'default'} (${c.error}): restarting it between turns.`);
-    if (this.child && !this.closing && !this.disposed) {
-      if (this.busy) {
-        this.restartAfterTurn = true;
-      } else {
-        void this.close();
-      }
+    const asked = this.effortRequests.get(c.requestId);
+    if (!asked) {
+      return false;
     }
+    clearTimeout(asked.timer);
+    this.effortRequests.delete(c.requestId);
+    if (c.ok) {
+      this.opts.log(`Claude Code set the effort to ${asked.effort ?? 'its default'}.`);
+      return true;
+    }
+    this.opts.log(`Claude Code did not take the effort ${asked.effort ?? 'default'} (${c.error}): restarting it between turns.`);
+    this.effortRefused();
     return true;
+  }
+
+  /** No reply to an effort request in EFFORT_REPLY_WAIT_MS: a CLI that stays silent on it is taken as refusing it. */
+  private effortUnanswered(id: string): void {
+    const asked = this.effortRequests.get(id);
+    if (!asked) {
+      return;
+    }
+    this.effortRequests.delete(id);
+    this.effortGivenUp.add(id);
+    this.opts.log(`No reply to the effort request (${asked.effort ?? 'default'}): taking it as refused and restarting Claude Code between turns.`);
+    this.effortRefused();
+    this.opts.onChange();
+  }
+
+  /** The running process will not run at the effort picked: a new one, started with `--effort`, takes over between turns. */
+  private effortRefused(): void {
+    if (!this.child || this.closing || this.disposed) {
+      return;
+    }
+    if (this.busy) {
+      this.effortRestart = true;
+    } else {
+      void this.close();
+    }
+  }
+
+  /** Nothing is waiting on an effort reply any more: the process is gone or a new one starts at the picked level. */
+  private dropEffortRequests(): void {
+    for (const { timer } of this.effortRequests.values()) {
+      clearTimeout(timer);
+    }
+    this.effortRequests.clear();
+    this.effortGivenUp.clear();
   }
 
   /**
@@ -2635,7 +2692,7 @@ export class ClaudeChat implements SessionChat {
 
   /** Send now is offered: a turn runs in a process that stays, and no restart is due after it. */
   private get canSendNow(): boolean {
-    return this.busy && !!this.child && !this.closing && !this.disposed && !this.restartAfterTurn;
+    return this.busy && !!this.child && !this.closing && !this.disposed && !this.restartAfterTurn && !this.effortRestart;
   }
 
   /**
@@ -2824,7 +2881,8 @@ export class ClaudeChat implements SessionChat {
     this.modelAfterTurn = undefined;
     this.modelRequests.clear();
     this.effortAfterTurn = false;
-    this.effortRequests.clear();
+    this.effortRestart = false;
+    this.dropEffortRequests();
     this.opts.log(`Starting: ${where.exe} ${args.join(' ')}${where.cwd ? ` (in ${where.cwd})` : ''}`);
     let child: ChatChild;
     try {
@@ -3202,9 +3260,10 @@ export class ClaudeChat implements SessionChat {
     this.askUsage();
     // An ended chat's last turn is in: now its stdin closes.
     this.letGo?.();
-    if (this.restartAfterTurn) {
+    if (this.restartAfterTurn || this.effortRestart) {
       // The new process starts on the picked model and effort (start), so neither is sent to this one.
       this.restartAfterTurn = false;
+      this.effortRestart = false;
       void this.close();
     } else if (this.child && !this.closing && !this.disposed) {
       // Before the next queued message, so that one runs on the new model and effort.
