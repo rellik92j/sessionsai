@@ -604,9 +604,10 @@ const TOKENS_TITLE = "Tokens in this run's latest request, prompt and output, as
 function taskRow(t: RunningTask, progress: LiveTaskProgress | undefined, now: number): string {
   const icon = `<i class="codicon codicon-${t.kind === 'shell' ? 'terminal' : 'hubot'}"></i>`;
   const label = taskLabel(t);
-  const name = `<span class="live-name" title="${escapeHtml(label)}">${escapeHtml(label)}</span>`;
   // What a running subagent is doing now, from its own log; one that stopped to wait says so instead.
   const doing = t.waiting ? 'waiting on its own background work' : t.kind === 'agent' ? progress?.step : undefined;
+  // The name's tooltip carries the step too: in a narrow editor the step is hidden (media/transcript.css).
+  const name = `<span class="live-name" title="${escapeHtml(doing ? `${label}\n${doing}` : label)}">${escapeHtml(label)}</span>`;
   const step = doing ? `<span class="live-step" title="${escapeHtml(doing)}">· ${escapeHtml(doing)}</span>` : '<span class="live-step"></span>';
   const meta: string[] = [];
   if (t.since !== undefined) {
