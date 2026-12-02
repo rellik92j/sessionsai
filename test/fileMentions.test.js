@@ -166,6 +166,11 @@ test('picking puts the mention and a space at the cursor, replacing what was typ
   assert.deepEqual(insertMention('@sr', 0, 3, 'src/'), { text: '@src ', cursor: 5 });
   // Text before the @ is kept as it is.
   assert.deepEqual(insertMention('first line\n@', 11, 12, 'a.txt'), { text: 'first line\n@a.txt ', cursor: 18 });
+  // Before a line break the space is added, so the cursor stays on the mention's line, ahead of the break.
+  assert.deepEqual(insertMention('see @ap\nnext line', 4, 7, 'src/app.ts'), { text: 'see @src/app.ts \nnext line', cursor: 16 });
+  assert.deepEqual(insertMention('see @ap\r\nnext line', 4, 7, 'src/app.ts'), { text: 'see @src/app.ts \r\nnext line', cursor: 16 });
+  // A space or tab after it already is not doubled.
+  assert.deepEqual(insertMention('see @ap\tnext', 4, 7, 'src/app.ts'), { text: 'see @src/app.ts\tnext', cursor: 16 });
 });
 
 // ---------- the / menu's word (SA-188) ----------
@@ -199,6 +204,8 @@ test('picking puts /name and a space in place of the word, keeping the rest of t
   // Before a line break the space is added, so the cursor stays on the name's line, ahead of the break.
   assert.deepEqual(insertSlash('use /sk\nnext line', 4, 7, 'skill-a'), { text: 'use /skill-a \nnext line', cursor: 13 });
   assert.deepEqual(insertSlash('use /sk\r\nnext line', 4, 7, 'skill-a'), { text: 'use /skill-a \r\nnext line', cursor: 13 });
+  // A space already before the line break: none added, and the cursor is after it.
+  assert.deepEqual(insertSlash('use /sk \nnext', 4, 7, 'skill-a'), { text: 'use /skill-a \nnext', cursor: 13 });
   assert.deepEqual(insertSlash('first line\n/', 11, 12, 'skill-a'), { text: 'first line\n/skill-a ', cursor: 20 });
 });
 
