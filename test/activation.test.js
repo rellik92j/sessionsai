@@ -5328,6 +5328,105 @@ test("Chat here with the setting's default follows Claude Code's settings: no fl
   }
 });
 
+test("following Claude Code's settings: the mode picker's tooltip names the settings file only while Claude Code reports the mode it gives (SA-209)", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-reported-mode-'));
+  const projectsDir = path.join(root, 'claude');
+  const repo = path.join(root, 'repo');
+  const ids = ['8a8a8a8a-1111-4222-8333-944455556673', '8a8a8a8a-1111-4222-8333-944455556674'];
+  // A stand-in for claude.exe that starts each turn with an init in the mode the file `report-mode` names, then ends it.
+  const reportMode = path.join(root, 'report-mode');
+  const standIn = path.join(root, 'stand-in.js');
+  fs.writeFileSync(
+    standIn,
+    `const fs = require('fs');
+const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+let buf = '';
+process.stdin.on('data', (d) => {
+  buf += d;
+  let i;
+  while ((i = buf.indexOf('\\n')) >= 0) {
+    const msg = JSON.parse(buf.slice(0, i));
+    buf = buf.slice(i + 1);
+    if (msg.type !== 'user') continue;
+    out({ type: 'system', subtype: 'init', session_id: 'reported-mode-session', model: 'claude-test', permissionMode: fs.readFileSync(${JSON.stringify(reportMode)}, 'utf8') });
+    out({ type: 'result', subtype: 'success', is_error: false, result: 'ok', duration_ms: 5 });
+  }
+});
+process.stdin.on('end', () => setTimeout(() => process.exit(0), 100));
+setInterval(() => {}, 1000);
+`,
+  );
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const spawned = [];
+  cp.spawn = (exe, args, opts) => {
+    if (exe !== process.execPath || !args.includes('--input-format')) {
+      return realSpawn(exe, args, opts);
+    }
+    const child = realSpawn(process.execPath, [standIn], opts);
+    spawned.push(Object.assign(child, { args }));
+    return child;
+  };
+  try {
+    // The project's settings give Auto.
+    fs.mkdirSync(path.join(repo, '.claude'), { recursive: true });
+    fs.writeFileSync(path.join(repo, '.claude', 'settings.json'), JSON.stringify({ permissions: { defaultMode: 'auto' } }));
+    const old = new Date(Date.now() - 60_000);
+    for (const id of ids) {
+      const log = path.join(projectsDir, 'C--repo', `${id}.jsonl`);
+      writeSession(path.dirname(log), id, [
+        { type: 'user', message: { content: 'Reported mode test' }, cwd: repo, uuid: `rm-1-${id}`, timestamp: old.toISOString() },
+        { type: 'assistant', message: { id: 'm1', content: [{ type: 'text', text: 'Ready.' }] }, uuid: `rm-2-${id}`, timestamp: old.toISOString() },
+      ]);
+      fs.utimesSync(log, old, old);
+    }
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none'), claudeCommand: process.execPath, reuseTranscriptTab: false },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    await activateWithSidebar(state);
+    const fromFile = "from the project's .claude/settings.json";
+    /** Opens session `id`'s transcript, sends a message, and gives the chat bar's state once the turn has ended. */
+    const turnIn = async (id) => {
+      await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${id}` });
+      const panel = state.panels.at(-1);
+      const html = panel.webview.html.replace(/&quot;/g, '"').replace(/&#39;/g, "'");
+      assert.match(html, /"chat":\{"mode":"auto"/, 'before the first message: the mode the file gives');
+      assert.ok(html.includes(`"modeSource":"${fromFile}"`), 'before the first message: the file is named');
+      const n = state.panelPosts.length;
+      await panel.onMessage({ command: 'chatSend', text: 'hello', permissionMode: 'auto' });
+      await waitFor(() => state.panelPosts.slice(n).some((m) => m.type === 'chatState' && m.running && m.last), 'the turn to end');
+      return state.panelPosts.filter((m) => m.type === 'chatState').at(-1);
+    };
+
+    // Claude Code takes the file's Auto: the tooltip still names the file.
+    fs.writeFileSync(reportMode, 'auto');
+    const took = await turnIn(ids[0]);
+    assert.equal(took.mode, 'auto');
+    assert.equal(took.modeDefault, true);
+    assert.equal(took.modeSource, fromFile);
+
+    // Claude Code does not take it and starts in its default: the picker shows Ask me, and no file is named for it.
+    fs.writeFileSync(reportMode, 'default');
+    const refused = await turnIn(ids[1]);
+    assert.equal(refused.mode, 'ask');
+    assert.equal(refused.modeDefault, true, 'still no mode picked');
+    assert.equal(refused.modeSource, "Claude Code reports this mode, not the one its settings files give");
+    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
+    assert.deepEqual(state.errors, []);
+  } finally {
+    cp.spawn = realSpawn;
+    await stopStandInsAndRemove(root, spawned);
+  }
+});
+
 test("a setting left unset follows the user's Claude Code settings, even when VS Code still has an earlier version's default", async () => {
   // After an update applied with Restart Extensions, VS Code keeps the replaced version's default for a setting until
   // the window reloads: `get` gives 0.5.100's `ask` for claudeSessions.chatPermissionMode (SA-207). Only the user's

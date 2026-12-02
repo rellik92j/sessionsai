@@ -2573,6 +2573,11 @@ test("following Claude Code's settings: Auto from them that Claude Code does not
   );
   // A mode the picker has no entry for keeps its CLI name.
   assert.match(settingsFallbackNotice('auto', 'dontAsk'), /started in the "dontAsk" mode, not the "Auto" mode/);
+  // The picker's tooltip names no settings file for the mode Claude Code reported (SA-209); a file is named otherwise.
+  const tip = (defaults) => chatStateMessage(chat.status, 'ask', 0, false, undefined, undefined, defaults).modeSource;
+  assert.equal(tip({ mode: true, modeReported: true }), "Claude Code reports this mode, not the one its settings files give");
+  assert.equal(tip({ mode: true, modeSource: 'user' }), 'from your ~/.claude/settings.json');
+  assert.equal(tip({ mode: false, modeReported: true }), undefined, 'a picked mode has no source');
   // A keep-warm ping is watched by nobody: no notice.
   const ping = makeChat({ settingsMode: 'auto', declineAll: 'no' });
   ping.chat.send('ping');

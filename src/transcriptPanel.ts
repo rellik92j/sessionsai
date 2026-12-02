@@ -404,7 +404,9 @@ const shownEffort = (tab: TranscriptTab): { picked?: string; used?: string } | u
  * What Claude Code's settings give the tab's pickers (SA-86): whether the mode is theirs (no mode picked), and the model
  * and effort a process with no --model or --effort runs on, each with where it came from. A Claude Code process started
  * with no --model takes the settings' model on resume too, not the session's last (checked against 2.1.333), so the
- * model picker shows it in place of the log's until a process reports one.
+ * model picker shows it in place of the log's until a process reports one. Once Claude Code reports another mode than
+ * the one the settings files give (a first `init` in another mode, SA-207), the mode is its report, and no file is
+ * named for it (SA-209).
  */
 function shownDefaults(tab: TranscriptTab) {
   if (!isClaude(tab.session)) {
@@ -412,9 +414,12 @@ function shownDefaults(tab: TranscriptTab) {
   }
   const status = (tab.chat ?? tab.ending)?.status;
   const d = tab.chatDefaults;
+  const follows = status ? !!status.modeFromSettings : !!tab.chatFollows;
+  const reported = !!status?.modeFromSettings && status.mode !== settingsShownMode(d);
   return {
-    mode: status ? !!status.modeFromSettings : !!tab.chatFollows,
-    modeSource: status?.modeFromSettings || (!status && tab.chatFollows) ? d?.mode?.source : undefined,
+    mode: follows,
+    modeSource: follows && !reported ? d?.mode?.source : undefined,
+    modeReported: reported || undefined,
     model: d?.model,
     effort: d?.effort,
   };
