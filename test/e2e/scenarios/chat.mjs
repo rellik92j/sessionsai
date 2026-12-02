@@ -136,6 +136,19 @@ async function withProjectSettings(ctx, fn) {
     rmSync(file, { force: true });
   }
 }
+/**
+ * Runs `fn` with user settings, `<CLAUDE_CONFIG_DIR>/settings.json`, that set Auto and nothing else, as a user's
+ * `~/.claude/settings.json` does with no project settings in the folder (SA-207); then removes them.
+ */
+async function withUserAutoSettings(ctx, fn) {
+  const file = path.join(ctx.s.claudeConfig, 'settings.json');
+  writeFileSync(file, JSON.stringify({ permissions: { defaultMode: 'auto' } }));
+  try {
+    await fn();
+  } finally {
+    rmSync(file, { force: true });
+  }
+}
 /** The permission-mode picker's selected entry, as it reads. */
 const modeOptionText = async (ctx) => (await transcript(ctx)).$eval('#chat-mode', (el) => el.selectedOptions[0]?.textContent || '');
 /** Before the first message, the three pickers show what the project settings give, marked as Claude Code's default. */
@@ -3321,6 +3334,50 @@ const SCENARIOS = [
         await send(await transcript(ctx), 'Say hello in Plan.');
         const second = await waitFor('a second claude process', () => events(ctx.s, ctx.id).filter((e) => e.event === 'start')[1], 15_000);
         assert(argAfter(second.args, '--permission-mode') === 'plan', `the picked mode was not passed: ${second.args.join(' ')}`);
+      });
+    },
+  },
+  {
+    name: 'claude-user-settings-new-session',
+    prompt: "E2E a new session from the sidebar in the user settings' Auto",
+    async run(ctx) {
+      await withUserAutoSettings(ctx, async () => {
+        const since = eventMark(ctx);
+        await sidebar(ctx);
+        await ctx.page.locator(`.part.sidebar .action-label[aria-label^="${NEW_CHAT_TITLE}"]`).first().click();
+        const frame = await newSessionTab(ctx);
+        // Before any message: Auto, from the user's settings, marked as Claude Code's default.
+        const shown = await frame.$eval('#chat-mode', (el) => ({ value: el.value, text: el.selectedOptions[0]?.textContent || '', title: el.title || '' }));
+        assert(shown.value === 'auto' && shown.text === 'Auto (Claude Code default)', `the mode picker shows ${JSON.stringify(shown)}`);
+        assert(/~\/\.claude\/settings\.json/.test(shown.title), `the mode picker does not say it came from the user's settings: ${shown.title}`);
+        const text = "Start a new session in the user settings' mode.";
+        await send(frame, text);
+        const start = await waitFor('a claude process with no --resume', () => events(ctx.s).find((e) => e.i >= since && e.event === 'start'), 15_000);
+        assert(!start.args.includes('--permission-mode'), `started with --permission-mode: ${start.args.join(' ')}`);
+        const made = { ...ctx, id: start.session, title: text };
+        await waitFor('the tab to become the new session', () => frameWith(ctx.page, `body[data-session="claude:${made.id}"] #composer`, 'the new session tab', 1_000).then(Boolean, () => false), 20_000, 300);
+        await waitFor('the chat to be ready', async () => /^Ready/.test(await chatState(made)), 20_000);
+        // The stand-in, as Claude Code, ran in the user settings' mode, and its init said so.
+        assert((await pickerMode(made)) === 'auto', `the picker says ${await pickerMode(made)} after the first turn`);
+        assert((await modeOptionText(made)) === 'Auto (Claude Code default)', `the picker reads ${await modeOptionText(made)} after the first turn`);
+      });
+    },
+  },
+  {
+    name: 'claude-user-settings-auto-refused',
+    prompt: "E2E the user settings' Auto that this Claude Code refuses, no auto mode",
+    async run(ctx) {
+      await withUserAutoSettings(ctx, async () => {
+        const frame = await openTranscript(ctx);
+        await chatHere(frame);
+        assert((await modeOptionText(ctx)) === 'Auto (Claude Code default)', `the picker reads ${await modeOptionText(ctx)} before the first message`);
+        await send(frame, 'Say hello.');
+        const start = await waitEvent(ctx.s, ctx.id, 'start', undefined, 10_000);
+        assert(!start.args.includes('--permission-mode'), `started with --permission-mode: ${start.args.join(' ')}`);
+        await waitEvent(ctx.s, ctx.id, 'mode-refused', undefined, 10_000);
+        // The picker follows Claude Code to the mode it runs in, and the chat says why.
+        await waitFor('the picker to fall back to Ask me', async () => (await pickerMode(ctx)) === 'ask', 10_000);
+        await waitFor('the chat to say the settings\' Auto was not taken', async () => /started in the "Ask me" mode, not the "Auto" mode its settings files give/.test(await liveText(ctx)), 5_000);
       });
     },
   },

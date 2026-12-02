@@ -98,8 +98,19 @@ function fakeVscode(state) {
     workspace: {
       workspaceFolders: [],
       // Every source reads from temp folders (state.config), never from this machine's real sessions.
+      // A setting the user has not set gives the caller's default, or the one VS Code has registered for it when a test
+      // lists one in state.registeredDefaults (an earlier version's, as after Restart Extensions, SA-207).
       getConfiguration: () => ({
-        get: (k, d) => (k === 'projectsDir' ? state.projectsDir : k in (state.config ?? {}) ? state.config[k] : d),
+        get: (k, d) =>
+          k === 'projectsDir'
+            ? state.projectsDir
+            : k in (state.config ?? {})
+              ? state.config[k]
+              : k in (state.registeredDefaults ?? {})
+                ? state.registeredDefaults[k]
+                : d,
+        // What the user set is the user settings' value (state.config); nothing is set per workspace or folder.
+        inspect: (k) => ({ key: `claudeSessions.${k}`, defaultValue: state.registeredDefaults?.[k], globalValue: state.config?.[k] }),
         // Writes are kept in state.updates, and read back by get, as a real setting would be.
         update: async (k, v) => {
           (state.updates ??= []).push([k, v]);
@@ -5301,6 +5312,99 @@ test("Chat here with the setting's default follows Claude Code's settings: no fl
       if (v === undefined) delete process.env[k];
       else process.env[k] = v;
     }
+    await stopStandInsAndRemove(root);
+  }
+});
+
+test("a setting left unset follows the user's Claude Code settings, even when VS Code still has an earlier version's default", async () => {
+  // After an update applied with Restart Extensions, VS Code keeps the replaced version's default for a setting until
+  // the window reloads: `get` gives 0.5.100's `ask` for claudeSessions.chatPermissionMode (SA-207). Only the user's
+  // ~/.claude/settings.json (CLAUDE_CONFIG_DIR here) sets a mode, and no project settings do.
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-stale-default-'));
+  const projectsDir = path.join(root, 'claude');
+  const configDir = path.join(root, 'config');
+  const repo = path.join(root, 'repo');
+  const id = '8a8a8a8a-1111-4222-8333-944455556672';
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const spawned = [];
+  cp.spawn = (exe, args, opts) => {
+    if (exe !== process.execPath || !args.includes('--input-format')) {
+      return realSpawn(exe, args, opts);
+    }
+    spawned.push(args);
+    return realSpawn(process.execPath, ['-e', ''], opts);
+  };
+  const savedConfigDir = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = configDir;
+  try {
+    fs.mkdirSync(repo, { recursive: true });
+    fs.mkdirSync(configDir, { recursive: true });
+    fs.writeFileSync(path.join(configDir, 'settings.json'), JSON.stringify({ permissions: { defaultMode: 'auto' } }));
+    const old = new Date(Date.now() - 60_000);
+    const log = path.join(projectsDir, 'C--repo', `${id}.jsonl`);
+    writeSession(path.dirname(log), id, [
+      { type: 'user', message: { content: 'Stale default test' }, cwd: repo, uuid: 'sd-1', timestamp: old.toISOString() },
+      { type: 'assistant', message: { id: 'm1', model: 'claude-sonnet-5-5', content: [{ type: 'text', text: 'Ready.' }] }, uuid: 'sd-2', timestamp: old.toISOString() },
+    ]);
+    fs.utimesSync(log, old, old);
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none'), claudeCommand: process.execPath, reuseTranscriptTab: false },
+      registeredDefaults: { chatPermissionMode: 'ask' },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    const { vscode } = await activateWithSidebar(state);
+    vscode.workspace.workspaceFolders = [{ name: 'repo', uri: { ...vscode.Uri.file(repo), scheme: 'file' } }];
+    const page = (panel) => panel.webview.html.replace(/&quot;/g, '"').replace(/&#39;/g, "'");
+    /** Before any message, the tab shows Auto from the user's settings, marked as Claude Code's default. */
+    const showsUserAuto = (panel, where) => {
+      const html = page(panel);
+      assert.match(html, /"chat":\{"mode":"auto"/, `${where}: the mode before the first message`);
+      assert.match(html, /"modeDefault":true/, `${where}: not marked as Claude Code's default`);
+      assert.match(html, /"modeSource":"from your ~\/\.claude\/settings\.json"/, `${where}: where the mode came from`);
+    };
+    const sendFrom = async (panel, text) => {
+      const n = spawned.length;
+      await panel.onMessage({ command: 'chatSend', text, permissionMode: 'auto' });
+      await waitFor(() => spawned.length > n, `Claude Code to start for "${text}"`);
+      return spawned[n];
+    };
+
+    // Chat here on an existing session's transcript.
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${id}` });
+    const existing = state.panels.at(-1);
+    showsUserAuto(existing, 'an existing session');
+    const resumed = await sendFrom(existing, 'hello');
+    assert.ok(resumed.includes('--resume'), resumed.join(' '));
+    assert.ok(!resumed.includes('--permission-mode'), `an existing session started with ${resumed.join(' ')}`);
+
+    // New Session, Chat Here: the sidebar's button and the command palette both run this command.
+    assert.equal(await state.commands['claudeSessions.newChatSession'](), true);
+    const fresh = state.panels.at(-1);
+    await waitFor(() => fresh.webview.html.includes('id="composer"'), 'the new tab to be drawn');
+    showsUserAuto(fresh, 'a new session');
+    const started = await sendFrom(fresh, 'new');
+    assert.ok(!started.includes('--resume'), started.join(' '));
+    assert.ok(!started.includes('--permission-mode'), `a new session started with ${started.join(' ')}`);
+
+    // A mode the user set still wins, whatever Claude Code's settings say.
+    state.config.chatPermissionMode = 'ask';
+    assert.equal(await state.commands['claudeSessions.newChatSession'](), true);
+    const set = page(state.panels.at(-1));
+    assert.match(set, /"chat":\{"mode":"ask"/);
+    assert.match(set, /"modeDefault":false/);
+    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
+    assert.deepEqual(state.errors, []);
+  } finally {
+    cp.spawn = realSpawn;
+    process.env.CLAUDE_CONFIG_DIR = savedConfigDir;
     await stopStandInsAndRemove(root);
   }
 });

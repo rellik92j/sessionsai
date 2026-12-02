@@ -33,6 +33,7 @@ import {
   resolveExecutable,
   SessionChat,
   startingPermissionMode,
+  userSetValue,
 } from './claudeChat';
 import { attentionMessage, chatAttention, ChatSeen } from './chatNotify';
 import { claudeDefaults, ClaudeDefaults, settingsFiles } from './claudeSettings';
@@ -462,12 +463,17 @@ function chatTodos(tab: TranscriptTab): string {
 /**
  * The mode a new chat starts in: for Claude Code, the `claudeSessions.chatPermissionMode` setting (FOLLOW_CLAUDE_CODE,
  * Claude Code's own settings, unless it names a mode), read as the tab opens or switches to the session; for Copilot
- * CLI, which cannot ask, read only.
+ * CLI, which cannot ask, read only. Only a value the user set counts, never the default VS Code has registered, which
+ * can be an earlier version's (userSetValue).
  */
-const defaultChatMode = (session: SessionInfo): string =>
-  sourceOf(session) === 'copilot-cli'
-    ? DEFAULT_COPILOT_MODE
-    : startingPermissionMode(vscode.workspace.getConfiguration('claudeSessions').get<string>('chatPermissionMode'));
+const defaultChatMode = (session: SessionInfo): string => {
+  if (sourceOf(session) === 'copilot-cli') {
+    return DEFAULT_COPILOT_MODE;
+  }
+  const config = vscode.workspace.getConfiguration('claudeSessions');
+  const inspected = config.inspect?.<string>('chatPermissionMode');
+  return startingPermissionMode(inspected ? userSetValue(inspected) : config.get<string>('chatPermissionMode'));
+};
 
 /** What the extension lends the transcript tabs for the chat. */
 export interface ChatHooks {

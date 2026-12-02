@@ -50,6 +50,10 @@ Everything the extension runs is bundled into `dist/extension.js` by esbuild. Th
 | `src/agents.ts` | The Claude Code agents a new session can start as, and the `claude` arguments that launch it |
 | `src/keepWarm.ts`, `src/keepWarmView.ts` | Keep prompt cache warm: the refresh schedule, spend cap and cross-window claims, and what the transcript's cache tile, the menu and the status bar show |
 
+## Settings and their defaults
+
+When an update is applied with **Restart Extensions** and the window is not reloaded, VS Code keeps the replaced version's setting defaults until the window reloads (checked against VS Code 1.148). `get` then returns the old version's default for a setting whose default changed, and nothing for a setting the old version did not have. So pass `get` the default in code, and when you change a setting's default, read what the user set with `inspect` (`userSetValue` in `src/claudeChat.ts`), not `get`.
+
 ## Tests
 
 `npm test` compiles to `out/`, bundles `dist/extension.js` and runs `test/*.test.js` with Node's test runner.
