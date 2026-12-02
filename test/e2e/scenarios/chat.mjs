@@ -761,6 +761,86 @@ const LIVE_SCENARIOS = [
     },
   },
   {
+    name: 'live-notice-narrow-rows',
+    prompt: 'E2E live elsewhere, notice rows in a narrow editor',
+    files: liveRunFiles,
+    async run(ctx) {
+      const live = goLive(ctx);
+      const projectDir = path.dirname(logPath(ctx.s, ctx.id));
+      const runLog = path.join(projectDir, `${ctx.id}/subagents/agent-${LIVE_AGENT}.jsonl`);
+      const command = `node scripts/check.js --out ${'C:/Users/someone/AppData/Local/Temp/a-long-folder-name/'.repeat(3)}result.json`;
+      /** The subagent's row as drawn now: one line (what is shown is centred on one height), what is shown of it, and its button. */
+      const drawn = async () =>
+        (await transcript(ctx)).$eval(`#live-elsewhere .live-tasks li:has([data-arg="${LIVE_AGENT}"])`, (li) => {
+          const shown = [...li.children].filter((c) => c.getBoundingClientRect().width > 0);
+          const mids = shown.map((c) => c.getBoundingClientRect().top + c.getBoundingClientRect().height / 2);
+          const btn = li.querySelector('button');
+          const step = li.querySelector('.live-step');
+          const name = li.querySelector('.live-name');
+          const right = li.getBoundingClientRect().right;
+          return {
+            oneLine: mids.length > 0 && Math.max(...mids) - Math.min(...mids) <= 4,
+            stepShown: !!step && step.getBoundingClientRect().width > 0,
+            nameShown: !!name && name.getBoundingClientRect().width > 0,
+            nameTip: name?.getAttribute('title') || '',
+            timeShown: !!li.querySelector('.live-elapsed')?.getBoundingClientRect().width,
+            tokensShown: !!li.querySelector('.live-tokens')?.getBoundingClientRect().width,
+            buttonWidth: btn ? btn.getBoundingClientRect().width : 0,
+            buttonTip: btn?.getAttribute('title') || '',
+            inside: shown.every((c) => c.getBoundingClientRect().right <= right + 0.5),
+          };
+        });
+      try {
+        await openTranscript(ctx);
+        await waitFor('the notice to list the subagent', async () => (await noticeText(ctx)).includes(SUBAGENT), 20_000);
+        appendFileSync(
+          runLog,
+          JSON.stringify({
+            isSidechain: true,
+            agentId: LIVE_AGENT,
+            sessionId: ctx.id,
+            cwd: ctx.s.work,
+            uuid: `${LIVE_AGENT}-3`,
+            timestamp: new Date().toISOString(),
+            type: 'assistant',
+            message: { id: 'msg_e2e_live_run3', type: 'message', role: 'assistant', model: 'claude-stand-in', content: [{ type: 'tool_use', id: 'toolu_e2e_run_narrow', name: 'Bash', input: { command } }], stop_reason: 'tool_use', usage: { input_tokens: 100, output_tokens: 8 } },
+          }) + '\n',
+        );
+        const frame = await transcript(ctx);
+        // Wide: the row as it has always been, the command shown and the button labelled.
+        await frame.evaluate(() => { document.getElementById('live-elsewhere').style.width = '700px'; });
+        let wide;
+        await waitFor('the wide row to show the command on one line', async () => {
+          wide = await drawn();
+          return wide.stepShown && wide.oneLine && wide.nameTip.includes('Bash: node scripts/check.js');
+        }, 15_000).catch((e) => {
+          throw new Error(`${e.message}: ${JSON.stringify(wide)}`);
+        });
+        assert(wide.nameShown && wide.timeShown && wide.tokensShown && wide.inside, `wide: ${JSON.stringify(wide)}`);
+        const wideButton = wide.buttonWidth;
+        assert(wideButton > 50, `wide, Open run should show its label: ${JSON.stringify(wide)}`);
+        // Narrow: the command goes (still in the name's tooltip), Open run is its icon, and the rest stays on one line.
+        await frame.evaluate(() => { document.getElementById('live-elsewhere').style.width = '300px'; });
+        let narrow;
+        await waitFor('the narrow row to hide the command and stay on one line', async () => {
+          narrow = await drawn();
+          return !narrow.stepShown && narrow.oneLine;
+        }, 10_000).catch((e) => {
+          throw new Error(`${e.message}: ${JSON.stringify(narrow)}`);
+        });
+        assert(narrow.nameShown && narrow.timeShown && narrow.tokensShown && narrow.inside, `narrow: ${JSON.stringify(narrow)}`);
+        assert(narrow.buttonWidth > 0 && narrow.buttonWidth < wideButton - 20, `narrow, Open run should be its icon: ${JSON.stringify(narrow)}`);
+        assert(narrow.nameTip.includes('Bash: node scripts/check.js') && /Open this run/.test(narrow.buttonTip), `narrow, the tooltips: ${JSON.stringify(narrow)}`);
+        // The button is still reached by its name.
+        const byName = frame.locator('#live-elsewhere').getByRole('button', { name: 'Open run' });
+        const found = { count: await byName.count(), visible: await byName.first().isVisible() };
+        assert(found.count === 1 && found.visible, `Open run is not reachable by its name when narrow: ${JSON.stringify(found)}`);
+      } finally {
+        live.exit();
+      }
+    },
+  },
+  {
     name: 'live-subagent-progress',
     prompt: 'E2E live elsewhere, subagent progress in Session details',
     async run(ctx) {

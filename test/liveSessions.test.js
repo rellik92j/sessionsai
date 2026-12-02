@@ -275,7 +275,8 @@ test('the transcript notice: each task is one row of name, step, elapsed, tokens
     // The parts in order: icon, name, step, then elapsed · tokens, then Open run at the end.
     const parts = (row) => [...row.matchAll(/<(i|span|time|button) class="([^"]+)"/g)].map((m) => m[2].split(' ')[0]).filter((c) => !c.startsWith('codicon-'));
     assert.deepEqual(parts(agent), ['codicon', 'live-name', 'live-step', 'live-meta', 'live-elapsed', 'live-tokens', 'subagent-open', 'codicon']);
-    assert.match(agent, /<span class="live-name" title="ext-worker &quot;ext-worker SA-114&quot;">ext-worker &quot;ext-worker SA-114&quot;<\/span>/);
+    assert.match(agent, /<span class="live-name" title="ext-worker &quot;ext-worker SA-114&quot;\nBash: [^"]+">ext-worker &quot;ext-worker SA-114&quot;<\/span>/, 'the name hovers with the step, which a narrow editor hides');
+    assert.match(shell, /<span class="live-name" title="[^"\n]*">/, 'a row with no step has the name alone');
     // The whole step is there to hover; the page cuts what is shown (white-space: nowrap; text-overflow: ellipsis).
     assert.ok(agent.includes(`title="${longStep}"`), 'the full step on hover');
     assert.match(agent, /<time class="live-elapsed" data-since="\d+" datetime="2026-11-29T16:05:00.000Z" title="Started [^"]+">9m 59s<\/time>/);

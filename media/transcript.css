@@ -1476,6 +1476,18 @@ body.has-composer .fab { bottom: calc(var(--composer-h, 110px) + 12px); }
   border-color: color-mix(in srgb, var(--vscode-charts-yellow, #cca700) 45%, transparent);
 }
 .live-elsewhere .live-tasks .live-open:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 1px; }
+/*
+ * In a narrow editor (a split) the notice goes by its own width: the step is hidden (its text is in the name's
+ * tooltip), the name takes what it left, and Open run keeps only its icon. The label is still there for a screen
+ * reader (font-size 0, not display: none) and the tooltip names the button.
+ */
+.live-elsewhere { container: live-notice / inline-size; }
+@container live-notice (max-width: 440px) {
+  .live-elsewhere .live-tasks .live-step { display: none; }
+  .live-elsewhere .live-tasks .live-name { flex: 1 1 auto; max-width: none; }
+  .live-elsewhere .live-tasks .live-open { font-size: 0; gap: 0; padding-left: 6px; padding-right: 6px; }
+  .live-elsewhere .live-tasks .live-open .codicon { font-size: 12px; }
+}
 
 /* The chat bar above the message box: permission mode, what the chat is doing, Stop, End chat. */
 .chat-bar {
