@@ -784,6 +784,11 @@ export type LivePiece =
        * record by this text as well (claimLogged).
        */
       echo?: string;
+      /**
+       * How many turns had ended (LiveChat.results) when its replay came, for the line reportUnlogged writes. Kept on the
+       * bubble, not in a map by uuid, so it goes with the bubble whichever way that leaves (SA-200).
+       */
+      replayedAt?: number;
     }
   | { kind: 'text' | 'thinking'; id: number; text: string; messageId?: string; index?: number; uuid?: string; streaming: boolean; expire?: boolean }
   | {
@@ -1482,7 +1487,7 @@ export class LiveChat {
       if (p && p.kind === 'user' && uuid) {
         p.uuid = uuid;
         p.queued = undefined;
-        this.replayedAt.set(uuid, this.results);
+        p.replayedAt = this.results;
         const echo = promptText(obj(ev.message)?.content).trim();
         if (echo && echo !== p.text.trim()) {
           p.echo = echo;
@@ -1675,7 +1680,6 @@ export class LiveChat {
         const gone = this.inLog(p.uuid, early, logText) || (early && !!p.expire);
         if (gone && p.kind === 'user') {
           this.logged.add(p.uuid);
-          this.replayedAt.delete(p.uuid);
         }
         return !gone;
       }
@@ -1691,9 +1695,8 @@ export class LiveChat {
    */
   private readonly unlogged = new Map<string, { record: string; results: number }>();
 
-  /** How many results (turn ends) came so far, and how many had come when each prompt's replay did. */
+  /** How many results (turn ends) came so far; a bubble notes how many had come when its replay did (replayedAt). */
   private results = 0;
-  private readonly replayedAt = new Map<string, number>();
 
   /**
    * Says in the output when a prompt's replay named a uuid the log does not have (SA-195). A read that came before the
@@ -1809,10 +1812,10 @@ export class LiveChat {
         if (p.uuid) {
           // Its replay's uuid stays known, so a later event naming it lands on no other bubble.
           this.logged.add(p.uuid);
-          this.unlogged.set(p.uuid, { record: r.uuid, results: this.replayedAt.get(p.uuid) ?? this.results });
-          this.replayedAt.delete(p.uuid);
+          this.unlogged.set(p.uuid, { record: r.uuid, results: p.replayedAt ?? this.results });
         }
         p.uuid = r.uuid;
+        p.replayedAt = undefined;
         taken.add(r.uuid);
       }
     }
