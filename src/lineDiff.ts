@@ -26,6 +26,8 @@ export interface EditChange {
   omittedLines?: number;
   /** Characters cut from the edit's text before it reached the transcript (it keeps 4,000 of a tool's input). */
   omittedChars?: number;
+  /** A file that was created with no content: nothing to show but a note. */
+  empty?: boolean;
 }
 
 /** Rows an expanded edit shows before it says how many more lines there are. */
@@ -145,7 +147,7 @@ export function splitLines(text: string): string[] {
  * The rows of a logged patch (`structuredPatch` hunks), numbered from each hunk's start, with a gap row between hunks.
  * A line with a prefix other than ` `, `-` or `+` ("\ No newline at end of file", or one this does not know) is left out.
  */
-export function patchRows(hunks: readonly PatchHunk[]): DiffRow[] {
+export function patchRows(hunks: readonly PatchHunk[], mark = true): DiffRow[] {
   const rows: DiffRow[] = [];
   hunks.forEach((h, i) => {
     if (i) {
@@ -164,14 +166,14 @@ export function patchRows(hunks: readonly PatchHunk[]): DiffRow[] {
       }
     }
   });
-  return markWords(rows);
+  return mark ? markWords(rows) : rows;
 }
 
 /**
  * A line diff of an edit's replaced and replacement text, with no line numbers: the text alone does not say where in
  * the file it is. Lines both keep are context; each run of changes lists its removed lines, then its added ones.
  */
-export function textRows(before: string, after: string): DiffRow[] {
+export function textRows(before: string, after: string, mark = true): DiffRow[] {
   const a = splitLines(before);
   const b = splitLines(after);
   const steps = diffSequences(a, b) ?? [...a.map((_, i): EditStep => ({ op: '-', a: i })), ...b.map((_, j): EditStep => ({ op: '+', b: j }))];
@@ -194,7 +196,7 @@ export function textRows(before: string, after: string): DiffRow[] {
     }
   }
   flush();
-  return markWords(rows);
+  return mark ? markWords(rows) : rows;
 }
 
 /** A new file's content as rows, every one added, numbered from 1. */
@@ -260,10 +262,14 @@ export function changedWords(before: string, after: string): { before: Array<[nu
   return { before: ranges(ta, changedA), after: ranges(tb, changedB) };
 }
 
-/** Marks the changed words of each removed line and the added line it pairs with, in order, within one run of changes. */
-function markWords(rows: DiffRow[]): DiffRow[] {
+/**
+ * Marks the changed words of each removed line and the added line it pairs with, in order, within one run of changes.
+ * Only the first `limit` rows are worked on (the ones a clipped diff shows): a pair is compared when its removed line is
+ * among them, and a mark lands only on a row among them.
+ */
+export function markWords(rows: DiffRow[], limit = rows.length): DiffRow[] {
   let i = 0;
-  while (i < rows.length) {
+  while (i < Math.min(rows.length, limit)) {
     if (rows[i].kind !== 'removed') {
       i++;
       continue;
@@ -276,13 +282,13 @@ function markWords(rows: DiffRow[]): DiffRow[] {
     while (k < rows.length && rows[k].kind === 'added') {
       k++;
     }
-    for (let p = 0; p < Math.min(j - i, k - j); p++) {
+    for (let p = 0; p < Math.min(j - i, k - j) && i + p < limit; p++) {
       const words = changedWords(rows[i + p].text, rows[j + p].text);
       if (words) {
         if (words.before.length) {
           rows[i + p].words = words.before;
         }
-        if (words.after.length) {
+        if (words.after.length && j + p < limit) {
           rows[j + p].words = words.after;
         }
       }
@@ -375,18 +381,18 @@ export function inputString(input: string, key: string): { text: string; cut?: n
  */
 export function editChange(p: ToolPart): EditChange | undefined {
   if (p.patch?.length || p.patchOmitted) {
-    return { rows: patchRows(p.patch ?? []), numbered: true, omittedLines: p.patchOmitted };
+    return { rows: patchRows(p.patch ?? [], false), numbered: true, omittedLines: p.patchOmitted };
   }
   if (p.name === 'Write' && p.fileBefore && 'created' in p.fileBefore) {
     const content = inputString(p.input, 'content');
     if (content) {
-      return { rows: addedRows(content.text), numbered: true, omittedChars: content.cut };
+      return { rows: addedRows(content.text), numbered: true, omittedChars: content.cut, empty: !content.text && !content.cut };
     }
   }
   if (p.diff) {
     const before = uncut(p.diff.before);
     const after = uncut(p.diff.after);
-    return { rows: textRows(before.text, after.text), numbered: false, omittedChars: before.cut + after.cut || undefined };
+    return { rows: textRows(before.text, after.text, false), numbered: false, omittedChars: before.cut + after.cut || undefined };
   }
   if (p.name === 'MultiEdit') {
     let edits: unknown;
@@ -404,7 +410,7 @@ export function editChange(p: ToolPart): EditChange | undefined {
         if (rows.length) {
           rows.push({ kind: 'gap', text: '' });
         }
-        rows.push(...textRows(e.old_string, e.new_string));
+        rows.push(...textRows(e.old_string, e.new_string, false));
       }
     }
     return rows.length ? { rows, numbered: false } : undefined;
@@ -445,6 +451,8 @@ const plural = (n: number, word: string) => `${n.toLocaleString('en-US')} more $
  */
 export function renderChange(c: EditChange, maxRows = MAX_DIFF_ROWS, maxText = MAX_DIFF_TEXT): string {
   const { rows, hidden } = clipRows(c.rows, maxRows, maxText);
+  // Words are marked here, on the rows that are shown, not when the rows are made.
+  markWords(c.rows, rows.length);
   const cols = c.numbered ? 4 : 2;
   const body = rows
     .map((r) => {
@@ -460,5 +468,6 @@ export function renderChange(c: EditChange, maxRows = MAX_DIFF_ROWS, maxText = M
   const lines = hidden + (c.omittedLines ?? 0);
   const more = [lines ? plural(lines, 'line') : '', c.omittedChars ? plural(c.omittedChars, 'character') : ''].filter(Boolean).join(', ');
   const table = rows.length ? `<div class="diff line-diff"><table>${body}</table></div>` : '';
-  return `${table}${more ? `<div class="diff-more">… ${more}</div>` : ''}`;
+  const empty = c.empty && !rows.length && !more ? '<div class="diff-more">(empty file)</div>' : '';
+  return `${table}${empty}${more ? `<div class="diff-more">… ${more}</div>` : ''}`;
 }
