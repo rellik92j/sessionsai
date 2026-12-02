@@ -262,3 +262,117 @@ export function editDiffTitle(calls: readonly ToolPart[], call: ToolPart, span: 
 export function editDiffCalls(entries: readonly TranscriptEntry[]): ToolPart[] {
   return entries.flatMap((e) => e.parts.filter((p): p is ToolPart => p.kind === 'tool_use' && canOpenEditDiff(p)));
 }
+
+// ---------- a file's whole change in a session (SA-169) ----------
+
+/**
+ * Every change of each file the session changed, in order, by the file's path as the call named it: the tool calls
+ * that wrote or edited it and did not fail, found as collectInsights finds a changed file (so the keys are FileTouch
+ * paths) and firstChangeOf finds the first.
+ */
+export function changesByFile(entries: readonly TranscriptEntry[]): Map<string, ToolPart[]> {
+  const out = new Map<string, ToolPart[]>();
+  for (const e of entries) {
+    if (e.role === 'user') {
+      continue;
+    }
+    for (const p of e.parts) {
+      if (p.kind === 'tool_use' && !p.result?.isError) {
+        const access = fileAccess(p.name, p.args);
+        const file = access && access !== 'read' ? filePathOf(p.args) : undefined;
+        if (file) {
+          const list = out.get(file);
+          if (list) {
+            list.push(p);
+          } else {
+            out.set(file, [p]);
+          }
+        }
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * A file's whole change in a session: the file before the session's first change of it (empty when the session
+ * created it) and as its last change left it. `outside`: the file the log has before some change is not what the
+ * change before it left, so the file was changed from outside the session between them, and `after` has that too.
+ */
+export interface WholeChange {
+  before: string;
+  after: string;
+  created: boolean;
+  changes: number;
+  outside: boolean;
+}
+
+/**
+ * Why a file's whole change cannot be built from the log: it does not have the file before the session's first change
+ * (`before`: a file of 10,000 characters or more, older Claude Code, Copilot CLI), or, after some change it does not
+ * have the file before, that change no longer applies to what the changes before it left (`between`).
+ */
+export type WholeChangeGap = { missing: 'before' | 'between' };
+
+/**
+ * A file's whole change (WholeChange) from its changes in order (changesByFile) and each one's result record's
+ * `toolUseResult` (`results[i]`, when the log has it). Each change whose log has the file before it (`originalFile`)
+ * starts from that, so a change made from outside the session between two of its changes is kept, not a reason to
+ * fail; one without it is applied to what the change before it left, as Claude Code's Edit applies it.
+ */
+export function wholeChange(calls: readonly ToolPart[], results: readonly (Record<string, unknown> | undefined)[]): WholeChange | WholeChangeGap {
+  let before: string | undefined;
+  let state = '';
+  let outside = false;
+  for (let i = 0; i < calls.length; i++) {
+    const call = calls[i];
+    const u = results[i];
+    const sides = editSides(call, u);
+    if (sides && !sides.span) {
+      if (i === 0) {
+        before = sides.before;
+      } else if (sides.before !== state) {
+        outside = true;
+      }
+      state = sides.after;
+      continue;
+    }
+    if (i === 0) {
+      return { missing: 'before' };
+    }
+    const input = ranWith(call, u);
+    const done = input && proposedContent(call.name, input, state);
+    if (!done || done.problem) {
+      return { missing: 'between' };
+    }
+    state = done.content;
+  }
+  if (before === undefined) {
+    return { missing: 'before' };
+  }
+  const created = !!calls[0].fileBefore && 'created' in calls[0].fileBefore;
+  return { before, after: state, created, changes: calls.length, outside };
+}
+
+/** A file's whole change (wholeChange), with its changes' result records read from the log at `logFile` in one read. */
+export async function readWholeChange(logFile: string, calls: readonly ToolPart[]): Promise<WholeChange | WholeChangeGap> {
+  const refs = calls.map((c) => c.resultRef);
+  let text = new Map<number, string>();
+  try {
+    text = await readLines(logFile, refs.flatMap((r) => (r ? [r.line] : [])));
+  } catch {
+    // The log cannot be read: what the transcript kept is used.
+  }
+  const results = refs.map((ref) => {
+    const line = ref && text.get(ref.line);
+    return ref && line !== undefined ? useResultFromLogLine(line, ref) : undefined;
+  });
+  return wholeChange(calls, results);
+}
+
+/** A file's whole change's diff title: its name, where the left side is from, and how many changes the right has. */
+export function wholeChangeTitle(file: string, change: WholeChange): string {
+  const from = change.created ? 'new in the session' : 'before the session';
+  const n = change.changes;
+  return `${baseName(file)} (${from}) ↔ after its ${n === 1 ? 'change' : `${n} changes`}${change.outside ? ', with changes from outside the session between them' : ''}`;
+}

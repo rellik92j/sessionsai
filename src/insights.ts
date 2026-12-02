@@ -20,6 +20,11 @@ export interface FileTouch {
    * the user changed Claude's proposal before allowing it, and this is what ran.
    */
   edits?: { before: string; after: string; userModified?: true }[];
+  /**
+   * The log has the file as it was before the session's first change of it (`originalFile`, or the session created
+   * it), so the session's whole change of it can be shown as a diff (SA-169).
+   */
+  beforeLogged?: true;
 }
 
 export interface Commit {
@@ -261,6 +266,9 @@ export function collectInsights(entries: TranscriptEntry[]): SessionInsights {
         if (access === 'write') {
           touch.written = true;
         }
+        if (target === changed && touch.count === 1 && p.fileBefore) {
+          touch.beforeLogged = true;
+        }
         if (p.diff) {
           (touch.edits ??= []).push(p.userModified ? { ...p.diff, userModified: true } : p.diff);
         }
@@ -331,11 +339,15 @@ export function collectInsights(entries: TranscriptEntry[]): SessionInsights {
 export const USER_MODIFIED_NOTE = "You changed Claude's proposal before allowing it. This is what ran.";
 
 /**
- * The session's edits of one file as a unified-diff-style document, for when there is no repository to compare
- * against. Each edit is a hunk of the replaced and replacement text; whole-file writes are noted, not shown.
+ * The session's edits of one file as a unified-diff-style document, for when the log does not have what a diff of the
+ * whole file needs. `why` says what it lacks, as a comment line under the header. Each edit is a hunk of the replaced
+ * and replacement text; whole-file writes are noted, not shown.
  */
-export function editsAsDiff(file: FileTouch): string {
+export function editsAsDiff(file: FileTouch, why?: string): string {
   const lines = [`--- ${file.path} (before the session's edits)`, `+++ ${file.path} (after)`];
+  if (why) {
+    lines.push(`# ${why}`);
+  }
   if (file.written) {
     lines.push('', '# The session wrote this file whole; its full content is not kept in the log.');
   }

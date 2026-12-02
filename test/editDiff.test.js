@@ -6,7 +6,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { parseTranscript } = require('../out/sessionParser');
-const { canOpenEditDiff, editDiffCalls, editDiffTitle, editSides, readEditSides } = require('../out/loggedEdits');
+const { canOpenEditDiff, changesByFile, editDiffCalls, editDiffTitle, editSides, readEditSides, readWholeChange, wholeChangeTitle } = require('../out/loggedEdits');
+const { collectInsights } = require('../out/insights');
 
 const FIXTURES = path.join(__dirname, 'fixtures', 'claude-code');
 const PATCHES = path.join(FIXTURES, 'edit-patches.jsonl');
@@ -156,4 +157,65 @@ test('which rows offer Open diff, and how their diffs are titled', () => {
   assert.equal(canOpenEditDiff({ ...base, result: { text: 'String not found', isError: true } }), false);
   assert.equal(canOpenEditDiff({ ...base, id: undefined }), false);
   assert.equal(canOpenEditDiff({ ...base, name: 'Read' }), false);
+});
+
+// ---------- a file's whole change in a session (SA-169) ----------
+
+test("a file's whole change: before the session's first change of it against after its last", async () => {
+  const entries = parseTranscript(fs.readFileSync(PATCHES, 'utf8'));
+  const changes = changesByFile(entries);
+  assert.deepEqual([...changes.keys()], ['C:\\repo\\app.ts', 'C:\\repo\\notes.md', 'C:\\repo\\config.json', 'C:\\repo\\large.ts', 'C:\\repo\\old.txt']);
+  // The Edit then the MultiEdit of app.ts: the file before the first against the file after the second.
+  const app = await readWholeChange(PATCHES, changes.get('C:\\repo\\app.ts'));
+  assert.deepEqual(app, { before: APP0, after: APP2, created: false, changes: 2, outside: false });
+  assert.equal(wholeChangeTitle('C:\\repo\\app.ts', app), 'app.ts (before the session) ↔ after its 2 changes');
+  // A file the session created: empty before.
+  const notes = await readWholeChange(PATCHES, changes.get('C:\\repo\\notes.md'));
+  assert.deepEqual(notes, { before: '', after: '# Notes\n\nA first draft.\n', created: true, changes: 1, outside: false });
+  assert.equal(wholeChangeTitle('/w/notes.md', notes), 'notes.md (new in the session) ↔ after its change');
+  // No file before the first change (a file of 10,000 characters or more; older Claude Code): none to build.
+  assert.deepEqual(await readWholeChange(PATCHES, changes.get('C:\\repo\\large.ts')), { missing: 'before' });
+  assert.deepEqual(await readWholeChange(PATCHES, changes.get('C:\\repo\\old.txt')), { missing: 'before' });
+  // Session details offers it where the log has the file before the first change.
+  const changed = collectInsights(entries).changed;
+  const logged = Object.fromEntries(changed.map((f) => [f.path.split('\\').pop(), !!f.beforeLogged]));
+  assert.deepEqual(logged, { 'app.ts': true, 'notes.md': true, 'config.json': true, 'large.ts': false, 'old.txt': false });
+});
+
+test('a change the log has no file before is applied to what the changes before it left', async (t) => {
+  const before = 'one\ntwo\nthree\n';
+  const file = tempLog(t, [
+    ...editRecords(1, 'Edit', { file_path: '/w/a.txt', old_string: 'one', new_string: 'ONE' }, { oldString: 'one', newString: 'ONE', originalFile: before, structuredPatch: [], replaceAll: false }),
+    ...editRecords(2, 'Edit', { file_path: '/w/a.txt', old_string: 'three', new_string: 'THREE' }, { oldString: 'three', newString: 'THREE', originalFile: null, structuredPatch: [], replaceAll: false }),
+    ...editRecords(3, 'Write', { file_path: '/w/b.txt', content: 'b\n' }, { type: 'create', filePath: '/w/b.txt', content: 'b\n', structuredPatch: [], originalFile: null }),
+    ...editRecords(4, 'Edit', { file_path: '/w/b.txt', old_string: 'b', new_string: 'B' }, { oldString: 'b', newString: 'B', originalFile: null, structuredPatch: [], replaceAll: false }),
+  ]);
+  const changes = changesByFile(parseTranscript(fs.readFileSync(file, 'utf8')));
+  assert.deepEqual(await readWholeChange(file, changes.get('/w/a.txt')), { before, after: 'ONE\ntwo\nTHREE\n', created: false, changes: 2, outside: false });
+  assert.deepEqual(await readWholeChange(file, changes.get('/w/b.txt')), { before: '', after: 'B\n', created: true, changes: 2, outside: false });
+});
+
+test('a file changed from outside the session between its changes: the last change starts from the file it logged', async (t) => {
+  const file = tempLog(t, [
+    ...editRecords(1, 'Edit', { file_path: '/w/a.txt', old_string: 'one', new_string: 'ONE' }, { oldString: 'one', newString: 'ONE', originalFile: 'one\ntwo\n', structuredPatch: [], replaceAll: false }),
+    // Someone added a line between the two edits.
+    ...editRecords(2, 'Edit', { file_path: '/w/a.txt', old_string: 'two', new_string: 'TWO' }, { oldString: 'two', newString: 'TWO', originalFile: 'ONE\ntwo\nadded outside\n', structuredPatch: [], replaceAll: false }),
+  ]);
+  const change = await readWholeChange(file, changesByFile(parseTranscript(fs.readFileSync(file, 'utf8'))).get('/w/a.txt'));
+  assert.deepEqual(change, { before: 'one\ntwo\n', after: 'ONE\nTWO\nadded outside\n', created: false, changes: 2, outside: true });
+  assert.equal(wholeChangeTitle('/w/a.txt', change), 'a.txt (before the session) ↔ after its 2 changes, with changes from outside the session between them');
+});
+
+test('a later change with no file before that does not apply to what the earlier ones left: none to build', async (t) => {
+  const file = tempLog(t, [
+    ...editRecords(1, 'Edit', { file_path: '/w/a.txt', old_string: 'one', new_string: 'ONE' }, { oldString: 'one', newString: 'ONE', originalFile: 'one\n', structuredPatch: [], replaceAll: false }),
+    ...editRecords(2, 'Edit', { file_path: '/w/a.txt', old_string: 'not there', new_string: 'x' }, { oldString: 'not there', newString: 'x', originalFile: null, structuredPatch: [], replaceAll: false }),
+  ]);
+  const changes = changesByFile(parseTranscript(fs.readFileSync(file, 'utf8')));
+  assert.deepEqual(await readWholeChange(file, changes.get('/w/a.txt')), { missing: 'between' });
+  // A failed change is not one of the file's changes.
+  const failed = editRecords(5, 'Edit', { file_path: '/w/c.txt', old_string: 'q', new_string: 'Q' }, undefined);
+  failed[1].message.content[0].is_error = true;
+  const failedLog = tempLog(t, failed);
+  assert.equal(changesByFile(parseTranscript(fs.readFileSync(failedLog, 'utf8'))).get('/w/c.txt'), undefined);
 });

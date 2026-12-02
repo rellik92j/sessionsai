@@ -207,9 +207,9 @@ const WRITE_PROMPT = 'E2E transcript write rows';
  * Two Edits whose results log a structuredPatch (docs/dev/claude-stream-json.md section 20): one with two hunks deep in
  * the file, and one long enough to clip. Neither has an originalFile, as for a file of 10,000 characters or more.
  */
-function patchLog(cwd, log) {
+function patchLog(cwd, log, prompt = PATCH_PROMPT) {
   const file = path.join(cwd, 'src', 'server.ts');
-  log.user(0, PATCH_PROMPT);
+  log.user(0, prompt);
   const edit = log.tool(5, 'Edit', { file_path: file, old_string: '  const port = 3000;', new_string: '  const port = Number(process.env.PORT ?? 3000);', replace_all: false });
   log.result(8, edit, `The file ${file} has been updated successfully.`, {
     extra: {
@@ -267,9 +267,9 @@ const APP_BEFORE = 'export const name = "app";\nconst port = 3000;\n// a line fa
  * Two Edits of one file that is not on disk, in no repository: the first logs the file before it (`originalFile`), the
  * second does not, as for a file of 10,000 characters or more (docs/dev/claude-stream-json.md section 20).
  */
-function editDiffLog(cwd, log) {
+function editDiffLog(cwd, log, prompt = EDIT_DIFF_PROMPT) {
   const file = path.join(cwd, 'gone', 'app.ts');
-  log.user(0, EDIT_DIFF_PROMPT);
+  log.user(0, prompt);
   const first = log.tool(5, 'Edit', { file_path: file, old_string: 'const port = 3000;', new_string: 'const port = 8080;', replace_all: false });
   log.result(8, first, `The file ${file} has been updated successfully.`, {
     extra: {
@@ -300,6 +300,26 @@ function editDiffLog(cwd, log) {
   });
   log.text(20, 'The app is renamed and listens on 8080.');
 }
+
+// ---------- a file's whole change in the session (SA-169) ----------
+
+const SESSION_EDITS_PROMPT = 'E2E transcript the whole change of an edited file';
+const SESSION_EDITS_NEW_PROMPT = 'E2E transcript the whole change of a new file';
+const SESSION_EDITS_FALLBACK_PROMPT = 'E2E transcript the session edits with no file before';
+
+/** Opens Session details and clicks Show this session's edits on the changed file named `name`. */
+async function showSessionEdits(ctx, name) {
+  if (!(await (await page(ctx)).$eval('body', (b) => b.classList.contains('side-open')))) await (await page(ctx)).click('#side-toggle');
+  await waitFor('the details panel to open', async () => (await page(ctx)).isVisible('#side-body'));
+  const row = (await page(ctx)).locator('details[data-section="changed"] li.has-actions', { hasText: name });
+  await waitFor(`the changed file ${name}`, async () => (await row.count()) === 1);
+  // The row's actions show while it is hovered.
+  await row.hover();
+  await row.locator('button[data-cmd="showEdits"]').click();
+}
+
+/** The text of every code editor in the window, spaces as spaces: Monaco draws them as no-break spaces. */
+const editorText = (pg) => pg.evaluate(() => [...document.querySelectorAll('.monaco-editor .view-lines')].map((e) => e.textContent || '').join('\n').replace(/ /g, ' '));
 
 // ---------- search ----------
 
@@ -1327,6 +1347,59 @@ export default {
           await (await page(ctx)).click(`${row} .side-row`);
           await waitFor('notes.md to open in the markdown preview', () => markdownPreviewOpen(ctx.page), 10_000);
         });
+      },
+    },
+    {
+      // Show this session's edits (SA-169) on a file the session edited twice, which is not on disk and in no
+      // repository: a text diff of the file before the first edit against the file after the second. The second edit's
+      // log has no file before, so the right side is that edit applied to what the first left.
+      name: 'transcript-session-edits-diff',
+      prompt: SESSION_EDITS_PROMPT,
+      log: (info) => logOf(info, (log) => editDiffLog(info.cwd, log, SESSION_EDITS_PROMPT)),
+      async run(ctx) {
+        await openTranscript(ctx);
+        await showSessionEdits(ctx, 'app.ts');
+        const diffTab = ctx.page.locator('.tabs-container .tab', { hasText: 'app.ts (before the session) ↔ after its 2 changes' });
+        await waitFor('the whole-change diff tab to open', async () => (await diffTab.count()) === 1, 10_000);
+        await waitFor('a text diff editor with the file after both edits on its right', () => textDiffShows(ctx.page, 'export const name = "server";'), 10_000);
+        await textDiffShows(ctx.page, 'const port = 8080;');
+        const before = await textDiffOriginal(ctx.page);
+        assert(before.includes('export const name = "app";') && before.includes('const port = 3000;') && before.includes('// a line far from the change'), `the left side should be the whole file before the session: ${JSON.stringify(before)}`);
+      },
+    },
+    {
+      // The same on a file the session created and then overwrote, NOTES.md, while *.md opens in the markdown preview:
+      // an empty left side, the file as the session left it on the right, and a text diff all the same (SA-172).
+      name: 'transcript-session-edits-new-file',
+      prompt: SESSION_EDITS_NEW_PROMPT,
+      log: (info) => logOf(info, (log) => writeLog(info.cwd, log, SESSION_EDITS_NEW_PROMPT)),
+      async run(ctx) {
+        await withEditorAssociations(ctx, MARKDOWN_PREVIEW, async () => {
+          await openTranscript(ctx);
+          await showSessionEdits(ctx, 'NOTES.md');
+          const diffTab = ctx.page.locator('.tabs-container .tab', { hasText: 'NOTES.md (new in the session) ↔ after its 2 changes' });
+          await waitFor('the whole-change diff tab to open', async () => (await diffTab.count()) === 1, 10_000);
+          await waitFor('a text diff editor with the file as the session left it on its right', () => textDiffShows(ctx.page, '- A /health check'), 10_000);
+          await textDiffShows(ctx.page, '# Release notes');
+          const before = await textDiffOriginal(ctx.page);
+          assert(!before.trim(), `the left side should be empty for a file the session created: ${JSON.stringify(before)}`);
+          assert(!(await markdownPreviewOpen(ctx.page)), 'a markdown preview opened for the diff');
+        });
+      },
+    },
+    {
+      // A file whose log has no file before the session's edit (a file of 10,000 characters or more): Show this
+      // session's edits opens the edits as a diff-text document, which says why, and no diff editor.
+      name: 'transcript-session-edits-fallback',
+      prompt: SESSION_EDITS_FALLBACK_PROMPT,
+      log: (info) => logOf(info, (log) => patchLog(info.cwd, log, SESSION_EDITS_FALLBACK_PROMPT)),
+      async run(ctx) {
+        await openTranscript(ctx);
+        await showSessionEdits(ctx, 'server.ts');
+        await waitFor('the edits as a document that says why', async () => (await editorText(ctx.page)).includes('This log does not record the file before the edits'), 10_000);
+        const shown = await editorText(ctx.page);
+        assert(shown.includes('-  const port = 3000;') && shown.includes('+  const port = Number(process.env.PORT ?? 3000);'), `the document should list the edit's replaced and replacement text: ${JSON.stringify(shown.slice(0, 400))}`);
+        assert(!(await ctx.page.locator('.monaco-diff-editor').count()), 'a diff editor opened with no file before to show');
       },
     },
     {
