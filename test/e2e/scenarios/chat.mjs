@@ -162,14 +162,14 @@ const quickPickTitle = async (page) => ((await page.locator('.quick-input-widget
 // ---------- Claude Code's own settings (SA-86) ----------
 
 /**
- * Runs `fn` with project settings in the sandbox's work folder that set a mode, a model and an effort, then removes
- * them, so no other scenario sees them. The stand-in reads the same file when it gets no flag for them.
+ * Runs `fn` with project settings in the sandbox's work folder that set a mode, a model and an effort (or `settings`),
+ * then removes them, so no other scenario sees them. The stand-in reads the same file when it gets no flag for them.
  */
-async function withProjectSettings(ctx, fn) {
+async function withProjectSettings(ctx, fn, settings = { permissions: { defaultMode: 'acceptEdits' }, model: 'haiku', effortLevel: 'low' }) {
   const dir = path.join(ctx.s.work, '.claude');
   mkdirSync(dir, { recursive: true });
   const file = path.join(dir, 'settings.json');
-  writeFileSync(file, JSON.stringify({ permissions: { defaultMode: 'acceptEdits' }, model: 'haiku', effortLevel: 'low' }));
+  writeFileSync(file, JSON.stringify(settings));
   try {
     await fn();
   } finally {
@@ -3674,7 +3674,7 @@ const SCENARIOS = [
       await chatHere(frame);
       // Default first, then the levels New Claude Code Session… offers; nothing picked yet.
       const options = await effortOptions(frame);
-      assert(JSON.stringify(options) === JSON.stringify(['=Default', 'low=Low', 'medium=Medium', 'high=High', 'xhigh=Xhigh', 'max=Max']), `the picker offers ${JSON.stringify(options)}`);
+      assert(JSON.stringify(options) === JSON.stringify(['=Default', 'low=Low', 'medium=Medium', 'high=High', 'xhigh=Extra high', 'max=Max']), `the picker offers ${JSON.stringify(options)}`);
       assert((await pickerEffort(ctx)) === '', `the picker shows ${await pickerEffort(ctx)}, not Default`);
       await send(frame, 'Say hello at the default effort.');
       const start = await waitEvent(ctx.s, ctx.id, 'start', undefined, 10_000);
@@ -3762,7 +3762,8 @@ const SCENARIOS = [
       await waitFor('the mode list to open', menuOpen, 5_000);
       assert((await frame.$eval('#chat-mode', (b) => b.getAttribute('aria-expanded'))) === 'true', 'the chip does not say its list is open');
       assert((await frame.$eval('#chat-pick-menu', (m) => `${m.getAttribute('role')}:${m.getAttribute('aria-label')}`)) === 'listbox:Permission mode', 'the list is not named');
-      assert((await focused()).value === 'ask', `the focus is on ${JSON.stringify(await focused())}, not the mode shown`);      await keys.press('ArrowDown');
+      assert((await focused()).value === 'ask', `the focus is on ${JSON.stringify(await focused())}, not the mode shown`);
+      await keys.press('ArrowDown');
       assert((await focused()).value === 'acceptEdits', `ArrowDown went to ${JSON.stringify(await focused())}`);
       await keys.press('Enter');
       await waitFor('the mode list to close', async () => !(await menuOpen()), 5_000);
@@ -3792,7 +3793,32 @@ const SCENARIOS = [
       await keys.press('Home');
       await keys.press('ArrowDown');
       await keys.press('Enter');
-      await waitFor('the chip to show Low', async () => (await chatPicker(frame, 'effort')).name === 'Effort: Low', 5_000);      // A click outside closes an open list.
+      await waitFor('the chip to show Low', async () => (await chatPicker(frame, 'effort')).name === 'Effort: Low', 5_000);
+      // Tab closes an open list with nothing picked, and carries on from its chip, out of the list.
+      await keys.press('Enter');
+      await waitFor('the effort list to open on Enter', menuOpen, 5_000);
+      await keys.press('Tab');
+      await waitFor('the effort list to close on Tab', async () => !(await menuOpen()), 5_000);
+      const afterTab = await frame.evaluate(() => {
+        const a = document.activeElement;
+        return { body: !a || a === document.body, inList: !!a && !!a.closest('#chat-pick-menu') };
+      });
+      assert(!afterTab.body && !afterTab.inList, `Tab left the focus ${afterTab.body ? 'lost' : 'in the closed list'}`);
+      assert((await frame.$eval('#chat-effort', (b) => b.getAttribute('aria-expanded'))) === 'false', 'the chip still says its list is open after Tab');
+      assert((await chatPicker(frame, 'effort')).value === 'low', 'Tab picked something');
+      // The focus moving to the message box with no click closes the list too. Edit on a queued message does that: the
+      // extension puts the message back in the box with the focus (chatRestore), which is sent here as it sends it.
+      await frame.focus('#chat-mode');
+      await keys.press('ArrowDown');
+      await waitFor('the mode list to open on ArrowDown', menuOpen, 5_000);
+      const back = 'Back in the box from the queue.';
+      await frame.evaluate((text) => window.postMessage({ type: 'chatRestore', text, focus: true }, '*'), back);
+      await waitFor('the message back in the box', async () => (await composerText(ctx)) === back, 5_000);
+      await waitFor('the list to close as the box takes the focus', async () => !(await menuOpen()), 5_000);
+      assert((await focused()).id === 'composer-input', `the focus went to ${JSON.stringify(await focused())}, not the box`);
+      assert((await frame.$eval('#chat-mode', (b) => b.getAttribute('aria-expanded'))) === 'false', 'the chip still says its list is open after the box took the focus');
+      await frame.fill('#composer-input', '');
+      // A click outside closes an open list.
       await frame.click('#chat-mode');
       await waitFor('the mode list to open on a click', menuOpen, 5_000);
       await frame.click('#composer-status');
@@ -3804,6 +3830,51 @@ const SCENARIOS = [
       const got = ['--permission-mode', '--model', '--effort'].map((f) => argAfter(start.args, f));
       assert(JSON.stringify(got) === JSON.stringify(['acceptEdits', 'sonnet', 'low']), `the chat started with ${start.args.join(' ')}`);
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
+    },
+  },
+  {
+    name: 'chat-picker-unlisted-mode',
+    prompt: "E2E a mode Claude Code's settings give that the picker cannot set",
+    async run(ctx) {
+      await withProjectSettings(
+        ctx,
+        async () => {
+          const frame = await openTranscript(ctx);
+          await chatHere(frame);
+          // dontAsk has no entry of its own: the chip shows it by its CLI name, as Claude Code's default.
+          const chip = await chatPicker(frame, 'mode');
+          assert(chip.value === 'dontAsk' && chip.label === 'dontAsk' && chip.name === 'Permission mode: dontAsk', `the mode chip reads ${JSON.stringify(chip)}`);
+          assert((await chatPickerText(frame, 'mode')) === 'dontAsk (Claude Code default)', `the mode tooltip reads ${await chatPickerText(frame, 'mode')}`);
+          // In the list: shown checked, greyed out, and not pickable; the picker's own modes still are.
+          const entries = await chatPickerEntries(frame, 'mode');
+          const unlisted = entries.find((e) => e.value === 'dontAsk');
+          assert(unlisted && unlisted.selected && unlisted.disabled, `the list shows dontAsk as ${JSON.stringify(unlisted)}`);
+          assert(entries.filter((e) => e.value !== 'dontAsk').every((e) => !e.disabled), `another mode cannot be picked: ${JSON.stringify(entries)}`);
+          const looks = await (async () => {
+            await frame.click('#chat-mode');
+            await waitFor('the mode list to open', () => frame.$eval('#chat-pick-menu', (m) => !m.hidden), 5_000);
+            const got = await frame.$eval('#chat-pick-menu button[data-value="dontAsk"]', (b) => ({ aria: b.getAttribute('aria-disabled'), opacity: Number(getComputedStyle(b).opacity) }));
+            // The keys pass over it: End and Home land on the modes that can be picked.
+            await ctx.page.keyboard.press('Home');
+            got.home = await frame.evaluate(() => document.activeElement?.dataset?.value);
+            await ctx.page.keyboard.press('End');
+            got.end = await frame.evaluate(() => document.activeElement?.dataset?.value);
+            // A click on it picks nothing and leaves the list open.
+            await frame.click('#chat-pick-menu button[data-value="dontAsk"]', { force: true });
+            got.stillOpen = await frame.$eval('#chat-pick-menu', (m) => !m.hidden);
+            return got;
+          })();
+          assert(looks.aria === 'true' && looks.opacity < 1, `dontAsk is not shown greyed out: ${JSON.stringify(looks)}`);
+          assert(looks.home !== 'dontAsk' && looks.end !== 'dontAsk' && looks.home && looks.end, `the keys landed on ${JSON.stringify(looks)}`);
+          assert(looks.stillOpen && (await chatPicker(frame, 'mode')).value === 'dontAsk', 'a click on dontAsk picked it or closed the list');
+          // Picking one of the picker's own modes takes dontAsk out of the list.
+          await frame.click('#chat-pick-menu button[data-value="plan"]');
+          await waitFor('the chip to show Plan', async () => (await chatPicker(frame, 'mode')).value === 'plan', 5_000);
+          const after = (await chatPickerEntries(frame, 'mode')).map((e) => e.value);
+          assert(!after.includes('dontAsk'), `dontAsk is still in the list: ${JSON.stringify(after)}`);
+        },
+        { permissions: { defaultMode: 'dontAsk' } },
+      );
     },
   },
   {

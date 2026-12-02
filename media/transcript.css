@@ -1542,8 +1542,8 @@ body.has-composer .fab { bottom: calc(var(--composer-h, 110px) + 12px); }
 .chat-pick[aria-expanded='true'] { background: var(--vscode-toolbar-activeBackground, var(--subtle-2)); }
 .chat-pick .codicon { font-size: 13px; }
 .chat-pick .chat-pick-caret { font-size: 11px; opacity: 0.8; }
-/* A full model name the short name could not be made from still fits. */
-.chat-pick-label { min-width: 0; max-width: 18ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Short names are readable in full; only a very long one (a model name no rule knows) ends in an ellipsis. */
+.chat-pick-label { min-width: 0; max-width: 30ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* The open list: a composer-menu, under the chip it belongs to (transcript.js sets `left`). */
 .chat-pick-menu { right: auto; min-width: 180px; max-width: min(360px, 100%); max-height: min(20em, 50vh); overflow-y: auto; }
 .chat-pick-menu button[aria-selected='true'] .codicon-check { color: var(--vscode-focusBorder); }

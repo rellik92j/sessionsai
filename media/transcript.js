@@ -358,12 +358,15 @@
 
     /** What the pickers add to the entry that shows what Claude Code's own settings give (SA-86). */
     const CLAUDE_DEFAULT = '(Claude Code default)';
-    const capital = (v) => (v ? v.charAt(0).toUpperCase() + v.slice(1) : v);
+    /** An effort level as the picker names it: Low, Medium, High, Extra high (Claude Code's `xhigh`), Max. */
+    const effortName = (v) => (v === 'xhigh' ? 'Extra high' : v ? v.charAt(0).toUpperCase() + v.slice(1) : v);
+    /** What an effort level's tooltip in the list says besides its note. */
+    const effortAbout = (v) => (v === 'xhigh' ? "Claude Code's xhigh level" : '');
     const newPicker = (chip, entries, value) => (chip ? { chip, entries, value, lines: [] } : null);
     const modePick = chat ? newPicker(chatMode, chat.modes.map((m) => ({ value: m.id, label: m.label, title: m.title })), chat.mode) : null;
     const modelPick =
       chat && chat.models ? newPicker(chatModel, chat.models.map((m) => ({ value: m.id, label: m.label, title: `${m.id}: the latest ${m.label} model` })), '') : null;
-    const effortPick = chat && chat.efforts ? newPicker(chatEffort, ['', ...chat.efforts].map((e) => ({ value: e, label: e ? capital(e) : 'Default' })), '') : null;
+    const effortPick = chat && chat.efforts ? newPicker(chatEffort, ['', ...chat.efforts].map((e) => ({ value: e, label: e ? effortName(e) : 'Default' })), '') : null;
     /** The picker whose list is open, if one is. */
     let openPick = null;
     let pickHtml = '';
@@ -440,16 +443,19 @@
       for (const e of effortPick.entries) {
         if (!e.value) {
           // Default: no --effort, so the level Claude Code's settings give, named when they give one (SA-86).
-          e.label = s.defaultEffort ? capital(s.defaultEffort) : 'Default';
+          e.label = s.defaultEffort ? effortName(s.defaultEffort) : 'Default';
           e.note = s.defaultEffort ? CLAUDE_DEFAULT : '';
           e.title = s.defaultEffort ? `The effort level Claude Code's settings give, ${s.defaultEffortSource || ''}` : 'Whatever your Claude Code settings say';
         } else {
           const last = e.value === used;
           e.note = last ? '(last used)' : '';
-          e.title = last ? "The level this session's last request ran at" : '';
+          e.title = [effortAbout(e.value), last ? "The level this session's last request ran at" : ''].filter(Boolean).join('. ');
         }
       }
       effortPick.value = s.effort || '';
+      // Extra high is Claude Code's xhigh, which its settings and the New Session picker call it.
+      const shown = effortPick.value || s.defaultEffort || '';
+      effortPick.lines = [shown === 'xhigh' ? "Extra high is Claude Code's xhigh level." : ''];
       renderChip(effortPick);
     }
 
@@ -555,6 +561,11 @@
           // The focus goes back to the chip, and Tab carries on from there.
           closePicker(true);
         }
+      });
+      // The focus going anywhere but the list and its chip closes it, however it went: a click, or the page moving it
+      // (Quote in reply, Edit on a queued message), so the list never stays up beside the box's / or @ menu.
+      document.addEventListener('focusin', (e) => {
+        if (openPick && !pickMenu.contains(e.target) && e.target !== openPick.chip) closePicker(false);
       });
       document.addEventListener('click', (e) => {
         if (!openPick || e.target.closest('#chat-pick-menu, .chat-pick')) return;
