@@ -1030,9 +1030,12 @@ MST". 5:00 PM MST on Dec 31 is **00:00 UTC on Jan 1**.
 **What the extension does.**
 
 1. `monthReset(at, reported)` in `src/usageLimits.ts`: when a monthly figure read at `at` starts again. It is
-   `reported` (the stored `overageResetsAt`) when that is after `at` and no more than 31 days after it, and otherwise
-   00:00 UTC on the 1st of the next month (`utcMonthStart` in `src/usage.ts`). A reported time further off than that
-   is not this month's reset, for example the end of a suspension (`org_level_disabled_until`).
+   `reported` (the stored `overageResetsAt`) when that ends the cycle `at` falls in, and otherwise 00:00 UTC on the
+   1st of the next month (`utcMonthStart` in `src/usage.ts`). It ends that cycle when it is after `at` and `at` is
+   no earlier than one calendar month before it (same UTC day and time, or the last day of a shorter month). A
+   reported time further off is not this figure's reset: the end of a suspension (`org_level_disabled_until`), or
+   the next month's reset learned after the figure was read. A figure read on Oct 31 with Dec 1 reported later
+   still ends on Nov 1, so on Nov 15 it shows as reset rather than as November's.
 2. `limitsFromRateLimitEvent` keeps `overageResetsAt` on the figures (`UsageLimits.overageResetsAt`). An event with
    only that, and no window it knows, gives figures with no windows, which add nothing to the line. `mergeLimits` keeps
    the newest that is still to come, and `normalizeLimits` reads it back from globalState.

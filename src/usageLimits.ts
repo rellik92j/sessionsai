@@ -90,17 +90,28 @@ export interface LimitsView {
   extra?: ReportedSpend & { at: number; resetsAt: number };
 }
 
-/** The longest a month runs. A reported reset further off than this from the figure it is for is not that month's. */
-const MONTH_MS = 31 * 86_400_000;
+/**
+ * When the monthly cycle that ends at `reset` began: the same UTC day and time a calendar month before, or the last
+ * day of that month when it is shorter (a reset on Mar 31 began Feb 28, not "Feb 31", which would be Mar 3).
+ */
+function cycleStart(reset: number): number {
+  const r = new Date(reset);
+  const year = r.getUTCFullYear();
+  const month = r.getUTCMonth() - 1;
+  const lastDay = new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
+  return Date.UTC(year, month, Math.min(r.getUTCDate(), lastDay), r.getUTCHours(), r.getUTCMinutes(), r.getUTCSeconds(), r.getUTCMilliseconds());
+}
 
 /**
  * When a monthly figure read at `at` starts again at 0: the reset Claude Code reported (`reported`, a
- * rate_limit_event's `overageResetsAt`) when it falls after `at` and within a month of it; otherwise 00:00 UTC on the
- * 1st of the next month, where Anthropic's monthly spend limits start again (doc section 11). Not local midnight: for
- * someone in UTC-7 that is 5 PM on the last day of the month, and in UTC+10, 10 AM on the 1st.
+ * rate_limit_event's `overageResetsAt`) when it ends the cycle `at` falls in, i.e. it is after `at` and `at` is no
+ * earlier than a calendar month before it; otherwise 00:00 UTC on the 1st of the next month, where Anthropic's monthly
+ * spend limits start again (doc section 11). A reset reported for the next cycle is not this figure's: a figure read on
+ * Oct 31 ends on Nov 1, even when the reset known by then is Dec 1. Not local midnight: for someone in UTC-7 the 1st at
+ * 00:00 UTC is 5 PM on the last day of the month, and in UTC+10, 10 AM on the 1st.
  */
 export function monthReset(at: number, reported?: number): number {
-  return reported !== undefined && Number.isFinite(reported) && reported > at && reported - at <= MONTH_MS ? reported : utcMonthStart(at, 1);
+  return reported !== undefined && Number.isFinite(reported) && reported > at && at >= cycleStart(reported) ? reported : utcMonthStart(at, 1);
 }
 
 /** The window's reset time has passed by `now`: the figure read before it no longer holds. */

@@ -12,15 +12,17 @@ const NOVEMBER = { from: Date.UTC(2026, 10, 1), resetsAt: Date.UTC(2026, 11, 1) 
 const session = (id, monthly, source = 'claude') => ({ id, key: `${source}:${id}`, source, usage: monthly && { daily: {}, monthly } });
 const close = (a, b) => Math.abs(a - b) < 1e-9;
 
-/** Runs `fn` with the process in time zone `tz`, then puts the zone back. */
+/**
+ * Runs `fn` with the process in time zone `tz`, then puts the zone back. It is put back by assigning the zone it was in:
+ * deleting TZ leaves Node's cached zone where it was.
+ */
 function inZone(tz, fn) {
-  const before = process.env.TZ;
+  const before = process.env.TZ || Intl.DateTimeFormat().resolvedOptions().timeZone;
   process.env.TZ = tz;
   try {
     return fn();
   } finally {
-    if (before === undefined) delete process.env.TZ;
-    else process.env.TZ = before;
+    process.env.TZ = before;
   }
 }
 

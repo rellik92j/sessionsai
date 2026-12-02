@@ -123,15 +123,17 @@ test("a plan's extra usage goes with the windows, starting again at 00:00 UTC on
   assert.deepEqual([alone.windows, alone.at, alone.extra.used], [[], readAt, 12.5]);
 });
 
-/** Runs `fn` with the process in time zone `tz`, then puts the zone back. */
+/**
+ * Runs `fn` with the process in time zone `tz`, then puts the zone back. It is put back by assigning the zone it was in:
+ * deleting TZ leaves Node's cached zone where it was.
+ */
 function inZone(tz, fn) {
-  const before = process.env.TZ;
+  const before = process.env.TZ || Intl.DateTimeFormat().resolvedOptions().timeZone;
   process.env.TZ = tz;
   try {
     return fn();
   } finally {
-    if (before === undefined) delete process.env.TZ;
-    else process.env.TZ = before;
+    process.env.TZ = before;
   }
 }
 
@@ -178,7 +180,7 @@ test("a rate_limit_event's overageResetsAt is kept, and the extra usage resets t
   assert.deepEqual([merged.windows.map((w) => w.id), merged.overageResetsAt], [['five_hour', 'seven_day'], JAN_1]);
   // An overage reset alone is no window to show.
   assert.equal(limitsView({ at: NOW, windows: [], overageResetsAt: JAN_1 }, NOW), undefined);
-  // The extra usage takes the reported reset when it falls after the read and within a month of it.
+  // The extra usage takes the reported reset when it falls after the read and ends the cycle the read falls in.
   const extra = { used: 12.5, currency: 'USD', at: NOW };
   const reported = Date.parse('2026-12-01T08:00:00Z');
   assert.equal(limitsView({ ...withWindows, overageResetsAt: reported }, NOW, extra).extra.resetsAt, reported);
@@ -186,4 +188,25 @@ test("a rate_limit_event's overageResetsAt is kept, and the extra usage resets t
   for (const unfit of [NOW - 1, NOW, NOW + 32 * 86_400_000, NaN, undefined]) {
     assert.equal(monthReset(NOW, unfit), Date.UTC(2026, 11, 1), String(unfit));
   }
+});
+
+test("a reported reset is taken only for the month the figure was read in, not the next one (SA-185)", () => {
+  // Read on Oct 31; the reset reported later is November's end (Dec 1). October's figure ends on Nov 1, so on Nov 15 it
+  // shows as reset, not as November's.
+  const oct31 = Date.parse('2026-10-31T12:00:00Z');
+  const dec1 = Date.UTC(2026, 11, 1);
+  assert.equal(monthReset(oct31, dec1), Date.UTC(2026, 10, 1));
+  const v = limitsView({ at: oct31, windows: [], overageResetsAt: dec1 }, Date.parse('2026-11-15T12:00:00Z'), { used: 40, currency: 'USD', limit: 50, at: oct31 });
+  assert.equal(v.extra.resetsAt, Date.UTC(2026, 10, 1));
+  // Read on Jan 29, before a short February: March 1 ends February's cycle, not January's.
+  const jan29 = Date.parse('2027-01-29T12:00:00Z');
+  assert.equal(monthReset(jan29, Date.UTC(2027, 2, 1)), Date.UTC(2027, 1, 1));
+  // A read inside the cycle the reported reset ends still takes it, including one not on the 1st, and one read right at
+  // the cycle's start.
+  assert.equal(monthReset(Date.parse('2027-02-01T00:00:00Z'), Date.UTC(2027, 2, 1)), Date.UTC(2027, 2, 1));
+  assert.equal(monthReset(Date.parse('2027-02-20T00:00:00Z'), Date.UTC(2027, 2, 15, 8)), Date.UTC(2027, 2, 15, 8));
+  assert.equal(monthReset(Date.parse('2027-02-15T07:59:59Z'), Date.UTC(2027, 2, 15, 8)), Date.UTC(2027, 2, 1), 'before that cycle began');
+  // A reset on the 31st: the cycle began on the last day of the shorter month before it, not past its end.
+  assert.equal(monthReset(Date.parse('2027-03-01T00:00:00Z'), Date.UTC(2027, 2, 31)), Date.UTC(2027, 2, 31));
+  assert.equal(monthReset(Date.parse('2027-02-27T00:00:00Z'), Date.UTC(2027, 2, 31)), Date.UTC(2027, 2, 1));
 });
