@@ -125,7 +125,7 @@ test("a Pro or Max plan's extra usage while it is on: Claude Code's figure besid
   assert.equal(extraUsageFromUsageReply(limitInSpendOnly).reached, true, 'spend.limit alone');
   const limitInExtraOnly = structuredClone(offAtLimit);
   delete limitInExtraOnly.rate_limits.spend.limit;
-  assert.equal(extraUsageFromUsageReply(limitInExtraOnly).reached, true, 'extra_usage.monthly_limit alone');
+  assert.deepEqual(extraUsageFromUsageReply(limitInExtraOnly), { used: 0, currency: 'USD', limit: 20, pct: 0, note: 'Synthetic disclaimer.', reached: true }, 'extra_usage.monthly_limit alone');
   // The same with no monthly limit (missing, null or zero in both blocks): no row.
   for (const none of [undefined, null, 0]) {
     const noLimit = structuredClone(offAtLimit);
@@ -167,6 +167,67 @@ test("a Pro or Max plan's extra usage while it is on: Claude Code's figure besid
   assert.deepEqual(extraUsageFromUsageReply(badSpend), { used: 12.5, currency: 'USD', limit: 50, pct: 25 }, 'a bad spend amount falls back to extra_usage');
   for (const junk of [undefined, null, 'x', [], {}, { rate_limits: 'x' }, { rate_limits: { extra_usage: [], spend: 7 } }]) {
     assert.equal(extraUsageFromUsageReply(junk), undefined, JSON.stringify(junk));
+  }
+});
+
+test('"reached" on the Extra usage figure only with a monthly limit, as Claude Code\'s /usage says it (SA-176)', () => {
+  const proOff = reply('usage-pro-extra-off');
+  const pro = account('pro');
+  // 1. On, the limit reached, and no monthly limit in either block: the amount alone, never "reached" (/usage shows
+  // "Unlimited" for Pro and Max, "$X spent" for Team and Enterprise).
+  const noLimit = reply('usage-pro-extra-reached-no-limit');
+  assert.deepEqual(extraUsageFromUsageReply(noLimit), { used: 12.5, currency: 'USD', note: 'Synthetic disclaimer.' });
+  assert.deepEqual(billingFrom(noLimit, pro), { billing: 'plan', kind: 'Claude Pro', reported: { used: 12.5, currency: 'USD', note: 'Synthetic disclaimer.' } });
+  const noLimitExtraOnly = structuredClone(noLimit);
+  delete noLimitExtraOnly.rate_limits.spend;
+  assert.deepEqual(extraUsageFromUsageReply(noLimitExtraOnly), { used: 12.5, currency: 'USD' }, 'from extra_usage alone');
+  // The same reply with the limit at 0 is no limit either.
+  const zeroLimit = structuredClone(noLimit);
+  zeroLimit.rate_limits.extra_usage.monthly_limit = 0;
+  zeroLimit.rate_limits.spend.limit = { amount_minor: 0, currency: 'USD', exponent: 2 };
+  assert.equal(extraUsageFromUsageReply(zeroLimit).reached, undefined, 'a limit of 0');
+  // With a limit, reached as before.
+  const withLimit = structuredClone(noLimit);
+  withLimit.rate_limits.extra_usage.monthly_limit = 1250;
+  assert.deepEqual(extraUsageFromUsageReply(withLimit), { used: 12.5, currency: 'USD', limit: 12.5, note: 'Synthetic disclaimer.', reached: true });
+
+  // 2. The limit known only from extra_usage.monthly_limit (with decimal_places): the figure takes it, so it reads
+  // "$X of $Y", on or off.
+  const offAtLimit = structuredClone(proOff);
+  offAtLimit.rate_limits.extra_usage.spend_limit_reached = true;
+  offAtLimit.rate_limits.spend.limit = { amount_minor: 2000, currency: 'EUR', exponent: 2 };
+  assert.deepEqual(extraUsageFromUsageReply(offAtLimit), { used: 0, currency: 'USD', limit: 20, pct: 0, note: 'Synthetic disclaimer.', reached: true }, 'spend.limit in another currency');
+  offAtLimit.rate_limits.extra_usage.currency = 'EUR';
+  assert.equal(extraUsageFromUsageReply(offAtLimit), undefined, 'no limit in the figure\'s currency: none while off');
+  const onNoSpendLimit = structuredClone(reply('usage-max-extra-on'));
+  delete onNoSpendLimit.rate_limits.spend.limit;
+  assert.deepEqual(extraUsageFromUsageReply(onNoSpendLimit), { used: 12.5, currency: 'USD', limit: 50, pct: 25, note: 'Synthetic disclaimer about extra usage.' }, 'on, the limit from extra_usage');
+  const yen = structuredClone(onNoSpendLimit);
+  yen.rate_limits.spend.used = { amount_minor: 1234, currency: 'JPY', exponent: 0 };
+  Object.assign(yen.rate_limits.extra_usage, { currency: 'JPY', decimal_places: 0, monthly_limit: 10000, utilization: null });
+  assert.deepEqual(extraUsageFromUsageReply(yen), { used: 1234, currency: 'JPY', limit: 10000, note: 'Synthetic disclaimer about extra usage.' }, 'decimal_places 0');
+
+  // 3. disabled_reason "org_spend_cap_reached" counts as reached, with spend_limit_reached false.
+  const cap = reply('usage-pro-extra-org-cap-reached');
+  const capped = { used: 20, currency: 'USD', limit: 20, pct: 100, note: 'Synthetic disclaimer.', reached: true };
+  assert.deepEqual(extraUsageFromUsageReply(cap), capped);
+  assert.deepEqual(billingFrom(cap, pro), { billing: 'plan', kind: 'Claude Pro', reported: capped });
+  for (const [block, other] of [['extra_usage', 'spend'], ['spend', 'extra_usage']]) {
+    const one = structuredClone(cap);
+    one.rate_limits[other].disabled_reason = 'synthetic_reason';
+    assert.equal(extraUsageFromUsageReply(one).reached, true, `the reason on ${block} alone`);
+  }
+  // Subject to the first rule: with no monthly limit, no row while off.
+  const capNoLimit = structuredClone(cap);
+  capNoLimit.rate_limits.extra_usage.monthly_limit = null;
+  capNoLimit.rate_limits.spend.limit = null;
+  assert.equal(extraUsageFromUsageReply(capNoLimit), undefined, 'org cap, no limit');
+  // Other reasons are off, not reached, as /usage reads them (doc section 11).
+  for (const reason of ['org_level_disabled_until', 'out_of_credits', 'org_level_disabled', 'member_level_disabled']) {
+    const other = structuredClone(cap);
+    other.rate_limits.extra_usage.disabled_reason = reason;
+    other.rate_limits.spend.disabled_reason = reason;
+    assert.equal(extraUsageFromUsageReply(other), undefined, reason);
   }
 });
 
@@ -233,6 +294,8 @@ test('stored billing is read back only when usable, and compared without its tim
   const plan = { billing: 'plan', at: NOW, kind: 'Claude Max', reported: { used: 50, currency: 'USD', limit: 50, pct: 100, reached: true } };
   assert.deepEqual(normalizeBilling(plan), plan);
   assert.deepEqual(normalizeBilling({ ...plan, reported: { used: 5, currency: 'USD', reached: 'yes' } }).reported, { used: 5, currency: 'USD' });
+  // "Reached" with no monthly limit, as an older build stored it (SA-176): dropped.
+  assert.deepEqual(normalizeBilling({ ...plan, reported: { used: 5, currency: 'USD', reached: true } }).reported, { used: 5, currency: 'USD' });
   assert.equal(sameBilling(plan, { ...plan, reported: { ...plan.reported, reached: undefined } }), false, 'reaching the limit is a change');
   assert.equal(sameBilling(plan, { billing: 'plan', kind: 'Claude Max' }), false, 'extra usage turned off is a change');
   for (const junk of [undefined, null, {}, { billing: 'api' }, { billing: 'free', at: NOW }, { billing: 'api', at: 'now' }]) {

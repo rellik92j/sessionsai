@@ -131,8 +131,15 @@ function amount(v: unknown): { value: number; currency: string } | undefined {
  */
 export function spendFromUsageReply(response: unknown): ReportedSpend | undefined {
   const rl = obj(obj(response)?.rate_limits);
+  return spendFrom(rl, obj(rl?.extra_usage)?.spend_limit_reached === true);
+}
+
+/**
+ * The spend figure from `rate_limits` (spendFromUsageReply), each block read only while it is on, or whatever it says
+ * when `reached` (its limit reached, which may have turned extra usage off).
+ */
+function spendFrom(rl: Record<string, unknown> | undefined, reached: boolean): ReportedSpend | undefined {
   const e = obj(rl?.extra_usage);
-  const reached = e?.spend_limit_reached === true;
   const s = obj(rl?.spend);
   const used = s && (s.enabled === true || reached) ? amount(s.used) : undefined;
   if (s && used) {
@@ -171,32 +178,70 @@ export function spendFromUsageReply(response: unknown): ReportedSpend | undefine
 }
 
 /**
- * A plan's paid extra usage beyond its windows (SA-161), as Claude Code's own /usage shows it under "Usage credits":
- * the spend figure spendFromUsageReply reads, marked `reached` when `extra_usage.spend_limit_reached` says the monthly
- * limit is. Undefined while extra usage is off (not on, or turned off for a reason: `disabled_reason` on either block),
- * with one exception: the limit reached while a monthly limit is known (`spend.limit` or `extra_usage.monthly_limit`),
- * which shows as reached, as /usage does (`!is_enabled && !(reached && monthly_limit)` hides it). The server may turn
- * extra usage off once the limit is hit, and that is when "reached" matters. A Pro reply carries both blocks with
- * numbers even when it is off (doc section 11).
+ * The `disabled_reason` that Claude Code's /usage counts as the monthly limit reached, as `spend_limit_reached` is
+ * (SA-176; the other reasons in the 2.1.333 bundle are in doc section 11).
+ */
+const REACHED_REASON = 'org_spend_cap_reached';
+
+/**
+ * A plan's paid extra usage beyond its windows (SA-161, SA-176), as Claude Code's own /usage shows it under "Usage
+ * credits": the spend figure spendFromUsageReply reads, with its monthly limit taken from `extra_usage.monthly_limit`
+ * when `spend` gives none in the figure's currency.
+ *
+ * - On (`is_enabled` or `enabled`, and no `disabled_reason` on either block): the figure.
+ * - Reached (`extra_usage.spend_limit_reached`, or `disabled_reason` `org_spend_cap_reached` on either block): marked
+ *   `reached`, but only with a monthly limit, as /usage says the limit is hit only then. With none, an "on" figure is
+ *   the amount alone, as /usage's "Unlimited" or "$X spent" is.
+ * - Off: undefined, except reached with a monthly limit, which shows as reached, as /usage does
+ *   (`!is_enabled && !(reached && monthly_limit)` hides it): the server may turn extra usage off once the limit is
+ *   hit, and that is when "reached" matters.
+ *
+ * A Pro reply carries both blocks with numbers even when it is off, so neither counts by being there (doc section 11).
  */
 export function extraUsageFromUsageReply(response: unknown): ReportedSpend | undefined {
   const rl = obj(obj(response)?.rate_limits);
   const e = obj(rl?.extra_usage);
   const s = obj(rl?.spend);
-  const reached = e?.spend_limit_reached === true;
-  const offFor = (block: Record<string, unknown> | undefined) => {
+  const reasonOf = (block: Record<string, unknown> | undefined) => {
     const reason = block?.disabled_reason;
-    return typeof reason === 'string' && reason.trim() !== '';
+    return typeof reason === 'string' && reason.trim() !== '' ? reason.trim() : undefined;
   };
-  const on = (e?.is_enabled === true || s?.enabled === true) && !offFor(e) && !offFor(s);
-  if (!on) {
-    const limitKnown = (amount(s?.limit)?.value ?? 0) > 0 || (finite(e?.monthly_limit) ?? 0) > 0;
-    if (!reached || !limitKnown) {
-      return undefined;
-    }
+  const reasons = [reasonOf(e), reasonOf(s)];
+  const reached = e?.spend_limit_reached === true || reasons.includes(REACHED_REASON);
+  const on = (e?.is_enabled === true || s?.enabled === true) && reasons.every((r) => r === undefined);
+  if (!on && !reached) {
+    return undefined;
   }
-  const spend = spendFromUsageReply(response);
-  return spend && reached ? { ...spend, reached: true } : spend;
+  const spend = spendFrom(rl, reached);
+  if (!spend) {
+    return undefined;
+  }
+  if (spend.limit === undefined) {
+    withMonthlyLimit(spend, e);
+  }
+  if (spend.limit === undefined) {
+    // No monthly limit: never "reached", and while off, no figure at all.
+    return on ? spend : undefined;
+  }
+  return reached ? { ...spend, reached: true } : spend;
+}
+
+/**
+ * Fills in a figure's missing limit from `extra_usage.monthly_limit` (minor units, `decimal_places`), when that block's
+ * currency is the figure's: a figure read from `spend` whose `limit` was missing, zero, or in another currency.
+ */
+function withMonthlyLimit(spend: ReportedSpend, e: Record<string, unknown> | undefined): void {
+  const limitMinor = finite(e?.monthly_limit);
+  const code = currencyCode(e?.currency) ?? 'USD';
+  if (limitMinor === undefined || limitMinor <= 0 || code !== spend.currency) {
+    return;
+  }
+  const dp = places(e?.decimal_places);
+  spend.limit = limitMinor / (dp !== undefined ? 10 ** dp : minorPerMajor(code));
+  const pct = finite(e?.utilization);
+  if (pct !== undefined && pct >= 0) {
+    spend.pct = pct;
+  }
 }
 
 /** The kind of API key, as the line names it. */
@@ -323,7 +368,8 @@ function normalizeSpend(v: unknown): ReportedSpend | undefined {
   if (note) {
     out.note = note;
   }
-  if (o.reached === true) {
+  // "Reached" only with a monthly limit (SA-176): one stored by an older build without a limit is dropped.
+  if (o.reached === true && out.limit !== undefined) {
     out.reached = true;
   }
   return out;
