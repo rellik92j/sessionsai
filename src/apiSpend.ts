@@ -6,13 +6,15 @@
 
 import type { StoredBilling } from './loginBilling';
 import { SessionInfo } from './sessionParser';
-import { dayKey } from './usage';
+import { utcMonthKey, utcMonthStart } from './usage';
+import { monthReset } from './usageLimits';
 
 /** This month's spend as the page gets it. */
 export interface SpendView {
   /**
-   * `local`: summed at Claude API list prices from this machine's Claude Code sessions, this calendar month (local
-   * time). `claude`: Claude Code's own figure for the account (get_usage's `extra_usage`), from every machine.
+   * `local`: summed at Claude API list prices from this machine's Claude Code sessions, this calendar month in UTC (the
+   * month Anthropic bills by). `claude`: Claude Code's own figure for the account (get_usage's `extra_usage`), from
+   * every machine.
    */
   source: 'local' | 'claude';
   /** What was spent, in `currency`. */
@@ -27,9 +29,12 @@ export interface SpendView {
   pct?: number;
   /** Claude Code sessions with any cost this month (`local` only). */
   sessions?: number;
-  /** When the month started: midnight on the 1st, local time, ms since epoch. */
+  /** When the month started: 00:00 UTC on the 1st, ms since epoch. */
   from: number;
-  /** When the next month starts, which is when the figure goes back to 0. */
+  /**
+   * When the figure goes back to 0: 00:00 UTC on the 1st of the next month, or for Claude Code's figure the reset a
+   * rate_limit_event reported, when one did (monthReset).
+   */
   resetsAt: number;
   /** How the login is billed, when a check or a chat has said: through the API, or a plan billed by usage. */
   billing?: 'api' | 'usage';
@@ -39,43 +44,28 @@ export interface SpendView {
   note?: string;
 }
 
-/** Midnight on the 1st of the month `monthsAhead` from the one `now` is in, local time. */
-function monthStart(now: number, monthsAhead = 0): number {
-  const d = new Date(now);
-  return new Date(d.getFullYear(), d.getMonth() + monthsAhead, 1).getTime();
-}
-
 /**
- * The cost of every Claude Code session on the days of `now`'s month (each session's `usage.daily`, which is by local
- * day and model): a session started last month counts only what it spent this month. Sessions of other tools, which
- * are not billed to the account, are left out. Days of other months, a session with no usage, and a figure that is not
- * a finite number are skipped.
+ * The cost of every Claude Code session in `now`'s month, in UTC (each session's `usage.monthly`, which is by UTC
+ * month): a session started last month counts only what it spent this month, split at the request. So for someone in
+ * UTC-7 a request at 6 PM on the 31st counts in the next month, as the account's own figure does. Sessions of other
+ * tools, which are not billed to the account, are left out. A session with no usage, and a figure that is not a finite
+ * number, are skipped.
  */
 export function monthSpend(sessions: readonly SessionInfo[], now = Date.now()): { usd: number; sessions: number; from: number; resetsAt: number } {
-  const prefix = dayKey(now).slice(0, 8);
+  const month = utcMonthKey(now);
   let usd = 0;
   let count = 0;
   for (const s of sessions) {
     if (s.source !== 'claude') {
       continue;
     }
-    let spent = 0;
-    for (const [day, perModel] of Object.entries(s.usage?.daily ?? {})) {
-      if (!day.startsWith(prefix)) {
-        continue;
-      }
-      for (const c of Object.values(perModel ?? {})) {
-        if (typeof c === 'number' && Number.isFinite(c) && c > 0) {
-          spent += c;
-        }
-      }
-    }
-    if (spent > 0) {
-      usd += spent;
+    const c = s.usage?.monthly?.[month];
+    if (typeof c === 'number' && Number.isFinite(c) && c > 0) {
+      usd += c;
       count++;
     }
   }
-  return { usd, sessions: count, from: monthStart(now), resetsAt: monthStart(now, 1) };
+  return { usd, sessions: count, from: utcMonthStart(now), resetsAt: utcMonthStart(now, 1) };
 }
 
 /** The setting's limit in US dollars, or undefined for none: anything but a positive finite number is none. */
@@ -87,9 +77,11 @@ export function spendLimit(v: unknown): number | undefined {
  * The view the page draws. With Claude Code's own figure (a seat billed by usage that reports one), that figure and
  * its limit, if it reports one; the setting is not used. Otherwise this month's local sum, against the setting's
  * limit when one is set. `billing` is what was learned, if anything: a limit set before any
- * check has said is shown against the local sum with no kind.
+ * check has said is shown against the local sum with no kind. `overageResetsAt` is the reset a rate_limit_event last
+ * reported for paid usage, which Claude Code's figure takes when it fits (monthReset). The local sum always runs to
+ * 00:00 UTC on the 1st, the boundary it is split at.
  */
-export function spendView(sessions: readonly SessionInfo[], limit: unknown, billing?: StoredBilling, now = Date.now()): SpendView {
+export function spendView(sessions: readonly SessionInfo[], limit: unknown, billing?: StoredBilling, now = Date.now(), overageResetsAt?: number): SpendView {
   const setting = spendLimit(limit);
   const who = billing && billing.billing !== 'plan' ? { billing: billing.billing, ...(billing.kind ? { kind: billing.kind } : {}) } : {};
   const reported = billing?.billing === 'usage' ? billing.reported : undefined;
@@ -101,9 +93,9 @@ export function spendView(sessions: readonly SessionInfo[], limit: unknown, bill
       currency: reported.currency,
       ...(reported.limit !== undefined ? { limit: reported.limit, limitFrom: 'claude' as const } : {}),
       ...(reported.limit !== undefined && reported.pct !== undefined ? { pct: reported.pct } : {}),
-      // Claude Code's own /usage draws this figure as monthly, starting again on the 1st (doc section 11).
-      from: monthStart(now),
-      resetsAt: monthStart(now, 1),
+      // A monthly figure, starting again at 00:00 UTC on the 1st unless the API said otherwise (doc section 11).
+      from: utcMonthStart(now),
+      resetsAt: monthReset(now, overageResetsAt),
       ...who,
       ...(reported.note ? { note: reported.note } : {}),
     };

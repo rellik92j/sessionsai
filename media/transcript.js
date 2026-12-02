@@ -1817,15 +1817,14 @@
     return shown >= 80 ? 'high' : shown >= 50 ? 'mid' : 'ok';
   };
 
-  /** "resets 3:20 PM" today, "resets Mon 6:00 PM" within the week, "resets Dec 4" after that. */
-  function resetText(at) {
-    const d = new Date(at);
-    const now = new Date();
-    const time = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
-    if (d.toDateString() === now.toDateString()) return `resets ${time}`;
-    if (at - now.getTime() < 6 * 86_400_000) return `resets ${d.toLocaleDateString([], { weekday: 'short' })} ${time}`;
-    return `resets ${d.toLocaleDateString([], { month: 'short', day: 'numeric' })}`;
-  }
+  // The reset wording lives in media/resetText.js, loaded before this script. Without it the rows just leave it out.
+  const resetTexts = window.SessionsResetText;
+  /** A window's reset: "resets 3:20 PM" today, "resets Mon 6:00 PM" within the week, "resets Dec 4" after that. */
+  const resetText = (at) => (resetTexts ? resetTexts.resetText(at) : '');
+  /** A monthly figure's reset, with the day and the time: "resets Dec 31, 5:00 PM" (00:00 UTC on Jan 1 in UTC-7). */
+  const monthResetText = (at) => (resetTexts ? resetTexts.monthResetText(at) : '');
+  /** The same moment for a tooltip: "Dec 31, 5:00 PM". */
+  const monthResetWhen = (at) => (resetTexts ? resetTexts.monthResetWhen(at) : new Date(at).toLocaleString());
 
   // "Check now": a click asks the extension to start one short check (doc section 11). The extension also starts one
   // by itself when the figures are old, and says so with the same limitsCheck messages. While
@@ -1865,8 +1864,9 @@
 
   /**
    * The spend line, in place of the plan windows, for a login billed through the API or by usage: "API spend · API key
-   * · This month [bar] 25% $12.50 of $50.00 on this computer resets Jan 1" with a limit, coloured as the windows are;
-   * "API spend · API key · This month $12.50 on this computer · Set a monthly limit" without one. A plan seat billed by
+   * · This month [bar] 25% $12.50 of $50.00 on this computer resets Dec 31, 5:00 PM" with a limit (in UTC-7),
+   * coloured as the windows are; "API spend · API key · This month $12.50 on this computer · Set a monthly limit"
+   * without one. A plan seat billed by
    * usage reads "Usage spend", and Claude Code's own figure, when it reports one, says "per Claude Code" instead. The
    * top bar shows "mo 25%", or "mo $12.50" with no limit.
    */
@@ -1881,11 +1881,11 @@
     const amount = Math.max(0, Number(spend.amount) || 0);
     const limit = typeof spend.limit === 'number' && spend.limit > 0 ? spend.limit : 0;
     const kind = typeof spend.kind === 'string' ? spend.kind : '';
-    const reset = typeof spend.resetsAt === 'number' ? resetText(spend.resetsAt) : '';
+    const reset = typeof spend.resetsAt === 'number' ? monthResetText(spend.resetsAt) : '';
     const note = fromClaude && typeof spend.note === 'string' && spend.note ? ` Claude Code adds: "${spend.note}"` : '';
     const where = fromClaude
       ? `Claude Code's own figure for this account, as its /usage shows it, so use on other computers counts too.${note}`
-      : 'Summed at Claude API list prices from the Claude Code sessions on this computer only: use on other computers, in other apps or in the Console is not counted.';
+      : 'Summed at Claude API list prices from the Claude Code sessions on this computer only: use on other computers, in other apps or in the Console is not counted. The month is counted in UTC, as Anthropic bills it: it ends at 00:00 UTC on the 1st, not at local midnight.';
     const source = `<span class="limit-source">${fromClaude ? 'per Claude Code' : 'on this computer'}</span>`;
     const stripFrom = fromClaude ? "Claude Code's figure" : "from this computer's Claude Code sessions";
     let row;
@@ -1897,7 +1897,7 @@
       const shown = Math.round(pct);
       const level = limitLevel(pct);
       const limitWhere = spend.limitFrom === 'claude' ? 'The limit is the one Claude Code reports for this account.' : 'The limit is the claudeSessions.apiSpendLimitUsd setting.';
-      const tip = `This month: ${money(amount, currency)} of the ${money(limit, currency)} monthly limit (${shown}%)${typeof spend.resetsAt === 'number' ? `, starts again at 0 on ${new Date(spend.resetsAt).toLocaleDateString()}` : ''}. ${where} ${limitWhere}`;
+      const tip = `This month: ${money(amount, currency)} of the ${money(limit, currency)} monthly limit (${shown}%)${typeof spend.resetsAt === 'number' ? `, starts again at 0 on ${monthResetWhen(spend.resetsAt)}` : ''}. ${where} ${limitWhere}`;
       row = `<span class="limit ${level}" data-window="month" title="${escText(tip)}">
         <span class="limit-label">This month</span>
         <span class="meter"><span data-fill="${Math.min(1, pct / 100).toFixed(4)}"></span></span>
@@ -1939,8 +1939,8 @@
 
   /**
    * A plan's paid extra usage while it is on (SA-161), drawn after the windows: "Extra usage [bar] 25% $12.50 of
-   * $50.00 resets Jan 1", coloured as the windows are; "Extra usage $12.50" with no monthly limit; "reached" with a
-   * full red bar once the monthly limit is. Claude Code's own words about the figure go in the tooltip. Gives the row,
+   * $50.00 resets Dec 31, 5:00 PM", coloured as the windows are; "Extra usage $12.50" with no monthly limit;
+   * "reached" with a full red bar once the monthly limit is. Claude Code's own words about the figure go in the tooltip. Gives the row,
    * and the top bar's text, level and tooltip for when no window is left to show there.
    */
   function extraUsage(extra, now) {
@@ -1953,7 +1953,7 @@
     // Read last month: the figure no longer holds once the month has started again, as a window's after its reset.
     if (typeof extra.resetsAt === 'number' && extra.resetsAt <= now) {
       return {
-        row: `<span class="limit reset extra" data-window="extra" title="${escText(`Extra usage: started again at 0 on ${new Date(extra.resetsAt).toLocaleDateString()}. The figure read before that no longer holds.`)}">
+        row: `<span class="limit reset extra" data-window="extra" title="${escText(`Extra usage: started again at 0 on ${monthResetWhen(extra.resetsAt)}. The figure read before that no longer holds.`)}">
         <span class="limit-label">Extra usage</span>
         <span class="meter"><span data-fill="0"></span></span>
         <span class="limit-pct">reset</span>
@@ -1961,8 +1961,8 @@
         strip: { text: 'extra reset', level: 'reset', title: 'Extra usage: reset' },
       };
     }
-    const reset = typeof extra.resetsAt === 'number' ? resetText(extra.resetsAt) : '';
-    const restart = typeof extra.resetsAt === 'number' ? `, starts again at 0 on ${new Date(extra.resetsAt).toLocaleDateString()}` : '';
+    const reset = typeof extra.resetsAt === 'number' ? monthResetText(extra.resetsAt) : '';
+    const restart = typeof extra.resetsAt === 'number' ? `, starts again at 0 on ${monthResetWhen(extra.resetsAt)}` : '';
     if (limit) {
       const pct = reached ? Math.max(100, typeof extra.pct === 'number' ? extra.pct : 0) : typeof extra.pct === 'number' && extra.pct >= 0 ? extra.pct : (amount / limit) * 100;
       const shown = Math.round(pct);

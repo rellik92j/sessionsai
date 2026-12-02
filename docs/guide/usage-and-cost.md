@@ -35,7 +35,7 @@ The top bar keeps showing the 5-hour figure. Only when every window has reset, o
 
 #### API billing: API spend
 
-If Claude Code is billed through the Claude API rather than a Pro or Max plan, there are no 5-hour or weekly limits. That covers an API key, a Claude Console login, a key from an `apiKeyHelper`, and Amazon Bedrock or Google Vertex AI. Once Claude Code says so, after **Check now** or a reply in [Chat here](chat-here.md), the line becomes **API spend**, followed by the kind of login it found (for example "API key" or "Console login"). It shows what your Claude Code sessions have cost so far this calendar month, at Claude API list prices.
+If Claude Code is billed through the Claude API rather than a Pro or Max plan, there are no 5-hour or weekly limits. That covers an API key, a Claude Console login, a key from an `apiKeyHelper`, and Amazon Bedrock or Google Vertex AI. Once Claude Code says so, after **Check now** or a reply in [Chat here](chat-here.md), the line becomes **API spend**, followed by the kind of login it found (for example "API key" or "Console login"). It shows what your Claude Code sessions have cost so far this month, at Claude API list prices. The month runs in UTC, as the next section explains.
 
 To see it against a budget, set a monthly limit in `claudeSessions.apiSpendLimitUsd` (the line's **Set a monthly limit** link opens the setting). The line then shows a bar, the share of the limit used, and when the month starts again. The bar is coloured as the plan's are, and the top bar shows it as `mo 25%`. With no limit set, the line shows the amount alone. If you set a limit before Claude Code has said how you're billed, the line shows API spend straight away, unless a check has already found a Pro or Max login.
 
@@ -46,6 +46,12 @@ Claude Code doesn't report an API login's actual spend or its Console spend limi
 Some Claude Team and Enterprise organisations are billed by usage instead of by seat, so their logins have no 5-hour or weekly limits either. For one of these, the line reads **Usage spend**, followed by the plan, for example "Claude Enterprise, billed by usage". When Claude Code reports your spend and its limit, as `/usage` shows them, the line shows those figures with "per Claude Code", in the currency Claude Code gives, and their tooltip carries Claude Code's own note about them. They count use on every computer. If Claude Code reports no spend, the line falls back to this computer's sessions against `claudeSessions.apiSpendLimitUsd`, as for API billing.
 
 A Pro or Max plan signed in with a token from `claude setup-token` has no usage figures for Claude Code to report, so once Claude Code has been asked, its line is **Plan usage** with **Check now**, even with a monthly limit set. If you switch to a Pro or Max login, the plan's windows come back the next time Claude Code is asked.
+
+#### When the month starts again
+
+The monthly figures (Extra usage, API spend and Usage spend) start again at 00:00 UTC on the 1st. That is when Anthropic's monthly spend limits reset, and it is usually not your local midnight. The line shows that moment in your own time and with the day, as Claude Desktop does. In US Mountain time, for example, December's figure reads "resets Dec 31, 5:00 PM", and in Brisbane "resets Jan 1, 10:00 AM". If Claude Code passes on a different reset time from Anthropic for your paid usage, the line uses that time instead.
+
+The spend summed from this computer's sessions is split at the same moment, request by request. In the Americas, a request made on the evening of the 31st counts towards the next month.
 
 ### The compact bar
 

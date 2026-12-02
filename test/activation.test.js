@@ -3236,7 +3236,9 @@ setInterval(() => {}, 1000);
     assert.equal(first.source, 'local');
     assert.equal(first.kind, 'API key', 'the kind of login, for the line');
     assert.equal('limit' in first, false);
-    assert.ok(first.resetsAt > Date.now() && new Date(first.resetsAt).getDate() === 1, 'resets on the 1st of next month');
+    const now = new Date();
+    const nextUtcMonth = Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1);
+    assert.equal(first.resetsAt, nextUtcMonth, 'resets at 00:00 UTC on the 1st of next month (SA-185)');
     assert.equal(state.panelPosts.filter((m) => m.type === 'limits').length, 0, 'no plan figures');
 
     // A limit set: the line follows at once, and a tab opened now starts with it.
@@ -3246,6 +3248,8 @@ setInterval(() => {}, 1000);
     assert.equal(spendPosts()[1].spend.limit, 50);
     await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${IDS[1]}` });
     assert.equal(attr(state.panels[1].webview.html, 'spend').limit, 50);
+    // The reset wording the line uses is loaded before the page's script (SA-185).
+    assert.match(state.panels[1].webview.html, /src="[^"]*resetText\.js"><\/script>[\s\S]*src="[^"]*transcript\.js"/);
     // Nothing changed: nothing more is sent.
     state.changeConfig('apiSpendLimitUsd');
     assert.equal(spendPosts().length, 2);
@@ -3290,7 +3294,7 @@ setInterval(() => {}, 1000);
       [view.extra.used, view.extra.limit, view.extra.pct, view.extra.currency, view.extra.note, view.extra.reached],
       [12.5, 50, 25, 'USD', 'A synthetic disclaimer.', undefined],
     );
-    assert.ok(view.extra.resetsAt > Date.now() && new Date(view.extra.resetsAt).getDate() === 1, 'starts again on the 1st of next month');
+    assert.equal(view.extra.resetsAt, nextUtcMonth, 'starts again at 00:00 UTC on the 1st of next month (SA-185)');
     assert.equal(spendPosts().at(-1).spend, null, 'still the plan line');
     assert.deepEqual([state.memento.usageBilling.billing, state.memento.usageBilling.kind, state.memento.usageBilling.reported.used], ['plan', 'Claude Max', 12.5]);
     await waitFor(() => !alive(spawned[3]), 'the fourth check process to exit');

@@ -54,6 +54,21 @@ export function dayKey(time: number): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
+/**
+ * Calendar month of a time in UTC, as "2026-10". Anthropic's monthly spend limits start again at 00:00 UTC on the 1st
+ * (docs/dev/claude-stream-json.md section 11), so a month's spend is split there, not at local midnight.
+ */
+export function utcMonthKey(time: number): string {
+  const d = new Date(time);
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+}
+
+/** 00:00 UTC on the 1st of the month `monthsAhead` from the one `time` is in (in UTC), ms since epoch. */
+export function utcMonthStart(time: number, monthsAhead = 0): number {
+  const d = new Date(time);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + monthsAhead, 1);
+}
+
 function priceFor(model: string): Price | undefined {
   return PRICES[modelKey(model)];
 }
@@ -103,6 +118,12 @@ export interface UsageSummary {
   effort?: string;
   /** Cost by local day ("2026-10-05") and model price key, for the overview; requests with no time are left out. */
   daily: Record<string, Record<string, number>>;
+  /**
+   * Cost by UTC calendar month ("2026-10", utcMonthKey), for the monthly spend line: a local day cannot be split at the
+   * month boundary Anthropic bills by, which falls in the middle of one everywhere but UTC. Requests with no time are
+   * left out, as from `daily`.
+   */
+  monthly: Record<string, number>;
 }
 
 interface Request {
@@ -235,6 +256,7 @@ export class UsageCollector {
     const costs = { ...zero(), webSearch: 0 };
     let subagentCost = 0;
     const daily: Record<string, Record<string, number>> = {};
+    const monthly: Record<string, number> = {};
     const unpriced = new Set<string>();
     let last: Request | undefined;
     let ttlMs: number | undefined;
@@ -278,6 +300,8 @@ export class UsageCollector {
         const day = (daily[dayKey(req.time)] ??= {});
         const key = modelKey(req.model);
         day[key] = (day[key] ?? 0) + cost;
+        const month = utcMonthKey(req.time);
+        monthly[month] = (monthly[month] ?? 0) + cost;
       }
       if (req.subagent) {
         subagentCost += cost;
@@ -290,7 +314,7 @@ export class UsageCollector {
     }
 
     const cost = costs.input + costs.cacheWrite5m + costs.cacheWrite1h + costs.cacheRead + costs.output + costs.webSearch;
-    const summary: UsageSummary = { tokens, costs, cost, subagentCost, requests: this.requests.size, unpriced: [...unpriced], effort: this.effort, daily };
+    const summary: UsageSummary = { tokens, costs, cost, subagentCost, requests: this.requests.size, unpriced: [...unpriced], effort: this.effort, daily, monthly };
     if (last) {
       const u = last.usage;
       const used = num(u.input_tokens) + num(u.cache_read_input_tokens) + num(u.cache_creation_input_tokens);
