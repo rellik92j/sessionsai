@@ -94,7 +94,7 @@ In Plan mode the plan itself comes as a card. As in Claude Code's terminal, you 
 - **Approve and accept edits**: file edits in the session folder run without asking; anything else asks you.
 - **Approve and ask me**: everything that needs approval asks you first.
 
-The highlighted button is the mode the chat was in before you picked Plan, or Ask me. The mode picker switches to the mode you approved into, and the card says which one it was. The switch happens in the running chat, without restarting it, and lasts as long as the chat runs: after **End chat**, the next chat starts in Plan again. If Claude Code doesn't take the mode, the picker shows the one it runs in and the chat says so.
+The highlighted button is the mode the chat was in before you picked Plan, or Ask me when the chat started in Plan because your settings say so. The mode picker switches to the mode you approved into, and the card says which one it was. The switch happens in the running chat, without restarting it, and lasts as long as the chat runs: after **End chat**, the next chat starts in Plan again. If Claude Code doesn't take the mode, the picker shows the one it runs in and the chat says so.
 
 **Keep planning** sends Claude back to planning, and **Keep planning with note…** tells it what to change in the plan.
 
