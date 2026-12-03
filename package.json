@@ -205,6 +205,11 @@
         "category": "SessionsAI"
       },
       {
+        "command": "claudeSessions.pastePlainText",
+        "title": "Paste as Plain Text",
+        "category": "SessionsAI"
+      },
+      {
         "command": "claudeSessions.keepWarm",
         "title": "Keep Prompt Cache Warm…",
         "category": "SessionsAI"
@@ -376,6 +381,10 @@
           "when": "activeWebviewPanelId == 'claudeSessions.transcript'"
         },
         {
+          "command": "claudeSessions.pastePlainText",
+          "when": "false"
+        },
+        {
           "command": "claudeSessions.keepWarm",
           "when": "false"
         },
@@ -468,6 +477,11 @@
           "command": "claudeSessions.revealFolder",
           "when": "webviewId == 'claudeSessions.list' && webviewSection == 'project'",
           "group": "1_main@1"
+        },
+        {
+          "command": "claudeSessions.pastePlainText",
+          "when": "webviewId == 'claudeSessions.transcript' && webviewSection == 'composer'",
+          "group": "5_cutcopypaste@4"
         }
       ],
       "explorer/context": [

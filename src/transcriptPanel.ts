@@ -1375,6 +1375,23 @@ export class TranscriptPanels {
   }
 
   /**
+   * Paste as Plain Text, from the message box's right-click menu (SA-226): the clipboard's text goes to the box of the
+   * tab that was right-clicked, which is the active one, and never an image, whatever else the clipboard holds. VS
+   * Code's menu passes only the page's context, which names no tab, so the active panel is the one. Nothing to paste,
+   * or no transcript tab active, does nothing.
+   */
+  async pastePlainText(): Promise<void> {
+    const tab = this.tabs().find((t) => t.panel.active && !t.disposed);
+    if (!tab) {
+      return;
+    }
+    const text = await vscode.env.clipboard.readText();
+    if (text) {
+      panelPost(tab, { type: 'pastePlainText', text });
+    }
+  }
+
+  /**
    * Applies a transcriptZoom setting changed by hand (settings.json, the Settings editor, another window). An edit made
    * while a wheel step's write is still waiting wins: the waiting write is dropped, so it can't put the old level back.
    */
@@ -3805,13 +3822,15 @@ function renderComposer(session: SessionInfo, o: HtmlOptions): string {
     : '';
   const notice = o.liveNotice ?? '';
   const prompt = o.draft ? 'Message to start a new Claude Code session' : 'Message to continue this session';
+  // The box's `data-vscode-context` puts Paste as Plain Text in its right-click menu, beside VS Code's own Cut, Copy and
+  // Paste (package.json, webview/context), and nowhere else on the page.
   return `<footer class="composer" id="composer" data-composer="${escapeHtml(JSON.stringify(data))}">
   <div class="live-elsewhere" id="live-elsewhere" role="status"${notice ? '' : ' hidden'}>${notice}</div>
   ${chatBar}
   <div class="composer-images" id="composer-images" aria-label="Images to send with the message" hidden></div>
   <div class="composer-note" id="composer-note" role="status" hidden></div>
   <div class="composer-box">
-    <textarea id="composer-input" rows="1" placeholder="${prompt}" aria-label="${prompt}" aria-describedby="composer-status"></textarea>
+    <textarea id="composer-input" rows="1" placeholder="${prompt}" aria-label="${prompt}" aria-describedby="composer-status" data-vscode-context="${escapeHtml(JSON.stringify({ webviewSection: 'composer' }))}"></textarea>
     <div class="composer-actions">
       <button class="btn primary" id="composer-send" title="Send (Enter). Shift+Enter adds a line."><i class="codicon codicon-send"></i><span>Send</span></button>
       <button class="icon-btn" id="composer-more" title="Where to send" aria-haspopup="menu" aria-expanded="false" aria-controls="composer-menu"${o.draft ? ' hidden' : ''}><i class="codicon codicon-chevron-up"></i></button>

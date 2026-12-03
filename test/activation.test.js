@@ -6655,6 +6655,70 @@ test('transcript zoom: Ctrl+wheel steps and the commands reach every open tab, a
   }
 });
 
+test("Paste as Plain Text: on the message box's right-click menu only, hidden from the palette, and the clipboard's text goes to the active tab (SA-226)", async () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'package.json'), 'utf8'));
+  const cmd = 'claudeSessions.pastePlainText';
+  assert.equal(pkg.contributes.commands.find((c) => c.command === cmd)?.title, 'Paste as Plain Text');
+  assert.equal(pkg.contributes.menus.commandPalette.find((m) => m.command === cmd)?.when, 'false', 'hidden from the command palette');
+  const entries = pkg.contributes.menus['webview/context'].filter((m) => m.command === cmd);
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].when, "webviewId == 'claudeSessions.transcript' && webviewSection == 'composer'", 'the transcript\'s message box only');
+  assert.match(entries[0].group, /^5_cutcopypaste@/, "beside VS Code's own Cut, Copy and Paste");
+
+  const projectsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-paste-'));
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-paste-repo-'));
+  const ts = new Date().toISOString();
+  for (const id of ['paste-aaaa', 'paste-bbbb']) {
+    writeSession(path.join(projectsDir, 'C--repo'), id, [
+      { type: 'user', message: { content: `Question in ${id}` }, cwd: repo, timestamp: ts },
+      { type: 'assistant', message: { id: `m-${id}`, model: 'claude-opus-5-5', content: [{ type: 'text', text: 'An answer.' }] }, timestamp: ts },
+    ]);
+  }
+  const none = path.join(projectsDir, 'none');
+  const state = { projectsDir, config: { copilotDir: none, vscodeUserDir: none }, providers: {}, commands: {}, panels: [], panelPosts: [], errors: [], terminals: [], infos: [] };
+  try {
+    const { vscode } = await activateWithSidebar(state);
+    await state.commands['claudeSessions.openTranscriptInNewTab']({ sessionKey: 'claude:paste-aaaa' });
+    await state.commands['claudeSessions.openTranscriptInNewTab']({ sessionKey: 'claude:paste-bbbb' });
+    assert.equal(state.panels.length, 2, 'two tabs');
+    // The box, and only the box, names the section the menu entry asks for.
+    for (const p of state.panels) {
+      assert.match(p.webview.html, /<textarea id="composer-input"[^>]* data-vscode-context="\{&quot;webviewSection&quot;:&quot;composer&quot;\}"/);
+      assert.equal(p.webview.html.match(/data-vscode-context=/g).length, 1, 'no other part of the page is the composer section');
+    }
+    const posts = state.panels.map((p) => {
+      const mine = [];
+      p.webview.postMessage = async (m) => mine.push(m);
+      return mine;
+    });
+    const pastes = (i) => posts[i].filter((m) => m.type === 'pastePlainText');
+    // Excel's cells as text: tabs and line breaks kept as they are.
+    const cells = 'a\tb\r\n1\t2';
+    let reads = 0;
+    vscode.env.clipboard.readText = async () => (reads++, cells);
+
+    // No transcript tab active (the menu can't show then): nothing is read or sent.
+    await state.commands[cmd]({ webview: 'claudeSessions.transcript', webviewSection: 'composer' });
+    assert.equal(reads, 0);
+    assert.deepEqual([pastes(0), pastes(1)], [[], []]);
+
+    // The second tab was right-clicked, so it is the active one: it alone gets the text.
+    state.panels[1].active = true;
+    await state.commands[cmd]({ webview: 'claudeSessions.transcript', webviewSection: 'composer' });
+    assert.deepEqual(pastes(1), [{ type: 'pastePlainText', text: cells }]);
+    assert.deepEqual(pastes(0), [], 'the tab not right-clicked gets nothing');
+
+    // An empty clipboard (an image alone, say) sends nothing.
+    vscode.env.clipboard.readText = async () => '';
+    await state.commands[cmd]({ webview: 'claudeSessions.transcript', webviewSection: 'composer' });
+    assert.equal(pastes(1).length, 1);
+    assert.deepEqual(state.errors, []);
+  } finally {
+    fs.rmSync(projectsDir, { recursive: true, force: true });
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
 test('pin button: it writes pinTranscriptHeader, which every transcript tab follows, and which pins the header of a page drawn later', async () => {
   const projectsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-pin-'));
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-pin-repo-'));

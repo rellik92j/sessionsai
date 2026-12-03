@@ -964,6 +964,10 @@
 
     input.addEventListener('paste', (e) => {
       const files = e.clipboardData ? Array.from(e.clipboardData.files) : [];
+      // Excel, Word, PowerPoint and OneNote put a picture of the selection beside its text (SA-226): the text wins, and
+      // the paste goes ahead as text. Only an image with no text (a screenshot, Copy image) is taken as an image.
+      const text = e.clipboardData ? e.clipboardData.getData('text/plain') : '';
+      if (text.trim()) return;
       if (files.some((f) => f.type.startsWith('image/'))) {
         e.preventDefault();
         addImages(files);
@@ -991,6 +995,21 @@
       renderImages();
       input.focus();
     });
+
+    /**
+     * Puts `text` in the box at the cursor, replacing a selection, as typing it would: insertText keeps it on the box's
+     * undo stack (Ctrl+Z takes it out) and fires the `input` event, which saves the draft and sizes the box. Where
+     * insertText does nothing, the text goes in directly and the event is fired by hand.
+     */
+    function pastePlain(raw) {
+      const text = raw.replace(/\r\n?/g, '\n');
+      if (!text) return;
+      input.focus();
+      if (document.execCommand('insertText', false, text)) return;
+      const end = input.selectionEnd ?? input.value.length;
+      input.setRangeText(text, input.selectionStart ?? end, end, 'end');
+      input.dispatchEvent(new Event('input'));
+    }
 
     function saveDraft() {
       if (input.value) drafts[key] = input.value;
@@ -1497,6 +1516,10 @@
         grow();
         // Edit on a queued message: the box is where it is edited now.
         if (e.data.focus) input.focus();
+      } else if (e.data?.type === 'pastePlainText' && typeof e.data.text === 'string') {
+        // Paste as Plain Text from the box's right-click menu (SA-226): the clipboard's text at the cursor, replacing a
+        // selection, tabs and line breaks as they are, never an image.
+        pastePlain(e.data.text);
       } else if (e.data?.type === 'promoted') {
         // Chatting keeps this tab, so it is no longer the shared preview tab.
         document.querySelector('[data-cmd="keepOpen"]')?.remove();
