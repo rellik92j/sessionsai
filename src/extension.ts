@@ -1108,6 +1108,8 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('claudeSessions.zoomInTranscript', () => transcripts.zoomBy(1)),
     vscode.commands.registerCommand('claudeSessions.zoomOutTranscript', () => transcripts.zoomBy(-1)),
     vscode.commands.registerCommand('claudeSessions.resetTranscriptZoom', () => transcripts.zoomBy(0)),
+    // The message box's right-click menu (package.json, webviewSection 'composer'); hidden from the palette.
+    vscode.commands.registerCommand('claudeSessions.pastePlainText', () => transcripts.pastePlainText()),
     vscode.commands.registerCommand('claudeSessions.search', () => searchSessions(model)),
     vscode.commands.registerCommand('claudeSessions.groupByProject', () => setConfig('groupBy', 'project')),
     vscode.commands.registerCommand('claudeSessions.groupByDate', () => setConfig('groupBy', 'date')),

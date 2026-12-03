@@ -1016,6 +1016,27 @@ const COPILOT_SCENARIOS = [
     },
   },
   {
+    // SA-226: a Copilot tab takes no images, but Excel's cells (text beside a picture) paste as text, with Ctrl+V and
+    // with Paste as Plain Text, and no note says the picture was refused.
+    name: 'copilot-paste-text-beside-image',
+    source: COPILOT,
+    prompt: 'E2E Copilot paste cells copied from Excel',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await excelClipboard(ctx);
+      const pasted = await ctrlV(ctx);
+      assert(pasted.files.includes('image/png'), `the paste carried ${JSON.stringify(pasted)}: it should have a picture`);
+      await waitFor('the cells in the box as text', async () => (await composerText(ctx)) === CELLS_IN_BOX, 5_000);
+      assert(!(await composerNote(ctx)), `a note showed: "${await composerNote(ctx)}"`);
+      // The right-click can move the cursor; the second paste goes at the end.
+      await pastePlainTextFromMenu(ctx, () => frame.$eval('#composer-input', (el) => el.setSelectionRange(el.value.length, el.value.length)));
+      await waitFor('the cells pasted a second time', async () => (await composerText(ctx)) === CELLS_IN_BOX + CELLS_IN_BOX, 5_000);
+      assert(!(await composerNote(ctx)), `a note showed: "${await composerNote(ctx)}"`);
+      assert(events(ctx.s, ctx.id).length === 0, 'Copilot was started');
+    },
+  },
+  {
     name: 'copilot-second-message',
     source: COPILOT,
     prompt: 'E2E Copilot second message continues the session',
@@ -1312,6 +1333,77 @@ const promptThumbnails = async (ctx) =>
 const overlayImage = async (ctx) => (await transcript(ctx)).evaluate(() => document.querySelector('.image-overlay img')?.getAttribute('src') ?? null);
 const composerNote = async (ctx) =>(await transcript(ctx)).$eval('#composer-note', (el) => (el.hidden ? '' : el.textContent || ''));
 
+// ---------- text beside a picture on the clipboard, and Paste as Plain Text (SA-226) ----------
+
+/** Cells copied from Excel: tab-separated columns, a line per row (Windows line breaks), as Excel puts them as text. */
+const CELLS = 'a\tb\r\n1\t2';
+/** The same cells in the box: a textarea keeps the tabs, and its line breaks are `\n`. */
+const CELLS_IN_BOX = 'a\tb\n1\t2';
+
+/**
+ * Puts `text`, `html` and a PNG (base64) on the real clipboard at once, any of them left out when not given, as Excel,
+ * Word or OneNote do with a selection: its text, its HTML and a picture of it. Written in VS Code's main process.
+ */
+const setClipboard = (ctx, { text, html, png }) =>
+  ctx.app.evaluate(
+    ({ clipboard, nativeImage }, c) => {
+      clipboard.clear();
+      const data = {};
+      if (c.text) data.text = c.text;
+      if (c.html) data.html = c.html;
+      if (c.png) data.image = nativeImage.createFromDataURL(`data:image/png;base64,${c.png}`);
+      clipboard.write(data);
+    },
+    { text, html, png },
+  );
+
+/** Excel's three formats for the cells a\tb / 1\t2. */
+const excelClipboard = (ctx) => setClipboard(ctx, { text: CELLS, html: '<table><tr><td>a</td><td>b</td></tr><tr><td>1</td><td>2</td></tr></table>', png: PNG });
+
+/**
+ * Pastes with Ctrl+V in the message box, as a person would, and returns what the paste carried: its formats and the
+ * types of its files. Read by a listener of the scenario's own, so a check can show the clipboard did hold a picture.
+ */
+async function ctrlV(ctx) {
+  const frame = await transcript(ctx);
+  await frame.evaluate(() => {
+    window.e2ePasted = null;
+    document.getElementById('composer-input').addEventListener(
+      'paste',
+      (e) => (window.e2ePasted = { types: [...e.clipboardData.types], files: [...e.clipboardData.files].map((f) => f.type) }),
+      { once: true, capture: true },
+    );
+  });
+  await frame.press('#composer-input', 'Control+V');
+  return waitFor('the paste to reach the box', () => frame.evaluate(() => window.e2ePasted), 5_000);
+}
+
+/**
+ * Right-clicks `selector` in `frame` and returns the rows of the menu that opens (see menuRows); the menu stays open.
+ * Every right-click in a webview opens one, with VS Code's own Cut, Copy and Paste at least.
+ */
+async function rightClickRows(ctx, frame, selector) {
+  await frame.click(selector, { button: 'right' });
+  await ctx.page.locator('.monaco-menu .action-item').first().waitFor({ state: 'visible', timeout: 10_000 });
+  return menuRows(ctx.page);
+}
+
+/** Closes the right-click menu showing. */
+async function closeMenu(ctx) {
+  await ctx.page.keyboard.press('Escape');
+  await ctx.page.locator('.monaco-menu').first().waitFor({ state: 'hidden', timeout: 10_000 }).catch(() => undefined);
+}
+
+/** Right-clicks the message box and picks Paste as Plain Text; `before` runs while the menu shows. */
+async function pastePlainTextFromMenu(ctx, before) {
+  const rows = await rightClickRows(ctx, await transcript(ctx), '#composer-input');
+  const at = rows.indexOf('Paste as Plain Text');
+  assert(at > 0 && rows[at - 1] === 'Paste', `the message box's menu is ${JSON.stringify(rows)}: Paste as Plain Text should follow Paste`);
+  await before?.();
+  const item = ctx.page.locator('.monaco-menu .action-item').filter({ has: ctx.page.locator('.action-label', { hasText: /^\s*Paste as Plain Text\s*$/ }) }).first();
+  await clickMenuItem(item, { what: 'Paste as Plain Text in the message box menu' });
+}
+
 // ---------- the scenarios ----------
 // ---------- Edit and Remove on a queued message (SA-117) ----------
 
@@ -1523,6 +1615,75 @@ const SCENARIOS = [
       await waitFor('the second image full size', async () => (await overlayImage(ctx)) === `data:image/png;base64,${PNG}`, 5_000);
       await page.click('.image-overlay');
       await waitFor('a click to close the full-size image', async () => (await overlayImage(ctx)) === null, 5_000);
+    },
+  },
+  {
+    // SA-226: Excel's cells pasted with Ctrl+V go in as text, though the clipboard holds a picture of them too; a
+    // picture alone (a screenshot) is still taken as an image.
+    name: 'paste-text-beside-image',
+    prompt: 'E2E paste cells copied from Excel',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await excelClipboard(ctx);
+      const pasted = await ctrlV(ctx);
+      assert(pasted.types.includes('text/plain') && pasted.files.includes('image/png'), `the paste carried ${JSON.stringify(pasted)}: it should have text and a picture`);
+      await waitFor('the cells in the box as text', async () => (await composerText(ctx)) === CELLS_IN_BOX, 5_000);
+      assert((await thumbnails(ctx)).length === 0, 'the picture of the cells was attached as well');
+      assert(!(await composerNote(ctx)), `a note showed: "${await composerNote(ctx)}"`);
+      // A picture with no text: attached, and the box keeps its text.
+      await setClipboard(ctx, { png: PNG });
+      const image = await ctrlV(ctx);
+      assert(!image.types.includes('text/plain'), `the image-only clipboard carried ${JSON.stringify(image)}`);
+      await waitFor('the picture as a thumbnail', async () => (await thumbnails(ctx)).length === 1, 5_000);
+      assert((await composerText(ctx)) === CELLS_IN_BOX, `the box holds ${JSON.stringify(await composerText(ctx))}`);
+    },
+  },
+  {
+    // SA-226: the message box's right-click menu has Paste as Plain Text after VS Code's Paste. It puts the clipboard's
+    // text at the cursor, replacing a selection, and never the picture beside it. The transcript, the sidebar's cards
+    // and the Command Palette do not offer it.
+    name: 'paste-plain-text-menu',
+    prompt: 'E2E Paste as Plain Text from the message box menu',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await excelClipboard(ctx);
+      const box = () => frame.$eval('#composer-input', (el) => ({ height: el.offsetHeight, send: !document.getElementById('composer-send').disabled }));
+      const empty = await box();
+      assert(!empty.send, 'Send is on with an empty box');
+      // Into the empty box: the text, as typing it would (Send comes on, the box grows to its two lines).
+      await pastePlainTextFromMenu(ctx);
+      await waitFor('the cells in the box as text', async () => (await composerText(ctx)) === CELLS_IN_BOX, 5_000);
+      const filled = await box();
+      assert(filled.send && filled.height > empty.height, `after the paste the box is ${JSON.stringify(filled)}, before ${JSON.stringify(empty)}`);
+      assert((await thumbnails(ctx)).length === 0, 'the picture was attached');
+      // Over a selection: it replaces it, and the cursor ends after the text.
+      await frame.fill('#composer-input', 'Before CUT after');
+      await pastePlainTextFromMenu(ctx, () =>
+        frame.$eval('#composer-input', (el) => el.setSelectionRange(el.value.indexOf('CUT'), el.value.indexOf('CUT') + 3)),
+      );
+      const want = `Before ${CELLS_IN_BOX} after`;
+      await waitFor('the selection replaced', async () => (await composerText(ctx)) === want, 5_000);
+      const caret = await frame.$eval('#composer-input', (el) => [el.selectionStart, el.selectionEnd]);
+      assert(caret[0] === `Before ${CELLS_IN_BOX}`.length && caret[1] === caret[0], `the cursor is at ${JSON.stringify(caret)}`);
+      assert((await thumbnails(ctx)).length === 0, 'the picture was attached');
+      // Not on the transcript itself.
+      const body = await rightClickRows(ctx, frame, '.msg.user');
+      await closeMenu(ctx);
+      assert(!body.includes('Paste as Plain Text'), `the transcript's menu is ${JSON.stringify(body)}`);
+      // Not on a sidebar card.
+      const card = await rightClickRows(ctx, await sidebar(ctx), `.card[data-id$=":${ctx.id}"]`);
+      await closeMenu(ctx);
+      assert(card.includes('Resume Session') && !card.includes('Paste as Plain Text'), `the card's menu is ${JSON.stringify(card)}`);
+      // Not in the Command Palette, which does list SessionsAI's other commands for the same words.
+      await openCommandPalette(ctx.page);
+      await ctx.page.keyboard.type('SessionsAI: P');
+      const permission = ctx.page.locator('.quick-input-list .monaco-list-row', { hasText: 'Permission Mode for New Chats' }).first();
+      await permission.waitFor({ state: 'visible', timeout: 10_000 });
+      const rows = await quickPickRows(ctx.page);
+      await ctx.page.keyboard.press('Escape');
+      assert(!rows.some((r) => /Paste as Plain Text/.test(r.text)), `the palette lists ${JSON.stringify(rows.map((r) => r.text))}`);
     },
   },
   {

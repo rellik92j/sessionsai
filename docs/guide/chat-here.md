@@ -144,6 +144,12 @@ Images go with **Chat here** only: pick it in the ⌃ menu next to **Send** to s
 
 If a message is taken back unsent (with **Stop**, say), its images return to the box with its text. Unsent text survives a reload of the window, but unsent images do not, so paste them again after a reload.
 
+### Pasting text that comes with a picture
+
+Some apps copy a picture of what you selected along with its text: cells copied in Excel, for example, or a passage in Word, PowerPoint or OneNote. When the clipboard holds text, the message box pastes the text and leaves the picture out. Cells from Excel arrive as plain text, a line per row with a tab between columns. Only a clipboard that holds an image and no text, such as a screenshot or an image copied in a browser, is added as an image.
+
+To be sure only text goes in, right-click in the message box and choose **Paste as Plain Text**, next to **Cut**, **Copy** and **Paste**. It puts the clipboard's text where your cursor is, replacing any selected text, and never adds an image. This works in a GitHub Copilot CLI tab too.
+
 ## Quote in reply
 
 Select text anywhere in the conversation, or in a reply that is still streaming in, and a **Quote in reply** button shows under it. It puts the passage in the message box as a quote (each line starting with `> `) where your cursor was, with an empty line after it for your answer. Nothing is sent until you press Enter.
