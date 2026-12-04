@@ -612,6 +612,15 @@ figures wherever they appear. Its sessions are synthetic and seeded in two proje
 and one on a model with no price. The module computes every expected figure from the token counts and `src/prices.json`,
 and the overview scenarios narrow the page to the two projects, so the sessions of other areas do not change a total.
 
+`openOverview` clicks the dashboard button, waits until the SessionsAI Overview tab is the active tab, and returns the
+overview page only once exactly one overview page is shown: its outer iframe, the one VS Code lays over the editor, is
+visible. A page found by its markup alone can be one the workbench is not showing, and a click in it is lost
+(SA-264). The Projects menu is opened with `openProjectMenu`, which checks that the menu opened. If any of these
+waits gives up, the error lists the editor groups, the tabs, and each overview page (shown or not, when it loaded,
+whether its menu is open, whether it has focus). In a full run the overview opens in a second editor group on the right:
+Resume, Continue and Send open their terminal in a group of its own, VS Code locks that group (`workbench.editor.autoLockGroups`),
+and the reset's Close All Editor Groups leaves the one group it keeps still locked, so the next editor goes beside it.
+
 | Name | What it checks |
 |---|---|
 | `overview-opens` | The dashboard button at the top of the sidebar opens the tab on the current workspace, with the six ranges; Open Overview from the command palette shows that tab instead of opening a second; the Projects menu offers the workspace and all projects. |

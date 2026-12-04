@@ -12,7 +12,7 @@
 
 import { mkdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { ROOT, assert, frameWith, openCommandPalette, projectDirName, sidebar, transcript, waitFor } from '../harness.mjs';
+import { ROOT, assert, openCommandPalette, projectDirName, sidebar, transcript, waitFor } from '../harness.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const MIN = 60_000;
@@ -301,23 +301,87 @@ async function closeTabs(page, text) {
   await waitFor(`the ${text} tabs to close`, async () => (await tabsWith(page, text).count()) === 0, 5_000);
 }
 
-const overviewFrame = (ctx) => frameWith(ctx.page, '#project-btn', 'the overview');
+/**
+ * Whether the workbench shows the webview `frame` belongs to. VS Code nests each webview's page in two iframes and lays
+ * the outer one over its editor; a webview whose tab is not showing keeps its iframes (`retainContextWhenHidden`) but
+ * VS Code hides that outer iframe. Its page still looks visible from inside, so only the outer iframe tells.
+ */
+async function frameShown(frame) {
+  let f = frame;
+  while (f.parentFrame()?.parentFrame()) f = f.parentFrame();
+  const el = await f.frameElement().catch(() => null);
+  return !!el && (await el.isVisible().catch(() => false));
+}
 
-/** Opens the overview from the dashboard button at the top of the sidebar. */
+/** Every overview page in the window, with whether it is shown and when its document was loaded. */
+async function overviewPages(page) {
+  const out = [];
+  for (const f of page.frames()) {
+    if (f.isDetached() || !(await f.$('#project-btn').catch(() => null))) continue;
+    const doc = await f.evaluate(() => ({ loadedAt: new Date(performance.timeOrigin).toISOString().slice(11, 23), menuOpen: !document.getElementById('project-menu').hidden, focus: document.hasFocus() })).catch((err) => ({ error: err.message }));
+    out.push({ frame: f, shown: await frameShown(f), ...doc });
+  }
+  return out;
+}
+
+/**
+ * What a failure in the overview needs to say: the editor groups (locked, empty, active), the tabs, and each overview
+ * page found, with `used` on the one the scenario was clicking in.
+ */
+async function overviewState(page, frame) {
+  const workbench = await page
+    .evaluate(() => ({
+      groups: [...document.querySelectorAll('.part.editor .editor-group-container')].map(
+        (g) => ['locked', 'empty', 'active'].filter((c) => g.classList.contains(c)).join(' ') || 'open',
+      ),
+      tabs: [...document.querySelectorAll('.part.editor .tabs-container .tab')].map((t) => `${(t.textContent || '').trim().slice(0, 40)}${t.classList.contains('active') ? ' (active)' : ''}`),
+    }))
+    .catch(() => ({}));
+  const pages = (await overviewPages(page)).map(({ frame: f, ...p }) => ({ ...p, used: f === frame }));
+  return JSON.stringify({ ...workbench, overviewPages: pages });
+}
+
+/**
+ * The overview page the workbench shows. A page found by its markup alone can be one whose tab is not in front, and the
+ * scenario's clicks would then go to a page nobody sees; so only a shown page counts (SA-264).
+ */
+async function overviewFrame(ctx) {
+  try {
+    return await waitFor('the overview page to show', async () => {
+      const shown = (await overviewPages(ctx.page)).filter((p) => p.shown);
+      return shown.length === 1 ? shown[0].frame : undefined;
+    }, 20_000, 250);
+  } catch (err) {
+    throw new Error(`${err.message}; the window: ${await overviewState(ctx.page)}`);
+  }
+}
+
+/** Opens the overview from the dashboard button at the top of the sidebar, and returns its page once its tab is in front. */
 async function openOverview(ctx) {
   await sidebar(ctx);
   const button = ctx.page.locator('a.action-label[aria-label="Open Overview"]').first();
   await button.waitFor({ state: 'visible', timeout: 10_000 });
   await button.click();
+  await waitFor('the overview tab to be in front', async () => (await ctx.page.locator('.tabs-container .tab.active', { hasText: OVERVIEW_TAB }).count()) === 1, 10_000).catch(async (err) => {
+    throw new Error(`${err.message}; the window: ${await overviewState(ctx.page)}`);
+  });
   return overviewFrame(ctx);
 }
 
-/** Shows only these projects: All projects first, then each one ticked in the Projects menu. */
-async function showProjects(frame, names) {
+/** Opens the Projects menu, and says what the window showed if it does not open. */
+async function openProjectMenu(ctx, frame) {
   await frame.click('#project-btn');
+  await waitFor('the Projects menu to open', () => frame.$eval('#project-menu', (el) => !el.hidden), 5_000).catch(async (err) => {
+    throw new Error(`${err.message}; the window: ${await overviewState(ctx.page, frame)}`);
+  });
+}
+
+/** Shows only these projects: All projects first, then each one ticked in the Projects menu. */
+async function showProjects(ctx, frame, names) {
+  await openProjectMenu(ctx, frame);
   await frame.click('#project-menu [data-scope="all"]');
   await waitFor('All projects', async () => clean(await frame.textContent('#project-label')) === 'All projects');
-  await frame.click('#project-btn');
+  await openProjectMenu(ctx, frame);
   for (const name of names) {
     await frame.locator('#project-items label.menu-item', { hasText: name }).locator('input').check();
     await waitFor(`${name} to be ticked`, async () => (await frame.locator('#project-items label.menu-item', { hasText: name }).locator('input').isChecked()) === true);
@@ -434,7 +498,7 @@ const scenarios = [
         const ranges = await texts(frame, '[data-range]');
         assert(ranges.join('|') === 'Current week|Current month|7 days|30 days|90 days|All time', `the ranges are ${ranges}`);
         assert((await frame.getAttribute('[data-range="30"]', 'aria-checked')) === 'true', 'the overview does not start on 30 days');
-        await frame.click('#project-btn');
+        await openProjectMenu(ctx, frame);
         const scopes = await texts(frame, '#project-scopes .menu-item');
         assert(scopes.length === 2 && scopes[0].startsWith('Current workspace') && scopes[1] === 'All projects', `the scopes are ${scopes}`);
         await frame.press('#project-q', 'Escape');
@@ -452,10 +516,10 @@ const scenarios = [
       try {
         const frame = await openOverview(ctx);
         // All projects, then the ones ticked.
-        await frame.click('#project-btn');
+        await openProjectMenu(ctx, frame);
         await frame.click('#project-menu [data-scope="all"]');
         await waitFor('All projects', async () => clean(await frame.textContent('#project-label')) === 'All projects');
-        await frame.click('#project-btn');
+        await openProjectMenu(ctx, frame);
         const offered = await texts(frame, '#project-items .menu-name');
         assert(offered.includes(NORTH) && offered.includes(SOUTH), `the menu offers ${offered}, not both projects`);
         // "Find a project" narrows the list.
@@ -465,7 +529,7 @@ const scenarios = [
         await waitFor('the no-match message', async () => /No matching projects/.test(await frame.textContent('#project-items')));
         await frame.fill('#project-q', '');
         await frame.press('#project-q', 'Escape');
-        await showProjects(frame, [NORTH, SOUTH]);
+        await showProjects(ctx, frame, [NORTH, SOUTH]);
         assert((await texts(frame, '#selected .pill')).join('|') === `${NORTH}|${SOUTH}`, 'the picked projects are not shown as pills');
         await waitForTotals(frame, expectOverview(30, [NORTH, SOUTH]), 'both projects');
         const names = await texts(frame, 'section:has(h2) tbody .name .link');
@@ -475,7 +539,7 @@ const scenarios = [
         await waitFor('one project left', async () => clean(await frame.textContent('#project-label')) === NORTH);
         await waitForTotals(frame, expectOverview(30, [NORTH]), 'north alone');
         // Clicking a project's name in the table shows just that one; clicking it again goes back to all of them.
-        await frame.click('#project-btn');
+        await openProjectMenu(ctx, frame);
         await frame.locator('#project-items label.menu-item', { hasText: SOUTH }).locator('input').check();
         await frame.press('#project-q', 'Escape');
         await waitForTotals(frame, expectOverview(30, [NORTH, SOUTH]), 'both again');
@@ -495,7 +559,7 @@ const scenarios = [
     async run(ctx) {
       try {
         const frame = await openOverview(ctx);
-        await showProjects(frame, [NORTH, SOUTH]);
+        await showProjects(ctx, frame, [NORTH, SOUTH]);
         const e = expectOverview(30, [NORTH, SOUTH]);
         await waitForTotals(frame, e, 'the 30 days');
         // The five totals, with their notes.
@@ -543,7 +607,7 @@ const scenarios = [
     async run(ctx) {
       try {
         const frame = await openOverview(ctx);
-        await showProjects(frame, [NORTH, SOUTH]);
+        await showProjects(ctx, frame, [NORTH, SOUTH]);
         const e = expectOverview(30, [NORTH, SOUTH]);
         await waitForTotals(frame, e, 'the 30 days');
         assert(clean(await frame.textContent('.chart-card h2')) === 'Cost per day', 'the chart is not titled Cost per day');
@@ -600,7 +664,7 @@ const scenarios = [
     async run(ctx) {
       try {
         const frame = await openOverview(ctx);
-        await showProjects(frame, [NORTH, SOUTH]);
+        await showProjects(ctx, frame, [NORTH, SOUTH]);
         // Each range covers the sessions active in it, and has one bar for each day: the billing export is nine days old,
         // the legacy importer forty.
         for (const range of [7, 30, 90, 0, 'week', 'month']) {
@@ -640,7 +704,7 @@ const scenarios = [
     async run(ctx) {
       try {
         const frame = await openOverview(ctx);
-        await showProjects(frame, [NORTH, SOUTH]);
+        await showProjects(ctx, frame, [NORTH, SOUTH]);
         const e = expectOverview(30, [NORTH, SOUTH]);
         await waitForTotals(frame, e, 'the 30 days');
         const rows = () =>
