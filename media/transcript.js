@@ -470,7 +470,12 @@
       const cap = s.effortCap || '';
       const above = (v) => !!cap && !!v && EFFORT_LEVELS.indexOf(v) > EFFORT_LEVELS.indexOf(cap);
       const runsAt = cap ? `(runs at ${effortName(cap)})` : '';
-      const capped = cap ? `maxEffortLevel caps the effort at ${effortName(cap)} for this model (${s.effortCapSource || ''})` : '';
+      // An organization's cap for the model on its account (SA-255) is no setting, so it is named for what it is.
+      const capped = !cap
+        ? ''
+        : s.effortCapOrg
+          ? `Your organization caps the effort at ${effortName(cap)} for this model (${s.effortCapSource || ''})`
+          : `maxEffortLevel caps the effort at ${effortName(cap)} for this model (${s.effortCapSource || ''})`;
       for (const e of effortPick.entries) {
         if (!e.value) {
           // Default: no --effort, so the level Claude Code's settings give, named when they give one (SA-86).

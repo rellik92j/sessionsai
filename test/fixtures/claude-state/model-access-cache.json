@@ -1,0 +1,22 @@
+{
+  "numStartups": 12,
+  "firstStartVersion": "2.1.300",
+  "projects": {
+    "/example/repo": { "allowedTools": [], "lastSessionId": "00000000-0000-4000-8000-000000000000" }
+  },
+  "additionalModelOptionsCache": [],
+  "modelAccessCache": [
+    { "apiName": "claude-opus-5-5", "entitled": true, "maxEffortLevel": "medium" },
+    { "apiName": "claude-opus-5-5", "entitled": true, "maxEffortLevel": "low" },
+    { "apiName": "claude-sonnet-5-5", "entitled": true, "maxEffortLevel": "max" },
+    { "apiName": "claude-haiku-5-5", "entitled": true },
+    { "apiName": "Claude-Fable-5-2[1m]", "entitled": false, "maxEffortLevel": "high", "someFutureField": { "nested": 1 } },
+    { "apiName": "claude-mythos-5-1", "entitled": "yes", "maxEffortLevel": "low" },
+    { "apiName": 42, "entitled": true, "maxEffortLevel": "low" },
+    { "apiName": "claude-opus-4-8", "entitled": true, "maxEffortLevel": "Huge" },
+    null,
+    "claude-opus-4-7",
+    ["claude-opus-4-6"]
+  ],
+  "orgModelDefaultCache": null
+}

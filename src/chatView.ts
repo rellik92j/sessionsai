@@ -675,7 +675,8 @@ export const REPORTED_MODE_SOURCE = 'Claude Code reports this mode, not the one 
  * default: the mode when no mode was picked, and the model and effort a process with no flag for them runs on.
  * `defaults.modeReported`: the mode is one Claude Code reported, not the one its settings files give.
  * `defaults.effortManaged` (SA-236): the effort is one managed settings fix, which a level picked here does not override.
- * `defaults.effortCap` (SA-241): the `maxEffortLevel` Claude Code clamps any level above to, a picked one included.
+ * `defaults.effortCap` (SA-241): the `maxEffortLevel` Claude Code clamps any level above to, a picked one included, or
+ * the organization's cap for the model when that is lower (SA-255, source `organization`).
  * `modeSeq` (SA-257): the number of the page's last mode pick the tab has handled. Until a state carries its number,
  * the page's mode picker keeps showing that pick, so an older state cannot put the mode from before it back.
  */
@@ -731,11 +732,14 @@ export function chatStateMessage(
       : undefined,
     // SA-236: managed settings fix the effort for this model, so the picker shows theirs and offers no other level.
     effortManaged: !!defaults?.effort && !!defaults.effortManaged,
-    // SA-241: the highest level Claude Code runs this model at, and the file whose maxEffortLevel says so.
+    // SA-241: the highest level Claude Code runs this model at, and the file whose maxEffortLevel says so; or (SA-255)
+    // the organization, whose cap for the model on its account is the lower.
     effortCap: defaults?.effortCap?.value,
     effortCapSource: defaults?.effortCap
-      ? settingsSourceText(defaults.effortCap.source) + (defaults.effortCap.key ? `, for ${defaults.effortCap.key} under modelSettings` : '')
+      ? settingsSourceText(defaults.effortCap.source) +
+        (defaults.effortCap.key && defaults.effortCap.source !== 'organization' ? `, for ${defaults.effortCap.key} under modelSettings` : '')
       : undefined,
+    effortCapOrg: defaults?.effortCap?.source === 'organization',
     // Claude Code only: the model picker's value, and the full name of the model the process reported, for its tooltip.
     model: shownModel,
     modelLabel: shownModel ? shortModelName(shownModel) : undefined,

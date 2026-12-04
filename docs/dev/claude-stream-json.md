@@ -1593,10 +1593,27 @@ names the model replaces that layer's top-level `maxEffortLevel`; a layer whose 
 per-model `max` exempts the model from that layer's top-level cap); across layers the lowest wins. Valid values are
 `low`, `medium`, `high`, `xhigh`, `max`, written exactly; any other is dropped by the settings schema. On the first-party
 API and a gateway, that result is combined, taking the lower, with an organization's per-model cap, which Claude Code
-caches in `~/.claude.json` under `modelAccessCache` (`{ apiName, entitled, maxEffortLevel }`). The extension reads the
-settings files' caps (`effortCap` in `src/claudeSettings.ts`) but not the organization's: reading that file only for a
-cap would widen when the state file is read (it is read for the launch pin alone today), and which provider is in use
-decides whether it counts. Not checked against a running CLI.
+caches in `~/.claude.json` under `modelAccessCache` (`{ apiName, entitled, maxEffortLevel }`). Not checked against a
+running CLI.
+
+**The organization's cap (SA-255), from a read-only string search of 2.1.336's bundled code.** The function that works
+out a model's cap takes the settings layers' result above, then, only when the provider is `firstParty` or `gateway`,
+finds the first `modelAccessCache` entry whose `apiName` names the model (both lower-cased, `[1m]` dropped and resolved
+as an alias would be), and uses its `maxEffortLevel` if it is a level. The lower of the two wins, the organization's on a
+tie, and a result of `max` caps nothing. The entries it reads are those with a string `apiName` and a boolean
+`entitled`, whatever `entitled` says. The provider is `firstParty` unless one of `CLAUDE_CODE_USE_BEDROCK`,
+`_FOUNDRY`, `_ANTHROPIC_AWS`, `_ANTHROPIC_GOOGLE_CLOUD`, `_MANTLE` or `_VERTEX` is set to a true value (1, true, yes,
+on), and a settings file's `env` block counts, since Claude Code applies it over its environment; a signed-in enterprise
+gateway reports `gateway` even then, which the extension cannot see and treats as the provider the switch names. The
+reader of the cache also returns nothing in some sign-in state (a check this search did not pin down), which the state
+file does not record, so the extension cannot follow it.
+
+`effortCap` in `src/claudeSettings.ts` follows this. The rule from SA-235 that `claudeDefaults` reads the state file only
+when the user's top-level `effortLevel` counts still holds for `claudeDefaults`; it now only names the file
+(`orgCapFile`), on the first-party API. `effortCap` reads it, read-only, once a model is known, through `orgEffortCaps`,
+which keeps the last parse and reads again only when the file's size or time changes (the file can be large, and the
+chat bar asks on every state change). A missing or malformed file gives no cap. Not checked against a running CLI with
+an organization that sets a cap.
 
 **The user's own top-level `effortLevel` counts for older models only (SA-235).** From a read of 2.1.336's bundled code
 (no turn run, the user's settings not touched): Claude Code builds its effort table from every settings layer, but keeps

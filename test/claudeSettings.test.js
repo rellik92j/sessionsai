@@ -105,6 +105,7 @@ test('unreadable or malformed settings files are skipped, never thrown on', () =
     assert.deepEqual(claudeDefaults({ ...f, managed: [path.join(root, 'no-managed.json')] }, {}), {
       mode: { value: 'acceptEdits', source: 'user' },
       effort: { value: 'low', source: 'user' },
+      orgCapFile: path.join(root, 'config', '.claude.json'),
     });
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -202,11 +203,14 @@ test("on an install Claude Code pins, the pinned models keep their own effort ov
     assert.equal(d.launchPinned, undefined, JSON.stringify(config));
     assert.equal(effortForModel(d, 'claude-opus-4-7', {}).value, 'low');
   }
-  // The state file is read only when the user's top-level value is the one that counts.
+  // claudeDefaults reads the state file only when the user's top-level value is the one that counts (SA-235). Since
+  // SA-255 effortCap reads it too, for the organization's caps, on Anthropic's API, once a model is known; claudeDefaults
+  // only names it there (orgCapFile), so this rule still holds for claudeDefaults itself.
   const read = [];
   const spy = (file) => (read.push(file), files({ [FILES.project]: { effortLevel: 'high' }, [FILES.user]: { effortLevel: 'low' } })(file));
-  claudeDefaults(withConfig, {}, spy);
+  d = claudeDefaults(withConfig, {}, spy);
   assert.equal(read.includes(withConfig.globalConfig), false);
+  assert.equal(d.orgCapFile, withConfig.globalConfig);
   // A per-model entry for a pinned model still counts.
   d = claudeDefaults(withConfig, {}, files({ [FILES.user]: { effortLevel: 'low', ...perModel({ 'claude-opus-4-7': 'max' }) }, [withConfig.globalConfig]: {} }));
   assert.equal(effortForModel(d, 'claude-opus-4-7', {}).value, 'max');
@@ -479,6 +483,127 @@ test('the effort picker is told the cap and the file that sets it, and nothing w
   assert.equal(effortAbove('high', 'high'), false);
   assert.equal(effortAbove('low', 'xhigh'), false);
   assert.equal(effortAbove('huge', 'low'), false);
+});
+
+// SA-255: on Anthropic's API Claude Code 2.1.336 also caps a model at its organization's limit, cached in its state file
+// under modelAccessCache, taking the lower of that and the settings files' cap.
+const STATE = '/home/.claude.json';
+const WITH_STATE = { ...FILES, globalConfig: STATE };
+/** An organization-cap reader over a fixed list, which records each file it is asked for. */
+const orgList = (caps, asked = []) => (file) => (asked.push(file), file === STATE ? caps : []);
+
+test("the state file's modelAccessCache is read as Claude Code takes it, skipping what it skips", () => {
+  const { modelAccessCaps } = require('../out/claudeSettings');
+  const fixture = parseSettings(fs.readFileSync(path.join(__dirname, 'fixtures', 'claude-state', 'model-access-cache.json'), 'utf8'));
+  assert.deepEqual(modelAccessCaps(fixture), [
+    { model: 'claude-opus-5-5', value: 'medium' },
+    { model: 'claude-opus-5-5', value: 'low' },
+    { model: 'claude-sonnet-5-5', value: 'max' },
+    { model: 'claude-haiku-5-5' },
+    { model: 'Claude-Fable-5-2[1m]', value: 'high' },
+    { model: 'claude-opus-4-8' },
+  ]);
+  for (const config of [undefined, {}, { modelAccessCache: null }, { modelAccessCache: { opus: 'low' } }, { modelAccessCache: 'low' }]) {
+    assert.deepEqual(modelAccessCaps(config), [], JSON.stringify(config));
+  }
+  // Through claudeDefaults and effortCap: the first entry for the model decides, matched as Claude Code names models.
+  const caps = modelAccessCaps(fixture);
+  const d = claudeDefaults(WITH_STATE, {}, files({}));
+  const cap = (model) => effortCap(d, model, {}, undefined, orgList(caps));
+  assert.deepEqual(cap('claude-opus-5-5'), { value: 'medium', source: 'organization', key: 'claude-opus-5-5' });
+  assert.deepEqual(cap('opus'), { value: 'medium', source: 'organization', key: 'claude-opus-5-5' }, 'an alias, as the model it stands for');
+  assert.deepEqual(cap('claude-fable-5-2'), { value: 'high', source: 'organization', key: 'Claude-Fable-5-2[1m]' }, 'any case, no [1m]; entitled false still caps');
+  assert.equal(cap('claude-sonnet-5-5'), undefined, 'max caps nothing');
+  assert.equal(cap('claude-haiku-5-5'), undefined, 'an entry with no level caps nothing');
+  assert.equal(cap('claude-opus-4-8'), undefined, 'a level Claude Code does not take caps nothing');
+  assert.equal(cap('claude-opus-5-6'), undefined, 'a model with no entry');
+});
+
+test("an organization's cap below the settings files' cap is the cap, and names the organization", () => {
+  const caps = [{ model: 'claude-opus-5-5', value: 'medium' }];
+  // Lower than the settings files' cap: the organization's.
+  let d = claudeDefaults(WITH_STATE, {}, files({ [FILES.project]: { maxEffortLevel: 'high' } }));
+  assert.deepEqual(effortCap(d, 'opus', {}, undefined, orgList(caps)), { value: 'medium', source: 'organization', key: 'claude-opus-5-5' });
+  assert.deepEqual(effortCap(d, 'haiku', {}, undefined, orgList(caps)), { value: 'high', source: 'project' }, 'another model: the file');
+  // Higher than the settings files' cap: the file's. Equal: the organization's, as Claude Code picks it.
+  d = claudeDefaults(WITH_STATE, {}, files({ [FILES.user]: capFor({ opus: 'low' }) }));
+  assert.deepEqual(effortCap(d, 'opus', {}, undefined, orgList(caps)), { value: 'low', source: 'user', key: 'opus' });
+  d = claudeDefaults(WITH_STATE, {}, files({ [FILES.user]: { maxEffortLevel: 'medium' } }));
+  assert.equal(effortCap(d, 'opus', {}, undefined, orgList(caps)).source, 'organization');
+  // No settings cap at all: the organization's alone. A per-model max in the files does not lift it.
+  d = claudeDefaults(WITH_STATE, {}, files({ [FILES.user]: capFor({ opus: 'max' }) }));
+  assert.deepEqual(effortCap(d, 'opus', {}, undefined, orgList(caps)), { value: 'medium', source: 'organization', key: 'claude-opus-5-5' });
+  // The page names the organization, not a settings file.
+  const s = chatStateMessage(undefined, 'ask', 0, false, 'opus', { picked: 'max' }, { mode: false, effortCap: { value: 'medium', source: 'organization', key: 'claude-opus-5-5' } });
+  assert.equal(s.effortCap, 'medium');
+  assert.equal(s.effortCapOrg, true);
+  assert.equal(s.effortCapSource, "from your organization's limits on your Claude account, as Claude Code last fetched them");
+  assert.equal(chatStateMessage(undefined, 'ask', 0, false, 'opus', undefined, { mode: false, effortCap: { value: 'low', source: 'user' } }).effortCapOrg, false);
+});
+
+test("on Bedrock, Vertex, Foundry or another provider switch, the organization's cap is ignored", () => {
+  const caps = [{ model: 'claude-opus-5-5', value: 'low' }];
+  for (const name of ['CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY', 'CLAUDE_CODE_USE_ANTHROPIC_AWS', 'CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD', 'CLAUDE_CODE_USE_MANTLE']) {
+    for (const value of ['1', 'true', 'YES', ' on ']) {
+      const env = { [name]: value };
+      const d = claudeDefaults(WITH_STATE, env, files({ [FILES.user]: { maxEffortLevel: 'high' } }));
+      assert.equal(d.orgCapFile, undefined, `${name}=${value}`);
+      assert.deepEqual(effortCap(d, 'opus', env, undefined, orgList(caps)), { value: 'high', source: 'user' }, `${name}=${value}`);
+    }
+    // A settings file's env block switches the provider too; the highest-precedence file that names it decides.
+    assert.equal(claudeDefaults(WITH_STATE, {}, files({ [FILES.user]: { env: { [name]: '1' } } })).orgCapFile, undefined, `${name} in env`);
+    assert.equal(claudeDefaults(WITH_STATE, { [name]: '1' }, files({ [FILES.project]: { env: { [name]: '0' } } })).orgCapFile, STATE, `${name}=0 in a file`);
+  }
+  // Off: not set, empty, 0 or false. Then the first-party API, and the cap counts.
+  for (const value of [undefined, '', '0', 'false', 'no']) {
+    const env = value === undefined ? {} : { CLAUDE_CODE_USE_BEDROCK: value };
+    const d = claudeDefaults(WITH_STATE, env, files({}));
+    assert.equal(d.orgCapFile, STATE, JSON.stringify(value));
+    assert.equal(effortCap(d, 'opus', env, undefined, orgList(caps)).value, 'low', JSON.stringify(value));
+  }
+  // An env block of the wrong shape is skipped.
+  assert.equal(claudeDefaults(WITH_STATE, {}, files({ [FILES.user]: { env: ['CLAUDE_CODE_USE_BEDROCK'] } })).orgCapFile, STATE);
+});
+
+test('the state file is read for an organization cap only on demand, once per change, and never written', () => {
+  const { orgEffortCaps } = require('../out/claudeSettings');
+  // effortCap asks for it only once a model is known, and only on Anthropic's API.
+  const asked = [];
+  const d = claudeDefaults(WITH_STATE, {}, files({ [FILES.user]: { maxEffortLevel: 'high' } }));
+  effortCap(d, undefined, {}, undefined, orgList([], asked));
+  assert.deepEqual(asked, []);
+  effortCap(d, 'opus', {}, undefined, orgList([], asked));
+  assert.deepEqual(asked, [STATE]);
+  const env = { CLAUDE_CODE_USE_VERTEX: '1' };
+  effortCap(claudeDefaults(WITH_STATE, env, files({})), 'opus', env, undefined, orgList([], asked));
+  assert.deepEqual(asked, [STATE]);
+  // The real reader, on a synthetic state file: read again only when its stamp changes; missing or malformed gives none.
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-state-'));
+  try {
+    const file = path.join(root, '.claude.json');
+    fs.writeFileSync(file, JSON.stringify({ modelAccessCache: [{ apiName: 'claude-opus-5-5', entitled: true, maxEffortLevel: 'low' }] }));
+    const before = fs.readFileSync(file, 'utf8');
+    let stamp = 'a';
+    const reads = [];
+    const read = (f) => (reads.push(f), fs.readFileSync(f, 'utf8'));
+    assert.deepEqual(orgEffortCaps(file, () => stamp, read), [{ model: 'claude-opus-5-5', value: 'low' }]);
+    assert.deepEqual(orgEffortCaps(file, () => stamp, read), [{ model: 'claude-opus-5-5', value: 'low' }]);
+    assert.equal(reads.length, 1, 'unchanged: not read again');
+    stamp = 'b';
+    fs.writeFileSync(file, '{ "modelAccessCache": [');
+    assert.deepEqual(orgEffortCaps(file, () => stamp, read), [], 'malformed: none');
+    assert.equal(reads.length, 2);
+    fs.writeFileSync(file, before);
+    assert.deepEqual(orgEffortCaps(file), [{ model: 'claude-opus-5-5', value: 'low' }], 'the default stamp and reader');
+    assert.equal(fs.readFileSync(file, 'utf8'), before, 'read-only');
+    assert.deepEqual(orgEffortCaps(path.join(root, 'missing.json')), [], 'missing: none');
+    assert.deepEqual(orgEffortCaps(root), [], 'a folder: none');
+    // Through effortCap with the default reader.
+    const real = claudeDefaults({ ...FILES, globalConfig: file }, {}, files({}));
+    assert.deepEqual(effortCap(real, 'opus', {}), { value: 'low', source: 'organization', key: 'claude-opus-5-5' });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("the settings files are where Claude Code reads them", () => {
