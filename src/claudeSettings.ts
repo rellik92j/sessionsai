@@ -6,6 +6,7 @@
 import { readdirSync, readFileSync, statSync } from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import type { AppliedDefaults } from './defaultsProbe';
 import { e2eEnv } from './e2eEnv';
 
 /**
@@ -251,6 +252,49 @@ export function effortForModel(
     return own ?? d.effort;
   }
   return name && userEffortApplies(name, d.launchPinned) ? d.effort : undefined;
+}
+
+/**
+ * What Claude Code applies where no settings file decides (SA-266), for a chat on `model` (none: the one Claude Code
+ * starts on by itself): the effort its settings give (effortForModel); when they give none, the model's own default
+ * (`effortOwn`, its level as `probed` reports it, unset when not known) and the user's own top-level level that Claude
+ * Code passes over for the model (`effortUserSkipped`, SA-235); and when no settings file names a model, the one a chat
+ * with no --model starts on (`modelOwn`). `probed` gives what Claude Code reported it applies for a model (undefined:
+ * for none), from DefaultsProber; without it, or before it answers, no level or model is named.
+ */
+export function ownDefaults(
+  d: ClaudeDefaults | undefined,
+  model: string | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+  report?: ModelReport,
+  probed?: (model: string | undefined) => AppliedDefaults | undefined,
+): { effort?: FromSettings; effortOwn?: { model?: string; level?: string | null }; effortUserSkipped?: string; modelOwn?: { model?: string } } {
+  const effort = effortForModel(d, model, env, report);
+  // With no model known, the effort is the one for the model Claude Code starts on, which the same answer names.
+  const account = !d?.model || (!effort && !model) ? probed?.(undefined) : undefined;
+  const own = effort ? undefined : model ? probed?.(model) : account;
+  return {
+    effort,
+    effortOwn: effort ? undefined : { model: own?.model ?? model, level: own?.effort },
+    effortUserSkipped: !effort && d?.effort?.source === 'user' ? d.effort.value : undefined,
+    modelOwn: d?.model ? undefined : { model: account?.model },
+  };
+}
+
+/**
+ * The models ownDefaults needs Claude Code's answer for (SA-266), as DefaultsProber.probe takes them (undefined: the
+ * model a chat with no --model starts on): `model` when no settings file sets a level for it, and none when no settings
+ * file names a model.
+ */
+export function ownDefaultsWanted(d: ClaudeDefaults | undefined, model: string | undefined, env: NodeJS.ProcessEnv = process.env, report?: ModelReport): Set<string | undefined> {
+  const wanted = new Set<string | undefined>();
+  if (!effortForModel(d, model, env, report)) {
+    wanted.add(model);
+  }
+  if (!d?.model) {
+    wanted.add(undefined);
+  }
+  return wanted;
 }
 
 /**

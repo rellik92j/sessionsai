@@ -1674,6 +1674,68 @@ does not get an `opus` entry.
 4. **The pick belongs to the tab,** as the model's does: a preview tab that switches to another session drops it, and a
    pinned tab keeps it. Keep-warm's ping passes no `--effort`.
 
+## 16b. What Claude Code applies with no settings file deciding: `get_settings` `applied` (SA-266)
+
+Finding for SA-266, tested on 2026-12-04 against `2.1.337`, the native `claude.exe` on Windows 11, with throwaway
+`CLAUDE_CONFIG_DIR` folders holding only the settings named below, and new empty temp folders as the working folder.
+No login was used, no user line was sent, so no turn ran and no model was asked.
+
+**The question.** A model with no `effortLevel` for it in any settings file starts at its own default level (SA-235:
+the user file's top-level `effortLevel` counts only for older models), and a chat started with no `--model` and no
+`model` setting starts on the account's default model. Neither is in a file the extension can read: `~/.claude.json`'s
+caches hold no per-model default level, `init` names no level (16a), and the log's `effort` only exists after a turn.
+Copying Claude Code's model catalog would go stale whenever Anthropic changes a default.
+
+**The source.** `get_settings` answers before any user line, with no `initialize` needed:
+
+```json
+{"type":"control_request","request_id":"defaults-probe-1","request":{"subtype":"get_settings"}}
+```
+
+Its reply's `response` has `effective` (the merged settings), `sources` (each layer's settings), `served_settings_state`
+and `applied`. `applied.model` and `applied.effort` come from the resolver a turn uses, the same one 16a reads back
+(`test/fixtures/claude-stream/get-settings.jsonl` has the shape). Read with `--setting-sources user` and
+`--settings {"disableAllHooks":true}` in an empty folder, one process each:
+
+| User settings | `--model` | `applied` |
+|---|---|---|
+| `effortLevel: low` | `claude-haiku-5-5`, `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-fable-5-2` | each at `medium`: the model's own |
+| `effortLevel: low` | `claude-sonnet-4-6`, `claude-sonnet-5`, `claude-fable-5-1`, `claude-opus-4-6` | `low`: the legacy rule |
+| none | `claude-opus-4-6` | `high`, its own default |
+| none | none | `claude-opus-5-5` at `medium` (the account's default; here no login) |
+| `effortLevel: low`, `modelSettings.claude-haiku-5-5` with only `autoCompactWindow` | `claude-haiku-5-5` | `medium`: an entry with no level falls through to the model's own |
+| `env.ANTHROPIC_DEFAULT_HAIKU_MODEL: claude-haiku-4-5` | `haiku` | `claude-haiku-4-5`, effort `null`: a model with no level |
+| `maxEffortLevel: low` | a current model | `low`: the reply is already capped |
+| `effortLevel: low` | `claude-bogus-9` (no such model) | `high`, Claude Code's guess for an unknown model |
+
+With `--setting-sources project` instead, the user file is not read at all, so the `env` block's
+`ANTHROPIC_DEFAULT_HAIKU_MODEL` did not apply (`haiku` gave `claude-haiku-5-5`). The probe reads the user's own settings
+for that reason: a provider switch or a model variable set there applies to the chat too.
+
+**Nothing is left behind.** `--no-session-persistence` wrote no session log and no folder under `projects/`, and the
+state file got no `projects` entry for the temp folder. A start still writes the state file and its backup (every start
+does), and a `sessions/<pid>.json` entry while the process runs, removed when it exits. A probe took 0.5 to 5 seconds.
+
+**How the extension uses it** (`src/defaultsProbe.ts`, `ownDefaults` in `src/claudeSettings.ts`):
+
+1. The settings files decide first, as before: `CLAUDE_CODE_EFFORT_LEVEL`, managed, per-model and alias keys, project
+   and local top-level levels, the legacy rule, and `maxEffortLevel` and organization caps. The probe is asked only for
+   the gap they leave: the effort chip's model when no file sets a level for it, and the model when no file names one.
+2. One short process per model at a time, started through the same launch and spawn helpers as Check now and the `/`
+   menu's probe (`usageCheckLaunch`, `spawnChat`), in a new `sessionsai-defaults-` folder under the temp folder that is
+   removed once the process has exited. Its args: `-p --input-format stream-json --output-format stream-json --verbose
+   --no-session-persistence --strict-mcp-config --setting-sources user --settings {"disableAllHooks":true}`, plus
+   `--model <m>` when there is a model. It sends `get_settings` and nothing else, closes stdin once answered, and is
+   killed 3 seconds later if it has not exited, or after 20 seconds with no answer.
+3. An answer is kept per window for 30 minutes, and asked again at once when the executable or the user's settings file
+   changes (size or time). A failure is not retried for 10 minutes under the same stamp. The chat never waits for a
+   probe: it starts and sends as before, and the chips are drawn again when an answer comes.
+4. An older CLI with no `applied` block, a refusal, or no answer is a failure: the chips say whose default it is
+   ("Default (Opus 5.5's own default)", "Default (your account's default)") without naming a level or model.
+
+**Not tried:** managed settings (needs admin rights), a logged-in account's default model, and a provider other than
+Anthropic's API.
+
 ## 17. Hook events and the to-do list
 
 Finding for SA-121, tested on 2026-11-29 against the same `2.1.332`, the native `claude.exe` on Windows 11, `haiku`,
