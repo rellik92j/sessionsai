@@ -26,6 +26,9 @@
 //                 "markdown" as well, the file is a .md one, not a .txt one (SA-172)
 //   "long tool"   a Bash call that runs LONG_TOOL_MS; a user line written while it runs joins the turn at the tool
 //                 result (a queued_command attachment and a late replay), and one reply and one result answer all
+//   "foreground subagent" an Agent call that runs in the foreground: its own log (subagents/agent-<id>.jsonl, with
+//                 its meta file) gains a Read and then a Bash call, SUBAGENT_STEP_MS apart, then its reply; only then
+//                 does the main log get the call's result, and a one-line reply ends the turn (SA-232)
 //   anything else a slow reply: REPLY_LINES lines, one every LINE_MS
 //   "limits"      a slow reply that also sends a rate_limit_event (doc section 11) before its result: 42% of the
 //                 5-hour window in the first such turn, 86% in later ones, and 12% of the weekly window
@@ -1033,6 +1036,78 @@ async function hookReply(started, n, slowly) {
   return closingText(started, `msg_e2e_${n}b`, ['A hook blocked the command,', 'so I could not list the files.']);
 }
 
+/** How long a "foreground subagent" turn's subagent spends on each of its steps, so a scenario can see it running. */
+const SUBAGENT_STEP_MS = 2500;
+/** The reply the "foreground subagent" turn's subagent sends back. */
+const SUBAGENT_REPLY = 'The stand-in notes have three lines.';
+
+/**
+ * A "foreground subagent" turn (SA-232): an Agent call with no `run_in_background`, so the main log has no result for
+ * it until the subagent is done. Meanwhile the subagent writes its own log under `<session>/subagents/`, in the
+ * sidechain records Claude Code writes there (test/fixtures/claude-code/subagent-progress.jsonl), with a meta file
+ * that ties it to the call: a prompt, a Read, a Bash call, each SUBAGENT_STEP_MS apart, then its reply with
+ * `end_turn`. Then the call's result reaches the main log, in the shape of a finished foreground run, and a short reply
+ * ends the turn. Notes `subagent-running` once its log has a step, and `subagent-done` when the result is logged.
+ */
+async function subagentReply(started, n) {
+  const toolUseId = `toolu_e2e_${n}`;
+  const agentId = `ae2e${sessionId.replace(/[^a-f0-9]/g, '').slice(-8)}${String(n).padStart(4, '0')}`;
+  const description = 'Count the stand-in notes';
+  const prompt = 'Count the lines in the stand-in notes.';
+  const finish = toolCall(
+    `msg_e2e_${n}a`,
+    toolUseId,
+    'Agent',
+    { subagent_type: 'general-purpose', description, prompt },
+    {
+      type: 'tool_result',
+      tool_use_id: toolUseId,
+      content: [
+        { type: 'text', text: SUBAGENT_REPLY },
+        { type: 'text', text: `agentId: ${agentId} (use SendMessage with to: '${agentId}' to continue this agent)` },
+      ],
+    },
+    { log: { toolUseResult: { status: 'completed', agentId, agentType: 'general-purpose' } }, out: { tool_use_result: { status: 'completed', agentId, agentType: 'general-purpose' } } },
+  );
+  const dir = path.join(path.dirname(logFile), sessionId, 'subagents');
+  mkdirSync(dir, { recursive: true });
+  const runLog = path.join(dir, `agent-${agentId}.jsonl`);
+  writeFileSync(path.join(dir, `agent-${agentId}.meta.json`), JSON.stringify({ agentType: 'general-purpose', isBuiltIn: true, description, toolUseId, spawnDepth: 1 }));
+  let parent = null;
+  let k = 0;
+  const sidechain = (rec) => {
+    const uuid = randomUUID();
+    appendFileSync(runLog, JSON.stringify({ parentUuid: parent, isSidechain: true, agentId, ...rec, uuid, timestamp: now(), userType: 'external', entrypoint: 'sdk-cli', cwd, sessionId, version: VERSION }) + '\n');
+    parent = uuid;
+  };
+  const message = (content, stopReason) => assistantMessage(`msg_e2e_${n}s${++k}`, content, stopReason);
+  const step = (name, input, output) => {
+    const id = `toolu_e2e_${n}_s${k + 1}`;
+    sidechain({ type: 'assistant', message: message([{ type: 'tool_use', id, name, input }], 'tool_use') });
+    return () => sidechain({ type: 'user', message: { role: 'user', content: [{ tool_use_id: id, type: 'tool_result', content: output }] } });
+  };
+  sidechain({ type: 'user', message: { role: 'user', content: prompt } });
+  const steps = [
+    ['Read', { file_path: path.join(cwd, 'stand-in-notes.txt') }, '1\tone\n2\ttwo\n3\tthree'],
+    ['Bash', { command: 'wc -l stand-in-notes.txt', description: 'Count the lines' }, '3 stand-in-notes.txt'],
+  ];
+  for (const [name, input, output] of steps) {
+    const done = step(name, input, output);
+    note('subagent-running', { agentId, tool: name });
+    for (let waited = 0; waited < SUBAGENT_STEP_MS && !turn.interrupted; waited += 100) {
+      await sleep(100);
+    }
+    if (turn.interrupted) {
+      return interrupted(started, `msg_e2e_${n}a`, '');
+    }
+    done();
+  }
+  sidechain({ type: 'assistant', message: message([{ type: 'text', text: SUBAGENT_REPLY }], 'end_turn') });
+  finish();
+  note('subagent-done', { agentId });
+  return closingText(started, `msg_e2e_${n}b`, ['The subagent counted the notes.']);
+}
+
 async function runTurn(text, blocks) {
   const n = ++turnSeq;
   const started = Date.now();
@@ -1095,6 +1170,8 @@ async function runTurn(text, blocks) {
     await todoReply(started, n);
   } else if (/\bhook\b/i.test(text)) {
     await hookReply(started, n, /slowly/i.test(text));
+  } else if (/\bforeground subagent\b/i.test(text)) {
+    await subagentReply(started, n);
   } else {
     await slowReply(started, n, /limits/i.test(text));
   }

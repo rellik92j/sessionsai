@@ -187,6 +187,12 @@ interface TranscriptTab {
   /** A subagent rows refresh is waiting in the queue. */
   progressQueued?: boolean;
   /**
+   * What the conversation was last drawn from, kept only for a session with subagent logs: a running foreground
+   * subagent's card and Agent row follow its own log (refreshSubagents), redrawn from these without reading the main
+   * log again. `running`: the running calls and their steps as drawn (runningKey), to redraw only when they change.
+   */
+  drawn?: { entries: TranscriptEntry[]; showThinking: boolean; running: string };
+  /**
    * The prompts' images as last drawn, by the id their thumbnail carries, and the log they are in. The page asks for an
    * image by that id when its thumbnail comes into view, and only these are read (readLoggedImages).
    */
@@ -1019,6 +1025,18 @@ export class TranscriptPanels {
         if (side !== tab.sideHtml) {
           tab.sideHtml = side;
           panelPost(tab, { type: 'update', side });
+        }
+        // A running foreground subagent's card and Agent row: its step moved on, or it stopped running.
+        const drawn = tab.drawn;
+        const running = drawn && runningKey(drawn.entries, progress);
+        if (drawn && tab.shown && running !== drawn.running) {
+          const blocks = renderBlocks(tab.session, drawn.entries, { showThinking: drawn.showThinking, subagentProgress: progress });
+          const patch = diffBlocks(tab.shown.blocks, blocks);
+          drawn.running = running!;
+          tab.shown.blocks = blocks;
+          if (patch) {
+            panelPost(tab, { type: 'update', patch });
+          }
         }
         this.postLive(tab);
       })
@@ -2691,6 +2709,7 @@ export class TranscriptPanels {
     tab.liveHtml = options.liveNotice;
     tab.sideHtml = parts.side;
     tab.shown = { file, sig, blocks: parts.blocks, shape: parts.shape };
+    tab.drawn = subagentProgress?.size ? { entries, showThinking, running: runningKey(entries, subagentProgress) } : undefined;
     tab.images = { file, byId: promptImages(entries) };
     tab.edits = { file, calls: editDiffCalls(entries), changes: changesByFile(entries) };
     this.watchRun(tab);
@@ -3512,13 +3531,16 @@ function lineCount(text: string): number {
   return text ? text.split('\n').length : 0;
 }
 
-function renderTool(p: ToolPart): string {
+function renderTool(p: ToolPart, running?: RunningCalls): string {
   // A call a PreToolUse hook refused, or the user denied, never ran: declined, as Chat here shows it live, not failed.
   const declined = !!p.result?.declined;
   const failed = !!p.result?.isError && !declined;
   const declinedLabel = p.result?.declinedBy === 'user' ? 'Declined' : 'Declined by a hook';
+  // An Agent call whose subagent still runs has no result yet because it is not done, not because none was logged.
   const status = !p.result
-    ? '<i class="codicon codicon-circle-large-outline status pending" title="No result recorded"></i>'
+    ? p.id && running?.has(p.id)
+      ? '<i class="codicon codicon-loading codicon-modifier-spin status running" title="Running"></i>'
+      : '<i class="codicon codicon-circle-large-outline status pending" title="No result recorded"></i>'
     : declined
       ? `<i class="codicon codicon-circle-slash status error" title="${declinedLabel}"></i>`
       : failed
@@ -3559,7 +3581,7 @@ function renderTool(p: ToolPart): string {
     </details>${note}`;
 }
 
-function renderParts(parts: TranscriptPart[], role: 'assistant' | 'user' | 'peer', showThinking: boolean): string {
+function renderParts(parts: TranscriptPart[], role: 'assistant' | 'user' | 'peer', showThinking: boolean, running?: RunningCalls): string {
   const out: string[] = [];
   let tools: ToolPart[] = [];
   const flushTools = () => {
@@ -3571,7 +3593,7 @@ function renderParts(parts: TranscriptPart[], role: 'assistant' | 'user' | 'peer
     out.push(`
       <div class="tool-group">
         <div class="tool-group-head"><i class="codicon codicon-tools"></i>${tools.length} tool call${tools.length === 1 ? '' : 's'}${failed ? ` <span class="failed-count">· ${failed} failed</span>` : ''}${declined ? ` <span class="declined-count">· ${declined} declined</span>` : ''}</div>
-        ${tools.map(renderTool).join('')}
+        ${tools.map((t) => renderTool(t, running)).join('')}
       </div>`);
     tools = [];
   };
@@ -3623,27 +3645,71 @@ const SUBAGENT_OPEN_LINES = 16;
 /** A prompt up to this long is shown open; longer ones (most briefs) are a click away. */
 const SUBAGENT_PROMPT_OPEN_CHARS = 300;
 
+/**
+ * The foreground subagents still running, by the id of the Agent call that started each, with the step each is on
+ * when its log shows one. A foreground call has no result until its subagent is done, so these are the calls whose
+ * missing result means "not yet", not "never logged".
+ */
+type RunningCalls = Map<string, string | undefined>;
+
+/**
+ * The foreground subagent entries whose run is running by the rule the details panel's rows use (subagentProgress):
+ * no result for its call, no end in its own log, and a process with the session open. A background launch and a
+ * hand-back are left out: each says what it is already.
+ */
+function runningCalls(entries: readonly TranscriptEntry[], progress: ReadonlyMap<string, RowProgress> | undefined): RunningCalls {
+  const out: RunningCalls = new Map();
+  if (!progress?.size) {
+    return out;
+  }
+  for (const e of entries) {
+    const s = e.role === 'subagent' ? e.subagent : undefined;
+    const p = s?.agentId ? progress.get(s.agentId) : undefined;
+    if (s?.toolUseId && !s.background && !s.handback && p?.running) {
+      out.set(s.toolUseId, p.step);
+    }
+  }
+  return out;
+}
+
+/** The running calls and their steps as one string, to tell whether a redraw would change anything. */
+function runningKey(entries: readonly TranscriptEntry[], progress: ReadonlyMap<string, RowProgress> | undefined): string {
+  return JSON.stringify([...runningCalls(entries, progress)]);
+}
+
+/** The text a running subagent's card shows: that it runs, and its current step when its log has one. */
+function runningLabel(step: string | undefined): string {
+  return step ? `Running · ${step}` : 'Running';
+}
+
 /** A subagent's run: its own speaker, with the prompt it was given and the reply it sent back. */
-function renderSubagent(e: TranscriptEntry): string {
+function renderSubagent(e: TranscriptEntry, running?: RunningCalls): string {
   const s = e.subagent ?? {};
   const name = s.name ?? 'Subagent';
-  const reply = e.parts.map((p) => (p.kind === 'text' ? p.text : '')).join('\n\n');
+  // Still running: what its log holds so far is not its reply yet, so the card says it runs instead.
+  const isRunning = !!s.toolUseId && !!running?.has(s.toolUseId);
+  const reply = isRunning ? '' : e.parts.map((p) => (p.kind === 'text' ? p.text : '')).join('\n\n');
   const open = reply.length <= SUBAGENT_OPEN_CHARS && lineCount(reply) <= SUBAGENT_OPEN_LINES;
-  const preview = reply.replace(/\s+/g, ' ').trim().slice(0, 160);
+  // A card the user closed still says, in its summary, that the run goes on.
+  const preview = isRunning ? runningLabel(running!.get(s.toolUseId!)) : reply.replace(/\s+/g, ' ').trim().slice(0, 160);
   const prompt = s.prompt
     ? `<details class="subagent-prompt"${s.prompt.length <= SUBAGENT_PROMPT_OPEN_CHARS ? ' open' : ''}><summary><i class="codicon codicon-arrow-right"></i>Prompt <span>${lineCount(s.prompt)} lines</span></summary><div class="md">${renderMarkdown(s.prompt)}</div></details>`
     : '';
-  const body = reply
-    ? `<div class="subagent-reply"><div class="pane-label">Reply</div><div class="md">${renderMarkdown(reply)}</div></div>`
-    : s.background
-      ? '<div class="subagent-reply none">Started in the background. Its reply appears where it reached the main session.</div>'
-      : '<div class="subagent-reply none">No reply recorded.</div>';
-  // A launch says it started in the background; a hand-back says it is the reply arriving.
+  const body = isRunning
+    ? `<div class="subagent-reply running"><i class="codicon codicon-loading codicon-modifier-spin"></i><span>${escapeHtml(runningLabel(running!.get(s.toolUseId!)))}</span></div>`
+    : reply
+      ? `<div class="subagent-reply"><div class="pane-label">Reply</div><div class="md">${renderMarkdown(reply)}</div></div>`
+      : s.background
+        ? '<div class="subagent-reply none">Started in the background. Its reply appears where it reached the main session.</div>'
+        : '<div class="subagent-reply none">No reply recorded.</div>';
+  // A launch says it started in the background; a hand-back says it is the reply arriving; a running one that it runs.
   const state = s.handback
     ? '<span class="pill subagent-pill"><i class="codicon codicon-reply"></i>reply</span>'
-    : s.background && !reply
-      ? '<span class="pill subagent-pill"><i class="codicon codicon-run-all"></i>background</span>'
-      : '';
+    : isRunning
+      ? '<span class="pill subagent-pill running"><i class="codicon codicon-loading codicon-modifier-spin"></i>running</span>'
+      : s.background && !reply
+        ? '<span class="pill subagent-pill"><i class="codicon codicon-run-all"></i>background</span>'
+        : '';
   const desc = s.handback ? (s.description ? `Reply: ${s.description}` : 'Reply') : s.description ?? 'Prompt and reply';
   // Only a run whose log was read has an agent id, so a missing log gets no control that would lead nowhere.
   const openRun = s.agentId
@@ -3689,9 +3755,9 @@ function renderPromptImages(images: readonly LoggedImage[]): string {
   return `<div class="prompt-images">${items.join('')}</div>`;
 }
 
-function renderEntry(e: TranscriptEntry, showThinking: boolean, source: SourceInfo, index: number, speakers?: Speakers): string {
+function renderEntry(e: TranscriptEntry, showThinking: boolean, source: SourceInfo, index: number, speakers?: Speakers, running?: RunningCalls): string {
   if (e.role === 'subagent') {
-    return renderSubagent(e);
+    return renderSubagent(e, running);
   }
   if (e.role === 'system') {
     const text = e.parts.map((p) => ('text' in p ? p.text : '')).join(' ');
@@ -3721,7 +3787,7 @@ function renderEntry(e: TranscriptEntry, showThinking: boolean, source: SourceIn
         </div>
       </div>`;
   }
-  const body = renderParts(e.parts, 'assistant', showThinking);
+  const body = renderParts(e.parts, 'assistant', showThinking, running);
   if (!body) {
     return '';
   }
@@ -4240,9 +4306,10 @@ function renderChips(session: SessionInfo, entries: TranscriptEntry[], sub: Html
  * One block per entry: the entry, after a day divider when it starts a new day. A block can be empty (an entry with
  * nothing to show). Each is wrapped in a `.block` element on the page so a live update can replace it alone.
  */
-function renderBlocks(session: SessionInfo, entries: TranscriptEntry[], o: HtmlOptions): string[] {
+function renderBlocks(session: SessionInfo, entries: readonly TranscriptEntry[], o: Pick<HtmlOptions, 'showThinking' | 'subagent' | 'subagentProgress'>): string[] {
   const source = SOURCES[sourceOf(session)];
   const speakers = o.subagent ? { user: 'Main session', assistant: o.subagent.name } : undefined;
+  const running = runningCalls(entries, o.subagentProgress);
   const blocks: string[] = [];
   let lastDay: string | undefined;
   for (const [index, e] of entries.entries()) {
@@ -4252,7 +4319,7 @@ function renderBlocks(session: SessionInfo, entries: TranscriptEntry[], o: HtmlO
       html = `<div class="divider day"><span>${escapeHtml(dayLabel(e.timestamp))}</span></div>`;
       lastDay = day;
     }
-    blocks.push(html + renderEntry(e, o.showThinking, source, index, speakers));
+    blocks.push(html + renderEntry(e, o.showThinking, source, index, speakers, running));
   }
   return blocks;
 }

@@ -40,6 +40,8 @@ These messages aren't counted as prompts. On the session's sidebar card, the mes
 
 Subagents show as their own green speaker with the prompt Claude gave them and their reply. One that ran in the background shows twice: where Claude started it, and where its reply reached Claude, so you can see what Claude was doing in between and what it did with the reply.
 
+While a subagent that Claude waits on is still working, its card says **Running** with what it is doing now, such as `Running · Bash: npm test`, and the tool call that started it shows a spinner. The reply takes its place when it arrives. **No reply recorded.** means the subagent stopped without one, for example because the Claude Code process that ran it has exited.
+
 Click **Open run** on a subagent, or its row under Subagents in **Session details**, to read its whole run read-only: every tool call, command and message. A run's top bar has **Back to session**, **Reload**, a button to copy the agent ID and one to open the subagent's raw log.
 
 ### Two processes on one session

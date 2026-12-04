@@ -470,6 +470,10 @@ body.header-pinned .topbar { box-shadow: none; background: var(--vscode-editor-b
 }
 .subagent-avatar .codicon { font-size: 15px; }
 .pill.subagent-pill { background: color-mix(in srgb, var(--green) 15%, transparent); color: var(--green); }
+.pill.subagent-pill.running {
+  background: color-mix(in srgb, var(--vscode-charts-yellow, #cca700) 15%, transparent);
+  color: var(--vscode-charts-yellow, #cca700);
+}
 .pill .codicon { font-size: 10.5px; vertical-align: -1px; margin-right: 3px; }
 /* Opens the run's own log as a transcript; pushed to the end of the speaker line. */
 .subagent-open {
@@ -523,6 +527,16 @@ body.header-pinned .topbar { box-shadow: none; background: var(--vscode-editor-b
 .subagent-prompt > summary span { opacity: 0.8; }
 .subagent-reply { padding: 6px 14px 4px; }
 .subagent-reply.none { color: var(--muted); font-style: italic; padding: 10px 14px; }
+/* A foreground subagent still at work: that it runs, and its current step, in the colour of the side panel's step. */
+.subagent-reply.running {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 10px 14px;
+  color: var(--vscode-charts-yellow, #cca700);
+}
+.subagent-reply.running > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.subagent-reply.running .codicon { flex: none; font-size: 12px; }
 .peer-card {
   padding: 10px 14px;
   border-radius: var(--radius);
@@ -655,6 +669,7 @@ body.header-pinned .topbar { box-shadow: none; background: var(--vscode-editor-b
 .status.ok { color: var(--green); }
 .status.error { color: var(--red); }
 .status.pending { color: var(--muted); opacity: 0.6; }
+.status.running { color: var(--vscode-charts-yellow, #cca700); }
 .tool.failed > summary .tool-name { color: var(--red); }
 .tool[open] > summary { background: var(--subtle); }
 
