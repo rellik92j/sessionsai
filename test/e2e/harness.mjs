@@ -683,12 +683,37 @@ export async function chatPickerEntries(frame, which) {
   return entries;
 }
 
-/** Picks `value` in a Chat here picker with the mouse, as a person would: the chip, then the entry. */
+/**
+ * Picks `value` in a Chat here picker with the mouse, as a person would: the chip, then the entry. A permission mode
+ * is then checked on the chip, since the next Send carries the mode the chip shows (SA-257). The model and effort chips
+ * are not: they can go on to show what the chat reports (a model's full name), and a Send does not carry them.
+ */
 export async function pickChatOption(frame, which, value) {
   await openChatPicker(frame, which);
   await frame.click(`#chat-pick-menu button[data-value="${value}"]`, { timeout: 5_000 });
   await waitFor(`the ${which} picker's list to close`, () => frame.$eval('#chat-pick-menu', (m) => m.hidden), 5_000);
+  if (which === 'mode') await waitFor(`the mode chip to show ${value}`, async () => (await chatPicker(frame, 'mode')).value === value, 5_000);
 }
+
+/**
+ * Picks permission mode `value` and sends `text` with Enter in one go, inside the page, before the extension can answer
+ * the pick: what a quick person with the keyboard can do, and what a busy extension host makes of a scenario's pick and
+ * send (SA-257). Returns the mode the chip showed right after the pick.
+ */
+export const pickModeAndSendAtOnce = (frame, value, text) =>
+  frame.evaluate(
+    ({ value, text }) => {
+      document.getElementById('chat-mode').click();
+      document.querySelector(`#chat-pick-menu button[data-value="${value}"]`).click();
+      const shown = document.getElementById('chat-mode').dataset.value;
+      const box = document.getElementById('composer-input');
+      box.value = text;
+      box.dispatchEvent(new Event('input', { bubbles: true }));
+      box.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      return shown;
+    },
+    { value, text },
+  );
 
 /** Types `text` in the message box and sends it with Enter. */
 export async function send(frame, text) {

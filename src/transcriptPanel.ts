@@ -147,6 +147,11 @@ interface TranscriptTab {
    */
   chatModePicked?: boolean;
   /**
+   * The number of the page's last mode pick (a chatMode message) this tab has handled, refused ones included (SA-257).
+   * The chat state carries it, and the page's picker shows its own pick until a state carries the pick's number.
+   */
+  chatModeSeq?: number;
+  /**
    * Claude Code only: the tab's chats leave the mode to Claude Code's own settings (the setting's FOLLOW_CLAUDE_CODE,
    * SA-86), so they start with no --permission-mode, and chatMode is what those settings give, a mode the picker has
    * no entry for named as the CLI names it. Ends when a mode is picked.
@@ -1855,10 +1860,13 @@ export class TranscriptPanels {
           if (typeof images === 'string') {
             logChat(`${tab.session.id.slice(0, 8)} Images refused: ${images}`);
           }
+          // A mode the page showed from before its last pick the tab has handled is stale, and is no pick (SA-257): the
+          // turn runs in the picked mode.
+          const stale = typeof msg.modeSeq === 'number' && msg.modeSeq < (tab.chatModeSeq ?? 0);
           const ok =
             typeof images !== 'string' &&
             (!!text.trim() || images.length > 0) &&
-            (await this.chatSend(tab, images.length ? { text, images } : { text }, msg.permissionMode, accepted));
+            (await this.chatSend(tab, images.length ? { text, images } : { text }, stale ? undefined : msg.permissionMode, accepted));
           if (ok) {
             accepted();
           } else if (!answered) {
@@ -1890,14 +1898,17 @@ export class TranscriptPanels {
         }
         case 'chatMode': {
           const mode = chatModeFor(tab.session, msg.mode);
+          // The pick's number goes back with the next state, also for a refused mode, so the page's picker lets go of it.
+          const seq = typeof msg.seq === 'number' && Number.isFinite(msg.seq) ? msg.seq : undefined;
+          if (seq !== undefined) tab.chatModeSeq = seq;
           if (mode) {
             notePlanPick(tab, mode, (tab.chat ?? tab.ending)?.status.mode ?? tab.chatMode);
             tab.chatMode = mode;
             tab.chatModePicked = true;
             tab.chatFollows = false;
             tab.chat?.setMode(mode);
-            this.postChat(tab);
           }
+          if (mode || seq !== undefined) this.postChat(tab);
           break;
         }
         case 'chatModel':
@@ -2439,7 +2450,7 @@ export class TranscriptPanels {
     });
     // A card answered any way (or gone with its chat) takes its diff editors with it (SA-123).
     void this.diffs.settle(tab, new Set(pendingCards(chat).map((c) => c.requestId)));
-    panelPost(tab, chatStateMessage(status, tab.chatMode, waiting.length, !!tab.remoteStarting, shownModel(tab), shownEffort(tab), shownDefaults(tab)));
+    panelPost(tab, chatStateMessage(status, tab.chatMode, waiting.length, !!tab.remoteStarting, shownModel(tab), shownEffort(tab), shownDefaults(tab), tab.chatModeSeq));
   }
 
   /**
@@ -2772,7 +2783,7 @@ export class TranscriptPanels {
                 shownChat || tab.waiting?.length || tab.notice
                   ? renderLive(shownChat?.live.pieces ?? [], !!shownChat?.status.busy, tab.waiting, chatSpeaker(sourceOf(session)), tab.notice, noticeButton(tab.notice), !!shownChat?.status.sendNow, (rid) => this.diffs.state(tab, rid))
                   : '',
-              state: chatStateMessage(shownChat?.status, tab.chatMode, tab.waiting?.length, !!tab.remoteStarting, shownModel(tab), shownEffort(tab), shownDefaults(tab)),
+              state: chatStateMessage(shownChat?.status, tab.chatMode, tab.waiting?.length, !!tab.remoteStarting, shownModel(tab), shownEffort(tab), shownDefaults(tab), tab.chatModeSeq),
               todos: chatTodos(tab),
               commands: menu?.commands,
               commandsProvisional: menu?.provisional,

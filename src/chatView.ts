@@ -676,6 +676,8 @@ export const REPORTED_MODE_SOURCE = 'Claude Code reports this mode, not the one 
  * `defaults.modeReported`: the mode is one Claude Code reported, not the one its settings files give.
  * `defaults.effortManaged` (SA-236): the effort is one managed settings fix, which a level picked here does not override.
  * `defaults.effortCap` (SA-241): the `maxEffortLevel` Claude Code clamps any level above to, a picked one included.
+ * `modeSeq` (SA-257): the number of the page's last mode pick the tab has handled. Until a state carries its number,
+ * the page's mode picker keeps showing that pick, so an older state cannot put the mode from before it back.
  */
 export function chatStateMessage(
   status: ChatStatus | undefined,
@@ -693,6 +695,7 @@ export function chatStateMessage(
     effortManaged?: boolean;
     effortCap?: FromSettings;
   },
+  modeSeq = 0,
 ) {
   const t = status?.lastTurn;
   const shownModel = model ?? status?.model;
@@ -712,6 +715,7 @@ export function chatStateMessage(
     finishing: !!status?.finishing,
     waiting,
     mode: status?.mode ?? mode,
+    modeSeq,
     // Claude Code only: the mode is what its own settings give, not a pick (no --permission-mode), and where it says so.
     modeDefault: !!defaults?.mode,
     modeSource: defaults?.mode ? (defaults.modeReported ? REPORTED_MODE_SOURCE : settingsSourceText(defaults.modeSource)) : undefined,

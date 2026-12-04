@@ -4,7 +4,7 @@
 
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { assert, chatHere, chatPicker, chatPickerEntries, chatPickerText, click, clickMenuItem, events, frameWith, logPath, logText, logged, MARKDOWN_PREVIEW, markdownPreviewOpen, modal, openCommandPalette, openTranscript, pickChatOption, resetWorkbench, send, sidebar, sidebarMenu, tab, textDiffShows, transcript, waitEvent, waitFor, waitInTranscript, withEditorAssociations } from '../harness.mjs';
+import { assert, chatHere, chatPicker, chatPickerEntries, chatPickerText, click, clickMenuItem, events, frameWith, logPath, logText, logged, MARKDOWN_PREVIEW, markdownPreviewOpen, modal, openCommandPalette, openTranscript, pickChatOption, pickModeAndSendAtOnce, resetWorkbench, send, sidebar, sidebarMenu, tab, textDiffShows, transcript, waitEvent, waitFor, waitInTranscript, withEditorAssociations } from '../harness.mjs';
 
 const FIRST_LINE = 'Line 2 of the stand-in reply.';
 const LAST_LINE = 'Line 12 of the stand-in reply. Done.';
@@ -1209,6 +1209,23 @@ const COPILOT_SCENARIOS = [
       assert(!starts(ctx)[1].args.some((a) => a.startsWith('--allow')), `read only started with ${JSON.stringify(starts(ctx)[1].args)}`);
       await waitFor('the declined call to be noted in the tab', async () => /Declined apply_patch.*"Allow edits"/.test(await liveText(ctx)), 10_000);
       assert(events(ctx.s, ctx.id).filter((e) => e.event === 'tool')[1]?.allowed === false, 'the edit ran in read only');
+    },
+  },
+  {
+    // SA-257: a pick sent before the extension has answered it is the mode the turn runs in.
+    name: 'copilot-mode-pick-then-send-at-once',
+    source: COPILOT,
+    prompt: 'E2E Copilot mode picked just before Send',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      assert((await chatPicker(frame, 'mode')).value === 'read', 'read only is not the default');
+      const shown = await pickModeAndSendAtOnce(frame, 'edits', 'Make an edit.');
+      assert(shown === 'edits', `right after the pick the chip showed ${shown}`);
+      const first = await waitEvent(ctx.s, ctx.id, 'start');
+      assert(first.args.includes('--allow-tool=write'), `started with ${JSON.stringify(first.args)}`);
+      assert((await chatPicker(await transcript(ctx), 'mode')).value === 'edits', 'the chip left Allow edits');
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
     },
   },
   {
@@ -2885,6 +2902,22 @@ const SCENARIOS = [
       } finally {
         await setSetting(ctx, 'claudeSessions.chatPermissionMode', undefined);
       }
+    },
+  },
+  {
+    // SA-257: a pick sent before the extension has answered it is the mode the turn runs in, on a Claude Code tab too.
+    name: 'mode-pick-then-send-at-once',
+    prompt: 'E2E Claude Code mode picked just before Send',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      assert((await pickerMode(ctx)) !== 'plan', 'the picker starts on Plan');
+      const shown = await pickModeAndSendAtOnce(frame, 'plan', 'Say hello in Plan.');
+      assert(shown === 'plan', `right after the pick the chip showed ${shown}`);
+      const mode = await startedMode(ctx);
+      assert(mode === 'plan', `the chat started with --permission-mode ${mode}, not plan`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 15_000);
+      assert((await pickerMode(ctx)) === 'plan', `the picker left Plan: ${await pickerMode(ctx)}`);
     },
   },
   {
