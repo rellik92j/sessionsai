@@ -725,6 +725,34 @@ test('ownDefaults: a model whose default is not known says whose it is, and one 
   assert.deepEqual(ownDefaults(d, 'claude-opus-5-5', {}).effortOwn, { model: 'claude-opus-5-5', level: undefined });
 });
 
+test("ownDefaults: a reported level at the cap is the level under that cap, not called the model's own default", () => {
+  // Claude Code's get_settings reports the level after maxEffortLevel (16b), so at the cap it may be the cap's level.
+  const d = claudeDefaults(FILES, {}, files({ [FILES.user]: { maxEffortLevel: 'low' } }));
+  const cap = effortCap(d, 'claude-sonnet-5-5', {});
+  assert.deepEqual(cap, { value: 'low', source: 'user' });
+  const o = ownDefaults(d, 'claude-sonnet-5-5', {}, undefined, () => ({ model: 'claude-sonnet-5-5', effort: 'low' }));
+  const s = chatStateMessage(undefined, 'ask', 0, false, 'claude-sonnet-5-5', undefined, { mode: true, ...o, effortCap: cap });
+  assert.equal(s.defaultEffort, 'low');
+  assert.equal(s.defaultEffortOwn, true);
+  assert.equal(s.defaultEffortCapped, true);
+  assert.equal(s.effortCap, 'low');
+  // An organization's cap counts the same way.
+  const org = chatStateMessage(undefined, 'ask', 0, false, 'claude-sonnet-5-5', undefined, { mode: true, ...o, effortCap: { value: 'low', source: 'organization' } });
+  assert.equal(org.defaultEffortCapped, true);
+  assert.equal(org.effortCapOrg, true);
+  // A level under the cap is the model's own; so is any level with no cap, and a level a settings file gives is no
+  // model default at all.
+  const under = ownDefaults(d, 'claude-sonnet-5-5', {}, undefined, () => ({ model: 'claude-sonnet-5-5', effort: 'medium' }));
+  assert.equal(chatStateMessage(undefined, 'ask', 0, false, undefined, undefined, { mode: true, ...under, effortCap: { value: 'high', source: 'user' } }).defaultEffortCapped, false);
+  assert.equal(chatStateMessage(undefined, 'ask', 0, false, undefined, undefined, { mode: true, ...o }).defaultEffortCapped, false);
+  const set = claudeDefaults(FILES, {}, files({ [FILES.user]: { maxEffortLevel: 'low', modelSettings: { 'claude-sonnet-5-5': { effortLevel: 'low' } } } }));
+  const fromFile = ownDefaults(set, 'claude-sonnet-5-5', {}, undefined, () => ({ model: 'claude-sonnet-5-5', effort: 'low' }));
+  assert.equal(chatStateMessage(undefined, 'ask', 0, false, undefined, undefined, { mode: true, ...fromFile, effortCap: cap }).defaultEffortCapped, false);
+  // Unknown or no level: nothing to call capped.
+  const unknown = ownDefaults(d, 'claude-sonnet-5-5', {}, undefined, () => undefined);
+  assert.equal(chatStateMessage(undefined, 'ask', 0, false, undefined, undefined, { mode: true, ...unknown, effortCap: cap }).defaultEffortCapped, false);
+});
+
 test("the mode's tooltip source: a file, or Claude Code's built-in mode, never empty", () => {
   const built = chatStateMessage(undefined, 'ask', 0, false, undefined, undefined, { mode: true });
   assert.equal(built.modeBuiltIn, true);

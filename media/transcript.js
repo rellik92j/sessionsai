@@ -503,11 +503,14 @@
       const whose = s.defaultEffortModel ? `${s.defaultEffortModel}'s own default` : "the model's own default";
       const ownWhy = !own
         ? ''
-        : s.defaultEffort
-          ? `No settings file sets an effort for ${ownModel}, so Claude Code runs it at ${whose}, ${effortName(s.defaultEffort)}, as Claude Code reports it.`
-          : s.defaultEffortNone
-            ? `No settings file sets an effort for ${ownModel}, and Claude Code reports no effort level for it.`
-            : `No settings file sets an effort for ${ownModel}, so Claude Code runs it at ${whose}. Claude Code has not said which level that is yet.`;
+        : s.defaultEffort && s.defaultEffortCapped
+          ? // Claude Code reports the level after any cap, so one at the cap may not be the model's own default.
+            `No settings file sets an effort for ${ownModel}, so Claude Code runs it at ${effortName(s.defaultEffort)} under ${s.effortCapOrg ? "your organization's cap" : 'the maxEffortLevel cap'}, as Claude Code reports it.`
+          : s.defaultEffort
+            ? `No settings file sets an effort for ${ownModel}, so Claude Code runs it at ${whose}, ${effortName(s.defaultEffort)}, as Claude Code reports it.`
+            : s.defaultEffortNone
+              ? `No settings file sets an effort for ${ownModel}, and Claude Code reports no effort level for it.`
+              : `No settings file sets an effort for ${ownModel}, so Claude Code runs it at ${whose}. Claude Code has not said which level that is yet.`;
       const skipped =
         own && s.defaultEffortSkipped
           ? `The top-level effortLevel (${effortName(s.defaultEffortSkipped)}) in your ~/.claude/settings.json counts only for older models, so Claude Code does not apply it to ${ownModel}.`

@@ -752,6 +752,9 @@ export function chatStateMessage(
     defaultEffortModel: own?.model ? shortModelName(own.model) : undefined,
     defaultEffortNone: own?.level === null,
     defaultEffortSkipped: own ? defaults?.effortUserSkipped : undefined,
+    // Claude Code reports a level already capped, so one equal to the cap may be the cap's rather than the model's own:
+    // the page names it as the level the model runs at under that cap.
+    defaultEffortCapped: !!own?.level && own.level === defaults?.effortCap?.value,
     // SA-236: managed settings fix the effort for this model, so the picker shows theirs and offers no other level.
     effortManaged: !!defaults?.effort && !!defaults.effortManaged,
     // SA-241: the highest level Claude Code runs this model at, and the file whose maxEffortLevel says so; or (SA-255)

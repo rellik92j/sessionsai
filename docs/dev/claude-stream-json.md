@@ -1710,7 +1710,10 @@ and `applied`. `applied.model` and `applied.effort` come from the resolver a tur
 
 With `--setting-sources project` instead, the user file is not read at all, so the `env` block's
 `ANTHROPIC_DEFAULT_HAIKU_MODEL` did not apply (`haiku` gave `claude-haiku-5-5`). The probe reads the user's own settings
-for that reason: a provider switch or a model variable set there applies to the chat too.
+for that reason: a provider switch or a model variable set there applies to the chat too. It reads no project or local
+settings, so a project's `env` block that changes what an alias resolves to (`ANTHROPIC_DEFAULT_<FAMILY>_MODEL`) is not
+in its answer, and the level it names for that alias can be another model's default. A user `apiKeyHelper` runs on each
+probe, as it does for any `claude` start.
 
 **Nothing is left behind.** `--no-session-persistence` wrote no session log and no folder under `projects/`, and the
 state file got no `projects` entry for the temp folder. A start still writes the state file and its backup (every start
