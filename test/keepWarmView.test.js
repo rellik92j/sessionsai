@@ -6,7 +6,19 @@ const fs = require('fs');
 const path = require('path');
 const { EventEmitter } = require('events');
 const { KeepWarm, COORD_MS, MIN_LEFT_MS, PING_TIMEOUT_MS, estimateKeepWarm } = require('../out/keepWarm');
-const { cacheExpiresWith, keepWarmView, keepWarmChoices, canStartKeepWarm, usd, toDurationId, keptWarmStatus, keptWarmSummary } = require('../out/keepWarmView');
+const {
+  cacheExpiresWith,
+  keepWarmView,
+  keepWarmChoices,
+  canStartKeepWarm,
+  usd,
+  toDurationId,
+  keptWarmStatus,
+  keptWarmSummary,
+  customKeepWarmPrompt,
+  parseKeepWarmHours,
+  checkKeepWarmHours,
+} = require('../out/keepWarmView');
 const { runOneShot, ONE_SHOT_ABORTED } = require('../out/claudeChat');
 const { TTL_1H, TTL_5M } = require('../out/usage');
 
@@ -141,7 +153,7 @@ test('the menu: Stop while kept warm, then each duration with refreshes, cost an
   const choices = keepWarmChoices(o);
   assert.deepEqual(
     choices.map((c) => c.label),
-    ['Keep warm for 30 min', 'Keep warm for 1 hour', 'Keep warm for 4 hours', 'Keep warm until I stop'],
+    ['Keep warm for 30 min', 'Keep warm for 1 hour', 'Keep warm for 4 hours', 'Keep warm until I stop', 'Keep warm for a custom time…'],
   );
   assert.equal(choices[0].description, 'no refresh needed in that time');
   const e1h = estimateKeepWarm({ model: o.model, contextTokens: o.contextTokens, ttlMs: TTL_1H, durationMs: 60 * MIN, sinceLastMs: 0 });
@@ -165,11 +177,58 @@ test('the menu: Stop while kept warm, then each duration with refreshes, cost an
   assert.match(keepWarmChoices({ ...o, ttlMs: TTL_5M })[3].description, /every 3 min/);
 });
 
+test('the menu ends with a custom number of hours: its estimate in the input box, as it is typed', () => {
+  const o = { model: 'claude-opus-5-5', contextTokens: 200_000, ttlMs: TTL_1H, sinceLastMs: 0, spendCapUsd: 1, time: (at) => `t${at}` };
+  const choices = keepWarmChoices(o);
+  const custom = choices.at(-1);
+  const e = estimateKeepWarm({ model: o.model, contextTokens: o.contextTokens, ttlMs: TTL_1H, sinceLastMs: 0 });
+  assert.equal(custom.label, 'Keep warm for a custom time…');
+  assert.equal(custom.description, 'enter a number of hours, up to 24');
+  assert.equal(custom.detail, choices[1].detail, 'the same cold-resume line as the others');
+  assert.deepEqual(custom.action, { start: true, custom: true });
+  assert.equal(custom.isDefault, undefined, 'never the default');
+  assert.equal(keepWarmChoices({ ...o, model: 'claude-unknown-9' }).at(-1).description, 'cost unknown: no price for claude-unknown-9');
+  // The box's prompt: the hours it takes, and what a refresh costs and how often, against the cap.
+  assert.equal(
+    customKeepWarmPrompt(o),
+    `Hours to keep the cache warm, above 0 and up to 24, such as 1.5. ${usd(e.perPing)} a refresh, every 50 min, up to the $1.00 cap.`,
+  );
+  assert.equal(customKeepWarmPrompt({ ...o, model: undefined }), 'Hours to keep the cache warm, above 0 and up to 24, such as 1.5. Up to $1.00 a run.');
+  // What is typed, checked: the run's end and its estimate, worked out as the fixed durations' are.
+  const e3h = estimateKeepWarm({ model: o.model, contextTokens: o.contextTokens, ttlMs: TTL_1H, durationMs: 3 * 60 * MIN, sinceLastMs: 0 });
+  assert.deepEqual(checkKeepWarmHours(o, '3', T0), { ms: 3 * 60 * MIN, message: `Kept warm until t${T0 + 3 * 60 * MIN}: about ${e3h.pings} refreshes, ${usd(e3h.total)}` });
+  assert.match(checkKeepWarmHours({ ...o, spendCapUsd: 0.05 }, '3', T0).message, /, stops at the \$0\.05 cap$/);
+  assert.match(checkKeepWarmHours(o, '0.25', T0).message, /: no refresh needed in that time$/);
+  assert.equal(checkKeepWarmHours(o, '', T0), undefined);
+  assert.deepEqual(checkKeepWarmHours(o, '-1', T0), { error: 'Enter a number of hours, such as 2 or 1.5.' });
+});
+
+test('custom hours: decimals and an "h" are read, anything not above 0 or over 24 is refused with the reason', () => {
+  const H = 60 * MIN;
+  assert.deepEqual(parseKeepWarmHours('2'), { ms: 2 * H });
+  assert.deepEqual(parseKeepWarmHours(' 1.5 '), { ms: 1.5 * H });
+  assert.deepEqual(parseKeepWarmHours('.5'), { ms: 0.5 * H });
+  assert.deepEqual(parseKeepWarmHours('3h'), { ms: 3 * H });
+  assert.deepEqual(parseKeepWarmHours('3 hours'), { ms: 3 * H });
+  assert.deepEqual(parseKeepWarmHours('24'), { ms: 24 * H });
+  assert.equal(parseKeepWarmHours(''), undefined);
+  assert.equal(parseKeepWarmHours('   '), undefined);
+  for (const bad of ['0', '0.0', '00']) {
+    assert.deepEqual(parseKeepWarmHours(bad), { error: 'Enter a number of hours above 0.' }, bad);
+  }
+  for (const bad of ['24.01', '100']) {
+    assert.deepEqual(parseKeepWarmHours(bad), { error: 'Enter at most 24 hours. For longer, choose Keep warm until I stop.' }, bad);
+  }
+  for (const bad of ['-1', 'two', '1,5', '1e3', '1.2.3', 'h', 'Infinity', 'NaN', '0x10']) {
+    assert.deepEqual(parseKeepWarmHours(bad), { error: 'Enter a number of hours, such as 2 or 1.5.' }, bad);
+  }
+});
+
 test('the menu marks the default duration, and an unknown setting falls back to 1 hour', () => {
   const o = { model: 'claude-opus-5-5', contextTokens: 200_000, ttlMs: TTL_1H, sinceLastMs: 0, spendCapUsd: 1, time: () => '14:30' };
   assert.deepEqual(keepWarmChoices(o).filter((c) => c.isDefault), [], 'none marked without a default');
   const four = keepWarmChoices({ ...o, defaultId: '4h' });
-  assert.deepEqual(four.map((c) => !!c.isDefault), [false, false, true, false]);
+  assert.deepEqual(four.map((c) => !!c.isDefault), [false, false, true, false, false]);
   assert.match(four[2].description, /^about \d+ refreshes, \$\d+\.\d+ · default$/);
   assert.doesNotMatch(four[1].description, /default/);
   assert.equal(keepWarmChoices({ ...o, defaultId: 'untilStopped' })[3].isDefault, true);

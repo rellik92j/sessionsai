@@ -1,7 +1,7 @@
 // What the transcript's prompt cache tile and top-bar timer show about keep-warm, and the choices its menu offers
 // (docs/dev/keep-alive.md section 9). No VS Code imports, so it can be unit-tested.
 
-import { COORD_MS, estimateKeepWarm, KeptWarm, MIN_LEFT_MS } from './keepWarm';
+import { COORD_MS, estimateKeepWarm, KeepWarmEstimate, KeptWarm, MIN_LEFT_MS } from './keepWarm';
 
 /** The tile's view of one session's keep-warm, as the page gets it. */
 export interface KeepWarmView {
@@ -102,19 +102,21 @@ export interface KeepWarmChoice {
   detail?: string;
   /** The duration claudeSessions.keepWarm.defaultDuration names: the menu has it selected, so Enter starts it. */
   isDefault?: boolean;
-  /** Start with this duration (undefined: until stopped), or stop. */
-  action: { start: true; durationMs?: number } | { stop: true };
+  /** Start with this duration (undefined: until stopped), ask for a number of hours first (`custom`), or stop. */
+  action: { start: true; durationMs?: number } | { start: true; custom: true } | { stop: true };
 }
 
-/** "every 50 min", "every 3 min". */
-const every = (ms: number): string => (ms >= 3_600_000 && ms % 3_600_000 === 0 ? `every ${ms / 3_600_000} h` : `every ${Math.round(ms / 60_000)} min`);
-
 /**
- * The keep-warm menu for a session: Stop while it is kept warm, then each duration with what it costs (refreshes and
- * their price, from src/prices.json) and what a cold resume would cost instead. `sinceLastMs` is how long ago the
- * cache was last refreshed, so the first refresh comes sooner. The `defaultId` duration says it is the default.
+ * The most hours the custom choice takes. A day covers any working session, longer runs are what "until I stop" is
+ * for, and a mistyped 100 should be refused rather than started. The spend cap bounds every run whatever its length.
  */
-export function keepWarmChoices(o: {
+export const MAX_CUSTOM_KEEP_WARM_HOURS = 24;
+
+/** The custom choice's label in the menu. */
+export const CUSTOM_KEEP_WARM_LABEL = 'Keep warm for a custom time…';
+
+/** What the menu's estimates are worked out from: the session's model, context and cache, and the spend cap. */
+export interface KeepWarmMenuInput {
   model?: string;
   contextTokens?: number;
   ttlMs: number;
@@ -125,7 +127,41 @@ export function keepWarmChoices(o: {
   defaultId?: KeepWarmDurationId;
   /** Formats a time of day for "Kept warm until"; the caller's locale. */
   time: (at: number) => string;
-}): KeepWarmChoice[] {
+}
+
+/** "every 50 min", "every 3 min". */
+const every = (ms: number): string => (ms >= 3_600_000 && ms % 3_600_000 === 0 ? `every ${ms / 3_600_000} h` : `every ${Math.round(ms / 60_000)} min`);
+
+const estimateFor = (o: KeepWarmMenuInput, durationMs: number | undefined): KeepWarmEstimate | undefined =>
+  o.model && o.contextTokens !== undefined
+    ? estimateKeepWarm({ model: o.model, contextTokens: o.contextTokens, ttlMs: o.ttlMs, durationMs, sinceLastMs: o.sinceLastMs })
+    : undefined;
+
+const costUnknown = (o: KeepWarmMenuInput): string => (o.model ? `cost unknown: no price for ${o.model}` : 'cost unknown');
+
+/** One run's estimate in a line: "about 3 refreshes, $0.45", with where the cap stops it, or what a refresh costs. */
+function estimateLine(o: KeepWarmMenuInput, est: KeepWarmEstimate, durationMs: number | undefined): string {
+  const cap = usd(o.spendCapUsd);
+  if (durationMs === undefined) {
+    return `${usd(est.perPing)} a refresh, ${every(est.intervalMs)}, up to the ${cap} cap`;
+  }
+  if (!est.pings) {
+    return 'no refresh needed in that time';
+  }
+  const capped = (est.total ?? 0) > o.spendCapUsd ? `, stops at the ${cap} cap` : '';
+  return `about ${est.pings} refresh${est.pings === 1 ? '' : 'es'}, ${usd(est.total ?? 0)}${capped}`;
+}
+
+const coldResumeLine = (est: KeepWarmEstimate): string =>
+  `A cold resume would cost ${usd(est.coldResume)} to write the context again, against ${usd(est.warmResume)} warm.`;
+
+/**
+ * The keep-warm menu for a session: Stop while it is kept warm, then each duration with what it costs (refreshes and
+ * their price, from src/prices.json) and what a cold resume would cost instead, then a custom number of hours.
+ * `sinceLastMs` is how long ago the cache was last refreshed, so the first refresh comes sooner. The `defaultId`
+ * duration says it is the default.
+ */
+export function keepWarmChoices(o: KeepWarmMenuInput): KeepWarmChoice[] {
   const out: KeepWarmChoice[] = [];
   const cur = o.current;
   if (cur?.active) {
@@ -135,37 +171,68 @@ export function keepWarmChoices(o: {
       action: { stop: true },
     });
   }
-  const cap = usd(o.spendCapUsd);
   for (const d of KEEP_WARM_DURATIONS) {
-    const est =
-      o.model && o.contextTokens !== undefined
-        ? estimateKeepWarm({ model: o.model, contextTokens: o.contextTokens, ttlMs: o.ttlMs, durationMs: d.ms, sinceLastMs: o.sinceLastMs })
-        : undefined;
-    let description: string;
-    let detail: string | undefined;
-    if (!est) {
-      description = o.model ? `cost unknown: no price for ${o.model}` : 'cost unknown';
-    } else {
-      if (d.ms === undefined) {
-        description = `${usd(est.perPing)} a refresh, ${every(est.intervalMs)}, up to the ${cap} cap`;
-      } else if (!est.pings) {
-        description = 'no refresh needed in that time';
-      } else {
-        const capped = (est.total ?? 0) > o.spendCapUsd ? `, stops at the ${cap} cap` : '';
-        description = `about ${est.pings} refresh${est.pings === 1 ? '' : 'es'}, ${usd(est.total ?? 0)}${capped}`;
-      }
-      detail = `A cold resume would cost ${usd(est.coldResume)} to write the context again, against ${usd(est.warmResume)} warm.`;
-    }
+    const est = estimateFor(o, d.ms);
+    const description = est ? estimateLine(o, est, d.ms) : costUnknown(o);
     const isDefault = d.id === o.defaultId;
     out.push({
       label: d.label,
       description: isDefault ? `${description} · default` : description,
-      detail,
+      detail: est && coldResumeLine(est),
       ...(isDefault ? { isDefault } : {}),
       action: { start: true, durationMs: d.ms },
     });
   }
+  const est = estimateFor(o, undefined);
+  out.push({
+    label: CUSTOM_KEEP_WARM_LABEL,
+    description: est ? `enter a number of hours, up to ${MAX_CUSTOM_KEEP_WARM_HOURS}` : costUnknown(o),
+    detail: est && coldResumeLine(est),
+    action: { start: true, custom: true },
+  });
   return out;
+}
+
+/** The custom choice's input box prompt: what one refresh costs, how often, and the cap. */
+export function customKeepWarmPrompt(o: KeepWarmMenuInput): string {
+  const est = estimateFor(o, undefined);
+  const hours = `Hours to keep the cache warm, above 0 and up to ${MAX_CUSTOM_KEEP_WARM_HOURS}, such as 1.5.`;
+  return est ? `${hours} ${usd(est.perPing)} a refresh, ${every(est.intervalMs)}, up to the ${usd(o.spendCapUsd)} cap.` : `${hours} Up to ${usd(o.spendCapUsd)} a run.`;
+}
+
+/**
+ * Reads what was typed in the custom choice's input box as hours: a number above 0 and up to
+ * MAX_CUSTOM_KEEP_WARM_HOURS, decimals allowed, an "h" or "hours" after it too. Undefined for an empty box.
+ */
+export function parseKeepWarmHours(text: string): { ms: number } | { error: string } | undefined {
+  const t = text.trim().replace(/\s*(h|hrs?|hours?)$/i, '');
+  if (!text.trim()) {
+    return undefined;
+  }
+  if (!/^(\d+(\.\d*)?|\.\d+)$/.test(t)) {
+    return { error: 'Enter a number of hours, such as 2 or 1.5.' };
+  }
+  const h = Number(t);
+  if (!(h > 0)) {
+    return { error: 'Enter a number of hours above 0.' };
+  }
+  if (h > MAX_CUSTOM_KEEP_WARM_HOURS) {
+    return { error: `Enter at most ${MAX_CUSTOM_KEEP_WARM_HOURS} hours. For longer, choose Keep warm until I stop.` };
+  }
+  return { ms: Math.round(h * 3_600_000) };
+}
+
+/**
+ * What the custom choice's input box says under what was typed: why it is refused, or when the run would end and its
+ * estimate ("Kept warm until 16:00: about 2 refreshes, $0.30"). Undefined for an empty box.
+ */
+export function checkKeepWarmHours(o: KeepWarmMenuInput, text: string, now: number): { ms: number; message: string } | { error: string } | undefined {
+  const r = parseKeepWarmHours(text);
+  if (!r || 'error' in r) {
+    return r;
+  }
+  const est = estimateFor(o, r.ms);
+  return { ms: r.ms, message: `Kept warm until ${o.time(now + r.ms)}: ${est ? estimateLine(o, est, r.ms) : costUnknown(o)}` };
 }
 
 /** The status bar's text while sessions are kept warm: "2 kept warm, $0.06"; undefined while none is. */

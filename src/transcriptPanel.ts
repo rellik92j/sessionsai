@@ -48,10 +48,14 @@ import { cacheExpiry, COORD_MS, DEFAULT_SPEND_CAP_USD, KeepWarm, KeptWarm, MIN_L
 import {
   cacheExpiresWith,
   canStartKeepWarm,
+  checkKeepWarmHours,
+  customKeepWarmPrompt,
   DEFAULT_KEEP_WARM_DURATION,
   KeepWarmChoice,
   keepWarmChoices,
   KeepWarmDurationId,
+  KeepWarmMenuInput,
+  parseKeepWarmHours,
   KeepWarmView,
   keepWarmView,
   keptWarmSummary,
@@ -861,8 +865,8 @@ export class TranscriptPanels {
   }
 
   /**
-   * The keep-warm menu: Stop while it is kept warm, and each duration with its estimate. Opened from the cache tile,
-   * the top-bar timer and the ⌄ menu. A cold cache gets a message instead: a refresh cannot bring it back.
+   * The keep-warm menu: Stop while it is kept warm, each duration with its estimate, and a custom number of hours.
+   * Opened from the cache tile, the top-bar timer, the ⌄ menu, the sidebar and the command palette. A cold cache gets a message instead: a refresh cannot bring it back.
    */
   async keepWarmMenu(session: SessionInfo): Promise<void> {
     const s = this.model.find(sessionKey(session)) ?? session;
@@ -883,7 +887,7 @@ export class TranscriptPanels {
     }
     const cap = spendCapSetting();
     const last = lastWarmed(st.lastRequest, cur?.lastPing);
-    const choices = keepWarmChoices({
+    const input: KeepWarmMenuInput = {
       model: st.model,
       contextTokens: st.contextTokens,
       ttlMs: st.ttlMs ?? cur?.ttlMs ?? 0,
@@ -892,22 +896,46 @@ export class TranscriptPanels {
       current: cur,
       defaultId: defaultDurationSetting(),
       time: timeOfDay,
-    });
+    };
+    const title = 'Keep Prompt Cache Warm';
     const picked = await pickKeepWarmChoice(
-      choices,
-      'Keep Prompt Cache Warm',
+      keepWarmChoices(input),
+      title,
       `A short refresh before the cache expires, so resuming reads the context instead of writing it again. Up to ${usd(cap)} a run.`,
     );
     if (!picked) {
       return;
     }
     const action = picked.action;
+    let durationMs = 'start' in action && !('custom' in action) ? action.durationMs : undefined;
+    if ('custom' in action) {
+      // A number of hours, with the run's end and estimate under the box as it is typed. Escape starts nothing, and
+      // leaves a run already going as it was.
+      const typed = await vscode.window.showInputBox({
+        title,
+        prompt: customKeepWarmPrompt(input),
+        placeHolder: 'Hours, such as 1.5',
+        validateInput: (text) => {
+          const r = checkKeepWarmHours(input, text, Date.now());
+          return !r
+            ? undefined
+            : 'error' in r
+              ? { message: r.error, severity: vscode.InputBoxValidationSeverity.Error }
+              : { message: r.message, severity: vscode.InputBoxValidationSeverity.Info };
+        },
+      });
+      const hours = typed === undefined ? undefined : parseKeepWarmHours(typed);
+      if (!hours || 'error' in hours) {
+        return;
+      }
+      durationMs = hours.ms;
+    }
     if (this.keepWarm.get(s.id)?.active) {
       // A new duration is a new run: the spend so far stays with the run it belonged to.
       this.keepWarm.stop(s.id);
     }
     if ('start' in action) {
-      const r = this.keepWarm.start(s.id, { durationMs: action.durationMs, spendCapUsd: cap });
+      const r = this.keepWarm.start(s.id, { durationMs, spendCapUsd: cap });
       if (r.ok) {
         this.keptWarm.add(s.id);
       } else {
