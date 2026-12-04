@@ -4113,6 +4113,42 @@ const SCENARIOS = [
     },
   },
   {
+    name: 'claude-user-effort-older-models-only',
+    prompt: "E2E the user's top-level effort is the default for an older model, not a newer one",
+    async run(ctx) {
+      // SA-235: Claude Code gives the user's own top-level effortLevel only to older models; newer ones start at theirs.
+      const userFile = path.join(ctx.s.claudeConfig, 'settings.json');
+      writeFileSync(userFile, JSON.stringify({ effortLevel: 'low' }));
+      try {
+        await withProjectSettings(
+          ctx,
+          async () => {
+            const frame = await openTranscript(ctx);
+            await chatHere(frame);
+            const effort = async () => {
+              const f = await transcript(ctx);
+              return { ...(await chatPicker(f, 'effort')), text: await chatPickerText(f, 'effort') };
+            };
+            const expectEffort = async (label, text, why) =>
+              waitFor(why, async () => {
+                const e = await effort();
+                return e.value === '' && e.label === label && e.text === text ? e : false;
+              }, 5_000).catch(async () => assert(false, `${why}: the effort picker shows ${JSON.stringify(await effort())}`));
+            // On the settings' older model: the user's level, saying where it is set.
+            const older = await expectEffort('Low', 'Low (Claude Code default)', "the user's effort for claude-opus-4-6");
+            assert(/~\/\.claude\/settings\.json/.test(older.title), `the effort tooltip reads: ${older.title}`);
+            // Opus, a newer model: its own default, which the chip does not claim to know.
+            await pickChatOption(await transcript(ctx), 'model', 'opus');
+            await expectEffort('Default', 'Default', 'no level claimed for Opus');
+          },
+          { model: 'claude-opus-4-6' },
+        );
+      } finally {
+        rmSync(userFile, { force: true });
+      }
+    },
+  },
+  {
     name: 'claude-managed-effort-wins',
     prompt: 'E2E a managed effort for the model wins over the level picked on the effort chip',
     async run(ctx) {
