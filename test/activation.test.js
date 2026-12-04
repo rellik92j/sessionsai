@@ -4529,6 +4529,36 @@ setInterval(() => {}, 1000);
     await waitFor(() => !alive(child), 'the process to exit');
     await waitFor(() => posted('chatState').at(-1)?.finishing === false, 'the reopened tab to show the usual bar');
     assert.equal(posted('chatState').at(-1).busy, false);
+    // SA-249: a stopped reply is not notified, nor are the ones above that finished with no tab showing them.
+    assert.deepEqual(state.infos, [], 'no reply-finished notification without a tab showing it, or after Stop');
+
+    // 2c. SA-249: the reply finishes while the reopened tab is not in front: one reply-finished notification, whose
+    // Show brings that tab back. In front, none.
+    const finished = () => state.infos.filter((m) => /^Claude finished replying in "/.test(m));
+    ({ child } = await openChat('slow five'));
+    state.panels.at(-1).dispose();
+    await state.commands['claudeSessions.openTranscript'](session);
+    const behind = state.panels.at(-1);
+    Object.assign(behind, { active: false, viewColumn: 2 });
+    const reveals = [];
+    behind.reveal = (...args) => reveals.push(args);
+    state.infoPick = (m, items) => (/finished replying/.test(m) ? items[0] : undefined);
+    fs.writeFileSync(release, '');
+    await waitFor(() => !alive(child), 'the process to exit');
+    await waitFor(() => finished().length, 'the reply-finished notification');
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(finished().length, 1, 'notified once');
+    assert.deepEqual(reveals, [[2, false]], 'Show brought the reopened tab back');
+    state.infoPick = undefined;
+    state.infos.length = 0;
+    ({ child } = await openChat('slow six'));
+    state.panels.at(-1).dispose();
+    await state.commands['claudeSessions.openTranscript'](session);
+    state.panels.at(-1).active = true;
+    fs.writeFileSync(release, '');
+    await waitFor(() => !alive(child), 'the process to exit');
+    await new Promise((r) => setTimeout(r, 150));
+    assert.deepEqual(state.infos, [], 'nothing notified while the reopened tab is in front');
 
     // 3. Window close mid-reply: the reply gets a grace period, then the interrupt; nothing outlives the window.
     ({ child } = await openChat('slow three'));
