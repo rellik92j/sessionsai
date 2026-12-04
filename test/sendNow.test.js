@@ -76,7 +76,6 @@ function makeChat(overrides = {}) {
 }
 
 const tick = () => new Promise((r) => setImmediate(r));
-const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const users = (chat) => chat.live.pieces.filter((p) => p.kind === 'user');
 const bubble = (chat, text) => users(chat).find((p) => p.text === text);
 const live = (chat) => renderLive(chat.live.pieces, !!chat.status.busy, [], undefined, undefined, undefined, !!chat.status.sendNow);
@@ -259,7 +258,9 @@ test('Stop after Send now: the queued one comes back, the sent one stays and run
   assert.deepEqual(unsent, [THIRD], 'and never handed back');
 });
 
-test('no turn comes for a sent message after the result: the chat takes it as answered and goes on', async () => {
+test('no turn comes for a sent message after the result: the chat takes it as answered and goes on', async (t) => {
+  // Mocked time: the 20 ms wait ends when the test ticks it, however slow the run is.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const { chat, child, logs } = await running({ earlyTurnWaitMs: 20 });
   child.say(...toolStream.slice(0, 7));
   chat.sendNow(bubble(chat, SECOND).id);
@@ -267,20 +268,23 @@ test('no turn comes for a sent message after the result: the chat takes it as an
   child.say(toolStream[7], ...toolStream.slice(9));
   await tick();
   assert.equal(chat.status.busy, true);
-  await wait(60);
+  t.mock.timers.tick(20);
+  await tick();
   assert.ok(logs.includes('No turn started for the message sent with Send now: taking it as answered.'));
   assert.deepEqual(child.users(), [FIRST, SECOND, THIRD]);
   chat.live.forget('');
   assert.equal(bubble(chat, SECOND), undefined, 'it goes at the next log read');
 });
 
-test('when the wait for a sent message gives up, its bubble goes at once and the next message keeps its own replay (SA-143)', async () => {
+test('when the wait for a sent message gives up, its bubble goes at once and the next message keeps its own replay (SA-143)', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const { chat, child } = await running({ earlyTurnWaitMs: 20 });
   child.say(...toolStream.slice(0, 7));
   chat.sendNow(bubble(chat, SECOND).id);
   child.say(toolStream[7], ...toolStream.slice(9));
   await tick();
-  await wait(60);
+  t.mock.timers.tick(20);
+  await tick();
   assert.deepEqual(child.users(), [FIRST, SECOND, THIRD], 'the next queued message went');
   assert.equal(bubble(chat, SECOND), undefined, 'gone before any log read');
   // The next message's replay names its own bubble, not the one taken as answered.
