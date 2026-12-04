@@ -32,10 +32,11 @@ export interface ClaudeDefaults {
   /** `effortLevel`, or the CLAUDE_CODE_EFFORT_LEVEL environment variable, which wins over it. */
   effort?: FromSettings;
   /**
-   * The effort for each model some file sets one for under `modelSettings.<model>.effortLevel` (SA-234), by the model's
-   * canonical name (canonicalModel), after Claude Code's precedence: see effortForModel. Unset when no file sets one.
+   * Each file's `modelSettings.<model>.effortLevel` values (SA-234), highest precedence first, for effortForModel to
+   * match against a model when it is asked (SA-237: an alias key can only be matched once the chat's model is known).
+   * Unset when no file sets one.
    */
-  effortByModel?: Record<string, FromSettings>;
+  effortLayers?: EffortLayer[];
   /**
    * The models Claude Code keeps at their own default effort on this install whatever the user's top-level
    * `effortLevel` says (its launch pin, SA-235): see LAUNCH_PINNED. Read only when that value is the `effort` here.
@@ -43,10 +44,31 @@ export interface ClaudeDefaults {
   launchPinned?: string[];
 }
 
+/** One settings file's per-model efforts, and the top-level level that decides for a model it does not name. */
+export interface EffortLayer {
+  source: SettingsSource;
+  /** The file's `modelSettings` entries that set a valid `effortLevel`, in the order written, each key as written. */
+  entries: { key: string; value: string }[];
+  /** The file's top-level `effortLevel`, except in the user's file: Claude Code keeps that one apart (SA-235). */
+  top?: string;
+}
+
 /**
- * The full model each alias `claude --model` takes stands for, as Claude Code 2.1.336's own model catalog gives it for
- * Anthropic's API. Only a fallback: the ANTHROPIC_DEFAULT_<FAMILY>_MODEL variable wins, and a running chat's report of
- * the model it resolved wins over both (aliasResolvesTo).
+ * What a running chat has reported of the model a caller asks effortForModel about (SA-237). Passed only when the
+ * model is the one the chat reported. `alias`: the alias the chat was started on or switched to (`opus`), which Claude
+ * Code so resolved to that model.
+ */
+export interface ModelReport {
+  alias?: string;
+}
+
+/**
+ * The full model each alias `claude --model` takes stands for, copied by hand from Claude Code 2.1.336's own model
+ * catalog for Anthropic's API (its alias resolver falls back to these when its served catalog names none). Claude Code
+ * can point an alias elsewhere without a release of this extension: a newer catalog, another provider, or the
+ * ANTHROPIC_DEFAULT_<FAMILY>_MODEL variable, which wins here too. So this is only the fallback for a model no chat has
+ * reported yet: once a chat reports its model, an alias key is matched by family (aliasKeyMatches). Refresh it when a
+ * Claude Code release moves an alias: a chat started with `--model <alias>` reports the full name in its `init`.
  */
 export const ALIAS_MODELS: Readonly<Record<string, string>> = {
   opus: 'claude-opus-5-5',
@@ -62,6 +84,7 @@ const bareModel = (name: string): string => name.trim().toLowerCase().replace(/\
  * The name Claude Code matches `modelSettings` keys and the running model by: lower case, no `[1m]` suffix, and an
  * alias (`opus`) as the full model it stands for (the ANTHROPIC_DEFAULT_OPUS_MODEL variable, else ALIAS_MODELS). So
  * `opus`, `opus[1m]`, `claude-opus-5-5` and `claude-opus-5-5[1m]` all name one model. Undefined for an empty name.
+ * Any case: Claude Code 2.1.336 lower-cases a key, full name or alias, before it matches it (SA-237).
  */
 export function canonicalModel(name: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
   const bare = bareModel(name);
@@ -173,17 +196,23 @@ function userEffortApplies(name: string, pinned: readonly string[] = []): boolea
 
 /**
  * The effort a Claude Code chat on `model` starts with when it is given no --effort (SA-234), as Claude Code decides it:
- * the CLAUDE_CODE_EFFORT_LEVEL variable, then the `modelSettings` effort for that model (effortByModel), then a
+ * the CLAUDE_CODE_EFFORT_LEVEL variable, then the `modelSettings` effort for that model (effortLayers), then a
  * top-level `effortLevel`. The user's own top-level value counts only for the models Claude Code still applies it to
  * (SA-235, userEffortApplies); for any other, and for an unknown model, the model's own default decides, which is not
- * known here. Unset when none says.
+ * known here. `report`: the chat reported `model` as the one it runs, which lets an alias key match it by family
+ * (SA-237, aliasKeyMatches). Unset when none says.
  */
-export function effortForModel(d: ClaudeDefaults | undefined, model: string | undefined, env: NodeJS.ProcessEnv = process.env): FromSettings | undefined {
+export function effortForModel(
+  d: ClaudeDefaults | undefined,
+  model: string | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+  report?: ModelReport,
+): FromSettings | undefined {
   if (!d || d.effort?.source === 'env') {
     return d?.effort;
   }
   const name = model ? canonicalModel(model, env) : undefined;
-  const own = name && d.effortByModel && Object.hasOwn(d.effortByModel, name) ? d.effortByModel[name] : undefined;
+  const own = name && d.effortLayers ? perModelEffort(d.effortLayers, name, env, report) : undefined;
   if (own || d.effort?.source !== 'user') {
     return own ?? d.effort;
   }
@@ -197,9 +226,71 @@ export function effortForModel(d: ClaudeDefaults | undefined, model: string | un
  * the chip does not override it. Unset when no managed file sets one for the model, or CLAUDE_CODE_EFFORT_LEVEL is set
  * (that variable wins over every file here, as effortForModel has it).
  */
-export function managedEffort(d: ClaudeDefaults | undefined, model: string | undefined, env: NodeJS.ProcessEnv = process.env): FromSettings | undefined {
-  const e = effortForModel(d, model, env);
+export function managedEffort(
+  d: ClaudeDefaults | undefined,
+  model: string | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+  report?: ModelReport,
+): FromSettings | undefined {
+  const e = effortForModel(d, model, env, report);
   return e?.source === 'managed' ? e : undefined;
+}
+
+/**
+ * The per-model effort for `name`, a canonical model name, as Claude Code 2.1.336 works it out: from the most specific
+ * file down, the first that sets an effort for the model under `modelSettings`, or sets a top-level `effortLevel` (not
+ * the user's own), decides. So a project's top-level `effortLevel` wins over a per-model one in the user's file. Within
+ * one file, a key that is already the canonical name (`claude-opus-5-5`) wins over one that only resolves to it (`opus`,
+ * `Claude-Opus-5-5`, `claude-opus-5-5[1m]`); among those, the first written. Undefined when no file names the model.
+ */
+function perModelEffort(layers: readonly EffortLayer[], name: string, env: NodeJS.ProcessEnv, report: ModelReport | undefined): FromSettings | undefined {
+  const matching = layers.map((l) => l.entries.filter((e) => aliasKeyMatches(e.key, name, env, report)));
+  if (!matching.some((m) => m.length)) {
+    return undefined;
+  }
+  for (const [i, l] of layers.entries()) {
+    const hit = matching[i].find((e) => e.key === name) ?? matching[i][0];
+    if (hit) {
+      return { value: hit.value, source: l.source, key: hit.key };
+    }
+    if (l.top) {
+      return { value: l.top, source: l.source };
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Whether the `modelSettings` key `key` names `name`, a canonical model name. Claude Code resolves an alias key (`opus`)
+ * to the model the alias stands for on that install, which this extension can only copy (ALIAS_MODELS) until a chat
+ * reports its model (SA-237). Once one has (`report`), an alias key also names:
+ * - the reported model, when the chat was started on or switched to that alias: Claude Code resolved it so;
+ * - any model of the alias's family no older than the one ALIAS_MODELS has for it, unless the alias's
+ *   ANTHROPIC_DEFAULT_<FAMILY>_MODEL variable says which model it is. An alias only moves on to newer models, so a newer
+ *   one reported means the copied table is behind; an older Opus picked by its full name is not what `opus` stands for.
+ */
+function aliasKeyMatches(key: string, name: string, env: NodeJS.ProcessEnv, report: ModelReport | undefined): boolean {
+  if (canonicalModel(key, env) === name) {
+    return true;
+  }
+  const alias = bareModel(key);
+  if (!report || !Object.hasOwn(ALIAS_MODELS, alias)) {
+    return false;
+  }
+  if (report.alias !== undefined && bareModel(report.alias) === alias) {
+    return true;
+  }
+  if (modelOf(env[`ANTHROPIC_DEFAULT_${alias.toUpperCase()}_MODEL`])) {
+    return false;
+  }
+  const version = (model: string): RegExpExecArray | null => /^claude-([a-z]+)-(\d{1,2})(?:-(\d{1,2}))?$/.exec(claudeModelBase(model) ?? '');
+  const m = version(name);
+  const t = version(ALIAS_MODELS[alias]);
+  if (!m || !t || m[1] !== alias) {
+    return false;
+  }
+  const [major, minor, tMajor, tMinor] = [Number(m[2]), Number(m[3] ?? 0), Number(t[2]), Number(t[3] ?? 0)];
+  return major > tMajor || (major === tMajor && minor >= tMinor);
 }
 
 /** The settings files Claude Code reads for a session in a folder, highest precedence first. */
@@ -347,9 +438,9 @@ export function claudeDefaults(
       out.launchPinned = pinned;
     }
   }
-  const byModel = effortsByModel(read1, env);
-  if (byModel) {
-    out.effortByModel = byModel;
+  const effortLayers = read1.map((l) => effortLayer(l.source, l.settings, env));
+  if (effortLayers.some((l) => l.entries.length)) {
+    out.effortLayers = effortLayers;
   }
   return out;
 }
@@ -367,58 +458,27 @@ function launchPinned(config: Record<string, unknown> | undefined): string[] {
 }
 
 /**
- * Each file's `modelSettings.<model>.effortLevel` values, by canonical model name. Within one file, a key that is
- * already the canonical name (`claude-opus-5-5`) wins over one that only resolves to it (`opus`, `claude-opus-5-5[1m]`);
- * among those, the first written.
+ * A settings file's `modelSettings.<model>.effortLevel` values, each under the key as written, and its top-level
+ * `effortLevel` unless it is the user's file (Claude Code keeps that one apart, as the value for a model no file names).
+ * An entry whose key is no model name, or whose level is not one, is left out.
  */
-function modelEfforts(s: Record<string, unknown>, env: NodeJS.ProcessEnv): Map<string, { value: string; key: string }> {
-  const out = new Map<string, { value: string; key: string }>();
-  const ms = s.modelSettings;
+function effortLayer(source: SettingsSource, s: Record<string, unknown> | undefined, env: NodeJS.ProcessEnv): EffortLayer {
+  const layer: EffortLayer = { source, entries: [] };
+  const top = s && source !== 'user' ? effortOf(s.effortLevel) : undefined;
+  if (top) {
+    layer.top = top;
+  }
+  const ms = s?.modelSettings;
   if (!ms || typeof ms !== 'object' || Array.isArray(ms)) {
-    return out;
+    return layer;
   }
   for (const [key, entry] of Object.entries(ms as Record<string, unknown>)) {
     const value = entry && typeof entry === 'object' && !Array.isArray(entry) ? effortOf((entry as Record<string, unknown>).effortLevel) : undefined;
-    const name = value && modelOf(key) ? canonicalModel(key, env) : undefined;
-    if (value && name && (key === name || !out.has(name))) {
-      out.set(name, { value, key });
+    if (value && modelOf(key) && canonicalModel(key, env)) {
+      layer.entries.push({ key, value });
     }
   }
-  return out;
-}
-
-/**
- * The effort for each model some file sets one for under `modelSettings`, as Claude Code 2.1.336 works it out: from the
- * most specific source down, the first file that sets an effort for the model under `modelSettings`, or sets a top-level
- * `effortLevel`, decides. So a project's top-level `effortLevel` wins over a per-model one in the user's file, and the
- * user's own top-level value only counts for a model none of its files names. Undefined when no file names a model.
- */
-function effortsByModel(
-  layers: { source: SettingsSource; settings: Record<string, unknown> | undefined }[],
-  env: NodeJS.ProcessEnv,
-): Record<string, FromSettings> | undefined {
-  const perLayer = layers.map((l) => (l.settings ? modelEfforts(l.settings, env) : new Map<string, { value: string; key: string }>()));
-  const names = new Set(perLayer.flatMap((m) => [...m.keys()]));
-  if (!names.size) {
-    return undefined;
-  }
-  const out: Record<string, FromSettings> = {};
-  for (const name of names) {
-    for (const [i, l] of layers.entries()) {
-      const own = perLayer[i].get(name);
-      if (own) {
-        out[name] = { value: own.value, source: l.source, key: own.key };
-        break;
-      }
-      // Not the user's top-level effortLevel: Claude Code keeps it apart, as the value for a model no file names.
-      const top = l.settings && l.source !== 'user' ? effortOf(l.settings.effortLevel) : undefined;
-      if (top) {
-        out[name] = { value: top, source: l.source };
-        break;
-      }
-    }
-  }
-  return out;
+  return layer;
 }
 
 /** Where each source is, as a picker's tooltip names it. */
