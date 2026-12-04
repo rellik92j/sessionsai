@@ -16,7 +16,17 @@ export interface LoggedQuestion {
   preview?: string;
   /** Notes the user added to their answer, or in place of one. */
   notes?: string;
+  /** Why the question got no answer, when the log says (see UnansweredReason). A question with one has no `answer`. */
+  unanswered?: UnansweredReason;
 }
+
+/**
+ * Why a logged question got no answer. The first three are Claude Code's own `annotations[question].unanswered`
+ * values (2.1.336): the user skipped it, sent a chat message instead, or closed the card. `no_preference` is the
+ * `[No preference]` answer Claude Code stores for a question left without one, and `none` an answer that only says
+ * the question went unanswered, without saying how.
+ */
+export type UnansweredReason = 'skipped' | 'replied_in_chat' | 'dismissed' | 'no_preference' | 'none';
 
 /** A logged AskUserQuestion call: its questions and how the call ended. */
 export interface LoggedAsk {
@@ -38,6 +48,21 @@ const MAX_PREVIEW = 4000;
 const MAX_NOTES = 2000;
 /** The answer Claude Code records for a question the user gave notes on and picked nothing for. */
 const NOTES_ONLY = '(notes only)';
+/** The reasons Claude Code records in `annotations[question].unanswered`; any other value is treated as absent. */
+const UNANSWERED_REASONS: readonly UnansweredReason[] = ['skipped', 'replied_in_chat', 'dismissed'];
+/**
+ * Answers that say the question went unanswered rather than answer it: the start of each of the texts Claude Code
+ * reserves for that (2.1.336), and the reason the card gives for it. `[No preference]` is also a label Claude Code
+ * refuses on an option, so it is never a pick.
+ */
+const UNANSWERED_ANSWERS: readonly [string, UnansweredReason][] = [
+  ['[No preference]', 'no_preference'],
+  ['[User dismissed', 'dismissed'],
+  ['[User did not answer this question', 'none'],
+  ['The user did not answer this question.', 'none'],
+];
+/** How the text Claude gets names the skipped questions, by their place in the call: `question 1, question 3`. */
+const SKIPPED_IN_TEXT = / The user skipped ((?:question \d+(?:, )?)+); a skip is not a yes\./;
 
 const cap = (s: string, max: number) => (s.length > max ? `${s.slice(0, max).trimEnd()}…` : s);
 
@@ -70,6 +95,8 @@ export function loggedAsk(input: unknown): LoggedAsk | undefined {
  * `annotations`, keyed the same way (`{preview?, notes?}`); without that object (an older log, a record with several
  * results) all three are read from the text Claude got (see answersInText), with the call's `input` saying which
  * options had a preview. A question with notes and no answer still counts as answered, as Claude Code tells Claude.
+ * Why a question went unanswered comes from its annotation's `unanswered`, else from an answer that only says so
+ * (`[No preference]` and the like), else from the text's list of skipped questions; such a question has no answer.
  */
 export function answerLoggedAsk(ask: LoggedAsk, resultText: string, isError: boolean, useResult?: unknown, input?: unknown): void {
   if (isError) {
@@ -82,16 +109,25 @@ export function answerLoggedAsk(ask: LoggedAsk, resultText: string, isError: boo
   const logged = obj(result?.answers);
   const annotations = obj(result?.annotations);
   const fromText = logged ? undefined : answersInText(resultText, ask.questions, input);
+  const skippedInText = logged ? undefined : skippedQuestions(resultText, ask.questions, input);
   for (const q of ask.questions) {
     const a = logged ? logged[q.question] : fromText?.get(q.question)?.answer;
     const answer = typeof a === 'string' ? a : Array.isArray(a) ? a.filter((x) => typeof x === 'string').join(', ') : undefined;
     const note = logged ? obj(annotations?.[q.question]) : fromText?.get(q.question);
     const preview = text(note?.preview);
     const notes = text(note?.notes)?.trim();
-    if (answer !== undefined && answer.trim() && !(answer === NOTES_ONLY && notes)) {
+    // Claude Code's own reason first, then an answer that only says there was none, then the text's list of skips.
+    const reason = logged ? UNANSWERED_REASONS.find((r) => r === obj(annotations?.[q.question])?.unanswered) : undefined;
+    const stoodIn = answer !== undefined ? UNANSWERED_ANSWERS.find(([start]) => answer.trimStart().startsWith(start))?.[1] : undefined;
+    const unanswered = reason ?? stoodIn ?? (skippedInText?.has(q.question) ? 'skipped' : undefined);
+    if (unanswered) {
+      // The card says why instead of showing the stand-in answer, and no preview with it (Claude Code drops a skipped
+      // question's preview from the text Claude gets). Notes are still shown.
+      q.unanswered = unanswered;
+    } else if (answer !== undefined && answer.trim() && !(answer === NOTES_ONLY && notes)) {
       q.answer = answer;
     }
-    if (preview) {
+    if (preview && !unanswered) {
       q.preview = cap(preview.replace(/^\n+|\s+$/g, ''), MAX_PREVIEW);
     }
     if (notes) {
@@ -99,6 +135,28 @@ export function answerLoggedAsk(ask: LoggedAsk, resultText: string, isError: boo
     }
   }
   ask.outcome = ask.questions.some((q) => q.answer !== undefined || q.notes !== undefined) ? 'answered' : 'unanswered';
+}
+
+/**
+ * The questions the text Claude got names as skipped (` The user skipped question 1, question 3; a skip is not a
+ * yes.`), by their place in the call's input, or in `questions` when the input has no list. A skipped question has no
+ * pair in that text, so without a `toolUseResult` this is the only sign of it.
+ */
+function skippedQuestions(resultText: string, questions: readonly LoggedQuestion[], input: unknown): Set<string> | undefined {
+  const m = SKIPPED_IN_TEXT.exec(resultText);
+  if (!m) {
+    return undefined;
+  }
+  const list = obj(input)?.questions;
+  const asked = Array.isArray(list) ? list.map((raw) => text(obj(raw)?.question)) : questions.map((q) => q.question);
+  const skipped = new Set<string>();
+  for (const n of m[1].match(/\d+/g) ?? []) {
+    const question = asked[Number(n) - 1];
+    if (question) {
+      skipped.add(question);
+    }
+  }
+  return skipped;
 }
 
 /** What the text Claude got says about one question. */
@@ -214,6 +272,15 @@ function readPair(pair: string, notesAllowed: boolean, previewLabels: readonly s
   return out;
 }
 
+/** What the card says in place of the answer for a question that got none. */
+const UNANSWERED_LABEL: Record<UnansweredReason, string> = {
+  skipped: 'Skipped',
+  replied_in_chat: 'Answered in chat',
+  dismissed: 'Dismissed',
+  no_preference: 'No preference',
+  none: 'Not answered',
+};
+
 /**
  * A logged AskUserQuestion as the transcript shows it: the chat's answered question card, each question with the
  * answer it got, and how the call ended. `callId` marks a card still without a result, which the page hides while the
@@ -225,7 +292,12 @@ export function renderLoggedAsk(ask: LoggedAsk, callId?: string): string {
   const body = ask.questions
     .map((q) => {
       const legend = `${q.header ? `<span class="ask-header">${escapeHtml(q.header)}</span>` : ''}<span class="ask-question">${escapeHtml(q.question)}</span>`;
-      const reply = q.answer !== undefined ? `<div class="ask-reply">${escapeHtml(q.answer)}</div>` : '';
+      const reply =
+        q.unanswered !== undefined
+          ? `<div class="ask-reply ask-unanswered"><i class="codicon codicon-circle-slash" aria-hidden="true"></i><span>${UNANSWERED_LABEL[q.unanswered]}</span></div>`
+          : q.answer !== undefined
+            ? `<div class="ask-reply">${escapeHtml(q.answer)}</div>`
+            : '';
       // The preview is shown as the text it is, never as markup, whatever Claude wrote in it.
       const preview = q.preview !== undefined ? `<pre class="ask-preview" aria-label="Selected preview">${escapeHtml(q.preview)}</pre>` : '';
       const notes = q.notes !== undefined ? `<div class="ask-notes"><span class="ask-notes-label">Notes:</span> ${escapeHtml(q.notes)}</div>` : '';

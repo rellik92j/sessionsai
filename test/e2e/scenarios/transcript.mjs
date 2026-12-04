@@ -235,6 +235,34 @@ function questionPreviewLog(log) {
   log.text(24, 'A boxed sign with a thicker frame it is.');
 }
 
+const QUESTION_UNANSWERED_PROMPT = 'E2E transcript question left unanswered';
+
+/**
+ * An AskUserQuestion answered in part: one option picked, one question skipped (`[No preference]`, with Claude Code's
+ * `unanswered: "skipped"`), one with `[No preference]` alone, and one dismissed, as
+ * test/fixtures/claude-code/ask-user-question-unanswered.jsonl has them.
+ */
+function questionUnansweredLog(log) {
+  log.user(0, QUESTION_UNANSWERED_PROMPT);
+  const option = (label) => ({ label, description: label });
+  const questions = [
+    { question: 'Which wood for the shed?', header: 'Wood', multiSelect: false, options: [option('Oak'), option('Pine')] },
+    { question: 'Which roof?', header: 'Roof', multiSelect: false, options: [option('Flat'), option('Pitched')] },
+    { question: 'Which gutter?', header: 'Gutter', multiSelect: false, options: [option('Metal'), option('Plastic')] },
+    { question: 'Which floor?', header: 'Floor', multiSelect: false, options: [option('Slab'), option('Boards')] },
+  ];
+  const ask = log.tool(6, 'AskUserQuestion', { questions });
+  const answers = { 'Which wood for the shed?': 'Oak', 'Which roof?': '[No preference]', 'Which gutter?': '[No preference]', 'Which floor?': '[User dismissed the question]' };
+  const annotations = { 'Which roof?': { unanswered: 'skipped' }, 'Which floor?': { unanswered: 'dismissed' } };
+  log.result(
+    20,
+    ask,
+    'The user answered: "Which wood for the shed?"="Oak", "Which floor?"="[User dismissed the question]". Read the answers carefully. The user skipped question 2, question 3; a skip is not a yes.',
+    { extra: { toolUseResult: { questions, answers, annotations } } },
+  );
+  log.text(24, 'Oak it is; I will pick the rest.');
+}
+
 // ---------- logged plans ----------
 
 const PLAN_PROMPT = 'E2E transcript plan cards';
@@ -1044,6 +1072,31 @@ export default {
         const notes = (await card.locator('.ask-notes').innerText()).replace(/\s+/g, ' ').trim();
         assert(notes === `Notes: ${SIGN_NOTES}`, `the user's notes should show; they read "${notes}"`);
         assert(/Answered/.test(await card.locator('.perm-outcome').innerText()), 'the card says the question was answered');
+      },
+    },
+    {
+      name: 'transcript-question-unanswered',
+      prompt: QUESTION_UNANSWERED_PROMPT,
+      log: (info) => logOf(info, (log) => questionUnansweredLog(log)),
+      async run(ctx) {
+        await openTranscript(ctx);
+        const card = (await page(ctx)).locator('.logged-ask');
+        assert((await card.count()) === 1, 'the logged question is drawn as an answered card');
+        const replies = (await card.locator('.ask-reply').allInnerTexts()).map((t) => t.trim());
+        const want = ['Oak', 'Skipped', 'No preference', 'Dismissed'];
+        assert(JSON.stringify(replies) === JSON.stringify(want), `the replies should read ${JSON.stringify(want)}; they read ${JSON.stringify(replies)}`);
+        assert(!/\[No preference\]|User dismissed/.test(await card.innerText()), 'no stand-in answer shows as it was stored');
+        // A question with no answer is set apart from a picked option: muted, in italics, with an icon.
+        const picked = card.locator('.ask-reply:not(.ask-unanswered)');
+        const none = card.locator('.ask-reply.ask-unanswered');
+        assert((await picked.count()) === 1 && (await none.count()) === 3, 'one picked option and three unanswered questions');
+        const style = (loc) => loc.evaluate((el) => ({ color: getComputedStyle(el).color, fontStyle: getComputedStyle(el).fontStyle }));
+        const a = await style(picked);
+        const b = await style(none.first());
+        assert(b.fontStyle === 'italic' && a.fontStyle !== 'italic', `only the unanswered ones are in italics; ${JSON.stringify({ a, b })}`);
+        assert(a.color !== b.color, `an unanswered question is muted; both are ${a.color}`);
+        assert((await none.first().locator('.codicon-circle-slash').count()) === 1, 'an unanswered question has its icon');
+        assert(/Answered/.test(await card.locator('.perm-outcome').innerText()), 'a card with one answer is answered');
       },
     },
     {
