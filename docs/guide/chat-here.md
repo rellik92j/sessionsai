@@ -104,7 +104,7 @@ The highlighted button is the mode the chat was in before you picked Plan, or As
 
 When Claude asks you questions before it goes on (its AskUserQuestion tool, common when planning), they come as a card too, in every mode but Decline prompts: each question with its choices, check boxes where more than one may be picked, and **Other** with a box for your own answer. **Send answers** sends them once every question has one, and Claude carries on with them; **Skip** answers nothing and Claude carries on without.
 
-Once Claude has your answers, the card moves up into the conversation, where Claude asked, and shows each question with the answer you gave, so whatever Claude writes next, and its next question, follows below. Questions asked in earlier sessions, or in the terminal, show the same way when you open their transcript, with **Not answered** for questions that were skipped. Hiding tool calls leaves them in view.
+Once Claude has your answers, the card moves up into the conversation, where Claude asked, and shows each question with the answer you gave, so whatever Claude writes next, and its next question, follows below. Questions asked in earlier sessions, or in the terminal, show the same way when you open their transcript, with **Not answered** for questions that were skipped. When you answered in the terminal and the option you picked had a preview (a mockup or a code snippet Claude drew for it), the preview shows under your answer, and so do any notes you added. Hiding tool calls leaves them in view.
 
 ### Cards nobody can answer
 

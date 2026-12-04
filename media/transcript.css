@@ -1455,6 +1455,20 @@ body.has-composer .fab { bottom: calc(var(--composer-h, 110px) + 12px); }
 .logged-ask[hidden] { display: none; }
 .ask-told { white-space: pre-wrap; word-break: break-word; }
 .ask-reply { margin-top: 2px; padding-left: 10px; border-left: 2px solid var(--hairline); white-space: pre-wrap; word-break: break-word; }
+/* A logged answer's selected preview (a mockup or a snippet, kept as plain text) and the user's notes (SA-231). */
+.ask-preview {
+  margin: 4px 0 0 12px;
+  padding: 6px 8px;
+  max-height: 240px;
+  overflow: auto;
+  border-radius: 4px;
+  background: var(--vscode-textCodeBlock-background);
+  font-family: var(--vscode-editor-font-family);
+  font-size: var(--vscode-editor-font-size);
+  white-space: pre;
+}
+.ask-notes { margin-top: 4px; padding-left: 12px; white-space: pre-wrap; word-break: break-word; }
+.ask-notes-label { color: var(--muted); }
 
 .chat-typing { display: inline-flex; gap: 4px; padding: 8px 0; }
 .chat-typing span {
