@@ -74,7 +74,7 @@ A call you denied stays declined in the [transcript](transcripts.md#reading-a-se
 A card for a file edit (Claude's Edit, MultiEdit or Write tools) has two more buttons, on the card waiting for your answer:
 
 - **View diff** opens a diff beside the transcript: the file as it is now on the left (empty for a new file), and the file with Claude's change on the right. If the change can't apply as proposed, for example because the text it replaces is no longer in the file, the card says so.
-- **Edit, then allow** opens the same diff with the right side editable. Change it as you like, then press **Allow with my edits** on the card. The edit runs with your text, saved or not, and Claude is told you changed it, though not how. If you leave the text as Claude proposed it, it runs as proposed. If you change it back to the file as it is, nothing runs: Claude is told you kept the file as it is, and the card says so.
+- **Edit, then allow** opens the same diff with the right side editable. Change it as you like, then press **Allow with my edits** on the card. The edit runs with your text, saved or not, and Claude is told you changed it, though not how. If you leave the text as Claude proposed it, it runs as proposed. If you change it back to the file as it is, nothing runs: Claude is told you kept the file as it is, and the card says so. The call shows as declined, both while the reply runs and in the transcript.
 
 Answering the card in any way closes its diffs. Closing a diff yourself answers nothing. Closing the editable one drops your edits, and the card offers **Edit, then allow** again.
 

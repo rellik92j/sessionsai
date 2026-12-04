@@ -275,4 +275,18 @@ test('Allow with my edits on the file edited back to what it is: a deny saying t
   assert.deepEqual(JSON.parse(line).response.response, { behavior: 'deny', message: 'The user reviewed the change and kept the file as it is.' });
   assert.equal(live.keptFileLine('req-e1'), undefined, 'already answered');
   assert.match(renderLive(live.pieces, true), /perm-outcome denied[\s\S]*Denied\. You kept the file as it is/);
+
+  // Claude Code's error result for the kept call: the live row reads Declined, not Failed, as the logged one does (SA-238).
+  const edit = live.pieces.find((p) => p.kind === 'tool' && p.name === 'Edit');
+  assert.ok(edit?.toolUseId, 'the Edit call has a live row');
+  live.apply({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: edit.toolUseId, is_error: true, content: KEPT_MESSAGE }] }, uuid: 'kept-1' });
+  assert.equal(live.pieces.find((p) => p.kind === 'tool' && p.toolUseId === edit.toolUseId).status, 'denied');
+  assert.match(renderLive(live.pieces, true), /class="chat-tool denied"[\s\S]*?<span class="tool-name">Edit<\/span>[\s\S]*?title="Declined"/);
+
+  // The result's text alone, with no card this chat answered (one it never had the call's id for): declined too.
+  const other = new LiveChat();
+  other.addUser('go', false);
+  other.apply({ type: 'assistant', message: { id: 'm-k', role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_K1', name: 'Edit', input: { file_path: FILE, old_string: 'helo world', new_string: 'hello world' } }] }, uuid: 'k-1' });
+  other.apply({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_K1', is_error: true, content: KEPT_MESSAGE }] }, uuid: 'k-2' });
+  assert.equal(other.pieces.find((p) => p.kind === 'tool').status, 'denied');
 });

@@ -2437,6 +2437,77 @@ const SCENARIOS = [
     },
   },
   {
+    // Edit, then allow on an Edit card, with the change edited back to the file as it is (SA-123): the card is denied
+    // with the kept message, and the Edit call reads as declined, not failed, in the live row and the logged one (SA-238).
+    name: 'permission-edit-kept',
+    prompt: 'E2E keep the file as it is on an edit card',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, 'Edit file notes, please.');
+      const asked = await waitEvent(ctx.s, ctx.id, 'edit-asked');
+      const name = path.basename(asked.file);
+      const card = '#chat-live .chat-permission.active';
+      await (await transcript(ctx)).waitForSelector(`${card} button[data-perm-diff="edit"]`, { timeout: 10_000 });
+      await click(ctx, `${card} button[data-perm-diff="edit"]`);
+      const diffTab = ctx.page.locator('.tabs-container .tab', { hasText: `${name} (now) ↔ your edit of Claude's proposal` });
+      await waitFor('the editable diff tab to open', async () => (await diffTab.count()) === 1, 10_000);
+      await (await transcript(ctx)).waitForSelector(`${card} button[data-perm-diff="allow"]`, { timeout: 10_000 });
+      const right = modifiedSide(ctx);
+      await waitFor("the editable side to hold Claude's change", async () => editorShows(await right.textContent(), 'hello world'), 10_000);
+      // Back to the file as it is: "hello" on line 2 loses its second l.
+      await right.click();
+      await ctx.page.keyboard.press('Control+Home');
+      await ctx.page.keyboard.press('ArrowDown');
+      await ctx.page.keyboard.press('Home');
+      for (let i = 0; i < 3; i++) {
+        await ctx.page.keyboard.press('ArrowRight');
+      }
+      await ctx.page.keyboard.press('Delete');
+      await waitFor('the diff to show the file as it is', async () => editorShows(await right.textContent(), 'helo world'), 5_000);
+      // The live Edit row shows only until the next log read drops it, so the page watches for it going denied from
+      // before the answer is sent rather than polling for it (as hook-blocked does).
+      const liveRow = (await transcript(ctx))
+        .evaluate(
+          () =>
+            new Promise((resolve) => {
+              const look = () => {
+                const row = [...document.querySelectorAll('#chat-live .chat-tool')].find((r) => r.querySelector('.tool-name')?.textContent === 'Edit');
+                const title = row?.querySelector('.status')?.getAttribute('title');
+                return row && title !== 'Running' ? `${row.classList.contains('denied') ? 'denied' : 'not denied'}: ${title}` : undefined;
+              };
+              const seen = new MutationObserver(() => {
+                const got = look();
+                if (got) {
+                  seen.disconnect();
+                  resolve(got);
+                }
+              });
+              seen.observe(document.body, { childList: true, subtree: true, attributes: true });
+              setTimeout(() => {
+                seen.disconnect();
+                resolve('never shown');
+              }, 30_000);
+            }),
+        )
+        .catch((err) => `the page was rebuilt before it showed: ${err.message}`);
+      await click(ctx, `${card} button[data-perm-diff="allow"]`);
+      const answer = await waitEvent(ctx.s, ctx.id, 'edit-answered', undefined, 5_000);
+      assert(answer.behavior === 'deny', `the stand-in got "${answer.behavior}", not deny`);
+      assert(answer.message === 'The user reviewed the change and kept the file as it is.', `the deny message was "${answer.message}"`);
+      await waitFor('the diff tab to close, with no save prompt', async () => (await diffTab.count()) === 0, 10_000);
+      assert((await ctx.page.locator('.monaco-dialog-box').count()) === 0, 'a dialog opened as the diff closed');
+      const live = await liveRow;
+      assert(live === 'denied: Declined', `the live Edit row: ${live}`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
+      assert(readFileSync(asked.file, 'utf8') === 'alpha\nhelo world\nomega\n', 'the kept edit changed the file');
+      await waitFor('the reply after the kept edit in the logged conversation', () => logged(ctx, 'carrying on without it'), 15_000);
+      const row = await loggedTool(ctx, 'Edit');
+      assert(row?.title === 'Declined' && /\bdeclined\b/.test(row.cls) && !/\bfailed\b/.test(row.cls), `the logged Edit row: ${JSON.stringify(row)}`);
+      assert(row.note === undefined, `the logged Edit row has a note: ${row.note}`);
+    },
+  },
+  {
     // View diff and Edit, then allow on an Edit card for a .md file while *.md opens in the markdown preview (SA-172):
     // both open VS Code's text diff editor, not the preview, and the editable side can still be typed in.
     name: 'permission-edit-markdown-diff',

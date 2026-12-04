@@ -150,8 +150,8 @@ export function uniqueSpan(text: string, start: number, end: number): [number, n
  */
 export type EditedAnswer = { input: Record<string, unknown> } | { kept: true };
 
-/** What Claude is told when the user edited a proposed change back to the file as it is. */
-export const KEPT_MESSAGE = 'The user reviewed the change and kept the file as it is.';
+/** What Claude is told when the user edited a proposed change back to the file as it is (kept with the deny messages). */
+export { KEPT_MESSAGE } from './denyMessages';
 
 /**
  * The input that allows the call with the user's `edited` version of the file instead of Claude's `proposed` one.
