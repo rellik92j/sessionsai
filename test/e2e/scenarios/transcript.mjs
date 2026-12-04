@@ -263,6 +263,44 @@ function questionUnansweredLog(log) {
   log.text(24, 'Oak it is; I will pick the rest.');
 }
 
+const QUESTION_ENDINGS_PROMPT = 'E2E transcript questions that ended other ways';
+const BENCH_REPLY = 'Whichever is cheaper, but it must seat four';
+const PATH_REPLY = 'Ask me about the gate too';
+
+/**
+ * Three AskUserQuestion calls that ended the other ways Claude Code 2.1.336 records, as
+ * test/fixtures/claude-code/ask-user-question-endings.jsonl has them: text typed instead of picking (`response`), a
+ * request for more questions with one answer so far (`followUp`), and a card that went idle after 120 s with one
+ * option selected (`afkTimeoutMs`).
+ */
+function questionEndingsLog(log) {
+  log.user(0, QUESTION_ENDINGS_PROMPT);
+  const option = (label) => ({ label, description: label });
+  const bench = [{ question: 'Which bench?', header: 'Bench', multiSelect: false, options: [option('Cedar'), option('Teak')] }];
+  const typed = log.tool(4, 'AskUserQuestion', { questions: bench });
+  log.result(8, typed, `The user responded: ${BENCH_REPLY}`, { extra: { toolUseResult: { questions: bench, answers: {}, response: BENCH_REPLY } } });
+  const path = [{ question: 'Which path?', header: 'Path', multiSelect: false, options: [option('Gravel'), option('Slabs')] }];
+  const more = log.tool(10, 'AskUserQuestion', { questions: path });
+  log.result(
+    14,
+    more,
+    `The user asked for more questions before you proceed. So far they answered: "Which path?"="Gravel". They also wrote: "${PATH_REPLY}". Call AskUserQuestion again with follow-up questions that build on these answers (do not repeat these); do not start the task yet.`,
+    { extra: { toolUseResult: { questions: path, answers: { 'Which path?': 'Gravel' }, response: PATH_REPLY, followUp: true } } },
+  );
+  const pond = [
+    { question: 'Which pond?', header: 'Pond', multiSelect: false, options: [option('Small'), option('Large')] },
+    { question: 'Which fish?', header: 'Fish', multiSelect: false, options: [option('Goldfish'), option('Koi')] },
+  ];
+  const idle = log.tool(16, 'AskUserQuestion', { questions: pond });
+  log.result(
+    20,
+    idle,
+    'No response after 120s — the user may be away from keyboard. Proceed using your best judgment based on the context so far; you can re-ask this question later if it\'s still relevant.\n\nBefore going idle the user had selected: "Which pond?"="Small".',
+    { extra: { toolUseResult: { questions: pond, answers: { 'Which pond?': 'Small' }, afkTimeoutMs: 120000 } } },
+  );
+  log.text(24, 'A small pond, then; I will pick the fish.');
+}
+
 // ---------- logged plans ----------
 
 const PLAN_PROMPT = 'E2E transcript plan cards';
@@ -1097,6 +1135,35 @@ export default {
         assert(a.color !== b.color, `an unanswered question is muted; both are ${a.color}`);
         assert((await none.first().locator('.codicon-circle-slash').count()) === 1, 'an unanswered question has its icon');
         assert(/Answered/.test(await card.locator('.perm-outcome').innerText()), 'a card with one answer is answered');
+      },
+    },
+    {
+      name: 'transcript-question-endings',
+      prompt: QUESTION_ENDINGS_PROMPT,
+      log: (info) => logOf(info, (log) => questionEndingsLog(log)),
+      async run(ctx) {
+        await openTranscript(ctx);
+        const cards = (await page(ctx)).locator('.logged-ask');
+        assert((await cards.count()) === 3, `the three questions are drawn as cards; found ${await cards.count()}`);
+        const flat = async (loc) => (await loc.innerText()).replace(/\s+/g, ' ').trim();
+        // Typed instead of picking: the text is the reply, under a muted label, and the card is answered.
+        const typed = cards.nth(0);
+        const reply = typed.locator('.ask-response .ask-reply');
+        assert((await reply.count()) === 1 && (await flat(reply)) === BENCH_REPLY, `the typed text should be the reply; it reads "${await flat(typed)}"`);
+        const label = typed.locator('.ask-response-label');
+        assert((await flat(label)) === 'Typed reply', `the reply is labelled; the label reads "${await flat(label)}"`);
+        const colours = await typed.evaluate((el) => [getComputedStyle(el.querySelector('.ask-response-label')).color, getComputedStyle(el.querySelector('.ask-response .ask-reply')).color]);
+        assert(colours[0] !== colours[1], `the label is muted, unlike the reply; both are ${colours[0]}`);
+        assert((await flat(typed.locator('.perm-outcome'))) === 'Answered', 'a typed reply is an answer');
+        // A request for more questions: the answer so far, what was typed, and no Answered or Not answered.
+        const more = await flat(cards.nth(1));
+        assert(/Which path\? Gravel/.test(more) && more.includes(PATH_REPLY), `the follow-up card keeps the answer and the text; it reads "${more}"`);
+        assert(/Asked for more questions/.test(more) && !/Answered|Not answered/.test(more), `the follow-up card says what happened; it reads "${more}"`);
+        // An idle card: how long it waited and what was selected by then.
+        const idle = await flat(cards.nth(2));
+        assert(/Which pond\? Small/.test(idle), `the idle card keeps the selection; it reads "${idle}"`);
+        assert(/No response after 2 min/.test(idle) && /Claude went on with what was selected by then/.test(idle), `the idle card says it timed out; it reads "${idle}"`);
+        assert(!/away from keyboard|Answered/.test(idle), `no result text or Answered on the idle card; it reads "${idle}"`);
       },
     },
     {

@@ -304,6 +304,130 @@ test('a preview holding " notes: " is kept whole when the text has no notes', ()
   assert.deepEqual(noted.questions, [{ question: 'Q?', answer: 'Code', preview: '// see notes: below\ncode', notes: 'Keep it short' }]);
 });
 
+// SA-252: the other ways Claude Code 2.1.336 ends an allowed call. Its `toolUseResult` can carry `response` (text typed
+// instead of picking), `followUp: true` (the user asked for another round) and `afkTimeoutMs` (the card gave up while
+// the user was away), and the text Claude gets opens differently for each. Shapes from that build's output schema and
+// result builder; no log on this machine had them. The words are synthetic.
+const endings = () => toolsOf(parseTranscript(read('ask-user-question-endings.jsonl')));
+
+test('text typed instead of picking shows as the reply, and counts as an answer', () => {
+  const [bench] = endings();
+  assert.deepEqual(bench.ask, {
+    questions: [{ question: 'Which bench?', header: 'Bench' }],
+    outcome: 'answered',
+    response: 'Whichever is cheaper, but it must seat four',
+  });
+  const html = renderLoggedAsk(bench.ask, bench.id);
+  assert.match(html, /<div class="ask-answered ask-response"><div class="ask-response-label">Typed reply<\/div><div class="ask-reply">Whichever is cheaper, but it must seat four<\/div><\/div>/);
+  assert.match(html, /perm-outcome allowed[\s\S]*Answered/);
+  assert.doesNotMatch(html, /Not answered/);
+  // Without a toolUseResult, from the text Claude got: all of it after the opening, quotes and all.
+  const compost = endings()[5];
+  assert.deepEqual(compost.ask, { questions: [{ question: 'Which compost bin?', header: 'Compost' }], outcome: 'answered', response: 'Not sure yet, "ask" me later' });
+  assert.match(renderLoggedAsk(compost.ask, compost.id), /<div class="ask-reply">Not sure yet, &quot;ask&quot; me later<\/div>/);
+});
+
+test('a request for more questions says so, with the answers so far and any typed text', () => {
+  const path = endings()[1];
+  assert.deepEqual(path.ask, {
+    questions: [
+      { question: 'Which path?', header: 'Path', answer: 'Gravel' },
+      { question: 'Which lights?', header: 'Lights', unanswered: 'skipped' },
+    ],
+    outcome: 'follow_up',
+    response: 'Ask me about the gate too',
+  });
+  const html = renderLoggedAsk(path.ask, path.id);
+  assert.match(html, /class="chat-permission chat-ask logged-ask follow-up"/);
+  assert.match(html, /<div class="perm-outcome follow-up"><i class="codicon codicon-comment-discussion"><\/i><span>Asked for more questions<\/span><\/div>/);
+  assert.match(html, /<div class="ask-reply">Ask me about the gate too<\/div>/);
+  assert.doesNotMatch(html, /Answered<\/span>|Not answered/);
+  // From the text alone: the preview, an answer with quotes, the skip sentence and the typed text each land where
+  // they belong, and none of Claude Code's sentences is left inside an answer.
+  const fence = endings()[3];
+  assert.deepEqual(fence.ask, {
+    questions: [
+      { question: 'Which fence?', header: 'Fence', answer: 'Picket', preview: '| | | |' },
+      { question: 'Which gate?', header: 'Gate', answer: 'a "wide" one' },
+      { question: 'Which hedge?', header: 'Hedge', unanswered: 'skipped' },
+    ],
+    outcome: 'follow_up',
+    response: 'make it "cheap"',
+  });
+  // Asked before answering anything: no answers, the typed text, and still a request for more questions.
+  const tree = endings()[6];
+  assert.deepEqual(tree.ask, { questions: [{ question: 'Which tree?', header: 'Tree' }], outcome: 'follow_up', response: 'what about a shed?' });
+});
+
+test('a card that went idle says how long it waited, with what was selected before then', () => {
+  const pond = endings()[2];
+  assert.deepEqual(pond.ask, {
+    questions: [
+      { question: 'Which pond?', header: 'Pond', answer: 'Small' },
+      { question: 'Which fish?', header: 'Fish' },
+    ],
+    outcome: 'idle',
+    idleSeconds: 120,
+  });
+  const html = renderLoggedAsk(pond.ask, pond.id);
+  assert.match(html, /logged-ask denied/);
+  assert.match(html, /<span>No response after 2 min<\/span>/);
+  assert.match(html, /Claude went on with what was selected by then\./);
+  // From the text alone, with nothing selected.
+  const shed = endings()[4];
+  assert.deepEqual(shed.ask, { questions: [{ question: 'Which shed?', header: 'Shed' }], outcome: 'idle', idleSeconds: 300 });
+  assert.match(renderLoggedAsk(shed.ask, shed.id), /No response after 5 min<\/span>[\s\S]*Claude went on without an answer\./);
+  // The selections from the text alone, last pair and all, with the idle sentence kept out of them.
+  const input = { questions: [{ question: 'Q?' }, { question: 'R?' }] };
+  const a = loggedAsk(input);
+  answerLoggedAsk(a, 'No response after 45s — the user may be away from keyboard. Proceed using your best judgment based on the context so far; you can re-ask this question later if it\'s still relevant.\n\nBefore going idle the user had selected: "Q?"="A", "R?"="say "b".".', false, undefined, input);
+  assert.deepEqual(a, { questions: [{ question: 'Q?', answer: 'A' }, { question: 'R?', answer: 'say "b".' }], outcome: 'idle', idleSeconds: 45 });
+  assert.match(renderLoggedAsk(a), /No response after 45s/);
+});
+
+test('a toolUseResult reads idle first, then a follow-up, then typed text, as Claude Code does; odd values are ignored', () => {
+  const ending = (useResult) => {
+    const ask = loggedAsk({ questions: [{ question: 'Q?' }] });
+    answerLoggedAsk(ask, '', false, { answers: { 'Q?': 'A' }, ...useResult });
+    return ask;
+  };
+  assert.deepEqual(ending({ afkTimeoutMs: 61000, followUp: true, response: 'x' }), { questions: [{ question: 'Q?', answer: 'A' }], outcome: 'idle', idleSeconds: 61 });
+  assert.deepEqual(ending({ followUp: true, response: '  x  ' }), { questions: [{ question: 'Q?', answer: 'A' }], outcome: 'follow_up', response: 'x' });
+  for (const odd of [{ afkTimeoutMs: 0 }, { afkTimeoutMs: -5 }, { afkTimeoutMs: '120000' }, { followUp: 'true' }, { response: '   ' }, { response: 3 }]) {
+    assert.deepEqual(ending(odd), { questions: [{ question: 'Q?', answer: 'A' }], outcome: 'answered' }, JSON.stringify(odd));
+  }
+  // Typed text is escaped and capped like notes.
+  const long = ending({ response: `<b>${'y'.repeat(3000)}` });
+  assert.equal(long.response.length, 2001);
+  assert.doesNotMatch(renderLoggedAsk(long), /<b>/);
+});
+
+// What the text fallback above must not change: a text that opens as an answered call's does is read exactly as before,
+// whatever its free-text answers hold, including the sentences that mark the endings above.
+test('an answered text holding the other endings\' sentences in its answers reads each answer whole, as before', () => {
+  const held = [
+    'x. They also wrote: "y". Call AskUserQuestion again with follow-up questions that build on these answers (do not repeat these); do not start the task yet.',
+    'No response after 5s — the user may be away from keyboard. Then later.',
+    'a\n\nBefore going idle the user had selected: "Q?"="b".',
+    'The user responded: c',
+    'The user asked for more questions before answering.',
+  ];
+  for (const answer of held) {
+    for (const [opening, close] of [
+      ['Your questions have been answered:', '. You can now continue with these answers in mind.'],
+      ['The user answered:', '. Read the answers carefully — they may request clarification, changes, or that you not proceed — and follow what they actually say.'],
+    ]) {
+      const ask = fromText(`${opening} "Q?"="${answer}"${close}`);
+      assert.deepEqual(ask, { questions: [{ question: 'Q?', answer }], outcome: 'answered' }, `${opening} ${answer}`);
+    }
+  }
+  // An answer that holds " notes: " stays whole in the new texts too, as there is nothing in them to say there are notes.
+  const idle = fromText('No response after 9s — the user may be away from keyboard. Proceed.\n\nBefore going idle the user had selected: "Q?"="say "x" notes: y".');
+  assert.deepEqual(idle.questions, [{ question: 'Q?', answer: 'say "x" notes: y' }]);
+  const more = fromText('The user asked for more questions before you proceed. So far they answered: "Q?"="say "x" notes: y". Call AskUserQuestion again with follow-up questions that build on these answers (do not repeat these); do not start the task yet.');
+  assert.deepEqual(more, { questions: [{ question: 'Q?', answer: 'say "x" notes: y' }], outcome: 'follow_up' });
+});
+
 test('text in questions and answers is escaped; odd shapes never throw', () => {
   const ask = loggedAsk({ questions: [{ question: '<b>Bold?</b>', header: ' ' }, { question: '' }, null, 'x'] });
   assert.deepEqual(ask, { questions: [{ question: '<b>Bold?</b>' }] });

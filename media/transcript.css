@@ -1489,6 +1489,9 @@ body.has-composer .fab { bottom: calc(var(--composer-h, 110px) + 12px); }
 .ask-notes-label { color: var(--muted); }
 /* A question that got no answer says why, set apart from a picked option (SA-240). */
 .ask-reply.ask-unanswered { display: flex; align-items: center; gap: 5px; color: var(--muted); font-style: italic; border-left-style: dashed; }
+/* Text typed for the whole card, a request for another round, and a card that went idle (SA-252). */
+.ask-response-label { color: var(--muted); }
+.perm-outcome.follow-up .codicon { color: var(--vscode-charts-blue, #3794ff); }
 
 .chat-typing { display: inline-flex; gap: 4px; padding: 8px 0; }
 .chat-typing span {
