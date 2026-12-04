@@ -47,7 +47,8 @@
 // for the mode, `<CLAUDE_CONFIG_DIR>/settings.json` (the user's settings) decides next.
 // `--effort` and an apply_flag_settings control request with `effortLevel` set the level each assistant record logs as
 // its `effort` (doc section 16a), from the next turn; with neither, the records have none. The request is noted as
-// `effort-set`.
+// `effort-set`. A null `effortLevel` sets `medium`, the model's own default, as Claude Code 2.1.336 does, never the
+// settings' level.
 // "unlogged replay" in a message (any script) makes its isReplay echo name a uuid other than its log record's, and
 // come before the record is written, so the chat can only find the prompt in the log by its text.
 // A message that starts with one of SKILLS is logged and echoed as the command's tags, with the skill's text after it
@@ -145,6 +146,8 @@ let model = (args.includes('--model') ? resolveModel(args[args.indexOf('--model'
  * apply_flag_settings; none leaves it off the records.
  */
 let effort = args.includes('--effort') ? args[args.indexOf('--effort') + 1] : projectSettings.effortLevel;
+/** The level `effortLevel: null` leaves a process at: the model's own default, which no settings file changes. */
+const MODEL_DEFAULT_EFFORT = 'medium';
 /** `Bash(<rule>)` allow rules granted for this process by Allow for this session. */
 const sessionRules = new Set();
 /** What a "session" request offers: Claude Code's own suggestion shapes (doc section 6a). */
@@ -1379,10 +1382,11 @@ function onLine(line) {
       out({ type: 'control_response', response: { subtype: 'error', request_id: msg.request_id, error: `Model '${asked}' not found`, error_code: 'not_found', model } });
     }
   } else if (msg.type === 'control_request' && msg.request?.subtype === 'apply_flag_settings') {
-    // Claude Code answers with an empty success (doc section 16a); a null effortLevel goes back to its default.
+    // Claude Code answers with an empty success (doc section 16a). A null effortLevel puts it on the model's own default,
+    // not the settings' level (2.1.336, SA-242): MODEL_DEFAULT_EFFORT here, so a chat that sends it shows.
     const settings = msg.request.settings ?? {};
     if ('effortLevel' in settings) {
-      effort = settings.effortLevel ?? undefined;
+      effort = settings.effortLevel ?? MODEL_DEFAULT_EFFORT;
       note('effort-set', { effort: settings.effortLevel, busy: !!turn });
     }
     out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id } });
