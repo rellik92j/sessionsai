@@ -871,6 +871,7 @@ const LIVE_SCENARIOS = [
           return {
             oneLine: mids.length > 0 && Math.max(...mids) - Math.min(...mids) <= 4,
             stepShown: !!step && step.getBoundingClientRect().width > 0,
+            stepDisplay: step ? getComputedStyle(step).display : '',
             nameShown: !!name && name.getBoundingClientRect().width > 0,
             nameTip: name?.getAttribute('title') || '',
             timeShown: !!li.querySelector('.live-elapsed')?.getBoundingClientRect().width,
@@ -880,6 +881,13 @@ const LIVE_SCENARIOS = [
             inside: shown.every((c) => c.getBoundingClientRect().right <= right + 0.5),
           };
         });
+      /** Sets the notice's content width (what its container query measures), not its outer width. */
+      const setContentWidth = async (px) =>
+        (await transcript(ctx)).evaluate((w) => {
+          const n = document.getElementById('live-elsewhere');
+          n.style.boxSizing = 'content-box';
+          n.style.width = `${w}px`;
+        }, px);
       try {
         await openTranscript(ctx);
         await waitFor('the notice to list the subagent', async () => (await noticeText(ctx)).includes(SUBAGENT), 20_000);
@@ -898,7 +906,7 @@ const LIVE_SCENARIOS = [
         );
         const frame = await transcript(ctx);
         // Wide: the row as it has always been, the command shown and the button labelled.
-        await frame.evaluate(() => { document.getElementById('live-elsewhere').style.width = '700px'; });
+        await setContentWidth(1000);
         let wide;
         await waitFor('the wide row to show the command on one line', async () => {
           wide = await drawn();
@@ -909,12 +917,32 @@ const LIVE_SCENARIOS = [
         assert(wide.nameShown && wide.timeShown && wide.tokensShown && wide.inside, `wide: ${JSON.stringify(wide)}`);
         const wideButton = wide.buttonWidth;
         assert(wideButton > 50, `wide, Open run should show its label: ${JSON.stringify(wide)}`);
+        // Just over the cut-off (720px inside the notice, an editor of about 790px) the row is still the long one.
+        await setContentWidth(721);
+        let over;
+        await waitFor('the row just over the cut-off to keep the command', async () => {
+          over = await drawn();
+          return over.stepShown && over.stepDisplay !== 'none';
+        }, 10_000).catch((e) => {
+          throw new Error(`${e.message}: ${JSON.stringify(over)}`);
+        });
+        assert(over.buttonWidth > 50, `just over, Open run should show its label: ${JSON.stringify(over)}`);
+        // Just under it (an even two-way split of a 1920px screen) the row is the short one.
+        await setContentWidth(719);
+        let under;
+        await waitFor('the row just under the cut-off to hide the command', async () => {
+          under = await drawn();
+          return under.stepDisplay === 'none' && under.oneLine;
+        }, 10_000).catch((e) => {
+          throw new Error(`${e.message}: ${JSON.stringify(under)}`);
+        });
+        assert(under.buttonWidth > 0 && under.buttonWidth < wideButton - 20, `just under, Open run should be its icon: ${JSON.stringify(under)}`);
         // Narrow: the command goes (still in the name's tooltip), Open run is its icon, and the rest stays on one line.
-        await frame.evaluate(() => { document.getElementById('live-elsewhere').style.width = '300px'; });
+        await setContentWidth(300);
         let narrow;
         await waitFor('the narrow row to hide the command and stay on one line', async () => {
           narrow = await drawn();
-          return !narrow.stepShown && narrow.oneLine;
+          return narrow.stepDisplay === 'none' && narrow.oneLine;
         }, 10_000).catch((e) => {
           throw new Error(`${e.message}: ${JSON.stringify(narrow)}`);
         });

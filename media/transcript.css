@@ -1546,7 +1546,8 @@ body.has-composer .fab { bottom: calc(var(--composer-h, 110px) + 12px); }
  * reader (font-size 0, not display: none) and the tooltip names the button.
  */
 .live-elsewhere { container: live-notice / inline-size; }
-@container live-notice (max-width: 440px) {
+/* 720px is the notice's content width, which is the editor less 48px of page padding and 22px of notice padding and border: an editor of about 790px, an even two-way split of a 1920px screen. */
+@container live-notice (max-width: 720px) {
   .live-elsewhere .live-tasks .live-step { display: none; }
   .live-elsewhere .live-tasks .live-name { flex: 1 1 auto; max-width: none; }
   .live-elsewhere .live-tasks .live-open { font-size: 0; gap: 0; padding-left: 6px; padding-right: 6px; }
