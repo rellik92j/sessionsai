@@ -5777,6 +5777,79 @@ test("Chat here with the setting's default follows Claude Code's settings: no fl
   }
 });
 
+test('SA-257: a mode pick is numbered back to the page, and a Send with a mode from before it does not undo it', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-modeseq-'));
+  const projectsDir = path.join(root, 'claude');
+  const repo = path.join(root, 'repo');
+  const id = '8a8a8a8a-1111-4222-8333-944455556672';
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const spawned = [];
+  cp.spawn = (exe, args, opts) => {
+    if (exe !== process.execPath || !args.includes('--input-format')) {
+      return realSpawn(exe, args, opts);
+    }
+    spawned.push(args);
+    return realSpawn(process.execPath, ['-e', ''], opts);
+  };
+  try {
+    fs.mkdirSync(repo, { recursive: true });
+    const old = new Date(Date.now() - 60_000);
+    const log = path.join(projectsDir, 'C--repo', `${id}.jsonl`);
+    writeSession(path.dirname(log), id, [
+      { type: 'user', message: { content: 'Mode pick test' }, cwd: repo, uuid: 'ms-1', timestamp: old.toISOString() },
+      { type: 'assistant', message: { id: 'm1', model: 'claude-sonnet-5-5', content: [{ type: 'text', text: 'Ready.' }] }, uuid: 'ms-2', timestamp: old.toISOString() },
+    ]);
+    fs.utimesSync(log, old, old);
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none'), claudeCommand: process.execPath },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    await activateWithSidebar(state);
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${id}` });
+    const panel = state.panels[0];
+    const last = () => state.panelPosts.filter((m) => m.type === 'chatState').at(-1);
+    const html = panel.webview.html.replace(/&quot;/g, '"');
+    assert.match(html, /"modeSeq":0/, 'the first page starts counting from the state it is drawn with');
+
+    // The pick's number comes back with the state that shows it.
+    await panel.onMessage({ command: 'chatMode', mode: 'plan', seq: 1 });
+    assert.equal(last().mode, 'plan');
+    assert.equal(last().modeSeq, 1);
+    // A refused mode still comes back numbered, so the page's picker lets go of it, and the mode stays.
+    await panel.onMessage({ command: 'chatMode', mode: 'no-such-mode', seq: 2 });
+    assert.equal(last().modeSeq, 2);
+    assert.equal(last().mode, 'plan');
+
+    // A Send whose mode the page showed from before the last pick is no pick: the turn runs in Plan.
+    await panel.onMessage({ command: 'chatSend', text: 'hello', permissionMode: 'default', modeSeq: 0 });
+    await waitFor(() => spawned.length === 1, 'Claude Code to start');
+    assert.equal(spawned[0][spawned[0].lastIndexOf('--permission-mode') + 1], 'plan');
+    // The stand-in exits at once, so the turn fails and its message goes back to the box.
+    const restored = () => state.panelPosts.filter((m) => m.type === 'chatRestore').length;
+    await waitFor(() => restored() === 1 && last()?.running === false, 'the process to exit');
+    assert.equal(last().mode, 'plan');
+
+    // A Send that is up to date with the picks still picks the mode it carries.
+    await panel.onMessage({ command: 'chatSend', text: 'again', permissionMode: 'acceptEdits', modeSeq: 2 });
+    await waitFor(() => spawned.length === 2, 'Claude Code to start again');
+    assert.equal(spawned[1][spawned[1].lastIndexOf('--permission-mode') + 1], 'acceptEdits');
+    await waitFor(() => restored() === 2 && last()?.running === false, 'the second process to exit');
+    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
+    assert.deepEqual(state.errors, []);
+  } finally {
+    cp.spawn = realSpawn;
+    await stopStandInsAndRemove(root);
+  }
+});
+
 test('The e2e stand-in variables for claude and the managed settings folder count in development mode only (SA-245)', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-e2e-env-'));
   const projectsDir = path.join(root, 'claude');

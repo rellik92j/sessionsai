@@ -269,6 +269,10 @@
     let todosHtml = '';
     let todosFolded = !!saved.todosFolded;
     let chatStatus = chat ? chat.state : null;
+    // SA-257: the mode picks are numbered, and the last one wins over any chat state until a state carries its number,
+    // so a Send right after a pick runs in the picked mode.
+    let modeSeq = (chatStatus && chatStatus.modeSeq) || 0;
+    let pendingMode = null;
     /** An expired cache only tips the default to a handoff from this many tokens of context. */
     const LARGE_CONTEXT = 100_000;
     /**
@@ -396,6 +400,7 @@
      */
     function renderMode(s) {
       if (!modePick) return;
+      if (pendingMode) s = { ...s, mode: pendingMode.value, modeDefault: false };
       const value = s.mode || modePick.value;
       modePick.entries = modePick.entries.filter((e) => !e.unlisted || e.value === value);
       if (value && !modePick.entries.some((e) => e.value === value)) {
@@ -538,7 +543,8 @@
       p.value = value;
       renderChip(p);
       if (p === modePick) {
-        vscode.postMessage({ command: 'chatMode', mode: value });
+        pendingMode = { value, seq: ++modeSeq };
+        vscode.postMessage({ command: 'chatMode', mode: value, seq: modeSeq });
         describe();
       } else if (p === modelPick) {
         if (value) vscode.postMessage({ command: 'chatModel', model: value });
@@ -1066,7 +1072,7 @@
       setMenu(false);
       if (target === 'here') {
         const sent = images.length ? images.map((im) => ({ mediaType: im.mediaType, data: im.data })) : undefined;
-        vscode.postMessage({ command: 'chatSend', text, images: sent, permissionMode: modePick ? modePick.value : undefined });
+        vscode.postMessage({ command: 'chatSend', text, images: sent, permissionMode: modePick ? modePick.value : undefined, modeSeq: pendingMode ? pendingMode.seq : (chatStatus && chatStatus.modeSeq) || 0 });
         return;
       }
       vscode.postMessage({ command: 'send', text, target, mode: mode(), pickModel: !!pickModel });
@@ -1517,6 +1523,7 @@
         if (typeof e.data.todos === 'string') renderTodos(e.data.todos);
       } else if (e.data?.type === 'chatState') {
         chatStatus = e.data;
+        if (pendingMode && e.data.modeSeq >= pendingMode.seq) pendingMode = null;
         renderChat();
       } else if (e.data?.type === 'chatCommands' && Array.isArray(e.data.commands)) {
         // Claude Code listed its commands anew (a turn's init): the open list follows.
