@@ -75,14 +75,38 @@ test("a replay is the chat's own unless Claude Code put it in: a hand-back or a 
   assert.equal(ownReplay(handback), false, 'isSynthetic, origin peer');
   assert.equal(ownReplay(ownTurn.find((e) => e.isSynthetic)), false, 'between turns: "Another Claude session sent a message:" first');
   assert.equal(ownReplay(midTurn[1]), true, 'a typed prompt');
-  // A CLI that leaves the fields out: the text still tells.
+  // A CLI that leaves the fields out: the text tells, unless the chat sent that very text.
   const { isSynthetic, origin, ...bare } = handback;
   assert.equal(ownReplay(bare), false);
-  assert.equal(ownReplay(replayOf('<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n</task-notification>', 'u-1')), false);
+  const notification = '<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n</task-notification>';
+  assert.equal(ownReplay(replayOf(notification, 'u-1')), false);
+  assert.equal(ownReplay(replayOf(notification, 'u-1'), (t) => t === notification), true, 'the chat sent it: a pasted tag');
+  assert.equal(ownReplay(replayOf(notification, 'u-1'), () => false), false, 'a text the chat did not send');
   assert.equal(ownReplay({ ...replayOf('Note: a task notification is due', 'u-2') }), true, 'words alone are not a tag');
   assert.equal(ownReplay({ ...replayOf('hello', 'u-3'), origin: { kind: 'human' } }), true);
+  assert.equal(ownReplay({ ...replayOf(notification, 'u-3'), origin: { kind: 'human' } }), true, 'an origin of kind human wins over the text');
   assert.equal(ownReplay({ ...replayOf('hello', 'u-4'), origin: { kind: 'task-notification' } }), false);
   assert.equal(ownReplay({ ...replayOf([{ type: 'text', text: '<agent-message from="a1">hi</agent-message>' }], 'u-5') }), false, 'block content');
+});
+
+test('a message the user typed that starts with a pasted tag is still the chat\'s own: its replay names it, its result ends the turn', async () => {
+  const pasted = '<task-notification>\n<task-id>b1</task-id>\n</task-notification>\nWhy did this notification come twice?';
+  const { chat, spawns, turns, logs } = makeChat();
+  chat.send(pasted);
+  await tick();
+  const child = spawns[0].child;
+  chat.send(SECOND);
+  assert.equal(bubble(chat, SECOND).queued, true);
+  // As a CLI that sets neither isSynthetic nor origin replays it.
+  child.say(ownTurn[0], replayOf(pasted, 'u-typed'));
+  assert.equal(bubble(chat, pasted).uuid, 'u-typed', 'the replay names its bubble');
+  assert.equal(bubble(chat, SECOND).queued, true, 'the queued one keeps its place');
+  child.say({ type: 'assistant', message: { id: 'msg_P', role: 'assistant', content: [{ type: 'text', text: 'It was sent twice.' }] }, parent_tool_use_id: null, session_id: 's', uuid: 'u-p' });
+  child.say({ type: 'result', subtype: 'success', is_error: false, result: 'ok', session_id: 's' });
+  await tick();
+  assert.equal(turns.length, 1);
+  assert.deepEqual(child.users(), [pasted, SECOND], 'the queued message goes at once, with no wait');
+  assert.ok(!logs.some((l) => /did not send/.test(l)), 'no turn is taken for one the chat did not send');
 });
 
 test('a foreground subagent hands back mid-turn: a message queued meanwhile stays queued, and the turn runs until its result', async () => {

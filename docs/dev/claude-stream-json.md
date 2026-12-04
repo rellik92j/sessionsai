@@ -169,8 +169,10 @@ run an `init` and a `result` with nothing between them followed.
 
 **What the chat does with this.**
 
-- A replay with `isSynthetic`, or an `origin` whose kind is not `human`, or text that starts with `<agent-message` or
-  `<task-notification>` (`ownReplay` in `src/claudeChat.ts`), is none of the chat's messages. It names no bubble.
+- A replay with `isSynthetic`, or an `origin` whose kind is not `human`, is none of the chat's messages
+  (`ownReplay` in `src/claudeChat.ts`). It names no bubble. Only a replay with neither field is judged by its text
+  (starting with `<agent-message` or `<task-notification>`), and a text the chat sent and has not seen replayed yet is
+  still its own, so a message the user typed with such a tag pasted at its start keeps its bubble.
   Before, it took the first bubble without a uuid, which mid-turn is a queued one: that message lost its **queued**
   pill and its Edit and Remove while still waiting in the chat's queue, and its bubble never left the pending part,
   since no log record has the report's uuid.

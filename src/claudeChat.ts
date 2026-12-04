@@ -1018,17 +1018,19 @@ const HARNESS_PROMPT = /^(?:[^<\n]*\n)?<(?:agent-message[\s>]|task-notification>
  * Whether a replayed user message is one the chat wrote (or the user typed through Remote Control), not one Claude Code
  * put in itself. A subagent's hand-back is replayed with `isSynthetic: true` and an `origin` of kind `peer`, and a task
  * notification's queued command has an `origin` of kind `task-notification` (doc section 1a); a typed one has neither,
- * or kind `human`. The text is checked too, for a CLI that leaves the fields out.
+ * or kind `human`. Only when both fields are missing (an older CLI) does the text tell, and then a text the chat sent
+ * itself is still its own: a message the user typed may start with a pasted `<task-notification>` or `<agent-message>`.
  */
-export function ownReplay(ev: Record<string, unknown>): boolean {
+export function ownReplay(ev: Record<string, unknown>, sent: (text: string) => boolean = () => false): boolean {
   if (ev.isSynthetic === true) {
     return false;
   }
   const origin = obj(ev.origin);
-  if (origin && origin.kind !== 'human') {
-    return false;
+  if (origin) {
+    return origin.kind === 'human';
   }
-  return !HARNESS_PROMPT.test(promptText(obj(ev.message)?.content).trimStart());
+  const text = promptText(obj(ev.message)?.content).trim();
+  return !HARNESS_PROMPT.test(text) || sent(text);
 }
 
 /** The text of a tool result's content: a string, or text blocks. */
@@ -1375,7 +1377,7 @@ export class LiveChat {
       case 'assistant':
         return { changed: this.assistant(ev), request: requestUsage(ev.message) };
       case 'user':
-        if (ev.isReplay === true && !ownReplay(ev)) {
+        if (ev.isReplay === true && !ownReplay(ev, (text) => this.unclaimed(text))) {
           // Claude Code's own message (a subagent's hand-back, a task notification) is no message of the chat's: it
           // must not take a bubble's place, above all not a queued one's, which would then look sent (SA-233).
           this.turnReplays.other = true;
@@ -1520,6 +1522,11 @@ export class LiveChat {
       changed = true;
     }
     return changed;
+  }
+
+  /** Whether the chat sent this text and has not had its replay yet: a bubble with no uuid, or a Send now line settled early. */
+  private unclaimed(text: string): boolean {
+    return this.settled.includes(text) || this.pieces.some((x) => x.kind === 'user' && !x.uuid && x.text.trim() === text);
   }
 
   /** A replayed user message (its log uuid), or tool results for the calls shown. */
