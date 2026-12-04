@@ -1583,6 +1583,21 @@ decides the level when nothing is picked, and only `maxEffortLevel` (SA-241) cap
 CLI: that needs a managed settings file in the system's folder, which needs admin rights. If a run ever shows a picked
 level winning over a managed one, the chip's lock is the thing to drop.
 
+**`maxEffortLevel` (SA-241), from a read-only search of 2.1.336's bundled code.** The setting's own description says
+any level above it (an `/effort` or `/model` pick, `--effort`, `CLAUDE_CODE_EFFORT_LEVEL`, a model default) is clamped
+to it, and the code agrees: the function that resolves a requested level returns the cap whenever the level is above it,
+and a launch with a higher `--effort` warns "Effort 'X' exceeds the cap for <model> set by your settings or
+organization; using 'Y'." The cap for a model is worked out over every settings layer Claude Code reads (user, project,
+local, flag, managed and its policy tiers): in each layer, the lowest `modelSettings.<key>.maxEffortLevel` whose key
+names the model replaces that layer's top-level `maxEffortLevel`; a layer whose value is `max` caps nothing (so a
+per-model `max` exempts the model from that layer's top-level cap); across layers the lowest wins. Valid values are
+`low`, `medium`, `high`, `xhigh`, `max`, written exactly; any other is dropped by the settings schema. On the first-party
+API and a gateway, that result is combined, taking the lower, with an organization's per-model cap, which Claude Code
+caches in `~/.claude.json` under `modelAccessCache` (`{ apiName, entitled, maxEffortLevel }`). The extension reads the
+settings files' caps (`effortCap` in `src/claudeSettings.ts`) but not the organization's: reading that file only for a
+cap would widen when the state file is read (it is read for the launch pin alone today), and which provider is in use
+decides whether it counts. Not checked against a running CLI.
+
 **The user's own top-level `effortLevel` counts for older models only (SA-235).** From a read of 2.1.336's bundled code
 (no turn run, the user's settings not touched): Claude Code builds its effort table from every settings layer, but keeps
 the top-level `effortLevel` of the user's `~/.claude/settings.json` apart as a legacy value. A model with no

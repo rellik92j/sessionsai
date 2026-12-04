@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { claudeDefaults, settingsFiles, managedSettingsDir, parseSettings, effortForModel, managedEffort, canonicalModel, aliasResolvesTo, ALIAS_MODELS } = require('../out/claudeSettings');
+const { claudeDefaults, settingsFiles, managedSettingsDir, parseSettings, effortForModel, managedEffort, effortCap, effortAbove, canonicalModel, aliasResolvesTo, ALIAS_MODELS } = require('../out/claudeSettings');
 const { settingsSourceText, chatStateMessage } = require('../out/chatView');
 
 /** Settings files as an in-memory map: a string is the file's text, an object its JSON. */
@@ -377,6 +377,107 @@ test('the effort picker is told when managed settings fix the level, and only th
   assert.equal(t.effortManaged, false);
   assert.equal(chatStateMessage(undefined, 'ask', 0, false, 'opus', undefined, { mode: false, effortManaged: true }).effortManaged, false, 'no effort, nothing fixed');
   assert.equal(chatStateMessage(undefined, 'ask').effortManaged, false);
+});
+
+// SA-241: Claude Code 2.1.336 clamps any effort above `maxEffortLevel` to it, a level picked on the chip included. In each
+// file a matching modelSettings value replaces the top-level one; across files the lowest wins; `max` caps nothing.
+const capFor = (map) => ({ modelSettings: Object.fromEntries(Object.entries(map).map(([k, v]) => [k, { maxEffortLevel: v }])) });
+
+test('a top-level maxEffortLevel caps every model; none, or max, caps nothing', () => {
+  for (const [source, file] of [
+    ['managed', FILES.managed[0]],
+    ['local', FILES.local],
+    ['project', FILES.project],
+    ['user', FILES.user],
+  ]) {
+    const d = claudeDefaults(FILES, {}, files({ [file]: { maxEffortLevel: 'high' } }));
+    for (const model of ['claude-opus-5-5', 'opus', 'claude-opus-4-6', undefined]) {
+      assert.deepEqual(effortCap(d, model, {}), { value: 'high', source }, `${source} / ${model}`);
+    }
+  }
+  // None: no file sets one; the chip behaves as before, and claudeDefaults reports nothing new.
+  const none = claudeDefaults(FILES, {}, files({ [FILES.user]: { effortLevel: 'high', ...perModel({ opus: 'max' }) } }));
+  assert.equal(none.capLayers, undefined);
+  assert.equal(effortCap(none, 'opus', {}), undefined);
+  assert.equal(effortCap(undefined, 'opus', {}), undefined);
+  assert.equal(effortCap(claudeDefaults(FILES, {}, files({ [FILES.user]: { maxEffortLevel: 'max' } })), 'opus', {}), undefined);
+  // A value Claude Code's settings schema does not take is dropped, as it drops it.
+  for (const v of ['High', 'huge', 3, null, ['low'], ' low']) {
+    assert.equal(effortCap(claudeDefaults(FILES, {}, files({ [FILES.user]: { maxEffortLevel: v } })), 'opus', {}), undefined, JSON.stringify(v));
+  }
+  // A cap does not change the effort a chat starts with: Claude Code clamps that, the settings still say it.
+  const d = claudeDefaults(FILES, {}, files({ [FILES.project]: { effortLevel: 'max', maxEffortLevel: 'medium' } }));
+  assert.deepEqual(effortForModel(d, 'opus', {}), { value: 'max', source: 'project' });
+  assert.deepEqual(effortCap(d, 'opus', {}), { value: 'medium', source: 'project' });
+});
+
+test("a per-model maxEffortLevel replaces its file's top-level one for that model only; max exempts it", () => {
+  let d = claudeDefaults(FILES, {}, files({ [FILES.user]: { maxEffortLevel: 'medium', ...capFor({ opus: 'xhigh' }) } }));
+  assert.deepEqual(effortCap(d, 'claude-opus-5-5', {}), { value: 'xhigh', source: 'user', key: 'opus' });
+  assert.deepEqual(effortCap(d, 'opus[1m]', {}), { value: 'xhigh', source: 'user', key: 'opus' });
+  assert.deepEqual(effortCap(d, 'claude-sonnet-5-5', {}), { value: 'medium', source: 'user' });
+  assert.deepEqual(effortCap(d, undefined, {}), { value: 'medium', source: 'user' }, 'no model known: the top-level value');
+  // A per-model max exempts the model from its file's top-level cap.
+  d = claudeDefaults(FILES, {}, files({ [FILES.user]: { maxEffortLevel: 'low', ...capFor({ 'claude-opus-5-5': 'max' }) } }));
+  assert.equal(effortCap(d, 'opus', {}), undefined);
+  assert.deepEqual(effortCap(d, 'haiku', {}), { value: 'low', source: 'user' });
+  // A per-model cap with no top-level one: that model only.
+  d = claudeDefaults(FILES, {}, files({ [FILES.project]: capFor({ haiku: 'low' }) }));
+  assert.deepEqual(effortCap(d, 'claude-haiku-5-5', {}), { value: 'low', source: 'project', key: 'haiku' });
+  assert.equal(effortCap(d, 'opus', {}), undefined);
+  // Within one file, the lowest of the keys that match the model.
+  d = claudeDefaults(FILES, {}, files({ [FILES.user]: capFor({ 'claude-opus-5-5': 'xhigh', opus: 'medium', 'Opus[1m]': 'high' }) }));
+  assert.deepEqual(effortCap(d, 'claude-opus-5-5', {}), { value: 'medium', source: 'user', key: 'opus' });
+  // Keys match as effortLevel's do: an alias key by family once the chat reports a newer model (SA-237).
+  d = claudeDefaults(FILES, {}, files({ [FILES.user]: capFor({ opus: 'high' }) }));
+  assert.equal(effortCap(d, 'claude-opus-5-6', {}), undefined, 'not reported');
+  assert.deepEqual(effortCap(d, 'claude-opus-5-6', {}, {}), { value: 'high', source: 'user', key: 'opus' });
+  // A per-model cap and effortLevel side by side are both read.
+  d = claudeDefaults(FILES, {}, files({ [FILES.user]: { modelSettings: { opus: { effortLevel: 'max', maxEffortLevel: 'high' } } } }));
+  assert.equal(effortForModel(d, 'opus', {}).value, 'max');
+  assert.equal(effortCap(d, 'opus', {}).value, 'high');
+  // Of the wrong shape: skipped, never thrown on.
+  for (const ms of ['high', null, ['opus'], { opus: 'low' }, { opus: { maxEffortLevel: 7 } }, { '--evil': { maxEffortLevel: 'low' } }]) {
+    const e = claudeDefaults(FILES, {}, files({ [FILES.user]: { modelSettings: ms } }));
+    assert.equal(e.capLayers, undefined, JSON.stringify(ms));
+  }
+});
+
+test('across settings files the lowest maxEffortLevel wins, whichever file sets it', () => {
+  // The user's file is lower than the managed one: it wins, unlike effortLevel's precedence.
+  let d = claudeDefaults(FILES, {}, files({ [FILES.managed[0]]: { maxEffortLevel: 'xhigh' }, [FILES.user]: { maxEffortLevel: 'medium' } }));
+  assert.deepEqual(effortCap(d, 'opus', {}), { value: 'medium', source: 'user' });
+  // A per-model value in one file against a top-level one in another: the lower.
+  d = claudeDefaults(FILES, {}, files({ [FILES.project]: capFor({ opus: 'low' }), [FILES.local]: { maxEffortLevel: 'high' } }));
+  assert.deepEqual(effortCap(d, 'opus', {}), { value: 'low', source: 'project', key: 'opus' });
+  assert.deepEqual(effortCap(d, 'haiku', {}), { value: 'high', source: 'local' });
+  // A per-model max in one file exempts the model there only: another file's cap still counts.
+  d = claudeDefaults(FILES, {}, files({ [FILES.project]: { maxEffortLevel: 'low', ...capFor({ opus: 'max' }) }, [FILES.user]: { maxEffortLevel: 'xhigh' } }));
+  assert.deepEqual(effortCap(d, 'opus', {}), { value: 'xhigh', source: 'user' });
+  // A managed drop-in counts as a file of its own.
+  const dropIn = { ...FILES, managed: [FILES.managed[0], '/managed/managed-settings.d/10-cap.json'] };
+  d = claudeDefaults(dropIn, {}, files({ [dropIn.managed[0]]: { maxEffortLevel: 'high' }, [dropIn.managed[1]]: { maxEffortLevel: 'medium' } }));
+  assert.deepEqual(effortCap(d, 'opus', {}), { value: 'medium', source: 'managed' });
+  // CLAUDE_CODE_EFFORT_LEVEL is clamped too: it does not lift the cap.
+  const env = { CLAUDE_CODE_EFFORT_LEVEL: 'max' };
+  d = claudeDefaults(FILES, env, files({ [FILES.user]: { maxEffortLevel: 'high' } }));
+  assert.deepEqual(effortCap(d, 'opus', env), { value: 'high', source: 'user' });
+});
+
+test('the effort picker is told the cap and the file that sets it, and nothing without one', () => {
+  const s = chatStateMessage(undefined, 'ask', 0, false, 'opus', { picked: 'max' }, { mode: false, effortCap: { value: 'high', source: 'project', key: 'opus' } });
+  assert.equal(s.effortCap, 'high');
+  assert.equal(s.effortCapSource, "from the project's .claude/settings.json, for opus under modelSettings");
+  assert.equal(s.effort, 'max', 'the tab keeps its pick; the page says it runs at the cap');
+  const t = chatStateMessage(undefined, 'ask', 0, false, 'opus', undefined, { mode: false, effortCap: { value: 'low', source: 'user' } });
+  assert.equal(t.effortCapSource, 'from your ~/.claude/settings.json');
+  const none = chatStateMessage(undefined, 'ask', 0, false, 'opus', { picked: 'max' }, { mode: false });
+  assert.equal(none.effortCap, undefined);
+  assert.equal(none.effortCapSource, undefined);
+  assert.equal(effortAbove('max', 'high'), true);
+  assert.equal(effortAbove('high', 'high'), false);
+  assert.equal(effortAbove('low', 'xhigh'), false);
+  assert.equal(effortAbove('huge', 'low'), false);
 });
 
 test("the settings files are where Claude Code reads them", () => {

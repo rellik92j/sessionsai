@@ -42,6 +42,29 @@ export interface ClaudeDefaults {
    * `effortLevel` says (its launch pin, SA-235): see LAUNCH_PINNED. Read only when that value is the `effort` here.
    */
   launchPinned?: string[];
+  /**
+   * Each file's `maxEffortLevel` caps (SA-241), highest precedence first, for effortCap to work out the cap for a model.
+   * Unset when no file sets one.
+   */
+  capLayers?: CapLayer[];
+}
+
+/** Claude Code's effort levels, lowest first, as 2.1.336 orders them for `maxEffortLevel`. */
+export const EFFORT_LEVELS: readonly string[] = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+/** Whether effort level `a` is above `b` in EFFORT_LEVELS. False when either is not a level there. */
+export function effortAbove(a: string, b: string): boolean {
+  const [i, j] = [EFFORT_LEVELS.indexOf(a), EFFORT_LEVELS.indexOf(b)];
+  return i >= 0 && j >= 0 && i > j;
+}
+
+/** One settings file's `maxEffortLevel` values (SA-241): its top-level one, and its `modelSettings` ones. */
+export interface CapLayer {
+  source: SettingsSource;
+  /** The file's `modelSettings` entries that set a valid `maxEffortLevel`, in the order written, each key as written. */
+  entries: { key: string; value: string }[];
+  /** The file's top-level `maxEffortLevel`. */
+  top?: string;
 }
 
 /** One settings file's per-model efforts, and the top-level level that decides for a model it does not name. */
@@ -237,6 +260,39 @@ export function managedEffort(
 }
 
 /**
+ * The highest effort Claude Code runs a chat on `model` at (SA-241), from the `maxEffortLevel` settings, as Claude Code
+ * 2.1.336 works it out: it clamps any level above it to it, a level picked on the chip (sent as --effort) included, and
+ * so CLAUDE_CODE_EFFORT_LEVEL, a settings or managed level and a model's own default too. In each file, the lowest of
+ * its `modelSettings.<model>.maxEffortLevel` values for the model replaces its top-level one, and a per-model `max`
+ * exempts the model from that file's cap; across files, the lowest wins. Keys match the model as effortForModel's do
+ * (aliasKeyMatches, with `report`). With no model known, only top-level values count. Unset when nothing caps it below
+ * `max`. Not here: an organization's per-model cap, which Claude Code fetches from its account and combines by taking
+ * the lower; this extension does not read it.
+ */
+export function effortCap(
+  d: ClaudeDefaults | undefined,
+  model: string | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+  report?: ModelReport,
+): FromSettings | undefined {
+  const name = model ? canonicalModel(model, env) : undefined;
+  let cap: FromSettings | undefined;
+  for (const l of d?.capLayers ?? []) {
+    let own: { key: string; value: string } | undefined;
+    for (const e of name ? l.entries : []) {
+      if ((!own || effortAbove(own.value, e.value)) && aliasKeyMatches(e.key, name as string, env, report)) {
+        own = e;
+      }
+    }
+    const value = own ? own.value : l.top;
+    if (value && value !== 'max' && (!cap || effortAbove(cap.value, value))) {
+      cap = own ? { value, source: l.source, key: own.key } : { value, source: l.source };
+    }
+  }
+  return cap;
+}
+
+/**
  * The per-model effort for `name`, a canonical model name, as Claude Code 2.1.336 works it out: from the most specific
  * file down, the first that sets an effort for the model under `modelSettings`, or sets a top-level `effortLevel` (not
  * the user's own), decides. So a project's top-level `effortLevel` wins over a per-model one in the user's file. Within
@@ -392,7 +448,8 @@ const effortOf = (v: unknown): string | undefined => (typeof v === 'string' && E
  * CLAUDE_CODE_EFFORT_LEVEL) wins over every file. A file that is missing, unreadable or not a JSON object is skipped,
  * as is a value of the wrong kind (a mode Claude Code does not have, a model name that is not one): the next source
  * decides. Read-only, and for display: the chat passes none of them on. The effort also depends on the model, through
- * `modelSettings` (effortByModel): effortForModel gives the one for a model.
+ * `modelSettings` (effortByModel): effortForModel gives the one for a model. Each file's `maxEffortLevel` caps are kept
+ * too (capLayers), for effortCap.
  */
 export function claudeDefaults(
   files: SettingsFiles,
@@ -442,7 +499,40 @@ export function claudeDefaults(
   if (effortLayers.some((l) => l.entries.length)) {
     out.effortLayers = effortLayers;
   }
+  const capLayers = read1.map((l) => capLayer(l.source, l.settings, env));
+  if (capLayers.some((l) => l.top || l.entries.length)) {
+    out.capLayers = capLayers;
+  }
   return out;
+}
+
+/**
+ * A `maxEffortLevel` value as Claude Code 2.1.336 takes it: one of its levels, written exactly (its settings schema
+ * drops any other value, and the file's other settings still count).
+ */
+const capOf = (v: unknown): string | undefined => (typeof v === 'string' && EFFORT_LEVELS.includes(v) ? v : undefined);
+
+/**
+ * A settings file's `maxEffortLevel` values (SA-241): the top-level one, and each `modelSettings.<model>.maxEffortLevel`
+ * under the key as written. An entry whose key is no model name, or whose value is not a level, is left out.
+ */
+function capLayer(source: SettingsSource, s: Record<string, unknown> | undefined, env: NodeJS.ProcessEnv): CapLayer {
+  const layer: CapLayer = { source, entries: [] };
+  const top = s ? capOf(s.maxEffortLevel) : undefined;
+  if (top) {
+    layer.top = top;
+  }
+  const ms = s?.modelSettings;
+  if (!ms || typeof ms !== 'object' || Array.isArray(ms)) {
+    return layer;
+  }
+  for (const [key, entry] of Object.entries(ms as Record<string, unknown>)) {
+    const value = entry && typeof entry === 'object' && !Array.isArray(entry) ? capOf((entry as Record<string, unknown>).maxEffortLevel) : undefined;
+    if (value && modelOf(key) && canonicalModel(key, env)) {
+      layer.entries.push({ key, value });
+    }
+  }
+  return layer;
 }
 
 /**
