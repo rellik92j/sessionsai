@@ -12,6 +12,10 @@ export interface LoggedQuestion {
   question: string;
   header?: string;
   answer?: string;
+  /** The preview of the option the user picked, when the question's options had previews (a mockup, a snippet). */
+  preview?: string;
+  /** Notes the user added to their answer, or in place of one. */
+  notes?: string;
 }
 
 /** A logged AskUserQuestion call: its questions and how the call ended. */
@@ -29,6 +33,13 @@ export interface LoggedAsk {
 
 /** The most of a skipped call's result the transcript shows. */
 const MAX_TOLD = 400;
+/** The most of a selected preview, and of the user's notes, the transcript shows. */
+const MAX_PREVIEW = 4000;
+const MAX_NOTES = 2000;
+/** The answer Claude Code records for a question the user gave notes on and picked nothing for. */
+const NOTES_ONLY = '(notes only)';
+
+const cap = (s: string, max: number) => (s.length > max ? `${s.slice(0, max).trimEnd()}…` : s);
 
 const obj = (v: unknown): Record<string, unknown> | undefined => (v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined);
 const text = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() ? v : undefined);
@@ -55,49 +66,152 @@ export function loggedAsk(input: unknown): LoggedAsk | undefined {
 /**
  * Fills in how a logged call ended, from its tool result: the result's text, whether it is an error, and the record's
  * `toolUseResult` when the record carries this result alone (`useResult`). The answers come from its `answers`, keyed
- * by question text as Claude Code keys them; without that object (an older log, a record with several results) they
- * are read from the text Claude got, `"<question>"="<answer>"`.
+ * by question text as Claude Code keys them, and a picked option's preview and the user's notes from its
+ * `annotations`, keyed the same way (`{preview?, notes?}`); without that object (an older log, a record with several
+ * results) all three are read from the text Claude got (see answersInText), with the call's `input` saying which
+ * options had a preview. A question with notes and no answer still counts as answered, as Claude Code tells Claude.
  */
-export function answerLoggedAsk(ask: LoggedAsk, resultText: string, isError: boolean, useResult?: unknown): void {
+export function answerLoggedAsk(ask: LoggedAsk, resultText: string, isError: boolean, useResult?: unknown, input?: unknown): void {
   if (isError) {
     ask.outcome = 'skipped';
     const told = resultText.replace(/^\s*(?:<tool_use_error>)?\s*(?:Error:\s*)?/, '').replace(/<\/tool_use_error>\s*$/, '').trim();
-    ask.told = told.length > MAX_TOLD ? `${told.slice(0, MAX_TOLD).trimEnd()}…` : told || undefined;
+    ask.told = cap(told, MAX_TOLD) || undefined;
     return;
   }
-  const logged = obj(obj(useResult)?.answers);
-  const fromText = logged ? undefined : answersInText(resultText, ask.questions);
+  const result = obj(useResult);
+  const logged = obj(result?.answers);
+  const annotations = obj(result?.annotations);
+  const fromText = logged ? undefined : answersInText(resultText, ask.questions, input);
   for (const q of ask.questions) {
-    const a = logged ? logged[q.question] : fromText?.get(q.question);
+    const a = logged ? logged[q.question] : fromText?.get(q.question)?.answer;
     const answer = typeof a === 'string' ? a : Array.isArray(a) ? a.filter((x) => typeof x === 'string').join(', ') : undefined;
-    if (answer !== undefined && answer.trim()) {
+    const note = logged ? obj(annotations?.[q.question]) : fromText?.get(q.question);
+    const preview = text(note?.preview);
+    const notes = text(note?.notes)?.trim();
+    if (answer !== undefined && answer.trim() && !(answer === NOTES_ONLY && notes)) {
       q.answer = answer;
     }
+    if (preview) {
+      q.preview = cap(preview.replace(/^\n+|\s+$/g, ''), MAX_PREVIEW);
+    }
+    if (notes) {
+      q.notes = cap(notes, MAX_NOTES);
+    }
   }
-  ask.outcome = ask.questions.some((q) => q.answer !== undefined) ? 'answered' : 'unanswered';
+  ask.outcome = ask.questions.some((q) => q.answer !== undefined || q.notes !== undefined) ? 'answered' : 'unanswered';
+}
+
+/** What the text Claude got says about one question. */
+interface TextAnswer {
+  answer?: string;
+  preview?: string;
+  notes?: string;
+}
+
+const NO_OPTION = '(no option selected)';
+const PREVIEW_MARK = ' selected preview:\n';
+const NOTES_MARK = ' notes: ';
+/** How the text opens when an answer is free text or has notes; otherwise it opens `Your questions have been answered:`. */
+const ANSWERED_FREELY = 'The user answered:';
+/** The sentences Claude Code ends an answered call's text with, after the last question's pair. */
+const ENDINGS = ['. You can now continue with these answers in mind.', '. Read the answers carefully'];
+
+/**
+ * The labels of each question's options that carry a preview, from the call's input, keyed by question text. Only
+ * such an option, once picked, is followed by ` selected preview:` in the text Claude gets.
+ */
+function previewLabels(input: unknown): Map<string, string[]> {
+  const labels = new Map<string, string[]>();
+  const list = obj(input)?.questions;
+  for (const raw of Array.isArray(list) ? list : []) {
+    const q = obj(raw);
+    const question = text(q?.question);
+    const options = q?.options;
+    if (!question || !Array.isArray(options)) {
+      continue;
+    }
+    const withPreview = options.map(obj).filter((o) => text(o?.preview) && typeof o?.label === 'string').map((o) => o!.label as string);
+    if (withPreview.length) {
+      labels.set(question, withPreview);
+    }
+  }
+  return labels;
 }
 
 /**
- * The answers in the text Claude got for an answered call: `"<question>"="<answer>"`, one per question, joined with
- * `", "`. Claude Code does not escape quotes in either, so each answer runs from its question's marker to the last `"`
- * before the next question's marker (or the end).
+ * The answers in the text Claude got for an answered call, one pair per question, joined with `", "`:
+ * `"<question>"="<answer>"`, then ` selected preview:\n<preview>` when the picked option had one, then
+ * ` notes: <notes>` when the user added notes. A question with notes and no answer reads `"<question>"=(no option
+ * selected) notes: <notes>`. Claude Code escapes none of this, so each pair runs to the next question's marker, and
+ * an answer runs to the last `"` in its pair. Two checks keep free text from being misread as markers: a preview is
+ * looked for only after an option label that has one (from the call's `input`), and notes only in a text that opens
+ * `The user answered:`, as notes make it do. Free text holding `" notes: ` in such a text is still misread; the
+ * record's `toolUseResult`, read first, has none of this ambiguity.
  */
-function answersInText(resultText: string, questions: readonly LoggedQuestion[]): Map<string, string> {
+function answersInText(resultText: string, questions: readonly LoggedQuestion[], input: unknown): Map<string, TextAnswer> {
+  const notesAllowed = resultText.trimStart().startsWith(ANSWERED_FREELY);
+  const labels = previewLabels(input);
   const found = questions
-    .map((q) => ({ q: q.question, marker: `"${q.question}"="` }))
-    .map((m) => ({ ...m, at: resultText.indexOf(m.marker) }))
+    .map((q) => {
+      const answered = resultText.indexOf(`"${q.question}"="`);
+      const noOption = resultText.indexOf(`"${q.question}"=${NO_OPTION}`);
+      const at = answered >= 0 && (noOption < 0 || answered <= noOption) ? answered : noOption;
+      return { q: q.question, at, start: at + q.question.length + 3 };
+    })
     .filter((m) => m.at >= 0)
     .sort((a, b) => a.at - b.at);
-  const answers = new Map<string, string>();
+  const answers = new Map<string, TextAnswer>();
   found.forEach((m, i) => {
-    const start = m.at + m.marker.length;
-    const region = resultText.slice(start, i + 1 < found.length ? found[i + 1].at : resultText.length);
-    const end = region.lastIndexOf('"');
-    if (end >= 0) {
-      answers.set(m.q, region.slice(0, end));
+    const last = i + 1 >= found.length;
+    let pair = resultText.slice(m.start, last ? resultText.length : found[i + 1].at);
+    if (last) {
+      const end = Math.max(...ENDINGS.map((e) => pair.lastIndexOf(e)));
+      pair = end >= 0 ? pair.slice(0, end) : pair;
+    } else {
+      pair = pair.replace(/, $/, '');
+    }
+    const read = readPair(pair, notesAllowed, labels.get(m.q) ?? []);
+    if (read) {
+      answers.set(m.q, read);
     }
   });
   return answers;
+}
+
+/**
+ * One question's pair, after its `"<question>"=`: see answersInText. `notesAllowed` says the text may carry notes,
+ * and `previewLabels` are the labels of the question's options that have a preview.
+ */
+function readPair(pair: string, notesAllowed: boolean, previewLabels: readonly string[]): TextAnswer | undefined {
+  const out: TextAnswer = {};
+  let rest: string;
+  if (pair.startsWith(NO_OPTION)) {
+    rest = pair.slice(NO_OPTION.length);
+  } else {
+    const body = pair.slice(1);
+    const picked = previewLabels.find((label) => body.startsWith(`${label}"${PREVIEW_MARK}`));
+    const notesAt = notesAllowed && picked === undefined ? body.indexOf(`"${NOTES_MARK}`) : -1;
+    if (picked !== undefined) {
+      out.answer = picked;
+      rest = body.slice(picked.length + 1);
+    } else if (notesAt >= 0) {
+      out.answer = body.slice(0, notesAt);
+      rest = body.slice(notesAt + 1);
+    } else {
+      const end = body.lastIndexOf('"');
+      return end >= 0 ? { answer: body.slice(0, end) } : undefined;
+    }
+  }
+  if (rest.startsWith(PREVIEW_MARK)) {
+    const after = rest.slice(PREVIEW_MARK.length);
+    const notesAt = notesAllowed ? after.lastIndexOf(NOTES_MARK) : -1;
+    out.preview = notesAt >= 0 ? after.slice(0, notesAt) : after;
+    rest = notesAt >= 0 ? after.slice(notesAt) : '';
+  }
+  if (notesAllowed && rest.startsWith(NOTES_MARK)) {
+    out.notes = rest.slice(NOTES_MARK.length);
+  }
+  return out;
 }
 
 /**
@@ -111,7 +225,11 @@ export function renderLoggedAsk(ask: LoggedAsk, callId?: string): string {
   const body = ask.questions
     .map((q) => {
       const legend = `${q.header ? `<span class="ask-header">${escapeHtml(q.header)}</span>` : ''}<span class="ask-question">${escapeHtml(q.question)}</span>`;
-      return `<div class="ask-answered"><div>${legend}</div>${q.answer !== undefined ? `<div class="ask-reply">${escapeHtml(q.answer)}</div>` : ''}</div>`;
+      const reply = q.answer !== undefined ? `<div class="ask-reply">${escapeHtml(q.answer)}</div>` : '';
+      // The preview is shown as the text it is, never as markup, whatever Claude wrote in it.
+      const preview = q.preview !== undefined ? `<pre class="ask-preview" aria-label="Selected preview">${escapeHtml(q.preview)}</pre>` : '';
+      const notes = q.notes !== undefined ? `<div class="ask-notes"><span class="ask-notes-label">Notes:</span> ${escapeHtml(q.notes)}</div>` : '';
+      return `<div class="ask-answered"><div>${legend}</div>${reply}${preview}${notes}</div>`;
     })
     .join('');
   let state: string;

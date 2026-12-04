@@ -1661,7 +1661,7 @@ export function parseTranscript(text: string, options: TranscriptOptions = {}): 
           if (call.ask) {
             // As in showWhatRan, the record's toolUseResult speaks for a lone result only.
             const lone = content.filter((x) => x?.type === 'tool_result').length === 1;
-            answerLoggedAsk(call.ask, full, result.isError, lone ? r.toolUseResult : undefined);
+            answerLoggedAsk(call.ask, full, result.isError, lone ? r.toolUseResult : undefined, proposals.get(call));
           }
         } else {
           orphans.push({ kind: 'tool_result', ...result });

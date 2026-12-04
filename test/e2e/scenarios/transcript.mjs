@@ -203,6 +203,38 @@ function editedLog(cwd, log) {
 const PATCH_PROMPT = 'E2E transcript edit with line numbers';
 const WRITE_PROMPT = 'E2E transcript write rows';
 
+// ---------- a logged question ----------
+
+const QUESTION_PREVIEW_PROMPT = 'E2E transcript question with a preview';
+const SIGN_QUESTION = 'Which layout should the shop sign use?';
+const SIGN_PREVIEW = '+--------------------+\n|   THE CORNER SHOP  |\n+--------------------+';
+const SIGN_NOTES = 'Make the frame a little thicker';
+
+/**
+ * An AskUserQuestion whose picked option had a preview, answered with notes: the result's toolUseResult carries both in
+ * `annotations`, keyed by the question, as test/fixtures/claude-code/ask-user-question-preview.jsonl does.
+ */
+function questionPreviewLog(log) {
+  log.user(0, QUESTION_PREVIEW_PROMPT);
+  log.text(4, 'One choice before I start.');
+  const questions = [
+    {
+      question: SIGN_QUESTION,
+      header: 'Sign',
+      multiSelect: false,
+      options: [
+        { label: 'Boxed', description: 'A frame around the name', preview: SIGN_PREVIEW },
+        { label: 'Plain', description: 'Just the name' },
+      ],
+    },
+  ];
+  const ask = log.tool(6, 'AskUserQuestion', { questions });
+  log.result(20, ask, `The user answered: "${SIGN_QUESTION}"="Boxed" selected preview:\n${SIGN_PREVIEW} notes: ${SIGN_NOTES}. Read the answers carefully.`, {
+    extra: { toolUseResult: { questions, answers: { [SIGN_QUESTION]: 'Boxed' }, annotations: { [SIGN_QUESTION]: { preview: SIGN_PREVIEW, notes: SIGN_NOTES } } } },
+  });
+  log.text(24, 'A boxed sign with a thicker frame it is.');
+}
+
 /**
  * Two Edits whose results log a structuredPatch (docs/dev/claude-stream-json.md section 20): one with two hunks deep in
  * the file, and one long enough to clip. Neither has an originalFile, as for a file of 10,000 characters or more.
@@ -929,6 +961,31 @@ export default {
         assert(/farewell world/.test(added), `the change should show the applied text; it shows "${added}"`);
         const body = await row.locator('.tool-body').innerText();
         assert(!/goodbye world/.test(body), `the proposal should not show; the body is "${body}"`);
+      },
+    },
+    {
+      name: 'transcript-question-preview',
+      prompt: QUESTION_PREVIEW_PROMPT,
+      log: (info) => logOf(info, (log) => questionPreviewLog(log)),
+      async run(ctx) {
+        await openTranscript(ctx);
+        const card = (await page(ctx)).locator('.logged-ask');
+        assert((await card.count()) === 1, 'the logged question is drawn as an answered card');
+        assert((await count(ctx, 'details.tool')) === 0, 'the question is not a tool row as well');
+        const reply = await card.locator('.ask-reply').innerText();
+        assert(reply.trim() === 'Boxed', `the answer should be "Boxed"; it is "${reply}"`);
+        // The preview sits under the answer, line for line, as a block of its own.
+        const preview = card.locator('.ask-answered .ask-reply + pre.ask-preview');
+        assert((await preview.count()) === 1, 'the selected preview follows the answer');
+        const shown = await preview.innerText();
+        assert(shown === SIGN_PREVIEW, `the preview should keep its lines; it shows ${JSON.stringify(shown)}`);
+        const box = await preview.boundingBox();
+        assert(!!box && box.height > 30 && box.width > 100, `the preview should be visible; its box is ${JSON.stringify(box)}`);
+        const space = await preview.evaluate((el) => getComputedStyle(el).whiteSpace);
+        assert(space === 'pre', `the preview keeps its spacing; white-space is ${space}`);
+        const notes = (await card.locator('.ask-notes').innerText()).replace(/\s+/g, ' ').trim();
+        assert(notes === `Notes: ${SIGN_NOTES}`, `the user's notes should show; they read "${notes}"`);
+        assert(/Answered/.test(await card.locator('.perm-outcome').innerText()), 'the card says the question was answered');
       },
     },
     {

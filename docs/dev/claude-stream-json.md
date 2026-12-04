@@ -1253,6 +1253,29 @@ question with the answer from the result record's `toolUseResult.answers`, or, w
 `"<question>"="<answer>"` pairs in the result text; an error result reads as not answered, with the text Claude got. A
 logged call with no result yet is hidden while the chat's own card for it waits.
 
+**Previews and notes (SA-231).** An option can carry a `preview` (a mockup or a snippet; single-select questions only).
+When the user picks one, and when the user adds notes to an answer, Claude Code records them in the result record's
+`toolUseResult.annotations`, keyed by question text like `answers`:
+
+```json
+"toolUseResult":{"questions":["…"],"answers":{"<question>":"<label>","<other question>":"(notes only)"},"annotations":{"<question>":{"preview":"<the picked option's preview>","notes":"<the user's notes>"},"<other question>":{"notes":"…"}}}
+```
+
+and in the text Claude gets, after the question's pair: `"<question>"="<label>" selected preview:\n<preview> notes:
+<notes>`, or `"<question>"=(no option selected) notes: <notes>` for notes with no option picked (whose `answers` entry
+is `(notes only)`). Notes make the text start `The user answered:` rather than `Your questions have been answered:`.
+How this was checked: on 2026-12-03, 2 of the 56 AskUserQuestion results in one machine's logs had a non-empty
+`annotations` (written by Claude Code 2.1.285 and 2.1.292), both with a `preview` only; none had notes. The `notes` field, the `(notes only)` answer and the
+text above are from Claude Code 2.1.336's own output schema for the tool (`annotations`: "Optional per-question
+annotations from the user (e.g., notes on preview selections)", with `preview` and `notes` strings, plus an
+`unanswered` reason) and the function that builds the text Claude gets. Chat here's own question card has no previews
+or notes; they come from questions answered in the terminal. The transcript shows the preview under the answer as
+plain text in a fixed-width block (never as markup), and the notes below it; `(notes only)` is not shown as an answer.
+Without a `toolUseResult` they are read from the text, which escapes nothing, so free "Other" text can hold either
+marker. The reader looks for `selected preview:` only after a label whose option (in the call's input) has a preview,
+and for `notes:` only in a text that starts `The user answered:`. Free text holding `" notes: ` in such a text is still
+split there.
+
 ## 15. A new session: no `--resume`
 
 Finding for SA-130, tested on 2026-11-29 against the same `2.1.332`, the native `claude.exe` on Windows 11, `haiku`,

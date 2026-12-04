@@ -78,6 +78,113 @@ test('the logged card shows each question with its answer, as the chat card does
   assert.doesNotMatch(html, /&quot;questions&quot;/, 'no raw JSON');
 });
 
+// SA-231: what Claude Code records beyond the answers. `toolUseResult.annotations`, keyed by question text, holds the
+// picked option's `preview` (seen in 2.1.292 logs) and the user's `notes` (in 2.1.336's output schema for the tool, and
+// in the text Claude gets: `selected preview:\n…` and `notes: …`). Record shapes as logged; the words are synthetic.
+const previews = () => toolsOf(parseTranscript(read('ask-user-question-preview.jsonl')));
+
+test('a logged answer keeps the preview of the option the user picked', () => {
+  const [sign] = previews();
+  assert.deepEqual(sign.ask, {
+    questions: [
+      {
+        question: 'Which layout should the shop sign use?',
+        header: 'Sign',
+        answer: 'Boxed',
+        preview: '+--------------------+\n|   THE CORNER SHOP  |\n|   open 9 to 5      |\n+--------------------+',
+      },
+      { question: 'Which wood for the shelf?', header: 'Wood', answer: 'Oak' },
+    ],
+    outcome: 'answered',
+  });
+  const html = renderLoggedAsk(sign.ask, sign.id);
+  assert.match(html, /<div class="ask-reply">Boxed<\/div><pre class="ask-preview" aria-label="Selected preview">\+-{20}\+\n\|   THE CORNER SHOP  \|/);
+  assert.equal((html.match(/ask-preview/g) || []).length, 1, 'only the question with a preview shows one');
+  assert.doesNotMatch(html, /ask-notes/);
+});
+
+test("a logged answer keeps the user's notes, also on a question with no option picked", () => {
+  const shelf = previews()[1];
+  assert.deepEqual(shelf.ask.questions, [
+    { question: 'How should the shelf be split?', header: 'Shelf', answer: 'Grid', preview: '[ jars ][ jars ]\n[ tins ][ tins ]', notes: 'Leave the top row open for "big" jars' },
+    { question: 'Which paint for the shelf?', header: 'Paint', notes: 'Match the door' },
+  ]);
+  assert.equal(shelf.ask.outcome, 'answered');
+  const html = renderLoggedAsk(shelf.ask, shelf.id);
+  assert.match(html, /<pre class="ask-preview"[^>]*>\[ jars \]\[ jars \]\n\[ tins \]\[ tins \]<\/pre><div class="ask-notes"><span class="ask-notes-label">Notes:<\/span> Leave the top row open for &quot;big&quot; jars<\/div>/);
+  // "(notes only)" is Claude Code's stand-in for no answer: the card shows the notes, not that.
+  assert.match(html, /Which paint for the shelf\?<\/span><\/div><div class="ask-notes">/);
+  assert.doesNotMatch(html, /notes only/);
+  assert.match(html, /perm-outcome allowed[\s\S]*Answered/);
+});
+
+test('without a toolUseResult, the preview and notes are read from the text Claude got', () => {
+  const handle = previews()[2];
+  assert.deepEqual(handle.ask.questions, [
+    { question: 'Which handle?', header: 'Handle', answer: 'Knob', preview: 'knob: ( "o" )', notes: 'Two per door' },
+    { question: 'Which hinge?', header: 'Hinge', answer: 'Brass' },
+    { question: 'Which feet?', header: 'Feet', notes: 'None, it hangs' },
+  ]);
+  assert.equal(handle.ask.outcome, 'answered');
+});
+
+test('a preview is shown as text, never as markup, and odd annotations never throw', () => {
+  const ask = loggedAsk({ questions: [{ question: 'Q?' }, { question: 'R?' }] });
+  answerLoggedAsk(ask, '', false, {
+    answers: { 'Q?': 'A', 'R?': 'B' },
+    annotations: { 'Q?': { preview: '<div onclick="x()">hi</div><script>bad()</script>', notes: '<b>n</b>' }, 'R?': { preview: 3, notes: ['x'] } },
+  });
+  const html = renderLoggedAsk(ask);
+  assert.match(html, /<pre class="ask-preview"[^>]*>&lt;div onclick=&quot;x\(\)&quot;&gt;hi&lt;\/div&gt;&lt;script&gt;bad\(\)&lt;\/script&gt;<\/pre>/);
+  assert.match(html, /Notes:<\/span> &lt;b&gt;n&lt;\/b&gt;/);
+  assert.doesNotMatch(html, /<script|<div onclick|<b>n/);
+  assert.equal(ask.questions[1].preview, undefined);
+  assert.equal(ask.questions[1].notes, undefined);
+  for (const annotations of [undefined, null, 'x', [], { 'Q?': null }, { 'Q?': 'preview' }, { 'Q?': { preview: '   ', notes: '' } }]) {
+    const a = loggedAsk({ questions: [{ question: 'Q?' }] });
+    answerLoggedAsk(a, '', false, { answers: { 'Q?': 'A' }, annotations });
+    assert.deepEqual(a.questions, [{ question: 'Q?', answer: 'A' }], JSON.stringify(annotations));
+  }
+  // A text with markers but no closing quote, or cut short, still never throws.
+  for (const t of ['"Q?"="A selected preview:\n', '"Q?"=(no option selected)', '"Q?"="', '"Q?"=(no option selected) notes: ']) {
+    const a = loggedAsk({ questions: [{ question: 'Q?' }] });
+    answerLoggedAsk(a, t, false);
+    assert.ok(a.outcome, t);
+  }
+});
+
+// Without a toolUseResult, free text that happens to hold a marker stays the answer. Notes make the text open
+// `The user answered:`, and only a picked option with a preview is followed by `selected preview:`.
+const fromText = (resultText, options = [{ label: 'A' }, { label: 'B' }]) => {
+  const input = { questions: [{ question: 'Q?', options }] };
+  const ask = loggedAsk(input);
+  answerLoggedAsk(ask, resultText, false, undefined, input);
+  return ask;
+};
+
+test('free text holding " notes: " in a text with no notes stays the whole answer', () => {
+  const ask = fromText('Your questions have been answered: "Q?"="say "x" notes: y". You can now continue with these answers in mind.');
+  assert.deepEqual(ask.questions, [{ question: 'Q?', answer: 'say "x" notes: y' }]);
+  assert.equal(ask.outcome, 'answered');
+});
+
+test('free text holding " selected preview:" stays the whole answer when no option of that name has a preview', () => {
+  const options = [{ label: 'pick', preview: 'p' }, { label: 'pick "a', description: 'no preview' }];
+  for (const opening of ['Your questions have been answered:', 'The user answered:']) {
+    const ask = fromText(`${opening} "Q?"="pick "a" selected preview:\nz". You can now continue with these answers in mind.`, options);
+    assert.deepEqual(ask.questions, [{ question: 'Q?', answer: 'pick "a" selected preview:\nz' }], opening);
+  }
+});
+
+test('a preview holding " notes: " is kept whole when the text has no notes', () => {
+  const options = [{ label: 'Code', preview: '// see notes: below\ncode' }, { label: 'Prose' }];
+  const ask = fromText('Your questions have been answered: "Q?"="Code" selected preview:\n// see notes: below\ncode. You can now continue with these answers in mind.', options);
+  assert.deepEqual(ask.questions, [{ question: 'Q?', answer: 'Code', preview: '// see notes: below\ncode' }]);
+  // With notes, the text opens `The user answered:` and the notes are the part after the last marker.
+  const noted = fromText('The user answered: "Q?"="Code" selected preview:\n// see notes: below\ncode notes: Keep it short. Read the answers carefully', options);
+  assert.deepEqual(noted.questions, [{ question: 'Q?', answer: 'Code', preview: '// see notes: below\ncode', notes: 'Keep it short' }]);
+});
+
 test('text in questions and answers is escaped; odd shapes never throw', () => {
   const ask = loggedAsk({ questions: [{ question: '<b>Bold?</b>', header: ' ' }, { question: '' }, null, 'x'] });
   assert.deepEqual(ask, { questions: [{ question: '<b>Bold?</b>' }] });
