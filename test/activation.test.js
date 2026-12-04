@@ -7155,11 +7155,12 @@ test("keep-warm from the transcript: the cache tile's and timer's menu, start an
     const before = views().length;
     await panel.onMessage({ command: 'keepWarmMenu' });
     assert.equal(box2.title, 'Keep Prompt Cache Warm');
-    assert.match(box2.prompt, /above 0 and up to 24, such as 1\.5\. \$\d+\.\d+ a refresh, every 50 min, up to the \$0\.50 cap\.$/);
+    assert.match(box2.prompt, /from 0\.02 \(a minute\) up to 24, such as 1\.5\. \$\d+\.\d+ a refresh, every 50 min, up to the \$0\.50 cap\.$/);
     assert.deepEqual(box2.validateInput('0'), { message: 'Enter a number of hours above 0.', severity: 3 });
     assert.deepEqual(box2.validateInput('25'), { message: 'Enter at most 24 hours. For longer, choose Keep warm until I stop.', severity: 3 });
     assert.equal(box2.validateInput('two').severity, 3);
-    assert.equal(box2.validateInput(''), undefined);
+    assert.equal(box2.validateInput('').severity, 3, 'Enter on an empty box keeps it open');
+    assert.match(box2.validateInput('0.0001').message, /at least 1 minute/);
     const hint = box2.validateInput('2.5');
     assert.equal(hint.severity, 1);
     assert.match(hint.message, /^Kept warm until .+: about \d+ refresh/);

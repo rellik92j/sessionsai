@@ -191,16 +191,17 @@ test('the menu ends with a custom number of hours: its estimate in the input box
   // The box's prompt: the hours it takes, and what a refresh costs and how often, against the cap.
   assert.equal(
     customKeepWarmPrompt(o),
-    `Hours to keep the cache warm, above 0 and up to 24, such as 1.5. ${usd(e.perPing)} a refresh, every 50 min, up to the $1.00 cap.`,
+    `Hours to keep the cache warm, from 0.02 (a minute) up to 24, such as 1.5. ${usd(e.perPing)} a refresh, every 50 min, up to the $1.00 cap.`,
   );
-  assert.equal(customKeepWarmPrompt({ ...o, model: undefined }), 'Hours to keep the cache warm, above 0 and up to 24, such as 1.5. Up to $1.00 a run.');
+  assert.equal(customKeepWarmPrompt({ ...o, model: undefined }), 'Hours to keep the cache warm, from 0.02 (a minute) up to 24, such as 1.5. Up to $1.00 a run.');
   // What is typed, checked: the run's end and its estimate, worked out as the fixed durations' are.
   const e3h = estimateKeepWarm({ model: o.model, contextTokens: o.contextTokens, ttlMs: TTL_1H, durationMs: 3 * 60 * MIN, sinceLastMs: 0 });
   assert.deepEqual(checkKeepWarmHours(o, '3', T0), { ms: 3 * 60 * MIN, message: `Kept warm until t${T0 + 3 * 60 * MIN}: about ${e3h.pings} refreshes, ${usd(e3h.total)}` });
   assert.match(checkKeepWarmHours({ ...o, spendCapUsd: 0.05 }, '3', T0).message, /, stops at the \$0\.05 cap$/);
   assert.match(checkKeepWarmHours(o, '0.25', T0).message, /: no refresh needed in that time$/);
-  assert.equal(checkKeepWarmHours(o, '', T0), undefined);
-  assert.deepEqual(checkKeepWarmHours(o, '-1', T0), { error: 'Enter a number of hours, such as 2 or 1.5.' });
+  assert.deepEqual(checkKeepWarmHours(o, '', T0), { error: 'Enter a number of hours, such as 2 or 1.5.' });
+  assert.deepEqual(checkKeepWarmHours(o, '-1', T0), { error: 'Enter a number of hours above 0.' });
+  assert.deepEqual(checkKeepWarmHours(o, '0.0001', T0), { error: 'Enter at least 1 minute, which is 0.02 hours.' });
 });
 
 test('custom hours: decimals and an "h" are read, anything not above 0 or over 24 is refused with the reason', () => {
@@ -211,15 +212,27 @@ test('custom hours: decimals and an "h" are read, anything not above 0 or over 2
   assert.deepEqual(parseKeepWarmHours('3h'), { ms: 3 * H });
   assert.deepEqual(parseKeepWarmHours('3 hours'), { ms: 3 * H });
   assert.deepEqual(parseKeepWarmHours('24'), { ms: 24 * H });
-  assert.equal(parseKeepWarmHours(''), undefined);
-  assert.equal(parseKeepWarmHours('   '), undefined);
+  assert.deepEqual(parseKeepWarmHours('0.02'), { ms: 72_000 }, 'just over the minimum');
+  assert.deepEqual(parseKeepWarmHours('0.017'), { ms: 61_200 });
+  // An empty box is refused with the hint, so Enter keeps it open rather than closing like Escape.
+  for (const empty of ['', '   ']) {
+    assert.deepEqual(parseKeepWarmHours(empty), { error: 'Enter a number of hours, such as 2 or 1.5.' }, JSON.stringify(empty));
+  }
+  // Under a minute names the minimum.
+  for (const tiny of ['0.0001', '0.01', '0.016', '.001h']) {
+    assert.deepEqual(parseKeepWarmHours(tiny), { error: 'Enter at least 1 minute, which is 0.02 hours.' }, tiny);
+  }
+  // Negative numbers get the "above 0" message, like 0.
+  for (const neg of ['-1', '-0.5', '-.5', '-0', '-2h', '- 3']) {
+    assert.deepEqual(parseKeepWarmHours(neg), { error: 'Enter a number of hours above 0.' }, neg);
+  }
   for (const bad of ['0', '0.0', '00']) {
     assert.deepEqual(parseKeepWarmHours(bad), { error: 'Enter a number of hours above 0.' }, bad);
   }
   for (const bad of ['24.01', '100']) {
     assert.deepEqual(parseKeepWarmHours(bad), { error: 'Enter at most 24 hours. For longer, choose Keep warm until I stop.' }, bad);
   }
-  for (const bad of ['-1', 'two', '1,5', '1e3', '1.2.3', 'h', 'Infinity', 'NaN', '0x10']) {
+  for (const bad of ['two','1,5', '1e3', '1.2.3', 'h', 'Infinity', 'NaN', '0x10']) {
     assert.deepEqual(parseKeepWarmHours(bad), { error: 'Enter a number of hours, such as 2 or 1.5.' }, bad);
   }
 });

@@ -196,25 +196,38 @@ export function keepWarmChoices(o: KeepWarmMenuInput): KeepWarmChoice[] {
 /** The custom choice's input box prompt: what one refresh costs, how often, and the cap. */
 export function customKeepWarmPrompt(o: KeepWarmMenuInput): string {
   const est = estimateFor(o, undefined);
-  const hours = `Hours to keep the cache warm, above 0 and up to ${MAX_CUSTOM_KEEP_WARM_HOURS}, such as 1.5.`;
+  const hours = `Hours to keep the cache warm, from 0.02 (a minute) up to ${MAX_CUSTOM_KEEP_WARM_HOURS}, such as 1.5.`;
   return est ? `${hours} ${usd(est.perPing)} a refresh, ${every(est.intervalMs)}, up to the ${usd(o.spendCapUsd)} cap.` : `${hours} Up to ${usd(o.spendCapUsd)} a run.`;
 }
 
 /**
- * Reads what was typed in the custom choice's input box as hours: a number above 0 and up to
- * MAX_CUSTOM_KEEP_WARM_HOURS, decimals allowed, an "h" or "hours" after it too. Undefined for an empty box.
+ * The shortest custom run: one minute. Anything shorter ends before the user could see it started, and a run shorter
+ * than a refresh interval needs no refresh anyway, so a longer floor would not make the run any more useful.
  */
-export function parseKeepWarmHours(text: string): { ms: number } | { error: string } | undefined {
+export const MIN_CUSTOM_KEEP_WARM_MS = 60_000;
+
+const HOURS_HINT = 'Enter a number of hours, such as 2 or 1.5.';
+
+/**
+ * Reads what was typed in the custom choice's input box as hours: a number of at least a minute and up to
+ * MAX_CUSTOM_KEEP_WARM_HOURS, decimals allowed, an "h" or "hours" after it too. An empty box is an error as well, so
+ * Enter keeps the box open with the hint instead of closing it like Escape.
+ */
+export function parseKeepWarmHours(text: string): { ms: number } | { error: string } {
   const t = text.trim().replace(/\s*(h|hrs?|hours?)$/i, '');
-  if (!text.trim()) {
-    return undefined;
+  // A leading minus is a number, just not one above 0, so it gets that message and not the general one.
+  if (/^-\s*(\d+(\.\d*)?|\.\d+)$/.test(t)) {
+    return { error: 'Enter a number of hours above 0.' };
   }
   if (!/^(\d+(\.\d*)?|\.\d+)$/.test(t)) {
-    return { error: 'Enter a number of hours, such as 2 or 1.5.' };
+    return { error: HOURS_HINT };
   }
   const h = Number(t);
   if (!(h > 0)) {
     return { error: 'Enter a number of hours above 0.' };
+  }
+  if (h * 3_600_000 < MIN_CUSTOM_KEEP_WARM_MS) {
+    return { error: 'Enter at least 1 minute, which is 0.02 hours.' };
   }
   if (h > MAX_CUSTOM_KEEP_WARM_HOURS) {
     return { error: `Enter at most ${MAX_CUSTOM_KEEP_WARM_HOURS} hours. For longer, choose Keep warm until I stop.` };
@@ -224,11 +237,11 @@ export function parseKeepWarmHours(text: string): { ms: number } | { error: stri
 
 /**
  * What the custom choice's input box says under what was typed: why it is refused, or when the run would end and its
- * estimate ("Kept warm until 16:00: about 2 refreshes, $0.30"). Undefined for an empty box.
+ * estimate ("Kept warm until 16:00: about 2 refreshes, $0.30").
  */
-export function checkKeepWarmHours(o: KeepWarmMenuInput, text: string, now: number): { ms: number; message: string } | { error: string } | undefined {
+export function checkKeepWarmHours(o: KeepWarmMenuInput, text: string, now: number): { ms: number; message: string } | { error: string } {
   const r = parseKeepWarmHours(text);
-  if (!r || 'error' in r) {
+  if ('error' in r) {
     return r;
   }
   const est = estimateFor(o, r.ms);

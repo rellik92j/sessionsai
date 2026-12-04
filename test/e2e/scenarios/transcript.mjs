@@ -2102,6 +2102,13 @@ export default {
         await waitFor('the box to refuse 25 hours', async () => /Enter at most 24 hours/.test((await hoursBox(ctx)).message), 5_000, 100);
         await ctx.page.keyboard.press('Enter');
         assert(await quickInput(ctx).isVisible(), 'Enter on a refused value keeps the box open');
+        // Under a minute names the minimum; an empty box says what to enter and Enter keeps it open.
+        await box.input.fill('0.0001');
+        await waitFor('the box to refuse a tiny run', async () => /Enter at least 1 minute/.test((await hoursBox(ctx)).message), 5_000, 100);
+        await box.input.fill('');
+        await ctx.page.keyboard.press('Enter');
+        await waitFor('the box to ask for hours', async () => /Enter a number of hours/.test((await hoursBox(ctx)).message), 5_000, 100);
+        assert(await quickInput(ctx).isVisible(), 'Enter on an empty box keeps it open');
         await box.input.fill('2.5');
         await waitFor('the box to show the estimate', async () => /^Kept warm until .+: about \d+ refresh/.test((await hoursBox(ctx)).message), 5_000, 100);
         await ctx.page.keyboard.press('Enter');
