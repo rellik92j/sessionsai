@@ -5829,7 +5829,7 @@ test('SA-257: a mode pick is numbered back to the page, and a Send with a mode f
     assert.equal(last().mode, 'plan');
 
     // A Send whose mode the page showed from before the last pick is no pick: the turn runs in Plan.
-    await panel.onMessage({ command: 'chatSend', text: 'hello', permissionMode: 'default', modeSeq: 0 });
+    await panel.onMessage({ command: 'chatSend', text: 'hello', permissionMode: 'ask', modeSeq: 0 });
     await waitFor(() => spawned.length === 1, 'Claude Code to start');
     assert.equal(spawned[0][spawned[0].lastIndexOf('--permission-mode') + 1], 'plan');
     // The stand-in exits at once, so the turn fails and its message goes back to the box.
