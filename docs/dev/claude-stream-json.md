@@ -1441,6 +1441,23 @@ to go on every process the chat starts.
 **Not tried:** `apply_flag_settings` sent halfway through a turn, so the chat never sends one then; and how an older CLI
 without the request answers it.
 
+**Managed settings and a picked level (SA-236): a noted discrepancy.** Claude Code's managed-settings documentation
+(<https://code.claude.com/docs/en/managed-settings>) says managed settings apply above every other level, so no user,
+project, local or `--settings` value overrides them. Read that way, a managed `effortLevel`, top-level or per model under
+`modelSettings`, beats the level the chat picks, which goes in as a flag setting (`--effort`, `apply_flag_settings`).
+The extension follows the documentation: with a managed effort for the chat's model, the effort chip shows that level
+marked **(managed settings)**, its tooltip says a level picked there would not override it, and the other levels in its
+list cannot be picked (`managedEffort` in `src/claudeSettings.ts`). The tab's own pick, if it had one, is kept and still
+passed on.
+
+A read-only search of 2.1.336's bundled code (no managed settings file written, no turn run) suggests otherwise: both
+`--effort X` at launch and `apply_flag_settings {"effortLevel": X}` set the session's effort to a fixed level, and the
+code that picks the effort for a request returns that fixed level before it looks at the table built from the settings
+layers (user, project, local, flag, managed, where managed does beat flag). Read that way, a managed `effortLevel` only
+decides the level when nothing is picked, and only `maxEffortLevel` (SA-241) caps a pick. Not checked against a running
+CLI: that needs a managed settings file in the system's folder, which needs admin rights. If a run ever shows a picked
+level winning over a managed one, the chip's lock is the thing to drop.
+
 ### What the chat does with this (SA-164)
 
 1. **An effort picker** sits next to the model picker in the chat bar of a Claude Code session (not Copilot CLI), in a

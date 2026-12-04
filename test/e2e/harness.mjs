@@ -58,6 +58,8 @@ export function makeSandbox(sessions) {
     work: path.join(dir, 'work', 'demo'),
     bin: path.join(dir, 'bin'),
     events: path.join(dir, 'events.jsonl'),
+    // Stands in for the system's managed settings folder (SA-236): empty, so there are none, unless a scenario writes one.
+    managed: path.join(dir, 'managed-settings'),
   };
   // Claude Code's registry of running processes, one <pid>.json each; scenarios write synthetic ones here.
   s.registry = path.join(s.claudeConfig, 'sessions');
@@ -196,6 +198,9 @@ function vscodeEnv(s) {
     SESSIONSAI_E2E_EVENTS: s.events,
     // Reveal Log appends a `reveal-log` line here instead of opening the system's file manager.
     SESSIONSAI_E2E_REVEAL: s.events,
+    // The extension reads managed settings here instead of the system's folder; the folder is not made until a
+    // scenario writes one, so the others have none, as before.
+    SESSIONSAI_E2E_MANAGED_SETTINGS: s.managed,
   };
 }
 

@@ -4014,6 +4014,55 @@ const SCENARIOS = [
     },
   },
   {
+    name: 'claude-managed-effort-wins',
+    prompt: 'E2E a managed effort for the model wins over the level picked on the effort chip',
+    async run(ctx) {
+      // SA-236: managed settings apply above every other level, so the chip shows their level and offers no other.
+      // Synthetic managed settings in the sandbox's stand-in folder; never the system's.
+      mkdirSync(ctx.s.managed, { recursive: true });
+      const managedFile = path.join(ctx.s.managed, 'managed-settings.json');
+      writeFileSync(managedFile, JSON.stringify({ modelSettings: { 'claude-opus-5-5': { effortLevel: 'low' } } }));
+      try {
+        await withProjectSettings(
+          ctx,
+          async () => {
+            const frame = await openTranscript(ctx);
+            await chatHere(frame);
+            const effort = async () => {
+              const f = await transcript(ctx);
+              return { ...(await chatPicker(f, 'effort')), text: await chatPickerText(f, 'effort') };
+            };
+            const expectEffort = async (value, text, why) =>
+              waitFor(why, async () => {
+                const e = await effort();
+                return e.value === value && e.text === text ? e : false;
+              }, 5_000).catch(async () => assert(false, `${why}: the effort picker shows ${JSON.stringify(await effort())}`));
+            const levels = async () => (await chatPickerEntries(await transcript(ctx), 'effort')).filter((e) => e.value);
+            // On the settings' Opus: the managed level, saying a pick would not override it, and no level to pick.
+            const managed = await expectEffort('', 'Low (managed settings)', 'the managed effort for Opus');
+            assert(/would not override it/.test(managed.title), `the effort tooltip reads: ${managed.title}`);
+            assert(/from managed settings, for claude-opus-5-5 under modelSettings/.test(managed.title), `the effort tooltip reads: ${managed.title}`);
+            const locked = await levels();
+            assert(locked.length && locked.every((e) => e.disabled), `levels can be picked under a managed effort: ${JSON.stringify(locked)}`);
+            // Haiku, which the managed file does not name: the project's level, and the levels can be picked as before.
+            await pickChatOption(await transcript(ctx), 'model', 'haiku');
+            const other = await expectEffort('', 'High (Claude Code default)', 'the project effort for Haiku');
+            assert(!/managed/.test(other.title), `the effort tooltip still names managed settings: ${other.title}`);
+            assert((await levels()).every((e) => !e.disabled), 'levels cannot be picked with no managed effort');
+            await pickChatOption(await transcript(ctx), 'effort', 'medium');
+            await expectEffort('medium', 'Medium', 'the picked effort for Haiku');
+            // Back to Opus: the managed level wins over the pick.
+            await pickChatOption(await transcript(ctx), 'model', 'opus');
+            await expectEffort('', 'Low (managed settings)', 'the managed effort over the pick');
+          },
+          { model: 'opus', effortLevel: 'high' },
+        );
+      } finally {
+        rmSync(managedFile, { force: true });
+      }
+    },
+  },
+  {
     name: 'claude-user-settings-new-session',
     prompt: "E2E a new session from the sidebar in the user settings' Auto",
     async run(ctx) {

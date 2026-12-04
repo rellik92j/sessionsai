@@ -36,7 +36,7 @@ import {
   userSetValue,
 } from './claudeChat';
 import { attentionMessage, chatAttention, ChatSeen } from './chatNotify';
-import { aliasResolvesTo, claudeDefaults, ClaudeDefaults, effortForModel, settingsFiles } from './claudeSettings';
+import { aliasResolvesTo, claudeDefaults, ClaudeDefaults, effortForModel, managedEffort, settingsFiles } from './claudeSettings';
 import { chatModes, chatSpeaker, chatStateMessage, liveTodos, NoticeButton, renderLive, renderTodos } from './chatView';
 import { COPILOT_EXECUTABLE, CopilotChat, DEFAULT_COPILOT_MODE, isCopilotMode } from './copilotChat';
 import { killTurnTree, turnSpawnOptions } from './copilotProcess';
@@ -431,12 +431,15 @@ function shownDefaults(tab: TranscriptTab) {
   const d = tab.chatDefaults;
   const follows = status ? !!status.modeFromSettings : !!tab.chatFollows;
   const reported = !!status?.modeFromSettings && status.mode !== settingsShownMode(d);
+  const model = effortModel(tab);
   return {
     mode: follows,
     modeSource: follows && !reported ? d?.mode?.source : undefined,
     modeReported: reported || undefined,
     model: d?.model,
-    effort: effortForModel(d, effortModel(tab)),
+    effort: effortForModel(d, model),
+    // SA-236: managed settings fix the level, so a pick on the chip does not override it.
+    effortManaged: !!managedEffort(d, model),
   };
 }
 

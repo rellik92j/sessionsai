@@ -94,6 +94,18 @@ export function effortForModel(d: ClaudeDefaults | undefined, model: string | un
   return (name && d.effortByModel && Object.hasOwn(d.effortByModel, name) ? d.effortByModel[name] : undefined) ?? d.effort;
 }
 
+/**
+ * The effort managed settings fix for a chat on `model` (SA-236): a managed `modelSettings` effort for that model, or a
+ * managed top-level `effortLevel`, when it is the one effortForModel gives. Claude Code's documentation says managed
+ * settings apply above every other level, the flag settings a Chat here pick is sent as included, so a level picked on
+ * the chip does not override it. Unset when no managed file sets one for the model, or CLAUDE_CODE_EFFORT_LEVEL is set
+ * (that variable wins over every file here, as effortForModel has it).
+ */
+export function managedEffort(d: ClaudeDefaults | undefined, model: string | undefined, env: NodeJS.ProcessEnv = process.env): FromSettings | undefined {
+  const e = effortForModel(d, model, env);
+  return e?.source === 'managed' ? e : undefined;
+}
+
 /** The settings files Claude Code reads for a session in a folder, highest precedence first. */
 export interface SettingsFiles {
   /** The managed settings file, then its drop-in folder's files in name order (the last one wins among them). */
@@ -112,6 +124,12 @@ export function managedSettingsDir(platform: NodeJS.Platform = process.platform)
 }
 
 /**
+ * End-to-end tests only (docs/dev/e2e.md): a folder that stands in for the managed settings folder, so a scenario can
+ * give managed settings without writing to the system's. Unset for every user, and then the system's folder is read.
+ */
+export const MANAGED_STAND_IN_ENV = 'SESSIONSAI_E2E_MANAGED_SETTINGS';
+
+/**
  * The settings files for a session in `folder` (none: only the managed and user ones). `listDir` names the files of the
  * managed drop-in folder, `managed-settings.d`; a folder that is not there lists nothing.
  */
@@ -123,7 +141,7 @@ export function settingsFiles(
   listDir: (dir: string) => string[] = listJson,
 ): SettingsFiles {
   const pathOf = platform === 'win32' ? path.win32 : path.posix;
-  const managedDir = managedSettingsDir(platform);
+  const managedDir = env[MANAGED_STAND_IN_ENV] || managedSettingsDir(platform);
   const dropIns = pathOf.join(managedDir, 'managed-settings.d');
   return {
     managed: [pathOf.join(managedDir, 'managed-settings.json'), ...listDir(dropIns).sort().map((f) => pathOf.join(dropIns, f))],
