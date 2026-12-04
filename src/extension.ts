@@ -7,7 +7,7 @@ import * as vscode from 'vscode';
 import { AgentInfo, claudeNewSessionArgs, claudeResumeArgs, claudeStartArgs, listAgents, Overrides, userAgentsDir } from './agents';
 import { EFFORTS, unsafeClaudeSessionId, userSetValue } from './claudeChat';
 import { claudeDefaults, settingsFiles } from './claudeSettings';
-import { honourE2eEnv } from './e2eEnv';
+import { e2eEnv, honourE2eEnv } from './e2eEnv';
 import { unsafeCopilotSessionId } from './copilotChat';
 import { formatRelative, isInside } from './format';
 import { buildHandoff, collectHandoffFacts, collectTranscriptFacts } from './handoff';
@@ -127,13 +127,14 @@ function logExists(session: SessionInfo): boolean {
 
 /**
  * End-to-end tests only (docs/dev/e2e.md): a file Reveal Log appends a `reveal-log` line to instead of opening the
- * system's file manager, which the test window cannot see or close. Unset for every user.
+ * system's file manager, which the test window cannot see or close. Unset for every user, and ignored in production
+ * mode (e2eEnv, SA-256).
  */
 const REVEAL_STAND_IN_ENV = 'SESSIONSAI_E2E_REVEAL';
 
 /** Shows the file selected in the system's file manager (Explorer, Finder, or the desktop's own). */
 async function revealInOS(file: string): Promise<void> {
-  const record = process.env[REVEAL_STAND_IN_ENV];
+  const record = e2eEnv(REVEAL_STAND_IN_ENV);
   if (record) {
     appendFileSync(record, JSON.stringify({ t: Date.now(), event: 'reveal-log', file }) + '\n');
     return;

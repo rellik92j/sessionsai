@@ -111,10 +111,11 @@ Windows is where it has been run. The harness has a POSIX terminal stub too, but
   `managed-settings.json` and `managed-settings.d/` there instead (`settingsFiles` in `src/claudeSettings.ts`). The
   folder does not exist until a scenario writes one, so every other scenario runs with no managed settings. A scenario
   that writes one removes it afterwards, as `claude-managed-effort-wins` does. The stand-in `claude` does not read it.
-- **`SESSIONSAI_E2E_CLAUDE` and `SESSIONSAI_E2E_MANAGED_SETTINGS` count in development mode only.** The extension
-  honours them only when VS Code loads it with `--extensionDevelopmentPath` (or as a test extension), as the harness
-  does, and ignores them in an installed extension (`e2eEnv` in `src/e2eEnv.ts`). A script that loads it any other way
-  gets the real `claude` and the system's managed settings.
+- **`SESSIONSAI_E2E_CLAUDE`, `SESSIONSAI_E2E_COPILOT`, `SESSIONSAI_E2E_REVEAL` and
+  `SESSIONSAI_E2E_MANAGED_SETTINGS` count in development mode only.** The extension honours them only when VS Code
+  loads it with `--extensionDevelopmentPath` (or as a test extension), as the harness does, and ignores them in an
+  installed extension (`e2eEnv` in `src/e2eEnv.ts`). A script that loads it any other way gets the real `claude` and
+  `copilot`, the system's file manager for Reveal Log, and the system's managed settings.
 - **The clipboard** is the real one. `copied(ctx, copy)` in `harness.mjs` empties it, runs the step that copies, and
   reads it back in VS Code's main process (`ctx.app`, Playwright's Electron app).
 - `claudeSessions.closeTranscriptOnResume` is off, so the transcript tab stays open after its Resume or Open in chat
