@@ -65,7 +65,6 @@ function makeChat(overrides = {}) {
 }
 
 const tick = () => new Promise((r) => setImmediate(r));
-const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const bubble = (chat, text) => chat.live.pieces.find((p) => p.kind === 'user' && p.text === text);
 const replayOf = (text, uuid) => ({ type: 'user', message: { role: 'user', content: text }, session_id: '5e4d0e0e-1111-4222-8333-944455556666', parent_tool_use_id: null, uuid, timestamp: new Date().toISOString(), isReplay: true });
 const live = (chat) => renderLive(chat.live.pieces, !!chat.status.busy, [], undefined, undefined, undefined, !!chat.status.sendNow);
@@ -183,8 +182,12 @@ test('a background agent reports back between turns: the turn Claude Code starts
   assert.equal(chat.status.busy, true);
 });
 
-test("a hand-back's own turn that ends before the chat's message ran keeps the chat busy until that message's result", async () => {
-  const { chat, spawns, turns, logs } = makeChat({ earlyTurnWaitMs: 60 });
+test("a hand-back's own turn that ends before the chat's message ran keeps the chat busy until that message's result", async (t) => {
+  // The wait for the next turn's init runs on mocked time, so a slow run (the test files run in parallel) cannot end
+  // it before the assertions below: only tick() moves it.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const EARLY_WAIT = 60;
+  const { chat, spawns, turns, logs } = makeChat({ earlyTurnWaitMs: EARLY_WAIT });
   chat.send('Start the waiter on the slow check in the background.');
   await tick();
   const child = spawns[0].child;
@@ -206,8 +209,11 @@ test("a hand-back's own turn that ends before the chat's message ran keeps the c
   assert.ok(chat.live.pieces.includes(second), 'its bubble stays until it runs');
   // Its own turn: init, its replay, the reply, the result.
   child.say(ownTurn[0], replayOf(SECOND, 'u-second'), { type: 'assistant', message: { id: 'msg_X', role: 'assistant', content: [{ type: 'text', text: 'It took 20 seconds.' }] }, parent_tool_use_id: null, session_id: 's', uuid: 'u-x' });
-  await wait(100);
+  // Well past the wait: had the init not stopped it, it would end the turn here and write THIRD.
+  t.mock.timers.tick(EARLY_WAIT * 2);
+  await tick();
   assert.equal(chat.status.busy, true, 'the wait for its init ended when it came');
+  assert.deepEqual(child.users().slice(1), [SECOND]);
   child.say({ type: 'result', subtype: 'success', is_error: false, result: 'ok', session_id: 's' });
   await tick();
   assert.equal(turns.length, 3);
