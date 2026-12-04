@@ -35,6 +35,12 @@ If you'd rather Claude see it sooner, press **Send now** (the paper-plane button
 
 A sent message shows **sent, reaches Claude after the running tool** and has no Edit or Remove any more, because Claude Code can't give it back. **Stop** doesn't bring it back either: the running turn stops and the sent message runs next. Once Claude has read it, the transcript shows it once, marked **sent mid-turn** when it joined the running turn. Send now is for Claude Code sessions only.
 
+### Subagents and background agents
+
+While Claude waits for a subagent it started, the turn is still running, however long the subagent takes: **Stop** shows, and a message you type is queued as usual. When the subagent reports back, Claude carries on in the same turn, and your queued messages keep their **queued** pill until the turn really ends.
+
+An agent Claude started in the background can report back after the turn has ended. Claude Code then starts a turn of its own to read the report. The tab shows that turn running too, with **Stop**, and a message you type meanwhile is queued behind it rather than sent into it.
+
 ## Stop and End chat
 
 **Stop** interrupts the running turn without ending the chat. **End chat** closes the Claude Code process, as closing the tab does.

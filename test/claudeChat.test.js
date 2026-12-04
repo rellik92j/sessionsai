@@ -2343,9 +2343,10 @@ test('the Remote Control button starts a process with no turn, shows the link, a
   assert.equal(chatStateMessage(chat.status, 'ask').remote, undefined);
   child.say(withRequestId(rcLine('control_response', (e) => e.response.request_id === 'rc-off'), off.request_id));
   assert.deepEqual(chat.status.remote, { state: 'off' });
-  // Off, a turn's init no longer counts as a remote turn.
+  // Off, a turn's init still counts as running: Claude Code also starts turns of its own, for a background agent's
+  // hand-back or a task's notification (SA-233).
   child.say(rcFixture[4]);
-  assert.equal(chat.status.busy, false);
+  assert.equal(chat.status.busy, true);
 });
 
 test('a refused Remote Control request shows its text and leaves it off', () => {

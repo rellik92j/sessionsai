@@ -1048,27 +1048,42 @@ const SUBAGENT_REPLY = 'The stand-in notes have three lines.';
  * that ties it to the call: a prompt, a Read, a Bash call, each SUBAGENT_STEP_MS apart, then its reply with
  * `end_turn`. Then the call's result reaches the main log, in the shape of a finished foreground run, and a short reply
  * ends the turn. Notes `subagent-running` once its log has a step, and `subagent-done` when the result is logged.
+ *
+ * `handsBack` ("hands back" in the message, SA-233): the subagent reports through SubagentHandback, as Claude Code
+ * 2.1.336 does in auto mode (docs/dev/claude-stream-json.md section 1a). The call's result then only points at the
+ * report, lines written while the subagent runs join the turn after that result (as in longToolReply), and the report
+ * follows as a queued command Claude Code put in itself: a `queued_command` attachment with an `origin` of kind `peer`,
+ * and a replay with `isSynthetic` (noted as `handback`). The turn then goes on with a Bash call that runs
+ * HANDBACK_TOOL_MS before its closing text, so a scenario can check the chat still shows it running.
  */
-async function subagentReply(started, n) {
+async function subagentReply(started, n, handsBack = false) {
   const toolUseId = `toolu_e2e_${n}`;
   const agentId = `ae2e${sessionId.replace(/[^a-f0-9]/g, '').slice(-8)}${String(n).padStart(4, '0')}`;
   const description = 'Count the stand-in notes';
   const prompt = 'Count the lines in the stand-in notes.';
+  const pointer = `This agent's report was delivered to you as a message from "${agentId}" (its SubagentHandback call). Read it there; it is not repeated here.`;
   const finish = toolCall(
     `msg_e2e_${n}a`,
     toolUseId,
     'Agent',
-    { subagent_type: 'general-purpose', description, prompt },
+    { subagent_type: 'general-purpose', description, prompt, ...(handsBack ? { run_in_background: false } : {}) },
     {
       type: 'tool_result',
       tool_use_id: toolUseId,
       content: [
-        { type: 'text', text: SUBAGENT_REPLY },
+        { type: 'text', text: handsBack ? pointer : SUBAGENT_REPLY },
         { type: 'text', text: `agentId: ${agentId} (use SendMessage with to: '${agentId}' to continue this agent)` },
       ],
     },
-    { log: { toolUseResult: { status: 'completed', agentId, agentType: 'general-purpose' } }, out: { tool_use_result: { status: 'completed', agentId, agentType: 'general-purpose' } } },
+    {
+      log: { toolUseResult: { status: 'completed', agentId, agentType: 'general-purpose', ...(handsBack ? { handback: 'send', handbackReport: { text: SUBAGENT_REPLY } } : {}) } },
+      out: { tool_use_result: { status: 'completed', agentId, agentType: 'general-purpose', ...(handsBack ? { handback: 'send', handbackReport: { text: SUBAGENT_REPLY } } : {}) } },
+    },
   );
+  if (handsBack) {
+    turn.joined = [];
+    turn.toolRunning = true;
+  }
   const dir = path.join(path.dirname(logFile), sessionId, 'subagents');
   mkdirSync(dir, { recursive: true });
   const runLog = path.join(dir, `agent-${agentId}.jsonl`);
@@ -1098,14 +1113,114 @@ async function subagentReply(started, n) {
       await sleep(100);
     }
     if (turn.interrupted) {
+      turn.toolRunning = false;
+      queue.unshift(...(turn.joined ?? []).map((j) => ({ text: j.text, content: j.content })));
       return interrupted(started, `msg_e2e_${n}a`, '');
     }
     done();
   }
-  sidechain({ type: 'assistant', message: message([{ type: 'text', text: SUBAGENT_REPLY }], 'end_turn') });
+  if (!handsBack) {
+    sidechain({ type: 'assistant', message: message([{ type: 'text', text: SUBAGENT_REPLY }], 'end_turn') });
+    finish();
+    note('subagent-done', { agentId });
+    return closingText(started, `msg_e2e_${n}b`, ['The subagent counted the notes.']);
+  }
+  const back = step('SubagentHandback', { message: SUBAGENT_REPLY }, 'Report delivered.');
+  back();
+  turn.toolRunning = false;
   finish();
   note('subagent-done', { agentId });
-  return closingText(started, `msg_e2e_${n}b`, ['The subagent counted the notes.']);
+  absorbJoined();
+  handBack(agentId, SUBAGENT_REPLY, `toolu_e2e_${n}_back`, false);
+  // The turn goes on after the report: one more tool call, then the closing text.
+  const tidyId = `toolu_e2e_${n}_tidy`;
+  const tidied = toolCall(`msg_e2e_${n}c`, tidyId, 'Bash', { command: 'echo tidy', description: 'Tidy up' }, { type: 'tool_result', tool_use_id: tidyId, content: 'tidy', is_error: false });
+  note('after-handback-tool');
+  for (let waited = 0; waited < HANDBACK_TOOL_MS && !turn.interrupted; waited += 100) {
+    await sleep(100);
+  }
+  if (turn.interrupted) {
+    return interrupted(started, `msg_e2e_${n}c`, '');
+  }
+  tidied();
+  return closingText(started, `msg_e2e_${n}b`, ['The subagent counted the notes,', 'and I tidied up after it.']);
+}
+
+/** How long a "hands back" turn's last tool call runs after the report came back. */
+const HANDBACK_TOOL_MS = 4000;
+/** How long a "background agent" turn's agent runs after that turn has ended, before it reports back. */
+const BACKGROUND_AGENT_MS = 2500;
+
+/**
+ * A "background agent" turn (SA-233): an Agent call with `run_in_background: true`, whose result says it was launched,
+ * and a short reply that ends the turn. BACKGROUND_AGENT_MS later the agent reports back, and Claude Code starts a turn
+ * of its own for the report, ahead of any line written meanwhile (handbackTurn).
+ */
+async function backgroundAgentReply(started, n) {
+  const toolUseId = `toolu_e2e_${n}`;
+  const agentId = `ae2e${sessionId.replace(/[^a-f0-9]/g, '').slice(-8)}${String(n).padStart(4, '0')}`;
+  const launched = toolCall(
+    `msg_e2e_${n}a`,
+    toolUseId,
+    'Agent',
+    { subagent_type: 'general-purpose', description: 'Count the stand-in notes', prompt: 'Count the lines in the stand-in notes.', run_in_background: true },
+    { type: 'tool_result', tool_use_id: toolUseId, content: [{ type: 'text', text: `Async agent launched successfully.\nagentId: ${agentId}` }] },
+    { log: { toolUseResult: { status: 'async_launched', agentId } }, out: { tool_use_result: { status: 'async_launched', agentId } } },
+  );
+  launched();
+  setTimeout(() => {
+    queue.unshift({ handback: { agentId, toolUseId: `toolu_e2e_${n}_back` } });
+    void pump();
+  }, BACKGROUND_AGENT_MS).unref?.();
+  return closingText(started, `msg_e2e_${n}b`, ['The agent is counting the notes in the background.']);
+}
+
+/**
+ * The turn Claude Code starts by itself for a background agent's report: its `init`, the report as a replay with
+ * `isSynthetic` (handBack), and a reply about it, streamed slowly, then its own `result`. Noted as `handback-turn-start`
+ * and `turn-end`.
+ */
+async function handbackTurn({ agentId, toolUseId }) {
+  const n = ++turnSeq;
+  const started = Date.now();
+  turn = { interrupted: false };
+  note('handback-turn-start', { agentId });
+  out({ type: 'system', subtype: 'init', session_id: sessionId, model, permissionMode, tools: ['Bash', 'Edit', 'Read', 'Write'], claude_code_version: VERSION, cwd });
+  await sleep(150);
+  handBack(agentId, SUBAGENT_REPLY, toolUseId, true);
+  await closingText(started, `msg_e2e_${n}a`, ['The background agent reported back.', 'It says the notes have three lines.', 'Nothing else to do there.', 'That is all.']);
+  turn = undefined;
+}
+
+/** Lines written while a tool call ran join the turn at its result (longToolReply, subagentReply's hand-back). */
+function absorbJoined() {
+  for (const j of turn.joined ?? []) {
+    const deliveryId = randomUUID();
+    logRecord({ type: 'attachment', attachment: { type: 'queued_command', prompt: j.content ?? j.text, source_uuid: j.uuid, delivery_id: deliveryId, commandMode: 'prompt', timestamp: j.at, rowSource: 'local' } });
+    out({ type: 'user', message: { role: 'user', content: j.content ?? j.text }, session_id: sessionId, parent_tool_use_id: null, uuid: j.uuid, timestamp: now(), isReplay: true });
+    appendFileSync(logFile, JSON.stringify({ type: 'queue-operation', operation: 'remove', timestamp: now(), sessionId, content: j.text, reason: 'absorbed_mid_turn', commandUuid: j.uuid, deliveryId }) + '\n');
+    note('joined-turn', { text: j.text });
+  }
+}
+
+/**
+ * A subagent's report reaching the main thread, as Claude Code 2.1.336 puts it in (docs/dev/claude-stream-json.md
+ * section 1a): an `enqueue`, a `queued_command` attachment whose `origin` is the peer, its replay with `isSynthetic`,
+ * and a `remove`. Between turns (`ownTurn`) the text starts with "Another Claude session sent a message:". Noted as
+ * `handback`.
+ */
+function handBack(agentId, report, handbackToolUseId, ownTurn) {
+  const body = `[Subagent hand-back] The text below is the final report of a subagent this session delegated to. The report follows:\n  ${report}`;
+  const text = `${ownTurn ? 'Another Claude session sent a message:\n' : ''}<agent-message from="${agentId}">\n${body}\n</agent-message>`;
+  const origin = { kind: 'peer', from: agentId, senderTaskId: agentId, body, handback: true, handbackReportText: report, name: 'general-purpose', handbackToolUseId };
+  const uuid = randomUUID();
+  const deliveryId = randomUUID();
+  const at = now();
+  appendFileSync(logFile, JSON.stringify({ type: 'queue-operation', operation: 'enqueue', timestamp: at, sessionId, content: text }) + '\n');
+  logRecord({ type: 'attachment', attachment: { type: 'queued_command', prompt: text, source_uuid: uuid, delivery_id: deliveryId, commandMode: 'prompt', origin, rowSource: 'recorded', timestamp: at } });
+  out({ type: 'user', message: { role: 'user', content: text }, session_id: sessionId, parent_tool_use_id: null, uuid, timestamp: at, isReplay: true, isSynthetic: true, origin });
+  appendFileSync(logFile, JSON.stringify({ type: 'queue-operation', operation: 'remove', timestamp: now(), sessionId, content: text, reason: 'absorbed_mid_turn', commandUuid: uuid, deliveryId }) + '\n');
+  note('handback', { agentId });
 }
 
 async function runTurn(text, blocks) {
@@ -1171,7 +1286,9 @@ async function runTurn(text, blocks) {
   } else if (/\bhook\b/i.test(text)) {
     await hookReply(started, n, /slowly/i.test(text));
   } else if (/\bforeground subagent\b/i.test(text)) {
-    await subagentReply(started, n);
+    await subagentReply(started, n, /\bhands back\b/i.test(text));
+  } else if (/\bbackground agent\b/i.test(text)) {
+    await backgroundAgentReply(started, n);
   } else {
     await slowReply(started, n, /limits/i.test(text));
   }
@@ -1194,7 +1311,11 @@ async function pump() {
   busy = true;
   while (queue.length) {
     const next = queue.shift();
-    await runTurn(next.text, next.content);
+    if (next.handback) {
+      await handbackTurn(next.handback);
+    } else {
+      await runTurn(next.text, next.content);
+    }
   }
   busy = false;
   if (stdinClosed) {
