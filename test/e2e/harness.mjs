@@ -787,22 +787,46 @@ export async function withEditorAssociations(ctx, associations, fn) {
 }
 
 /**
- * Whether the editor area shows VS Code's text diff editor with `needle` on its right (modified) side, its last
- * `.view-lines` whether the diff is inline or side by side. A diff that opened in a custom editor, such as the markdown
- * preview, has no `.monaco-diff-editor`. Monaco draws spaces as no-break spaces.
+ * The two sides of VS Code's text diff editor, as `{ left, right }`, or null when none is open: the left (original)
+ * side is its first `.view-lines` and the right (modified) side its last, whether the diff is inline or side by side.
+ * Monaco draws spaces as no-break spaces; they come back as spaces.
+ *
+ * With `title`, only the diff editor in the editor group whose tab in front has `title` in it is read. Without it, the
+ * first and last `.view-lines` in the whole window are, which is right only while one diff editor is open. Open diff
+ * opens beside the active editor group, and VS Code makes a clicked webview's group active only once a check it runs
+ * every 250 ms sees the click. When the extension opens a second diff before that, it opens in a third group instead of
+ * replacing the first diff, and the window's first `.view-lines` is still the first diff's left side (SA-263). So a
+ * scenario that opens more than one diff passes the title of the one it just opened.
  */
-export const textDiffShows = (page, needle) =>
-  page.evaluate((n) => {
-    const right = [...document.querySelectorAll('.monaco-diff-editor .view-lines')].at(-1);
-    if (!right) throw new Error('no text diff editor is open');
-    const text = (right.textContent || '').replace(/ /g, ' ');
-    if (!text.includes(n)) throw new Error(`the diff's right side shows ${JSON.stringify(text.slice(0, 200))}`);
-    return true;
-  }, needle);
+const textDiffSides = (page, title) =>
+  page.evaluate((t) => {
+    let scope = document;
+    if (t) {
+      const groups = [...document.querySelectorAll('.part.editor .editor-group-container')];
+      scope = groups.find((g) => [...g.querySelectorAll('.tabs-container .tab.active')].some((tab) => (tab.textContent || '').includes(t)));
+      if (!scope) return null;
+    }
+    const lines = [...scope.querySelectorAll('.monaco-diff-editor .view-lines')];
+    if (!lines.length) return null;
+    const text = (el) => (el.textContent || '').replace(/ /g, ' ');
+    return { left: text(lines[0]), right: text(lines.at(-1)) };
+  }, title);
 
-/** The text of the text diff editor's left (original) side, its first `.view-lines`, with spaces as spaces. */
-export const textDiffOriginal = (page) =>
-  page.evaluate(() => (document.querySelector('.monaco-diff-editor .view-lines')?.textContent || '').replace(/ /g, ' '));
+/**
+ * Whether the editor area shows VS Code's text diff editor with `needle` on its right (modified) side (textDiffSides,
+ * `title` as there). A diff that opened in a custom editor, such as the markdown preview, has no `.monaco-diff-editor`.
+ */
+export async function textDiffShows(page, needle, title) {
+  const sides = await textDiffSides(page, title);
+  if (!sides) throw new Error(title ? `no text diff editor titled "${title}" is in front in its group` : 'no text diff editor is open');
+  if (!sides.right.includes(needle)) throw new Error(`the diff's right side shows ${JSON.stringify(sides.right.slice(0, 200))}`);
+  return true;
+}
+
+/** The text of the text diff editor's left (original) side, or '' when none is open (textDiffSides, `title` as there). */
+export async function textDiffOriginal(page, title) {
+  return (await textDiffSides(page, title))?.left ?? '';
+}
 
 /** Whether a markdown preview is open: a webview whose page has the preview's `.markdown-body`. */
 export async function markdownPreviewOpen(page) {

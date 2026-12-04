@@ -1308,26 +1308,32 @@ export default {
           const diffTab = ctx.page.locator('.tabs-container .tab', { hasText: title });
           await waitFor(`the diff tab "${title}" to open`, async () => (await diffTab.count()) === 1, 10_000);
         };
-        // The two sides of a diff editor are filled separately, and the second Open diff reuses the first one's tab, so
-        // the left side is waited for, not read once: read once, it can still show the previous diff (SA-224).
-        const leftSide = async (what, ok) => {
+        // Open diff opens beside the active editor group, and VS Code learns that a webview was clicked only from a check
+        // every 250 ms. When the second Open diff reaches the extension before that check, the first diff's group is
+        // still the active one and the second diff opens in a third group beside it, not in its place (SA-263). So each
+        // check reads the diff editor whose tab has the title just opened, not the first one in the window.
+        // The two sides of a diff editor are also filled separately, so the left side is waited for, not read once: read
+        // once, a reused tab can still show the previous diff there (SA-224).
+        const leftSide = async (title, what, ok) => {
           let last = '';
           try {
-            await waitFor(what, async () => ok((last = await textDiffOriginal(ctx.page))), 10_000);
+            await waitFor(what, async () => ok((last = await textDiffOriginal(ctx.page, title))), 10_000);
           } catch (err) {
             err.message += `; the left side shows ${JSON.stringify(last)}`;
             throw err;
           }
         };
-        await openDiff(0, 'app.ts, edit 1 of 2');
-        await waitFor('a text diff editor with the file after the edit on its right', () => textDiffShows(ctx.page, 'const port = 8080;'), 10_000);
+        const first = 'app.ts, edit 1 of 2';
+        await openDiff(0, first);
+        await waitFor('a text diff editor with the file after the edit on its right', () => textDiffShows(ctx.page, 'const port = 8080;', first), 10_000);
         // The whole file: a line the edit did not touch is on both sides.
-        await textDiffShows(ctx.page, '// a line far from the change');
-        await leftSide('the left side to be the whole file before the edit', (t) => t.includes('const port = 3000;') && t.includes('// a line far from the change'));
+        await textDiffShows(ctx.page, '// a line far from the change', first);
+        await leftSide(first, 'the left side to be the whole file before the edit', (t) => t.includes('const port = 3000;') && t.includes('// a line far from the change'));
         // The second edit's log has no file before: the old text against the new text alone, and the title says so.
-        await openDiff(1, 'app.ts, edit 2 of 2, changed text only');
-        await waitFor("a text diff editor with the edit's new text on its right", () => textDiffShows(ctx.page, 'export const name = "server";'), 10_000);
-        await leftSide('the left side to be the replaced text alone', (t) => t.includes('export const name = "app";') && !t.includes('const port'));
+        const second = 'app.ts, edit 2 of 2, changed text only';
+        await openDiff(1, second);
+        await waitFor("a text diff editor with the edit's new text on its right", () => textDiffShows(ctx.page, 'export const name = "server";', second), 10_000);
+        await leftSide(second, 'the left side to be the replaced text alone', (t) => t.includes('export const name = "app";') && !t.includes('const port'));
       },
     },
     {
