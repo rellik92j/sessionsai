@@ -1321,7 +1321,10 @@ survives the card being drawn again while the chat updates.
 
 **Once answered (SA-227):** an answered card leaves the chat's pending part at the first log read that has its call's
 tool result (a `tool_result` block naming its `tool_use_id`), not when the turn ends, so the text and the next card
-Claude sends after it land below it, in order. A card still waiting stays, whatever the log has. The same goes for
+Claude sends after it land below it, in order. Only a `type: "user"` record whose `message.content` holds that block
+counts: a `data-flow-records` record names an MCP or SendMessage call by the same `tool_use_id` key before the call
+has run, and the key order inside the block varies, so the chat parses each log line that names the id rather than
+matching text (SA-230). A card still waiting stays, whatever the log has. The same goes for
 permission and plan cards. The transcript then draws the logged AskUserQuestion call as the answered card: each
 question with the answer from the result record's `toolUseResult.answers`, or, without that, from the
 `"<question>"="<answer>"` pairs in the result text; an error result reads as not answered, with the text Claude got. A

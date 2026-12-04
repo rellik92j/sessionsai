@@ -989,6 +989,16 @@ function obj(v: unknown): Record<string, unknown> | undefined {
 
 const str = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
 
+/** Whether a log line is a user record whose content holds the `tool_result` block of the call `toolUseId`. */
+function isToolResultRecord(line: string, toolUseId: string): boolean {
+  const record = jsonObject(line);
+  if (record?.type !== 'user') {
+    return false;
+  }
+  const content = obj(record.message)?.content;
+  return Array.isArray(content) && content.some((b) => obj(b)?.type === 'tool_result' && obj(b)?.tool_use_id === toolUseId);
+}
+
 /** A `control_response` line, or undefined when it names no request. */
 function controlReply(ev: Record<string, unknown>): ControlReply | undefined {
   const r = obj(ev.response);
@@ -1792,12 +1802,31 @@ export class LiveChat {
   }
 
   /**
-   * Whether the log has the result of the tool call `toolUseId`: Claude Code logs it as a user record's `tool_result`
-   * block, which names the call by `tool_use_id`. Nothing else in its log uses that key. False for no id, and for
-   * Copilot CLI's log, which never has it.
+   * Whether the log has the result of the tool call `toolUseId`, which Claude Code logs as a `type: "user"` record
+   * whose `message.content` holds a `tool_result` block naming the call by `tool_use_id`. Other records use that key
+   * too: a `data-flow-records` record names an MCP or SendMessage call before the call has run, and an
+   * `api-request-blob` echoes results. So a bare text match dropped an answered MCP card while its call still ran
+   * (SA-230). The key order inside a tool_result block varies, so rather than a text pattern this parses each line
+   * that names the id and checks its shape. A line that does not parse (one still being written) does not count; the
+   * card then waits for the next read or its turn's end. False for no id, and for Copilot CLI's log, which never has
+   * the key.
    */
   protected resultLogged(toolUseId: string | undefined, logText: string): boolean {
-    return !!toolUseId && logText.includes(`"tool_use_id":"${toolUseId}"`);
+    if (!toolUseId) {
+      return false;
+    }
+    const needle = `"tool_use_id":"${toolUseId}"`;
+    let at = logText.indexOf(needle);
+    while (at !== -1) {
+      const start = logText.lastIndexOf('\n', at) + 1;
+      const newline = logText.indexOf('\n', at);
+      const end = newline === -1 ? logText.length : newline;
+      if (isToolResultRecord(logText.slice(start, end), toolUseId)) {
+        return true;
+      }
+      at = newline === -1 ? -1 : logText.indexOf(needle, end);
+    }
+    return false;
   }
 
   /** Where the chat writes what it noticed (ClaudeChat's output channel), if anywhere. */
