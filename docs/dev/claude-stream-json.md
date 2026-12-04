@@ -1551,7 +1551,14 @@ The `TaskCreate` result's `tool_use_result` is `{"task":{"id":"1","subject":…}
    `src/sessionParser.ts`, SA-140), whether the hook exited with code 2 or refused in JSON, or whose record has
    `permissionDecision` `{decision: "reject", source: "hook"}` (SA-141; read only when the record has one tool
    result, since the field is one per record), is drawn as "Declined by a hook", not failed, and the Session details
-   panel does not count it as a failure. An unknown or broken hook event is skipped. A blocked or failed line goes
+   panel does not count it as a failure. A call the user denied is declined the same way, drawn as "Declined"
+   (SA-229): an error result whose text is one of the chat's own deny messages (`src/denyMessages.ts`, Deny with
+   note's prefix included) or Claude Code's terminal rejection ("The user doesn't want to proceed with this tool
+   use. The tool use was rejected …", seen 2.1.219 to 2.1.333), or whose lone-result record has `permissionDecision`
+   `{decision: "reject", source: "user_reject"}` (2.1.293 on) or `toolDenialKind: "user-rejected"`. The user's note
+   (after "and said: ", or on the line after "the user said:", or the record's `userFeedback`) shows under the row.
+   An AskUserQuestion call is left alone, since its card already says it was skipped. An unknown or broken hook
+   event is skipped. A blocked or failed line goes
    when the next message is sent, also one sent from the queue, so queued turns do not pile them up; a keep-warm
    ping's error is never a hook line.
 

@@ -7,6 +7,7 @@ Click a session in the sidebar to open its transcript. Your prompts are on the r
 ## Reading a session
 
 - Each tool call is a compact row with a ✓ or ✗. Click it to see the input and output.
+- A Claude Code tool call you denied shows as **Declined**, not failed, whether you denied it on a [permission card](chat-here.md#permission-cards) in Chat here or at Claude Code's prompt in a terminal. If you gave a reason (**Deny with note…**, or typing what to do instead in the terminal), it shows under the row as "You said: …". The Session details panel does not count a declined call as a failure.
 - A file edit opens to a line diff, in the colours of VS Code's diff editor: removed lines, added lines and the unchanged lines around them, with the words that changed within a line marked. The label counts the lines removed and added.
   - For a Claude Code session, the diff is the one Claude Code logged, with the file's line numbers before and after in the margin, and `⋯` between parts of the file far apart. Edits from older versions of Claude Code, and GitHub Copilot CLI edits, show the same kind of diff worked out from the replaced and replacement text, without line numbers.
   - A Claude Code Write that created a file shows its content, every line added. One that replaced a whole file shows how the file changed.

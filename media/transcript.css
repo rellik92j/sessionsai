@@ -647,6 +647,11 @@ body.header-pinned .topbar { box-shadow: none; background: var(--vscode-editor-b
 .tool-edited { flex: none; display: inline-flex; align-items: center; gap: 3px; color: var(--muted); font-size: 11.5px; }
 .tool-edited .codicon { font-size: 12px; }
 .tool-edited-note { display: flex; align-items: center; gap: 6px; margin: 10px 0 0; font-size: 12px; color: var(--muted); }
+/* What the user said when they denied a call: under its row, readable without opening it. */
+.tool-declined-note { display: flex; align-items: flex-start; gap: 6px; padding: 0 12px 6px 36px; font-size: 12px; color: var(--muted); }
+.tool-declined-note .codicon { font-size: 12px; margin-top: 2px; flex: none; }
+.tool-declined-note span { white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }
+.tool-declined-note + .tool { border-top: 1px solid var(--hairline); }
 .status.ok { color: var(--green); }
 .status.error { color: var(--red); }
 .status.pending { color: var(--muted); opacity: 0.6; }
