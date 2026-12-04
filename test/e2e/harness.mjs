@@ -724,8 +724,9 @@ export async function send(frame, text) {
 /**
  * Clicks `selector` in the session's transcript. The page can be rebuilt (a new frame) while the click waits for its
  * element, for instance while a card waits beside an open diff editor (SA-222), and Playwright then fails the click
- * with "Frame was detached". This finds the frame again and clicks there, unless the click was already performed
- * when the frame went, so a click that may have landed is never made twice.
+ * with "Frame was detached", or, when the page went just as the frame was found, "Cannot find context with specified
+ * id" (SA-243). This finds the frame again and clicks there, unless the click was already performed when the frame
+ * went, so a click that may have landed is never made twice.
  */
 export async function click(ctx, selector, timeout = 30_000) {
   const end = Date.now() + timeout;
@@ -734,7 +735,7 @@ export async function click(ctx, selector, timeout = 30_000) {
     try {
       return await frame.click(selector, { timeout: Math.max(1_000, end - Date.now()) });
     } catch (err) {
-      const detached = /Frame (was|has been) detached|Execution context was destroyed/.test(err.message);
+      const detached = /Frame (was|has been) detached|Execution context was destroyed|Cannot find context with specified id/.test(err.message);
       if (!detached || /performing click action/.test(err.message) || Date.now() > end) throw err;
     }
   }
