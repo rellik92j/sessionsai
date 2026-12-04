@@ -13,10 +13,14 @@ export type SettingsSource = 'env' | 'managed' | 'local' | 'project' | 'user';
 /** The --permission-mode values Claude Code takes, and so the `permissions.defaultMode` values it acts on. */
 export const CLI_PERMISSION_MODES: readonly string[] = ['default', 'acceptEdits', 'plan', 'auto', 'dontAsk', 'bypassPermissions'];
 
-/** A value from the settings, and the file (or environment variable) it came from. */
+/**
+ * A value from the settings, and the file (or environment variable) it came from. `key`: for an effort from
+ * `modelSettings`, the model name it is set under there, as the file writes it.
+ */
 export interface FromSettings {
   value: string;
   source: SettingsSource;
+  key?: string;
 }
 
 /** What Claude Code's settings give a chat started with none of the three flags. Unset: nothing says. */
@@ -27,6 +31,67 @@ export interface ClaudeDefaults {
   model?: FromSettings;
   /** `effortLevel`, or the CLAUDE_CODE_EFFORT_LEVEL environment variable, which wins over it. */
   effort?: FromSettings;
+  /**
+   * The effort for each model some file sets one for under `modelSettings.<model>.effortLevel` (SA-234), by the model's
+   * canonical name (canonicalModel), after Claude Code's precedence: see effortForModel. Unset when no file sets one.
+   */
+  effortByModel?: Record<string, FromSettings>;
+}
+
+/**
+ * The full model each alias `claude --model` takes stands for, as Claude Code 2.1.336's own model catalog gives it for
+ * Anthropic's API. Only a fallback: the ANTHROPIC_DEFAULT_<FAMILY>_MODEL variable wins, and a running chat's report of
+ * the model it resolved wins over both (aliasResolvesTo).
+ */
+export const ALIAS_MODELS: Readonly<Record<string, string>> = {
+  opus: 'claude-opus-5-5',
+  sonnet: 'claude-sonnet-5-5',
+  haiku: 'claude-haiku-5-5',
+  fable: 'claude-fable-5-2',
+};
+
+/** A model name with its case, spaces and `[1m]` context suffix dropped: `Claude-Opus-5-5[1m]` → `claude-opus-5-5`. */
+const bareModel = (name: string): string => name.trim().toLowerCase().replace(/\[1m\]$/, '').trim();
+
+/**
+ * The name Claude Code matches `modelSettings` keys and the running model by: lower case, no `[1m]` suffix, and an
+ * alias (`opus`) as the full model it stands for (the ANTHROPIC_DEFAULT_OPUS_MODEL variable, else ALIAS_MODELS). So
+ * `opus`, `opus[1m]`, `claude-opus-5-5` and `claude-opus-5-5[1m]` all name one model. Undefined for an empty name.
+ */
+export function canonicalModel(name: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const bare = bareModel(name);
+  if (!bare) {
+    return undefined;
+  }
+  if (!Object.hasOwn(ALIAS_MODELS, bare)) {
+    return bare;
+  }
+  const fromEnv = modelOf(env[`ANTHROPIC_DEFAULT_${bare.toUpperCase()}_MODEL`]);
+  const full = fromEnv ? bareModel(fromEnv) : ALIAS_MODELS[bare];
+  return Object.hasOwn(ALIAS_MODELS, full) ? ALIAS_MODELS[full] : full;
+}
+
+/**
+ * Whether `alias` (`opus`, `sonnet[1m]`) is an alias and `model` a full model of its family (`claude-opus-5-5`): what a
+ * chat started or switched to the alias reports it resolved to, which beats ALIAS_MODELS once Claude Code moves on.
+ */
+export function aliasResolvesTo(alias: string, model: string): boolean {
+  const a = bareModel(alias);
+  const m = bareModel(model);
+  return Object.hasOwn(ALIAS_MODELS, a) && !Object.hasOwn(ALIAS_MODELS, m) && new RegExp(`(^|[-./])${a}([-.@:]|$)`).test(m);
+}
+
+/**
+ * The effort a Claude Code chat on `model` starts with when it is given no --effort (SA-234), as Claude Code decides it:
+ * the CLAUDE_CODE_EFFORT_LEVEL variable, then the `modelSettings` effort for that model (effortByModel), then the
+ * top-level `effortLevel`. Unset when none says, or `model` is unknown and no top-level value is set.
+ */
+export function effortForModel(d: ClaudeDefaults | undefined, model: string | undefined, env: NodeJS.ProcessEnv = process.env): FromSettings | undefined {
+  if (!d || d.effort?.source === 'env') {
+    return d?.effort;
+  }
+  const name = model ? canonicalModel(model, env) : undefined;
+  return (name && d.effortByModel && Object.hasOwn(d.effortByModel, name) ? d.effortByModel[name] : undefined) ?? d.effort;
 }
 
 /** The settings files Claude Code reads for a session in a folder, highest precedence first. */
@@ -115,7 +180,8 @@ const effortOf = (v: unknown): string | undefined => (typeof v === 'string' && E
  * the user's settings.json. For the model and effort, the environment variable Claude Code reads (ANTHROPIC_MODEL,
  * CLAUDE_CODE_EFFORT_LEVEL) wins over every file. A file that is missing, unreadable or not a JSON object is skipped,
  * as is a value of the wrong kind (a mode Claude Code does not have, a model name that is not one): the next source
- * decides. Read-only, and for display: the chat passes none of them on.
+ * decides. Read-only, and for display: the chat passes none of them on. The effort also depends on the model, through
+ * `modelSettings` (effortByModel): effortForModel gives the one for a model.
  */
 export function claudeDefaults(
   files: SettingsFiles,
@@ -154,6 +220,65 @@ export function claudeDefaults(
   }
   if (effort) {
     out.effort = effort;
+  }
+  const byModel = effortsByModel(read1, env);
+  if (byModel) {
+    out.effortByModel = byModel;
+  }
+  return out;
+}
+
+/**
+ * Each file's `modelSettings.<model>.effortLevel` values, by canonical model name. Within one file, a key that is
+ * already the canonical name (`claude-opus-5-5`) wins over one that only resolves to it (`opus`, `claude-opus-5-5[1m]`);
+ * among those, the first written.
+ */
+function modelEfforts(s: Record<string, unknown>, env: NodeJS.ProcessEnv): Map<string, { value: string; key: string }> {
+  const out = new Map<string, { value: string; key: string }>();
+  const ms = s.modelSettings;
+  if (!ms || typeof ms !== 'object' || Array.isArray(ms)) {
+    return out;
+  }
+  for (const [key, entry] of Object.entries(ms as Record<string, unknown>)) {
+    const value = entry && typeof entry === 'object' && !Array.isArray(entry) ? effortOf((entry as Record<string, unknown>).effortLevel) : undefined;
+    const name = value && modelOf(key) ? canonicalModel(key, env) : undefined;
+    if (value && name && (key === name || !out.has(name))) {
+      out.set(name, { value, key });
+    }
+  }
+  return out;
+}
+
+/**
+ * The effort for each model some file sets one for under `modelSettings`, as Claude Code 2.1.336 works it out: from the
+ * most specific source down, the first file that sets an effort for the model under `modelSettings`, or sets a top-level
+ * `effortLevel`, decides. So a project's top-level `effortLevel` wins over a per-model one in the user's file, and the
+ * user's own top-level value only counts for a model none of its files names. Undefined when no file names a model.
+ */
+function effortsByModel(
+  layers: { source: SettingsSource; settings: Record<string, unknown> | undefined }[],
+  env: NodeJS.ProcessEnv,
+): Record<string, FromSettings> | undefined {
+  const perLayer = layers.map((l) => (l.settings ? modelEfforts(l.settings, env) : new Map<string, { value: string; key: string }>()));
+  const names = new Set(perLayer.flatMap((m) => [...m.keys()]));
+  if (!names.size) {
+    return undefined;
+  }
+  const out: Record<string, FromSettings> = {};
+  for (const name of names) {
+    for (const [i, l] of layers.entries()) {
+      const own = perLayer[i].get(name);
+      if (own) {
+        out[name] = { value: own.value, source: l.source, key: own.key };
+        break;
+      }
+      // Not the user's top-level effortLevel: Claude Code keeps it apart, as the value for a model no file names.
+      const top = l.settings && l.source !== 'user' ? effortOf(l.settings.effortLevel) : undefined;
+      if (top) {
+        out[name] = { value: top, source: l.source };
+        break;
+      }
+    }
   }
   return out;
 }

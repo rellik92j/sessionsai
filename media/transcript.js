@@ -455,7 +455,11 @@
       effortPick.value = s.effort || '';
       // Extra high is Claude Code's xhigh, which its settings and the New Session picker call it.
       const shown = effortPick.value || s.defaultEffort || '';
-      effortPick.lines = [shown === 'xhigh' ? "Extra high is Claude Code's xhigh level." : ''];
+      effortPick.lines = [
+        // No level picked: where the one Claude Code's settings give comes from, which may be per model (SA-234).
+        !effortPick.value && s.defaultEffort ? `No level picked, so Claude Code's settings decide it for this model: ${s.defaultEffortSource || ''}.` : '',
+        shown === 'xhigh' ? "Extra high is Claude Code's xhigh level." : '',
+      ];
       renderChip(effortPick);
     }
 

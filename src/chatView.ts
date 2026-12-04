@@ -709,7 +709,10 @@ export function chatStateMessage(
     defaultModelLabel: defaults?.model?.value ? shortModelName(defaults.model.value) : undefined,
     defaultModelSource: defaults?.model ? settingsSourceText(defaults.model.source, 'ANTHROPIC_MODEL') : undefined,
     defaultEffort: defaults?.effort?.value,
-    defaultEffortSource: defaults?.effort ? settingsSourceText(defaults.effort.source, 'CLAUDE_CODE_EFFORT_LEVEL') : undefined,
+    // A per-model effort (SA-234) names the model it is set for there.
+    defaultEffortSource: defaults?.effort
+      ? settingsSourceText(defaults.effort.source, 'CLAUDE_CODE_EFFORT_LEVEL') + (defaults.effort.key ? `, for ${defaults.effort.key} under modelSettings` : '')
+      : undefined,
     // Claude Code only: the model picker's value, and the full name of the model the process reported, for its tooltip.
     model: shownModel,
     modelLabel: shownModel ? shortModelName(shownModel) : undefined,
