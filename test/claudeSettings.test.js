@@ -153,6 +153,19 @@ test("the user's top-level effortLevel is the default for an older model only, n
   for (const model of ['claude-sonnet-4-5-20250929', 'us.anthropic.claude-opus-4-6-v1:0', 'claude-opus-4-1@20250805', 'claude-opus-4.6', 'Claude-Opus-4-6[1m]']) {
     assert.equal(effortForModel(d, model, {})?.value, 'low', model);
   }
+  // Sonnet 4 and Opus 4 have no minor version in their ids; Claude Code reads them as claude-sonnet-4-0 / claude-opus-4-0.
+  for (const family of ['sonnet', 'opus']) {
+    const forms = [
+      `claude-${family}-4-20250514`, // dated
+      `us.anthropic.claude-${family}-4-20250514-v1:0`, // Bedrock
+      `claude-${family}-4@20250514`, // Vertex
+      `claude-${family}-4`, // bare
+      `claude-${family}-4-0`, // catalog name
+    ];
+    for (const model of forms) {
+      assert.deepEqual(effortForModel(d, model, {}), { value: 'low', source: 'user' }, model);
+    }
+  }
   // Newer models start at their own default, which is not known here: no level is claimed.
   for (const model of ['claude-opus-5-5', 'opus', 'opus[1m]', 'sonnet', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-2', 'claude-opus-5-6', 'best', 'opusplan']) {
     assert.equal(effortForModel(d, model, {}), undefined, model);

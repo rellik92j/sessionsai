@@ -1541,7 +1541,8 @@ the top-level `effortLevel` of the user's `~/.claude/settings.json` apart as a l
 legacy value, but only for a model on a fixed list of older ones (`LEGACY_EFFORT_MODELS` in `src/claudeSettings.ts`:
 Claude 3.x, Haiku 4.5, Sonnet 4.x and 5, Opus 4.x and 5, Fable 5 and 5.1, Mythos 5 and 5.1) or a name it cannot read as
 a Claude model; else the model's own `default_effort` from its catalog. The model name is matched once a provider
-prefix, a date or version suffix, `[1m]` and a dotted version are dropped (`claudeModelBase`). On an install whose
+prefix, a date or version suffix, `[1m]` and a dotted version are dropped (`claudeModelBase`); a name with no minor version reads as minor 0, so
+`claude-sonnet-4-20250514` is `claude-sonnet-4-0` and `claude-opus-4@20250514` is `claude-opus-4-0`. On an install whose
 `~/.claude.json` has no `firstStartVersion` (first started before Claude Code recorded one), Opus 4.7, Opus 4.8 and
 Fable 5 are also "launch-pinned" and never get the legacy value, each until its `unpin…LaunchEffort` flag is set there;
 `claudeDefaults` reads that file only when the user's top-level value is the one that counts. The effort chip shows no

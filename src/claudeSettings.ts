@@ -160,9 +160,13 @@ function userEffortApplies(name: string, pinned: readonly string[] = []): boolea
   if (OTHER_ALIASES.has(name)) {
     return false;
   }
-  const base = claudeModelBase(name);
+  let base = claudeModelBase(name);
   if (!base) {
     return !name.includes('claude-');
+  }
+  // Claude Code reads a base with no minor version as minor 0 (claude-sonnet-4-20250514 is claude-sonnet-4-0's id).
+  if (!LEGACY_EFFORT_MODELS.has(base) && LEGACY_EFFORT_MODELS.has(`${base}-0`)) {
+    base = `${base}-0`;
   }
   return LEGACY_EFFORT_MODELS.has(base) && !pinned.includes(base);
 }
