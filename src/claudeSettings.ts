@@ -36,6 +36,11 @@ export interface ClaudeDefaults {
    * canonical name (canonicalModel), after Claude Code's precedence: see effortForModel. Unset when no file sets one.
    */
   effortByModel?: Record<string, FromSettings>;
+  /**
+   * The models Claude Code keeps at their own default effort on this install whatever the user's top-level
+   * `effortLevel` says (its launch pin, SA-235): see LAUNCH_PINNED. Read only when that value is the `effort` here.
+   */
+  launchPinned?: string[];
 }
 
 /**
@@ -82,16 +87,103 @@ export function aliasResolvesTo(alias: string, model: string): boolean {
 }
 
 /**
+ * The models Claude Code 2.1.336 still applies the user's own top-level `effortLevel` to (SA-235). It keeps that value
+ * apart as a legacy one (`legacyUserEffort`) and gives it only to these older models, and to a model name it cannot read
+ * as a Claude model; any other model with no `modelSettings` entry starts at its own default effort, which only Claude
+ * Code's model catalog knows. A top-level `effortLevel` in a managed, local or project file counts for every model.
+ */
+const LEGACY_EFFORT_MODELS: ReadonlySet<string> = new Set([
+  'claude-3-5-haiku',
+  'claude-3-5-sonnet',
+  'claude-3-7-sonnet',
+  'claude-haiku-4-5',
+  'claude-sonnet-4-0',
+  'claude-sonnet-4-5',
+  'claude-sonnet-4-6',
+  'claude-sonnet-5',
+  'claude-opus-4-0',
+  'claude-opus-4-1',
+  'claude-opus-4-5',
+  'claude-opus-4-6',
+  'claude-opus-4-7',
+  'claude-opus-4-8',
+  'claude-opus-5',
+  'claude-fable-5',
+  'claude-fable-5-1',
+  'claude-mythos-5',
+  'claude-mythos-5-1',
+]);
+
+/**
+ * Models Claude Code 2.1.336 keeps at their launch effort, whatever the user's top-level `effortLevel` says, on an
+ * install whose ~/.claude.json has no `firstStartVersion` (one first started before Claude Code recorded it), each
+ * until the flag beside it is set there.
+ */
+const LAUNCH_PINNED: readonly (readonly [string, string])[] = [
+  ['claude-opus-4-7', 'unpinOpus47LaunchEffort'],
+  ['claude-opus-4-8', 'unpinOpus48LaunchEffort'],
+  ['claude-fable-5', 'unpinFable5LaunchEffort'],
+];
+
+/** Aliases Claude Code takes that canonicalModel does not resolve; each stands for a current model. */
+const OTHER_ALIASES: ReadonlySet<string> = new Set(['best', 'opusplan', 'default']);
+
+/**
+ * A model name as Claude Code reads it: its base (`claude-opus-5-5`, `claude-3-5-sonnet`) once a provider prefix
+ * (`us.anthropic.`, a path) and a date or version suffix are dropped. Undefined for a name that is not a Claude model,
+ * or has anything else after its base.
+ */
+export function claudeModelBase(name: string): string | undefined {
+  let t = name.trim().toLowerCase();
+  if (!t || /\s/.test(t)) {
+    return undefined;
+  }
+  t = t.replace(/\[[12]m\]$/, '');
+  t = t.slice(t.lastIndexOf('/') + 1);
+  t = /^(?:[a-z-]+\.)?anthropic\.(claude-.*)$/.exec(t)?.[1] ?? t;
+  t = t.replace(/(claude-(?:[a-z]+-)?\d{1,2})\.(?=\d)/g, '$1-');
+  const m = /^claude-[a-z]+-\d{1,2}(?!\d)(?:-\d{1,2}(?!\d))?/.exec(t) ?? /^claude-\d{1,2}(?!\d)(?:-\d{1,2}(?!\d))?-[a-z]+/.exec(t);
+  if (!m) {
+    return undefined;
+  }
+  const rest = t.slice(m[0].length);
+  return /^(?:-fast|-latest)?(?:-v\d{1,3}@\d{8}|[-@]\d{8})?(?:-v\d{1,3}(?::\d{1,3})?)?$/.test(rest) ? m[0] : undefined;
+}
+
+/**
+ * Whether Claude Code applies the user's top-level `effortLevel` to `name`, a canonical model name (SA-235): an older
+ * model (LEGACY_EFFORT_MODELS) that this install does not pin, or a name that is no Claude model at all. A name that
+ * looks like a Claude model but does not read cleanly as one is taken as no: Claude Code matches those to a model by
+ * substring, so the chip shows no level rather than one it may not use.
+ */
+function userEffortApplies(name: string, pinned: readonly string[] = []): boolean {
+  if (OTHER_ALIASES.has(name)) {
+    return false;
+  }
+  const base = claudeModelBase(name);
+  if (!base) {
+    return !name.includes('claude-');
+  }
+  return LEGACY_EFFORT_MODELS.has(base) && !pinned.includes(base);
+}
+
+/**
  * The effort a Claude Code chat on `model` starts with when it is given no --effort (SA-234), as Claude Code decides it:
- * the CLAUDE_CODE_EFFORT_LEVEL variable, then the `modelSettings` effort for that model (effortByModel), then the
- * top-level `effortLevel`. Unset when none says, or `model` is unknown and no top-level value is set.
+ * the CLAUDE_CODE_EFFORT_LEVEL variable, then the `modelSettings` effort for that model (effortByModel), then a
+ * top-level `effortLevel`. The user's own top-level value counts only for the models Claude Code still applies it to
+ * (SA-235, userEffortApplies); for any other, and for an unknown model, the model's own default decides, which is not
+ * known here. Unset when none says.
  */
 export function effortForModel(d: ClaudeDefaults | undefined, model: string | undefined, env: NodeJS.ProcessEnv = process.env): FromSettings | undefined {
   if (!d || d.effort?.source === 'env') {
     return d?.effort;
   }
   const name = model ? canonicalModel(model, env) : undefined;
-  return (name && d.effortByModel && Object.hasOwn(d.effortByModel, name) ? d.effortByModel[name] : undefined) ?? d.effort;
+  const own = name && d.effortByModel && Object.hasOwn(d.effortByModel, name) ? d.effortByModel[name] : undefined;
+  if (own || d.effort?.source !== 'user') {
+    return own ?? d.effort;
+  }
+  return name && userEffortApplies(name, d.launchPinned) ? d.effort : undefined;
 }
 
 /**
@@ -116,6 +208,11 @@ export interface SettingsFiles {
   project?: string;
   /** `settings.json` under CLAUDE_CONFIG_DIR, or ~/.claude. */
   user: string;
+  /**
+   * Claude Code's own state file, `.claude.json` in CLAUDE_CONFIG_DIR or the home folder, for its launch pin only
+   * (LAUNCH_PINNED). Unset: no model is taken as pinned.
+   */
+  globalConfig?: string;
 }
 
 /** The folder Claude Code reads managed settings from on this platform. */
@@ -148,6 +245,7 @@ export function settingsFiles(
     local: folder ? path.join(folder, '.claude', 'settings.local.json') : undefined,
     project: folder ? path.join(folder, '.claude', 'settings.json') : undefined,
     user: path.join(env.CLAUDE_CONFIG_DIR || path.join(home, '.claude'), 'settings.json'),
+    globalConfig: path.join(env.CLAUDE_CONFIG_DIR || home, '.claude.json'),
   };
 }
 
@@ -239,11 +337,29 @@ export function claudeDefaults(
   if (effort) {
     out.effort = effort;
   }
+  if (effort?.source === 'user' && files.globalConfig) {
+    const pinned = launchPinned(parseSettings(read(files.globalConfig)));
+    if (pinned.length) {
+      out.launchPinned = pinned;
+    }
+  }
   const byModel = effortsByModel(read1, env);
   if (byModel) {
     out.effortByModel = byModel;
   }
   return out;
+}
+
+/**
+ * The models Claude Code's launch pin keeps at their own effort, from its state file (LAUNCH_PINNED): none once the file
+ * records a `firstStartVersion`. None either for a file that cannot be read: Claude Code has not written it yet, and
+ * records a `firstStartVersion` when it first starts.
+ */
+function launchPinned(config: Record<string, unknown> | undefined): string[] {
+  if (!config || config.firstStartVersion !== undefined) {
+    return [];
+  }
+  return LAUNCH_PINNED.filter(([, flag]) => !config[flag]).map(([model]) => model);
 }
 
 /**

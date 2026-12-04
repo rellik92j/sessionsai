@@ -1534,6 +1534,21 @@ decides the level when nothing is picked, and only `maxEffortLevel` (SA-241) cap
 CLI: that needs a managed settings file in the system's folder, which needs admin rights. If a run ever shows a picked
 level winning over a managed one, the chip's lock is the thing to drop.
 
+**The user's own top-level `effortLevel` counts for older models only (SA-235).** From a read of 2.1.336's bundled code
+(no turn run, the user's settings not touched): Claude Code builds its effort table from every settings layer, but keeps
+the top-level `effortLevel` of the user's `~/.claude/settings.json` apart as a legacy value. A model with no
+`modelSettings` entry gets, in order, a top-level `effortLevel` from a managed, local or project file; else the user's
+legacy value, but only for a model on a fixed list of older ones (`LEGACY_EFFORT_MODELS` in `src/claudeSettings.ts`:
+Claude 3.x, Haiku 4.5, Sonnet 4.x and 5, Opus 4.x and 5, Fable 5 and 5.1, Mythos 5 and 5.1) or a name it cannot read as
+a Claude model; else the model's own `default_effort` from its catalog. The model name is matched once a provider
+prefix, a date or version suffix, `[1m]` and a dotted version are dropped (`claudeModelBase`). On an install whose
+`~/.claude.json` has no `firstStartVersion` (first started before Claude Code recorded one), Opus 4.7, Opus 4.8 and
+Fable 5 are also "launch-pinned" and never get the legacy value, each until its `unpin…LaunchEffort` flag is set there;
+`claudeDefaults` reads that file only when the user's top-level value is the one that counts. The effort chip shows no
+level (plain Default) for a model that gets its catalog default, since the catalog is not read here. Not mirrored: a
+Fable model named by `ANTHROPIC_DEFAULT_FABLE_MODEL` that Claude Code also pins, and the substring matching it falls
+back on for a Claude-like name with an unknown suffix (the chip claims no level for those).
+
 ### What the chat does with this (SA-164)
 
 1. **An effort picker** sits next to the model picker in the chat bar of a Claude Code session (not Copilot CLI), in a
