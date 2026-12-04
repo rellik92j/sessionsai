@@ -3207,19 +3207,24 @@ const SCENARIOS = [
       await waitFor('Remote Control to be turned off', () => remoteEvents().at(-1)?.enabled === false, 5_000);
       await waitFor('the line to go and the button to say off', async () => !(await infoText()) && (await button()).pressed === 'false', 5_000);
 
-      // /rc and /rc off in the box do the same, and are never sent to Claude.
+      // /rc and /rc off in the box do the same, and are never sent to Claude. Each command is typed only once the one
+      // before it is taken (the box empty) and the bar shows its state: the stand-in can see a toggle before the page
+      // hears it was taken, and Enter in the box does nothing while a send waits for that, so a command typed in that
+      // gap was dropped, and then wiped from the box when the earlier one was taken (SA-259).
+      const settled = (what, on) =>
+        waitFor(what, async () => (await composerText(ctx)) === '' && (await button()).pressed === String(on) && (await infoText()).includes(url) === on, 5_000);
       await send(await transcript(ctx), '/rc');
       await waitFor('/rc to turn it on', () => remoteEvents().length === 3 && remoteEvents().at(-1).enabled === true, 5_000);
-      await waitFor('the box to empty', async () => (await composerText(ctx)) === '', 5_000);
-      await waitFor('the link again', async () => (await infoText()).includes(url), 5_000);
+      await settled('the box to empty and the link again', true);
       await send(await transcript(ctx), '/rc off');
       await waitFor('/rc off to turn it off', () => remoteEvents().length === 4 && remoteEvents().at(-1).enabled === false, 5_000);
+      await settled('the box to empty, the line to go and the button to say off', false);
       await send(await transcript(ctx), '/remote-control');
       await waitFor('/remote-control to turn it on', () => remoteEvents().length === 5 && remoteEvents().at(-1).enabled === true, 5_000);
       assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-start' && /^\/(rc|remote-control)/.test(e.text)), 'a /rc command went to Claude as a turn');
 
       // End chat turns it off before stdin closes, so the log is left without a live bridge session.
-      await waitFor('the link before End chat', async () => (await infoText()).includes(url), 5_000);
+      await settled('the box to empty and the link before End chat', true);
       await click(ctx, '#chat-end');
       const end = await waitEvent(ctx.s, ctx.id, 'stdin-end', undefined, 10_000);
       const last = remoteEvents().at(-1);
