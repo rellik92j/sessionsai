@@ -3503,13 +3503,14 @@ function lineCount(text: string): number {
 }
 
 function renderTool(p: ToolPart): string {
-  // A call a PreToolUse hook refused never ran: declined, as Chat here shows it live, not failed.
+  // A call a PreToolUse hook refused, or the user denied, never ran: declined, as Chat here shows it live, not failed.
   const declined = !!p.result?.declined;
   const failed = !!p.result?.isError && !declined;
+  const declinedLabel = p.result?.declinedBy === 'user' ? 'Declined' : 'Declined by a hook';
   const status = !p.result
     ? '<i class="codicon codicon-circle-large-outline status pending" title="No result recorded"></i>'
     : declined
-      ? '<i class="codicon codicon-circle-slash status error" title="Declined by a hook"></i>'
+      ? `<i class="codicon codicon-circle-slash status error" title="${declinedLabel}"></i>`
       : failed
         ? '<i class="codicon codicon-error status error" title="Failed"></i>'
         : '<i class="codicon codicon-check status ok" title="Succeeded"></i>';
@@ -3528,8 +3529,13 @@ function renderTool(p: ToolPart): string {
     ? `${edited}<div class="pane-label">Change${tally ? ` <span>${tally}</span>` : ''}${openDiff}</div>${renderChange(change)}`
     : `${edited}<div class="pane-label">Input</div><pre>${escapeHtml(p.input)}</pre>`;
   const output = p.result
-    ? `<div class="pane-label">${declined ? 'Declined by a hook' : p.result.isError ? 'Error' : 'Output'} <span>${lineCount(p.result.text)} lines</span></div><pre class="${p.result.isError ? 'error' : ''}">${escapeHtml(p.result.text || '(empty)')}</pre>`
+    ? `<div class="pane-label">${declined ? declinedLabel : p.result.isError ? 'Error' : 'Output'} <span>${lineCount(p.result.text)} lines</span></div><pre class="${p.result.isError ? 'error' : ''}">${escapeHtml(p.result.text || '(empty)')}</pre>`
     : '';
+  // What the user said when they denied it, under the row so it reads without opening it, as the chat's card shows it.
+  const note =
+    declined && p.result?.note
+      ? `<div class="tool-declined-note"><i class="codicon codicon-comment"></i><span>You said: ${escapeHtml(p.result.note)}</span></div>`
+      : '';
   return `
     <details class="tool${failed ? ' failed' : declined ? ' declined' : ''}">
       <summary>
@@ -3540,7 +3546,7 @@ function renderTool(p: ToolPart): string {
         ${status}
       </summary>
       <div class="tool-body">${input}${output}</div>
-    </details>`;
+    </details>${note}`;
 }
 
 function renderParts(parts: TranscriptPart[], role: 'assistant' | 'user' | 'peer', showThinking: boolean): string {

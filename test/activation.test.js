@@ -2105,6 +2105,50 @@ test('a logged call a PreToolUse hook refused renders as declined, not failed (S
   }
 });
 
+test('a logged call the user denied renders as declined, with the note they gave under its row (SA-229)', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-user-denied-'));
+  const projectsDir = path.join(root, 'claude');
+  const ID = '7c7c7c7c-2222-4333-8444-955566667777';
+  try {
+    fs.mkdirSync(path.join(projectsDir, 'C--repo'), { recursive: true });
+    fs.copyFileSync(path.join(__dirname, 'fixtures', 'claude-code', 'user-denied.jsonl'), path.join(projectsDir, 'C--repo', `${ID}.jsonl`));
+    relocate(projectsDir, 'C:\\repo', path.join(root, 'repo'));
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none') },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    await activateWithSidebar(state);
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ID}` });
+    const html = state.panels[0].webview.html;
+    const rows = [
+      ...html.matchAll(
+        /<details class="tool([^"]*)">\s*<summary>[\s\S]*?<span class="tool-name">([^<]*)<\/span>[\s\S]*?<i class="codicon codicon-([\w-]+) status \w+" title="([^"]*)"><\/i>[\s\S]*?<\/details>(?:<div class="tool-declined-note">[\s\S]*?<span>([^<]*)<\/span><\/div>)?/g,
+      ),
+    ].map((m) => [m[2], m[1].trim(), m[3], m[4], m[5]]);
+    assert.deepEqual(rows, [
+      ['Bash', 'declined', 'circle-slash', 'Declined', undefined],
+      ['Write', 'declined', 'circle-slash', 'Declined', 'You said: Move it to notes/archive instead.'],
+      ['Edit', 'declined', 'circle-slash', 'Declined', undefined],
+      ['Bash', 'declined', 'circle-slash', 'Declined', 'You said: Keep the old notes, just list them.'],
+      ['Read', 'failed', 'error', 'Failed', undefined],
+      ['Glob', '', 'check', 'Succeeded', undefined],
+    ]);
+    assert.match(html, /6 tool calls <span class="failed-count">· 1 failed<\/span> <span class="declined-count">· 4 declined<\/span>/);
+    assert.match(html, /<div class="pane-label">Declined <span>1 lines<\/span><\/div><pre class="error">The user declined this tool call\./);
+    assert.doesNotMatch(html, /Declined by a hook/);
+    assert.deepEqual(state.errors, []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('a message from another session that arrived mid-turn renders as a session message from its sender', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-queued-peer-'));
   const projectsDir = path.join(root, 'claude');

@@ -67,6 +67,8 @@ In every mode but Decline prompts, a tool call that needs approval shows a card 
 
 When Claude asks for several at once, the cards are answered in order.
 
+A call you denied stays declined in the [transcript](transcripts.md#reading-a-session) once it is in the session log, with your note under it if you gave one.
+
 ### See and change a file edit before you allow it
 
 A card for a file edit (Claude's Edit, MultiEdit or Write tools) has two more buttons, on the card waiting for your answer:

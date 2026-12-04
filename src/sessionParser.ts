@@ -4,6 +4,7 @@
 import { fileAccess, filePathOf, isCommitCommand, isShellTool } from './tools';
 import { UsageCollector, UsageSummary } from './usage';
 import { answerLoggedAsk, ASK_TOOL_NAME, LoggedAsk, loggedAsk } from './loggedQuestions';
+import { denialNote, isUserDenial } from './denyMessages';
 
 export type TitleSource = 'custom' | 'ai' | 'prompt' | 'command' | 'none';
 
@@ -99,10 +100,12 @@ export type TranscriptPart =
        */
       userModified?: true;
       /**
-       * `declined`: the call never ran because a PreToolUse hook refused it (`isError` is still true, as the log has
-       * it). Drawn as declined rather than failed.
+       * `declined`: the call never ran because it was not allowed (`isError` is still true, as the log has it). Drawn
+       * as declined rather than failed. `declinedBy` says who: a PreToolUse hook, or the user (a denied Chat here card,
+       * a rejection at the terminal prompt, or the chat answering for them when it was stopped or closed). `note` is
+       * what the user said when they denied it, when they said something.
        */
-      result?: { text: string; isError: boolean; declined?: true };
+      result?: { text: string; isError: boolean; declined?: true; declinedBy?: 'hook' | 'user'; note?: string };
       /**
        * A Claude Code AskUserQuestion call with at least one question: its questions, and once its result is in, the
        * answers and how it ended. The transcript draws it as the chat's answered question card (SA-227).
@@ -1044,6 +1047,39 @@ export function isHookRefusal(text: string): boolean {
 const hookRejected = (r: any): boolean =>
   r?.permissionDecision?.decision === 'reject' && r.permissionDecision.source === 'hook';
 
+/**
+ * Whether a tool-result record says the user rejected its call: `permissionDecision` with `source: "user_reject"`
+ * (2.1.293 on, for a terminal rejection and for a deny from Chat here alike), or the older `toolDenialKind:
+ * "user-rejected"` a terminal rejection carries without it.
+ */
+const userRejected = (r: any): boolean =>
+  (r?.permissionDecision?.decision === 'reject' && r.permissionDecision.source === 'user_reject') || r?.toolDenialKind === 'user-rejected';
+
+/**
+ * An error result's text and record, read as declined or not: by a hook, by the user, or neither (a real failure).
+ * `lone` says the record holds this result only, since a record's fields speak for a lone result only. `byUser` false
+ * leaves the user's denials as they are.
+ */
+function declinedResult(
+  result: { text: string; isError: boolean },
+  full: string,
+  r: any,
+  lone: boolean,
+  byUser: boolean,
+): { text: string; isError: boolean; declined?: true; declinedBy?: 'hook' | 'user'; note?: string } {
+  if (!result.isError) {
+    return result;
+  }
+  if ((lone && hookRejected(r)) || isHookRefusal(full)) {
+    return { ...result, declined: true, declinedBy: 'hook' };
+  }
+  if (byUser && ((lone && userRejected(r)) || isUserDenial(full))) {
+    const note = denialNote(full) ?? (lone && typeof r.userFeedback === 'string' ? r.userFeedback.trim() || undefined : undefined);
+    return { ...result, declined: true, declinedBy: 'user', ...(note ? { note } : {}) };
+  }
+  return result;
+}
+
 function stringifyToolContent(content: unknown): string {
   if (typeof content === 'string') {
     return content;
@@ -1611,7 +1647,7 @@ export function parseTranscript(text: string, options: TranscriptOptions = {}): 
       const orphans: TranscriptPart[] = [];
       const answered: TranscriptEntry[] = [];
       // The record's permissionDecision is one for the record, so it speaks for a lone result only.
-      const rejectedByHook = hookRejected(r) && content.filter((p) => p?.type === 'tool_result').length === 1;
+      const loneResult = content.filter((p) => p?.type === 'tool_result').length === 1;
       for (const p of content) {
         if (p?.type !== 'tool_result' || handbackCalls.has(p.tool_use_id)) {
           continue;
@@ -1620,7 +1656,8 @@ export function parseTranscript(text: string, options: TranscriptOptions = {}): 
         const result = { text: truncate(full), isError: !!p.is_error };
         const call = typeof p.tool_use_id === 'string' ? toolUses.get(p.tool_use_id) : undefined;
         if (call) {
-          call.result = result.isError && (rejectedByHook || isHookRefusal(full)) ? { ...result, declined: true } : result;
+          // A question Claude asked has its own outcome (answered or skipped), drawn as its card, so only a hook declines it.
+          call.result = declinedResult(result, full, r, loneResult, !call.ask);
           if (call.ask) {
             // As in showWhatRan, the record's toolUseResult speaks for a lone result only.
             const lone = content.filter((x) => x?.type === 'tool_result').length === 1;

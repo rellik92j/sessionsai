@@ -3,6 +3,7 @@
 // No VS Code imports here, so it can be unit-tested with plain Node.
 
 import * as path from 'path';
+import { ASK_SKIP_MESSAGE, DENY_MESSAGE, denyNoteMessage, ENDED_DENY_MESSAGE, MAX_DENY_NOTE_CHARS, ownDenyMessage, PLAN_DENY_MESSAGE, STOP_DENY_MESSAGE, USER_DENY_MESSAGE } from './denyMessages';
 import { KEPT_MESSAGE, type EditedAnswer } from './proposedEdit';
 import { toolHint } from './sessionParser';
 import { CommandDetail, commandsFromInit, detailsFromInitialize, initializeLine, ReportedCommands, withDetails } from './slashCommands';
@@ -115,41 +116,19 @@ export function settingsFallbackNotice(read: string, reported: string): string {
   );
 }
 
-/**
- * What the chat answers every `can_use_tool` request with in the decline-prompts mode. Deliberately neutral:
- * `--permission-prompts none` tells the model approvals are gone for the rest of the session, and it stops retrying
- * in later turns (doc section 5).
- */
-export const DENY_MESSAGE = 'Not approved this time. The user can approve it in a later turn.';
-/** Deny on a permission card: the tool result Claude sees, which it then carries on from. */
-export const USER_DENY_MESSAGE = 'The user declined this tool call. Carry on without it, or ask the user if you need it.';
-/** Deny on a plan card (ExitPlanMode). */
-export const PLAN_DENY_MESSAGE = 'The user did not approve the plan yet. Stay in plan mode and wait for their feedback.';
-/** A card still open when the user pressed Stop. */
-export const STOP_DENY_MESSAGE = 'Not approved: the user stopped the turn before answering. They can approve it in a later turn.';
-/** A card still open (or a request arriving) after the chat was ended: the tab closed, End chat, or the window closing. */
-export const ENDED_DENY_MESSAGE = 'Not approved: the chat was closed before the user answered. They can approve it in a later turn.';
-/** Skip on a question card (AskUserQuestion): Claude carries on without the answers. */
-export const ASK_SKIP_MESSAGE = 'The user chose not to answer these questions. Carry on without the answers, or ask again in plain text if you need them.';
-
-/**
- * Deny with note on a permission card: the user's note follows this. Claude Code hands the message to Claude verbatim
- * as the call's error tool result, and Claude changes course from it (checked against the real CLI, SA-118).
- */
-export const USER_DENY_NOTE_PREFIX = 'The user declined this tool call and said: ';
-/** Keep planning with note on a plan card (ExitPlanMode): the user's note follows this. */
-export const PLAN_DENY_NOTE_PREFIX = 'The user did not approve the plan yet. Stay in plan mode and revise it. They said: ';
-/** The longest note a deny with note sends. */
-export const MAX_DENY_NOTE_CHARS = 2000;
-
-/** The deny message for a card denied with the user's `note` (already trimmed, not empty). */
-export function denyNoteMessage(note: string, plan: boolean): string {
-  return (plan ? PLAN_DENY_NOTE_PREFIX : USER_DENY_NOTE_PREFIX) + note;
-}
-
-const OWN_DENY_MESSAGES = new Set([DENY_MESSAGE, USER_DENY_MESSAGE, PLAN_DENY_MESSAGE, STOP_DENY_MESSAGE, ENDED_DENY_MESSAGE, ASK_SKIP_MESSAGE]);
-const ownDenyMessage = (text: string): boolean =>
-  OWN_DENY_MESSAGES.has(text) || text.startsWith(USER_DENY_NOTE_PREFIX) || text.startsWith(PLAN_DENY_NOTE_PREFIX);
+// The deny messages live in denyMessages.ts, which the log parser reads too (SA-229).
+export {
+  ASK_SKIP_MESSAGE,
+  DENY_MESSAGE,
+  denyNoteMessage,
+  ENDED_DENY_MESSAGE,
+  MAX_DENY_NOTE_CHARS,
+  PLAN_DENY_MESSAGE,
+  PLAN_DENY_NOTE_PREFIX,
+  STOP_DENY_MESSAGE,
+  USER_DENY_MESSAGE,
+  USER_DENY_NOTE_PREFIX,
+} from './denyMessages';
 
 // ---------- Claude's questions (AskUserQuestion, doc section 14) ----------
 

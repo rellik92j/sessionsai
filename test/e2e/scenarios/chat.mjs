@@ -37,6 +37,15 @@ const pickerEffort = async (ctx) => (await chatPicker(await transcript(ctx), 'ef
 /** The effort picker's entries as its list reads: Default, then each level, the session's last one marked. */
 const effortOptions = async (frame) => (await chatPickerEntries(frame, 'effort')).map((o) => `${o.value}=${o.text}`);
 const argAfter = (args, flag) => (args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined);
+/** The last logged (not live) row for tool `name`: its class, its status icon's title, and the note under it, if any. */
+const loggedTool = async (ctx, name) =>
+  (await transcript(ctx)).evaluate((name) => {
+    const rows = [...document.querySelectorAll('details.tool')].filter((r) => !r.closest('#chat-live') && r.querySelector('.tool-name')?.textContent === name);
+    const row = rows.at(-1);
+    const next = row?.nextElementSibling;
+    const note = next?.classList.contains('tool-declined-note') ? next.textContent.trim() : undefined;
+    return row ? { cls: row.className, title: row.querySelector('summary .status')?.getAttribute('title'), note } : undefined;
+  }, name);
 
 /**
  * Sets (or with undefined removes) one `claudeSessions.*` user setting in the sandbox's settings.json, and returns
@@ -2287,6 +2296,10 @@ const SCENARIOS = [
       assert(/declined/i.test(answer.message ?? ''), `the deny message was "${answer.message}"`);
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
       await waitFor('the reply after Deny in the logged conversation', () => logged(ctx, 'carrying on without it'), 15_000);
+      // The logged call reads as declined, as the card did, not failed (SA-229).
+      const row = await loggedTool(ctx, 'Bash');
+      assert(row?.title === 'Declined' && /\bdeclined\b/.test(row.cls) && !/\bfailed\b/.test(row.cls), `the logged Bash row: ${JSON.stringify(row)}`);
+      assert(row.note === undefined, `the logged Bash row has a note: ${row.note}`);
     },
   },
   {
@@ -2354,6 +2367,10 @@ const SCENARIOS = [
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
       assert(logText(ctx.s, ctx.id).includes('said: Use the scratch folder instead.'), 'the note is not in the logged tool result');
       await waitFor('the reply after the deny in the logged conversation', () => logged(ctx, 'carrying on without it'), 15_000);
+      // The logged call reads as declined, with the note under it (SA-229).
+      const row = await loggedTool(ctx, 'Bash');
+      assert(row?.title === 'Declined' && /\bdeclined\b/.test(row.cls) && !/\bfailed\b/.test(row.cls), `the logged Bash row: ${JSON.stringify(row)}`);
+      assert(row.note === 'You said: Use the scratch folder instead.', `the note under the logged Bash row: ${row.note}`);
     },
   },
   {
