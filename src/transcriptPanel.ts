@@ -1690,6 +1690,7 @@ export class TranscriptPanels {
       clearTimeout(tab.liveTimer);
       void this.retire(tab);
       void this.diffs.closeAll(tab);
+      forgetReviews(tab);
       if (this.preview === tab) {
         this.preview = undefined;
       } else if (this.pinned.get(tabKey(tab.session, tab.run)) === tab) {
@@ -3239,15 +3240,39 @@ const MAX_EDIT_TEXTS = 40;
 const EDIT_TEXT_GONE = "This edit's text is not loaded any more. Open its diff again from the transcript.";
 
 /**
- * The sides of the last Review all changes (reviewAllChanges), by their URIs' query: kept apart from editTexts, so a
- * session with more changed files than it holds still has every side, and replaced by the next review.
+ * The sides of the last few Review all changes (reviewAllChanges), oldest first, each by its URIs' query with the tab it
+ * was opened from. Kept apart from editTexts, so a session with more changed files than that holds still has every
+ * side. Several are kept, so a review opened just before another session's still has its sides when its editor reads
+ * them, and a tab's are dropped when it closes (forgetReviews).
  */
-let reviewTexts = new Map<string, string>();
+const reviews: { tab: TranscriptTab; texts: Map<string, string> }[] = [];
+/** How many reviews' sides are kept. */
+const MAX_REVIEWS = 3;
+
+/** A side of one of the kept reviews, the newest first. */
+function reviewText(query: string): string | undefined {
+  for (let i = reviews.length - 1; i >= 0; i--) {
+    const text = reviews[i].texts.get(query);
+    if (text !== undefined) {
+      return text;
+    }
+  }
+  return undefined;
+}
+
+/** Drops the sides of the reviews opened from a tab, once it has closed. */
+function forgetReviews(tab: TranscriptTab): void {
+  for (let i = reviews.length - 1; i >= 0; i--) {
+    if (reviews[i].tab === tab) {
+      reviews.splice(i, 1);
+    }
+  }
+}
 
 /** Serves the two sides of an edit's diff: read-only text, so the tab closes without asking to save. */
 export function registerEditContentProvider(): vscode.Disposable {
   return vscode.workspace.registerTextDocumentContentProvider(EDIT_SCHEME, {
-    provideTextDocumentContent: (uri) => editTexts.get(uri.query) ?? reviewTexts.get(uri.query) ?? EDIT_TEXT_GONE,
+    provideTextDocumentContent: (uri) => editTexts.get(uri.query) ?? reviewText(uri.query) ?? EDIT_TEXT_GONE,
   });
 }
 
@@ -3351,7 +3376,8 @@ async function reviewAllChanges(tab: TranscriptTab): Promise<void> {
     return;
   }
   const wholes = await readWholeChanges(shown.file, new Map(changed.map((f) => [f.path, shown.changes.get(f.path) ?? []])));
-  // The review's sides are kept until the next review, however many there are: the editor reads them as it draws.
+  // The review's sides are kept, however many there are, while it is one of the last MAX_REVIEWS reviews and its tab is
+  // open: the editor reads them as it draws.
   const store = new Map<string, string>();
   const resources: [vscode.Uri, vscode.Uri | undefined, vscode.Uri][] = [];
   const gaps: string[] = [];
@@ -3373,7 +3399,10 @@ async function reviewAllChanges(tab: TranscriptTab): Promise<void> {
     vscode.window.showInformationMessage(`No changed file could be shown: ${named}. ${why}`);
     return;
   }
-  reviewTexts = store;
+  reviews.push({ tab, texts: store });
+  if (reviews.length > MAX_REVIEWS) {
+    reviews.shift();
+  }
   await vscode.commands.executeCommand('vscode.changes', `Changes in ${tab.panel.title}`, resources);
   if (gaps.length) {
     // Not awaited: the message stays until dismissed, and the editor is already open.
@@ -4341,7 +4370,8 @@ export function renderSideSections(ins: SessionInsights, cwd: string, progress?:
   const sections = [
     sideSection(
       'changed',
-      'diff-multiple',
+      // Not diff-multiple: that is the Review all changes button's icon, beside it in the heading.
+      'diff',
       'Files changed',
       ins.changed.map((f) => fileRow(f, true)),
       true,

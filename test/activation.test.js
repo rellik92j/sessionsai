@@ -2114,6 +2114,9 @@ test("Review all changes opens every changed file's whole change in the multi-fi
     // The action is in the Files changed heading, before its count.
     await waitFor(() => /data-cmd="reviewChanges"/.test(panel.webview.html), 'the Files changed heading with Review all changes');
     assert.match(panel.webview.html, /<details class="side-section" data-section="changed" open>\s*<summary>[^]*?<span>Files changed<\/span><button class="icon-btn side-head-action" data-cmd="reviewChanges" title="Review all changes: [^"]*"[^>]*>[^]*?<span class="side-count">5<\/span><\/summary>/);
+    // The heading's own icon is not the button's, so the button does not read as the same glyph repeated.
+    const heading = panel.webview.html.match(/data-section="changed" open>\s*<summary>([^]*?)<\/summary>/)[1];
+    assert.deepEqual([...heading.matchAll(/codicon-([\w-]+)/g)].map((m) => m[1]), ['diff', 'diff-multiple']);
     const provider = state.contentProviders['sessionsai-edit'];
     const read = async (u) => (u ? provider.provideTextDocumentContent(u) : undefined);
     await panel.onMessage({ command: 'reviewChanges' });
@@ -2144,6 +2147,76 @@ test("Review all changes opens every changed file's whole change in the multi-fi
     await panel.onMessage({ command: 'showEdits', arg: path.join(repo, 'app.ts') });
     await waitFor(() => diffs.length === 1, "app.ts's whole change to open");
     assert.deepEqual([diffs[0].left.toString(), diffs[0].right.toString()], [app[1].toString(), app[2].toString()]);
+    assert.deepEqual(state.errors, []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Review all changes of two sessions in a row keeps both reviews' sides, the last 3 reviews', until their tab closes (SA-171)", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-review-twice-'));
+  const projectsDir = path.join(root, 'claude');
+  const repo = path.join(root, 'repo');
+  const IDS = ['7c7c7c7c-5555-4333-8444-955566667771', '7c7c7c7c-5555-4333-8444-955566667772', '7c7c7c7c-5555-4333-8444-955566667773', '7c7c7c7c-5555-4333-8444-955566667774'];
+  try {
+    fs.mkdirSync(path.join(projectsDir, 'C--repo'), { recursive: true });
+    for (const id of IDS) {
+      fs.copyFileSync(path.join(__dirname, 'fixtures', 'claude-code', 'edit-patches.jsonl'), path.join(projectsDir, 'C--repo', `${id}.jsonl`));
+    }
+    relocate(projectsDir, 'C:\\repo', repo);
+    const state = {
+      projectsDir,
+      // A tab per session.
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none'), reuseTranscriptTab: false },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    await activateWithSidebar(state);
+    const opened = [];
+    state.commands['vscode.changes'] = async (title, resources) => opened.push({ title, resources });
+    for (const id of IDS) {
+      await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${id}` });
+    }
+    const panels = state.panels.slice(0, IDS.length);
+    assert.equal(new Set(panels).size, IDS.length);
+    for (const panel of panels) {
+      await waitFor(() => /data-cmd="reviewChanges"/.test(panel.webview.html), 'each tab with Review all changes');
+    }
+    const provider = state.contentProviders['sessionsai-edit'];
+    const GONE = "This edit's text is not loaded any more. Open its diff again from the transcript.";
+    // Each review's app.ts after side: the same text, under a URI of that session's own log.
+    const appAfter = (review) => review.resources.find(([file]) => path.basename(file.fsPath) === 'app.ts')[2];
+    const review = async (panel) => {
+      const before = opened.length;
+      await panel.onMessage({ command: 'reviewChanges' });
+      await waitFor(() => opened.length === before + 1, 'the changes editor to open');
+      return opened.at(-1);
+    };
+    // Two sessions' reviews back to back: the first editor still reads its sides after the second has opened.
+    const first = await review(panels[0]);
+    const second = await review(panels[1]);
+    assert.notEqual(appAfter(first).toString(), appAfter(second).toString());
+    const text = await provider.provideTextDocumentContent(appAfter(second));
+    assert.match(text, /const b = 20;/);
+    assert.equal(await provider.provideTextDocumentContent(appAfter(first)), text);
+    // A tab's reviews are dropped when it closes, and the others' stay.
+    await panels[1].dispose();
+    assert.equal(await provider.provideTextDocumentContent(appAfter(second)), GONE);
+    assert.equal(await provider.provideTextDocumentContent(appAfter(first)), text);
+    // The last 3 reviews are kept: a fourth drops the oldest.
+    const third = await review(panels[2]);
+    const fourth = await review(panels[3]);
+    assert.equal(await provider.provideTextDocumentContent(appAfter(first)), text);
+    const again = await review(panels[2]);
+    assert.equal(again.resources.length, third.resources.length);
+    assert.equal(await provider.provideTextDocumentContent(appAfter(first)), GONE);
+    assert.equal(await provider.provideTextDocumentContent(appAfter(third)), text);
+    assert.equal(await provider.provideTextDocumentContent(appAfter(fourth)), text);
     assert.deepEqual(state.errors, []);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
