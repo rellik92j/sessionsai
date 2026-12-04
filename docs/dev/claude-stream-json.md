@@ -487,6 +487,9 @@ shapes in `test/fixtures/claude-code/exit-plan-mode.jsonl`).
   time (`last-prompt`, `mode`, `permission-mode`, …), and in every approved case the first `{"type":"permission-mode",
   "permissionMode":…}` after the result named the mode the session went on in (`auto` in all of them). The transcript
   uses that record only when it comes before the next prompt, since by then the user may have picked another mode.
+  The approval record itself has no `permissionMode`, so the mode on a logged plan card is the next `permission-mode`
+  snapshot's: a mode change made inside the same turn (Shift+Tab or the picker) before that record is written would
+  be named instead.
 
 ### Saving a rule to the project's local settings (SA-62)
 
@@ -1352,6 +1355,22 @@ Without a `toolUseResult` they are read from the text, which escapes nothing, so
 marker. The reader looks for `selected preview:` only after a label whose option (in the call's input) has a preview,
 and for `notes:` only in a text that starts `The user answered:`. Free text holding `" notes: ` in such a text is still
 split there.
+
+**Why a question went unanswered (SA-240).** Claude Code 2.1.336 adds, per question, `annotations[<question>].unanswered`:
+`skipped` (the user skipped it), `replied_in_chat` (sent a chat message instead) or `dismissed` (closed the card). Its
+schema says to treat any other value as absent, and that the field is missing for an answered question and whenever the
+answering client did not report it (older clients and logs), when only the text in `answers` says how it ended. A
+skipped question's answer is stored as `[No preference]`, a label Claude Code refuses on an option, and it also treats
+answers starting `[User dismissed`, `[User did not answer this question` or `The user did not answer this question.` as
+no answer. In the text Claude gets, a skipped question (by its reason or by `[No preference]`) has no pair at all; the
+text ends ` The user skipped question 2, question 3; a skip is not a yes.`, numbered by place in the call. The other
+two reasons are not shown to Claude, which reads whatever text the client put in `answers`. If no question has a pair,
+the text is just `The user did not answer the questions.` Read from 2.1.336's output schema for the tool and the
+function that builds the text, on 2026-12-04; no log on this machine had an `unanswered` reason or a `[No preference]`
+answer yet. The transcript shows **Skipped**, **Answered in chat**, **Dismissed**, **No preference**, or **Not
+answered** (for the other reserved texts) in place of the answer, muted and set apart from a picked option, and no
+preview with it; notes are still shown. Without a `toolUseResult`, the questions named in the text's skip sentence read
+as **Skipped**. A call whose only replies are such stand-ins ends **Not answered**.
 
 ## 15. A new session: no `--resume`
 

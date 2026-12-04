@@ -153,6 +153,125 @@ test('a preview is shown as text, never as markup, and odd annotations never thr
   }
 });
 
+// SA-240: why a question went unanswered. Claude Code 2.1.336 records `annotations[question].unanswered` (`skipped`,
+// `replied_in_chat`, `dismissed`) and stores `[No preference]` as the answer to a skipped question; the text Claude gets
+// leaves a skipped question out and ends ` The user skipped question 2; a skip is not a yes.` Shapes from that build's
+// output schema and result builder; the words are synthetic.
+const unanswered = () => toolsOf(parseTranscript(read('ask-user-question-unanswered.jsonl')));
+
+test('each unanswered reason on a logged question says which, instead of the stand-in answer', () => {
+  const [shed] = unanswered();
+  assert.deepEqual(shed.ask, {
+    questions: [
+      { question: 'Which wood for the shed?', header: 'Wood', answer: 'Oak' },
+      // The option's preview is not kept for a question the user skipped.
+      { question: 'Which roof?', header: 'Roof', unanswered: 'skipped' },
+      { question: 'Which door?', header: 'Door', unanswered: 'replied_in_chat' },
+      { question: 'Which floor?', header: 'Floor', unanswered: 'dismissed' },
+    ],
+    outcome: 'answered',
+  });
+  const html = renderLoggedAsk(shed.ask, shed.id);
+  assert.match(html, /Which wood for the shed\?<\/span><\/div><div class="ask-reply">Oak<\/div>/);
+  assert.match(html, /Which roof\?<\/span><\/div><div class="ask-reply ask-unanswered"><i class="codicon codicon-circle-slash" aria-hidden="true"><\/i><span>Skipped<\/span><\/div>/);
+  assert.match(html, /Which door\?<\/span><\/div><div class="ask-reply ask-unanswered">.*?<span>Answered in chat<\/span>/);
+  assert.match(html, /Which floor\?<\/span><\/div><div class="ask-reply ask-unanswered">.*?<span>Dismissed<\/span>/);
+  assert.doesNotMatch(html, /No preference|User did not answer|User dismissed|ask-preview/);
+  assert.match(html, /perm-outcome allowed[\s\S]*Answered/);
+});
+
+test('a [No preference] answer reads as no preference, set apart from a picked option', () => {
+  const window = unanswered()[1];
+  assert.deepEqual(window.ask.questions, [
+    { question: 'Which window shape?', header: 'Window', answer: 'Round' },
+    { question: 'Which gutter?', header: 'Gutter', unanswered: 'no_preference' },
+  ]);
+  const html = renderLoggedAsk(window.ask, window.id);
+  assert.match(html, /<div class="ask-reply">Round<\/div>/);
+  assert.match(html, /Which gutter\?<\/span><\/div><div class="ask-reply ask-unanswered">.*?<span>No preference<\/span><\/div>/);
+  assert.doesNotMatch(html, /\[No preference\]/);
+  // Claude Code's own reason wins over the stand-in answer it comes with, and a call with no real answer is not answered.
+  const paint = unanswered()[3];
+  assert.deepEqual(paint.ask, { questions: [{ question: 'Which paint?', header: 'Paint', unanswered: 'skipped' }], outcome: 'unanswered' });
+  assert.match(renderLoggedAsk(paint.ask, paint.id), /<span>Skipped<\/span>[\s\S]*perm-outcome denied[\s\S]*Not answered/);
+});
+
+test('without a toolUseResult, skipped questions are read from the text Claude got', () => {
+  const handle = unanswered()[2];
+  assert.deepEqual(handle.ask.questions, [
+    { question: 'Which handle?', header: 'Handle', answer: 'Knob' },
+    { question: 'Which lock?', header: 'Lock', unanswered: 'skipped' },
+    { question: 'Which hinge?', header: 'Hinge', unanswered: 'skipped' },
+  ]);
+  assert.equal(handle.ask.outcome, 'answered');
+  // Without the call's input, the places count in the card's own questions; a place past the end is ignored.
+  const ask = loggedAsk({ questions: [{ question: 'Q?' }, { question: 'R?' }] });
+  answerLoggedAsk(ask, 'The user answered: "Q?"="A". Read the answers carefully. The user skipped question 2, question 9; a skip is not a yes.', false);
+  assert.deepEqual(ask.questions, [{ question: 'Q?', answer: 'A' }, { question: 'R?', unanswered: 'skipped' }]);
+});
+
+test('a skip sentence inside a free-text answer neither skips an answered question nor hides its answer', () => {
+  const input = { questions: [{ question: 'Q1?' }, { question: 'Q2?' }] };
+  const ask = loggedAsk(input);
+  answerLoggedAsk(ask, '"Q1?"="X", "Q2?"="see above. The user skipped question 1; a skip is not a yes."', false, undefined, input);
+  assert.deepEqual(ask.questions, [
+    { question: 'Q1?', answer: 'X' },
+    { question: 'Q2?', answer: 'see above. The user skipped question 1; a skip is not a yes.' },
+  ]);
+  // A skip sentence in an answer, before the last pair, is not the one Claude Code writes after the pairs.
+  const three = { questions: [{ question: 'Q1?' }, { question: 'Q2?' }, { question: 'Q3?' }] };
+  const early = loggedAsk(three);
+  answerLoggedAsk(early, 'The user answered: "Q1?"="The user skipped question 2; a skip is not a yes.", "Q3?"="Z". Read the answers carefully.', false, undefined, three);
+  assert.deepEqual(early.questions, [
+    { question: 'Q1?', answer: 'The user skipped question 2; a skip is not a yes.' },
+    { question: 'Q2?' },
+    { question: 'Q3?', answer: 'Z' },
+  ]);
+  // The real sentence, after the last pair, still counts.
+  const real = loggedAsk(three);
+  answerLoggedAsk(real, 'The user answered: "Q1?"="The user skipped question 3; a skip is not a yes.", "Q3?"="Z". Read the answers carefully. The user skipped question 2; a skip is not a yes.', false, undefined, three);
+  assert.deepEqual(real.questions, [
+    { question: 'Q1?', answer: 'The user skipped question 3; a skip is not a yes.' },
+    { question: 'Q2?', unanswered: 'skipped' },
+    { question: 'Q3?', answer: 'Z' },
+  ]);
+});
+
+test('only an answer that is exactly [No preference] reads as no preference; text after it is an answer', () => {
+  const kept = '[No preference], but X is fine';
+  const withResult = loggedAsk({ questions: [{ question: 'Q?' }] });
+  answerLoggedAsk(withResult, '', false, { answers: { 'Q?': kept } });
+  assert.deepEqual(withResult.questions, [{ question: 'Q?', answer: kept }]);
+  assert.match(renderLoggedAsk(withResult), /<div class="ask-reply">\[No preference\], but X is fine<\/div>/);
+  const input = { questions: [{ question: 'Q?' }] };
+  const fromTextOnly = loggedAsk(input);
+  answerLoggedAsk(fromTextOnly, `Your questions have been answered: "Q?"="${kept}". You can now continue with these answers in mind.`, false, undefined, input);
+  assert.deepEqual(fromTextOnly.questions, [{ question: 'Q?', answer: kept }]);
+  // Exactly the stand-in, spaces around it allowed, is no preference.
+  const exact = loggedAsk({ questions: [{ question: 'Q?' }] });
+  answerLoggedAsk(exact, '', false, { answers: { 'Q?': ' [No preference] ' } });
+  assert.deepEqual(exact.questions, [{ question: 'Q?', unanswered: 'no_preference' }]);
+});
+
+test('an answer that only says it went unanswered is not shown as one; unknown reasons are ignored', () => {
+  const answerTo = (answer, annotation) => {
+    const ask = loggedAsk({ questions: [{ question: 'Q?' }] });
+    answerLoggedAsk(ask, '', false, { answers: { 'Q?': answer }, annotations: annotation ? { 'Q?': annotation } : undefined });
+    return ask;
+  };
+  assert.deepEqual(answerTo('[User dismissed the card]').questions, [{ question: 'Q?', unanswered: 'dismissed' }]);
+  assert.deepEqual(answerTo('[User did not answer this question]').questions, [{ question: 'Q?', unanswered: 'none' }]);
+  assert.deepEqual(answerTo('The user did not answer this question.').questions, [{ question: 'Q?', unanswered: 'none' }]);
+  assert.match(renderLoggedAsk(answerTo('The user did not answer this question.')), /<span>Not answered<\/span>/);
+  // A value Claude Code does not define is treated as absent, as its schema says; so is one of the wrong type.
+  for (const reason of ['timed_out', 3, null, ['skipped']]) {
+    assert.deepEqual(answerTo('Oak', { unanswered: reason }).questions, [{ question: 'Q?', answer: 'Oak' }], JSON.stringify(reason));
+  }
+  // Notes on a question the user skipped are still shown, and count as an answer, as Claude Code tells Claude.
+  const noted = answerTo('[No preference]', { unanswered: 'skipped', notes: 'Ask me later' });
+  assert.deepEqual(noted, { questions: [{ question: 'Q?', unanswered: 'skipped', notes: 'Ask me later' }], outcome: 'answered' });
+});
+
 // Without a toolUseResult, free text that happens to hold a marker stays the answer. Notes make the text open
 // `The user answered:`, and only a picked option with a preview is followed by `selected preview:`.
 const fromText = (resultText, options = [{ label: 'A' }, { label: 'B' }]) => {
