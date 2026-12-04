@@ -4,7 +4,7 @@
 
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { assert, chatHere, chatPicker, chatPickerEntries, chatPickerText, click, clickMenuItem, events, frameWith, logPath, logText, logged, MARKDOWN_PREVIEW, markdownPreviewOpen, modal, openCommandPalette, openTranscript, pickChatOption, pickModeAndSendAtOnce, resetWorkbench, send, sidebar, sidebarMenu, tab, textDiffShows, transcript, waitEvent, waitFor, waitInTranscript, withEditorAssociations } from '../harness.mjs';
+import { assert, chatHere, chatPicker, chatPickerEntries, chatPickerText, click, clickMenuItem, events, frameWith, logPath, logText, logged, MARKDOWN_PREVIEW, markdownPreviewOpen, modal, openChatPicker, openCommandPalette, openTranscript, pickChatOption, pickModeAndSendAtOnce, resetWorkbench, send, sidebar, sidebarMenu, tab, textDiffShows, transcript, waitEvent, waitFor, waitInTranscript, withEditorAssociations } from '../harness.mjs';
 
 const FIRST_LINE = 'Line 2 of the stand-in reply.';
 const LAST_LINE = 'Line 12 of the stand-in reply. Done.';
@@ -129,6 +129,58 @@ async function planApproveInto(ctx, before, mode, label, name) {
 }
 
 const chatState = async (ctx) => (await transcript(ctx)).$eval('#chat-state', (el) => el.textContent || '');
+/**
+ * The Chat here controls as drawn (SA-213): the pickers in the box, the status row above it, and whether anything sits
+ * outside where it belongs, wraps onto a second row, or is cut. `width` sets the message box's own width first, which is
+ * what its container queries go by, as a split editor would.
+ */
+const composerLayout = async (ctx, width) =>
+  (await transcript(ctx)).evaluate((width) => {
+    const composer = document.getElementById('composer');
+    if (width) composer.style.width = `${width}px`;
+    const r = (el) => el.getBoundingClientRect();
+    const shown = (el) => !!el && el.getClientRects().length > 0 && r(el).width > 0;
+    const mid = (el) => r(el).top + r(el).height / 2;
+    const within = (el, o) => r(el).left >= o.left - 0.5 && r(el).right <= o.right + 0.5 && r(el).top >= o.top - 0.5 && r(el).bottom <= o.bottom + 0.5;
+    const box = document.querySelector('.composer-box');
+    const b = r(box);
+    const input = document.getElementById('composer-input');
+    const send = document.getElementById('composer-send');
+    const more = document.getElementById('composer-more');
+    const chips = [...document.querySelectorAll('.chat-pick')].filter(shown);
+    const tools = [...chips, send, more].filter(shown);
+    const bar = document.getElementById('chat-bar');
+    const row = [...bar.children].filter(shown);
+    const state = document.getElementById('chat-state');
+    return {
+      composer: Math.round(r(composer).width),
+      chips: chips.map((c) => {
+        const label = c.querySelector('.chat-pick-label');
+        return { id: c.id, width: Math.round(r(c).width), label: shown(label) ? label.textContent : '', cut: shown(label) && label.scrollWidth > label.clientWidth + 1, caret: shown(c.querySelector('.chat-pick-caret')), name: c.getAttribute('aria-label') || '', title: c.title.split('\n')[0] };
+      }),
+      chipsInBox: chips.length > 0 && chips.every((c) => box.contains(c) && within(c, b)),
+      chipsLeftOfSend: chips.every((c) => r(c).right <= r(send).left),
+      toolsOneRow: Math.max(...tools.map(mid)) - Math.min(...tools.map(mid)) <= 4,
+      toolsInBox: tools.every((t) => within(t, b)),
+      inputAbove: r(input).bottom <= Math.min(...tools.map((t) => r(t).top)) + 1,
+      inputWide: r(input).width >= b.width - 40,
+      send: { width: Math.round(r(send).width), text: send.textContent.trim() },
+      barShown: shown(bar),
+      barOneLine: row.length > 0 && Math.max(...row.map(mid)) - Math.min(...row.map(mid)) <= 4 && r(bar).height <= 32,
+      barRowInside: row.every((el) => within(el, r(bar))),
+      barAboveBox: r(bar).bottom <= b.top,
+      barButtons: row.filter((el) => el.tagName === 'BUTTON').map((el) => el.id),
+      state: { text: state.textContent, title: state.title, oneLine: r(state).height <= 22 },
+      noSpill: composer.scrollWidth <= composer.clientWidth + 1,
+    };
+  }, width);
+/** Where an open menu sits against the message box: above it, and inside its left and right edges. */
+const menuOverBox = async (ctx, selector) =>
+  (await transcript(ctx)).evaluate((selector) => {
+    const m = document.querySelector(selector).getBoundingClientRect();
+    const b = document.querySelector('.composer-box').getBoundingClientRect();
+    return { above: m.bottom <= b.top + 1, inside: m.left >= b.left - 0.5 && m.right <= b.right + 0.5, left: Math.round(m.left), height: Math.round(m.height) };
+  }, selector);
 /** Whether an editor's text (its `.view-lines`) shows `needle`: Monaco draws spaces as no-break spaces. */
 const editorShows = (text, needle) => (text || '').replace(/ /g, ' ').includes(needle);
 /**
@@ -3042,10 +3094,12 @@ const SCENARIOS = [
       await chatHere(frame);
       const remoteEvents = () => events(ctx.s, ctx.id).filter((e) => e.event === 'remote-control');
       const infoText = async () => (await transcript(ctx)).$eval('#chat-remote-info', (el) => (el.hidden ? '' : el.textContent || ''));
-      const button = async () => (await transcript(ctx)).$eval('#chat-remote', (el) => ({ hidden: el.hidden, pressed: el.getAttribute('aria-pressed'), label: el.textContent.trim() }));
+      // An icon-only toggle (SA-213): named "Remote Control" in either state, with aria-pressed saying whether it is on.
+      const button = async () =>
+        (await transcript(ctx)).$eval('#chat-remote', (el) => ({ hidden: el.hidden, pressed: el.getAttribute('aria-pressed'), label: el.getAttribute('aria-label'), text: el.textContent.trim() }));
       const url = `https://example.invalid/e2e/remote/${ctx.id}`;
       const b0 = await button();
-      assert(!b0.hidden && b0.pressed === 'false' && b0.label === 'Remote Control', `the button before: ${JSON.stringify(b0)}`);
+      assert(!b0.hidden && b0.pressed === 'false' && b0.label === 'Remote Control' && !b0.text, `the button before: ${JSON.stringify(b0)}`);
 
       // The button: Claude Code starts with no message, and the chat says plainly that the link drives it.
       await click(ctx, '#chat-remote');
@@ -3056,7 +3110,9 @@ const SCENARIOS = [
         return /Remote Control is on\./.test(t) && /Anyone with this link can send messages/.test(t) && t.includes(url);
       }, 5_000);
       const b1 = await button();
-      assert(b1.pressed === 'true' && b1.label === 'Remote Control on', `the button while on: ${JSON.stringify(b1)}`);
+      assert(b1.pressed === 'true' && b1.label === 'Remote Control' && !b1.text, `the button while on: ${JSON.stringify(b1)}`);
+      const look = await (await transcript(ctx)).$eval('#chat-remote', (el) => ({ on: el.classList.contains('on'), title: el.title }));
+      assert(look.on && look.title.startsWith('Remote Control is on.'), `the button does not look or say on: ${JSON.stringify(look)}`);
       await click(ctx, '#chat-remote-info button[data-rc="copy"]');
       await ctx.page.locator('.statusbar', { hasText: 'Copied to clipboard' }).first().waitFor({ state: 'visible', timeout: 5_000 });
 
@@ -4612,6 +4668,148 @@ const SCENARIOS = [
       const got = ['--permission-mode', '--model', '--effort'].map((f) => argAfter(start.args, f));
       assert(JSON.stringify(got) === JSON.stringify(['acceptEdits', 'sonnet', 'low']), `the chat started with ${start.args.join(' ')}`);
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
+    },
+  },
+  {
+    name: 'chat-layout-wide',
+    prompt: 'E2E the Chat here pickers in the box, wide',
+    async run(ctx) {
+      await chatHere(await openTranscript(ctx));
+      // Enter sends, as before; once the reply is in, the status row says Ready, with End chat and Remote Control.
+      await send(await transcript(ctx), 'Say hello for the wide layout.');
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
+      await waitFor('the chat to say Ready', async () => /^Ready/.test(await chatState(ctx)), 10_000);
+      // The page may have been drawn anew for the reply: look the frame up again.
+      const frame = await transcript(ctx);
+      let wide;
+      await waitFor('the wide layout', async () => {
+        wide = await composerLayout(ctx, 700);
+        return wide.composer === 700 && wide.barButtons.includes('chat-end');
+      }, 5_000).catch((e) => {
+        throw new Error(`${e.message}: ${JSON.stringify(wide)}`);
+      });
+      const at = (what) => `${what}: ${JSON.stringify(wide)}`;
+      // The three chips are in the box, on the row below the text, left of Send and ⌃; the text has the box's width.
+      assert(wide.chips.map((c) => c.id).join() === 'chat-mode,chat-model,chat-effort', at('not the three chips'));
+      assert(wide.chipsInBox && wide.chipsLeftOfSend && wide.toolsOneRow && wide.toolsInBox, at('the chips are not in a row inside the box, left of Send'));
+      assert(wide.inputAbove && wide.inputWide, at('the text is not on its own full-width line above the chips'));
+      // Wide, each chip shows its name and ▾, nothing cut, and Send its label.
+      assert(wide.chips.every((c) => c.label && c.caret && !c.cut), at('a chip lost its name or ▾, or is cut'));
+      assert(wide.send.text === 'Send' && wide.send.width > 50, at('Send lost its label'));
+      // The status row: above the box, one line, the state then the buttons, nothing outside it.
+      assert(wide.barShown && wide.barAboveBox && wide.barOneLine && wide.barRowInside, at('the status row is not one line above the box'));
+      assert(JSON.stringify(wide.barButtons) === JSON.stringify(['chat-remote', 'chat-end']), at('the row does not hold Remote Control and End chat'));
+      assert(wide.state.oneLine && wide.state.title === wide.state.text, at('the state is not one line with its text as the tooltip'));
+      assert(wide.noSpill, at('something spills out of the message box'));
+      // Tab from the text reaches the chips first.
+      await frame.focus('#composer-input');
+      await ctx.page.keyboard.press('Tab');
+      const next = await frame.evaluate(() => document.activeElement?.id || '');
+      assert(next === 'chat-mode', `Tab from the text went to "${next}", not the permission chip`);
+      // The pickers' list, the Send ⌃ menu and the / menu open over the box, inside its edges.
+      await openChatPicker(frame, 'effort');
+      const list = await menuOverBox(ctx, '#chat-pick-menu');
+      const effortLeft = await frame.$eval('#chat-effort', (b) => Math.round(b.getBoundingClientRect().left));
+      assert(list.above && list.inside && Math.abs(list.left - effortLeft) <= 2, `the effort list is not above the box from its chip (${effortLeft}): ${JSON.stringify(list)}`);
+      await ctx.page.keyboard.press('Escape');
+      await waitFor('the effort list to close', () => frame.$eval('#chat-pick-menu', (m) => m.hidden), 5_000);
+      await frame.click('#composer-more');
+      await frame.waitForSelector('#composer-menu:not([hidden])', { timeout: 5_000 });
+      const sendMenu = await menuOverBox(ctx, '#composer-menu');
+      assert(sendMenu.above && sendMenu.inside, `the Send ⌃ menu is not above the box: ${JSON.stringify(sendMenu)}`);
+      await frame.click('#composer-more');
+      await frame.waitForSelector('#composer-menu', { state: 'hidden', timeout: 5_000 });
+      await frame.fill('#composer-input', '/');
+      await frame.waitForSelector('#slash-menu:not([hidden])', { timeout: 10_000 });
+      const slash = await menuOverBox(ctx, '#slash-menu');
+      assert(slash.above && slash.inside && slash.height > 20, `the / menu is not above the box: ${JSON.stringify(slash)}`);
+      await frame.fill('#composer-input', '');
+    },
+  },
+  {
+    name: 'chat-layout-narrow',
+    prompt: 'E2E the Chat here pickers in the box, narrow',
+    async run(ctx) {
+      let frame = await openTranscript(ctx);
+      await chatHere(frame);
+      // Another target, with no chat running: the chips and the status row go, and the box is the text and Send on
+      // one row, as for any target but Chat here.
+      await frame.click('#composer-more');
+      await frame.click('#composer-menu [data-target="claude"]');
+      if (await frame.$eval('#composer-menu', (m) => !m.hidden)) await frame.click('#composer-more');
+      await waitFor('the status row and the chips to hide', () => frame.evaluate(() => document.getElementById('chat-bar').hidden && document.getElementById('chat-pickers').hidden), 5_000);
+      const other = await frame.evaluate(() => {
+        const input = document.getElementById('composer-input').getBoundingClientRect();
+        const send = document.getElementById('composer-send').getBoundingClientRect();
+        return { overlap: input.top < send.bottom && send.top < input.bottom, beside: input.right <= send.left, boxClass: document.querySelector('.composer-box').className };
+      });
+      assert(other.overlap && other.beside && !/has-pickers/.test(other.boxClass), `with another target the box is not the text and Send on one row: ${JSON.stringify(other)}`);
+      await chatHere(frame);
+      await send(frame, 'Say hello for the narrow layout.');
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
+      await waitFor('the chat to say Ready', async () => /^Ready/.test(await chatState(ctx)), 10_000);
+      frame = await transcript(ctx);
+      const check = (l, what) => {
+        const at = `${what} at ${l.composer} px: ${JSON.stringify(l)}`;
+        assert(l.chips.length === 3 && l.chipsInBox && l.chipsLeftOfSend && l.toolsOneRow && l.toolsInBox, `the chips and Send are not one row inside the box, ${at}`);
+        assert(l.inputAbove && l.inputWide, `the text is not on its own line above the chips, ${at}`);
+        assert(l.barShown && l.barAboveBox && l.barOneLine && l.barRowInside && l.state.oneLine, `the status row is not one line, ${at}`);
+        assert(l.state.title === l.state.text, `the state's tooltip is not its text, ${at}`);
+        assert(l.noSpill, `something spills out of the message box, ${at}`);
+        // The value is always in the chip's tooltip and accessible name, whatever the chip shows.
+        assert(l.chips.every((c) => /^[^:]+: \S/.test(c.name) && c.title.startsWith(c.name)), `a chip's name or tooltip lost its value, ${at}`);
+      };
+      // A split editor's width: the chips drop their ▾ and keep their names, Send its label.
+      let mid;
+      await waitFor('the middle layout', async () => {
+        mid = await composerLayout(ctx, 480);
+        return mid.composer === 480 && mid.chips.every((c) => !c.caret);
+      }, 5_000).catch((e) => {
+        throw new Error(`${e.message}: ${JSON.stringify(mid)}`);
+      });
+      check(mid, 'the middle layout');
+      assert(mid.chips.every((c) => c.label) && mid.send.text === 'Send' && mid.send.width > 50, `the chips lost their names or Send its label at 480 px: ${JSON.stringify(mid)}`);
+      // The narrowest: icons only, for the chips and for Send, still one row with nothing cut off.
+      let narrow;
+      await waitFor('the narrow layout', async () => {
+        narrow = await composerLayout(ctx, 320);
+        return narrow.composer === 320 && narrow.chips.every((c) => !c.label && !c.caret);
+      }, 5_000).catch((e) => {
+        throw new Error(`${e.message}: ${JSON.stringify(narrow)}`);
+      });
+      check(narrow, 'the narrow layout');
+      assert(narrow.chips.every((c) => c.width < 40), `a chip is more than its icon at 320 px: ${JSON.stringify(narrow)}`);
+      assert(narrow.send.width < 40 && narrow.send.text === 'Send', `Send is not its icon (still named Send) at 320 px: ${JSON.stringify(narrow)}`);
+      // A chip still opens its list at that width, above the box and inside it.
+      await openChatPicker(frame, 'model');
+      const list = await menuOverBox(ctx, '#chat-pick-menu');
+      assert(list.above && list.inside, `the model list at 320 px: ${JSON.stringify(list)}`);
+      await ctx.page.keyboard.press('Escape');
+      await waitFor('the model list to close', () => frame.$eval('#chat-pick-menu', (m) => m.hidden), 5_000);
+    },
+  },
+  {
+    name: 'chat-status-icon-buttons',
+    prompt: 'E2E Remote Control and End chat as icon buttons',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, 'Say hello before the icon buttons.');
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
+      const f = await transcript(ctx);
+      const rc = f.locator('#chat-bar').getByRole('button', { name: 'Remote Control', exact: true });
+      const end = f.locator('#chat-bar').getByRole('button', { name: 'End chat', exact: true });
+      await end.waitFor({ state: 'visible', timeout: 10_000 });
+      await rc.waitFor({ state: 'visible', timeout: 5_000 });
+      const look = async (l) => l.evaluate((b) => ({ id: b.id, text: b.textContent.trim(), title: b.title, pressed: b.getAttribute('aria-pressed'), width: Math.round(b.getBoundingClientRect().width) }));
+      const r = await look(rc);
+      const e = await look(end);
+      assert(r.id === 'chat-remote' && !r.text && r.width < 40 && r.pressed === 'false' && /^Turn on Remote Control/.test(r.title), `Remote Control: ${JSON.stringify(r)}`);
+      assert(e.id === 'chat-end' && !e.text && e.width < 40 && /^End chat: closes the Claude Code process/.test(e.title), `End chat: ${JSON.stringify(e)}`);
+      // Found by its name, End chat ends the chat.
+      await end.click();
+      await waitEvent(ctx.s, ctx.id, 'stdin-end', undefined, 10_000);
+      await end.waitFor({ state: 'hidden', timeout: 10_000 });
     },
   },
   {

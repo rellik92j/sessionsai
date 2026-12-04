@@ -43,6 +43,8 @@ An agent Claude started in the background can report back after the turn has end
 
 ## Stop and End chat
 
+A line above the message box says what the chat is doing, such as **Claude is working…** or **Ready** with what the last turn cost and how long it took. When the tab is too narrow for all of it, the line ends in an ellipsis; hover it to read the rest. Its buttons are on the right: **Stop** while a turn runs, then **Remote Control** (see [Remote Control](#remote-control)) and **End chat** (the ×), which show as icons. Hover one to see what it does.
+
 **Stop** interrupts the running turn without ending the chat. **End chat** closes the Claude Code process, as closing the tab does.
 
 If Claude is still replying when you end the chat or close the tab, the reply is not cut off: it finishes and is saved to the session, and then the process exits. Messages still queued come back to the message box instead of being sent. Until then the tab shows the reply finishing, and **Stop** still interrupts it. If you closed the tab, opening the session's transcript again shows the same finishing reply, with **Stop**.
@@ -53,9 +55,9 @@ Closing the tab sends nothing. Closing the window gives a running reply a moment
 
 ## Permission modes and cards
 
-The bar above the box picks the permission mode: **Ask me**, Accept edits, Plan, Auto, or **Decline prompts**.
+The first button along the bottom of the message box picks the permission mode: **Ask me**, Accept edits, Plan, Auto, or **Decline prompts**.
 
-The permission mode, the model and the effort are small buttons in the bar, each with an icon, the short name of what is picked, and ▾. Click one, or press Enter, Space or the down arrow on it, to open its list. Pick with the mouse, or move with the arrow keys and press Enter. Escape, Tab, or a click or move anywhere else closes the list without changing anything. The button shows the short name only. Notes such as **(Claude Code default)** and **(last used)**, and a model's full name, show in the open list and in the button's tooltip.
+The permission mode, the model and the effort are small buttons along the bottom of the message box, left of **Send**, each with an icon, the short name of what is picked, and ▾. In a narrower editor, such as one side of a split, they drop the ▾, and in a very narrow one they show only their icon, as **Send** does; hover a button to see what it is set to. Click one, or press Enter, Space or the down arrow on it, to open its list. Pick with the mouse, or move with the arrow keys and press Enter. Escape, Tab, or a click or move anywhere else closes the list without changing anything. The button shows the short name only. Notes such as **(Claude Code default)** and **(last used)**, and a model's full name, show in the open list and in the button's tooltip.
 
 Until you pick one, a chat starts in the mode your own Claude Code settings give: `permissions.defaultMode` in your managed settings, the project's `.claude/settings.local.json` or `.claude/settings.json`, or your `~/.claude/settings.json`, whichever Claude Code puts first. The picker shows that mode, marked **(Claude Code default)** in its list and tooltip, and the tooltip says which file it came from. With no `defaultMode` anywhere, that is Ask me. A mode the picker has no entry for, such as `dontAsk` or `bypassPermissions`, shows under that name; you can't pick it here. Once the chat runs, the picker shows the mode Claude Code reports; if that is not the mode your settings files give (Auto where your Claude Code version or account does not offer it, say), the chat tells you, and the tooltip says Claude Code reports that mode instead of naming a file. Cards still ask you about anything the mode leaves to you.
 
@@ -124,7 +126,7 @@ Decline prompts declines everything that needs approval without asking, with a n
 
 ## Model
 
-Next to the permission mode, the bar shows the model the chat runs on: the session's own model until you pick another, and once a chat runs, the one Claude Code reports. The button gives it a short, readable name, such as **Opus 5.5** for `claude-opus-5-5`, **Sonnet 4.6 (1M)** for its 1M-context version, or **Sonnet 4.5 (Thinking)** for a gateway's `anthropic/claude-sonnet-4.5:thinking`. Names from Amazon Bedrock and other providers read the same way, and a model that isn't Claude gets a readable form of its own name, such as **GPT 5 Codex** for `gpt-5-codex`. Hover the button, or open its list, for the full model name. If your Claude Code settings name a model (`model` in a settings file, or the `ANTHROPIC_MODEL` environment variable), Claude Code starts on that one, so before the chat runs the picker shows it, marked **(Claude Code default)** in its list and tooltip. Pick **Opus**, **Sonnet**, **Haiku** or **Fable** (each the latest of its family) to switch.
+Next to the permission mode, in the message box, a button shows the model the chat runs on: the session's own model until you pick another, and once a chat runs, the one Claude Code reports. The button gives it a short, readable name, such as **Opus 5.5** for `claude-opus-5-5`, **Sonnet 4.6 (1M)** for its 1M-context version, or **Sonnet 4.5 (Thinking)** for a gateway's `anthropic/claude-sonnet-4.5:thinking`. Names from Amazon Bedrock and other providers read the same way, and a model that isn't Claude gets a readable form of its own name, such as **GPT 5 Codex** for `gpt-5-codex`. Hover the button, or open its list, for the full model name. If your Claude Code settings name a model (`model` in a settings file, or the `ANTHROPIC_MODEL` environment variable), Claude Code starts on that one, so before the chat runs the picker shows it, marked **(Claude Code default)** in its list and tooltip. Pick **Opus**, **Sonnet**, **Haiku** or **Fable** (each the latest of its family) to switch.
 
 The change applies from your next message, without restarting Claude Code; picked while Claude is replying, it takes effect once that reply is done. Every chat the tab starts afterwards, after **End chat** say, runs on the model you picked too. If Claude Code can't switch (your account doesn't offer that model, for example), the chat says so and stays on the model it had.
 
@@ -180,11 +182,11 @@ It works the same in a GitHub Copilot CLI chat. Transcripts with no Chat here, s
 
 ## Remote Control
 
-**Remote Control** in the bar lets you carry on the chat from claude.ai or the Claude app. Press it, or type `/rc` or `/remote-control` in the message box, and Claude Code gives a link for the session. A line under the bar then says that Remote Control is on, shows the link with **Copy link**, and has **Turn off**. You don't need to send a message first: if no chat is running, Remote Control starts one.
+The **Remote Control** button, the icon next to **End chat** above the message box, lets you carry on the chat from claude.ai or the Claude app. Press it, or type `/rc` or `/remote-control` in the message box, and Claude Code gives a link for the session. The button is highlighted while Remote Control is on, and a line above the message box says that it is on, shows the link with **Copy link**, and has **Turn off**. You don't need to send a message first: if no chat is running, Remote Control starts one.
 
 Anyone who has the link can send messages in this chat and answer its permission requests, so share it only with yourself and turn it off when you're done. A permission request answered on the other side closes its card in the tab, marked **Answered through Remote Control**.
 
-Remote Control needs a chat running in the tab. While a message is still waiting for an ended chat to stop, or while the session is open in a terminal, `/rc` stays in the message box and the tab says why. When it is a terminal that has the session, that note has a **Show Terminal** button that takes you to it. Type `/rc` while an ended chat is still finishing its reply and the line under the bar says Remote Control is turning on; it comes on once that chat has stopped, and you can type your next message meanwhile.
+Remote Control needs a chat running in the tab. While a message is still waiting for an ended chat to stop, or while the session is open in a terminal, `/rc` stays in the message box and the tab says why. When it is a terminal that has the session, that note has a **Show Terminal** button that takes you to it. Type `/rc` while an ended chat is still finishing its reply and the line above the message box says Remote Control is turning on; it comes on once that chat has stopped, and you can type your next message meanwhile.
 
 Turn it off with the button, **Turn off**, or `/rc off`. It also goes off when you press **End chat** or close the tab, or when Claude Code exits. If Claude Code refuses to turn it on (for example because your organization does not allow it), the tab shows the reason. Changing to a permission mode that restarts Claude Code turns it on again in the new process.
 
@@ -202,7 +204,7 @@ This is for Claude Code only. **New Claude Code Session…** (+) still starts on
 
 ## Claude's to-do list
 
-When Claude keeps a to-do list while it works (its TodoWrite or task tools), the list shows in a panel just above the chat bar, so it stays in view at the bottom of the tab while the conversation scrolls. Its top line says how many items are done and what Claude is on now, and each item shows whether it is done, in progress or not started. The list changes as Claude updates it, during the reply.
+When Claude keeps a to-do list while it works (its TodoWrite or task tools), the list shows in a panel just above the line that says what the chat is doing, so it stays in view at the bottom of the tab while the conversation scrolls. Its top line says how many items are done and what Claude is on now, and each item shows whether it is done, in progress or not started. The list changes as Claude updates it, during the reply.
 
 Click the top line to fold the list away to that one line, and again to bring it back; it stays folded in that tab. The panel hides when there is no list, and once every item is done and the reply is over.
 
@@ -267,7 +269,7 @@ Images can't be sent to a Copilot CLI session from here: pasting or dropping one
 
 ### What Copilot may do
 
-Copilot CLI cannot ask for approval in this mode, so the bar picks what it may do up front:
+Copilot CLI cannot ask for approval in this mode, so the permission button in the message box (the only one a Copilot CLI tab has) picks what it may do up front:
 
 - **Read only** (the default): reading and searching files in the session's folder, nothing else.
 - **Allow edits** (`--allow-tool=write`): file edits too, still no shell commands.

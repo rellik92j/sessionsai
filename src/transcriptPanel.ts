@@ -4017,16 +4017,19 @@ function renderComposer(session: SessionInfo, o: HtmlOptions): string {
       ? ''
       : chip('chat-model', 'hubot', 'Model', 'A change applies from the next message, with no restart, and every chat this tab starts later uses it too.') +
         chip('chat-effort', 'dashboard', 'Effort', 'A change applies from the next message, with no restart, and every chat this tab starts later uses it too.'));
+  // The chat's status row above the box (SA-213): what the chat is doing, on one line, then Stop, and Remote Control and
+  // End chat as icon-only buttons named by their aria-label and tooltip. The pickers sit inside the box, below.
   const chatBar = o.chat
     ? `${todos}<div class="chat-bar" id="chat-bar" hidden>
-    ${pickers}
-    <div class="composer-menu chat-pick-menu" id="chat-pick-menu" role="listbox" hidden></div>
     <span class="chat-state" id="chat-state" aria-live="polite"></span>
-    <button class="btn" id="chat-stop" title="${copilot ? 'Stop the running turn: ends its Copilot CLI process' : 'Stop the running turn'}" hidden><i class="codicon codicon-debug-stop"></i><span>Stop</span></button>
-    ${copilot || o.draft ? '' : '<button class="btn" id="chat-remote" aria-pressed="false" hidden><i class="codicon codicon-remote"></i><span>Remote Control</span></button>'}
-    <button class="btn" id="chat-end" title="End the chat: closes the ${tool} process behind it" hidden><i class="codicon codicon-close"></i><span>End chat</span></button>
+    <button class="btn" id="chat-stop" title="${copilot ? 'Stop the running turn: ends its Copilot CLI process' : 'Stop the running turn'}" hidden><i class="codicon codicon-debug-stop" aria-hidden="true"></i><span>Stop</span></button>
+    ${copilot || o.draft ? '' : '<button class="btn chat-icon-btn" id="chat-remote" aria-label="Remote Control" aria-pressed="false" hidden><i class="codicon codicon-remote" aria-hidden="true"></i></button>'}
+    <button class="btn chat-icon-btn" id="chat-end" aria-label="End chat" title="End chat: closes the ${tool} process behind it" hidden><i class="codicon codicon-close" aria-hidden="true"></i></button>
   </div>${copilot ? '' : '\n  <div class="chat-remote" id="chat-remote-info" role="status" hidden></div>'}`
     : '';
+  // The pickers' toolbar along the bottom of the box, left of Send; hidden with the status row, when another target is picked.
+  const chatPickers = o.chat ? `<div class="chat-pickers" id="chat-pickers" role="group" aria-label="Chat settings" hidden>${pickers}</div>\n    ` : '';
+  const pickMenu = o.chat ? '\n    <div class="composer-menu chat-pick-menu" id="chat-pick-menu" role="listbox" hidden></div>' : '';
   const notice = o.liveNotice ?? '';
   const prompt = o.draft ? 'Message to start a new Claude Code session' : 'Message to continue this session';
   // The box's `data-vscode-context` puts Paste as Plain Text in its right-click menu, beside VS Code's own Cut, Copy and
@@ -4038,11 +4041,11 @@ function renderComposer(session: SessionInfo, o: HtmlOptions): string {
   <div class="composer-note" id="composer-note" role="status" hidden></div>
   <div class="composer-box">
     <textarea id="composer-input" rows="1" placeholder="${prompt}" aria-label="${prompt}" aria-describedby="composer-status" data-vscode-context="${escapeHtml(JSON.stringify({ webviewSection: 'composer' }))}"></textarea>
-    <div class="composer-actions">
+    ${chatPickers}<div class="composer-actions">
       <button class="btn primary" id="composer-send" title="Send (Enter). Shift+Enter adds a line."><i class="codicon codicon-send"></i><span>Send</span></button>
       <button class="icon-btn" id="composer-more" title="Where to send" aria-haspopup="menu" aria-expanded="false" aria-controls="composer-menu"${o.draft ? ' hidden' : ''}><i class="codicon codicon-chevron-up"></i></button>
     </div>
-    <div class="composer-menu" id="composer-menu" role="menu" hidden></div>
+    <div class="composer-menu" id="composer-menu" role="menu" hidden></div>${pickMenu}
     ${o.chat ? '<div class="composer-menu slash-menu" id="slash-menu" role="listbox" aria-label="Slash commands and skills" hidden></div>' : ''}
     ${o.chat && !copilot ? '<div class="composer-menu slash-menu mention-menu" id="mention-menu" role="listbox" aria-label="Files and folders to mention" hidden></div>' : ''}
   </div>

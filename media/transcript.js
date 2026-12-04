@@ -252,6 +252,8 @@
     // "Chat here" (Claude Code and Copilot CLI sessions): the reply streams into this tab from the CLI in the background.
     const chat = cfg.chat;
     const chatBar = document.getElementById('chat-bar');
+    // The pickers' toolbar inside the box (SA-213); it shows and hides with the status row above the box.
+    const chatPickers = document.getElementById('chat-pickers');
     const chatMode = document.getElementById('chat-mode');
     const chatModel = document.getElementById('chat-model');
     const chatEffort = document.getElementById('chat-effort');
@@ -315,11 +317,16 @@
       renderChat();
     }
 
-    /** The chat bar: shown for "Chat here", and while a chat is still running whatever the target. */
+    /**
+     * The chat's status row above the box and its pickers in the box: shown for "Chat here", and while a chat is still
+     * running whatever the target. Hidden, the box is as it is for any other target, the text and Send on one row.
+     */
     function renderChat() {
       if (!chat || !chatBar) return;
       const s = chatStatus || {};
       chatBar.hidden = !(target === 'here' || s.running || s.busy || s.waiting);
+      if (chatPickers) chatPickers.hidden = chatBar.hidden;
+      chatPickers?.parentElement.classList.toggle('has-pickers', !chatBar.hidden);
       if (chatBar.hidden) closePicker(false);
       renderMode(s);
       renderModel(s);
@@ -339,10 +346,14 @@
         : s.running
           ? `Ready${s.last ? ` · ${s.last}` : ''}`
           : s.last || '';
+      // The row is one line: a long state ends in an ellipsis, and its tooltip has all of it.
+      chatState.title = chatState.textContent;
       chatState.classList.toggle('busy', !!s.busy || !!s.waiting);
       chatStop.hidden = !s.busy;
       chatEnd.hidden = !(s.running || s.busy) || !!s.finishing;
       renderRemote(s);
+      // With nothing to say and no button to show, the row takes no room.
+      chatBar.classList.toggle('empty', !chatState.textContent && [chatStop, chatEnd, chatRemote].every((b) => !b || b.hidden));
       const later = target === 'here' && (s.busy || s.waiting);
       sendBtn.querySelector('span').textContent = later ? 'Queue' : 'Send';
       sendBtn.title = !later
@@ -354,9 +365,10 @@
 
     // ---------- the pickers: permission mode, model, effort (SA-212) ----------
 
-    // Each is a chip: its icon, the short name of what it shows, and a ▾. Opening one lists its entries in the chat
-    // bar's chat-pick-menu, a composer-menu like the Send ⌃ menu, with the notes the chip leaves out ("(Claude Code
-    // default)", "(last used)", a model's full name); the chip's tooltip has them too. A picker is
+    // Each is a chip: its icon, the short name of what it shows, and a ▾, in a toolbar along the bottom of the box
+    // (SA-213). Opening one lists its entries in the box's chat-pick-menu, a composer-menu like the Send ⌃ menu, with
+    // the notes the chip leaves out ("(Claude Code default)", "(last used)", a model's full name); the chip's tooltip
+    // has them too. A picker is
     // `{ chip, entries, value, lines }`: `entries` as the list shows them (`{ value, label, note, detail, title,
     // disabled }`), `value` the one the chip shows, and `lines` what its tooltip says after the first line.
 
@@ -521,8 +533,8 @@
       pickMenu.setAttribute('aria-label', p.chip.dataset.role);
       pickMenu.hidden = false;
       p.chip.setAttribute('aria-expanded', 'true');
-      // Under the chip's left edge, kept inside the bar.
-      pickMenu.style.left = `${Math.max(0, Math.min(p.chip.offsetLeft, chatBar.clientWidth - pickMenu.offsetWidth))}px`;
+      // Above the box, from the chip's left edge, kept inside the box (the chips' offsetParent, as the list's).
+      pickMenu.style.left = `${Math.max(0, Math.min(p.chip.offsetLeft, pickMenu.parentElement.clientWidth - pickMenu.offsetWidth))}px`;
       (pickMenu.querySelector('button[aria-selected="true"]:not([disabled])') || pickMenu.querySelector('button:not([disabled])'))?.focus();
     }
 
@@ -614,12 +626,16 @@
       const r = s.remote || { state: 'off' };
       const on = r.state !== 'off';
       chatRemote.hidden = !!s.finishing || !!s.waiting;
+      // An icon-only toggle (SA-213): its name stays "Remote Control" and aria-pressed says whether it is on; the icon
+      // spins while it turns on, and the tooltip says what a press does.
       chatRemote.setAttribute('aria-pressed', String(on));
       chatRemote.classList.toggle('on', on);
-      chatRemote.querySelector('span').textContent = r.state === 'on' ? 'Remote Control on' : r.state === 'starting' ? 'Turning on…' : 'Remote Control';
-      chatRemote.title = on
-        ? 'Turn off Remote Control: the link stops working for this chat'
-        : 'Turn on Remote Control: get a link to carry on this chat from claude.ai or the Claude app. Anyone with the link can send messages and approve tools here.';
+      chatRemote.querySelector('.codicon').className = r.state === 'starting' ? 'codicon codicon-loading codicon-modifier-spin' : 'codicon codicon-remote';
+      chatRemote.title = r.state === 'starting'
+        ? 'Remote Control is turning on. Press to turn it off.'
+        : on
+          ? 'Remote Control is on. Press to turn it off: the link stops working for this chat.'
+          : 'Turn on Remote Control: get a link to carry on this chat from claude.ai or the Claude app. Anyone with the link can send messages and approve tools here.';
       chatRemoteInfo.hidden = chatBar.hidden || !on;
       const html = !on
         ? ''
