@@ -26,6 +26,8 @@ A message typed while Claude is working is queued and sent when the turn ends. E
 
 Either way the running turn carries on and the other queued messages keep their places.
 
+A message stays in the box until the chat has taken it, which is usually at once. If you press Enter on a new message before then, it waits in the box with the note **Sends once the message before it is taken**, and goes right after. Text you type in that moment without pressing Enter stays in the box.
+
 Unlike Claude Code in the terminal, where a message typed mid-turn reaches Claude once the running tool calls finish, a queued message here waits for the whole turn to end, so you can still change it.
 
 If you'd rather Claude see it sooner, press **Send now** (the paper-plane button) on that message while Claude is working. It goes to Claude Code at once:

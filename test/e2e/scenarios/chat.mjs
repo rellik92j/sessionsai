@@ -1603,6 +1603,44 @@ async function queueBehindReply(ctx, texts, images) {
   await waitFor('the message box to empty', async () => (await composerText(ctx)) === '' && (await thumbnails(ctx)).length === 0, 5_000);
 }
 
+// ---------- a message typed while the send before it is still being taken (SA-265) ----------
+
+/**
+ * Holds back the `sent` messages the extension posts to the page, until `releaseSent`. The gap between a send and the
+ * page hearing it was taken is milliseconds when the extension host is idle; holding makes it as long as a step needs.
+ * A listener of the scenario's own cannot get ahead of the page's: on the window itself, listeners run in the order
+ * they were added, capturing or not. So this takes the message one step earlier: VS Code's webview host frame hands
+ * each one on with `contentWindow.postMessage`, and that frame is the page's origin, so it finds this page's own
+ * `postMessage` in place of the built-in one. It stays for the page's life, holding only while asked to.
+ */
+const holdSent = async (ctx) =>
+  (await transcript(ctx)).evaluate(() => {
+    if (!window.__e2eSent) {
+      const post = window.postMessage.bind(window);
+      window.__e2eSent = { holding: false, held: [] };
+      window.postMessage = (message, ...rest) => {
+        if (message?.type === 'sent' && window.__e2eSent.holding) window.__e2eSent.held.push(message);
+        else post(message, ...rest);
+      };
+    }
+    window.__e2eSent.holding = true;
+  });
+/** How many `sent` messages are held. Throws if the page holding them has gone (rebuilt), which would lose them. */
+const heldSent = async (ctx) =>
+  (await transcript(ctx)).evaluate(() => {
+    if (!window.__e2eSent) throw new Error('the page was rebuilt while a sent message was held');
+    return window.__e2eSent.held.length;
+  });
+/** Stops holding and hands the page each held `sent`, in order, as the extension would have; returns how many. */
+const releaseSent = async (ctx) =>
+  (await transcript(ctx)).evaluate(() => {
+    if (!window.__e2eSent) throw new Error('the page was rebuilt while a sent message was held');
+    window.__e2eSent.holding = false;
+    const held = window.__e2eSent.held.splice(0);
+    for (const data of held) window.dispatchEvent(new MessageEvent('message', { data }));
+    return held.length;
+  });
+
 /** The running turn was not touched: it ran to its end, and nothing interrupted it. */
 async function turnCarriedOn(ctx, source = 'claude') {
   // A Copilot turn that was stopped is killed, and records no turn-end.
@@ -3209,8 +3247,9 @@ const SCENARIOS = [
 
       // /rc and /rc off in the box do the same, and are never sent to Claude. Each command is typed only once the one
       // before it is taken (the box empty) and the bar shows its state: the stand-in can see a toggle before the page
-      // hears it was taken, and Enter in the box does nothing while a send waits for that, so a command typed in that
-      // gap was dropped, and then wiped from the box when the earlier one was taken (SA-259).
+      // hears it was taken, and a command typed in that gap was once dropped, and then wiped from the box when the
+      // earlier one was taken (SA-259). It now waits its turn (SA-265, `send-before-taken-kept-and-queued`), but this
+      // scenario checks each toggle's own state.
       const settled = (what, on) =>
         waitFor(what, async () => (await composerText(ctx)) === '' && (await button()).pressed === String(on) && (await infoText()).includes(url) === on, 5_000);
       await send(await transcript(ctx), '/rc');
@@ -5102,6 +5141,48 @@ const SCENARIOS = [
       assert(!/new chat/.test(await chatState(ctx)), 'the chat bar says a new chat starts');
       await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text === text, 30_000);
       assert(events(ctx.s, ctx.id).filter((e) => e.event === 'start').length === 1, 'the queued message started a new chat');
+    },
+  },
+  {
+    name: 'send-before-taken-kept-and-queued',
+    prompt: 'E2E type while the message before is being taken',
+    async run(ctx) {
+      const first = 'Tell me twelve lines.';
+      const second = 'Typed while the first was being taken.';
+      const third = 'Sent before the second was taken.';
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+
+      // The first message is taken, but the page has not heard so yet: the box still holds it.
+      await holdSent(ctx);
+      await send(await transcript(ctx), first);
+      await waitFor('the extension to take the first message', async () => (await heldSent(ctx)) === 1, 15_000);
+      assert((await composerText(ctx)) === first, `the box holds "${await composerText(ctx)}" before the first was taken`);
+      // Enter again on the same text: it is on its way, so nothing is queued and nothing goes twice.
+      await (await transcript(ctx)).press('#composer-input', 'Enter');
+      assert(!(await composerNote(ctx)), `Enter on the text being sent shows "${await composerNote(ctx)}"`);
+      // Text typed in the gap, not sent, stays in the box when the first is taken.
+      await (await transcript(ctx)).fill('#composer-input', second);
+      assert((await releaseSent(ctx)) === 1, 'no sent message was held for the first');
+      assert((await composerText(ctx)) === second, `the box holds "${await composerText(ctx)}" after the first was taken, not the text typed meanwhile`);
+      assert(!(await composerNote(ctx)), `a note shows after the first was taken: "${await composerNote(ctx)}"`);
+
+      // The second is sent, and a third with Enter before the second is taken: the third waits in the box, saying why,
+      // and goes once the second is taken.
+      await holdSent(ctx);
+      await (await transcript(ctx)).press('#composer-input', 'Enter');
+      await waitFor('the extension to take the second message', async () => (await heldSent(ctx)) === 1, 15_000);
+      await send(await transcript(ctx), third);
+      await waitFor('the note to say the third waits for the second', async () => /Sends once the message before it is taken/.test(await composerNote(ctx)), 5_000);
+      assert((await composerText(ctx)) === third, `the box holds "${await composerText(ctx)}" while the third waits`);
+      assert((await heldSent(ctx)) === 1, 'the third was sent before the second was taken');
+      assert((await releaseSent(ctx)) === 1, 'no sent message was held for the second');
+      await waitFor('the third to go, emptying the box and taking the note away', async () => (await composerText(ctx)) === '' && !(await composerNote(ctx)), 5_000);
+
+      // Claude gets each message once, in order.
+      await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text === third, 45_000);
+      const turns = events(ctx.s, ctx.id).filter((e) => e.event === 'turn-start').map((e) => e.text);
+      assert(JSON.stringify(turns) === JSON.stringify([first, second, third]), `the turns were ${JSON.stringify(turns)}`);
     },
   },
   ...LIVE_SCENARIOS,

@@ -247,6 +247,13 @@
     /** Set when chosen in the menu; otherwise the default for the target. */
     let chosenMode = null;
     let sending = false;
+    /**
+     * While a send waits to be taken (`sent` or `sendFailed`): what it took from the box, the text as sent and the image
+     * objects. The box keeps both until then, and is emptied of them only if they are still what it holds (SA-265).
+     */
+    let pending = null;
+    /** Enter (or Send) pressed on new text while a send was pending: it goes once that send is taken. */
+    let queued = null;
 
     const info = () => cfg.targets.find((t) => t.id === target) || cfg.targets[0];
     // "Chat here" (Claude Code and Copilot CLI sessions): the reply streams into this tab from the CLI in the background.
@@ -926,7 +933,12 @@
     function grow() {
       input.style.height = 'auto';
       input.style.height = `${input.scrollHeight}px`;
-      sendBtn.disabled = sending || (!input.value.trim() && !images.length);
+      sendBtn.disabled = (sending && (!!queued || unchanged())) || (!input.value.trim() && !images.length);
+    }
+
+    /** The box holds just what the pending send took from it: nothing typed or added since. */
+    function unchanged() {
+      return !!pending && input.value.trim() === pending.text && images.every((im) => pending.images.includes(im));
     }
 
     // ---------- images pasted or dropped into the box ----------
@@ -1072,7 +1084,7 @@
 
     function send(pickModel) {
       const text = input.value.trim();
-      if ((!text && !images.length) || sending) return;
+      if (!text && !images.length) return;
       if (images.length && target !== 'here') {
         note('Images go only with Chat here. Remove them, or pick Chat here in the ⌃ menu next to Send.');
         return;
@@ -1088,7 +1100,19 @@
         note(`This message's images come to ${mb(imageBytes())}; one message takes up to ${mb(maxTotal)}. Remove some to send.`);
         return;
       }
+      if (sending) {
+        // The send before is not taken yet. Enter again on the same text does nothing (it is on its way); new text waits
+        // its turn and goes once that one is taken, so a quick follow-up is neither dropped nor wiped (SA-265).
+        if (!queued && !unchanged()) {
+          queued = { pickModel: !!pickModel };
+          note('Sends once the message before it is taken.');
+        }
+        setMenu(false);
+        grow();
+        return;
+      }
       sending = true;
+      pending = { text, images: images.slice() };
       sendBtn.disabled = true;
       setMenu(false);
       if (target === 'here') {
@@ -1528,15 +1552,27 @@
         describe();
         if (!menu.hidden) renderMenu();
       } else if (e.data?.type === 'sent') {
+        // What was sent leaves the box. Anything typed or added while it waited to be taken stays (SA-265).
+        const took = pending;
+        if (!took || input.value.trim() === took.text) input.value = '';
+        images = took ? images.filter((im) => !took.images.includes(im)) : [];
         sending = false;
-        input.value = '';
+        pending = null;
         saveDraft();
-        images = [];
         note('');
         renderImages();
+        const next = queued;
+        queued = null;
+        if (next) send(next.pickModel);
       } else if (e.data?.type === 'sendFailed') {
-        // Cancelled or refused: the text stays, ready to send again.
+        // Cancelled or refused: the text stays, ready to send again. A message queued behind it is not sent: it stays in
+        // the box, and the note says why.
         sending = false;
+        pending = null;
+        if (queued) {
+          queued = null;
+          note('Not sent, as the message before it was not taken. Press Enter to send it.');
+        }
         grow();
         input.focus();
       } else if (e.data?.type === 'chatLive') {
