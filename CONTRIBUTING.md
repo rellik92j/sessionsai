@@ -98,6 +98,15 @@ See [`docs/dev/e2e.md`](docs/dev/e2e.md) for how it stays isolated, the stand-in
 - `screenshots.mjs` retakes the screenshots in `docs/images/` over the sample sessions `screenshots/sample-sessions.mjs` writes (see [`screenshots.md`](docs/dev/screenshots.md)).
 - `trial-claude-stream.mjs` and `trial-keep-warm.mjs` are the trial drivers behind `claude-stream-json.md` and `keep-alive.md`. They call the real `claude` CLI.
 - `prepare-keep-warm-check.mjs`, `keep-session-warm.mjs` and `show-session-cache.mjs` are for the manual cache checks in `keep-alive.md`. `keep-session-warm.mjs` calls the real `claude` CLI.
+- `usage-now.mjs` prints one line with the plan's 5-hour and weekly usage, the same check as the Plan usage line's Check now (it starts a throwaway `claude -p` that runs no turn, so it costs no tokens). The answer is cached for 5 minutes in the temp folder, and a failed check prints `Plan usage: unavailable (<reason>)` and exits 0.
+
+To give your own Claude Code sessions that line at start, add a `SessionStart` hook that runs it to a settings file that stays local, such as `.claude/settings.json` (gitignored) or `~/.claude/settings.json`. Use the absolute path of your checkout's copy:
+
+```json
+{ "hooks": { "SessionStart": [{ "hooks": [{ "type": "command", "command": "node \"/path/to/sessionsai/scripts/usage-now.mjs\"", "timeout": 40 }] }] } }
+```
+
+Its output is added to the session's context. A hook that fails or times out does not stop the session from starting, and the check's own `claude` loads no settings or hooks, so it cannot start itself again. Subagents do not run `SessionStart`, so they do not get the line.
 
 ## CI and package checks
 
