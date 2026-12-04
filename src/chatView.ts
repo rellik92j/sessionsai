@@ -672,6 +672,7 @@ export const REPORTED_MODE_SOURCE = 'Claude Code reports this mode, not the one 
  * `defaults` (Claude Code only, SA-86): what its own settings give, which the pickers show labelled as Claude Code's
  * default: the mode when no mode was picked, and the model and effort a process with no flag for them runs on.
  * `defaults.modeReported`: the mode is one Claude Code reported, not the one its settings files give.
+ * `defaults.effortManaged` (SA-236): the effort is one managed settings fix, which a level picked here does not override.
  */
 export function chatStateMessage(
   status: ChatStatus | undefined,
@@ -680,7 +681,7 @@ export function chatStateMessage(
   remoteStarting = false,
   model?: string,
   effort?: { picked?: string; used?: string },
-  defaults?: { mode: boolean; modeSource?: SettingsSource; modeReported?: boolean; model?: FromSettings; effort?: FromSettings },
+  defaults?: { mode: boolean; modeSource?: SettingsSource; modeReported?: boolean; model?: FromSettings; effort?: FromSettings; effortManaged?: boolean },
 ) {
   const t = status?.lastTurn;
   const shownModel = model ?? status?.model;
@@ -713,6 +714,8 @@ export function chatStateMessage(
     defaultEffortSource: defaults?.effort
       ? settingsSourceText(defaults.effort.source, 'CLAUDE_CODE_EFFORT_LEVEL') + (defaults.effort.key ? `, for ${defaults.effort.key} under modelSettings` : '')
       : undefined,
+    // SA-236: managed settings fix the effort for this model, so the picker shows theirs and offers no other level.
+    effortManaged: !!defaults?.effort && !!defaults.effortManaged,
     // Claude Code only: the model picker's value, and the full name of the model the process reported, for its tooltip.
     model: shownModel,
     modelLabel: shownModel ? shortModelName(shownModel) : undefined,

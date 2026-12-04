@@ -358,6 +358,8 @@
 
     /** What the pickers add to the entry that shows what Claude Code's own settings give (SA-86). */
     const CLAUDE_DEFAULT = '(Claude Code default)';
+    /** What the effort picker adds to the level managed settings fix (SA-236). */
+    const MANAGED = '(managed settings)';
     /** An effort level as the picker names it: Low, Medium, High, Extra high (Claude Code's `xhigh`), Max. */
     const effortName = (v) => (v === 'xhigh' ? 'Extra high' : v ? v.charAt(0).toUpperCase() + v.slice(1) : v);
     /** What an effort level's tooltip in the list says besides its note. */
@@ -440,24 +442,30 @@
     function renderEffort(s) {
       if (!effortPick) return;
       const used = s.usedEffort || '';
+      // Managed settings fix the level for this model (SA-236): they apply above every other level, a pick here
+      // included, so the chip shows theirs and the other levels cannot be picked.
+      const managed = !!s.effortManaged && !!s.defaultEffort;
+      const fixed = managed ? `Managed settings set the effort to ${effortName(s.defaultEffort)} for this model, so a level picked here would not override it` : '';
       for (const e of effortPick.entries) {
         if (!e.value) {
           // Default: no --effort, so the level Claude Code's settings give, named when they give one (SA-86).
           e.label = s.defaultEffort ? effortName(s.defaultEffort) : 'Default';
-          e.note = s.defaultEffort ? CLAUDE_DEFAULT : '';
+          e.note = managed ? MANAGED : s.defaultEffort ? CLAUDE_DEFAULT : '';
           e.title = s.defaultEffort ? `The effort level Claude Code's settings give, ${s.defaultEffortSource || ''}` : 'Whatever your Claude Code settings say';
         } else {
           const last = e.value === used;
           e.note = last ? '(last used)' : '';
-          e.title = [effortAbout(e.value), last ? "The level this session's last request ran at" : ''].filter(Boolean).join('. ');
+          e.disabled = managed;
+          e.title = [effortAbout(e.value), last ? "The level this session's last request ran at" : '', fixed].filter(Boolean).join('. ');
         }
       }
-      effortPick.value = s.effort || '';
+      effortPick.value = managed ? '' : s.effort || '';
       // Extra high is Claude Code's xhigh, which its settings and the New Session picker call it.
       const shown = effortPick.value || s.defaultEffort || '';
       effortPick.lines = [
+        managed ? `${fixed} (${s.defaultEffortSource || ''}).` : '',
         // No level picked: where the one Claude Code's settings give comes from, which may be per model (SA-234).
-        !effortPick.value && s.defaultEffort ? `No level picked, so Claude Code's settings decide it for this model: ${s.defaultEffortSource || ''}.` : '',
+        !managed && !effortPick.value && s.defaultEffort ? `No level picked, so Claude Code's settings decide it for this model: ${s.defaultEffortSource || ''}.` : '',
         shown === 'xhigh' ? "Extra high is Claude Code's xhigh level." : '',
       ];
       renderChip(effortPick);

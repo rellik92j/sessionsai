@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { claudeDefaults, settingsFiles, managedSettingsDir, parseSettings, effortForModel, canonicalModel, aliasResolvesTo, ALIAS_MODELS } = require('../out/claudeSettings');
+const { claudeDefaults, settingsFiles, managedSettingsDir, parseSettings, effortForModel, managedEffort, canonicalModel, aliasResolvesTo, ALIAS_MODELS } = require('../out/claudeSettings');
 const { settingsSourceText, chatStateMessage } = require('../out/chatView');
 
 /** Settings files as an in-memory map: a string is the file's text, an object its JSON. */
@@ -203,6 +203,45 @@ test('the effort picker names the model a per-model default is set for', () => {
   assert.equal(t.defaultEffortSource, 'from your ~/.claude/settings.json');
 });
 
+// SA-236: managed settings apply above every other level (Claude Code's managed-settings docs), the chip's pick included.
+test('a managed effort, top-level or per-model for the chat model, is one a pick does not override', () => {
+  // Managed top-level: every model, over a per-model value in a lower file.
+  let d = claudeDefaults(FILES, {}, files({ [FILES.managed[0]]: { effortLevel: 'low' }, [FILES.user]: perModel({ 'claude-opus-5-5': 'high' }) }));
+  assert.deepEqual(managedEffort(d, 'claude-opus-5-5', {}), { value: 'low', source: 'managed' });
+  assert.deepEqual(managedEffort(d, 'sonnet', {}), { value: 'low', source: 'managed' });
+  assert.deepEqual(managedEffort(d, undefined, {}), { value: 'low', source: 'managed' }, 'no model known yet');
+  // Managed per-model: that model only; another gets the lower file's level, which a pick does override.
+  d = claudeDefaults(FILES, {}, files({ [FILES.managed[0]]: perModel({ opus: 'max' }), [FILES.user]: { effortLevel: 'medium' } }));
+  assert.deepEqual(managedEffort(d, 'claude-opus-5-5', {}), { value: 'max', source: 'managed', key: 'opus' });
+  assert.equal(managedEffort(d, 'claude-sonnet-5-5', {}), undefined);
+  assert.equal(managedEffort(d, undefined, {}), undefined);
+  // A managed drop-in counts as managed too.
+  const dropIn = { ...FILES, managed: [FILES.managed[0], '/managed/managed-settings.d/10-effort.json'] };
+  d = claudeDefaults(dropIn, {}, files({ [dropIn.managed[1]]: { effortLevel: 'high' } }));
+  assert.deepEqual(managedEffort(d, 'opus', {}), { value: 'high', source: 'managed' });
+  // None: no managed file sets one, whatever the others do.
+  d = claudeDefaults(FILES, {}, files({ [FILES.managed[0]]: { model: 'opus' }, [FILES.project]: { effortLevel: 'high' }, [FILES.user]: perModel({ opus: 'low' }) }));
+  assert.equal(managedEffort(d, 'opus', {}), undefined);
+  assert.equal(managedEffort(claudeDefaults(FILES, {}, files({})), 'opus', {}), undefined);
+  assert.equal(managedEffort(undefined, 'opus', {}), undefined);
+  // CLAUDE_CODE_EFFORT_LEVEL wins over every file here, managed included, as effortForModel has it.
+  const env = { CLAUDE_CODE_EFFORT_LEVEL: 'medium' };
+  assert.equal(managedEffort(claudeDefaults(FILES, env, files({ [FILES.managed[0]]: { effortLevel: 'low' } })), 'opus', env), undefined);
+});
+
+test('the effort picker is told when managed settings fix the level, and only then', () => {
+  const managed = { value: 'low', source: 'managed', key: 'opus' };
+  const s = chatStateMessage(undefined, 'ask', 0, false, 'opus', { picked: 'high' }, { mode: false, effort: managed, effortManaged: true });
+  assert.equal(s.effortManaged, true);
+  assert.equal(s.defaultEffort, 'low');
+  assert.equal(s.defaultEffortSource, 'from managed settings, for opus under modelSettings');
+  assert.equal(s.effort, 'high', 'the tab keeps its pick; the page shows the managed level instead');
+  const t = chatStateMessage(undefined, 'ask', 0, false, 'opus', { picked: 'high' }, { mode: false, effort: { value: 'low', source: 'user' }, effortManaged: false });
+  assert.equal(t.effortManaged, false);
+  assert.equal(chatStateMessage(undefined, 'ask', 0, false, 'opus', undefined, { mode: false, effortManaged: true }).effortManaged, false, 'no effort, nothing fixed');
+  assert.equal(chatStateMessage(undefined, 'ask').effortManaged, false);
+});
+
 test("the settings files are where Claude Code reads them", () => {
   assert.equal(managedSettingsDir('win32'), 'C:\\Program Files\\ClaudeCode');
   assert.equal(managedSettingsDir('darwin'), '/Library/Application Support/ClaudeCode');
@@ -213,6 +252,9 @@ test("the settings files are where Claude Code reads them", () => {
   assert.equal(f.local, path.join('/repo', '.claude', 'settings.local.json'));
   assert.equal(f.user, path.join('/home/me', '.claude', 'settings.json'));
   assert.equal(settingsFiles('/repo', { CLAUDE_CONFIG_DIR: '/cfg' }, '/home/me', 'linux', () => []).user, path.join('/cfg', 'settings.json'));
+  // The e2e stand-in for the managed folder (SA-236), and its drop-ins.
+  const e2e = settingsFiles('/repo', { SESSIONSAI_E2E_MANAGED_SETTINGS: '/sandbox/managed' }, '/home/me', 'linux', (dir) => (dir === '/sandbox/managed/managed-settings.d' ? ['x.json'] : []));
+  assert.deepEqual(e2e.managed, ['/sandbox/managed/managed-settings.json', '/sandbox/managed/managed-settings.d/x.json']);
   const none = settingsFiles(undefined, {}, '/home/me', 'linux', () => []);
   assert.equal(none.project, undefined);
   assert.equal(none.local, undefined);

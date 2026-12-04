@@ -106,6 +106,11 @@ Windows is where it has been run. The harness has a POSIX terminal stub too, but
   manager in a test: when the environment variable `SESSIONSAI_E2E_REVEAL` names a file, the extension appends a
   `reveal-log` line (with `file`) there instead (`revealInOS` in `src/extension.ts`). The harness points it at the
   events file.
+- **Managed settings** are never the system's (`C:\Program Files\ClaudeCode` and the like): the harness sets
+  `SESSIONSAI_E2E_MANAGED_SETTINGS` to the sandbox's `managed-settings` folder (`s.managed`), and the extension reads
+  `managed-settings.json` and `managed-settings.d/` there instead (`settingsFiles` in `src/claudeSettings.ts`). The
+  folder does not exist until a scenario writes one, so every other scenario runs with no managed settings. A scenario
+  that writes one removes it afterwards, as `claude-managed-effort-wins` does. The stand-in `claude` does not read it.
 - **The clipboard** is the real one. `copied(ctx, copy)` in `harness.mjs` empties it, runs the step that copies, and
   reads it back in VS Code's main process (`ctx.app`, Playwright's Electron app).
 - `claudeSessions.closeTranscriptOnResume` is off, so the transcript tab stays open after its Resume or Open in chat
