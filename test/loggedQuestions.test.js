@@ -210,6 +210,49 @@ test('without a toolUseResult, skipped questions are read from the text Claude g
   assert.deepEqual(ask.questions, [{ question: 'Q?', answer: 'A' }, { question: 'R?', unanswered: 'skipped' }]);
 });
 
+test('a skip sentence inside a free-text answer neither skips an answered question nor hides its answer', () => {
+  const input = { questions: [{ question: 'Q1?' }, { question: 'Q2?' }] };
+  const ask = loggedAsk(input);
+  answerLoggedAsk(ask, '"Q1?"="X", "Q2?"="see above. The user skipped question 1; a skip is not a yes."', false, undefined, input);
+  assert.deepEqual(ask.questions, [
+    { question: 'Q1?', answer: 'X' },
+    { question: 'Q2?', answer: 'see above. The user skipped question 1; a skip is not a yes.' },
+  ]);
+  // A skip sentence in an answer, before the last pair, is not the one Claude Code writes after the pairs.
+  const three = { questions: [{ question: 'Q1?' }, { question: 'Q2?' }, { question: 'Q3?' }] };
+  const early = loggedAsk(three);
+  answerLoggedAsk(early, 'The user answered: "Q1?"="The user skipped question 2; a skip is not a yes.", "Q3?"="Z". Read the answers carefully.', false, undefined, three);
+  assert.deepEqual(early.questions, [
+    { question: 'Q1?', answer: 'The user skipped question 2; a skip is not a yes.' },
+    { question: 'Q2?' },
+    { question: 'Q3?', answer: 'Z' },
+  ]);
+  // The real sentence, after the last pair, still counts.
+  const real = loggedAsk(three);
+  answerLoggedAsk(real, 'The user answered: "Q1?"="The user skipped question 3; a skip is not a yes.", "Q3?"="Z". Read the answers carefully. The user skipped question 2; a skip is not a yes.', false, undefined, three);
+  assert.deepEqual(real.questions, [
+    { question: 'Q1?', answer: 'The user skipped question 3; a skip is not a yes.' },
+    { question: 'Q2?', unanswered: 'skipped' },
+    { question: 'Q3?', answer: 'Z' },
+  ]);
+});
+
+test('only an answer that is exactly [No preference] reads as no preference; text after it is an answer', () => {
+  const kept = '[No preference], but X is fine';
+  const withResult = loggedAsk({ questions: [{ question: 'Q?' }] });
+  answerLoggedAsk(withResult, '', false, { answers: { 'Q?': kept } });
+  assert.deepEqual(withResult.questions, [{ question: 'Q?', answer: kept }]);
+  assert.match(renderLoggedAsk(withResult), /<div class="ask-reply">\[No preference\], but X is fine<\/div>/);
+  const input = { questions: [{ question: 'Q?' }] };
+  const fromTextOnly = loggedAsk(input);
+  answerLoggedAsk(fromTextOnly, `Your questions have been answered: "Q?"="${kept}". You can now continue with these answers in mind.`, false, undefined, input);
+  assert.deepEqual(fromTextOnly.questions, [{ question: 'Q?', answer: kept }]);
+  // Exactly the stand-in, spaces around it allowed, is no preference.
+  const exact = loggedAsk({ questions: [{ question: 'Q?' }] });
+  answerLoggedAsk(exact, '', false, { answers: { 'Q?': ' [No preference] ' } });
+  assert.deepEqual(exact.questions, [{ question: 'Q?', unanswered: 'no_preference' }]);
+});
+
 test('an answer that only says it went unanswered is not shown as one; unknown reasons are ignored', () => {
   const answerTo = (answer, annotation) => {
     const ask = loggedAsk({ questions: [{ question: 'Q?' }] });

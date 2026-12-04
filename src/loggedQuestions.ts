@@ -51,18 +51,30 @@ const NOTES_ONLY = '(notes only)';
 /** The reasons Claude Code records in `annotations[question].unanswered`; any other value is treated as absent. */
 const UNANSWERED_REASONS: readonly UnansweredReason[] = ['skipped', 'replied_in_chat', 'dismissed'];
 /**
- * Answers that say the question went unanswered rather than answer it: the start of each of the texts Claude Code
- * reserves for that (2.1.336), and the reason the card gives for it. `[No preference]` is also a label Claude Code
- * refuses on an option, so it is never a pick.
+ * The answer Claude Code stores for a question left without one (2.1.336). It counts only as the whole answer: free
+ * text that starts with it (`[No preference], but X is fine`) is an answer, as Claude Code reads it. It is also a
+ * label Claude Code refuses on an option, so it is never a pick.
+ */
+const NO_PREFERENCE = '[No preference]';
+/**
+ * Answers that say the question went unanswered rather than answer it: the start of each of the other texts Claude
+ * Code reserves for that (2.1.336, matched as prefixes, as Claude Code does), and the reason the card gives for it.
  */
 const UNANSWERED_ANSWERS: readonly [string, UnansweredReason][] = [
-  ['[No preference]', 'no_preference'],
   ['[User dismissed', 'dismissed'],
   ['[User did not answer this question', 'none'],
   ['The user did not answer this question.', 'none'],
 ];
 /** How the text Claude gets names the skipped questions, by their place in the call: `question 1, question 3`. */
-const SKIPPED_IN_TEXT = / The user skipped ((?:question \d+(?:, )?)+); a skip is not a yes\./;
+const SKIPPED_IN_TEXT = / The user skipped ((?:question \d+(?:, )?)+); a skip is not a yes\./g;
+
+/** The reason an answer that only says the question went unanswered gives, or undefined for a real answer. */
+function stoodInFor(answer: string): UnansweredReason | undefined {
+  if (answer.trim() === NO_PREFERENCE) {
+    return 'no_preference';
+  }
+  return UNANSWERED_ANSWERS.find(([start]) => answer.trimStart().startsWith(start))?.[1];
+}
 
 const cap = (s: string, max: number) => (s.length > max ? `${s.slice(0, max).trimEnd()}…` : s);
 
@@ -118,8 +130,11 @@ export function answerLoggedAsk(ask: LoggedAsk, resultText: string, isError: boo
     const notes = text(note?.notes)?.trim();
     // Claude Code's own reason first, then an answer that only says there was none, then the text's list of skips.
     const reason = logged ? UNANSWERED_REASONS.find((r) => r === obj(annotations?.[q.question])?.unanswered) : undefined;
-    const stoodIn = answer !== undefined ? UNANSWERED_ANSWERS.find(([start]) => answer.trimStart().startsWith(start))?.[1] : undefined;
-    const unanswered = reason ?? stoodIn ?? (skippedInText?.has(q.question) ? 'skipped' : undefined);
+    const stoodIn = answer !== undefined ? stoodInFor(answer) : undefined;
+    // Claude Code writes no answer for a skipped question, so one that has an answer in the text was not skipped,
+    // whatever a skip sentence inside some free-text answer says.
+    const skipped = skippedInText?.has(q.question) && !fromText?.get(q.question)?.answer ? 'skipped' : undefined;
+    const unanswered = reason ?? stoodIn ?? skipped;
     if (unanswered) {
       // The card says why instead of showing the stand-in answer, and no preview with it (Claude Code drops a skipped
       // question's preview from the text Claude gets). Notes are still shown.
@@ -140,11 +155,13 @@ export function answerLoggedAsk(ask: LoggedAsk, resultText: string, isError: boo
 /**
  * The questions the text Claude got names as skipped (` The user skipped question 1, question 3; a skip is not a
  * yes.`), by their place in the call's input, or in `questions` when the input has no list. A skipped question has no
- * pair in that text, so without a `toolUseResult` this is the only sign of it.
+ * pair in that text, so without a `toolUseResult` this is the only sign of it. Claude Code writes the sentence after
+ * the last pair, so only its last match that starts after the last pair counts; an earlier one is free text.
  */
 function skippedQuestions(resultText: string, questions: readonly LoggedQuestion[], input: unknown): Set<string> | undefined {
-  const m = SKIPPED_IN_TEXT.exec(resultText);
-  if (!m) {
+  const lastPair = Math.max(-1, ...questions.map((q) => resultText.lastIndexOf(`"${q.question}"=`)));
+  const m = [...resultText.matchAll(SKIPPED_IN_TEXT)].pop();
+  if (!m || (m.index ?? -1) < lastPair) {
     return undefined;
   }
   const list = obj(input)?.questions;
