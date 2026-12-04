@@ -4384,46 +4384,76 @@ const SCENARIOS = [
     prompt: 'E2E a maxEffortLevel for the model caps the levels on the effort chip, a picked one included',
     async run(ctx) {
       // SA-241: Claude Code runs any level above maxEffortLevel at it, so the chip says so and offers none above it.
-      await withProjectSettings(
-        ctx,
-        async () => {
-          const frame = await openTranscript(ctx);
-          await chatHere(frame);
-          const effort = async () => {
-            const f = await transcript(ctx);
-            return chatPickerShown(f, 'effort');
-          };
-          const expectEffort = async (value, text, why) =>
-            waitFor(why, async () => {
-              const e = await effort();
-              return e.value === value && e.text === text ? e : false;
-            }, 5_000).catch(async () => assert(false, `${why}: the effort picker shows ${JSON.stringify(await effort())}`));
-          const levels = async () => (await chatPickerEntries(await transcript(ctx), 'effort')).filter((e) => e.value);
-          // On the settings' Opus: its default is above its cap, so it says what it runs at, naming the cap's file.
-          const opus = await expectEffort('', 'Extra high (Claude Code default) (runs at High)', 'the capped default for Opus');
-          assert(
-            /maxEffortLevel caps the effort at High for this model \(from the project's \.claude\/settings\.json, for opus under modelSettings\)/.test(opus.title),
-            `the effort tooltip reads: ${opus.title}`,
-          );
-          const capped = await levels();
-          const over = capped.filter((e) => e.value === 'xhigh' || e.value === 'max');
-          const under = capped.filter((e) => e.value !== 'xhigh' && e.value !== 'max');
-          assert(over.length === 2 && over.every((e) => e.disabled && /\(runs at High\)/.test(e.text)), `levels above the cap: ${JSON.stringify(over)}`);
-          assert(under.length && under.every((e) => !e.disabled), `levels up to the cap: ${JSON.stringify(under)}`);
-          // Haiku, which the cap does not name: no cap, every level can be picked as before.
-          await pickChatOption(await transcript(ctx), 'model', 'haiku');
-          const haiku = await expectEffort('', 'Extra high (Claude Code default)', 'the uncapped default for Haiku');
-          assert(!/maxEffortLevel/.test(haiku.title), `the effort tooltip still names a cap: ${haiku.title}`);
-          assert((await levels()).every((e) => !e.disabled), 'levels cannot be picked with no cap');
-          // A level picked above the cap, then the capped model: the pick stays and says it runs at the cap.
-          await pickChatOption(await transcript(ctx), 'effort', 'max');
-          await expectEffort('max', 'Max', 'Max picked for Haiku');
-          await pickChatOption(await transcript(ctx), 'model', 'opus');
-          const picked = await expectEffort('max', 'Max (runs at High)', 'the picked Max on Opus');
-          assert(/Max is above the cap, so Claude Code runs at High/.test(picked.title), `the effort tooltip reads: ${picked.title}`);
-        },
-        { model: 'opus', effortLevel: 'xhigh', modelSettings: { opus: { maxEffortLevel: 'high' } } },
+      // SA-255: an organization's per-model cap, which Claude Code caches in its state file, caps a model too, on
+      // Anthropic's API: the sandbox's state file caps Sonnet at Medium, and Opus at Extra high, above its file's High.
+      const stateFile = path.join(ctx.s.claudeConfig, '.claude.json');
+      assert(!existsSync(stateFile), `the sandbox already has a state file: ${stateFile}`);
+      writeFileSync(
+        stateFile,
+        JSON.stringify({
+          modelAccessCache: [
+            { apiName: 'claude-opus-5-5', entitled: true, maxEffortLevel: 'xhigh' },
+            { apiName: 'claude-sonnet-5-5', entitled: true, maxEffortLevel: 'medium' },
+          ],
+        }),
       );
+      try {
+        await withProjectSettings(
+          ctx,
+          async () => {
+            const frame = await openTranscript(ctx);
+            await chatHere(frame);
+            const effort = async () => {
+              const f = await transcript(ctx);
+              return chatPickerShown(f, 'effort');
+            };
+            const expectEffort = async (value, text, why) =>
+              waitFor(why, async () => {
+                const e = await effort();
+                return e.value === value && e.text === text ? e : false;
+              }, 5_000).catch(async () => assert(false, `${why}: the effort picker shows ${JSON.stringify(await effort())}`));
+            const levels = async () => (await chatPickerEntries(await transcript(ctx), 'effort')).filter((e) => e.value);
+            // On the settings' Opus: its default is above its cap, so it says what it runs at, naming the cap's file.
+            const opus = await expectEffort('', 'Extra high (Claude Code default) (runs at High)', 'the capped default for Opus');
+            assert(
+              /maxEffortLevel caps the effort at High for this model \(from the project's \.claude\/settings\.json, for opus under modelSettings\)/.test(opus.title),
+              `the effort tooltip reads: ${opus.title}`,
+            );
+            const capped = await levels();
+            const over = capped.filter((e) => e.value === 'xhigh' || e.value === 'max');
+            const under = capped.filter((e) => e.value !== 'xhigh' && e.value !== 'max');
+            assert(over.length === 2 && over.every((e) => e.disabled && /\(runs at High\)/.test(e.text)), `levels above the cap: ${JSON.stringify(over)}`);
+            assert(under.length && under.every((e) => !e.disabled), `levels up to the cap: ${JSON.stringify(under)}`);
+            // Haiku, which the cap does not name: no cap, every level can be picked as before.
+            await pickChatOption(await transcript(ctx), 'model', 'haiku');
+            const haiku = await expectEffort('', 'Extra high (Claude Code default)', 'the uncapped default for Haiku');
+            assert(!/maxEffortLevel/.test(haiku.title), `the effort tooltip still names a cap: ${haiku.title}`);
+            assert((await levels()).every((e) => !e.disabled), 'levels cannot be picked with no cap');
+            // A level picked above the cap, then the capped model: the pick stays and says it runs at the cap.
+            await pickChatOption(await transcript(ctx), 'effort', 'max');
+            await expectEffort('max', 'Max', 'Max picked for Haiku');
+            await pickChatOption(await transcript(ctx), 'model', 'opus');
+            const picked = await expectEffort('max', 'Max (runs at High)', 'the picked Max on Opus');
+            assert(/Max is above the cap, so Claude Code runs at High/.test(picked.title), `the effort tooltip reads: ${picked.title}`);
+            // Sonnet, which only the organization caps: the pick runs at its cap, and the tooltip names the organization.
+            await pickChatOption(await transcript(ctx), 'model', 'sonnet');
+            const org = await expectEffort('max', 'Max (runs at Medium)', 'the picked Max on Sonnet');
+            assert(
+              /Max is above the cap, so Claude Code runs at Medium: Your organization caps the effort at Medium for this model \(from your organization's limits on your Claude account/.test(org.title),
+              `the effort tooltip reads: ${org.title}`,
+            );
+            assert(!/maxEffortLevel/.test(org.title), `the organization's cap is named as a setting: ${org.title}`);
+            const sonnet = await levels();
+            assert(
+              sonnet.length && sonnet.every((e) => !!e.disabled === (e.value === 'high' || e.value === 'xhigh' || e.value === 'max')),
+              `levels against the organization's cap: ${JSON.stringify(sonnet)}`,
+            );
+          },
+          { model: 'opus', effortLevel: 'xhigh', modelSettings: { opus: { maxEffortLevel: 'high' } } },
+        );
+      } finally {
+        rmSync(stateFile, { force: true });
+      }
     },
   },
   {

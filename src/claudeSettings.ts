@@ -3,13 +3,17 @@
 // bar's pickers can show them before a turn's `init` reports. The chat never passes these on: Claude Code applies its
 // own precedence to what it reads. No VS Code imports here, so it can be unit-tested with plain Node.
 
-import { readdirSync, readFileSync } from 'fs';
+import { readdirSync, readFileSync, statSync } from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { e2eEnv } from './e2eEnv';
 
-/** Where a value came from, highest precedence first (claudeDefaults). */
-export type SettingsSource = 'env' | 'managed' | 'local' | 'project' | 'user';
+/**
+ * Where a value came from, highest precedence first (claudeDefaults). `organization`: an effort cap the user's
+ * organization sets on its account for a model (SA-255), which Claude Code caches in its state file; only effortCap
+ * gives it.
+ */
+export type SettingsSource = 'env' | 'managed' | 'local' | 'project' | 'user' | 'organization';
 
 /** The --permission-mode values Claude Code takes, and so the `permissions.defaultMode` values it acts on. */
 export const CLI_PERMISSION_MODES: readonly string[] = ['default', 'acceptEdits', 'plan', 'auto', 'dontAsk', 'bypassPermissions'];
@@ -48,6 +52,12 @@ export interface ClaudeDefaults {
    * Unset when no file sets one.
    */
   capLayers?: CapLayer[];
+  /**
+   * Claude Code's state file, where it caches the organization's per-model effort caps (SA-255), for effortCap to read
+   * when it is asked about a model. Set only when Claude Code talks to Anthropic's API (no CLAUDE_CODE_USE_* provider
+   * switch on, usesAnthropicApi): on another provider it ignores those caps.
+   */
+  orgCapFile?: string;
 }
 
 /** Claude Code's effort levels, lowest first, as 2.1.336 orders them for `maxEffortLevel`. */
@@ -266,15 +276,20 @@ export function managedEffort(
  * so CLAUDE_CODE_EFFORT_LEVEL, a settings or managed level and a model's own default too. In each file, the lowest of
  * its `modelSettings.<model>.maxEffortLevel` values for the model replaces its top-level one, and a per-model `max`
  * exempts the model from that file's cap; across files, the lowest wins. Keys match the model as effortForModel's do
- * (aliasKeyMatches, with `report`). With no model known, only top-level values count. Unset when nothing caps it below
- * `max`. Not here: an organization's per-model cap, which Claude Code fetches from its account and combines by taking
- * the lower; this extension does not read it.
+ * (aliasKeyMatches, with `report`). With no model known, only top-level values count.
+ *
+ * Then, as Claude Code does on Anthropic's API (SA-255), the organization's cap for the model, from the `modelAccessCache`
+ * Claude Code keeps in its state file (`d.orgCapFile`, set only on that API), taking the lower of the two; on a tie the
+ * organization's, as Claude Code picks it. Its entry is matched by its `apiName`, the model as Claude Code names it, so
+ * an alias key's family match does not apply. The state file is read only here, only once a model is known, and again
+ * only after it changes (orgEffortCaps). Unset when nothing caps the model below `max`.
  */
 export function effortCap(
   d: ClaudeDefaults | undefined,
   model: string | undefined,
   env: NodeJS.ProcessEnv = process.env,
   report?: ModelReport,
+  orgCaps: (file: string) => OrgCap[] = orgEffortCaps,
 ): FromSettings | undefined {
   const name = model ? canonicalModel(model, env) : undefined;
   let cap: FromSettings | undefined;
@@ -290,7 +305,103 @@ export function effortCap(
       cap = own ? { value, source: l.source, key: own.key } : { value, source: l.source };
     }
   }
+  const org = name && d?.orgCapFile ? orgCaps(d.orgCapFile).find((c) => canonicalModel(c.model, env) === name) : undefined;
+  if (org?.value && org.value !== 'max' && (!cap || !effortAbove(org.value, cap.value))) {
+    return { value: org.value, source: 'organization', key: org.model };
+  }
   return cap;
+}
+
+/**
+ * One entry of an organization's per-model effort caps (SA-255): the model as Claude Code names it, and its cap. No
+ * `value`: the entry sets no `maxEffortLevel` that is a level, so it caps nothing, yet it is still the model's entry.
+ */
+export interface OrgCap {
+  model: string;
+  value?: string;
+}
+
+/**
+ * The organization's per-model effort caps in Claude Code's state file's `modelAccessCache` (SA-255): each entry Claude
+ * Code 2.1.336 takes (a string `apiName` and a boolean `entitled`, whatever it says), in the order written, since Claude
+ * Code uses the first that matches a model and only then looks at its `maxEffortLevel`. Any other entry is skipped; a
+ * file that is not a JSON object, or has no such list, gives none.
+ */
+export function modelAccessCaps(config: Record<string, unknown> | undefined): OrgCap[] {
+  const cache = config?.modelAccessCache;
+  if (!Array.isArray(cache)) {
+    return [];
+  }
+  const caps: OrgCap[] = [];
+  for (const e of cache) {
+    if (!e || typeof e !== 'object' || Array.isArray(e)) {
+      continue;
+    }
+    const { apiName, entitled, maxEffortLevel } = e as Record<string, unknown>;
+    const value = capOf(maxEffortLevel);
+    if (typeof apiName === 'string' && typeof entitled === 'boolean' && modelOf(apiName)) {
+      caps.push(value ? { model: apiName.trim(), value } : { model: apiName.trim() });
+    }
+  }
+  return caps;
+}
+
+/** The last state file orgEffortCaps read: its path, its size and time as they were then, and its caps. */
+let orgCapCache: { file: string; stamp: string; caps: OrgCap[] } | undefined;
+
+/** A file's size and modification time, which change when it is written; undefined when it is not there. */
+function fileStamp(file: string): string | undefined {
+  try {
+    const s = statSync(file);
+    return s.isFile() ? `${s.size}:${s.mtimeMs}` : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The organization's per-model effort caps in Claude Code's state file (modelAccessCaps), read-only. The file can be
+ * large and the chat bar asks often, so it is read again only once its size or time changes; a file that is missing,
+ * unreadable or malformed gives none. `stamp` and `read`: for tests.
+ */
+export function orgEffortCaps(file: string, stamp: (file: string) => string | undefined = fileStamp, read: (file: string) => string | undefined = readText): OrgCap[] {
+  const now = stamp(file);
+  if (now === undefined) {
+    return [];
+  }
+  if (orgCapCache?.file === file && orgCapCache.stamp === now) {
+    return orgCapCache.caps;
+  }
+  const caps = modelAccessCaps(parseSettings(read(file)));
+  orgCapCache = { file, stamp: now, caps };
+  return caps;
+}
+
+/**
+ * The switches Claude Code 2.1.336 reads to send its requests to a cloud provider instead of Anthropic's API, where it
+ * ignores an organization's effort caps (SA-255).
+ */
+const PROVIDER_SWITCHES: readonly string[] = [
+  'CLAUDE_CODE_USE_BEDROCK',
+  'CLAUDE_CODE_USE_FOUNDRY',
+  'CLAUDE_CODE_USE_ANTHROPIC_AWS',
+  'CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD',
+  'CLAUDE_CODE_USE_MANTLE',
+  'CLAUDE_CODE_USE_VERTEX',
+];
+
+/**
+ * Whether Claude Code talks to Anthropic's API (or a gateway), where it applies an organization's effort caps: no
+ * provider switch is on. A switch is on when its value is 1, true, yes or on (any case). A settings file's `env` sets
+ * it as Claude Code applies that over the environment it starts in, the highest-precedence file that names it first.
+ */
+export function usesAnthropicApi(env: NodeJS.ProcessEnv, settings: readonly (Record<string, unknown> | undefined)[] = []): boolean {
+  const envs = settings.map((s) => (s?.env && typeof s.env === 'object' && !Array.isArray(s.env) ? (s.env as Record<string, unknown>) : undefined));
+  return !PROVIDER_SWITCHES.some((name) => {
+    const set = envs.find((e) => e && Object.hasOwn(e, name) && e[name] !== undefined && e[name] !== null);
+    const v = set ? set[name] : env[name];
+    return (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') && ['1', 'true', 'yes', 'on'].includes(String(v).trim().toLowerCase());
+  });
 }
 
 /**
@@ -361,8 +472,10 @@ export interface SettingsFiles {
   /** `settings.json` under CLAUDE_CONFIG_DIR, or ~/.claude. */
   user: string;
   /**
-   * Claude Code's own state file, `.claude.json` in CLAUDE_CONFIG_DIR or the home folder, for its launch pin only
-   * (LAUNCH_PINNED). Unset: no model is taken as pinned.
+   * Claude Code's own state file, `.claude.json` in CLAUDE_CONFIG_DIR or the home folder, read-only, for two things: its
+   * launch pin (LAUNCH_PINNED), which claudeDefaults reads only when the user's top-level `effortLevel` is the effort;
+   * and an organization's per-model effort caps (SA-255), which only effortCap reads, on Anthropic's API, once a model is
+   * known (orgEffortCaps). Unset: no model is taken as pinned, and no organization cap is read.
    */
   globalConfig?: string;
 }
@@ -451,7 +564,8 @@ const effortOf = (v: unknown): string | undefined => (typeof v === 'string' && E
  * as is a value of the wrong kind (a mode Claude Code does not have, a model name that is not one): the next source
  * decides. Read-only, and for display: the chat passes none of them on. The effort also depends on the model, through
  * `modelSettings` (effortByModel): effortForModel gives the one for a model. Each file's `maxEffortLevel` caps are kept
- * too (capLayers), for effortCap.
+ * too (capLayers), for effortCap, and on Anthropic's API the state file that holds the organization's caps (orgCapFile),
+ * which this does not read.
  */
 export function claudeDefaults(
   files: SettingsFiles,
@@ -504,6 +618,10 @@ export function claudeDefaults(
   const capLayers = read1.map((l) => capLayer(l.source, l.settings, env));
   if (capLayers.some((l) => l.top || l.entries.length)) {
     out.capLayers = capLayers;
+  }
+  // SA-255: the state file's organization caps count on Anthropic's API only. It is not read here: effortCap reads it.
+  if (files.globalConfig && usesAnthropicApi(env, read1.map((l) => l.settings))) {
+    out.orgCapFile = files.globalConfig;
   }
   return out;
 }
@@ -580,4 +698,5 @@ export const SOURCE_NAMES: Record<SettingsSource, string> = {
   local: "the project's .claude/settings.local.json",
   project: "the project's .claude/settings.json",
   user: 'your ~/.claude/settings.json',
+  organization: "your organization's limits on your Claude account, as Claude Code last fetched them",
 };
