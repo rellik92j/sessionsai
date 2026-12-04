@@ -657,7 +657,10 @@ Throw to fail; `assert(ok, message)` is there for that. Things to know:
 - **Webviews are frames.** `frameWith(page, selector)` finds the webview frame whose document has `selector`, and
   `transcript(ctx)` the session's transcript. The transcript page is rebuilt into a new frame when its shape
   changes (a tool call does it), so look the frame up again for each step, as `liveText`, `chatState`, `logged` and
-  `click` do, rather than keeping one across a reply.
+  `click` do, rather than keeping one across a reply. The page can also be rebuilt in the middle of one step, while
+  a card waits beside an open diff editor, say. `click` then finds the frame again and retries, unless the click was
+  already made, and `waitInTranscript(ctx, selector, what)` waits for an element the same way. Prefer them to the
+  frame's own `waitForSelector` and `click`, which fail with "Frame was detached" when their frame goes.
 - **The workbench is `page`.** Tabs, modals (`.monaco-dialog-box`), context menus (`.monaco-menu`) and the activity
   bar are in the main page.
 - **Wait, do not sleep.** `waitFor(what, check, timeout)` polls; `waitEvent(s, id, name, match)` waits for the

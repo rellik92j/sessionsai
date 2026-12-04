@@ -696,7 +696,31 @@ export async function send(frame, text) {
   await frame.press('#composer-input', 'Enter');
 }
 
-export const click = async (ctx, selector) => (await transcript(ctx)).click(selector);
+/**
+ * Clicks `selector` in the session's transcript. The page can be rebuilt (a new frame) while the click waits for its
+ * element, for instance while a card waits beside an open diff editor (SA-222), and Playwright then fails the click
+ * with "Frame was detached". This finds the frame again and clicks there, unless the click was already performed
+ * when the frame went, so a click that may have landed is never made twice.
+ */
+export async function click(ctx, selector, timeout = 30_000) {
+  const end = Date.now() + timeout;
+  for (;;) {
+    const frame = await transcript(ctx);
+    try {
+      return await frame.click(selector, { timeout: Math.max(1_000, end - Date.now()) });
+    } catch (err) {
+      const detached = /Frame (was|has been) detached|Execution context was destroyed/.test(err.message);
+      if (!detached || /performing click action/.test(err.message) || Date.now() > end) throw err;
+    }
+  }
+}
+
+/**
+ * Waits until the session's transcript has `selector`, finding the frame again on each look, since the page can be
+ * rebuilt while it waits (SA-222). Use it instead of `frame.waitForSelector`, which fails when its frame goes.
+ */
+export const waitInTranscript = (ctx, selector, what = selector, timeout = 10_000) =>
+  waitFor(what, async () => !!(await (await transcript(ctx)).$(selector)), timeout);
 
 /** True when the logged conversation (not the chat's pending part) shows `needle`. */
 export const logged = async (ctx, needle) =>

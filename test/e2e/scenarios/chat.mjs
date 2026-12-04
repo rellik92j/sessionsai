@@ -4,7 +4,7 @@
 
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { assert, chatHere, chatPicker, chatPickerEntries, chatPickerText, click, clickMenuItem, events, frameWith, logPath, logText, logged, MARKDOWN_PREVIEW, markdownPreviewOpen, modal, openCommandPalette, openTranscript, pickChatOption, resetWorkbench, send, sidebar, sidebarMenu, tab, textDiffShows, transcript, waitEvent, waitFor, withEditorAssociations } from '../harness.mjs';
+import { assert, chatHere, chatPicker, chatPickerEntries, chatPickerText, click, clickMenuItem, events, frameWith, logPath, logText, logged, MARKDOWN_PREVIEW, markdownPreviewOpen, modal, openCommandPalette, openTranscript, pickChatOption, resetWorkbench, send, sidebar, sidebarMenu, tab, textDiffShows, transcript, waitEvent, waitFor, waitInTranscript, withEditorAssociations } from '../harness.mjs';
 
 const FIRST_LINE = 'Line 2 of the stand-in reply.';
 const LAST_LINE = 'Line 12 of the stand-in reply. Done.';
@@ -2490,8 +2490,10 @@ const SCENARIOS = [
       const asked = await waitEvent(ctx.s, ctx.id, 'edit-asked');
       const name = path.basename(asked.file);
       const card = '#chat-live .chat-permission.active';
-      await (await transcript(ctx)).waitForSelector(`${card} button[data-perm-diff="view"]`, { timeout: 10_000 });
-      assert(await (await transcript(ctx)).$(`${card} button[data-perm-diff="edit"]`), 'the card has no Edit, then allow');
+      // The page can be rebuilt (a new frame) while the card waits beside the diff, so each look and click finds the
+      // frame again (SA-222).
+      await waitInTranscript(ctx, `${card} button[data-perm-diff="view"]`, 'the card to offer View diff');
+      await waitInTranscript(ctx, `${card} button[data-perm-diff="edit"]`, 'the card to offer Edit, then allow', 1_000);
       await click(ctx, `${card} button[data-perm-diff="view"]`);
       const diffTab = ctx.page.locator('.tabs-container .tab', { hasText: `${name} (now) ↔ Claude's proposal` });
       await waitFor('the diff tab to open', async () => (await diffTab.count()) === 1, 10_000);
@@ -2516,11 +2518,13 @@ const SCENARIOS = [
       const asked = await waitEvent(ctx.s, ctx.id, 'edit-asked');
       const name = path.basename(asked.file);
       const card = '#chat-live .chat-permission.active';
-      await (await transcript(ctx)).waitForSelector(`${card} button[data-perm-diff="edit"]`, { timeout: 10_000 });
+      // The page can be rebuilt (a new frame) while the card waits beside the diff, so each look and click finds the
+      // frame again (SA-222).
+      await waitInTranscript(ctx, `${card} button[data-perm-diff="edit"]`, 'the card to offer Edit, then allow');
       await click(ctx, `${card} button[data-perm-diff="edit"]`);
       const diffTab = ctx.page.locator('.tabs-container .tab', { hasText: `${name} (now) ↔ your edit of Claude's proposal` });
       await waitFor('the editable diff tab to open', async () => (await diffTab.count()) === 1, 10_000);
-      await (await transcript(ctx)).waitForSelector(`${card} button[data-perm-diff="allow"]`, { timeout: 10_000 });
+      await waitInTranscript(ctx, `${card} button[data-perm-diff="allow"]`, 'the card to offer Allow with my edits');
       const right = modifiedSide(ctx);
       await waitFor("the editable side to hold Claude's change", async () => editorShows(await right.textContent(), 'hello world'), 10_000);
       await right.click();
@@ -2553,11 +2557,13 @@ const SCENARIOS = [
       const asked = await waitEvent(ctx.s, ctx.id, 'edit-asked');
       const name = path.basename(asked.file);
       const card = '#chat-live .chat-permission.active';
-      await (await transcript(ctx)).waitForSelector(`${card} button[data-perm-diff="edit"]`, { timeout: 10_000 });
+      // The page can be rebuilt (a new frame) while the card waits beside the diff, so each look and click finds the
+      // frame again (SA-222).
+      await waitInTranscript(ctx, `${card} button[data-perm-diff="edit"]`, 'the card to offer Edit, then allow');
       await click(ctx, `${card} button[data-perm-diff="edit"]`);
       const diffTab = ctx.page.locator('.tabs-container .tab', { hasText: `${name} (now) ↔ your edit of Claude's proposal` });
       await waitFor('the editable diff tab to open', async () => (await diffTab.count()) === 1, 10_000);
-      await (await transcript(ctx)).waitForSelector(`${card} button[data-perm-diff="allow"]`, { timeout: 10_000 });
+      await waitInTranscript(ctx, `${card} button[data-perm-diff="allow"]`, 'the card to offer Allow with my edits');
       const right = modifiedSide(ctx);
       await waitFor("the editable side to hold Claude's change", async () => editorShows(await right.textContent(), 'hello world'), 10_000);
       // Back to the file as it is: "hello" on line 2 loses its second l.
@@ -2571,16 +2577,22 @@ const SCENARIOS = [
       await ctx.page.keyboard.press('Delete');
       await waitFor('the diff to show the file as it is', async () => editorShows(await right.textContent(), 'helo world'), 5_000);
       // The live Edit row shows only until the next log read drops it, so the page watches for it going denied from
-      // before the answer is sent rather than polling for it (as hook-blocked does).
+      // before the answer is sent rather than polling for it (as hook-blocked does). That read can come before the
+      // answer: it has no set time, and as it brings in the session's first tool call it rebuilds the page (SA-222).
+      // Then no live row is left to show the answer, which this run cannot check ("gone"), and the logged row below
+      // still must read as declined. A row that shows the answer must show it as declined.
       const liveRow = (await transcript(ctx))
         .evaluate(
           () =>
             new Promise((resolve) => {
               const look = () => {
                 const row = [...document.querySelectorAll('#chat-live .chat-tool')].find((r) => r.querySelector('.tool-name')?.textContent === 'Edit');
-                const title = row?.querySelector('.status')?.getAttribute('title');
-                return row && title !== 'Running' ? `${row.classList.contains('denied') ? 'denied' : 'not denied'}: ${title}` : undefined;
+                if (!row) return 'gone: the log read dropped the live row first';
+                const title = row.querySelector('.status')?.getAttribute('title');
+                return title !== 'Running' ? `${row.classList.contains('denied') ? 'denied' : 'not denied'}: ${title}` : undefined;
               };
+              const now = look();
+              if (now) return resolve(now);
               const seen = new MutationObserver(() => {
                 const got = look();
                 if (got) {
@@ -2595,7 +2607,7 @@ const SCENARIOS = [
               }, 30_000);
             }),
         )
-        .catch((err) => `the page was rebuilt before it showed: ${err.message}`);
+        .catch((err) => (/Frame (was|has been) detached|Execution context was destroyed/.test(err.message) ? 'gone: the log read rebuilt the page first' : `the watch failed: ${err.message}`));
       await click(ctx, `${card} button[data-perm-diff="allow"]`);
       const answer = await waitEvent(ctx.s, ctx.id, 'edit-answered', undefined, 5_000);
       assert(answer.behavior === 'deny', `the stand-in got "${answer.behavior}", not deny`);
@@ -2603,7 +2615,7 @@ const SCENARIOS = [
       await waitFor('the diff tab to close, with no save prompt', async () => (await diffTab.count()) === 0, 10_000);
       assert((await ctx.page.locator('.monaco-dialog-box').count()) === 0, 'a dialog opened as the diff closed');
       const live = await liveRow;
-      assert(live === 'denied: Declined', `the live Edit row: ${live}`);
+      assert(live === 'denied: Declined' || live.startsWith('gone:'), `the live Edit row: ${live}`);
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
       assert(readFileSync(asked.file, 'utf8') === 'alpha\nhelo world\nomega\n', 'the kept edit changed the file');
       await waitFor('the reply after the kept edit in the logged conversation', () => logged(ctx, 'carrying on without it'), 15_000);
@@ -2626,8 +2638,9 @@ const SCENARIOS = [
         const name = path.basename(asked.file);
         assert(name.endsWith('.md'), `the stand-in asked to edit ${name}, not a .md file`);
         const card = '#chat-live .chat-permission.active';
-        // The page can be rebuilt (a new frame) while the card waits, so each look finds the frame again.
-        const cardHas = (button, what) => waitFor(what, async () => !!(await (await transcript(ctx)).$(`${card} button[data-perm-diff="${button}"]`)), 10_000);
+        // The page can be rebuilt (a new frame) while the card waits beside the diff, so each look and click finds the
+        // frame again (SA-222).
+        const cardHas = (button, what) => waitInTranscript(ctx, `${card} button[data-perm-diff="${button}"]`, what);
         await cardHas('view', 'the card to offer View diff');
         await click(ctx, `${card} button[data-perm-diff="view"]`);
         const viewTab = ctx.page.locator('.tabs-container .tab', { hasText: `${name} (now) ↔ Claude's proposal` });
