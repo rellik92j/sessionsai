@@ -1553,25 +1553,41 @@ body.has-composer .fab { bottom: calc(var(--composer-h, 110px) + 12px); }
   .live-elsewhere .live-tasks .live-open .codicon { font-size: 12px; }
 }
 
-/* The chat bar above the message box: permission mode, what the chat is doing, Stop, End chat. */
+/*
+ * The chat's status row above the message box (SA-213): what the chat is doing on one line, then Stop, and Remote
+ * Control and End chat as icons. The permission, model and effort pickers sit in a toolbar along the bottom of the box.
+ */
 .chat-bar {
-  /* The pickers' list opens above it, under the chip's left edge. */
-  position: relative;
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
-  gap: 6px 10px;
+  gap: 6px;
   margin: 0 4px 8px;
   font-size: 12px;
   color: var(--muted);
 }
-.chat-bar[hidden] { display: none; }
-/* A picker chip (SA-212): icon, the short name of what it shows, ▾. As wide as that name, never as its longest entry. */
+.chat-bar[hidden], .chat-bar.empty { display: none; }
+/* With the pickers in it, the box puts the text on its own full-width line and the pickers beside Send below it. */
+.composer-box.has-pickers { flex-wrap: wrap; align-items: center; row-gap: 2px; padding-left: 6px; }
+.composer-box.has-pickers textarea { flex: 1 1 100%; padding-left: 6px; padding-right: 6px; }
+.chat-pickers {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.chat-pickers[hidden] { display: none; }
+/* A picker chip (SA-212): icon, the short name of what it shows, ▾. As wide as that name, never as its longest entry;
+   if the box is still too narrow for all three, the names end in an ellipsis rather than spill out of it. */
 .chat-pick {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
   max-width: 100%;
   padding: 2px 6px;
   border-radius: 4px;
@@ -1589,20 +1605,43 @@ body.has-composer .fab { bottom: calc(var(--composer-h, 110px) + 12px); }
 .chat-pick .chat-pick-caret { font-size: 11px; opacity: 0.8; }
 /* Short names are readable in full; only a very long one (a model name no rule knows) ends in an ellipsis. */
 .chat-pick-label { min-width: 0; max-width: 30ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-/* The open list: a composer-menu, under the chip it belongs to (transcript.js sets `left`). */
+/* The open list: a composer-menu above the box, from the left edge of the chip it belongs to (transcript.js sets `left`). */
 .chat-pick-menu { right: auto; min-width: 180px; max-width: min(360px, 100%); max-height: min(20em, 50vh); overflow-y: auto; }
 .chat-pick-menu button[aria-selected='true'] .codicon-check { color: var(--vscode-focusBorder); }
 .chat-pick-menu .pick-text { flex: 1; min-width: 0; }
 .chat-pick-menu .pick-note, .chat-pick-menu .pick-detail { color: var(--muted); }
 .chat-pick-menu .pick-detail { font-family: var(--vscode-editor-font-family, monospace); font-size: 11.5px; white-space: nowrap; }
-.chat-state { flex: 1; min-width: 0; }
+/* One line: a state too long for it ends in an ellipsis, and its tooltip has the whole of it. */
+.chat-state { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-state.busy { color: var(--vscode-foreground); }
-.chat-bar .btn { padding-top: 2px; padding-bottom: 2px; font-size: 12px; }
+.chat-bar .btn { flex: none; height: 24px; padding: 0 8px; font-size: 12px; }
 .chat-bar .btn[hidden] { display: none; }
+/* Remote Control and End chat: icon-only, named by aria-label and their tooltip. */
+.chat-bar .chat-icon-btn { width: 26px; padding: 0; justify-content: center; }
 .chat-bar #chat-remote.on {
   color: var(--vscode-foreground);
   border-color: color-mix(in srgb, var(--vscode-charts-yellow, #cca700) 60%, transparent);
   background: color-mix(in srgb, var(--vscode-charts-yellow, #cca700) 16%, transparent);
+}
+/*
+ * The box goes by its own width, not the window's, so a split editor gets the narrow layout too. Three chips with
+ * their ▾ and typical names ("Accept edits", "Sonnet 4.6 (1M)", "Extra high") take about 350 px, Send/Queue and ⌃
+ * about 120 px: all of it fits from about 560 px. Below that the chips drop the ▾ and shorten long names to an
+ * ellipsis. Below 420 px three chips with names no longer fit beside Send, so they show their icon only (the value is
+ * in their tooltip and accessible name), and Send and Stop show their icon only. Labels hidden that way keep
+ * font-size 0 rather than display: none, so they still name the button for a screen reader. Nothing wraps from
+ * about 320 px up.
+ */
+.composer { container: composer / inline-size; }
+@container composer (max-width: 560px) {
+  .chat-pick .chat-pick-caret { display: none; }
+  .chat-pick-label { max-width: 8ch; }
+}
+@container composer (max-width: 420px) {
+  .chat-pick { padding-left: 5px; padding-right: 5px; }
+  .chat-pick .chat-pick-label { display: none; }
+  .composer-actions #composer-send, .chat-bar #chat-stop { gap: 0; padding-left: 8px; padding-right: 8px; font-size: 0; }
+  .composer-actions #composer-send .codicon, .chat-bar #chat-stop .codicon { font-size: 16px; }
 }
 
 /* Remote Control is on: said plainly, since anyone with the link can drive the chat. */

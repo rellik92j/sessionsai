@@ -616,6 +616,19 @@ test('bundled extension activates, fills the sidebar, and renders a transcript',
     }
     assert.match(state.panels[0].webview.html, /<div class="composer-menu chat-pick-menu" id="chat-pick-menu" role="listbox" hidden>/);
     assert.doesNotMatch(state.panels[0].webview.html, /<select/);
+    // SA-213: the chips sit in a toolbar inside the message box, before Send, and their list opens from the box. The
+    // status row above the box holds the state, Stop, and Remote Control and End chat as icon-only named buttons.
+    {
+      const html = state.panels[0].webview.html;
+      const boxHtml = html.slice(html.indexOf('<div class="composer-box">'), html.indexOf('id="composer-status"'));
+      assert.match(boxHtml, /id="chat-pickers"[^>]*hidden>[^]*id="chat-mode"[^]*id="chat-model"[^]*id="chat-effort"[^]*<\/div>\s*<div class="composer-actions">/);
+      assert.match(boxHtml, /id="chat-pick-menu"/);
+      const bar = /<div class="chat-bar" id="chat-bar" hidden>([^]*?)\n {2}<\/div>/.exec(html)[1];
+      assert.doesNotMatch(bar, /chat-pick/, 'no picker in the status row');
+      assert.match(bar, /id="chat-state"[^]*id="chat-stop"[^]*id="chat-remote"[^]*id="chat-end"/);
+      assert.match(bar, /id="chat-remote" aria-label="Remote Control" aria-pressed="false" hidden><i class="codicon codicon-remote" aria-hidden="true"><\/i><\/button>/);
+      assert.match(bar, /id="chat-end" aria-label="End chat" title="End chat: closes the Claude Code process behind it" hidden><i class="codicon codicon-close" aria-hidden="true"><\/i><\/button>/);
+    }
     // The model picker (SA-119): the aliases, and the session's own model from its log until one is picked.
     assert.match(state.panels[0].webview.html, /id="chat-model"/);
     assert.deepEqual(box.chat.models.map((m) => m.id), ['opus', 'sonnet', 'haiku', 'fable']);
