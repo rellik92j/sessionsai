@@ -32,13 +32,19 @@ export type UnansweredReason = 'skipped' | 'replied_in_chat' | 'dismissed' | 'no
 export interface LoggedAsk {
   questions: LoggedQuestion[];
   /**
-   * `answered`: answers came back. `unanswered`: the call was allowed with none ("The user did not answer the
-   * questions."). `skipped`: an error result, which is how Skip, Deny, Stop and a closed chat all end it. Undefined
-   * while the log has no result for the call.
+   * `answered`: answers came back, or text the user typed instead (`response`). `unanswered`: the call was allowed
+   * with none ("The user did not answer the questions."). `skipped`: an error result, which is how Skip, Deny, Stop and
+   * a closed chat all end it. `follow_up`: the user asked for another round of questions, with any answers so far.
+   * `idle`: the card gave up after `idleSeconds` with no reply, with whatever was selected before then. Undefined while
+   * the log has no result for the call.
    */
-  outcome?: 'answered' | 'unanswered' | 'skipped';
+  outcome?: 'answered' | 'unanswered' | 'skipped' | 'follow_up' | 'idle';
   /** A skipped call's result: what Claude was told instead of the answers. */
   told?: string;
+  /** Text the user typed for the whole card instead of, or as well as, picking answers. */
+  response?: string;
+  /** How long an `idle` call waited, in whole seconds as Claude Code tells Claude. */
+  idleSeconds?: number;
 }
 
 /** The most of a skipped call's result the transcript shows. */
@@ -109,6 +115,8 @@ export function loggedAsk(input: unknown): LoggedAsk | undefined {
  * options had a preview. A question with notes and no answer still counts as answered, as Claude Code tells Claude.
  * Why a question went unanswered comes from its annotation's `unanswered`, else from an answer that only says so
  * (`[No preference]` and the like), else from the text's list of skipped questions; such a question has no answer.
+ * Text the user typed for the whole card (`response`), a request for more questions (`followUp`) and a card that went
+ * idle (`afkTimeoutMs`) come from the same object, or from a text that opens as Claude Code writes those (endingInText).
  */
 export function answerLoggedAsk(ask: LoggedAsk, resultText: string, isError: boolean, useResult?: unknown, input?: unknown): void {
   if (isError) {
@@ -120,8 +128,11 @@ export function answerLoggedAsk(ask: LoggedAsk, resultText: string, isError: boo
   const result = obj(useResult);
   const logged = obj(result?.answers);
   const annotations = obj(result?.annotations);
-  const fromText = logged ? undefined : answersInText(resultText, ask.questions, input);
-  const skippedInText = logged ? undefined : skippedQuestions(resultText, ask.questions, input);
+  // How the call ended besides its answers (typed text, a request for more questions, idle), and, for a text that
+  // says so, just the part of it that holds the pairs. A text in neither of those shapes is read whole, as before.
+  const ending = logged ? endingInResult(result!) : endingInText(resultText, ask.questions);
+  const fromText = logged ? undefined : answersInText(ending.pairs ?? resultText, ask.questions, input, ending.pairs !== undefined);
+  const skippedInText = logged ? undefined : skippedQuestions(ending.skips ?? resultText, ask.questions, input);
   for (const q of ask.questions) {
     const a = logged ? logged[q.question] : fromText?.get(q.question)?.answer;
     const answer = typeof a === 'string' ? a : Array.isArray(a) ? a.filter((x) => typeof x === 'string').join(', ') : undefined;
@@ -149,7 +160,104 @@ export function answerLoggedAsk(ask: LoggedAsk, resultText: string, isError: boo
       q.notes = cap(notes, MAX_NOTES);
     }
   }
-  ask.outcome = ask.questions.some((q) => q.answer !== undefined || q.notes !== undefined) ? 'answered' : 'unanswered';
+  if (ending.kind === 'idle') {
+    // Claude Code tells Claude only what was selected before the card gave up, never typed text.
+    ask.outcome = 'idle';
+    ask.idleSeconds = ending.idleSeconds;
+    return;
+  }
+  const response = ending.response?.trim();
+  if (response) {
+    ask.response = cap(response, MAX_NOTES);
+  }
+  ask.outcome =
+    ending.kind === 'follow_up'
+      ? 'follow_up'
+      : ask.response !== undefined || ask.questions.some((q) => q.answer !== undefined || q.notes !== undefined)
+        ? 'answered'
+        : 'unanswered';
+}
+
+/**
+ * How a call ended besides its answers, and where in the text Claude got its pairs are. `pairs` is the part of the
+ * text holding just the `"<question>"=…` pairs, and `skips` that part with the skip sentence after it; both are
+ * undefined for a text read whole (an answered call's, or one in a shape this does not know).
+ */
+interface Ending {
+  kind?: 'responded' | 'follow_up' | 'idle';
+  response?: string;
+  idleSeconds?: number;
+  pairs?: string;
+  skips?: string;
+}
+
+/**
+ * The texts Claude Code 2.1.336 gives Claude for the other ways an allowed call ends (its result builder, which picks
+ * the first that applies): the card went idle (`afkTimeoutMs`), the user asked for more questions (`followUp`), or
+ * the user typed text instead of picking (`response`).
+ */
+const IDLE = /^No response after (\d+)s — the user may be away from keyboard\. /;
+const IDLE_SELECTED = '\n\nBefore going idle the user had selected: ';
+const FOLLOW_UP = 'The user asked for more questions';
+const FOLLOW_UP_SO_FAR = `${FOLLOW_UP} before you proceed. So far they answered: `;
+const FOLLOW_UP_SO_FAR_END = ` Call ${ASK_TOOL_NAME} again with follow-up questions that build on these answers (do not repeat these); do not start the task yet.`;
+const FOLLOW_UP_NONE = `${FOLLOW_UP} before answering.`;
+const FOLLOW_UP_NONE_END = ` Call ${ASK_TOOL_NAME} again now with further questions about this decision (do not repeat these); do not proceed with the task yet.`;
+const ALSO_WROTE = ' They also wrote: "';
+const RESPONDED = 'The user responded: ';
+/** The skip sentence, as the last thing before the end of the part it is cut from. */
+const SKIPPED_AT_END = / The user skipped (?:question \d+(?:, )?)+; a skip is not a yes\.$/;
+
+/** How a call ended, from the record's `toolUseResult`, read in the order Claude Code's result builder reads it. */
+function endingInResult(result: Record<string, unknown>): Ending {
+  const ms = result.afkTimeoutMs;
+  if (typeof ms === 'number' && Number.isFinite(ms) && ms > 0) {
+    return { kind: 'idle', idleSeconds: Math.round(ms / 1000) };
+  }
+  const response = text(result.response);
+  return { kind: result.followUp === true ? 'follow_up' : response ? 'responded' : undefined, response };
+}
+
+/**
+ * How a call ended, from the text Claude got, when that text opens as one of the endings above does. Only such a
+ * text is cut down to its pairs: one that opens `Your questions have been answered:`, `The user answered:` or any
+ * other way is left for answersInText to read whole, exactly as before these endings were known.
+ */
+function endingInText(resultText: string, questions: readonly LoggedQuestion[]): Ending {
+  const idle = IDLE.exec(resultText);
+  if (idle) {
+    // `No response after 120s — …\n\nBefore going idle the user had selected: <pairs>.`, the last part only when
+    // something was selected. The first sentence is Claude Code's own, so the marker after it cannot be an answer's.
+    const at = resultText.indexOf(IDLE_SELECTED, idle[0].length);
+    const pairs = at >= 0 ? resultText.slice(at + IDLE_SELECTED.length).replace(/\.$/, '') : '';
+    return { kind: 'idle', idleSeconds: Number(idle[1]), pairs, skips: '' };
+  }
+  if (resultText.startsWith(RESPONDED)) {
+    // The typed text is all Claude got: Claude Code leaves any answers out of this text.
+    return { kind: 'responded', response: resultText.slice(RESPONDED.length), pairs: '', skips: '' };
+  }
+  if (resultText.startsWith(FOLLOW_UP_NONE) && resultText.endsWith(FOLLOW_UP_NONE_END)) {
+    // `… before answering.[ They also wrote: "<text>".] Call … yet.`: no answers, maybe typed text.
+    const mid = resultText.slice(FOLLOW_UP_NONE.length, resultText.length - FOLLOW_UP_NONE_END.length);
+    const response = mid.startsWith(ALSO_WROTE) && mid.endsWith('".') ? mid.slice(ALSO_WROTE.length, -2) : undefined;
+    return { kind: 'follow_up', response, pairs: '', skips: '' };
+  }
+  if (resultText.startsWith(FOLLOW_UP_SO_FAR) && resultText.endsWith(FOLLOW_UP_SO_FAR_END)) {
+    // `… So far they answered: <pairs>.[ The user skipped …; a skip is not a yes.][ They also wrote: "<text>".] Call
+    // … yet.` Claude Code escapes nothing, so the typed text is taken from the first ` They also wrote: "` after the
+    // start of the last pair; an answer and typed text that both hold that marker cannot be told apart.
+    let body = resultText.slice(FOLLOW_UP_SO_FAR.length, resultText.length - FOLLOW_UP_SO_FAR_END.length);
+    const lastPair = Math.max(0, ...questions.map((q) => body.lastIndexOf(`"${q.question}"=`)));
+    const also = body.indexOf(`.${ALSO_WROTE}`, lastPair);
+    let response: string | undefined;
+    if (also >= 0 && body.endsWith('".')) {
+      response = body.slice(also + 1 + ALSO_WROTE.length, -2);
+      body = body.slice(0, also + 1);
+    }
+    return { kind: 'follow_up', response, pairs: body.replace(SKIPPED_AT_END, '').replace(/\.$/, ''), skips: body };
+  }
+  // A follow-up text in a shape this does not know still says what it is; its answers are read as before.
+  return resultText.startsWith(FOLLOW_UP) ? { kind: 'follow_up' } : {};
 }
 
 /**
@@ -221,10 +329,12 @@ function previewLabels(input: unknown): Map<string, string[]> {
  * an answer runs to the last `"` in its pair. Two checks keep free text from being misread as markers: a preview is
  * looked for only after an option label that has one (from the call's `input`), and notes only in a text that opens
  * `The user answered:`, as notes make it do. Free text holding `" notes: ` in such a text is still misread; the
- * record's `toolUseResult`, read first, has none of this ambiguity.
+ * record's `toolUseResult`, read first, has none of this ambiguity. `exact` says `resultText` is just the pairs (cut
+ * out by endingInText): the last pair then runs to its end, and no notes are looked for, as nothing in those texts
+ * says whether there are any.
  */
-function answersInText(resultText: string, questions: readonly LoggedQuestion[], input: unknown): Map<string, TextAnswer> {
-  const notesAllowed = resultText.trimStart().startsWith(ANSWERED_FREELY);
+function answersInText(resultText: string, questions: readonly LoggedQuestion[], input: unknown, exact = false): Map<string, TextAnswer> {
+  const notesAllowed = !exact && resultText.trimStart().startsWith(ANSWERED_FREELY);
   const labels = previewLabels(input);
   const found = questions
     .map((q) => {
@@ -240,7 +350,7 @@ function answersInText(resultText: string, questions: readonly LoggedQuestion[],
     const last = i + 1 >= found.length;
     let pair = resultText.slice(m.start, last ? resultText.length : found[i + 1].at);
     if (last) {
-      const end = Math.max(...ENDINGS.map((e) => pair.lastIndexOf(e)));
+      const end = exact ? -1 : Math.max(...ENDINGS.map((e) => pair.lastIndexOf(e)));
       pair = end >= 0 ? pair.slice(0, end) : pair;
     } else {
       pair = pair.replace(/, $/, '');
@@ -321,6 +431,11 @@ export function renderLoggedAsk(ask: LoggedAsk, callId?: string): string {
       return `<div class="ask-answered"><div>${legend}</div>${reply}${preview}${notes}</div>`;
     })
     .join('');
+  // Text typed for the whole card rather than one question: shown after the questions, as the reply it is.
+  const response =
+    ask.response !== undefined
+      ? `<div class="ask-answered ask-response"><div class="ask-response-label">Typed reply</div><div class="ask-reply">${escapeHtml(ask.response)}</div></div>`
+      : '';
   let state: string;
   let foot: string;
   switch (ask.outcome) {
@@ -328,6 +443,22 @@ export function renderLoggedAsk(ask: LoggedAsk, callId?: string): string {
       state = 'allowed';
       foot = '<div class="perm-outcome allowed"><i class="codicon codicon-check"></i><span>Answered</span></div>';
       break;
+    case 'follow_up':
+      state = 'follow-up';
+      foot =
+        '<div class="perm-outcome follow-up"><i class="codicon codicon-comment-discussion"></i><span>Asked for more questions</span></div>' +
+        '<div class="perm-sub">Claude was asked to ask again before going on.</div>';
+      break;
+    case 'idle': {
+      state = 'denied';
+      const s = ask.idleSeconds ?? 0;
+      const after = s >= 90 ? `${Math.round(s / 60)} min` : `${s}s`;
+      const selected = ask.questions.some((q) => q.answer !== undefined);
+      foot =
+        `<div class="perm-outcome cancelled"><i class="codicon codicon-watch"></i><span>No response after ${after}</span></div>` +
+        `<div class="perm-sub">Claude went on ${selected ? 'with what was selected by then' : 'without an answer'}.</div>`;
+      break;
+    }
     case 'unanswered':
       state = 'denied';
       foot = '<div class="perm-outcome denied"><i class="codicon codicon-circle-slash"></i><span>Not answered</span></div>';
@@ -343,5 +474,5 @@ export function renderLoggedAsk(ask: LoggedAsk, callId?: string): string {
       foot = '<div class="perm-outcome waiting"><i class="codicon codicon-history"></i><span>No answer recorded</span></div>';
   }
   const call = !ask.outcome && callId ? ` data-ask-call="${escapeHtml(callId)}"` : '';
-  return `<div class="chat-permission chat-ask logged-ask ${state}"${call} role="group" aria-label="Questions from Claude"><div class="perm-head">${head}</div>${body}${foot}</div>`;
+  return `<div class="chat-permission chat-ask logged-ask ${state}"${call} role="group" aria-label="Questions from Claude"><div class="perm-head">${head}</div>${body}${response}${foot}</div>`;
 }

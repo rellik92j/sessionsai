@@ -1372,6 +1372,26 @@ answered** (for the other reserved texts) in place of the answer, muted and set 
 preview with it; notes are still shown. Without a `toolUseResult`, the questions named in the text's skip sentence read
 as **Skipped**. A call whose only replies are such stand-ins ends **Not answered**.
 
+**Typed text, another round, and an idle card (SA-252).** 2.1.336's `toolUseResult` can also carry `response` (text
+the user typed for the whole card instead of picking), `followUp: true` (the user asked for another round of questions)
+and `afkTimeoutMs` (the card resolved itself after that many idle milliseconds; absent whenever a person resolved it).
+The text Claude gets checks them in that order, idle first:
+
+| Ending | Text Claude gets |
+|---|---|
+| idle | `No response after 120s — the user may be away from keyboard. Proceed using your best judgment based on the context so far; you can re-ask this question later if it's still relevant.`, then, if anything was selected, `\n\nBefore going idle the user had selected: <pairs>.` (no skip sentence; typed text is dropped) |
+| follow-up, with answers | `The user asked for more questions before you proceed. So far they answered: <pairs>.[<skip sentence>][ They also wrote: "<response>".] Call AskUserQuestion again with follow-up questions that build on these answers (do not repeat these); do not start the task yet.` |
+| follow-up, no answers | `The user asked for more questions before answering.[ They also wrote: "<response>".] Call AskUserQuestion again now with further questions about this decision (do not repeat these); do not proceed with the task yet.` |
+| typed text | `The user responded: <response>` (any `answers` are left out of the text) |
+
+The seconds are `Math.round(afkTimeoutMs / 1000)`. Read from that build's output schema and result builder on
+2026-12-04; no log on this machine had any of the three. The transcript shows typed text after the questions as a
+**Typed reply** (the call counts as answered), a follow-up as **Asked for more questions** with the answers so far,
+and an idle card as **No response after …** with whatever was selected by then. Without a `toolUseResult`, only a text
+that opens one of these ways is cut to its pairs; any other text is read exactly as before. In these texts, notes are
+not split out of an answer (nothing in them says there are any), and in a follow-up the typed text is taken from the
+first ` They also wrote: "` after the last pair, so an answer holding that marker is misread there.
+
 ## 15. A new session: no `--resume`
 
 Finding for SA-130, tested on 2026-11-29 against the same `2.1.332`, the native `claude.exe` on Windows 11, `haiku`,
