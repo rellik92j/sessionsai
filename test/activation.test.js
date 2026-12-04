@@ -5862,6 +5862,104 @@ test('The e2e stand-in variables for claude and the managed settings folder coun
   }
 });
 
+test('The e2e stand-in variables for copilot and Reveal Log count in development mode only (SA-256)', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-e2e-env-copilot-'));
+  const repo = path.join(root, 'repo');
+  const copilotDir = path.join(root, 'copilot');
+  const standIn = path.join(root, 'stand-in-copilot.mjs');
+  const record = path.join(root, 'reveal.jsonl');
+  const ID = 'c0c0c0c0-1111-4222-8333-944455556690';
+  const sessionDir = path.join(copilotDir, 'session-state', ID);
+  const log = path.join(sessionDir, 'events.jsonl');
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const spawned = [];
+  cp.spawn = (exe, args, opts) => {
+    if (!args || !args.some((a) => String(a).startsWith('--resume='))) {
+      return realSpawn(exe, args, opts);
+    }
+    spawned.push({ exe, args });
+    return realSpawn(process.execPath, ['-e', ''], { ...opts, shell: false });
+  };
+  const names = ['SESSIONSAI_E2E_COPILOT', 'SESSIONSAI_E2E_REVEAL'];
+  const savedEnv = Object.fromEntries(names.map((k) => [k, process.env[k]]));
+  process.env.SESSIONSAI_E2E_COPILOT = standIn;
+  process.env.SESSIONSAI_E2E_REVEAL = record;
+  try {
+    fs.writeFileSync(standIn, '');
+    fs.mkdirSync(repo);
+    fs.mkdirSync(sessionDir, { recursive: true });
+    fs.writeFileSync(path.join(sessionDir, 'workspace.yaml'), `id: ${ID}\ncwd: ${repo}\nsummary: "Stand-in variables test"\n`);
+    const t0 = new Date(Date.now() - 120_000).toISOString();
+    fs.writeFileSync(
+      log,
+      [
+        { type: 'session.start', data: { sessionId: ID, version: 1, producer: 'copilot-agent', copilotVersion: '1.0.0', context: { cwd: repo } }, id: 'e-1', timestamp: t0 },
+        { type: 'user.message', data: { content: 'Stand-in variables test' }, id: 'e-2', timestamp: t0 },
+        { type: 'assistant.message', data: { messageId: 'm0', content: 'Ready.', toolRequests: [] }, id: 'e-3', timestamp: t0 },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join('\n') + '\n',
+    );
+    const old = new Date(Date.now() - 60_000);
+    fs.utimesSync(log, old, old);
+    // Production is 1 and Development 2 in the fake's ExtensionMode, as in VS Code's.
+    for (const [extensionMode, development] of [
+      [1, false],
+      [2, true],
+    ]) {
+      spawned.length = 0;
+      fs.rmSync(record, { force: true });
+      const state = {
+        projectsDir: path.join(root, 'claude'),
+        config: { copilotDir, vscodeUserDir: path.join(root, 'none'), copilotCommand: process.execPath },
+        providers: {},
+        commands: {},
+        panels: [],
+        panelPosts: [],
+        errors: [],
+        terminals: [],
+        infos: [],
+        extensionMode,
+      };
+      await activateWithSidebar(state);
+      const mode = development ? 'development' : 'production';
+      const revealed = [];
+      state.commands.revealFileInOS = (u) => revealed.push(u.fsPath);
+
+      // Reveal Log records to the stand-in file in development, and opens the file manager in production.
+      await state.commands['claudeSessions.revealLog']({ sessionKey: `copilot-cli:${ID}` });
+      const recorded = fs.existsSync(record) ? fs.readFileSync(record, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : [];
+      if (development) {
+        assert.deepEqual(revealed, [], `${mode}: the file manager opened`);
+        assert.equal(recorded.length, 1, mode);
+        assert.equal(recorded[0].event, 'reveal-log', mode);
+        assert.equal(path.resolve(recorded[0].file), path.resolve(log), mode);
+      } else {
+        assert.deepEqual(recorded, [], `${mode}: the stand-in file was written`);
+        assert.deepEqual(revealed.map((f) => path.resolve(f)), [path.resolve(log)], mode);
+      }
+
+      // The chat starts the stand-in script in development, and copilotCommand in production.
+      await state.commands['claudeSessions.openTranscript']({ sessionKey: `copilot-cli:${ID}` });
+      const panel = state.panels[0];
+      await panel.onMessage({ command: 'chatSend', text: 'hello', permissionMode: 'read' });
+      await waitFor(() => spawned.length >= 1, `Copilot CLI to start in ${mode} mode`);
+      assert.equal(spawned[0].exe, process.execPath, mode);
+      assert.equal(spawned[0].args[0] === standIn, development, `${mode}: started ${spawned[0].args.join(' ')}`);
+      await waitFor(() => state.panelPosts.filter((m) => m.type === 'chatState').at(-1)?.busy === false, `the turn to end in ${mode} mode`);
+      await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
+    }
+  } finally {
+    cp.spawn = realSpawn;
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    await stopStandInsAndRemove(root);
+  }
+});
+
 test("Chat here: Default on the effort chip restarts a process that was given a level, with no --effort, so it runs at its settings' level (SA-242)", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-effort-default-'));
   const projectsDir = path.join(root, 'claude');

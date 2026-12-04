@@ -3036,7 +3036,10 @@ function resolveEnv() {
   };
 }
 
-/** End-to-end tests only, as STAND_IN_ENV: the path of a Node script that stands in for copilot in the chat. */
+/**
+ * End-to-end tests only, as STAND_IN_ENV: the path of a Node script that stands in for copilot in the chat. Ignored
+ * in production mode (e2eEnv, SA-256).
+ */
 const COPILOT_STAND_IN_ENV = 'SESSIONSAI_E2E_COPILOT';
 
 /**
@@ -3047,7 +3050,7 @@ const COPILOT_STAND_IN_ENV = 'SESSIONSAI_E2E_COPILOT';
  */
 function spawnCopilot(exe: string, args: string[], cwd: string | undefined, shell: boolean): ChatChild {
   cwd = cwd && launchFolder(cwd);
-  const standIn = process.env[COPILOT_STAND_IN_ENV];
+  const standIn = e2eEnv(COPILOT_STAND_IN_ENV);
   const child =
     standIn && exe === standIn
       ? spawn(process.execPath, [standIn, ...args], turnSpawnOptions({ cwd, shell: false, windowsHide: true, stdio: 'pipe', env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } }))
@@ -3074,7 +3077,7 @@ function copilotLaunch(session: SessionInfo): { exe: string; cwd?: string; shell
       error: `The session's folder no longer exists (${cwd || 'unknown'}). Copilot CLI would run in another folder, with access to other files, so Chat here does not start it.`,
     };
   }
-  const standIn = process.env[COPILOT_STAND_IN_ENV];
+  const standIn = e2eEnv(COPILOT_STAND_IN_ENV);
   if (standIn) {
     return { exe: standIn, cwd };
   }
