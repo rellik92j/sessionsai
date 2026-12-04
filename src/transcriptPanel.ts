@@ -63,6 +63,7 @@ import { launchFolder } from './launchFolder';
 import { changeCounts, editChange, renderChange } from './lineDiff';
 import { canOpenEditDiff, changesByFile, editDiffCalls, editDiffTitle, readEditSides, readWholeChange, wholeChangeTitle } from './loggedEdits';
 import { fixImageRanges, readLoggedImages } from './loggedImages';
+import { renderLoggedAsk } from './loggedQuestions';
 import { renderMarkdown } from './markdown';
 import { projectName, projectPath, SessionModel } from './model';
 import { PermissionDiffs } from './permissionDiff';
@@ -3559,12 +3560,16 @@ function renderParts(parts: TranscriptPart[], role: 'assistant' | 'user' | 'peer
     tools = [];
   };
   for (const p of parts) {
-    if (p.kind === 'tool_use') {
+    if (p.kind === 'tool_use' && !p.ask) {
       tools.push(p);
       continue;
     }
     flushTools();
-    if (p.kind === 'text') {
+    if (p.kind === 'tool_use') {
+      // Claude's questions read as the conversation they are, not as a tool call: the card the chat showed, with the
+      // answers, where they were asked. Not a tool row, so hiding tool calls leaves it (SA-227).
+      out.push(renderLoggedAsk(p.ask!, p.id));
+    } else if (p.kind === 'text') {
       out.push(`<div class="md">${renderMarkdown(p.text, role === 'assistant' ? 'assistant' : 'user')}</div>`);
     } else if (p.kind === 'thinking' && showThinking) {
       out.push(`<details class="thinking"><summary><i class="codicon codicon-lightbulb"></i>Thinking</summary><div class="md">${renderMarkdown(p.text)}</div></details>`);
@@ -4262,7 +4267,8 @@ export interface PageParts {
 
 export function pageParts(session: SessionInfo, entries: TranscriptEntry[], o: HtmlOptions): PageParts {
   const sub = o.subagent;
-  const toolCount = entries.reduce((n, e) => n + e.parts.filter((p) => p.kind === 'tool_use').length, 0);
+  // Claude's questions are drawn as cards, not tool rows (renderParts), so Show tool calls does not count them.
+  const toolCount = entries.reduce((n, e) => n + e.parts.filter((p) => p.kind === 'tool_use' && !p.ask).length, 0);
   // The parent's usage covers the whole session; a run shows only its per-prompt cost, beside each prompt.
   const usage = sub ? undefined : session.usage;
   const keepWarm = !sub && !!o.keepWarm;

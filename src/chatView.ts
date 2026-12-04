@@ -468,7 +468,9 @@ function renderQuestions(p: PermissionPiece, questions: readonly AskQuestion[], 
           ? `<div class="perm-outcome cancelled"><i class="codicon codicon-remote"></i><span>${escapeHtml(p.why ?? 'Answered elsewhere.')}</span></div>`
           : `<div class="perm-outcome denied"><i class="codicon codicon-circle-slash"></i><span>Not answered${p.why ? `. ${escapeHtml(p.why)}` : ''}</span></div>`;
   }
-  return `<div class="chat-permission chat-ask ${p.state}${active ? ' active' : ''}" data-request="${rid}" role="group" aria-label="Questions from Claude"><div class="perm-head">${head}</div>${body}${foot}</div>`;
+  // The call's id, so the page hides the transcript's card for the same call while this one stands for it (SA-227).
+  const call = p.toolUseId ? ` data-tool-use="${escapeHtml(p.toolUseId)}"` : '';
+  return `<div class="chat-permission chat-ask ${p.state}${active ? ' active' : ''}" data-request="${rid}"${call} role="group" aria-label="Questions from Claude"><div class="perm-head">${head}</div>${body}${foot}</div>`;
 }
 
 function renderPiece(p: LivePiece, activeRequest?: string, cardDiff?: (requestId: string) => CardDiffState | undefined): string {

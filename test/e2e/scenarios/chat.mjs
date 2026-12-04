@@ -12,6 +12,23 @@ const LAST_LINE = 'Line 12 of the stand-in reply. Done.';
 // The page is rebuilt (a new frame) when the transcript's shape changes, a tool call for one, so everything below
 // looks the frame up again rather than holding on to one.
 const liveText = async (ctx) => (await transcript(ctx)).$eval('#chat-live', (el) => el.textContent || '');
+/**
+ * The page's texts and question cards as a reader meets them, top to bottom, logged and pending, leaving out what is
+ * hidden: `logged text: …`, `live text: …`, and `logged card answered: <first question> = <answers>` or
+ * `live card waiting: <first question>` (SA-227).
+ */
+const readingOrder = async (ctx) =>
+  (await transcript(ctx)).evaluate(() =>
+    [...document.querySelectorAll('.md, .chat-ask')]
+      .filter((el) => !(el.classList.contains('md') && el.closest('.chat-ask, details')) && el.getClientRects().length > 0)
+      .map((el) => {
+        const where = el.closest('#chat-live') ? 'live' : 'logged';
+        if (!el.classList.contains('chat-ask')) return `${where} text: ${(el.textContent || '').trim()}`;
+        const question = el.querySelector('.ask-question')?.textContent || '';
+        const answers = [...el.querySelectorAll('.ask-reply')].map((r) => r.textContent).join(' | ');
+        return `${where} card ${el.classList.contains('pending') ? 'waiting' : 'answered'}: ${question}${answers ? ` = ${answers}` : ''}`;
+      }),
+  );
 // The pickers are chips with a list (SA-212); the harness's chatPicker* helpers read and drive them.
 const pickerMode = async (ctx) => (await chatPicker(await transcript(ctx), 'mode')).value;
 const pickerModel = async (ctx) => (await chatPicker(await transcript(ctx), 'model')).value;
@@ -2501,6 +2518,61 @@ const SCENARIOS = [
       assert(/not to answer/i.test(answer.message ?? ''), `the skip message was "${answer.message}"`);
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
       await waitFor('the reply after Skip in the logged conversation', () => logged(ctx, 'carrying on without them'), 15_000);
+    },
+  },
+  {
+    // Text, a question, text, a second question in one turn (SA-227): each waiting card stands right below the text
+    // that asks it, before and after the log is read again, and an answered card moves up into the logged conversation
+    // with its answers instead of staying at the bottom, where the next text and card would land below it.
+    name: 'ask-two-questions-order',
+    prompt: 'E2E two questions in one turn',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, 'Ask me two questions, one after the other.');
+      const card = '#chat-live .chat-ask.active';
+      const TEXT_1 = /^(logged|live) text: Before I start, the colour\.$/;
+      const TEXT_2 = /^(logged|live) text: Thanks\. Now the place\.$/;
+      const at = (items, re) => items.findIndex((i) => re.test(i));
+      const show = (items) => items.slice(-6).join(' | ');
+
+      await waitEvent(ctx.s, ctx.id, 'question-asked', (e) => e.round === 1);
+      await (await transcript(ctx)).waitForSelector(`${card} button[data-ask="submit"]`, { timeout: 10_000 });
+      // Past the log's re-read (1.5 s after its last write), which takes text 1 and the call into the transcript.
+      await new Promise((r) => setTimeout(r, 3_000));
+      let items = await readingOrder(ctx);
+      assert(at(items, TEXT_1) === items.length - 2, `text 1 is not right above card 1 while it waits: ${show(items)}`);
+      assert(/^live card waiting: Which colour should the label be\?$/.test(items.at(-1)), `card 1 is not last while it waits: ${show(items)}`);
+      await click(ctx, `${card} .ask-q[data-q="0"] input[data-ask-option][value="1"]`);
+      await click(ctx, `${card} button[data-ask="submit"]`);
+
+      // Card 2 waits: read the order as soon as it shows (most likely before the log's re-read) and again after it.
+      await waitEvent(ctx.s, ctx.id, 'question-asked', (e) => e.round === 2, 10_000);
+      await waitFor('card 2 to wait for an answer', async () => /Where should the bowl go\?/.test(await (await transcript(ctx)).$eval(card, (el) => el.textContent || '').catch(() => '')), 10_000);
+      for (const when of ['as card 2 shows', 'after the log is read again']) {
+        if (when !== 'as card 2 shows') await new Promise((r) => setTimeout(r, 3_000));
+        items = await readingOrder(ctx);
+        const t1 = at(items, TEXT_1);
+        const c1 = at(items, /card answered: Which colour should the label be\? = Blue$/);
+        const t2 = at(items, TEXT_2);
+        const c2 = at(items, /^live card waiting: Where should the bowl go\?$/);
+        assert(t1 >= 0 && c1 > t1 && t2 > c1, `${when}: not text 1, question 1 with its answer, then text 2: ${show(items)}`);
+        assert(c2 === t2 + 1 && c2 === items.length - 1, `${when}: card 2 is not right below text 2: ${show(items)}`);
+        assert(items.filter((i) => / card /.test(i)).length === 2, `${when}: a question shows twice: ${show(items)}`);
+      }
+      assert(/^logged card answered: Which colour/.test(items[at(items, /card answered: Which colour/)]), `card 1 did not move into the logged conversation: ${show(items)}`);
+
+      await click(ctx, `${card} .ask-q[data-q="0"] input[data-ask-option][value="1"]`);
+      await click(ctx, `${card} button[data-ask="submit"]`);
+      const answer = await waitEvent(ctx.s, ctx.id, 'question-answered', (e) => e.round === 2, 5_000);
+      assert(JSON.stringify(answer.answers) === JSON.stringify({ 'Where should the bowl go?': 'Hall' }), `the stand-in got ${JSON.stringify(answer.answers)}`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
+      await waitFor("Claude's closing line in the logged conversation", () => logged(ctx, 'Done: Blue, Hall.'), 15_000);
+      // The ended turn reads in the order it happened, all logged, with both answers.
+      await waitFor('the chat to have nothing pending', async () => !(await readingOrder(ctx)).some((i) => i.startsWith('live ')), 10_000);
+      items = await readingOrder(ctx);
+      const order = [TEXT_1, /^logged card answered: Which colour should the label be\? = Blue$/, TEXT_2, /^logged card answered: Where should the bowl go\? = Hall$/, /^logged text: Done: Blue, Hall\.$/].map((re) => at(items, re));
+      assert(order.every((i, k) => i >= 0 && (k === 0 || i > order[k - 1])) && order.at(-1) === items.length - 1, `the ended turn is not in turn order: ${show(items)}`);
     },
   },
   {

@@ -1446,6 +1446,9 @@ body.has-composer .fab { bottom: calc(var(--composer-h, 110px) + 12px); }
 .chat-ask input:disabled,
 .chat-ask input:disabled + .ask-label { cursor: default; opacity: 0.6; }
 .ask-answered { margin-top: 7px; }
+/* The same card in the logged conversation (SA-227); hidden while the chat's own card for the call waits below. */
+.logged-ask[hidden] { display: none; }
+.ask-told { white-space: pre-wrap; word-break: break-word; }
 .ask-reply { margin-top: 2px; padding-left: 10px; border-left: 2px solid var(--hairline); white-space: pre-wrap; word-break: break-word; }
 
 .chat-typing { display: inline-flex; gap: 4px; padding: 8px 0; }
