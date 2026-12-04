@@ -1579,6 +1579,21 @@ level (plain Default) for a model that gets its catalog default, since the catal
 Fable model named by `ANTHROPIC_DEFAULT_FABLE_MODEL` that Claude Code also pins, and the substring matching it falls
 back on for a Claude-like name with an unknown suffix (the chip claims no level for those).
 
+**How a `modelSettings` key is matched (SA-237).** From a read-only search of 2.1.336's bundled code (no settings
+written, no turn run): Claude Code turns each key, and the running model's name, into one canonical name before it
+compares them. A key that is an alias once lower-cased (`opus`, `Sonnet[1m]`) is first resolved to the model the alias
+stands for on that install: its `ANTHROPIC_DEFAULT_<FAMILY>_MODEL` variable, else the model catalog it was served, else
+a built-in default. The name is then lower-cased, a dotted version is dashed, it is matched to a catalog name, and a
+`[1m]` suffix is dropped. So keys match in any case. Within one file, a key written exactly as the canonical name wins
+over one that only resolves to it (`Claude-Opus-5-5` does not count as exact); among those, the first written.
+
+The alias target depends on the catalog and the provider, so the extension's copy (`ALIAS_MODELS`) can fall behind.
+The effort chip uses it only before the chat reports its model. Once it has, an alias key also counts for the reported
+model when the chat was started on (or switched to) that alias, since Claude Code resolved it so, and for a reported
+model of the alias's family no older than the table's entry, unless the alias's variable is set (`aliasKeyMatches`).
+The second rule is a guess: it assumes an alias only moves on to newer models, so an older Opus picked by its full name
+does not get an `opus` entry.
+
 ### What the chat does with this (SA-164)
 
 1. **An effort picker** sits next to the model picker in the chat bar of a Claude Code session (not Copilot CLI), in a

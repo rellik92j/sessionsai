@@ -121,7 +121,7 @@ test('a per-model effort under modelSettings is the default for that model, the 
   assert.equal(d.effort, undefined);
   // Top-level only, in a project file: every model.
   d = claudeDefaults(FILES, {}, files({ [FILES.project]: { effortLevel: 'medium' } }));
-  assert.equal(d.effortByModel, undefined);
+  assert.equal(d.effortLayers, undefined);
   assert.deepEqual(effortForModel(d, 'claude-opus-5-5', {}), { value: 'medium', source: 'project' });
   assert.deepEqual(effortForModel(d, undefined, {}), { value: 'medium', source: 'project' });
   // Both, in the one file (the case from the bug): the per-model value for its model, the top-level one for another.
@@ -242,6 +242,69 @@ test('modelSettings keys match by the full name, an alias, and a [1m] suffix, in
   assert.equal(aliasResolvesTo('opus', 'sonnet'), false);
 });
 
+// SA-237: Claude Code resolves an alias key to what the alias stands for on that install, which the copied table can
+// fall behind. A model the chat reports tells.
+test('an alias key matches a newer reported model of its family than the alias table knows', () => {
+  const d = claudeDefaults(FILES, {}, files({ [FILES.user]: { effortLevel: 'medium', ...perModel({ opus: 'high' }) } }));
+  const opus = { value: 'high', source: 'user', key: 'opus' };
+  for (const model of ['claude-opus-5-6', 'claude-opus-6', 'claude-opus-6-1[1m]', 'Claude-Opus-5-6', 'us.anthropic.claude-opus-5-6-v1:0', 'claude-opus-5-6-20270101']) {
+    // Not reported (a pick not yet sent, the settings' model before the first message): only the table counts.
+    assert.equal(effortForModel(d, model, {}), undefined, model);
+    // Reported by the chat: the key counts for it.
+    assert.deepEqual(effortForModel(d, model, {}, {}), opus, model);
+  }
+  // The table's own model, reported or not.
+  assert.deepEqual(effortForModel(d, ALIAS_MODELS.opus, {}, {}), opus);
+  // An older Opus picked by its full name is not what `opus` stands for: the user's top-level value, an older model's.
+  assert.deepEqual(effortForModel(d, 'claude-opus-4-8', {}, {}), { value: 'medium', source: 'user' });
+  // ...unless the chat was started on `opus` and reports it: Claude Code resolved the alias so (another provider, say).
+  assert.deepEqual(effortForModel(d, 'claude-opus-4-8', {}, { alias: 'opus' }), opus);
+  assert.deepEqual(effortForModel(d, 'claude-opus-4-8', {}, { alias: 'Opus[1m]' }), opus);
+  // Another family, a name with no readable version, an old-style name: not it.
+  for (const model of ['claude-sonnet-5-6', 'claude-opus-next', 'claude-3-opus', 'opus-5-6']) {
+    assert.notDeepEqual(effortForModel(d, model, {}, {}), opus, model);
+  }
+  // ANTHROPIC_DEFAULT_OPUS_MODEL says which model the alias is: no family match beyond it.
+  const env = { ANTHROPIC_DEFAULT_OPUS_MODEL: 'claude-opus-5-5' };
+  const e = claudeDefaults(FILES, env, files({ [FILES.user]: perModel({ opus: 'high' }) }));
+  assert.equal(effortForModel(e, 'claude-opus-5-6', env, {}), undefined);
+  assert.deepEqual(effortForModel(e, 'claude-opus-5-5', env, {}), opus);
+  // Each alias has its own family.
+  const s = claudeDefaults(FILES, {}, files({ [FILES.user]: perModel({ sonnet: 'low', haiku: 'max', fable: 'xhigh' }) }));
+  assert.equal(effortForModel(s, 'claude-sonnet-6', {}, {}).value, 'low');
+  assert.equal(effortForModel(s, 'claude-haiku-6', {}, {}).value, 'max');
+  assert.equal(effortForModel(s, 'claude-fable-5-3', {}, {}).value, 'xhigh');
+  assert.equal(effortForModel(s, 'claude-opus-6', {}, {}), undefined);
+});
+
+test("a reported model's own full-name key wins over a family-matched alias key, as Claude Code's precedence has it", () => {
+  // In one file, the model's own name wins over the alias, whichever is written first.
+  let d = claudeDefaults(FILES, {}, files({ [FILES.user]: perModel({ opus: 'low', 'claude-opus-5-6': 'max' }) }));
+  assert.deepEqual(effortForModel(d, 'claude-opus-5-6', {}, {}), { value: 'max', source: 'user', key: 'claude-opus-5-6' });
+  // Across files, the more specific file decides: a project's alias key over the user's full-name key.
+  d = claudeDefaults(FILES, {}, files({ [FILES.project]: perModel({ opus: 'low' }), [FILES.user]: perModel({ 'claude-opus-5-6': 'max' }) }));
+  assert.deepEqual(effortForModel(d, 'claude-opus-5-6', {}, {}), { value: 'low', source: 'project', key: 'opus' });
+  // A managed alias key fixes the level for a newer reported model too (SA-236).
+  d = claudeDefaults(FILES, {}, files({ [FILES.managed[0]]: perModel({ opus: 'medium' }), [FILES.user]: perModel({ 'claude-opus-5-6': 'max' }) }));
+  assert.deepEqual(managedEffort(d, 'claude-opus-5-6', {}, {}), { value: 'medium', source: 'managed', key: 'opus' });
+  assert.equal(managedEffort(d, 'claude-opus-5-6', {}), undefined, 'not reported: the table does not name it');
+});
+
+// Claude Code 2.1.336 lower-cases a modelSettings key, full name or alias, before matching it, and counts a key as the
+// model's own name only when it is written exactly as that name.
+test('modelSettings keys match in any case; the exact lower-case name wins in its file, else the first written', () => {
+  for (const key of ['OPUS', 'Opus[1M]', 'CLAUDE-OPUS-5-5', 'claude-OPUS-5-5[1m]']) {
+    const d = claudeDefaults(FILES, {}, files({ [FILES.user]: perModel({ [key]: 'high' }) }));
+    assert.deepEqual(effortForModel(d, 'claude-opus-5-5', {}), { value: 'high', source: 'user', key }, key);
+  }
+  let d = claudeDefaults(FILES, {}, files({ [FILES.user]: perModel({ 'Claude-Opus-5-5': 'low', 'claude-opus-5-5': 'max' }) }));
+  assert.equal(effortForModel(d, 'claude-opus-5-5', {}).value, 'max');
+  d = claudeDefaults(FILES, {}, files({ [FILES.user]: perModel({ 'Claude-Opus-5-5': 'low', opus: 'max' }) }));
+  assert.equal(effortForModel(d, 'claude-opus-5-5', {}).value, 'low');
+  d = claudeDefaults(FILES, {}, files({ [FILES.user]: perModel({ opus: 'max', 'Claude-Opus-5-5': 'low' }) }));
+  assert.equal(effortForModel(d, 'claude-opus-5-5', {}).value, 'max');
+});
+
 test('per-model efforts across files: the most specific file that sets one, per-model or top-level, decides', () => {
   // A project's top-level effortLevel wins over the user's per-model one.
   let d = claudeDefaults(FILES, {}, files({ [FILES.project]: { effortLevel: 'low' }, [FILES.user]: perModel({ 'claude-opus-5-5': 'high' }) }));
@@ -259,7 +322,7 @@ test('per-model efforts across files: the most specific file that sets one, per-
 test('modelSettings of the wrong shape is skipped, never thrown on', () => {
   for (const ms of ['high', 3, null, ['opus'], { opus: 'high' }, { opus: { effortLevel: 7 } }, { '--evil': { effortLevel: 'high' } }, { opus: null }]) {
     const d = claudeDefaults(FILES, {}, files({ [FILES.user]: { effortLevel: 'medium', modelSettings: ms } }));
-    assert.equal(d.effortByModel, undefined, JSON.stringify(ms));
+    assert.equal(d.effortLayers, undefined, JSON.stringify(ms));
     assert.deepEqual(effortForModel(d, 'claude-opus-4-6', {}), { value: 'medium', source: 'user' }, JSON.stringify(ms));
   }
   // A key that names an Object.prototype member is just a model name.

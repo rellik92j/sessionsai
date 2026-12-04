@@ -5987,6 +5987,92 @@ setInterval(() => {}, 1000);
   }
 });
 
+test('an alias key under modelSettings counts for a newer model of its family once the chat reports it (SA-237)', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-alias-effort-'));
+  const projectsDir = path.join(root, 'claude');
+  const repo = path.join(root, 'repo');
+  const id = '8a8a8a8a-1111-4222-8333-944455556675';
+  // A stand-in that reports a newer Opus than the extension's alias table knows, then ends the turn.
+  const standIn = path.join(root, 'stand-in.js');
+  fs.writeFileSync(
+    standIn,
+    `const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+let buf = '';
+process.stdin.on('data', (d) => {
+  buf += d;
+  let i;
+  while ((i = buf.indexOf('\\n')) >= 0) {
+    const msg = JSON.parse(buf.slice(0, i));
+    buf = buf.slice(i + 1);
+    if (msg.type !== 'user') continue;
+    out({ type: 'system', subtype: 'init', session_id: 'alias-effort-session', model: 'claude-opus-9-1', permissionMode: 'default' });
+    out({ type: 'result', subtype: 'success', is_error: false, result: 'ok', duration_ms: 5 });
+  }
+});
+process.stdin.on('end', () => setTimeout(() => process.exit(0), 100));
+setInterval(() => {}, 1000);
+`,
+  );
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const spawned = [];
+  cp.spawn = (exe, args, opts) => {
+    if (exe !== process.execPath || !args.includes('--input-format')) {
+      return realSpawn(exe, args, opts);
+    }
+    const child = realSpawn(process.execPath, [standIn], opts);
+    spawned.push(Object.assign(child, { args }));
+    return child;
+  };
+  const savedEnv = { ANTHROPIC_MODEL: process.env.ANTHROPIC_MODEL, CLAUDE_CODE_EFFORT_LEVEL: process.env.CLAUDE_CODE_EFFORT_LEVEL, ANTHROPIC_DEFAULT_OPUS_MODEL: process.env.ANTHROPIC_DEFAULT_OPUS_MODEL };
+  for (const k of Object.keys(savedEnv)) delete process.env[k];
+  try {
+    // The settings' model is that Opus by its full name; its effort is set under the alias only.
+    fs.mkdirSync(path.join(repo, '.claude'), { recursive: true });
+    fs.writeFileSync(path.join(repo, '.claude', 'settings.json'), JSON.stringify({ model: 'claude-opus-9-1', effortLevel: 'low', modelSettings: { opus: { effortLevel: 'high' } } }));
+    const old = new Date(Date.now() - 60_000);
+    const log = path.join(projectsDir, 'C--repo', `${id}.jsonl`);
+    writeSession(path.dirname(log), id, [
+      { type: 'user', message: { content: 'Alias effort test' }, cwd: repo, uuid: 'ae-1', timestamp: old.toISOString() },
+      { type: 'assistant', message: { id: 'm1', content: [{ type: 'text', text: 'Ready.' }] }, uuid: 'ae-2', timestamp: old.toISOString() },
+    ]);
+    fs.utimesSync(log, old, old);
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none'), claudeCommand: process.execPath },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    await activateWithSidebar(state);
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${id}` });
+    const panel = state.panels[0];
+    // Before any message, nothing reports the model: the alias is what the copied table has it stand for, not this one.
+    const html = panel.webview.html.replace(/&quot;/g, '"').replace(/&#39;/g, "'");
+    assert.match(html, /"defaultEffort":"low"/);
+    const n = state.panelPosts.length;
+    await panel.onMessage({ command: 'chatSend', text: 'hello', permissionMode: 'ask' });
+    await waitFor(() => state.panelPosts.slice(n).some((m) => m.type === 'chatState' && m.running && m.last), 'the turn to end');
+    // The chat reports the newer Opus: the `opus` key counts for it.
+    const s = state.panelPosts.filter((m) => m.type === 'chatState').at(-1);
+    assert.equal(s.defaultEffort, 'high');
+    assert.match(s.defaultEffortSource, /for opus under modelSettings/);
+    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
+    assert.deepEqual(state.errors, []);
+  } finally {
+    cp.spawn = realSpawn;
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    await stopStandInsAndRemove(root, spawned);
+  }
+});
+
 test("a setting left unset follows the user's Claude Code settings, even when VS Code still has an earlier version's default", async () => {
   // After an update applied with Restart Extensions, VS Code keeps the replaced version's default for a setting until
   // the window reloads: `get` gives 0.5.100's `ask` for claudeSessions.chatPermissionMode (SA-207). Only the user's

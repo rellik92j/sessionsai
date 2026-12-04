@@ -36,7 +36,7 @@ import {
   userSetValue,
 } from './claudeChat';
 import { attentionMessage, chatAttention, ChatSeen } from './chatNotify';
-import { aliasResolvesTo, claudeDefaults, ClaudeDefaults, effortForModel, managedEffort, settingsFiles } from './claudeSettings';
+import { aliasResolvesTo, canonicalModel, claudeDefaults, ClaudeDefaults, effortForModel, managedEffort, ModelReport, settingsFiles } from './claudeSettings';
 import { chatModes, chatSpeaker, chatStateMessage, liveTodos, NoticeButton, renderLive, renderTodos } from './chatView';
 import { COPILOT_EXECUTABLE, CopilotChat, DEFAULT_COPILOT_MODE, isCopilotMode } from './copilotChat';
 import { killTurnTree, turnSpawnOptions } from './copilotProcess';
@@ -434,26 +434,34 @@ function shownDefaults(tab: TranscriptTab) {
   const d = tab.chatDefaults;
   const follows = status ? !!status.modeFromSettings : !!tab.chatFollows;
   const reported = !!status?.modeFromSettings && status.mode !== settingsShownMode(d);
-  const model = effortModel(tab);
+  const { model, report } = effortModel(tab);
   return {
     mode: follows,
     modeSource: follows && !reported ? d?.mode?.source : undefined,
     modeReported: reported || undefined,
     model: d?.model,
-    effort: effortForModel(d, model),
+    effort: effortForModel(d, model, process.env, report),
     // SA-236: managed settings fix the level, so a pick on the chip does not override it.
-    effortManaged: !!managedEffort(d, model),
+    effortManaged: !!managedEffort(d, model, process.env, report),
   };
 }
 
 /**
  * The model the effort picker's default is for (SA-234): the one the model picker shows, else the one Claude Code's
  * settings give. An alias is the full model the running chat reports it resolved to, when it reports one of its family.
+ * `report` is set when the model is the one the chat reported (SA-237), so an alias key in `modelSettings` can match it
+ * by family, with the alias it was started on or switched to.
  */
-function effortModel(tab: TranscriptTab): string | undefined {
+function effortModel(tab: TranscriptTab): { model?: string; report?: ModelReport } {
   const model = shownModel(tab) ?? tab.chatDefaults?.model?.value;
   const id = (tab.chat ?? tab.ending)?.status.modelId;
-  return model && id && aliasResolvesTo(model, id) ? id : model;
+  if (!model || !id) {
+    return { model };
+  }
+  if (aliasResolvesTo(model, id)) {
+    return { model: id, report: { alias: model } };
+  }
+  return canonicalModel(model) === canonicalModel(id) ? { model, report: {} } : { model };
 }
 
 /** What Claude Code's settings give a chat in the session's folder (Claude Code only), read now. */
