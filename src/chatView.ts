@@ -679,6 +679,11 @@ export const REPORTED_MODE_SOURCE = 'Claude Code reports this mode, not the one 
  * the organization's cap for the model when that is lower (SA-255, source `organization`).
  * `modeSeq` (SA-257): the number of the page's last mode pick the tab has handled. Until a state carries its number,
  * the page's mode picker keeps showing that pick, so an older state cannot put the mode from before it back.
+ * `defaults.effortOwn` (SA-266): no settings file sets an effort for the model, so it runs at the model's own default:
+ * `model`, the model it is for, and `level`, that default as Claude Code reported it (null: Claude Code reports none
+ * for the model; unset: not known). `defaults.effortUserSkipped`: the user's own top-level `effortLevel`, which Claude
+ * Code does not apply to that model (SA-235). `defaults.modelOwn`: no settings file names a model, so a chat with no
+ * --model starts on the one Claude Code picks itself, `model` when it has said which.
  */
 export function chatStateMessage(
   status: ChatStatus | undefined,
@@ -695,9 +700,15 @@ export function chatStateMessage(
     effort?: FromSettings;
     effortManaged?: boolean;
     effortCap?: FromSettings;
+    effortOwn?: { model?: string; level?: string | null };
+    effortUserSkipped?: string;
+    modelOwn?: { model?: string };
   },
   modeSeq = 0,
 ) {
+  // SA-266: with no settings level for the model, the level Claude Code reported as the model's own default.
+  const own = !defaults?.effort ? defaults?.effortOwn : undefined;
+  const ownModel = !defaults?.model ? defaults?.modelOwn : undefined;
   const t = status?.lastTurn;
   const shownModel = model ?? status?.model;
   const last = t
@@ -720,16 +731,30 @@ export function chatStateMessage(
     // Claude Code only: the mode is what its own settings give, not a pick (no --permission-mode), and where it says so.
     modeDefault: !!defaults?.mode,
     modeSource: defaults?.mode ? (defaults.modeReported ? REPORTED_MODE_SOURCE : settingsSourceText(defaults.modeSource)) : undefined,
-    // Claude Code only: the model and effort its settings give, shown on the pickers' Default entries.
-    defaultModel: defaults?.model?.value,
+    // SA-266: no settings file sets permissions.defaultMode, so the mode is Claude Code's built-in one.
+    modeBuiltIn: !!defaults?.mode && !defaults.modeReported && !defaults.modeSource,
+    // Claude Code only: the model and effort its settings give, shown on the pickers' Default entries; with no settings
+    // model, the one Claude Code said it starts on (SA-266).
+    defaultModel: defaults?.model?.value ?? ownModel?.model,
     // Its short name, for the closed picker (SA-212): the full name stays in the open menu and the tooltip.
-    defaultModelLabel: defaults?.model?.value ? shortModelName(defaults.model.value) : undefined,
+    defaultModelLabel: (defaults?.model?.value ?? ownModel?.model) ? shortModelName(defaults?.model?.value ?? ownModel?.model ?? '') : undefined,
     defaultModelSource: defaults?.model ? settingsSourceText(defaults.model.source, 'ANTHROPIC_MODEL') : undefined,
-    defaultEffort: defaults?.effort?.value,
+    // SA-266: no settings file names a model, so the Default entry is the one Claude Code picks by itself.
+    defaultModelOwn: !!ownModel,
+    defaultEffort: defaults?.effort?.value ?? (own?.level || undefined),
     // A per-model effort (SA-234) names the model it is set for there.
     defaultEffortSource: defaults?.effort
       ? settingsSourceText(defaults.effort.source, 'CLAUDE_CODE_EFFORT_LEVEL') + (defaults.effort.key ? `, for ${defaults.effort.key} under modelSettings` : '')
       : undefined,
+    // SA-266: no settings file sets a level for the model, so it runs at the model's own default: whose it is, whether
+    // Claude Code reported none for it, and the user's top-level level it passed over (SA-235).
+    defaultEffortOwn: !!own,
+    defaultEffortModel: own?.model ? shortModelName(own.model) : undefined,
+    defaultEffortNone: own?.level === null,
+    defaultEffortSkipped: own ? defaults?.effortUserSkipped : undefined,
+    // Claude Code reports a level already capped, so one equal to the cap may be the cap's rather than the model's own:
+    // the page names it as the level the model runs at under that cap.
+    defaultEffortCapped: !!own?.level && own.level === defaults?.effortCap?.value,
     // SA-236: managed settings fix the effort for this model, so the picker shows theirs and offers no other level.
     effortManaged: !!defaults?.effort && !!defaults.effortManaged,
     // SA-241: the highest level Claude Code runs this model at, and the file whose maxEffortLevel says so; or (SA-255)

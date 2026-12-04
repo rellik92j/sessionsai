@@ -429,8 +429,13 @@
       }
       for (const e of modePick.entries) e.note = s.modeDefault && e.value === value ? CLAUDE_DEFAULT : '';
       modePick.value = value;
+      // No settings file sets one (SA-266): the mode is Claude Code's built-in one, and no file is named.
       modePick.lines = s.modeDefault
-        ? [`No mode picked, so Claude Code's own settings decide it: ${s.modeSource || ''}. Picking a mode applies to this chat from the next message.`]
+        ? [
+            s.modeBuiltIn || !s.modeSource
+              ? "No mode picked, and none of Claude Code's settings files sets permissions.defaultMode, so Claude Code starts in its built-in default mode. Picking a mode applies to this chat from the next message."
+              : `No mode picked, so Claude Code's own settings decide it: ${s.modeSource}. Picking a mode applies to this chat from the next message.`,
+          ]
         : [];
       renderChip(modePick);
     }
@@ -442,7 +447,8 @@
      * The model picker (Claude Code only): the aliases, and the model the session runs on when it is none of them (a
      * full name, from init or the log), added as it first shows under its short name ("Opus 5.5"). With no model known
      * yet (a new session before its first reply), "Default", which cannot be picked back once another is; when Claude
-     * Code's settings name a model, that entry names it as Claude Code's default.
+     * Code's settings name a model, that entry names it as Claude Code's default. When none does (SA-266), it names the
+     * model Claude Code said it starts on, or says it is the account's default until Claude Code has said which.
      */
     function renderModel(s) {
       if (!modelPick) return;
@@ -452,14 +458,20 @@
         modelPick.entries.unshift({ value, label, detail: modelDetail(value, label), disabled: !value });
       }
       const blank = modelPick.entries.find((e) => e.value === '');
+      const own = !!s.defaultModelOwn;
+      const ownWhy = !own
+        ? ''
+        : `None of Claude Code's settings files names a model, so it starts on your account's default${
+            s.defaultModel ? `, which Claude Code reports as ${s.defaultModel}` : '. Claude Code has not said which model that is yet'
+          }`;
       if (blank) {
         blank.label = s.defaultModel ? s.defaultModelLabel || s.defaultModel : 'Default';
-        blank.note = s.defaultModel ? CLAUDE_DEFAULT : '';
+        blank.note = s.defaultModel ? CLAUDE_DEFAULT : own ? "(your account's default)" : '';
         blank.detail = s.defaultModel ? modelDetail(s.defaultModel, blank.label) : '';
-        blank.title = s.defaultModel ? `The model Claude Code's settings give, ${s.defaultModelSource || ''}` : 'Whatever your Claude Code settings say';
+        blank.title = own ? ownWhy : s.defaultModel ? `The model Claude Code's settings give, ${s.defaultModelSource || ''}` : 'Whatever your Claude Code settings say';
       }
       modelPick.value = value;
-      modelPick.lines = [s.modelId ? `Claude Code in this chat runs on ${s.modelId} now.` : ''];
+      modelPick.lines = [s.modelId ? `Claude Code in this chat runs on ${s.modelId} now.` : '', !value && own ? `${ownWhy}.` : ''];
       renderChip(modelPick);
     }
 
@@ -485,12 +497,42 @@
         : s.effortCapOrg
           ? `Your organization caps the effort at ${effortName(cap)} for this model (${s.effortCapSource || ''})`
           : `maxEffortLevel caps the effort at ${effortName(cap)} for this model (${s.effortCapSource || ''})`;
+      // No settings file sets a level for the model (SA-266): it runs at the model's own default, named when Claude Code
+      // has reported it, and otherwise said whose it is. The user's own top-level effortLevel, when there is one, counts
+      // only for older models (SA-235), which the tooltip says.
+      const own = !!s.defaultEffortOwn;
+      const ownModel = s.defaultEffortModel || 'this model';
+      const whose = s.defaultEffortModel ? `${s.defaultEffortModel}'s own default` : "the model's own default";
+      const ownWhy = !own
+        ? ''
+        : s.defaultEffort && s.defaultEffortCapped
+          ? // Claude Code reports the level after any cap, so one at the cap may not be the model's own default.
+            `No settings file sets an effort for ${ownModel}, so Claude Code runs it at ${effortName(s.defaultEffort)} under ${s.effortCapOrg ? "your organization's cap" : 'the maxEffortLevel cap'}, as Claude Code reports it.`
+          : s.defaultEffort
+            ? `No settings file sets an effort for ${ownModel}, so Claude Code runs it at ${whose}, ${effortName(s.defaultEffort)}, as Claude Code reports it.`
+            : s.defaultEffortNone
+              ? `No settings file sets an effort for ${ownModel}, and Claude Code reports no effort level for it.`
+              : `No settings file sets an effort for ${ownModel}, so Claude Code runs it at ${whose}. Claude Code has not said which level that is yet.`;
+      const skipped =
+        own && s.defaultEffortSkipped
+          ? `The top-level effortLevel (${effortName(s.defaultEffortSkipped)}) in your ~/.claude/settings.json counts only for older models, so Claude Code does not apply it to ${ownModel}.`
+          : '';
       for (const e of effortPick.entries) {
         if (!e.value) {
-          // Default: no --effort, so the level Claude Code's settings give, named when they give one (SA-86).
+          // Default: no --effort, so the level Claude Code's settings give, named when they give one (SA-86), or the
+          // model's own (SA-266).
           e.label = s.defaultEffort ? effortName(s.defaultEffort) : 'Default';
-          e.note = [managed ? MANAGED : s.defaultEffort ? CLAUDE_DEFAULT : '', above(s.defaultEffort) ? runsAt : ''].filter(Boolean).join(' ');
-          e.title = s.defaultEffort ? `The effort level Claude Code's settings give, ${s.defaultEffortSource || ''}` : 'Whatever your Claude Code settings say';
+          e.note = [
+            managed ? MANAGED : s.defaultEffort ? CLAUDE_DEFAULT : own ? (s.defaultEffortNone ? `(none for ${ownModel})` : `(${whose})`) : '',
+            above(s.defaultEffort) ? runsAt : '',
+          ]
+            .filter(Boolean)
+            .join(' ');
+          e.title = own
+            ? [ownWhy, skipped].filter(Boolean).join(' ')
+            : s.defaultEffort
+              ? `The effort level Claude Code's settings give, ${s.defaultEffortSource || ''}`
+              : 'Whatever your Claude Code settings say';
         } else {
           const last = e.value === used;
           e.note = [last ? '(last used)' : '', above(e.value) ? runsAt : ''].filter(Boolean).join(' ');
@@ -506,7 +548,11 @@
         // A level above the cap, picked or from the settings, runs at the cap; any cap is named, with its file.
         above(shown) ? `${effortName(shown)} is above the cap, so Claude Code runs at ${effortName(cap)}: ${capped}.` : cap ? `${capped}.` : '',
         // No level picked: where the one Claude Code's settings give comes from, which may be per model (SA-234).
-        !managed && !effortPick.value && s.defaultEffort ? `No level picked, so Claude Code's settings decide it for this model: ${s.defaultEffortSource || ''}.` : '',
+        !managed && !effortPick.value && own
+          ? [`No level picked. ${ownWhy}`, skipped].filter(Boolean).join(' ')
+          : !managed && !effortPick.value && s.defaultEffort
+            ? `No level picked, so Claude Code's settings decide it for this model: ${s.defaultEffortSource || ''}.`
+            : '',
         shown === 'xhigh' ? "Extra high is Claude Code's xhigh level." : '',
       ];
       renderChip(effortPick);

@@ -36,11 +36,12 @@ import {
   userSetValue,
 } from './claudeChat';
 import { attentionMessage, chatAttention, ChatSeen } from './chatNotify';
-import { aliasResolvesTo, canonicalModel, claudeDefaults, ClaudeDefaults, effortCap, effortForModel, managedEffort, ModelReport, settingsFiles } from './claudeSettings';
+import { aliasResolvesTo, canonicalModel, claudeDefaults, ClaudeDefaults, effortCap, managedEffort, ModelReport, ownDefaults, ownDefaultsWanted, settingsFiles } from './claudeSettings';
 import { chatModes, chatSpeaker, chatStateMessage, liveTodos, NoticeButton, renderLive, renderTodos } from './chatView';
 import { COPILOT_EXECUTABLE, CopilotChat, DEFAULT_COPILOT_MODE, isCopilotMode } from './copilotChat';
 import { killTurnTree, turnSpawnOptions } from './copilotProcess';
 import { CommandsProber } from './commandProbe';
+import { AppliedDefaults, DefaultsProber } from './defaultsProbe';
 import { e2eEnv } from './e2eEnv';
 import { listMentionFiles } from './fileMentions';
 import { escapeHtml, formatDateTime, formatTokens, formatUsd } from './format';
@@ -431,8 +432,13 @@ const shownEffort = (tab: TranscriptTab): { picked?: string; used?: string } | u
  * model picker shows it in place of the log's until a process reports one. Once Claude Code reports another mode than
  * the one the settings files give (a first `init` in another mode, SA-207), the mode is its report, and no file is
  * named for it (SA-209).
+ *
+ * Where no settings file decides (SA-266), `probed` gives what Claude Code reported it applies (DefaultsProber): for the
+ * effort, the model's own default level (`effortOwn`), and the user's top-level `effortLevel` it passes over for that
+ * model (`effortUserSkipped`, SA-235); for the model, the one a chat with no --model starts on (`modelOwn`). Asked with
+ * undefined for no model. Without `probed`, or before it has an answer, they name no level or model.
  */
-function shownDefaults(tab: TranscriptTab) {
+function shownDefaults(tab: TranscriptTab, probed?: (model: string | undefined) => AppliedDefaults | undefined) {
   if (!isClaude(tab.session)) {
     return undefined;
   }
@@ -441,17 +447,35 @@ function shownDefaults(tab: TranscriptTab) {
   const follows = status ? !!status.modeFromSettings : !!tab.chatFollows;
   const reported = !!status?.modeFromSettings && status.mode !== settingsShownMode(d);
   const { model, report } = effortModel(tab);
+  const { effort, effortOwn, effortUserSkipped, modelOwn } = ownDefaults(d, model, process.env, report, probed);
   return {
     mode: follows,
     modeSource: follows && !reported ? d?.mode?.source : undefined,
     modeReported: reported || undefined,
     model: d?.model,
-    effort: effortForModel(d, model, process.env, report),
+    effort,
     // SA-236: managed settings fix the level, so a pick on the chip does not override it.
     effortManaged: !!managedEffort(d, model, process.env, report),
     // SA-241: a maxEffortLevel Claude Code clamps every level above to, a pick on the chip included.
     effortCap: effortCap(d, model, process.env, report),
+    // SA-266: what applies where no settings file decides.
+    effortOwn,
+    effortUserSkipped,
+    modelOwn,
   };
+}
+
+/**
+ * The models a tab's chips need Claude Code's own answer for (SA-266), as DefaultsProber.probe takes them (undefined:
+ * the model a chat with no --model starts on): the effort's model when no settings file sets a level for it, and none
+ * when no settings file names a model. Only a Claude Code session's own tab has the chips.
+ */
+function defaultsWanted(tab: TranscriptTab): Set<string | undefined> {
+  if (tab.run || !isClaude(tab.session)) {
+    return new Set();
+  }
+  const { model, report } = effortModel(tab);
+  return ownDefaultsWanted(tab.chatDefaults, model, process.env, report);
 }
 
 /**
@@ -686,6 +710,13 @@ export class TranscriptPanels {
   private readonly usageChecker = new UsageChecker({ launch: usageCheckLaunch, spawn: spawnChat, log: (line) => logChat(line) });
   /** The `/` menu's probe: one short CLI process per folder at a time, asked `initialize` (SA-187, SA-193). */
   private readonly commandsProber = new CommandsProber({ launch: usageCheckLaunch, spawn: spawnChat, log: (line) => logChat(line) });
+  /**
+   * What Claude Code applies where no settings file decides (SA-266): a model's own default effort, and the model a
+   * chat with no --model starts on. One short CLI process per model at a time, started as a tab's chips need it.
+   */
+  private readonly defaultsProber = new DefaultsProber({ launch: usageCheckLaunch, spawn: spawnChat, log: (line) => logChat(line) });
+  /** What the defaults probes' answers depend on (defaultsStamp), and when it was last worked out. */
+  private defaultsStampCache?: { at: number; value: string };
   /**
    * The folders a probe was started for in this window, answered or not. A folder with a list is probed again only
    * when it is not in here, so once per window at most (SA-193); one with no list yet follows the prober's own retry.
@@ -2454,7 +2485,65 @@ export class TranscriptPanels {
     });
     // A card answered any way (or gone with its chat) takes its diff editors with it (SA-123).
     void this.diffs.settle(tab, new Set(pendingCards(chat).map((c) => c.requestId)));
-    panelPost(tab, chatStateMessage(status, tab.chatMode, waiting.length, !!tab.remoteStarting, shownModel(tab), shownEffort(tab), shownDefaults(tab), tab.chatModeSeq));
+    this.postChatState(tab);
+  }
+
+  /** Sends the page the chat bar's state alone: the pickers, the state line and Remote Control. */
+  private postChatState(tab: TranscriptTab): void {
+    if (tab.disposed || tab.run) {
+      return;
+    }
+    const status = (tab.chat ?? tab.ending)?.status;
+    panelPost(tab, chatStateMessage(status, tab.chatMode, tab.waiting?.length ?? 0, !!tab.remoteStarting, shownModel(tab), shownEffort(tab), this.chatDefaults(tab), tab.chatModeSeq));
+  }
+
+  /**
+   * What the tab's chips show of Claude Code's own settings (shownDefaults), with what Claude Code reported it applies
+   * where no settings file decides (SA-266). A model the chips need an answer for, and have none fresh, is asked about
+   * in the background: the chat never waits for it, and every tab is drawn again once it answers. A probe that fails
+   * leaves the chips saying whose default it is, without the level or model.
+   */
+  private chatDefaults(tab: TranscriptTab): ReturnType<typeof shownDefaults> {
+    const wanted = defaultsWanted(tab);
+    if (wanted.size && !tab.disposed) {
+      const stamp = this.defaultsStamp();
+      for (const model of wanted) {
+        if (this.defaultsProber.busy(model)) {
+          continue;
+        }
+        void this.defaultsProber.probe(model, stamp)?.then((r) => {
+          if (r.ok) {
+            for (const t of this.tabs()) {
+              if (!t.disposed && !t.run && isClaude(t.session)) {
+                this.postChatState(t);
+              }
+            }
+          }
+        });
+      }
+    }
+    return shownDefaults(tab, (model) => this.defaultsProber.answer(model));
+  }
+
+  /**
+   * What a defaults probe's answer depends on besides the model: the executable (a Claude Code update can change a
+   * model's default) and the user's settings file, which the probe reads. Worked out again at most once a minute, since
+   * the chat bar is drawn often; a change asks every model again.
+   */
+  private defaultsStamp(): string {
+    const now = Date.now();
+    if (this.defaultsStampCache && now - this.defaultsStampCache.at < 60_000) {
+      return this.defaultsStampCache.value;
+    }
+    const where = usageCheckLaunch();
+    const stampOf = (file: string): string => {
+      const s = statSync(file, { throwIfNoEntry: false });
+      return s ? `${s.size}:${s.mtimeMs}` : '-';
+    };
+    const exe = 'error' in where ? '' : `${where.exe}@${stampOf(where.exe)}`;
+    const value = `${exe}|${stampOf(settingsFiles(undefined).user)}`;
+    this.defaultsStampCache = { at: now, value };
+    return value;
   }
 
   /**
@@ -2633,6 +2722,7 @@ export class TranscriptPanels {
     clearInterval(this.usageLookTimer);
     this.usageChecker.dispose();
     this.commandsProber.dispose();
+    this.defaultsProber.dispose();
     this.diffs.dispose();
     // Keep-warm stops with the window: a running ping is stopped, and the notes other windows read are written (and
     // waited for here, so they land before the host goes). The writes and the ping's exit share one limit, so a write
@@ -2787,7 +2877,7 @@ export class TranscriptPanels {
                 shownChat || tab.waiting?.length || tab.notice
                   ? renderLive(shownChat?.live.pieces ?? [], !!shownChat?.status.busy, tab.waiting, chatSpeaker(sourceOf(session)), tab.notice, noticeButton(tab.notice), !!shownChat?.status.sendNow, (rid) => this.diffs.state(tab, rid))
                   : '',
-              state: chatStateMessage(shownChat?.status, tab.chatMode, tab.waiting?.length, !!tab.remoteStarting, shownModel(tab), shownEffort(tab), shownDefaults(tab), tab.chatModeSeq),
+              state: chatStateMessage(shownChat?.status, tab.chatMode, tab.waiting?.length, !!tab.remoteStarting, shownModel(tab), shownEffort(tab), this.chatDefaults(tab), tab.chatModeSeq),
               todos: chatTodos(tab),
               commands: menu?.commands,
               commandsProvisional: menu?.provisional,

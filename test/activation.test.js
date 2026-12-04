@@ -22,6 +22,66 @@ test.after(() => {
   fs.rmSync(emptyConfigDir, { recursive: true, force: true });
 });
 
+// SA-266: a Claude Code tab's chips ask Claude Code what it applies where no settings file decides, with one short
+// process (src/defaultsProbe.ts) started in the background as the tab is drawn. The tests below count the processes
+// their own cp.spawn sees, so a defaults probe is set aside here by its args and never reaches them: it is answered by
+// a fake process, with `defaultsProbeApplied` (the model it was asked about, else that `model`), or, while that is
+// unset, it fails as a Claude Code that cannot start does. `defaultsProbes` lists every one started.
+const { EventEmitter: NodeEmitter } = require('events');
+const childProcess = require('child_process');
+const defaultsProbes = [];
+let defaultsProbeApplied;
+const isDefaultsProbe = (args) =>
+  Array.isArray(args) && !args.includes('--resume') && args.includes('--setting-sources') && args[args.indexOf('--setting-sources') + 1] === 'user';
+function fakeDefaultsProbe(args, opts) {
+  const applied = defaultsProbeApplied;
+  const child = new NodeEmitter();
+  Object.assign(child, { pid: 0, exitCode: null, signalCode: null, stdout: new NodeEmitter(), stderr: new NodeEmitter() });
+  const exit = (code, signal = null) => {
+    if (child.exitCode === null && child.signalCode === null) {
+      Object.assign(child, { exitCode: code, signalCode: signal });
+      setImmediate(() => child.emit('exit', code, signal));
+    }
+  };
+  child.kill = () => exit(null, 'SIGTERM');
+  child.stdin = Object.assign(new NodeEmitter(), {
+    write: (line) => {
+      const msg = JSON.parse(line);
+      setImmediate(() => {
+        if (!applied) {
+          child.stderr.emit('data', 'Error: synthetic, no Claude Code in this test\n');
+          return exit(1);
+        }
+        const model = args.includes('--model') ? args[args.indexOf('--model') + 1] : applied.model;
+        const response = { applied: { ...applied, model } };
+        child.stdout.emit('data', JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response } }) + '\n');
+      });
+      return true;
+    },
+    end: () => exit(0),
+  });
+  defaultsProbes.push({ args, cwd: opts?.cwd, child });
+  return child;
+}
+{
+  // Whatever a test assigns to cp.spawn is kept, and a defaults probe is sent past it. Reading cp.spawn gives that
+  // function behind the same check, so a test's `realSpawn` (read before it assigns its own) is the real one.
+  let current = childProcess.spawn;
+  Object.defineProperty(childProcess, 'spawn', {
+    configurable: true,
+    enumerable: true,
+    get: () => {
+      const inner = current;
+      const wrapped = (exe, args, opts) => (isDefaultsProbe(args) ? fakeDefaultsProbe(args, opts) : inner(exe, args, opts));
+      wrapped.inner = inner;
+      return wrapped;
+    },
+    set: (f) => {
+      current = f.inner ?? f;
+    },
+  });
+}
+
 /**
  * The `finally` of a Chat here test: stops the stand-in processes still running, waits for them to exit, then removes
  * the test's temp folder. It never throws. On Windows a stand-in that is still running (or still exiting) holds its
@@ -5924,6 +5984,109 @@ test("Chat here with the setting's default follows Claude Code's settings: no fl
     await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
     assert.deepEqual(state.errors, []);
   } finally {
+    cp.spawn = realSpawn;
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    await stopStandInsAndRemove(root);
+  }
+});
+
+test("SA-266: with no settings level for the model, the effort chip names the model's own default as Claude Code reports it, asked in the background", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-own-default-'));
+  const projectsDir = path.join(root, 'claude');
+  const repo = path.join(root, 'repo');
+  const config = path.join(root, 'config');
+  const id = '8a8a8a8a-1111-4222-8333-944455556672';
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const spawned = [];
+  cp.spawn = (exe, args, opts) => {
+    if (exe !== process.execPath || !args.includes('--input-format')) {
+      return realSpawn(exe, args, opts);
+    }
+    spawned.push(args);
+    return realSpawn(process.execPath, ['-e', ''], opts);
+  };
+  const savedEnv = { ANTHROPIC_MODEL: process.env.ANTHROPIC_MODEL, CLAUDE_CODE_EFFORT_LEVEL: process.env.CLAUDE_CODE_EFFORT_LEVEL, CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR };
+  delete process.env.ANTHROPIC_MODEL;
+  delete process.env.CLAUDE_CODE_EFFORT_LEVEL;
+  const probesBefore = defaultsProbes.length;
+  try {
+    // Only the user's own top-level effortLevel, which Claude Code applies to older models alone (SA-235).
+    fs.mkdirSync(config, { recursive: true });
+    fs.writeFileSync(path.join(config, 'settings.json'), JSON.stringify({ effortLevel: 'low' }));
+    process.env.CLAUDE_CONFIG_DIR = config;
+    fs.mkdirSync(repo, { recursive: true });
+    const old = new Date(Date.now() - 60_000);
+    const log = path.join(projectsDir, 'C--repo', `${id}.jsonl`);
+    writeSession(path.dirname(log), id, [
+      { type: 'user', message: { content: 'Own default test' }, cwd: repo, uuid: 'od-1', timestamp: old.toISOString() },
+      { type: 'assistant', message: { id: 'm1', model: 'claude-sonnet-5-5', content: [{ type: 'text', text: 'Ready.' }] }, uuid: 'od-2', timestamp: old.toISOString() },
+    ]);
+    fs.utimesSync(log, old, old);
+    defaultsProbeApplied = { model: 'claude-opus-5-5', effort: 'medium' };
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none'), claudeCommand: process.execPath },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    await activateWithSidebar(state);
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${id}` });
+    const panel = state.panels[0];
+    const last = () => state.panelPosts.filter((m) => m.type === 'chatState').at(-1);
+    // Drawn before any answer: whose default it is, with no level, and why the user's low does not count.
+    const html = panel.webview.html.replace(/&quot;/g, '"').replace(/&#39;/g, "'");
+    assert.match(html, /"defaultEffortOwn":true/);
+    assert.match(html, /"defaultEffortModel":"Sonnet 5\.5"/);
+    assert.match(html, /"defaultEffortSkipped":"low"/);
+    assert.doesNotMatch(html, /"defaultEffort":"low"/, "the user's top-level level is not this model's");
+    // Then the answers: the model's own level, and the model a chat with no --model starts on.
+    await waitFor(() => last()?.defaultEffort === 'medium', 'the probe to answer');
+    const s = last();
+    assert.equal(s.defaultEffortOwn, true);
+    assert.equal(s.defaultEffortSource, undefined, 'no settings file is named');
+    assert.equal(s.defaultModelOwn, true);
+    await waitFor(() => last()?.defaultModel === 'claude-opus-5-5', 'the model probe to answer');
+    const mine = defaultsProbes.slice(probesBefore);
+    assert.deepEqual(mine.map((p) => (p.args.includes('--model') ? p.args[p.args.indexOf('--model') + 1] : '(none)')).sort(), ['(none)', 'claude-sonnet-5-5']);
+    for (const p of mine) {
+      assert.ok(!p.args.some((a) => a.startsWith('--resume') || a === '--session-id'), p.args.join(' '));
+      assert.ok(p.args.includes('--no-session-persistence'));
+      assert.match(path.basename(p.cwd), /^sessionsai-defaults-/);
+      assert.equal(path.resolve(path.dirname(p.cwd)), path.resolve(os.tmpdir()));
+      await waitFor(() => !fs.existsSync(p.cwd), 'the probe folder to be removed');
+    }
+    assert.equal(spawned.length, 0, 'the probes are no chat');
+
+    // A legacy model: the user's level counts, so no probe and no own default.
+    await panel.onMessage({ command: 'chatModel', model: 'claude-sonnet-4-6' });
+    assert.equal(last().defaultEffort, 'low');
+    assert.equal(last().defaultEffortOwn, false);
+    assert.equal(defaultsProbes.length, probesBefore + 2, 'nothing asked for a model the settings decide');
+
+    // A probe that fails: the chip says whose default it is, and the chat starts and sends as before.
+    defaultsProbeApplied = undefined;
+    await panel.onMessage({ command: 'chatModel', model: 'claude-fable-5-2' });
+    await waitFor(() => defaultsProbes.length === probesBefore + 3, 'a probe for the new model');
+    await waitFor(() => defaultsProbes.at(-1).child.exitCode === 1, 'the probe to fail');
+    assert.equal(last().defaultEffortOwn, true);
+    assert.equal(last().defaultEffort, undefined);
+    assert.equal(last().defaultEffortModel, 'Fable 5.2');
+    await panel.onMessage({ command: 'chatSend', text: 'hello', permissionMode: 'default' });
+    await waitFor(() => spawned.length === 1, 'Claude Code to start');
+    assert.ok(!spawned[0].includes('--effort'), 'no level is passed for Default');
+    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
+    assert.deepEqual(state.errors, []);
+  } finally {
+    defaultsProbeApplied = undefined;
     cp.spawn = realSpawn;
     for (const [k, v] of Object.entries(savedEnv)) {
       if (v === undefined) delete process.env[k];

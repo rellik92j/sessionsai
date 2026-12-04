@@ -38,7 +38,8 @@
 // <CLAUDE_CONFIG_DIR>/e2e-extra-usage says `on` or `off`, a plan's reply also has the extra usage blocks (SA-161).
 // Started with no --resume and --no-session-persistence ("Check now"), it only answers initialize (with the login's
 // account) and get_usage; see below. Started so without --setting-sources (the `/` menu's probe, SA-187), it only
-// answers initialize with the commands below.
+// answers initialize with the commands below. Started so with `--setting-sources user` (the chat bar's defaults probe,
+// SA-266), it only answers get_settings, with the model and the model's own default effort.
 // A remote_control control request turns Remote Control on or off (docs/dev/claude-stream-json.md section 10), with a
 // synthetic link on example.invalid; it never connects anywhere.
 // `--model` and the set_model control request pick the model init and the assistant records report: an alias resolves
@@ -266,6 +267,54 @@ if (!args.includes('--resume') && args.includes('--no-session-persistence') && a
   });
   process.stdin.on('end', () => {
     record('commands-probe-exit', { code: 0 });
+    process.exit(0);
+  });
+  await new Promise(() => {});
+}
+
+// The chat bar's defaults probe (SA-266) starts it as Check now does, but with `--setting-sources user` and every hook
+// off: it only answers get_settings, with an `applied` block in Claude Code's shape, the model `--model` resolves to
+// (else MODEL) and MODEL_DEFAULT_EFFORT, the model's own default, whatever the user's top-level effortLevel says, as
+// Claude Code does for a current model (SA-235). It writes nothing. Its events are `defaults-probe-start` (args, cwd),
+// `defaults-probe-asked` and `defaults-probe-exit`, with no session id. While <CLAUDE_CONFIG_DIR>/e2e-defaults-probe-fail
+// exists, it writes a line to stderr and exits with code 1 before answering, as a Claude Code that cannot start does.
+if (!args.includes('--resume') && args.includes('--no-session-persistence') && args.includes('-p') && args[args.indexOf('--setting-sources') + 1] === 'user') {
+  const record = (event, extra = {}) => {
+    if (eventsFile) appendFileSync(eventsFile, JSON.stringify({ t: Date.now(), pid: process.pid, event, ...extra }) + '\n');
+  };
+  record('defaults-probe-start', { args, cwd: process.cwd() });
+  if (existsSync(path.join(process.env.CLAUDE_CONFIG_DIR ?? '', 'e2e-defaults-probe-fail'))) {
+    process.stderr.write('Error: the stand-in cannot start (e2e-defaults-probe-fail)\n');
+    record('defaults-probe-exit', { code: 1 });
+    process.exit(1);
+  }
+  const probeModel = (args.includes('--model') ? resolveModel(args[args.indexOf('--model') + 1]) : undefined) || MODEL;
+  let pending = '';
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', (chunk) => {
+    pending += chunk;
+    let nl;
+    while ((nl = pending.indexOf('\n')) >= 0) {
+      const line = pending.slice(0, nl).trim();
+      pending = pending.slice(nl + 1);
+      let msg;
+      try {
+        msg = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (msg.type === 'control_request' && msg.request?.subtype === 'get_settings') {
+        record('defaults-probe-asked', { model: probeModel });
+        const applied = { model: probeModel, effort: MODEL_DEFAULT_EFFORT, advisor: null, apiProvider: 'firstParty' };
+        process.stdout.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { effective: {}, sources: [], applied } } }) + '\n');
+      } else {
+        // Anything else would be a turn, which the probe never sends.
+        record('defaults-probe-unexpected', { type: msg.type });
+      }
+    }
+  });
+  process.stdin.on('end', () => {
+    record('defaults-probe-exit', { code: 0 });
     process.exit(0);
   });
   await new Promise(() => {});

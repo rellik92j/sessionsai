@@ -4266,10 +4266,14 @@ const SCENARIOS = [
       await row.waitFor({ state: 'visible', timeout: 10_000 });
       await row.click();
       const frame = await newSessionTab(ctx);
-      // No model known yet: Default, which cannot be picked back.
+      // No model picked yet: Default, which cannot be picked back, named by the model Claude Code says it starts on
+      // (SA-266, the stand-in's own).
       assert((await chatPicker(frame, 'model')).value === '', 'a new session shows a model before any is known');
-      const blank = (await chatPickerEntries(frame, 'model')).find((o) => o.value === '');
-      assert(blank && blank.disabled && blank.text === 'Default', `no disabled Default entry: ${JSON.stringify(blank)}`);
+      const blank = await waitFor('the Default entry to name the model', async () => {
+        const b = (await chatPickerEntries(frame, 'model')).find((o) => o.value === '');
+        return b?.text === 'Claude Stand In (Claude Code default)' ? b : false;
+      }, 15_000).catch(async () => assert(false, `the Default entry: ${JSON.stringify((await chatPickerEntries(frame, 'model')).find((o) => o.value === ''))}`));
+      assert(blank && blank.disabled, `no disabled Default entry: ${JSON.stringify(blank)}`);
       await pickChatOption(frame, 'model', 'haiku');
       const text = 'Start a new session on Haiku.';
       await send(frame, text);
@@ -4396,15 +4400,119 @@ const SCENARIOS = [
             // On the settings' older model: the user's level, saying where it is set.
             const older = await expectEffort('Low', 'Low (Claude Code default)', "the user's effort for claude-opus-4-6");
             assert(/~\/\.claude\/settings\.json/.test(older.title), `the effort tooltip reads: ${older.title}`);
-            // Opus, a newer model: its own default, which the chip does not claim to know.
+            // Opus, a newer model: its own default, as Claude Code reports it (SA-266), never the user's Low.
             await pickChatOption(await transcript(ctx), 'model', 'opus');
-            await expectEffort('Default', 'Default', 'no level claimed for Opus');
+            const newer = await expectEffort('Medium', 'Medium (Claude Code default)', "Opus's own level");
+            assert(/counts only for older models/.test(newer.title), `the effort tooltip reads: ${newer.title}`);
           },
           { model: 'claude-opus-4-6' },
         );
       } finally {
         rmSync(userFile, { force: true });
       }
+    },
+  },
+  {
+    name: 'claude-effort-default-names-model-level',
+    prompt: "E2E the effort chip names a newer model's own default level, not the user's top-level one",
+    async run(ctx) {
+      // SA-266: no settings file sets a level for the session's model, and the user's own top-level Low counts only for
+      // older models (SA-235), so Claude Code runs it at the model's own default, which a short process reports.
+      const userFile = path.join(ctx.s.claudeConfig, 'settings.json');
+      writeFileSync(userFile, JSON.stringify({ effortLevel: 'low' }));
+      const since = eventMark(ctx);
+      const sessionFiles = claudeLogs(ctx);
+      try {
+        const frame = await openTranscript(ctx);
+        await chatHere(frame);
+        const shown = await waitFor("the chip to name the model's own level", async () => {
+          const e = await chatPickerShown(await transcript(ctx), 'effort');
+          return e.value === '' && e.label === 'Medium' && e.text === 'Medium (Claude Code default)' ? e : false;
+        }, 15_000).catch(async () => assert(false, `the effort picker shows ${JSON.stringify(await chatPickerShown(await transcript(ctx), 'effort'))}`));
+        assert(/runs it at Claude Stand In's own default, Medium, as Claude Code reports it/.test(shown.title), `the effort tooltip reads: ${shown.title}`);
+        assert(/top-level effortLevel \(Low\) in your ~\/\.claude\/settings\.json counts only for older models/.test(shown.title), `the effort tooltip reads: ${shown.title}`);
+        const first = (await chatPickerEntries(await transcript(ctx), 'effort'))[0];
+        assert(first.value === '' && first.text === 'Medium (Claude Code default)' && first.selected, `the list's first entry: ${JSON.stringify(first)}`);
+        // A probe, if this window had no answer yet: no session, no turn, and nothing left behind.
+        const probes = events(ctx.s).filter((e) => e.i >= since && e.event.startsWith('defaults-probe-'));
+        for (const p of probes.filter((e) => e.event === 'defaults-probe-start')) {
+          assert(!p.args.includes('--resume') && p.args.includes('--no-session-persistence'), `a probe started with ${p.args.join(' ')}`);
+          assert(/^sessionsai-defaults-/.test(path.basename(p.cwd)), `a probe ran in ${p.cwd}`);
+          await waitFor("the probe's folder to be removed", () => !existsSync(p.cwd), 10_000);
+        }
+        assert(!probes.some((e) => e.event === 'defaults-probe-unexpected'), 'a probe was sent something other than get_settings');
+        assert(!events(ctx.s).some((e) => e.i >= since && e.event === 'start'), 'a chat process started');
+        assert(JSON.stringify(claudeLogs(ctx)) === JSON.stringify(sessionFiles), 'a probe wrote a session log');
+      } finally {
+        rmSync(userFile, { force: true });
+      }
+    },
+  },
+  {
+    name: 'claude-effort-default-unknown',
+    prompt: "E2E the effort chip says whose default it is when Claude Code cannot say the level",
+    async run(ctx) {
+      // SA-266: the probe fails (as a Claude Code that cannot start does), for a model no other scenario asks about, so
+      // no earlier answer stands in: the chip names no level, and says whose default it is and why the user's does not count.
+      const userFile = path.join(ctx.s.claudeConfig, 'settings.json');
+      const failFile = path.join(ctx.s.claudeConfig, 'e2e-defaults-probe-fail');
+      writeFileSync(userFile, JSON.stringify({ effortLevel: 'low' }));
+      writeFileSync(failFile, '');
+      const since = eventMark(ctx);
+      try {
+        await withProjectSettings(
+          ctx,
+          async () => {
+            const frame = await openTranscript(ctx);
+            await chatHere(frame);
+            const asked = (e) => e.i >= since && e.event === 'defaults-probe-start' && argAfter(e.args, '--model') === 'claude-nodefault-stand-in';
+            const probe = await waitFor('a probe for the model', () => events(ctx.s).find(asked), 15_000);
+            await waitFor('the probe to fail', () => events(ctx.s).some((e) => e.i > probe.i && e.pid === probe.pid && e.event === 'defaults-probe-exit' && e.code === 1), 10_000);
+            const shown = await waitFor('the chip to say whose default it is', async () => {
+              const e = await chatPickerShown(await transcript(ctx), 'effort');
+              return e.value === '' && e.label === 'Default' && e.text === "Default (Claude Nodefault Stand In's own default)" ? e : false;
+            }, 10_000).catch(async () => assert(false, `the effort picker shows ${JSON.stringify(await chatPickerShown(await transcript(ctx), 'effort'))}`));
+            assert(/Claude Code has not said which level that is yet/.test(shown.title), `the effort tooltip reads: ${shown.title}`);
+            assert(/top-level effortLevel \(Low\) .* counts only for older models/.test(shown.title), `the effort tooltip reads: ${shown.title}`);
+            assert(!/Whatever your Claude Code settings say/.test(shown.title), `the effort tooltip reads: ${shown.title}`);
+            const first = (await chatPickerEntries(await transcript(ctx), 'effort'))[0];
+            assert(first.value === '' && first.text === "Default (Claude Nodefault Stand In's own default)", `the list's first entry: ${JSON.stringify(first)}`);
+          },
+          { model: 'claude-nodefault-stand-in' },
+        );
+      } finally {
+        rmSync(failFile, { force: true });
+        rmSync(userFile, { force: true });
+      }
+    },
+  },
+  {
+    name: 'new-session-model-default-names-account-model',
+    prompt: 'E2E a new session tab names the model Claude Code starts on',
+    async run(ctx) {
+      // SA-266: no settings file names a model, so the model chip's Default is the one Claude Code says it starts on.
+      const since = eventMark(ctx);
+      await openCommandPalette(ctx.page);
+      await ctx.page.keyboard.type(NEW_CHAT_TITLE);
+      const row = ctx.page.locator('.quick-input-list .monaco-list-row', { hasText: NEW_CHAT_TITLE }).first();
+      await row.waitFor({ state: 'visible', timeout: 10_000 });
+      await row.click();
+      const frame = await newSessionTab(ctx);
+      const shown = await waitFor('the model chip to name the model', async () => {
+        const p = await chatPickerShown(frame, 'model');
+        return p.value === '' && p.label === 'Claude Stand In' && /^Claude Stand In \(Claude Code default\)/.test(p.text) ? p : false;
+      }, 15_000).catch(async () => assert(false, `the model picker shows ${JSON.stringify(await chatPickerShown(frame, 'model'))}`));
+      assert(/None of Claude Code's settings files names a model, so it starts on your account's default, which Claude Code reports as claude-stand-in/.test(shown.title), `the model tooltip reads: ${shown.title}`);
+      const blank = (await chatPickerEntries(frame, 'model')).find((o) => o.value === '');
+      assert(blank && blank.selected && blank.disabled && blank.text === 'Claude Stand In (Claude Code default)' && blank.detail === 'claude-stand-in', `the Default entry: ${JSON.stringify(blank)}`);
+      // The chat starts with no --model, so on that model.
+      const text = 'Start a new session on the model Claude Code picks.';
+      await send(frame, text);
+      const start = await waitFor('a claude process with no --resume', () => events(ctx.s).find((e) => e.i >= since && e.event === 'start'), 15_000);
+      assert(!start.args.includes('--resume') && !start.args.includes('--model'), `started with ${start.args.join(' ')}`);
+      const made = { ...ctx, id: start.session, title: text };
+      await waitFor('the tab to become the new session', () => frameWith(ctx.page, `body[data-session="claude:${made.id}"] #composer`, 'the new session tab', 1_000).then(Boolean, () => false), 20_000, 300);
+      await waitFor('the chat to be ready', async () => /^Ready/.test(await chatState(made)), 20_000);
     },
   },
   {
@@ -4601,9 +4709,14 @@ const SCENARIOS = [
     async run(ctx) {
       const frame = await openTranscript(ctx);
       await chatHere(frame);
-      // Default first, then the levels New Claude Code Session… offers; nothing picked yet.
-      const options = await effortOptions(frame);
-      assert(JSON.stringify(options) === JSON.stringify(['=Default', 'low=Low', 'medium=Medium', 'high=High', 'xhigh=Extra high', 'max=Max']), `the picker offers ${JSON.stringify(options)}`);
+      // Default first, named by the level Claude Code reports for the model (SA-266), then the levels New Claude Code
+      // Session… offers; nothing picked yet.
+      const want = JSON.stringify(['=Medium (Claude Code default)', 'low=Low', 'medium=Medium', 'high=High', 'xhigh=Extra high', 'max=Max']);
+      const options = await waitFor('the Default entry to name the reported level', async () => {
+        const o = await effortOptions(await transcript(ctx));
+        return JSON.stringify(o) === want ? o : false;
+      }, 15_000).catch(async () => assert(false, `the picker offers ${JSON.stringify(await effortOptions(await transcript(ctx)))}`));
+      assert(JSON.stringify(options) === want, `the picker offers ${JSON.stringify(options)}`);
       assert((await pickerEffort(ctx)) === '', `the picker shows ${await pickerEffort(ctx)}, not Default`);
       await send(frame, 'Say hello at the default effort.');
       const start = await waitEvent(ctx.s, ctx.id, 'start', undefined, 10_000);

@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { claudeDefaults, settingsFiles, managedSettingsDir, parseSettings, effortForModel, managedEffort, effortCap, effortAbove, canonicalModel, aliasResolvesTo, ALIAS_MODELS } = require('../out/claudeSettings');
+const { claudeDefaults, settingsFiles, managedSettingsDir, parseSettings, effortForModel, managedEffort, effortCap, effortAbove, canonicalModel, aliasResolvesTo, ALIAS_MODELS, ownDefaults, ownDefaultsWanted } = require('../out/claudeSettings');
 const { settingsSourceText, chatStateMessage } = require('../out/chatView');
 const { honourE2eEnv } = require('../out/e2eEnv');
 
@@ -633,4 +633,133 @@ test("the settings files are where Claude Code reads them", () => {
   const none = settingsFiles(undefined, {}, '/home/me', 'linux', () => []);
   assert.equal(none.project, undefined);
   assert.equal(none.local, undefined);
+});
+
+// SA-266: where no settings file decides, the chips name what Claude Code reports it applies (src/defaultsProbe.ts).
+test("ownDefaults: a current model with only the user's top-level level runs at its own default, which the probe names", () => {
+  const d = claudeDefaults(FILES, {}, files({ [FILES.user]: { effortLevel: 'low' } }));
+  const answers = { 'claude-sonnet-5-5': { model: 'claude-sonnet-5-5', effort: 'medium' }, '': { model: 'claude-opus-5-5', effort: 'high' } };
+  const probed = (m) => answers[m ?? ''];
+  const o = ownDefaults(d, 'claude-sonnet-5-5', {}, undefined, probed);
+  assert.equal(o.effort, undefined, 'not the user level (SA-235)');
+  assert.deepEqual(o.effortOwn, { model: 'claude-sonnet-5-5', level: 'medium' });
+  assert.equal(o.effortUserSkipped, 'low');
+  assert.deepEqual(o.modelOwn, { model: 'claude-opus-5-5' }, 'no settings model: the one Claude Code starts on');
+  assert.deepEqual([...ownDefaultsWanted(d, 'claude-sonnet-5-5', {})], ['claude-sonnet-5-5', undefined]);
+  // A `modelSettings` entry with no effortLevel (only autoCompactWindow) changes nothing, as in Claude Code 2.1.337.
+  const entry = claudeDefaults(FILES, {}, files({ [FILES.user]: { effortLevel: 'low', modelSettings: { 'claude-sonnet-5-5': { autoCompactWindow: 100000 } } } }));
+  assert.deepEqual(ownDefaults(entry, 'claude-sonnet-5-5', {}, undefined, probed).effortOwn, { model: 'claude-sonnet-5-5', level: 'medium' });
+  // The page: the level, marked as the model's own, with the user's level it passed over.
+  const s = chatStateMessage(undefined, 'ask', 0, false, 'claude-sonnet-5-5', undefined, { mode: true, ...o, model: d.model });
+  assert.equal(s.defaultEffort, 'medium');
+  assert.equal(s.defaultEffortOwn, true);
+  assert.equal(s.defaultEffortModel, 'Sonnet 5.5');
+  assert.equal(s.defaultEffortSkipped, 'low');
+  assert.equal(s.defaultEffortSource, undefined);
+  assert.equal(s.defaultModel, 'claude-opus-5-5');
+  assert.equal(s.defaultModelLabel, 'Opus 5.5');
+  assert.equal(s.defaultModelOwn, true);
+  assert.equal(s.defaultModelSource, undefined);
+});
+
+test('ownDefaults: with nothing set and no model known, one answer gives both the model and its level', () => {
+  const d = claudeDefaults(FILES, {}, files({}));
+  const o = ownDefaults(d, undefined, {}, undefined, (m) => (m === undefined ? { model: 'claude-opus-5-5', effort: 'high' } : undefined));
+  assert.deepEqual(o.effortOwn, { model: 'claude-opus-5-5', level: 'high' });
+  assert.equal(o.effortUserSkipped, undefined);
+  assert.deepEqual(o.modelOwn, { model: 'claude-opus-5-5' });
+  assert.deepEqual([...ownDefaultsWanted(d, undefined, {})], [undefined]);
+  const s = chatStateMessage(undefined, 'ask', 0, false, undefined, undefined, { mode: true, ...o });
+  assert.equal(s.defaultEffort, 'high');
+  assert.equal(s.defaultEffortModel, 'Opus 5.5');
+  assert.equal(s.defaultEffortSkipped, undefined);
+});
+
+test('ownDefaults: a legacy model takes the user level, and a settings level or model asks nothing', () => {
+  const d = claudeDefaults(FILES, {}, files({ [FILES.user]: { effortLevel: 'low', model: 'claude-sonnet-4-6' } }));
+  const asked = [];
+  const o = ownDefaults(d, 'claude-sonnet-4-6', {}, undefined, (m) => (asked.push(m), undefined));
+  assert.deepEqual(o.effort, { value: 'low', source: 'user' });
+  assert.equal(o.effortOwn, undefined);
+  assert.equal(o.effortUserSkipped, undefined);
+  assert.equal(o.modelOwn, undefined);
+  assert.deepEqual(asked, [], 'the probe is not consulted');
+  assert.deepEqual([...ownDefaultsWanted(d, 'claude-sonnet-4-6', {})], []);
+  const s = chatStateMessage(undefined, 'ask', 0, false, undefined, undefined, { mode: true, ...o, model: d.model });
+  assert.equal(s.defaultEffort, 'low');
+  assert.equal(s.defaultEffortOwn, false);
+  assert.equal(s.defaultModelOwn, false);
+  assert.equal(s.defaultEffortSource, 'from your ~/.claude/settings.json');
+  // CLAUDE_CODE_EFFORT_LEVEL, a project level and a managed one decide as before: nothing is asked.
+  for (const [env, map] of [
+    [{ CLAUDE_CODE_EFFORT_LEVEL: 'max' }, {}],
+    [{}, { [FILES.project]: { effortLevel: 'xhigh' } }],
+    [{}, { [FILES.managed[0]]: { effortLevel: 'high' } }],
+  ]) {
+    const dd = claudeDefaults(FILES, env, files(map));
+    assert.ok(ownDefaults(dd, 'claude-opus-5-5', env).effort, JSON.stringify(map));
+    assert.ok(!ownDefaultsWanted(dd, 'claude-opus-5-5', env).has('claude-opus-5-5'), JSON.stringify(map));
+  }
+});
+
+test('ownDefaults: a model whose default is not known says whose it is, and one with no level says so', () => {
+  const d = claudeDefaults(FILES, {}, files({ [FILES.user]: { effortLevel: 'high' } }));
+  // The probe failed, or has not answered yet.
+  const unknown = ownDefaults(d, 'claude-fable-5-2', {}, undefined, () => undefined);
+  assert.deepEqual(unknown.effortOwn, { model: 'claude-fable-5-2', level: undefined });
+  assert.deepEqual(unknown.modelOwn, { model: undefined });
+  const s = chatStateMessage(undefined, 'ask', 0, false, 'claude-fable-5-2', undefined, { mode: true, ...unknown });
+  assert.equal(s.defaultEffort, undefined, 'no level is claimed');
+  assert.equal(s.defaultEffortOwn, true);
+  assert.equal(s.defaultEffortModel, 'Fable 5.2');
+  assert.equal(s.defaultEffortSkipped, 'high');
+  assert.equal(s.defaultEffortNone, false);
+  assert.equal(s.defaultModel, undefined);
+  assert.equal(s.defaultModelOwn, true);
+  // Claude Code reports no level for the model (an alias its env block points at one that takes none).
+  const none = ownDefaults(d, 'haiku', {}, undefined, () => ({ model: 'claude-haiku-4-5-20251001', effort: null }));
+  const t = chatStateMessage(undefined, 'ask', 0, false, undefined, undefined, { mode: true, ...none });
+  assert.equal(t.defaultEffortNone, true);
+  assert.equal(t.defaultEffort, undefined);
+  // No probe at all: nothing is named, and still whose default it is.
+  assert.deepEqual(ownDefaults(d, 'claude-opus-5-5', {}).effortOwn, { model: 'claude-opus-5-5', level: undefined });
+});
+
+test("ownDefaults: a reported level at the cap is the level under that cap, not called the model's own default", () => {
+  // Claude Code's get_settings reports the level after maxEffortLevel (16b), so at the cap it may be the cap's level.
+  const d = claudeDefaults(FILES, {}, files({ [FILES.user]: { maxEffortLevel: 'low' } }));
+  const cap = effortCap(d, 'claude-sonnet-5-5', {});
+  assert.deepEqual(cap, { value: 'low', source: 'user' });
+  const o = ownDefaults(d, 'claude-sonnet-5-5', {}, undefined, () => ({ model: 'claude-sonnet-5-5', effort: 'low' }));
+  const s = chatStateMessage(undefined, 'ask', 0, false, 'claude-sonnet-5-5', undefined, { mode: true, ...o, effortCap: cap });
+  assert.equal(s.defaultEffort, 'low');
+  assert.equal(s.defaultEffortOwn, true);
+  assert.equal(s.defaultEffortCapped, true);
+  assert.equal(s.effortCap, 'low');
+  // An organization's cap counts the same way.
+  const org = chatStateMessage(undefined, 'ask', 0, false, 'claude-sonnet-5-5', undefined, { mode: true, ...o, effortCap: { value: 'low', source: 'organization' } });
+  assert.equal(org.defaultEffortCapped, true);
+  assert.equal(org.effortCapOrg, true);
+  // A level under the cap is the model's own; so is any level with no cap, and a level a settings file gives is no
+  // model default at all.
+  const under = ownDefaults(d, 'claude-sonnet-5-5', {}, undefined, () => ({ model: 'claude-sonnet-5-5', effort: 'medium' }));
+  assert.equal(chatStateMessage(undefined, 'ask', 0, false, undefined, undefined, { mode: true, ...under, effortCap: { value: 'high', source: 'user' } }).defaultEffortCapped, false);
+  assert.equal(chatStateMessage(undefined, 'ask', 0, false, undefined, undefined, { mode: true, ...o }).defaultEffortCapped, false);
+  const set = claudeDefaults(FILES, {}, files({ [FILES.user]: { maxEffortLevel: 'low', modelSettings: { 'claude-sonnet-5-5': { effortLevel: 'low' } } } }));
+  const fromFile = ownDefaults(set, 'claude-sonnet-5-5', {}, undefined, () => ({ model: 'claude-sonnet-5-5', effort: 'low' }));
+  assert.equal(chatStateMessage(undefined, 'ask', 0, false, undefined, undefined, { mode: true, ...fromFile, effortCap: cap }).defaultEffortCapped, false);
+  // Unknown or no level: nothing to call capped.
+  const unknown = ownDefaults(d, 'claude-sonnet-5-5', {}, undefined, () => undefined);
+  assert.equal(chatStateMessage(undefined, 'ask', 0, false, undefined, undefined, { mode: true, ...unknown, effortCap: cap }).defaultEffortCapped, false);
+});
+
+test("the mode's tooltip source: a file, or Claude Code's built-in mode, never empty", () => {
+  const built = chatStateMessage(undefined, 'ask', 0, false, undefined, undefined, { mode: true });
+  assert.equal(built.modeBuiltIn, true);
+  assert.ok(built.modeSource, 'never empty');
+  const file = chatStateMessage(undefined, 'ask', 0, false, undefined, undefined, { mode: true, modeSource: 'project' });
+  assert.equal(file.modeBuiltIn, false);
+  assert.equal(file.modeSource, "from the project's .claude/settings.json");
+  assert.equal(chatStateMessage(undefined, 'ask', 0, false, undefined, undefined, { mode: true, modeReported: true }).modeBuiltIn, false);
+  assert.equal(chatStateMessage(undefined, 'ask', 0, false, undefined, undefined, { mode: false }).modeBuiltIn, false);
 });
