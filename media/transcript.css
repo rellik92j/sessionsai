@@ -963,6 +963,9 @@ body.side-open:not(.side-docked) .side { box-shadow: -8px 0 24px -12px var(--vsc
 .side-section[open] summary::before { transform: rotate(90deg); }
 .side-section summary:hover { background: var(--subtle); }
 .side-section summary > span:first-of-type { flex: 1; }
+/* A section's own action (Review all changes), in its heading before the count. */
+.side-section summary .side-head-action { width: 22px; height: 22px; margin: -3px 0; font-weight: 400; }
+.side-section summary .side-head-action .codicon { font-size: 13px; }
 .side-count {
   min-width: 18px;
   padding: 0 6px;

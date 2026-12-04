@@ -6,5 +6,7 @@ dist/
 .claude/
 .vscode-test/
 .e2e-out/
+# `npm run coverage` writes its lcov and HTML reports here.
+coverage/
 # A failed screenshot shot (scripts/screenshots.mjs) writes these under .e2e-out; this keeps one out of docs/images too.
 docs/images/*.failed.png

@@ -356,18 +356,30 @@ export function wholeChange(calls: readonly ToolPart[], results: readonly (Recor
 
 /** A file's whole change (wholeChange), with its changes' result records read from the log at `logFile` in one read. */
 export async function readWholeChange(logFile: string, calls: readonly ToolPart[]): Promise<WholeChange | WholeChangeGap> {
-  const refs = calls.map((c) => c.resultRef);
+  return (await readWholeChanges(logFile, new Map([['', calls]]))).get('') ?? { missing: 'before' };
+}
+
+/**
+ * Each file's whole change (wholeChange), by the keys of `byFile` (changesByFile), with every change's result record
+ * read from the log at `logFile` in one read however many files there are.
+ */
+export async function readWholeChanges(logFile: string, byFile: ReadonlyMap<string, readonly ToolPart[]>): Promise<Map<string, WholeChange | WholeChangeGap>> {
+  const lines = [...byFile.values()].flatMap((calls) => calls.flatMap((c) => (c.resultRef ? [c.resultRef.line] : [])));
   let text = new Map<number, string>();
   try {
-    text = await readLines(logFile, refs.flatMap((r) => (r ? [r.line] : [])));
+    text = await readLines(logFile, lines);
   } catch {
     // The log cannot be read: what the transcript kept is used.
   }
-  const results = refs.map((ref) => {
-    const line = ref && text.get(ref.line);
-    return ref && line !== undefined ? useResultFromLogLine(line, ref) : undefined;
-  });
-  return wholeChange(calls, results);
+  const out = new Map<string, WholeChange | WholeChangeGap>();
+  for (const [file, calls] of byFile) {
+    const results = calls.map(({ resultRef: ref }) => {
+      const line = ref && text.get(ref.line);
+      return ref && line !== undefined ? useResultFromLogLine(line, ref) : undefined;
+    });
+    out.set(file, calls.length ? wholeChange(calls, results) : { missing: 'before' });
+  }
+  return out;
 }
 
 /** A file's whole change's diff title: its name, where the left side is from, and how many changes the right has. */

@@ -129,11 +129,19 @@ Windows is where it has been run. The harness has a POSIX terminal stub too, but
 ## Between scenarios
 
 All scenarios share one VS Code window, so before each one the runner calls `resetWorkbench` (in `harness.mjs`): it
-presses Escape to close any picker or menu left open, then closes every editor and editor group
-(`workbench.action.closeAllGroups`, bound in the sandbox's `keybindings.json` to Ctrl+Alt+Shift+F12) and waits until
-the editor area is one empty group. The sandbox sets `terminal.integrated.confirmOnKill` to `never` so closing the
-terminals asks nothing, and lists the command in `terminal.integrated.commandsToSkipShell` so the key works while a
+presses Escape to close any picker or menu left open, then closes every editor and editor group and unlocks the group
+that is left, and waits until the editor area is one empty, unlocked group. One key does both: Ctrl+Alt+Shift+F12, bound
+in the sandbox's `keybindings.json` to `runCommands` with `workbench.action.closeAllGroups` and then
+`workbench.action.unlockEditorGroup`. The sandbox sets `terminal.integrated.confirmOnKill` to `never` so closing the
+terminals asks nothing, and lists `runCommands` in `terminal.integrated.commandsToSkipShell` so the key works while a
 terminal has focus.
+
+The unlock is there because Resume, Continue and Send open their terminal as an editor in a group of its own, and VS
+Code locks that group (`workbench.editor.autoLockGroups`, which covers terminal editors by default). Close All Editor
+Groups keeps that locked group, so before the unlock, every editor a scenario opened after any Resume went into a new
+group to the right of an empty locked one, and each scenario started in a different layout from the one it got when run
+alone (SA-272). The sandbox leaves `autoLockGroups` at its default, so within a scenario an editor opened after a Resume
+still goes beside the terminal, as it does for users.
 
 Before the key, the reset blurs whatever has focus, so the key is pressed in the workbench rather than in a webview. A
 key pressed in a transcript closes the transcript's own webview while the key is still down. That left the window
@@ -145,9 +153,9 @@ scenario took over 20s".
 Two things could stop the key from closing everything, and the reset handles both. An editor with unsaved text (the
 untitled one a session's edits of a file open in) asks whether to save it, and the reset answers Don't Save. And once,
 in a full run, the key stopped reaching the workbench at all after `transcript-compare-markdown` left a markdown
-preview open, and every later scenario's reset timed out. So when the editor area is not empty 4 s after the key, the reset puts
-focus on an editor tab and presses it again. If that fails too, the error names what had focus, the tabs still open
-and any dialog showing.
+preview open, and every later scenario's reset timed out. So when the editor area is not one empty, unlocked group 4 s after the key,
+the reset puts focus on an editor tab and presses it again. If that fails too, the error names what had focus, the tabs
+still open, how many groups are left and how many are locked, and any dialog showing.
 
 The reason: Resume, Continue and Send open their terminal beside the active editor, so each one adds an editor group.
 Over a full run, the dozens of them squeezed the side bar to its narrowest. There a card's hover buttons are wider than the
@@ -548,6 +556,7 @@ Area `transcript`, `test/e2e/scenarios/transcript.mjs`, reading a session as a c
 | `transcript-session-edits-diff` | Show this session's edits on the Changed files row of `app.ts`, which the session edited twice and is not on disk or in a repository, opens a text diff tab titled `app.ts (before the session) ↔ after its 2 changes`: the whole file before the first edit on the left, and on the right the file after both, the second edit (whose log has no file before) applied to what the first left. |
 | `transcript-session-edits-new-file` | With `*.md` associated to the markdown preview (`withEditorAssociations`), Show this session's edits on `NOTES.md`, which the session created and then overwrote, opens `NOTES.md (new in the session) ↔ after its 2 changes` as a text diff editor with an empty left side and the file as the session left it on the right, with no markdown preview. |
 | `transcript-session-edits-fallback` | Show this session's edits on `server.ts`, whose log has no file before its edit, opens the edits as an untitled diff-text document that starts by saying "This log does not record the file before the edits" and lists the replaced and replacement text, and no diff editor. |
+| `transcript-review-all-changes` | With `*.md` associated to the markdown preview (`withEditorAssociations`), a session that changed three files, none on disk or in a repository: `app.ts` twice, `docs/guide.md` once with the file before logged, and `server.ts` once with no file before. Review all changes in the Files changed heading opens a multi-file changes editor titled `Changes in <session>`, with two entries: `app.ts` as the whole file before the first edit against after both, and `guide.md` as a text diff (`helo world` against `hello world`), with no markdown preview. A message says `1 file could not be shown: gone/server.ts`, and the Files changed section stays open. |
 | `transcript-commit-changes` | A session that committed in a repository of its own, built in the sandbox's work folder as the sandbox is made: a first commit, then the session's, which changes `app.txt`, adds `added.txt`, deletes `gone.txt` and fixes a typo in `notes.md`. The session's cwd is that repository, so its card is in a project group of its own, which the scenario opens and closes again. With `*.md` associated to the markdown preview (`withEditorAssociations`), the commit's row in Session details opens a multi-file changes editor titled `<short hash> <subject>`, with one entry per file: `app.txt` before and after, `added.txt` with an empty left side, `gone.txt` with an empty right side, and `notes.md` as a text diff (`helo world` against `hello world`), with no markdown preview. The row's hover action then opens the commit's message with its stat (`4 files changed`). |
 | `transcript-prompt-cost` | Each prompt shows `$0.10 · 2m` style cost and duration beside it, and the details panel's prompts show the same figures. |
 | `transcript-live-update` | Records appended to an open session's log appear in the tab in place (the page is not rebuilt, the reader's scroll stays), the new-messages dot shows when scrolled up and clears on Jump to latest, and at the bottom the page follows along. |
@@ -631,9 +640,9 @@ overview page only once exactly one overview page is shown: its outer iframe, th
 visible. A page found by its markup alone can be one the workbench is not showing, and a click in it is lost
 (SA-264). The Projects menu is opened with `openProjectMenu`, which checks that the menu opened. If any of these
 waits gives up, the error lists the editor groups, the tabs, and each overview page (shown or not, when it loaded,
-whether its menu is open, whether it has focus). In a full run the overview opens in a second editor group on the right:
-Resume, Continue and Send open their terminal in a group of its own, VS Code locks that group (`workbench.editor.autoLockGroups`),
-and the reset's Close All Editor Groups leaves the one group it keeps still locked, so the next editor goes beside it.
+whether its menu is open, whether it has focus). The overview opens in the one editor group the reset leaves, in a full
+run as when run alone. Before the reset unlocked that group (SA-272, see "Between scenarios"), a full run opened it in a
+second group to the right of an empty one that VS Code had locked for an earlier scenario's terminal.
 
 | Name | What it checks |
 |---|---|

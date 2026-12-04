@@ -63,6 +63,15 @@ When an update is applied with **Restart Extensions** and the window is not relo
 - `test/realData.test.js` is a smoke test against your real `~/.claude/projects`. It skips itself when that folder does not exist, as in CI.
 - `test/checkPackage.test.js` and `test/syncPrices.test.js` cover the scripts of the same names.
 
+### Coverage
+
+`npm run coverage` runs the same build and tests as `npm test`, with V8's coverage on, and fails exactly when they fail. It is local only, and nothing fails on a low figure.
+
+- It prints a table of statement, branch, function and line coverage for each `src/*.ts` file and `media/mentions.js`, and writes `coverage/lcov.info` and an HTML report at `coverage/index.html`. The `coverage/` folder is gitignored and never packaged.
+- Code is counted whether a test ran it from `out/` or through the bundle in `dist/extension.js`: both are mapped back to `src/` through their source maps and merged. So `transcriptPanel.ts`, which only `activation.test.js` reaches, has a real figure. A `src` file no test loads is listed at 0%.
+- It does not cover the webview scripts in `media/` (`transcript.js`, `sidebar.js`, `overview.js` and the rest) apart from `mentions.js`. They run only inside a webview, which only the end-to-end tests reach.
+- The settings are in `scripts/coverage.config.js`, read by [monocart-coverage-reports](https://github.com/cenfun/monocart-coverage-reports). If the `test` script in `package.json` changes how it runs the tests, change `coverage` to match.
+
 ### Parser fixtures
 
 Claude Code, Copilot CLI and VS Code Chat change their log formats without notice. The fixtures in `test/fixtures/` hold the record shapes the parsers handle, one folder per format: `claude-code`, `claude-stream`, `claude-live`, `claude-subagents`, `claude-agents`, `copilot-cli`, `copilot-stream` and `vscode-chat`.
@@ -93,6 +102,7 @@ See [`docs/dev/e2e.md`](docs/dev/e2e.md) for how it stays isolated, the stand-in
 `scripts/` holds developer scripts, not part of the extension: they are not bundled or packaged.
 
 - `check-package.mjs` checks what the `.vsix` would contain (see below).
+- `coverage.config.js` holds the settings for `npm run coverage` (see [Coverage](#coverage)).
 - `release-channel.mjs` says whether a release is stable or a preview from its number, and checks that its GitHub release and `.vsix` agree. The publish workflow runs it (see [`release.md`](docs/dev/release.md)).
 - `sync-prices.mjs` refreshes `src/prices.json`.
 - `screenshots.mjs` retakes the screenshots in `docs/images/` over the sample sessions `screenshots/sample-sessions.mjs` writes (see [`screenshots.md`](docs/dev/screenshots.md)).

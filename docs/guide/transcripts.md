@@ -80,6 +80,8 @@ Both diffs open in VS Code's text diff editor, even for a file type you have set
 
 Some logs do not record the file as it was before the session's edits: those from older versions of Claude Code, edits to files of 10,000 characters or more, and GitHub Copilot CLI sessions. For those, **Show this session's edits** opens a document listing each edit's replaced and replacement text instead, with a line at the top saying why.
 
+To look over everything at once, click **Review all changes** in the **Files changed** heading. It opens VS Code's multi-file changes editor, titled with the session's name, with one diff per changed file: the same diff **Show this session's edits** opens for that file, so a file the session created is shown as new. Files whose log does not record them before the session's edits are left out, and a message names them once the editor opens. The button shows when the log records at least one changed file before the session's edits. Markdown files show as text diffs here too.
+
 Click a commit to open its changes in VS Code's multi-file changes editor, titled with the commit's short hash and subject. Each file the commit touched has its own diff, the file before the commit against the file in it: a new file has an empty left side, a deleted one an empty right side, and a renamed file is listed under its new name. A merge commit is compared with its first parent. Markdown files show as text diffs here too. To read the commit's message and see how many lines each file changed, hover the commit and click **Show commit message and stat**. It opens read-only, so its tab closes without asking to save.
 
 Click a skill to find the other sessions that used it.

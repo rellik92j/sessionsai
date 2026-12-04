@@ -62,6 +62,8 @@
   document.addEventListener('click', (e) => {
     const cmd = e.target.closest('[data-cmd]');
     if (cmd) {
+      // A button in a section's heading (Review all changes) does its own thing without folding the section.
+      if (cmd.closest('.side-section summary')) e.preventDefault();
       vscode.postMessage({ command: cmd.dataset.cmd, arg: cmd.dataset.arg });
       return;
     }
