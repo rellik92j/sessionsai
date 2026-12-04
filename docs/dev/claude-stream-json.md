@@ -1271,7 +1271,10 @@ annotations from the user (e.g., notes on preview selections)", with `preview` a
 `unanswered` reason) and the function that builds the text Claude gets. Chat here's own question card has no previews
 or notes; they come from questions answered in the terminal. The transcript shows the preview under the answer as
 plain text in a fixed-width block (never as markup), and the notes below it; `(notes only)` is not shown as an answer.
-Without a `toolUseResult` they are read from the text.
+Without a `toolUseResult` they are read from the text, which escapes nothing, so free "Other" text can hold either
+marker. The reader looks for `selected preview:` only after a label whose option (in the call's input) has a preview,
+and for `notes:` only in a text that starts `The user answered:`. Free text holding `" notes: ` in such a text is still
+split there.
 
 ## 15. A new session: no `--resume`
 

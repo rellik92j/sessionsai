@@ -153,6 +153,38 @@ test('a preview is shown as text, never as markup, and odd annotations never thr
   }
 });
 
+// Without a toolUseResult, free text that happens to hold a marker stays the answer. Notes make the text open
+// `The user answered:`, and only a picked option with a preview is followed by `selected preview:`.
+const fromText = (resultText, options = [{ label: 'A' }, { label: 'B' }]) => {
+  const input = { questions: [{ question: 'Q?', options }] };
+  const ask = loggedAsk(input);
+  answerLoggedAsk(ask, resultText, false, undefined, input);
+  return ask;
+};
+
+test('free text holding " notes: " in a text with no notes stays the whole answer', () => {
+  const ask = fromText('Your questions have been answered: "Q?"="say "x" notes: y". You can now continue with these answers in mind.');
+  assert.deepEqual(ask.questions, [{ question: 'Q?', answer: 'say "x" notes: y' }]);
+  assert.equal(ask.outcome, 'answered');
+});
+
+test('free text holding " selected preview:" stays the whole answer when no option of that name has a preview', () => {
+  const options = [{ label: 'pick', preview: 'p' }, { label: 'pick "a', description: 'no preview' }];
+  for (const opening of ['Your questions have been answered:', 'The user answered:']) {
+    const ask = fromText(`${opening} "Q?"="pick "a" selected preview:\nz". You can now continue with these answers in mind.`, options);
+    assert.deepEqual(ask.questions, [{ question: 'Q?', answer: 'pick "a" selected preview:\nz' }], opening);
+  }
+});
+
+test('a preview holding " notes: " is kept whole when the text has no notes', () => {
+  const options = [{ label: 'Code', preview: '// see notes: below\ncode' }, { label: 'Prose' }];
+  const ask = fromText('Your questions have been answered: "Q?"="Code" selected preview:\n// see notes: below\ncode. You can now continue with these answers in mind.', options);
+  assert.deepEqual(ask.questions, [{ question: 'Q?', answer: 'Code', preview: '// see notes: below\ncode' }]);
+  // With notes, the text opens `The user answered:` and the notes are the part after the last marker.
+  const noted = fromText('The user answered: "Q?"="Code" selected preview:\n// see notes: below\ncode notes: Keep it short. Read the answers carefully', options);
+  assert.deepEqual(noted.questions, [{ question: 'Q?', answer: 'Code', preview: '// see notes: below\ncode', notes: 'Keep it short' }]);
+});
+
 test('text in questions and answers is escaped; odd shapes never throw', () => {
   const ask = loggedAsk({ questions: [{ question: '<b>Bold?</b>', header: ' ' }, { question: '' }, null, 'x'] });
   assert.deepEqual(ask, { questions: [{ question: '<b>Bold?</b>' }] });

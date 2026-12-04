@@ -68,10 +68,10 @@ export function loggedAsk(input: unknown): LoggedAsk | undefined {
  * `toolUseResult` when the record carries this result alone (`useResult`). The answers come from its `answers`, keyed
  * by question text as Claude Code keys them, and a picked option's preview and the user's notes from its
  * `annotations`, keyed the same way (`{preview?, notes?}`); without that object (an older log, a record with several
- * results) all three are read from the text Claude got (see answersInText). A question with notes and no answer
- * still counts as answered, as Claude Code tells Claude.
+ * results) all three are read from the text Claude got (see answersInText), with the call's `input` saying which
+ * options had a preview. A question with notes and no answer still counts as answered, as Claude Code tells Claude.
  */
-export function answerLoggedAsk(ask: LoggedAsk, resultText: string, isError: boolean, useResult?: unknown): void {
+export function answerLoggedAsk(ask: LoggedAsk, resultText: string, isError: boolean, useResult?: unknown, input?: unknown): void {
   if (isError) {
     ask.outcome = 'skipped';
     const told = resultText.replace(/^\s*(?:<tool_use_error>)?\s*(?:Error:\s*)?/, '').replace(/<\/tool_use_error>\s*$/, '').trim();
@@ -81,7 +81,7 @@ export function answerLoggedAsk(ask: LoggedAsk, resultText: string, isError: boo
   const result = obj(useResult);
   const logged = obj(result?.answers);
   const annotations = obj(result?.annotations);
-  const fromText = logged ? undefined : answersInText(resultText, ask.questions);
+  const fromText = logged ? undefined : answersInText(resultText, ask.questions, input);
   for (const q of ask.questions) {
     const a = logged ? logged[q.question] : fromText?.get(q.question)?.answer;
     const answer = typeof a === 'string' ? a : Array.isArray(a) ? a.filter((x) => typeof x === 'string').join(', ') : undefined;
@@ -111,19 +111,46 @@ interface TextAnswer {
 const NO_OPTION = '(no option selected)';
 const PREVIEW_MARK = ' selected preview:\n';
 const NOTES_MARK = ' notes: ';
+/** How the text opens when an answer is free text or has notes; otherwise it opens `Your questions have been answered:`. */
+const ANSWERED_FREELY = 'The user answered:';
 /** The sentences Claude Code ends an answered call's text with, after the last question's pair. */
 const ENDINGS = ['. You can now continue with these answers in mind.', '. Read the answers carefully'];
+
+/**
+ * The labels of each question's options that carry a preview, from the call's input, keyed by question text. Only
+ * such an option, once picked, is followed by ` selected preview:` in the text Claude gets.
+ */
+function previewLabels(input: unknown): Map<string, string[]> {
+  const labels = new Map<string, string[]>();
+  const list = obj(input)?.questions;
+  for (const raw of Array.isArray(list) ? list : []) {
+    const q = obj(raw);
+    const question = text(q?.question);
+    const options = q?.options;
+    if (!question || !Array.isArray(options)) {
+      continue;
+    }
+    const withPreview = options.map(obj).filter((o) => text(o?.preview) && typeof o?.label === 'string').map((o) => o!.label as string);
+    if (withPreview.length) {
+      labels.set(question, withPreview);
+    }
+  }
+  return labels;
+}
 
 /**
  * The answers in the text Claude got for an answered call, one pair per question, joined with `", "`:
  * `"<question>"="<answer>"`, then ` selected preview:\n<preview>` when the picked option had one, then
  * ` notes: <notes>` when the user added notes. A question with notes and no answer reads `"<question>"=(no option
  * selected) notes: <notes>`. Claude Code escapes none of this, so each pair runs to the next question's marker, and
- * an answer runs to the last `"` in its pair, or to the first `" selected preview:` or `" notes: ` after it. An answer
- * or a preview that itself holds one of those markers is misread; the record's `toolUseResult`, read first, has none
- * of this ambiguity.
+ * an answer runs to the last `"` in its pair. Two checks keep free text from being misread as markers: a preview is
+ * looked for only after an option label that has one (from the call's `input`), and notes only in a text that opens
+ * `The user answered:`, as notes make it do. Free text holding `" notes: ` in such a text is still misread; the
+ * record's `toolUseResult`, read first, has none of this ambiguity.
  */
-function answersInText(resultText: string, questions: readonly LoggedQuestion[]): Map<string, TextAnswer> {
+function answersInText(resultText: string, questions: readonly LoggedQuestion[], input: unknown): Map<string, TextAnswer> {
+  const notesAllowed = resultText.trimStart().startsWith(ANSWERED_FREELY);
+  const labels = previewLabels(input);
   const found = questions
     .map((q) => {
       const answered = resultText.indexOf(`"${q.question}"="`);
@@ -143,7 +170,7 @@ function answersInText(resultText: string, questions: readonly LoggedQuestion[])
     } else {
       pair = pair.replace(/, $/, '');
     }
-    const read = readPair(pair);
+    const read = readPair(pair, notesAllowed, labels.get(m.q) ?? []);
     if (read) {
       answers.set(m.q, read);
     }
@@ -151,29 +178,37 @@ function answersInText(resultText: string, questions: readonly LoggedQuestion[])
   return answers;
 }
 
-/** One question's pair, after its `"<question>"=`: see answersInText. */
-function readPair(pair: string): TextAnswer | undefined {
+/**
+ * One question's pair, after its `"<question>"=`: see answersInText. `notesAllowed` says the text may carry notes,
+ * and `previewLabels` are the labels of the question's options that have a preview.
+ */
+function readPair(pair: string, notesAllowed: boolean, previewLabels: readonly string[]): TextAnswer | undefined {
   const out: TextAnswer = {};
   let rest: string;
   if (pair.startsWith(NO_OPTION)) {
     rest = pair.slice(NO_OPTION.length);
   } else {
     const body = pair.slice(1);
-    const cut = [body.indexOf(`"${PREVIEW_MARK}`), body.indexOf(`"${NOTES_MARK}`)].filter((x) => x >= 0);
-    if (!cut.length) {
+    const picked = previewLabels.find((label) => body.startsWith(`${label}"${PREVIEW_MARK}`));
+    const notesAt = notesAllowed && picked === undefined ? body.indexOf(`"${NOTES_MARK}`) : -1;
+    if (picked !== undefined) {
+      out.answer = picked;
+      rest = body.slice(picked.length + 1);
+    } else if (notesAt >= 0) {
+      out.answer = body.slice(0, notesAt);
+      rest = body.slice(notesAt + 1);
+    } else {
       const end = body.lastIndexOf('"');
       return end >= 0 ? { answer: body.slice(0, end) } : undefined;
     }
-    out.answer = body.slice(0, Math.min(...cut));
-    rest = body.slice(Math.min(...cut) + 1);
   }
   if (rest.startsWith(PREVIEW_MARK)) {
     const after = rest.slice(PREVIEW_MARK.length);
-    const notesAt = after.lastIndexOf(NOTES_MARK);
+    const notesAt = notesAllowed ? after.lastIndexOf(NOTES_MARK) : -1;
     out.preview = notesAt >= 0 ? after.slice(0, notesAt) : after;
     rest = notesAt >= 0 ? after.slice(notesAt) : '';
   }
-  if (rest.startsWith(NOTES_MARK)) {
+  if (notesAllowed && rest.startsWith(NOTES_MARK)) {
     out.notes = rest.slice(NOTES_MARK.length);
   }
   return out;
