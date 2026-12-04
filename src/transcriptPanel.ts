@@ -917,11 +917,9 @@ export class TranscriptPanels {
         placeHolder: 'Hours, such as 1.5',
         validateInput: (text) => {
           const r = checkKeepWarmHours(input, text, Date.now());
-          return !r
-            ? undefined
-            : 'error' in r
-              ? { message: r.error, severity: vscode.InputBoxValidationSeverity.Error }
-              : { message: r.message, severity: vscode.InputBoxValidationSeverity.Info };
+          return 'error' in r
+            ? { message: r.error, severity: vscode.InputBoxValidationSeverity.Error }
+            : { message: r.message, severity: vscode.InputBoxValidationSeverity.Info };
         },
       });
       const hours = typed === undefined ? undefined : parseKeepWarmHours(typed);
