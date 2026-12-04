@@ -45,7 +45,7 @@ An agent Claude started in the background can report back after the turn has end
 
 **Stop** interrupts the running turn without ending the chat. **End chat** closes the Claude Code process, as closing the tab does.
 
-If Claude is still replying when you end the chat or close the tab, the reply is not cut off: it finishes and is saved to the session, and then the process exits. Messages still queued come back to the message box instead of being sent. Until then the tab shows the reply finishing, and **Stop** still interrupts it.
+If Claude is still replying when you end the chat or close the tab, the reply is not cut off: it finishes and is saved to the session, and then the process exits. Messages still queued come back to the message box instead of being sent. Until then the tab shows the reply finishing, and **Stop** still interrupts it. If you closed the tab, opening the session's transcript again shows the same finishing reply, with **Stop**.
 
 A message you send meanwhile isn't lost or refused. It shows below the transcript with a **waits for the previous reply to finish** pill, the Send button reads **Queue**, and once the reply is saved and the old process has exited, the message starts a new chat. If that new chat can't start (the session is open in a terminal now, say), the message returns to the box. **Resume**, **Open in Claude Code Chat** or sending to the CLI also put waiting messages back in the box, so they don't take the session straight back.
 

@@ -4343,6 +4343,7 @@ test('Chat here: a chat ended mid-reply lets the reply finish; Resume can wait f
   const projectsDir = path.join(root, 'claude');
   const repo = path.join(root, 'repo');
   const ID = '8e8e8e8e-1111-4222-8333-944455556666';
+  const OTHER = '8e8e8e8e-2222-4222-8333-944455556666';
   const log = path.join(projectsDir, 'C--repo', `${ID}.jsonl`);
   const release = path.join(root, 'release');
   // A stand-in for claude.exe that records every stdin line, answers a "slow" message only once the test creates the
@@ -4415,6 +4416,10 @@ setInterval(() => {}, 1000);
     ]);
     const old = new Date(Date.now() - 60_000);
     fs.utimesSync(log, old, old);
+    // Another session in the folder, for the preview tab to switch to (2b).
+    writeSession(path.dirname(log), OTHER, [
+      { type: 'user', message: { content: 'Another session' }, cwd: repo, uuid: 'o-1', timestamp: old.toISOString() },
+    ]);
     const state = {
       projectsDir,
       config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none'), claudeCommand: process.execPath },
@@ -4434,6 +4439,7 @@ setInterval(() => {}, 1000);
     const opened = [];
     state.commands['claude-vscode.editor.open'] = (...a) => opened.push(a);
     const session = { sessionKey: `claude:${ID}` };
+    const other = { sessionKey: `claude:${OTHER}` };
     const posted = (type) => state.panelPosts.filter((m) => m.type === type);
     const openChat = async (text) => {
       await state.commands['claudeSessions.openTranscript'](session);
@@ -4496,6 +4502,33 @@ setInterval(() => {}, 1000);
     await ending;
     assert.equal(posted('chatState').at(-1)?.finishing, false);
     answer = undefined;
+
+    // 2b. SA-246: the tab closed mid-reply and the session opened again. The new tab shows the reply finishing (Queue on
+    // Send, Stop); the preview tab switched to another session leaves it behind, and takes it up again coming back. Stop
+    // there interrupts it, and once the process has exited the bar is the usual idle one.
+    ({ child } = await openChat('slow four'));
+    state.panels.at(-1).dispose();
+    await state.commands['claudeSessions.openTranscript'](session);
+    const reopened = state.panels.at(-1);
+    // The chat bar's state the page is built with.
+    const pageState = () => {
+      const attr = /data-composer="([^"]*)"/.exec(reopened.webview.html)[1];
+      const json = attr.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+      return JSON.parse(json).chat.state;
+    };
+    assert.equal(pageState().finishing, true, 'the reopened tab shows the reply finishing');
+    assert.equal(pageState().busy, true, 'Send reads Queue');
+    await state.commands['claudeSessions.openTranscript'](other);
+    assert.equal(state.panels.at(-1), reopened, 'the preview tab took the other session');
+    assert.equal(pageState().finishing, false, "the other session's tab shows nothing of it");
+    await state.commands['claudeSessions.openTranscript'](session);
+    assert.equal(pageState().finishing, true, 'shown again back on the session');
+    state.panelPosts.length = 0;
+    await reopened.onMessage({ command: 'chatStop' });
+    await waitFor(() => interrupted(child), 'Stop in the reopened tab to interrupt the reply');
+    await waitFor(() => !alive(child), 'the process to exit');
+    await waitFor(() => posted('chatState').at(-1)?.finishing === false, 'the reopened tab to show the usual bar');
+    assert.equal(posted('chatState').at(-1).busy, false);
 
     // 3. Window close mid-reply: the reply gets a grace period, then the interrupt; nothing outlives the window.
     ({ child } = await openChat('slow three'));
