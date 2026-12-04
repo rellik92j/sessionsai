@@ -1390,7 +1390,11 @@ async function pickOverrides(
   const sessionEffort = session && sourceOf(session) === target ? session.usage?.effort : undefined;
   const efforts: ValuePick[] = [
     { label: '$(settings-gear) Default', description: settings },
-    ...EFFORTS.map((e) => ({ label: e, description: e === sessionEffort ? usedHere : undefined, value: e })),
+    ...EFFORTS.map((e) => ({
+      label: e === 'xhigh' ? 'Extra high' : e.charAt(0).toUpperCase() + e.slice(1),
+      description: [e === 'xhigh' ? 'xhigh' : '', e === sessionEffort ? usedHere : ''].filter(Boolean).join(' · ') || undefined,
+      value: e,
+    })),
   ];
   const effort = await vscode.window.showQuickPick(efforts, { title: `${title} (2/${steps}): effort`, placeHolder: 'Effort level for the new session' });
   if (!effort) {

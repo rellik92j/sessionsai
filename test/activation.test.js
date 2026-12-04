@@ -579,6 +579,10 @@ test('bundled extension activates, fills the sidebar, and renders a transcript',
     const titles = [];
     state.pick = (items, options) => {
       titles.push(options.title);
+      if (titles.length === 3) {
+        assert.deepEqual(items.map((i) => i.label).slice(1), ['Low', 'Medium', 'High', 'Extra high', 'Max']);
+        assert.equal(items.find((i) => i.value === 'xhigh').description, 'xhigh');
+      }
       return items.find((i) => i.value === ['claude', 'sonnet', 'xhigh'][titles.length - 1]);
     };
     await state.panels[0].onMessage({ command: 'continueInNewSessionWithModel' });

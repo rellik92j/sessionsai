@@ -429,8 +429,8 @@ export default {
         assertRows(await rowLabels(ctx), ['Default', 'Opus', 'Sonnet', 'Haiku', 'Fable', 'claude-stand-in', 'Other model…'], 'the model picker');
         await choose(ctx, `${CONTINUE_TITLE} (1/3): model`, 'Opus');
         await atStep(ctx, `${CONTINUE_TITLE} (2/3): effort`);
-        assertRows(await rowLabels(ctx), ['Default', 'low', 'medium', 'high', 'xhigh', 'max'], 'the effort picker');
-        await choose(ctx, `${CONTINUE_TITLE} (2/3): effort`, 'high');
+        assertRows(await rowLabels(ctx), ['Default', 'Low', 'Medium', 'High', 'Extra high', 'Max'], 'the effort picker');
+        await choose(ctx, `${CONTINUE_TITLE} (2/3): effort`, 'High');
         await atStep(ctx, `${CONTINUE_TITLE} (3/3): agent`);
         assertRows(await rowLabels(ctx), ['Default (no agent)', 'e2e-reviewer', 'e2e-planner', 'Enter an agent name…'], 'the agent picker');
         await choose(ctx, `${CONTINUE_TITLE} (3/3): agent`, 'e2e-reviewer');
@@ -489,7 +489,7 @@ export default {
         await menu();
         await choose(ctx, `${CONTINUE_TITLE}: tool`, 'Claude Code CLI');
         await choose(ctx, `${CONTINUE_TITLE} (1/3): model`, 'Sonnet');
-        await choose(ctx, `${CONTINUE_TITLE} (2/3): effort`, 'low');
+        await choose(ctx, `${CONTINUE_TITLE} (2/3): effort`, 'Low');
         await atStep(ctx, `${CONTINUE_TITLE} (3/3): agent`);
         await cancelStep(ctx);
         await menu();
@@ -522,7 +522,7 @@ export default {
         assert(!models.includes('Opus'), `Copilot CLI's model picker offers Claude aliases: ${JSON.stringify(models)}`);
         await choose(ctx, `${CONTINUE_TITLE} (1/2): model`, 'Other model…');
         await typeIn(ctx, CONTINUE_TITLE, 'gpt-e2e');
-        await choose(ctx, `${CONTINUE_TITLE} (2/2): effort`, 'high');
+        await choose(ctx, `${CONTINUE_TITLE} (2/2): effort`, 'High');
         const ev = await terminalSince(ctx, since);
         const { argv } = ev;
         assert(argv[argv.indexOf('--model') + 1] === 'gpt-e2e', `no --model gpt-e2e: ${JSON.stringify(argv)}`);
@@ -578,7 +578,7 @@ export default {
         await menuItem(frame, '[data-pick-model]');
         // Resuming the same session: two steps, and no agent (Claude Code ignores --agent on --resume).
         await choose(ctx, 'Send (1/2): model', 'Haiku');
-        await choose(ctx, 'Send (2/2): effort', 'max');
+        await choose(ctx, 'Send (2/2): effort', 'Max');
         const ev = await terminalSince(ctx, since);
         assert(same(ev.argv, ['--resume', ctx.id, '--model', 'haiku', '--effort', 'max', text]), `the terminal ran ${JSON.stringify(ev.argv)}`);
       },
@@ -594,7 +594,7 @@ export default {
         await menuItem(frame, '[data-pick-model]');
         // A new session also asks for an agent.
         await choose(ctx, 'Send (1/3): model', 'Sonnet');
-        await choose(ctx, 'Send (2/3): effort', 'low');
+        await choose(ctx, 'Send (2/3): effort', 'Low');
         await choose(ctx, 'Send (3/3): agent', 'e2e-planner');
         const ev = await terminalSince(ctx, since);
         assertContinued(ctx, ev, ['--model', 'sonnet', '--effort', 'low', '--agent', 'e2e-planner']);
@@ -670,7 +670,7 @@ export default {
         assertRows(await rowLabels(ctx), ['Default', 'Opus', 'Sonnet', 'Haiku', 'Fable', 'Other model…'], 'the model picker');
         assert(!(await rowLabels(ctx)).includes('claude-stand-in'), 'a blank session was offered a session model');
         await choose(ctx, `${NEW_TITLE} (1/3): model`, 'Sonnet');
-        await choose(ctx, `${NEW_TITLE} (2/3): effort`, 'medium');
+        await choose(ctx, `${NEW_TITLE} (2/3): effort`, 'Medium');
         await atStep(ctx, `${NEW_TITLE} (3/3): agent`);
         assertRows(await rowLabels(ctx), ['Default (no agent)', 'e2e-reviewer', 'e2e-planner', 'Enter an agent name…'], 'the agent picker');
         await choose(ctx, `${NEW_TITLE} (3/3): agent`, 'e2e-planner');
@@ -716,7 +716,7 @@ export default {
         await sidebarPlus(ctx);
         await choose(ctx, `${NEW_TITLE}: folder`, 'demo');
         await choose(ctx, `${NEW_TITLE} (1/3): model`, 'Opus');
-        await choose(ctx, `${NEW_TITLE} (2/3): effort`, 'high');
+        await choose(ctx, `${NEW_TITLE} (2/3): effort`, 'High');
         await atStep(ctx, `${NEW_TITLE} (3/3): agent`);
         await cancelStep(ctx);
         await nothingOpened(ctx, since, 'a cancelled New Claude Code Session');
