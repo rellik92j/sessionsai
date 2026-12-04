@@ -36,7 +36,7 @@ import {
   userSetValue,
 } from './claudeChat';
 import { attentionMessage, chatAttention, ChatSeen } from './chatNotify';
-import { aliasResolvesTo, canonicalModel, claudeDefaults, ClaudeDefaults, effortForModel, managedEffort, ModelReport, settingsFiles } from './claudeSettings';
+import { aliasResolvesTo, canonicalModel, claudeDefaults, ClaudeDefaults, effortCap, effortForModel, managedEffort, ModelReport, settingsFiles } from './claudeSettings';
 import { chatModes, chatSpeaker, chatStateMessage, liveTodos, NoticeButton, renderLive, renderTodos } from './chatView';
 import { COPILOT_EXECUTABLE, CopilotChat, DEFAULT_COPILOT_MODE, isCopilotMode } from './copilotChat';
 import { killTurnTree, turnSpawnOptions } from './copilotProcess';
@@ -443,6 +443,8 @@ function shownDefaults(tab: TranscriptTab) {
     effort: effortForModel(d, model, process.env, report),
     // SA-236: managed settings fix the level, so a pick on the chip does not override it.
     effortManaged: !!managedEffort(d, model, process.env, report),
+    // SA-241: a maxEffortLevel Claude Code clamps every level above to, a pick on the chip included.
+    effortCap: effortCap(d, model, process.env, report),
   };
 }
 

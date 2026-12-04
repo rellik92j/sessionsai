@@ -364,6 +364,8 @@
     const effortName = (v) => (v === 'xhigh' ? 'Extra high' : v ? v.charAt(0).toUpperCase() + v.slice(1) : v);
     /** What an effort level's tooltip in the list says besides its note. */
     const effortAbout = (v) => (v === 'xhigh' ? "Claude Code's xhigh level" : '');
+    /** Claude Code's effort levels, lowest first, to compare a level with a maxEffortLevel cap (SA-241). */
+    const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'];
     const newPicker = (chip, entries, value) => (chip ? { chip, entries, value, lines: [] } : null);
     const modePick = chat ? newPicker(chatMode, chat.modes.map((m) => ({ value: m.id, label: m.label, title: m.title })), chat.mode) : null;
     const modelPick =
@@ -446,17 +448,23 @@
       // included, so the chip shows theirs and the other levels cannot be picked.
       const managed = !!s.effortManaged && !!s.defaultEffort;
       const fixed = managed ? `Managed settings set the effort to ${effortName(s.defaultEffort)} for this model, so a level picked here would not override it` : '';
+      // A maxEffortLevel caps the level for this model (SA-241): Claude Code runs any level above it at the cap, a level
+      // picked here included, so those levels cannot be picked and the one shown says what it runs at.
+      const cap = s.effortCap || '';
+      const above = (v) => !!cap && !!v && EFFORT_LEVELS.indexOf(v) > EFFORT_LEVELS.indexOf(cap);
+      const runsAt = cap ? `(runs at ${effortName(cap)})` : '';
+      const capped = cap ? `maxEffortLevel caps the effort at ${effortName(cap)} for this model (${s.effortCapSource || ''})` : '';
       for (const e of effortPick.entries) {
         if (!e.value) {
           // Default: no --effort, so the level Claude Code's settings give, named when they give one (SA-86).
           e.label = s.defaultEffort ? effortName(s.defaultEffort) : 'Default';
-          e.note = managed ? MANAGED : s.defaultEffort ? CLAUDE_DEFAULT : '';
+          e.note = [managed ? MANAGED : s.defaultEffort ? CLAUDE_DEFAULT : '', above(s.defaultEffort) ? runsAt : ''].filter(Boolean).join(' ');
           e.title = s.defaultEffort ? `The effort level Claude Code's settings give, ${s.defaultEffortSource || ''}` : 'Whatever your Claude Code settings say';
         } else {
           const last = e.value === used;
-          e.note = last ? '(last used)' : '';
-          e.disabled = managed;
-          e.title = [effortAbout(e.value), last ? "The level this session's last request ran at" : '', fixed].filter(Boolean).join('. ');
+          e.note = [last ? '(last used)' : '', above(e.value) ? runsAt : ''].filter(Boolean).join(' ');
+          e.disabled = managed || above(e.value);
+          e.title = [effortAbout(e.value), last ? "The level this session's last request ran at" : '', fixed, above(e.value) ? capped : ''].filter(Boolean).join('. ');
         }
       }
       effortPick.value = managed ? '' : s.effort || '';
@@ -464,6 +472,8 @@
       const shown = effortPick.value || s.defaultEffort || '';
       effortPick.lines = [
         managed ? `${fixed} (${s.defaultEffortSource || ''}).` : '',
+        // A level above the cap, picked or from the settings, runs at the cap; any cap is named, with its file.
+        above(shown) ? `${effortName(shown)} is above the cap, so Claude Code runs at ${effortName(cap)}: ${capped}.` : cap ? `${capped}.` : '',
         // No level picked: where the one Claude Code's settings give comes from, which may be per model (SA-234).
         !managed && !effortPick.value && s.defaultEffort ? `No level picked, so Claude Code's settings decide it for this model: ${s.defaultEffortSource || ''}.` : '',
         shown === 'xhigh' ? "Extra high is Claude Code's xhigh level." : '',
