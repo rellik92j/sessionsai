@@ -1560,8 +1560,14 @@ export class TranscriptPanels {
         tab.chatModel = undefined;
         tab.chatEffort = undefined;
       }
+      // A finishing reply the preview tab showed (showEnding) is not the new session's, nor shown in a subagent run. A
+      // chat's own tab is never the preview, so it never switches.
+      if (!tab.chat && (switched || run)) {
+        tab.ending = undefined;
+      }
       tab.run = run;
       tab.highlight = highlight;
+      this.showEnding(tab);
       // Asked for again (the second click of a double-click, say): what came before this no longer counts as elsewhere.
       tab.focusMovesAtOpen = this.focusMoves;
       tab.panel.reveal();
@@ -1569,6 +1575,7 @@ export class TranscriptPanels {
       return;
     }
     tab = this.create(session, highlight, usePreview, run);
+    this.showEnding(tab);
     await this.render(tab);
   }
 
@@ -2130,6 +2137,7 @@ export class TranscriptPanels {
   private tabChat(tab: TranscriptTab): SessionChat {
     const session = tab.session;
     if (!tab.chat) {
+      let made: SessionChat | undefined;
       const common = {
         sessionId: session.id,
         onChange: () => {
@@ -2139,6 +2147,12 @@ export class TranscriptPanels {
           }
           this.notifyAttention(tab);
           this.scheduleLive(tab);
+          // Ended and finishing its reply, it may be shown by another tab of the session too (showEnding).
+          for (const t of this.tabs()) {
+            if (t !== tab && made && t.ending === made) {
+              this.scheduleLive(t);
+            }
+          }
         },
         // After the page has heard "sent" (which empties the box) for the message that started this.
         onUnsent: (texts: string[], images?: ChatImage[]) => setTimeout(() => panelPost(tab, restoreMessage(texts, images)), 0),
@@ -2180,6 +2194,7 @@ export class TranscriptPanels {
               onNoApiKey: () => this.gotNoApiKey(),
               onCommands: (commands) => this.gotCommands(tab, commands),
             });
+      made = tab.chat;
     }
     // The shared preview tab would otherwise be taken over by the next transcript opened.
     if (tab.preview) {
@@ -2460,13 +2475,46 @@ export class TranscriptPanels {
       if (chat.lastActivity) {
         this.ownActivity.set(filed, Math.max(this.ownActivity.get(filed) ?? 0, chat.lastActivity));
       }
-      if (tab.ending === chat) {
-        tab.ending = undefined;
-        this.postChat(tab);
+      // Every tab showing it goes back to the usual bar: the one that ran it, and any that took it up (showEnding).
+      for (const t of new Set([tab, ...this.tabs()])) {
+        if (t.ending === chat) {
+          t.ending = undefined;
+          this.postChat(t);
+        }
       }
     });
     this.closing.set(chat, { key, done });
+    // Another open tab of the session with no chat of its own shows the finishing reply too.
+    for (const t of this.tabs()) {
+      if (t !== tab && !t.ending && sessionKey(t.session) === key) {
+        this.showEnding(t);
+        if (t.ending === chat) {
+          this.postChat(t);
+        }
+      }
+    }
     return done;
+  }
+
+  /**
+   * A tab with no chat of its own, opened on a session whose ended chat is still finishing its reply (its tab closed,
+   * or End chat, mid-reply), shows that chat as its `ending`, as the tab that ran it does: the finishing state, the
+   * reply as it streams in, Stop, and Queue on Send. retire() takes it off again once the process has exited. A
+   * subagent run's tab has no chat.
+   */
+  private showEnding(tab: TranscriptTab): void {
+    if (tab.disposed || tab.run || tab.chat || tab.ending) {
+      return;
+    }
+    const key = sessionKey(tab.session);
+    let found: SessionChat | undefined;
+    for (const [chat, c] of this.closing) {
+      // The one still replying, if several are exiting; otherwise the last ended.
+      if (c.key === key && (!found?.replying || chat.replying)) {
+        found = chat;
+      }
+    }
+    tab.ending = found;
   }
 
   /** Resolves once every ended chat with the session (by key) has exited. */

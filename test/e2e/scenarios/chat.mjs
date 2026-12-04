@@ -3069,6 +3069,39 @@ const SCENARIOS = [
     },
   },
   {
+    // SA-246: the session opened again while the chat its closed tab ended still finishes its reply.
+    name: 'reopen-tab-mid-reply',
+    prompt: 'E2E reopen the tab mid-reply',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, 'Tell me twelve lines.');
+      await midReply(ctx);
+      const t = tab(ctx);
+      await t.hover();
+      await t.locator('.tab-actions .action-label').first().click();
+      await waitFor('the transcript tab to close', async () => (await t.count()) === 0, 5_000);
+      const again = await openTranscript(ctx);
+      await chatHere(again);
+      await waitFor('the reopened tab to say the reply is finishing', async () => /Chat ended: Claude is finishing/.test(await chatState(ctx)), 5_000);
+      assert(await (await transcript(ctx)).isVisible('#chat-stop'), 'Stop is hidden in the reopened tab');
+      assert((await sendLabel(ctx)) === 'Queue', `the Send button reads "${await sendLabel(ctx)}", not Queue`);
+      assert((await liveText(ctx)).includes(FIRST_LINE), 'the reopened tab does not show the reply');
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-end'), 'the turn had already ended: the stand-in reply is too quick for this check');
+      // Stop there interrupts the finishing reply; once the process has exited the bar is the usual one.
+      await click(ctx, '#chat-stop');
+      await waitEvent(ctx.s, ctx.id, 'interrupt', undefined, 5_000);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'interrupted', 5_000);
+      await waitEvent(ctx.s, ctx.id, 'exit', undefined, 10_000);
+      await waitFor(
+        'the reopened tab to go back to the usual bar',
+        async () => !/finishing/.test(await chatState(ctx)) && (await sendLabel(ctx)) === 'Send' && !(await (await transcript(ctx)).isVisible('#chat-stop')),
+        10_000,
+      );
+      assert(!logText(ctx.s, ctx.id).includes(LAST_LINE), 'the reply ran to the end after Stop');
+    },
+  },
+  {
     name: 'resume-while-replying-wait',
     prompt: 'E2E resume while replying, wait',
     async run(ctx) {
