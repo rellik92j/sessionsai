@@ -3102,6 +3102,40 @@ const SCENARIOS = [
     },
   },
   {
+    // SA-249: the reply its closed tab's chat finishes ends while the reopened tab is not in front: the usual
+    // reply-finished notification, whose Show brings the reopened tab back.
+    name: 'notify-reopened-tab-reply-finished',
+    prompt: 'E2E notify the reopened tab',
+    async run(ctx) {
+      const toasts = () => ctx.page.locator('.notifications-toasts .notification-toast');
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, 'Tell me twelve lines.');
+      await midReply(ctx);
+      const t = tab(ctx);
+      await t.hover();
+      await t.locator('.tab-actions .action-label').first().click();
+      await waitFor('the transcript tab to close', async () => (await t.count()) === 0, 5_000);
+      const again = await openTranscript(ctx);
+      await chatHere(again);
+      await waitFor('the reopened tab to say the reply is finishing', async () => /Chat ended: Claude is finishing/.test(await chatState(ctx)), 5_000);
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-end'), 'the turn had already ended: the stand-in reply is too quick for this check');
+      // Another editor in front while the reply finishes.
+      await openCommandPalette(ctx.page);
+      await ctx.page.keyboard.type('File: New Untitled Text File');
+      await new Promise((r) => setTimeout(r, 400));
+      await ctx.page.keyboard.press('Enter');
+      await waitFor('the reopened tab to go to the back', async () => (await ctx.page.locator('.tabs-container .tab.active', { hasText: ctx.title }).count()) === 0, 10_000);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 30_000);
+      await waitFor('the notification that the reply finished', async () => /finished replying in "E2E notify the reopened tab"/.test(await toastText(ctx)), 10_000);
+      const shown = await toasts().filter({ hasText: 'finished replying' }).count();
+      assert(shown === 1, `${shown} reply-finished notifications, not one`);
+      await toasts().filter({ hasText: 'finished replying' }).locator('.monaco-button', { hasText: 'Show' }).first().click();
+      await waitFor('Show to bring the reopened tab to the front', async () => (await ctx.page.locator('.tabs-container .tab.active', { hasText: ctx.title }).count()) === 1, 10_000);
+      await waitFor('the notification to close', async () => !/finished replying/.test(await toastText(ctx)), 5_000);
+    },
+  },
+  {
     name: 'resume-while-replying-wait',
     prompt: 'E2E resume while replying, wait',
     async run(ctx) {

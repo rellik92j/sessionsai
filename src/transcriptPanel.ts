@@ -173,8 +173,6 @@ interface TranscriptTab {
    * `--effort`, and a running one is set to it from its next turn. None: Default, Claude Code's own level.
    */
   chatEffort?: string;
-  /** The chat's last turn and cards as last looked at, so each is notified of once (claudeSessions.chatNotifications). */
-  chatSeen?: ChatSeen;
   /** Streamed text arrives many times a second; the page is redrawn at most this often. */
   liveTimer?: NodeJS.Timeout;
   /** The background subagents and shells the log has no end for, as last read. */
@@ -645,6 +643,11 @@ export class TranscriptPanels {
   private readonly closing = new Map<SessionChat, { key: string; done: Promise<void> }>();
   /** When a session's own ended chats last heard from their process, by session key: their log writes are not another writer's. */
   private readonly ownActivity = new Map<string, number>();
+  /**
+   * Each chat's last turn and cards as last looked at, so each is notified of once (claudeSessions.chatNotifications),
+   * whichever tabs show it: the tab that ran it, and any that took it up while it finishes (showEnding).
+   */
+  private readonly chatSeen = new WeakMap<SessionChat, ChatSeen>();
   /** The transcript tabs' zoom level in percent, the same in every tab (claudeSessions.transcriptZoom). */
   private zoom = zoomSetting();
   /** A write of `zoom` to the setting, waiting for the wheel to stop. */
@@ -2145,7 +2148,10 @@ export class TranscriptPanels {
           if (tab.chat instanceof ClaudeChat && tab.chatModel !== undefined) {
             tab.chatModel = tab.chat.chosenModel;
           }
-          this.notifyAttention(tab);
+          const changed = made ?? tab.chat;
+          if (changed) {
+            this.notifyAttention(changed, tab);
+          }
           this.scheduleLive(tab);
           // Ended and finishing its reply, it may be shown by another tab of the session too (showEnding).
           for (const t of this.tabs()) {
@@ -2363,33 +2369,41 @@ export class TranscriptPanels {
     }, LIVE_REDRAW_MS);
   }
 
+  /** The open tabs that show `chat`: the one that ran it (`owner`) first, then any that took it up (showEnding). */
+  private chatViewers(chat: SessionChat, owner: TranscriptTab): TranscriptTab[] {
+    return [...new Set([owner, ...this.tabs()])].filter((t) => !t.disposed && !t.run && (t.chat ?? t.ending) === chat);
+  }
+
   /**
-   * A turn of the tab's chat that ended, or a card now waiting for an answer: a notification says so, with Show to
-   * bring the tab back, unless the tab is in front (the active tab of a focused window) or
-   * claudeSessions.chatNotifications is off. Each turn and card is told about once (chatAttention), and one that came
-   * while the tab was in front is not told about later.
+   * A turn of a chat that ended, or a card now waiting for an answer: a notification says so, with Show to bring a tab
+   * showing it back, unless one is in front (the active tab of a focused window), none is open, or
+   * claudeSessions.chatNotifications is off. The tabs showing it are the one that ran it (`owner`) and, once it has
+   * ended and finishes its reply, any other tab of the session that took it up (showEnding): one notification for them
+   * all. Each turn and card is told about once (chatAttention), and one that came while a tab showing it was in front,
+   * or while none was open, is not told about later.
    */
-  private notifyAttention(tab: TranscriptTab): void {
-    const chat = tab.chat ?? tab.ending;
-    if (!chat || tab.disposed || tab.run) {
-      return;
-    }
-    const { seen, events } = chatAttention(tab.chatSeen, chat, chat.status, chat.live.pieces);
-    tab.chatSeen = seen;
-    if (!events.length || (tab.panel.active && vscode.window.state.focused)) {
+  private notifyAttention(chat: SessionChat, owner: TranscriptTab): void {
+    const { seen, events } = chatAttention(this.chatSeen.get(chat), chat, chat.status, chat.live.pieces);
+    this.chatSeen.set(chat, seen);
+    const viewers = this.chatViewers(chat, owner);
+    if (!events.length || !viewers.length || (vscode.window.state.focused && viewers.some((t) => t.panel.active))) {
       return;
     }
     if (!vscode.workspace.getConfiguration('claudeSessions').get<boolean>('chatNotifications', true)) {
       return;
     }
-    const session = tab.session;
+    const session = viewers[0].session;
     const speaker = chatSpeaker(sourceOf(session)).name;
     for (const e of events) {
       void Promise.resolve(vscode.window.showInformationMessage(attentionMessage(e, speaker, session.title), SHOW_CHAT_TAB)).then((pick) => {
         if (pick !== SHOW_CHAT_TAB) {
           return;
         }
-        if (!tab.disposed) {
+        // A tab that still shows it, else one still open on the session (the chat may have exited meanwhile).
+        const tab =
+          this.chatViewers(chat, owner)[0] ??
+          viewers.find((t) => !t.disposed && sessionKey(t.session) === sessionKey(session));
+        if (tab) {
           tab.panel.reveal(tab.panel.viewColumn, false);
         } else {
           // The tab was closed meanwhile: the session's transcript opens again, in a tab of its own.

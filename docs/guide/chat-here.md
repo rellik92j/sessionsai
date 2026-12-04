@@ -148,6 +148,8 @@ You don't have to watch the tab while Claude works. When a reply finishes, or a 
 
 Each reply and each card is notified once, nothing is notified while you're looking at the tab, and a turn you stopped yourself isn't notified. A GitHub Copilot CLI chat notifies when its reply finishes, too.
 
+If you close the chat's tab while Claude is still replying, the reply goes on without a tab, and nothing is notified when it finishes. Open the session's transcript again before then and the new tab shows the reply finishing; when it finishes while that tab isn't in front, you get the same notification, and its **Show** button brings that tab back.
+
 To turn this off, set `claudeSessions.chatNotifications` to `false`.
 
 ## Images
