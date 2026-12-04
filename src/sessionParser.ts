@@ -3,6 +3,7 @@
 
 import { fileAccess, filePathOf, isCommitCommand, isShellTool } from './tools';
 import { UsageCollector, UsageSummary } from './usage';
+import { answerLoggedAsk, ASK_TOOL_NAME, LoggedAsk, loggedAsk } from './loggedQuestions';
 
 export type TitleSource = 'custom' | 'ai' | 'prompt' | 'command' | 'none';
 
@@ -102,6 +103,11 @@ export type TranscriptPart =
        * it). Drawn as declined rather than failed.
        */
       result?: { text: string; isError: boolean; declined?: true };
+      /**
+       * A Claude Code AskUserQuestion call with at least one question: its questions, and once its result is in, the
+       * answers and how it ended. The transcript draws it as the chat's answered question card (SA-227).
+       */
+      ask?: LoggedAsk;
     }
   | { kind: 'tool_result'; text: string; isError: boolean };
 
@@ -1478,6 +1484,10 @@ export function parseTranscript(text: string, options: TranscriptOptions = {}): 
             args: shortArgs(p.input),
             diff: editDiff(p.input),
           };
+          const ask = part.name === ASK_TOOL_NAME ? loggedAsk(p.input) : undefined;
+          if (ask) {
+            part.ask = ask;
+          }
           if (part.id) {
             toolUses.set(part.id, part);
             proposals.set(part, p.input);
@@ -1611,6 +1621,11 @@ export function parseTranscript(text: string, options: TranscriptOptions = {}): 
         const call = typeof p.tool_use_id === 'string' ? toolUses.get(p.tool_use_id) : undefined;
         if (call) {
           call.result = result.isError && (rejectedByHook || isHookRefusal(full)) ? { ...result, declined: true } : result;
+          if (call.ask) {
+            // As in showWhatRan, the record's toolUseResult speaks for a lone result only.
+            const lone = content.filter((x) => x?.type === 'tool_result').length === 1;
+            answerLoggedAsk(call.ask, full, result.isError, lone ? r.toolUseResult : undefined);
+          }
         } else {
           orphans.push({ kind: 'tool_result', ...result });
         }

@@ -1053,7 +1053,8 @@ function promptText(content: unknown): string {
 /**
  * The turn as it streams in: the user's messages straight away, the reply as it arrives, and what the log will not
  * show (a declined request, an error). A piece the log has recorded (by uuid) is dropped, since the transcript above
- * now shows it; pieces that never get a uuid are dropped at the first log read after their turn ends.
+ * now shows it, and so is an answered card once the log has its call's result; pieces that never get a uuid are
+ * dropped at the first log read after their turn ends.
  */
 export class LiveChat {
   pieces: LivePiece[] = [];
@@ -1710,8 +1711,10 @@ export class LiveChat {
         return !p.expire;
       }
       if (p.kind === 'permission') {
-        // A card stays while it is open, and goes with its turn once answered: the log then shows what happened.
-        return p.state === 'pending' || !p.expire;
+        // A card stays while it is open. Once answered it goes as soon as the log has its call's result, which the
+        // transcript above then shows, so what Claude writes next lands below it, not below the answered card (SA-227).
+        // A card whose call the log never answers (no tool use id) goes with its turn.
+        return p.state === 'pending' || (!p.expire && !this.resultLogged(p.toolUseId, logText));
       }
       if (p.uuid) {
         const early = p.kind === 'user' && p.early === true;
@@ -1758,6 +1761,15 @@ export class LiveChat {
    */
   private inLog(uuid: string, early: boolean, logText: string): boolean {
     return logText.includes(`"${this.logKey}":"${uuid}"`) || (early && logText.includes(`"source_uuid":"${uuid}"`));
+  }
+
+  /**
+   * Whether the log has the result of the tool call `toolUseId`: Claude Code logs it as a user record's `tool_result`
+   * block, which names the call by `tool_use_id`. Nothing else in its log uses that key. False for no id, and for
+   * Copilot CLI's log, which never has it.
+   */
+  protected resultLogged(toolUseId: string | undefined, logText: string): boolean {
+    return !!toolUseId && logText.includes(`"tool_use_id":"${toolUseId}"`);
   }
 
   /** Where the chat writes what it noticed (ClaudeChat's output channel), if anywhere. */

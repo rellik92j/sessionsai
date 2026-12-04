@@ -1414,6 +1414,78 @@ test('Skip declines the questions with a message Claude carries on from; Stop an
   assert.match(renderLive(stopped.pieces, false), /Not answered\. Stopped before it was answered\./);
 });
 
+// ---------- An answered card leaves when the log has its call's result (SA-227) ----------
+
+/** A log's tool result record for the call `toolUseId`, as Claude Code writes it (compact JSON, one line). */
+const resultRecord = (toolUseId, uuid, isError = false) =>
+  JSON.stringify({ parentUuid: null, type: 'user', message: { role: 'user', content: [{ tool_use_id: toolUseId, type: 'tool_result', content: 'ok', ...(isError ? { is_error: true } : {}) }] }, uuid, timestamp: '2026-11-29T12:00:09.000Z' });
+
+test('an answered question card is dropped by the log read that has its call result; a waiting one is not', () => {
+  const { live } = askCard();
+  const callLogged = '{"type":"assistant","uuid":"q-asst-1"}\n';
+  // Waiting: the log has the call, and another call's result, but not this one's answer. Even a result for it (one
+  // answered elsewhere, before the withdrawal reaches the chat) leaves a waiting card where it is.
+  live.forget(callLogged + resultRecord('toolu_other', 'u-other') + '\n');
+  assert.equal(live.pendingPermissions().length, 1);
+  live.forget(callLogged + resultRecord('toolu_Q1', 'u-early') + '\n');
+  assert.equal(live.pendingPermissions().length, 1, 'a card waiting for the user stays until it is answered');
+
+  assert.ok(live.answerQuestionsLine('req-ask', [{ options: [0] }, { options: [0] }]));
+  // Answered, and the log has not caught up: it stays, showing the answers.
+  assert.equal(live.forget(callLogged), false);
+  assert.match(renderLive(live.pieces, true), /Answers sent/);
+  // The log read that has its result drops it, before the turn ends: the transcript shows the answers from here on.
+  assert.equal(live.forget(callLogged + resultRecord('toolu_Q1', 'q-log-2') + '\n'), true);
+  assert.equal(live.pieces.some((p) => p.kind === 'permission'), false);
+  assert.doesNotMatch(renderLive(live.pieces, true), /Answers sent|chat-ask/);
+});
+
+test('text, question, text, question: the second card follows the text that asks it, before and after the log read', () => {
+  const { live } = askCard();
+  live.answerQuestionsLine('req-ask', [{ options: [1] }, { options: [0] }]);
+  const log = ['{"type":"user","uuid":"q-user-1"}', '{"type":"assistant","uuid":"q-asst-1"}', resultRecord('toolu_Q1', 'q-log-2')];
+  live.forget(log.join('\n') + '\n');
+  // The rest of the turn, after the answer: a text, then a second question close behind it.
+  live.apply({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_Q1', content: 'answered' }] }, session_id: 'sess-0010', uuid: 'q-log-2' });
+  live.apply({ type: 'assistant', message: { id: 'msg_Q3', role: 'assistant', content: [{ type: 'text', text: 'Now the place.' }] }, session_id: 'sess-0010', uuid: 'q-asst-3' });
+  live.apply({ type: 'assistant', message: { id: 'msg_Q3', role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_Q2', name: 'AskUserQuestion', input: {} }] }, session_id: 'sess-0010', uuid: 'q-asst-4' });
+  const second = { questions: [{ question: 'Where should the bowl go?', header: 'Place', options: [{ label: 'Kitchen' }, { label: 'Hall' }], multiSelect: false }] };
+  live.apply({ type: 'control_request', request_id: 'req-ask-2', request: { subtype: 'can_use_tool', tool_name: 'AskUserQuestion', input: second, tool_use_id: 'toolu_Q2', requires_user_interaction: true } });
+  // All live: the text, then the waiting card, with no answered card anywhere.
+  let html = renderLive(live.pieces, true);
+  assert.doesNotMatch(html, /Answers sent/);
+  assert.ok(html.indexOf('Now the place.') < html.indexOf('Where should the bowl go?'));
+  assert.match(html, /data-tool-use="toolu_Q2"/, 'the card names its call, for the page to match the logged one');
+  // The log read that takes the text and the call into the transcript leaves the waiting card alone in the live part.
+  live.forget([...log, '{"type":"assistant","uuid":"q-asst-3"}', '{"type":"assistant","uuid":"q-asst-4"}'].join('\n') + '\n');
+  assert.deepEqual(
+    live.pieces.map((p) => (p.kind === 'permission' ? [p.kind, p.requestId, p.state] : [p.kind])),
+    [['permission', 'req-ask-2', 'pending']],
+  );
+  html = renderLive(live.pieces, true);
+  assert.doesNotMatch(html, /Answers sent|Now the place/);
+});
+
+test('answered permission and plan cards also leave when the log has their call result, allowed or denied', () => {
+  const live = twoCards();
+  live.answer('req-b1', true);
+  live.forget('');
+  assert.deepEqual(live.pieces.filter((p) => p.kind === 'permission').map((p) => [p.requestId, p.state]), [['req-b1', 'allowed'], ['req-e1', 'pending']]);
+  live.forget(resultRecord('toolu_B1', 'u-b1') + '\n');
+  assert.deepEqual(live.pieces.filter((p) => p.kind === 'permission').map((p) => [p.requestId, p.state]), [['req-e1', 'pending']]);
+  live.answer('req-e1', false);
+  live.forget([resultRecord('toolu_B1', 'u-b1'), resultRecord('toolu_E1', 'u-e1', true)].join('\n') + '\n');
+  assert.equal(live.pieces.some((p) => p.kind === 'permission'), false, 'a denied card goes too: the log has its error result');
+
+  const plan = new LiveChat();
+  plan.apply({ type: 'control_request', request_id: 'p1', request: { subtype: 'can_use_tool', tool_name: 'ExitPlanMode', input: { plan: 'Step 1' }, tool_use_id: 'toolu_P' } });
+  plan.answer('p1', true);
+  plan.forget('');
+  assert.equal(plan.pieces.filter((p) => p.kind === 'permission').length, 1);
+  plan.forget(resultRecord('toolu_P', 'u-p') + '\n');
+  assert.equal(plan.pieces.filter((p) => p.kind === 'permission').length, 0);
+});
+
 test('AskUserQuestion with no question the card can show falls back to the plain card; decline-prompts declines it', () => {
   assert.equal(askQuestions({ questions: [{ question: 'Pick one', options: [] }, { question: '', options: [{ label: 'A' }] }, { options: [{ label: 'A' }] }, 'junk'] }), undefined);
   assert.equal(askQuestions(undefined), undefined);

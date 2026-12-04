@@ -11,6 +11,8 @@
 //   "question"    Claude asks two questions with AskUserQuestion (one choice of two, and fruits where any may be
 //                 picked), and the reply repeats the answers it got (`question-answered` notes them), or says they
 //                 were skipped
+//   "two questions" a text and a question (the colour), then once answered, another text with a second question
+//                 (the place) close behind it, then a line repeating the answers (SA-227); checked before "question"
 //   "permission"  a Bash call that asks for permission (can_use_tool); the reply depends on Allow or Deny, and with
 //                 "slowly" in the message as well, it goes on for REPLY_LINES more lines after the answer; with
 //                 "session" as well, the request offers Claude Code's suggestions (a Bash rule, Accept edits), and
@@ -793,6 +795,66 @@ async function questionReply(started, n) {
   note('turn-end', { how: 'completed' });
 }
 
+/** What a "two questions" turn says before each of its questions, and the question it then asks, one per card. */
+const TWO_QUESTIONS = [
+  { intro: 'Before I start, the colour.', questions: [QUESTIONS[0]] },
+  {
+    intro: 'Thanks. Now the place.',
+    questions: [{ question: 'Where should the bowl go?', header: 'Place', options: [{ label: 'Kitchen', description: 'By the window' }, { label: 'Hall', description: 'By the door' }], multiSelect: false }],
+  },
+];
+
+/**
+ * A "two questions" turn (SA-227): a text, then a question in the same message, and once it is answered, another text
+ * with a second question close behind it, then a closing line that repeats the answers. Each question waits and is
+ * answered as in a "question" turn; `question-asked` and `question-answered` carry the `round` (1 or 2).
+ */
+async function twoQuestionsReply(started, n) {
+  const given = [];
+  for (const [k, { intro, questions }] of TWO_QUESTIONS.entries()) {
+    const messageId = `msg_e2e_${n}q${k}`;
+    const toolUseId = `toolu_e2e_${n}_q${k}`;
+    const requestId = `req-e2e-${n}-q${k}`;
+    const input = { questions };
+    stream({ type: 'message_start', message: { id: messageId, role: 'assistant', model, content: [] } }, messageId);
+    const { text, cut } = await streamText(messageId, 0, [intro]);
+    if (cut) {
+      return interrupted(started, messageId, text);
+    }
+    finishBlock(messageId, { type: 'text', text }, null);
+    stream({ type: 'content_block_stop', index: 0 }, messageId);
+    stream({ type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: toolUseId, name: 'AskUserQuestion', input: {} } }, messageId);
+    finishBlock(messageId, { type: 'tool_use', id: toolUseId, name: 'AskUserQuestion', input, caller: { type: 'direct' } }, 'tool_use');
+    stream({ type: 'content_block_stop', index: 1 }, messageId);
+    stream({ type: 'message_stop' }, messageId);
+    const answer = new Promise((resolve) => (turn.answer = { requestId, resolve }));
+    out({
+      type: 'control_request',
+      request_id: requestId,
+      request: { subtype: 'can_use_tool', tool_name: 'AskUserQuestion', display_name: 'AskUserQuestion', input, tool_use_id: toolUseId, requires_user_interaction: true },
+    });
+    note('question-asked', { requestId, round: k + 1 });
+    const response = await answer;
+    turn.answer = undefined;
+    if (!response) {
+      return interrupted(started, messageId, '');
+    }
+    const answers = response.behavior === 'allow' ? (response.updatedInput?.answers ?? {}) : undefined;
+    note('question-answered', { behavior: response.behavior, answers, message: response.message, round: k + 1 });
+    const pairs = Object.entries(answers ?? {});
+    given.push(...pairs.map(([, a]) => a));
+    const toolResult = !answers
+      ? { type: 'tool_result', tool_use_id: toolUseId, content: String(response.message ?? 'Denied.'), is_error: true }
+      : pairs.length
+        ? { type: 'tool_result', tool_use_id: toolUseId, content: `Your questions have been answered: ${pairs.map(([q, a]) => `"${q}"="${a}"`).join(', ')}. You can now continue with these answers in mind.` }
+        : { type: 'tool_result', tool_use_id: toolUseId, content: 'The user did not answer the questions.' };
+    const useResult = answers ? { questions, answers } : `Error: ${response.message}`;
+    const uuid = logRecord({ type: 'user', message: { role: 'user', content: [toolResult] }, toolUseResult: useResult, sourceToolAssistantUUID: lastUuid });
+    out({ type: 'user', message: { role: 'user', content: [toolResult] }, parent_tool_use_id: null, session_id: sessionId, uuid, timestamp: now(), tool_use_result: useResult });
+  }
+  return closingText(started, `msg_e2e_${n}z`, [`Done: ${given.join(', ') || 'no answers'}.`]);
+}
+
 /** How long a "todo" turn waits after each TodoWrite, so a scenario can see each list. */
 const TODO_STEP_MS = 1500;
 /** How long a `slowly` hook runs: long enough for the extension to read the log while it does. */
@@ -1019,6 +1081,8 @@ async function runTurn(text, blocks) {
   }
   if (/\bplan card\b/i.test(text)) {
     await planReply(started, n);
+  } else if (/\btwo questions\b/i.test(text)) {
+    await twoQuestionsReply(started, n);
   } else if (/question/i.test(text)) {
     await questionReply(started, n);
   } else if (/\bedit file\b/i.test(text)) {

@@ -617,6 +617,7 @@
       chatLive.innerHTML = html;
       askRestore(kept);
       noteRestore(noted);
+      syncAskCards();
       if (following) window.scrollTo(0, document.documentElement.scrollHeight);
     }
 
@@ -2599,6 +2600,8 @@
     true,
   );
   watchImages();
+  // A page drawn anew comes with the chat's cards as they stand.
+  syncAskCards();
 
   // ---------- live updates ----------
 
@@ -2619,7 +2622,10 @@
   function applyUpdate(u) {
     const following = fromBottom() <= AT_BOTTOM;
     const added = u.patch ? patchBlocks(u.patch) : 0;
-    if (u.patch) watchImages();
+    if (u.patch) {
+      watchImages();
+      syncAskCards();
+    }
 
     setText('.hero h1', u.title);
     setText('.topbar-title > span:last-child', u.title);
@@ -2689,6 +2695,18 @@
       return () => root.querySelector(`details[data-section="${CSS.escape(section)}"] > summary`)?.focus({ preventScroll: true });
     }
     return undefined;
+  }
+
+  /**
+   * A question Claude asked that the log has no answer for yet would show twice while the chat's own card for it waits:
+   * in the transcript and in the chat below it. The transcript's is hidden then, so the waiting card stands right below
+   * the text that asks it (SA-227). Once answered and logged, the chat's card goes and the transcript's shows the answers.
+   */
+  function syncAskCards() {
+    const waiting = new Set([...document.querySelectorAll('#chat-live .chat-ask[data-tool-use]')].map((c) => c.dataset.toolUse));
+    document.querySelectorAll('.conversation .logged-ask[data-ask-call]').forEach((c) => {
+      c.hidden = waiting.has(c.dataset.askCall);
+    });
   }
 
   /** Replaces the blocks that changed and adds the new ones; returns how many messages were added. */

@@ -1245,6 +1245,14 @@ tab deny an open question card as they do any card, and Decline prompts declines
 no question the card can show falls back to the ordinary permission card. What was picked and typed on an open card
 survives the card being drawn again while the chat updates.
 
+**Once answered (SA-227):** an answered card leaves the chat's pending part at the first log read that has its call's
+tool result (a `tool_result` block naming its `tool_use_id`), not when the turn ends, so the text and the next card
+Claude sends after it land below it, in order. A card still waiting stays, whatever the log has. The same goes for
+permission and plan cards. The transcript then draws the logged AskUserQuestion call as the answered card: each
+question with the answer from the result record's `toolUseResult.answers`, or, without that, from the
+`"<question>"="<answer>"` pairs in the result text; an error result reads as not answered, with the text Claude got. A
+logged call with no result yet is hidden while the chat's own card for it waits.
+
 ## 15. A new session: no `--resume`
 
 Finding for SA-130, tested on 2026-11-29 against the same `2.1.332`, the native `claude.exe` on Windows 11, `haiku`,
