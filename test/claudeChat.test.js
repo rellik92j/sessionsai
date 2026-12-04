@@ -3300,7 +3300,9 @@ test('an effort refusal during a turn still restarts after it when the user pick
   assert.equal(argEffort(spawns[1].args), 'xhigh');
 });
 
-test('an effort request with no reply is taken as refused: the process restarts between turns with --effort', async () => {
+test('an effort request with no reply is taken as refused: the process restarts between turns with --effort', async (t) => {
+  // Mocked time: each 20 ms wait ends when the test ticks it, however slow the run is.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   // Between turns: the process closes once the wait is over.
   const idle = makeChat({ effortReplyWaitMs: 20 });
   idle.chat.send('hi');
@@ -3309,7 +3311,8 @@ test('an effort request with no reply is taken as refused: the process restarts 
   await tick();
   idle.chat.setEffort('low');
   assert.equal(effortRequests(idle.spawns[0].child).length, 1);
-  await new Promise((r) => setTimeout(r, 40));
+  t.mock.timers.tick(20);
+  await tick();
   assert.ok(idle.spawns[0].child.ended, 'no reply: the process is closed');
   assert.ok(idle.logs.some((l) => /no reply to the effort/i.test(l)));
   idle.chat.send('again');
@@ -3320,7 +3323,8 @@ test('an effort request with no reply is taken as refused: the process restarts 
 
   // During a turn: the restart waits for the turn's result. A late reply after that changes nothing.
   const { chat, spawns, req, child, logs } = await effortSentBeforeTurn({ effortReplyWaitMs: 20 });
-  await new Promise((r) => setTimeout(r, 40));
+  t.mock.timers.tick(20);
+  await tick();
   assert.equal(child.ended, false, 'never halfway through a turn');
   child.say(effortReply(true, req.request_id));
   assert.ok(logs.some((l) => /after the chat gave up/.test(l)));
@@ -3340,7 +3344,8 @@ test('an effort request with no reply is taken as refused: the process restarts 
   await tick();
   ok.chat.setEffort('high');
   ok.spawns[0].child.say(effortReply(true, effortRequests(ok.spawns[0].child)[0].request_id));
-  await new Promise((r) => setTimeout(r, 40));
+  t.mock.timers.tick(20);
+  await tick();
   assert.equal(ok.spawns[0].child.ended, false);
 
   // A process that is restarted anyway drops the wait: the new one starts at the level.
@@ -3355,7 +3360,8 @@ test('an effort request with no reply is taken as refused: the process restarts 
   await tick();
   await tick();
   assert.equal(gone.spawns.length, 2);
-  await new Promise((r) => setTimeout(r, 40));
+  t.mock.timers.tick(20);
+  await tick();
   assert.equal(gone.spawns[1].child.ended, false, "the old process's wait does not close the new one");
 });
 
