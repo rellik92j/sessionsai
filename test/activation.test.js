@@ -92,6 +92,7 @@ function fakeVscode(state) {
     ProgressLocation: { Notification: 15 },
     StatusBarAlignment: { Left: 1, Right: 2 },
     ConfigurationTarget: { Global: 1 },
+    ExtensionMode: { Production: 1, Development: 2, Test: 3 },
     QuickPickItemKind: { Separator: -1, Default: 0 },
     InputBoxValidationSeverity: { Info: 1, Warning: 2, Error: 3 },
     extensions: { getExtension: (id) => state.extensions?.[id], onDidChange: () => disposable },
@@ -730,6 +731,7 @@ async function activateWithSidebar(state) {
       extensionUri: vscode.Uri.file(extDir),
       ...(globalState ? { globalState } : {}),
       ...(state.globalStorage ? { globalStorageUri: vscode.Uri.file(state.globalStorage) } : {}),
+      ...(state.extensionMode ? { extensionMode: state.extensionMode } : {}),
     });
   } finally {
     Module._load = originalLoad;
@@ -5765,6 +5767,91 @@ test("Chat here with the setting's default follows Claude Code's settings: no fl
     assert.equal(posted('chatState').at(-1).defaultEffort, 'xhigh');
     await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
     assert.deepEqual(state.errors, []);
+  } finally {
+    cp.spawn = realSpawn;
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    await stopStandInsAndRemove(root);
+  }
+});
+
+test('The e2e stand-in variables for claude and the managed settings folder count in development mode only (SA-245)', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-e2e-env-'));
+  const projectsDir = path.join(root, 'claude');
+  const repo = path.join(root, 'repo');
+  const managed = path.join(root, 'managed');
+  const standIn = path.join(root, 'stand-in-claude.mjs');
+  const id = '8a8a8a8a-1111-4222-8333-944455556672';
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const spawned = [];
+  cp.spawn = (exe, args, opts) => {
+    if (exe !== process.execPath || !args.includes('--input-format')) {
+      return realSpawn(exe, args, opts);
+    }
+    spawned.push(args);
+    return realSpawn(process.execPath, ['-e', ''], opts);
+  };
+  const names = ['SESSIONSAI_E2E_CLAUDE', 'SESSIONSAI_E2E_MANAGED_SETTINGS', 'ANTHROPIC_MODEL', 'CLAUDE_CODE_EFFORT_LEVEL'];
+  const savedEnv = Object.fromEntries(names.map((k) => [k, process.env[k]]));
+  delete process.env.ANTHROPIC_MODEL;
+  delete process.env.CLAUDE_CODE_EFFORT_LEVEL;
+  process.env.SESSIONSAI_E2E_CLAUDE = standIn;
+  process.env.SESSIONSAI_E2E_MANAGED_SETTINGS = managed;
+  try {
+    fs.writeFileSync(standIn, '');
+    fs.mkdirSync(managed, { recursive: true });
+    fs.writeFileSync(path.join(managed, 'managed-settings.json'), JSON.stringify({ modelSettings: { haiku: { effortLevel: 'max' } } }));
+    fs.mkdirSync(path.join(repo, '.claude'), { recursive: true });
+    fs.writeFileSync(path.join(repo, '.claude', 'settings.json'), JSON.stringify({ model: 'haiku', effortLevel: 'low' }));
+    const old = new Date(Date.now() - 60_000);
+    const log = path.join(projectsDir, 'C--repo', `${id}.jsonl`);
+    writeSession(path.dirname(log), id, [
+      { type: 'user', message: { content: 'Stand-in variables test' }, cwd: repo, uuid: 'e2e-1', timestamp: old.toISOString() },
+      { type: 'assistant', message: { id: 'm1', model: 'claude-haiku-4-5', content: [{ type: 'text', text: 'Ready.' }] }, uuid: 'e2e-2', timestamp: old.toISOString() },
+    ]);
+    fs.utimesSync(log, old, old);
+    // Production is 1 and Development 2 in the fake's ExtensionMode, as in VS Code's.
+    for (const [extensionMode, development] of [
+      [1, false],
+      [2, true],
+    ]) {
+      spawned.length = 0;
+      const state = {
+        projectsDir,
+        config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none'), claudeCommand: process.execPath },
+        providers: {},
+        commands: {},
+        panels: [],
+        panelPosts: [],
+        errors: [],
+        terminals: [],
+        infos: [],
+        extensionMode,
+      };
+      await activateWithSidebar(state);
+      await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${id}` });
+      const panel = state.panels[0];
+      const html = panel.webview.html.replace(/&quot;/g, '"');
+      const mode = development ? 'development' : 'production';
+      // The managed settings in the stand-in folder fix Haiku's effort in development; in production that folder is
+      // not read, so the project's level is the default.
+      if (development) {
+        assert.match(html, /"defaultEffort":"max"/, mode);
+        assert.match(html, /"effortManaged":true/, mode);
+      } else {
+        assert.doesNotMatch(html, /"defaultEffort":"max"/, `${mode}: the stand-in managed folder was read`);
+      }
+      // The chat starts the stand-in script in development, and claudeCommand in production.
+      await panel.onMessage({ command: 'chatSend', text: 'hello', permissionMode: 'default' });
+      await waitFor(() => spawned.length >= 1, `Claude Code to start in ${mode} mode`);
+      assert.equal(spawned[0][0] === standIn, development, `${mode}: started ${spawned[0].join(' ')}`);
+      await waitFor(() => state.panelPosts.filter((m) => m.type === 'chatState').at(-1)?.running === false, `the process to exit in ${mode} mode`);
+      await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
+      assert.deepEqual(state.errors, [], mode);
+    }
   } finally {
     cp.spawn = realSpawn;
     for (const [k, v] of Object.entries(savedEnv)) {

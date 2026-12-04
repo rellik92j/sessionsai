@@ -7,6 +7,7 @@ import * as vscode from 'vscode';
 import { AgentInfo, claudeNewSessionArgs, claudeResumeArgs, claudeStartArgs, listAgents, Overrides, userAgentsDir } from './agents';
 import { EFFORTS, unsafeClaudeSessionId, userSetValue } from './claudeChat';
 import { claudeDefaults, settingsFiles } from './claudeSettings';
+import { honourE2eEnv } from './e2eEnv';
 import { unsafeCopilotSessionId } from './copilotChat';
 import { formatRelative, isInside } from './format';
 import { buildHandoff, collectHandoffFacts, collectTranscriptFacts } from './handoff';
@@ -189,6 +190,8 @@ function gitStatus(cwd: string): Promise<string | undefined> {
 }
 
 export function activate(context: vscode.ExtensionContext): void {
+  // The e2e stand-in variables count only when the extension is loaded for development or tests (SA-245).
+  honourE2eEnv(context.extensionMode === vscode.ExtensionMode.Development || context.extensionMode === vscode.ExtensionMode.Test);
   const store = new SessionStore(projectsDir(), sourceRoots());
   const model = new SessionModel(store);
   // The tool last chosen in a transcript's message box, per kind of session; it is where the next message goes.

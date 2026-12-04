@@ -41,6 +41,7 @@ import { chatModes, chatSpeaker, chatStateMessage, liveTodos, NoticeButton, rend
 import { COPILOT_EXECUTABLE, CopilotChat, DEFAULT_COPILOT_MODE, isCopilotMode } from './copilotChat';
 import { killTurnTree, turnSpawnOptions } from './copilotProcess';
 import { CommandsProber } from './commandProbe';
+import { e2eEnv } from './e2eEnv';
 import { listMentionFiles } from './fileMentions';
 import { escapeHtml, formatDateTime, formatTokens, formatUsd } from './format';
 import { collectInsights, editsAsDiff, FileTouch, SessionInsights, TodoStatus, TodoTracker, todoTracker, USER_MODIFIED_NOTE } from './insights';
@@ -2946,7 +2947,7 @@ function restoreMessages(messages: readonly ChatMessage[]) {
 
 /**
  * End-to-end tests only (docs/dev/e2e.md): the path of a Node script that stands in for claude.exe in the chat. Unset
- * for every user, and then nothing below changes how the chat starts.
+ * for every user, and then nothing below changes how the chat starts. Ignored in production mode (e2eEnv, SA-245).
  */
 const STAND_IN_ENV = 'SESSIONSAI_E2E_CLAUDE';
 
@@ -2956,7 +2957,7 @@ const STAND_IN_ENV = 'SESSIONSAI_E2E_CLAUDE';
  */
 function spawnChat(exe: string, args: string[], cwd: string | undefined) {
   cwd = cwd && launchFolder(cwd);
-  const standIn = process.env[STAND_IN_ENV];
+  const standIn = e2eEnv(STAND_IN_ENV);
   if (standIn && exe === standIn) {
     return spawn(process.execPath, [standIn, ...args], { cwd, shell: false, windowsHide: true, stdio: 'pipe', env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } });
   }
@@ -3003,7 +3004,7 @@ function chatLaunch(session: SessionInfo, isNew = false): { exe: string; cwd?: s
         : `The session's folder no longer exists (${cwd || 'unknown'}). Claude Code finds a session by the folder it ran in, so it cannot be resumed from here.`,
     };
   }
-  const standIn = process.env[STAND_IN_ENV];
+  const standIn = e2eEnv(STAND_IN_ENV);
   if (standIn) {
     return { exe: standIn, cwd };
   }
@@ -3017,7 +3018,7 @@ function chatLaunch(session: SessionInfo, isNew = false): { exe: string; cwd?: s
  * temp folder, so no project's settings, hooks or CLAUDE.md apply (doc section 11).
  */
 function usageCheckLaunch(): { exe: string } | { error: string } {
-  const standIn = process.env[STAND_IN_ENV];
+  const standIn = e2eEnv(STAND_IN_ENV);
   if (standIn) {
     return { exe: standIn };
   }

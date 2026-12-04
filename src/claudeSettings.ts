@@ -6,6 +6,7 @@
 import { readdirSync, readFileSync } from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { e2eEnv } from './e2eEnv';
 
 /** Where a value came from, highest precedence first (claudeDefaults). */
 export type SettingsSource = 'env' | 'managed' | 'local' | 'project' | 'user';
@@ -374,6 +375,7 @@ export function managedSettingsDir(platform: NodeJS.Platform = process.platform)
 /**
  * End-to-end tests only (docs/dev/e2e.md): a folder that stands in for the managed settings folder, so a scenario can
  * give managed settings without writing to the system's. Unset for every user, and then the system's folder is read.
+ * Ignored in production mode (e2eEnv, SA-245).
  */
 export const MANAGED_STAND_IN_ENV = 'SESSIONSAI_E2E_MANAGED_SETTINGS';
 
@@ -389,7 +391,7 @@ export function settingsFiles(
   listDir: (dir: string) => string[] = listJson,
 ): SettingsFiles {
   const pathOf = platform === 'win32' ? path.win32 : path.posix;
-  const managedDir = env[MANAGED_STAND_IN_ENV] || managedSettingsDir(platform);
+  const managedDir = e2eEnv(MANAGED_STAND_IN_ENV, env) || managedSettingsDir(platform);
   const dropIns = pathOf.join(managedDir, 'managed-settings.d');
   return {
     managed: [pathOf.join(managedDir, 'managed-settings.json'), ...listDir(dropIns).sort().map((f) => pathOf.join(dropIns, f))],
