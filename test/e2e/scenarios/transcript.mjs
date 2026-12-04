@@ -792,6 +792,27 @@ const warmLog = (prompt, tall) => (log) => {
   });
 };
 
+/**
+ * Makes the seeded session's last request two minutes old again, as of now. The logs are seeded when the run starts, so
+ * in a long run the cache has aged by the time a scenario reads the 30-minute row ("no refresh needed in that time"
+ * needs more than 30 minutes left). The menu reads the extension's own copy of the session, not the page, so this waits
+ * for the sidebar's card to show the new time before it returns. Call it before opening the transcript.
+ */
+async function freshenWarmLog(ctx) {
+  const log = logs.get(ctx.id);
+  const from = log.lines.length;
+  log.text((Date.now() - 2 * 60_000 - log.start) / 1000, 'Ready.', {
+    usage: { input_tokens: 10, output_tokens: 50, cache_read_input_tokens: 0, cache_creation_input_tokens: 120_000, cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 120_000 } },
+  });
+  log.flush(ctx.s, from);
+  const side = await sidebar(ctx);
+  await waitFor(
+    "the sidebar card to show the session's new last request",
+    async () => side.$eval(`.card[data-id$=":${ctx.id}"] time[data-t]`, (t, now) => Number(t.dataset.t) > now - 10 * 60_000, Date.now()).catch(() => false),
+    20_000,
+  );
+}
+
 const quickInput = (ctx) => ctx.page.locator('.quick-input-widget');
 
 /** Waits for the workbench picker whose title contains `title`. */
@@ -2130,6 +2151,7 @@ export default {
       prompt: KEEP_WARM_PROMPT,
       log: (info) => logOf(info, warmLog(KEEP_WARM_PROMPT, false)),
       async run(ctx) {
+        await freshenWarmLog(ctx);
         await openTranscript(ctx);
         await waitFor('the cache tile to offer keep-warm', async () => (await cacheView(ctx)).offer);
         let v = await cacheView(ctx);
