@@ -705,12 +705,22 @@ function liveRunFiles({ id, cwd }) {
 }
 
 const noticeText = async (ctx) => (await transcript(ctx)).$eval('#live-elsewhere', (el) => (el.hidden ? '' : el.textContent || ''));
+/** Sets the notice's content width (what its container query measures), not its outer width. */
+const setNoticeWidth = async (ctx, px) =>
+  (await transcript(ctx)).evaluate((w) => {
+    const n = document.getElementById('live-elsewhere');
+    n.style.boxSizing = 'content-box';
+    n.style.width = `${w}px`;
+  }, px);
 /**
- * The notice's rows as drawn: their text, whether each is one line (every part centred on the same height), its
- * elapsed time and the start time on hover, and its tokens.
+ * The notice's rows as drawn in a wide editor: their text, whether each is one line (every part centred on the same
+ * height), its elapsed time and the start time on hover, and its tokens. The e2e window's notice is about 705px
+ * inside, under the 720px cut-off for the short row, so the notice is set wide first (SA-261); it is set again on
+ * every call, in case the page has been drawn afresh. `live-notice-narrow-rows` covers the short row.
  */
-const noticeRows = async (ctx) =>
-  (await transcript(ctx)).$$eval('#live-elsewhere .live-tasks li', (lis) =>
+const noticeRows = async (ctx) => {
+  await setNoticeWidth(ctx, 1000);
+  return (await transcript(ctx)).$$eval('#live-elsewhere .live-tasks li', (lis) =>
     lis.map((li) => {
       const mids = [...li.children].map((c) => {
         const r = c.getBoundingClientRect();
@@ -726,6 +736,7 @@ const noticeRows = async (ctx) =>
       };
     }),
   );
+};
 const cardLive = async (ctx) => (await sidebar(ctx)).$eval(`.card[data-id$=":${ctx.id}"]`, (el) => el.querySelector('.tag.live-elsewhere')?.textContent || '');
 
 /** Waits for the "live elsewhere" modal, checks it names what runs, and closes it with Cancel or `button`. */
@@ -889,13 +900,7 @@ const LIVE_SCENARIOS = [
             inside: shown.every((c) => c.getBoundingClientRect().right <= right + 0.5),
           };
         });
-      /** Sets the notice's content width (what its container query measures), not its outer width. */
-      const setContentWidth = async (px) =>
-        (await transcript(ctx)).evaluate((w) => {
-          const n = document.getElementById('live-elsewhere');
-          n.style.boxSizing = 'content-box';
-          n.style.width = `${w}px`;
-        }, px);
+      const setContentWidth = (px) => setNoticeWidth(ctx, px);
       try {
         await openTranscript(ctx);
         await waitFor('the notice to list the subagent', async () => (await noticeText(ctx)).includes(SUBAGENT), 20_000);
