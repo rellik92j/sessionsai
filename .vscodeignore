@@ -5,6 +5,8 @@ test/**
 scripts/**
 .github/**
 out/**
+# The reports `npm run coverage` writes.
+coverage/**
 **/*.map
 **/*.ts
 tsconfig.json
