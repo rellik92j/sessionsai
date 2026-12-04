@@ -66,7 +66,7 @@ import {
 import { LiveProcess, LiveSessions, LiveTaskProgress, liveWarning, readRunningTasks, renderLiveNotice, RunningTask, settleWaitingFromDisk, tasksOf } from './liveSessions';
 import { launchFolder } from './launchFolder';
 import { changeCounts, editChange, renderChange } from './lineDiff';
-import { canOpenEditDiff, changesByFile, editDiffCalls, editDiffTitle, readEditSides, readWholeChange, wholeChangeTitle } from './loggedEdits';
+import { canOpenEditDiff, changesByFile, editDiffCalls, editDiffTitle, readEditSides, readWholeChange, readWholeChanges, wholeChangeTitle } from './loggedEdits';
 import { fixImageRanges, readLoggedImages } from './loggedImages';
 import { renderLoggedAsk } from './loggedQuestions';
 import { renderLoggedPlan } from './loggedPlans';
@@ -1690,6 +1690,7 @@ export class TranscriptPanels {
       clearTimeout(tab.liveTimer);
       void this.retire(tab);
       void this.diffs.closeAll(tab);
+      forgetReviews(tab);
       if (this.preview === tab) {
         this.preview = undefined;
       } else if (this.pinned.get(tabKey(tab.session, tab.run)) === tab) {
@@ -2020,6 +2021,9 @@ export class TranscriptPanels {
           if (typeof msg.arg === 'string') {
             await openEditDiff(tab, msg.arg);
           }
+          break;
+        case 'reviewChanges':
+          await reviewAllChanges(tab);
           break;
         case 'compareFile':
         case 'showEdits': {
@@ -3235,10 +3239,40 @@ const MAX_EDIT_TEXTS = 40;
 /** What a side no longer kept reads as: a diff tab restored in a new window, say. */
 const EDIT_TEXT_GONE = "This edit's text is not loaded any more. Open its diff again from the transcript.";
 
+/**
+ * The sides of the last few Review all changes (reviewAllChanges), oldest first, each by its URIs' query with the tab it
+ * was opened from. Kept apart from editTexts, so a session with more changed files than that holds still has every
+ * side. Several are kept, so a review opened just before another session's still has its sides when its editor reads
+ * them, and a tab's are dropped when it closes (forgetReviews).
+ */
+const reviews: { tab: TranscriptTab; texts: Map<string, string> }[] = [];
+/** How many reviews' sides are kept. */
+const MAX_REVIEWS = 3;
+
+/** A side of one of the kept reviews, the newest first. */
+function reviewText(query: string): string | undefined {
+  for (let i = reviews.length - 1; i >= 0; i--) {
+    const text = reviews[i].texts.get(query);
+    if (text !== undefined) {
+      return text;
+    }
+  }
+  return undefined;
+}
+
+/** Drops the sides of the reviews opened from a tab, once it has closed. */
+function forgetReviews(tab: TranscriptTab): void {
+  for (let i = reviews.length - 1; i >= 0; i--) {
+    if (reviews[i].tab === tab) {
+      reviews.splice(i, 1);
+    }
+  }
+}
+
 /** Serves the two sides of an edit's diff: read-only text, so the tab closes without asking to save. */
 export function registerEditContentProvider(): vscode.Disposable {
   return vscode.workspace.registerTextDocumentContentProvider(EDIT_SCHEME, {
-    provideTextDocumentContent: (uri) => editTexts.get(uri.query) ?? EDIT_TEXT_GONE,
+    provideTextDocumentContent: (uri) => editTexts.get(uri.query) ?? reviewText(uri.query) ?? EDIT_TEXT_GONE,
   });
 }
 
@@ -3268,15 +3302,22 @@ async function openEditDiff(tab: TranscriptTab, id: string): Promise<void> {
 
 /**
  * The two sides of a diff served from memory (registerEditContentProvider), under the file's own path so the diff has
- * the file's language. `key` names what the diff is of; each side's query is it with the side added.
+ * the file's language. `key` names what the diff is of; each side's query is it with the side added. `store`: where
+ * the sides are kept, editTexts (the last few diffs) unless a review's own map is given.
  */
-function editSidesUris(session: SessionInfo, file: string, key: Record<string, unknown>, sides: { before: string; after: string }): [vscode.Uri, vscode.Uri] {
+function editSidesUris(
+  session: SessionInfo,
+  file: string,
+  key: Record<string, unknown>,
+  sides: { before: string; after: string },
+  store: Map<string, string> = editTexts,
+): [vscode.Uri, vscode.Uri] {
   // The file's full path, with forward slashes, as a URI path: "/C:/repo/app.ts" on Windows.
   const uriPath = `/${resolveSessionPath(session, file).replace(/\\/g, '/').replace(/^\/+/, '')}`;
   const side = (which: 'before' | 'after') => {
     const query = JSON.stringify({ ...key, side: which });
-    editTexts.delete(query);
-    editTexts.set(query, sides[which]);
+    store.delete(query);
+    store.set(query, sides[which]);
     return vscode.Uri.from({ scheme: EDIT_SCHEME, path: uriPath, query });
   };
   const uris: [vscode.Uri, vscode.Uri] = [side('before'), side('after')];
@@ -3314,6 +3355,59 @@ async function showSessionEdits(tab: TranscriptTab, file: FileTouch): Promise<vo
   const why = 'missing' in change && change.missing === 'between' ? NO_FILE_BETWEEN_NOTE : NO_FILE_BEFORE_NOTE;
   const doc = await vscode.workspace.openTextDocument({ content: editsAsDiff(file, why), language: 'diff' });
   await vscode.window.showTextDocument(doc, { preview: true });
+}
+
+/** How many of the files Review all changes could not show its message names before "and N more". */
+const MAX_NAMED_GAPS = 5;
+
+/**
+ * Review all changes (SA-171): every file the session changed, in VS Code's multi-file changes editor titled by the
+ * session, one entry per file with its whole change in the session (readWholeChanges): the sides Show this session's
+ * edits opens, under the same URIs and from the same provider. A file the session created has no left side, so the
+ * editor marks it added. A file whose log lacks what its whole change needs (no file before the session's first change,
+ * or a later change that no longer applies) is left out and named in a message once the editor is open; it never
+ * stops the others showing. The entries are embedded text diffs, so an editor association (Markdown to the preview,
+ * say) does not apply to them.
+ */
+async function reviewAllChanges(tab: TranscriptTab): Promise<void> {
+  const shown = tab.edits;
+  const changed = tab.insights?.changed ?? [];
+  if (!shown || !changed.length) {
+    return;
+  }
+  const wholes = await readWholeChanges(shown.file, new Map(changed.map((f) => [f.path, shown.changes.get(f.path) ?? []])));
+  // The review's sides are kept, however many there are, while it is one of the last MAX_REVIEWS reviews and its tab is
+  // open: the editor reads them as it draws.
+  const store = new Map<string, string>();
+  const resources: [vscode.Uri, vscode.Uri | undefined, vscode.Uri][] = [];
+  const gaps: string[] = [];
+  const cwd = projectPath(tab.session);
+  for (const f of changed) {
+    const change = wholes.get(f.path);
+    if (!change || 'missing' in change) {
+      gaps.push(shortPath(f.path, cwd));
+      continue;
+    }
+    const [left, right] = editSidesUris(tab.session, f.path, { log: shown.file, whole: f.path, changes: change.changes }, change, store);
+    // The entry's own resource is the file on disk, which its Open File opens.
+    resources.push([vscode.Uri.file(resolveSessionPath(tab.session, f.path)), change.created ? undefined : left, right]);
+  }
+  const one = gaps.length === 1;
+  const named = gaps.slice(0, MAX_NAMED_GAPS).join(', ') + (gaps.length > MAX_NAMED_GAPS ? `, and ${gaps.length - MAX_NAMED_GAPS} more` : '');
+  const why = `The log does not record the whole file before the session's edits, or between two of them; Show this session's edits on ${one ? 'it' : 'each'} lists its edits.`;
+  if (!resources.length) {
+    vscode.window.showInformationMessage(`No changed file could be shown: ${named}. ${why}`);
+    return;
+  }
+  reviews.push({ tab, texts: store });
+  if (reviews.length > MAX_REVIEWS) {
+    reviews.shift();
+  }
+  await vscode.commands.executeCommand('vscode.changes', `Changes in ${tab.panel.title}`, resources);
+  if (gaps.length) {
+    // Not awaited: the message stays until dismissed, and the editor is already open.
+    vscode.window.showInformationMessage(`${one ? '1 file' : `${gaps.length} files`} could not be shown: ${named}. ${why}`);
+  }
 }
 
 /** A file the session touched; relative paths are taken from the session's folder. */
@@ -4210,15 +4304,18 @@ function shortPath(file: string, cwd: string): string {
   return file.replace(/\\/g, '/');
 }
 
-/** A collapsible side panel section; rows past SIDE_ROWS hide behind a "Show more" toggle (transcript.js). */
-function sideSection(id: string, icon: string, title: string, rows: string[], open = true): string {
+/**
+ * A collapsible side panel section; rows past SIDE_ROWS hide behind a "Show more" toggle (transcript.js). `action`: a
+ * button in its heading, before the count, whose click does not fold the section (transcript.js).
+ */
+function sideSection(id: string, icon: string, title: string, rows: string[], open = true, action = ''): string {
   if (!rows.length) {
     return '';
   }
   const more = rows.length > SIDE_ROWS ? `<button class="side-more" data-more>Show ${rows.length - SIDE_ROWS} more</button>` : '';
   return `
     <details class="side-section" data-section="${id}"${open ? ' open' : ''}>
-      <summary><i class="codicon codicon-${icon}"></i><span>${title}</span><span class="side-count">${rows.length}</span></summary>
+      <summary><i class="codicon codicon-${icon}"></i><span>${title}</span>${action}<span class="side-count">${rows.length}</span></summary>
       <ul class="side-list">${rows.map((r, i) => (i < SIDE_ROWS ? r : r.replace('<li', '<li hidden data-extra'))).join('')}</ul>
       ${more}
     </details>`;
@@ -4229,6 +4326,8 @@ const countBadge = (n: number) => (n > 1 ? `<span class="side-badge">×${n}</spa
 /** The tooltips of a changed file's two diffs, which say how they differ. */
 const COMPARE_TITLE = 'Compare with before the session: the file at the last commit before the session against the file now, from git, so changes made since show too';
 const SHOW_EDITS_TITLE = "Show this session's edits: the file before the session's first edit against after its last, from the session's log, so changes made since do not show";
+/** The tooltip of the Files changed heading's Review all changes. */
+const REVIEW_ALL_TITLE = "Review all changes: every file's whole change in this session in one multi-file diff, from the session's log";
 
 /**
  * The session's side panel: what it changed and committed, what it used, and its prompts to jump between.
@@ -4269,7 +4368,17 @@ export function renderSideSections(ins: SessionInsights, cwd: string, progress?:
   };
 
   const sections = [
-    sideSection('changed', 'diff-multiple', 'Files changed', ins.changed.map((f) => fileRow(f, true))),
+    sideSection(
+      'changed',
+      // Not diff-multiple: that is the Review all changes button's icon, beside it in the heading.
+      'diff',
+      'Files changed',
+      ins.changed.map((f) => fileRow(f, true)),
+      true,
+      // Every changed file's whole change in one multi-file diff (SA-171), offered when the log has the file before
+      // the session for at least one of them.
+      ins.changed.some((f) => f.beforeLogged) ? `<button class="icon-btn side-head-action" data-cmd="reviewChanges" title="${REVIEW_ALL_TITLE}" aria-label="Review all changes"><i class="codicon codicon-diff-multiple"></i></button>` : '',
+    ),
     sideSection(
       'commits',
       'git-commit',
