@@ -6533,6 +6533,142 @@ test("Session details: a subagent's row shows its tokens and tool uses, and its 
   }
 });
 
+test("a foreground subagent still running shows as running on its card and Agent row, following its own log, until its reply arrives", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-running-card-'));
+  const projectsDir = path.join(root, 'claude');
+  const registry = path.join(root, 'sessions');
+  const noSources = path.join(root, 'none');
+  const id = '0e0e0e0e-1111-4222-8333-944455556666';
+  const AGENT = 'a7777777777777777';
+  // A second run that finished with nothing to say: the same record shapes, under its own id.
+  const DONE = 'a8888888888888888';
+  const runLines = fs.readFileSync(path.join(__dirname, 'fixtures', 'claude-code', 'subagent-progress.jsonl'), 'utf8').split('\n').filter(Boolean);
+  try {
+    const dir = path.join(projectsDir, 'C--repo');
+    const common = { sessionId: id, cwd: 'C:\\repo', version: '2.1.332', isSidechain: false };
+    const agentCall = (msgId, callId, description, uuid, timestamp) => ({
+      ...common,
+      type: 'assistant',
+      message: {
+        id: msgId,
+        role: 'assistant',
+        model: 'claude-opus-4-1',
+        content: [{ type: 'tool_use', id: callId, name: 'Agent', input: { subagent_type: 'general-purpose', description, prompt: `${description}, please.` } }],
+        stop_reason: 'tool_use',
+        usage: { input_tokens: 3, output_tokens: 5 },
+      },
+      uuid,
+      timestamp,
+    });
+    const agentResult = (callId, agentId, text, uuid, timestamp) => ({
+      ...common,
+      type: 'user',
+      message: {
+        role: 'user',
+        content: [
+          {
+            tool_use_id: callId,
+            type: 'tool_result',
+            content: [...(text ? [{ type: 'text', text }] : []), { type: 'text', text: `agentId: ${agentId} (use SendMessage with to: '${agentId}' to continue this agent)` }],
+          },
+        ],
+      },
+      toolUseResult: { status: 'completed', agentId, agentType: 'general-purpose' },
+      uuid,
+      timestamp,
+    });
+    writeSession(dir, id, [
+      { ...common, type: 'user', message: { role: 'user', content: 'Check the prices, then find where tokens are counted.' }, uuid: 'm1', timestamp: '2026-10-05T09:59:50.000Z' },
+      agentCall('msg_main_0', 'toolu_done_agent', 'Check the price table', 'm2', '2026-10-05T09:59:51.000Z'),
+      agentResult('toolu_done_agent', DONE, '', 'm3', '2026-10-05T09:59:55.000Z'),
+      agentCall('msg_main_1', 'toolu_prog_agent', 'Find the token counting', 'm4', '2026-10-05T09:59:59.000Z'),
+    ]);
+    const sub = path.join(dir, id, 'subagents');
+    fs.mkdirSync(sub, { recursive: true });
+    const runLog = path.join(sub, `agent-${AGENT}.jsonl`);
+    fs.writeFileSync(runLog, runLines.slice(0, 6).join('\n') + '\n');
+    fs.writeFileSync(path.join(sub, `agent-${AGENT}.meta.json`), JSON.stringify({ agentType: 'general-purpose', isBuiltIn: true, description: 'Find the token counting', toolUseId: 'toolu_prog_agent' }));
+    fs.writeFileSync(path.join(sub, `agent-${DONE}.jsonl`), runLines.slice(0, 7).join('\n').split(AGENT).join(DONE) + '\n');
+    fs.writeFileSync(path.join(sub, `agent-${DONE}.meta.json`), JSON.stringify({ agentType: 'general-purpose', isBuiltIn: true, description: 'Check the price table', toolUseId: 'toolu_done_agent' }));
+    relocate(dir, 'C:\\repo', path.join(root, 'repo'));
+    fs.mkdirSync(registry, { recursive: true });
+    const regFile = path.join(registry, `${process.pid}.json`);
+    const entry = { pid: process.pid, sessionId: id, cwd: path.join(root, 'repo'), startedAt: Date.parse('2026-10-05T09:00:00.000Z'), kind: 'interactive', entrypoint: 'cli', status: 'busy' };
+    fs.writeFileSync(regFile, JSON.stringify(entry));
+    const state = {
+      projectsDir,
+      config: { copilotDir: noSources, vscodeUserDir: noSources },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+    };
+    const { last, posted } = await activateWithSidebar(state);
+    const card = () => last('state').groups.flatMap((g) => g.sessions).find((c) => c.id === `claude:${id}`);
+    await waitFor(() => card()?.live, 'the card to show the session live');
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${id}` });
+
+    /** The subagent card with this description in `html`: from its message to the next one. */
+    const cardOf = (html, desc) => {
+      const at = html.indexOf(`<span class="subagent-desc">${desc}</span>`);
+      if (at < 0) {
+        return '';
+      }
+      const start = html.lastIndexOf('<div class="msg subagent', at);
+      const end = html.indexOf('<div class="msg ', at);
+      return html.slice(start, end < 0 ? undefined : end);
+    };
+    const RUNNING_ROW = /codicon-loading codicon-modifier-spin status running" title="Running"/;
+    const page = state.panels[0].webview.html;
+    const running = cardOf(page, 'Find the token counting');
+    assert.match(running, /<div class="subagent-reply running"><i class="codicon codicon-loading codicon-modifier-spin"><\/i><span>Running · Bash: npm test<\/span><\/div>/);
+    assert.match(running, /class="pill subagent-pill running"/);
+    assert.doesNotMatch(running, /No reply recorded/);
+    assert.match(cardOf(page, 'Check the price table'), /No reply recorded\./, 'a run that ended without a reply still says so');
+    assert.equal(page.split('status running" title="Running"').length - 1, 1, "only the running call's Agent row shows it running");
+
+    // Its log grows: the card follows with its new step, without the main log changing.
+    const patches = () => state.panelPosts.filter((m) => m.type === 'update' && m.patch).flatMap((m) => m.patch.blocks.map((b) => b.html));
+    const latestCard = () => patches().map((h) => cardOf(h, 'Find the token counting')).filter(Boolean).at(-1) ?? '';
+    /** The block with the Agent call's row, as last sent. */
+    const latestRow = () => patches().filter((h) => h.includes('class="tool-group"') && h.includes('Find the token counting')).at(-1) ?? '';
+    const watcher = state.watchers.find((w) => !w.disposed && w.pattern.pattern === `${id}/subagents/*.jsonl`);
+    fs.appendFileSync(runLog, runLines.slice(6, 10).join('\n') + '\n');
+    watcher.change.forEach((f) => f());
+    await waitFor(() => latestCard().includes('Running · Grep formatTokens'), 'the card to show the new step');
+
+    // The process exits before the run ends: it will not answer now, so the card says no reply was recorded.
+    fs.rmSync(regFile);
+    const regWatcher = state.watchers.find((w) => !w.disposed && w.pattern.base.fsPath === registry);
+    regWatcher.change.forEach((f) => f());
+    await waitFor(() => latestCard().includes('No reply recorded.'), 'the card to stop showing the run as running');
+    assert.doesNotMatch(latestCard(), /subagent-reply running|subagent-pill running/);
+    assert.doesNotMatch(latestRow(), RUNNING_ROW, 'the Agent row is back to no result');
+    assert.match(latestRow(), /status pending" title="No result recorded"/);
+
+    // Live again, then the run ends and its result reaches the main log: the card shows the reply, the row its tick.
+    fs.writeFileSync(regFile, JSON.stringify(entry));
+    regWatcher.change.forEach((f) => f());
+    await waitFor(() => latestCard().includes('Running · Grep formatTokens'), 'the card to show the run running again');
+    fs.appendFileSync(runLog, runLines.slice(10).join('\n') + '\n');
+    fs.appendFileSync(path.join(dir, `${id}.jsonl`), JSON.stringify(agentResult('toolu_prog_agent', AGENT, 'The tile adds prompt and output tokens in renderStats.', 'm5', '2026-10-05T10:00:30.000Z')) + '\n');
+    const sessionWatcher = state.watchers.find((w) => w.pattern.pattern === '*/*.jsonl');
+    const states = posted.filter((m) => m.type === 'state').length;
+    sessionWatcher.change.forEach((f) => f());
+    await waitFor(() => posted.filter((m) => m.type === 'state').length > states, 'the model to reload', 5000);
+    await waitFor(() => latestCard().includes('The tile adds prompt and output tokens in renderStats.'), 'the reply to arrive on the card');
+    assert.match(latestCard(), /<div class="pane-label">Reply<\/div>/);
+    assert.doesNotMatch(latestCard(), /Running|No reply recorded/);
+    await waitFor(() => /status ok" title="Succeeded"/.test(latestRow()), 'the Agent row to show its result');
+    assert.doesNotMatch(latestRow(), RUNNING_ROW);
+    assert.deepEqual(state.errors, []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("Session details: a run whose log changes before it is tied to its Agent call is drawn in once it is, and rows keep updating under writes that never pause", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-progress-late-'));
   const projectsDir = path.join(root, 'claude');

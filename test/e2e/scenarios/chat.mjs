@@ -1783,6 +1783,45 @@ const SCENARIOS = [
     },
   },
   {
+    name: 'foreground-subagent-card',
+    prompt: 'E2E a foreground subagent runs',
+    async run(ctx) {
+      /** The logged subagent card and its Agent call's row, as the page shows them. */
+      const shown = async () =>
+        (await transcript(ctx)).evaluate(() => {
+          const card = [...document.querySelectorAll('.conversation .msg.subagent')].find((m) => (m.textContent || '').includes('Count the stand-in notes'));
+          const row = [...document.querySelectorAll('.conversation details.tool')].find((d) => (d.querySelector('.tool-hint')?.textContent || '').includes('Count the stand-in notes'));
+          return {
+            card: !!card,
+            running: card?.querySelector('.subagent-reply.running')?.textContent || '',
+            pill: !!card?.querySelector('.pill.subagent-pill.running'),
+            none: card?.querySelector('.subagent-reply.none')?.textContent || '',
+            reply: card?.querySelector('.subagent-reply .md')?.textContent || '',
+            row: row?.querySelector('.status')?.getAttribute('title') || '',
+          };
+        });
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, 'Start a foreground subagent to count the notes.');
+      await waitEvent(ctx.s, ctx.id, 'subagent-running');
+      // Mid-turn, before the main log has the call's result: the card says it runs, with its step, and the row agrees.
+      await waitFor('the card to show the subagent running', async () => /^Running/.test((await shown()).running), 15_000);
+      await waitFor('the card to show the subagent on its Bash step', async () => (await shown()).running === 'Running · Bash: wc -l stand-in-notes.txt', 15_000);
+      let s = await shown();
+      assert(s.pill, `the card has no running pill: ${JSON.stringify(s)}`);
+      assert(!s.none, `the running card says "${s.none}"`);
+      assert(s.row === 'Running', `the Agent row's status is "${s.row}" while the subagent runs`);
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'subagent-done'), 'the subagent was done before the card was checked');
+      // Its result arrives: the card shows the reply, the row its tick.
+      await waitEvent(ctx.s, ctx.id, 'subagent-done');
+      await waitFor('the reply on the card', async () => (await shown()).reply.includes('The stand-in notes have three lines.'), 15_000);
+      s = await shown();
+      assert(!s.running && !s.pill && !s.none, `the finished card still says it runs, or no reply: ${JSON.stringify(s)}`);
+      await waitFor('the Agent row to show its result', async () => (await shown()).row === 'Succeeded', 10_000);
+      await waitFor('the chat to be ready again', async () => /^Ready/.test(await chatState(ctx)), 20_000);
+    },
+  },
+  {
     name: 'hook-blocked',
     prompt: 'E2E a hook blocks a command',
     async run(ctx) {
