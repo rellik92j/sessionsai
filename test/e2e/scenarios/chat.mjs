@@ -98,6 +98,10 @@ async function planApproveInto(ctx, before, mode, label, name) {
   assert(buttons[0].startsWith(`${before}:true:`), `the main approve button is not the mode before Plan (${before}): ${buttons.join(', ')}`);
   assert(buttons.filter((b) => b.includes(':true:')).length === 1, `more than one main button: ${buttons.join(', ')}`);
   assert(/Keep planning/.test(await liveText(ctx)), 'no Keep planning on the card');
+  // The logged call is in the transcript as a plan card too, hidden while the chat's own card stands for it (SA-228).
+  const logged = '.conversation .logged-plan';
+  await waitFor('the logged plan to reach the transcript', async () => (await (await transcript(ctx)).locator(logged).count()) === 1, 10_000);
+  assert(!(await (await transcript(ctx)).isVisible(logged)), 'the logged plan shows while the chat card for it waits');
   const button = `${card} button[data-plan-mode="${mode}"]`;
   const text = await (await transcript(ctx)).$eval(button, (el) => el.textContent || '');
   assert(text.includes(label), `the ${mode} button says "${text}", not "${label}"`);
@@ -109,6 +113,11 @@ async function planApproveInto(ctx, before, mode, label, name) {
   await waitFor(`the picker to show ${name}`, async () => (await pickerMode(ctx)) === mode, 5_000);
   await waitFor('the card to say which mode it approved into', async () => new RegExp(`Plan approved: Claude goes on in ${name}`).test(await liveText(ctx)), 5_000);
   await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.i >= from && e.how === 'completed', 15_000);
+  // Once the result is logged and the chat's card has gone, the transcript's card shows the plan, approved.
+  await waitFor('the logged plan to show as approved', async () => {
+    const f = await transcript(ctx);
+    return (await f.isVisible(logged)) && /Plan approved/.test(await f.locator(logged).innerText());
+  }, 10_000);
   // The next turn runs in the same process, which reports the mode in its init: the picker stays on it.
   await send(await transcript(ctx), 'Say hello after the plan.');
   await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.i >= from && e.how === 'completed' && events(ctx.s, ctx.id).filter((x) => x.i >= from && x.event === 'turn-end').length >= 2, 15_000);

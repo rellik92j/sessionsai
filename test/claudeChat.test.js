@@ -1029,6 +1029,8 @@ test('plan mode: ExitPlanMode shows the plan with the approve choices and Keep p
     assert.match(html, /<strong>greeting<\/strong>/, 'the plan is rendered as markdown');
     assert.match(html, /Approve and ask me/);
     assert.match(html, /Keep planning/);
+    // The call's id, so the page hides the transcript's logged card for the same plan while this one waits (SA-228).
+    assert.match(html, /class="chat-permission pending active" data-request="req-plan" data-tool-use="toolu_X1"/);
     const reply = JSON.parse(live.answer('req-plan', approve));
     assert.deepEqual(
       reply.response.response,

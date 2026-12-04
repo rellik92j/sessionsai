@@ -2707,8 +2707,9 @@
    * the text that asks it (SA-227). Once answered and logged, the chat's card goes and the transcript's shows the answers.
    */
   function syncAskCards() {
-    const waiting = new Set([...document.querySelectorAll('#chat-live .chat-ask[data-tool-use]')].map((c) => c.dataset.toolUse));
-    document.querySelectorAll('.conversation .logged-ask[data-ask-call]').forEach((c) => {
+    // A plan waiting for approval is handled the same way (SA-228).
+    const waiting = new Set([...document.querySelectorAll('#chat-live .chat-permission[data-tool-use]')].map((c) => c.dataset.toolUse));
+    document.querySelectorAll('.conversation .logged-ask[data-ask-call], .conversation .logged-plan[data-ask-call]').forEach((c) => {
       c.hidden = waiting.has(c.dataset.askCall);
     });
   }

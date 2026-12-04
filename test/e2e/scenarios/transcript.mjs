@@ -235,6 +235,33 @@ function questionPreviewLog(log) {
   log.text(24, 'A boxed sign with a thicker frame it is.');
 }
 
+// ---------- logged plans ----------
+
+const PLAN_PROMPT = 'E2E transcript plan cards';
+const PLAN_NOTE = 'Call it hello, not greet.';
+const PLAN_REJECTED = "The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). To tell you how to proceed, the user said:\n";
+
+/**
+ * Two ExitPlanMode calls, as test/fixtures/claude-code/exit-plan-mode.jsonl has them: one the user rejected at the
+ * terminal with a note, then one approved, after which Claude Code logs the session's mode (`permission-mode`).
+ */
+function planLog(cwd, log) {
+  const planFile = path.join(cwd, 'a-plan.md');
+  log.user(0, PLAN_PROMPT);
+  const first = log.tool(4, 'ExitPlanMode', { plan: '# Greeting\n\n1. Add a **greet** function.', planFilePath: planFile });
+  log.result(10, first, PLAN_REJECTED + PLAN_NOTE, {
+    isError: true,
+    extra: { toolUseResult: `Error: ${PLAN_REJECTED}${PLAN_NOTE}`, toolDenialKind: 'user-rejected', userFeedback: PLAN_NOTE, permissionDecision: { decision: 'reject', source: 'user_reject' } },
+  });
+  const plan = '# Greeting\n\n1. Add a **hello** function.\n2. Test it.';
+  const second = log.tool(14, 'ExitPlanMode', { plan, planFilePath: planFile });
+  log.result(20, second, `User has approved your plan. You can now start coding.\n\n## Approved Plan:\n${plan}`, { extra: { toolUseResult: { plan, isAgent: false, filePath: planFile } } });
+  log.lines.push(JSON.stringify({ type: 'permission-mode', permissionMode: 'auto', sessionId: log.id }));
+  const bash = log.tool(24, 'Bash', { command: 'npm test', description: 'Run the tests' });
+  log.result(26, bash, '1 passing');
+  log.text(30, 'The hello function is in.');
+}
+
 /**
  * Two Edits whose results log a structuredPatch (docs/dev/claude-stream-json.md section 20): one with two hunks deep in
  * the file, and one long enough to clip. Neither has an originalFile, as for a file of 10,000 characters or more.
@@ -986,6 +1013,39 @@ export default {
         const notes = (await card.locator('.ask-notes').innerText()).replace(/\s+/g, ' ').trim();
         assert(notes === `Notes: ${SIGN_NOTES}`, `the user's notes should show; they read "${notes}"`);
         assert(/Answered/.test(await card.locator('.perm-outcome').innerText()), 'the card says the question was answered');
+      },
+    },
+    {
+      name: 'transcript-plan-cards',
+      prompt: PLAN_PROMPT,
+      log: (info) => logOf(info, (log) => planLog(info.cwd, log)),
+      async run(ctx) {
+        await openTranscript(ctx);
+        const cards = (await page(ctx)).locator('.logged-plan');
+        assert((await cards.count()) === 2, `both plans are drawn as plan cards; found ${await cards.count()}`);
+        assert((await count(ctx, 'details.tool')) === 1, 'only the Bash call is a tool row');
+        assert(/1 tool call\b/.test((await text(ctx, '.tool-group-head')).join(' ')), 'the tool group counts the Bash call alone');
+        // The declined one: not approved, with the note, and nothing that reads as a failure.
+        const declined = (await cards.nth(0).innerText()).replace(/\s+/g, ' ');
+        assert(/Plan not approved/.test(declined) && declined.includes(`You said: ${PLAN_NOTE}`), `the declined card reads "${declined}"`);
+        assert(!/Failed/.test(declined), 'the declined plan does not read as failed');
+        assert((await count(ctx, '.failed-count, .status.error')) === 0, 'no failed or declined tool marks');
+        // The approved one: the plan as markdown, and the mode the session went on in.
+        const approved = cards.nth(1);
+        assert((await approved.locator('.perm-plan h1').innerText()).trim() === 'Greeting', 'the plan heading is drawn as a heading');
+        assert((await approved.locator('.perm-plan strong').innerText()).trim() === 'hello', 'the plan is drawn as markdown');
+        assert(/Plan approved: Claude went on in Auto/.test(await approved.locator('.perm-outcome').innerText()), 'the card says it was approved, and into which mode');
+        // Hiding tool calls leaves the plans.
+        const frame = await page(ctx);
+        try {
+          await frame.click('.hero .switch');
+          await waitFor('the tool calls to hide', async () => !(await (await page(ctx)).isVisible('.tool-group')));
+          assert(await (await page(ctx)).locator('.logged-plan').nth(1).isVisible(), 'the plan stays when the tool calls hide');
+        } finally {
+          const again = await page(ctx);
+          if (await again.$eval('body', (b) => b.classList.contains('hide-tools'))) await again.click('.hero .switch');
+        }
+        await waitFor('the tool calls to show again', async () => (await page(ctx)).isVisible('.tool-group'));
       },
     },
     {

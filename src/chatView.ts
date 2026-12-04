@@ -416,7 +416,9 @@ function renderPermission(p: PermissionPiece, active: boolean, diff?: CardDiffSt
     const note = p.note ? `<div class="perm-sub perm-note-sent">You said: ${escapeHtml(p.note)}</div>` : '';
     foot = `<div class="perm-outcome denied"><i class="codicon codicon-circle-slash"></i><span>${plan ? 'Plan not approved' : 'Denied'}${p.why ? `. ${escapeHtml(p.why)}` : ''}</span></div>${note}`;
   }
-  return `<div class="chat-permission ${p.state}${active ? ' active' : ''}" data-request="${rid}" role="group" aria-label="${plan ? 'Plan approval' : `Permission for ${escapeHtml(p.toolName)}`}"><div class="perm-head">${head}</div>${desc}${blocked}${body}${foot}</div>`;
+  // A plan card's call id, so the page hides the transcript's card for the same plan while this one stands for it (SA-228).
+  const call = plan && p.toolUseId ? ` data-tool-use="${escapeHtml(p.toolUseId)}"` : '';
+  return `<div class="chat-permission ${p.state}${active ? ' active' : ''}" data-request="${rid}"${call} role="group" aria-label="${plan ? 'Plan approval' : `Permission for ${escapeHtml(p.toolName)}`}"><div class="perm-head">${head}</div>${desc}${blocked}${body}${foot}</div>`;
 }
 
 /**
