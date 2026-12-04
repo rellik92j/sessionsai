@@ -1831,6 +1831,63 @@ const SCENARIOS = [
     },
   },
   {
+    // SA-233: a foreground subagent reports through SubagentHandback. Its report reaches the main thread as a message
+    // Claude Code replays as its own, and the turn goes on. A message queued meanwhile stays queued until the turn ends.
+    name: 'subagent-handback-keeps-turn-running',
+    prompt: 'E2E a foreground subagent hands back mid-turn',
+    async run(ctx) {
+      const queued = 'Then tell me what it found.';
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, 'Start a foreground subagent that hands back its report.');
+      await waitEvent(ctx.s, ctx.id, 'subagent-running');
+      await send(await transcript(ctx), queued);
+      await waitFor('the message to show as queued', async () => (await queuedShown(ctx)).some((t) => t.includes(queued)), 5_000);
+      // The report comes back mid-turn, and the turn carries on with a tool call.
+      await waitEvent(ctx.s, ctx.id, 'handback', undefined, 20_000);
+      await waitEvent(ctx.s, ctx.id, 'after-handback-tool', undefined, 5_000);
+      // Past a log read (1.5 s after a change), which is where a misplaced replay would have shown.
+      await new Promise((r) => setTimeout(r, 1_800));
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-end'), 'the turn ended before the checks: the stand-in tool is too quick for them');
+      assert((await queuedShown(ctx)).some((t) => t.includes(queued)), `the queued message no longer shows as queued after the hand-back: ${JSON.stringify(await queuedShown(ctx))}`);
+      assert(!(await liveText(ctx)).includes('agent-message'), 'the hand-back shows as a message of the user');
+      assert(await (await transcript(ctx)).isVisible('#chat-stop'), 'Stop is hidden while the turn runs');
+      assert(/working… 1 queued/.test(await chatState(ctx)), `the chat bar says "${await chatState(ctx)}"`);
+      assert((await sendLabel(ctx)) === 'Queue', `the Send button reads "${await sendLabel(ctx)}", not Queue`);
+      // Only the turn's end sends the queued message, as a turn of its own, and shows it once.
+      const start = await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text === queued, 30_000);
+      assert(events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end' && e.i < start.i).length === 1, 'the queued message went before the turn ended');
+      await waitFor('the chat to be ready again', async () => /^Ready/.test(await chatState(ctx)), 30_000);
+      await waitFor('the queued message to show once', async () => (await userBubbles(ctx, queued)) === 1, 15_000);
+    },
+  },
+  {
+    // SA-233: a background agent reports back after the turn that started it has ended. Claude Code starts a turn of its
+    // own for the report; the chat shows it running, and a message typed meanwhile waits for it.
+    name: 'background-agent-handback-turn-runs',
+    prompt: 'E2E a background agent reports back between turns',
+    async run(ctx) {
+      const typed = 'What did it find?';
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, 'Start a background agent to count the notes.');
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 20_000);
+      await waitFor('the chat to be ready after the first turn', async () => /^Ready/.test(await chatState(ctx)), 10_000);
+      await waitEvent(ctx.s, ctx.id, 'handback-turn-start', undefined, 15_000);
+      await waitFor('Stop to show for the turn Claude Code started', async () => (await transcript(ctx)).isVisible('#chat-stop'), 5_000);
+      assert(/working…/.test(await chatState(ctx)), `the chat bar says "${await chatState(ctx)}"`);
+      await send(await transcript(ctx), typed);
+      await waitFor('the message to show as queued', async () => (await queuedShown(ctx)).some((t) => t.includes(typed)), 5_000);
+      assert(!(await liveText(ctx)).includes('agent-message'), 'the report shows as a message of the user');
+      // It goes once that turn has ended, as a turn of its own.
+      const start = await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text === typed, 30_000);
+      const ends = events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end' && e.i < start.i).length;
+      assert(ends === 2, `${ends} turns had ended before the message went, not 2`);
+      await waitFor('the chat to be ready again', async () => /^Ready/.test(await chatState(ctx)), 30_000);
+      await waitFor('the typed message to show once', async () => (await userBubbles(ctx, typed)) === 1, 15_000);
+    },
+  },
+  {
     name: 'hook-blocked',
     prompt: 'E2E a hook blocks a command',
     async run(ctx) {

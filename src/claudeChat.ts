@@ -949,6 +949,11 @@ export interface TurnEnd {
   cost?: number;
   durationMs?: number;
   interrupted: boolean;
+  /**
+   * The turn was not one the chat sent: its only replay was Claude Code's own (a hand-back or a notification), and no
+   * message of the chat's was replayed in it (doc section 1a). A message sent that it did not take in runs next.
+   */
+  foreign?: boolean;
 }
 
 /** What applying one stdout event asks of the process: a line to write back, a turn that ended, the session's mode. */
@@ -1004,6 +1009,26 @@ function inputJson(input: unknown): string {
   } catch {
     return '';
   }
+}
+
+/** How a message Claude Code put in itself starts: a subagent's hand-back, or a background task's notification. */
+const HARNESS_PROMPT = /^(?:[^<\n]*\n)?<(?:agent-message[\s>]|task-notification>)/;
+
+/**
+ * Whether a replayed user message is one the chat wrote (or the user typed through Remote Control), not one Claude Code
+ * put in itself. A subagent's hand-back is replayed with `isSynthetic: true` and an `origin` of kind `peer`, and a task
+ * notification's queued command has an `origin` of kind `task-notification` (doc section 1a); a typed one has neither,
+ * or kind `human`. The text is checked too, for a CLI that leaves the fields out.
+ */
+export function ownReplay(ev: Record<string, unknown>): boolean {
+  if (ev.isSynthetic === true) {
+    return false;
+  }
+  const origin = obj(ev.origin);
+  if (origin && origin.kind !== 'human') {
+    return false;
+  }
+  return !HARNESS_PROMPT.test(promptText(obj(ev.message)?.content).trimStart());
 }
 
 /** The text of a tool result's content: a string, or text blocks. */
@@ -1310,6 +1335,9 @@ export class LiveChat {
   /** The texts of messages settleEarly took as answered with no replay seen: one that comes late is not another's. */
   private settled: string[] = [];
 
+  /** The running turn's replays: of a message the chat wrote (`own`), and of one Claude Code put in itself (`other`). */
+  private turnReplays: { own?: boolean; other?: boolean } = {};
+
   /** Nothing reached Claude (the process would not start): every message not yet in the log goes. */
   dropUnsent(): void {
     this.pieces = this.pieces.filter((p) => !(p.kind === 'user' && !p.uuid));
@@ -1347,6 +1375,15 @@ export class LiveChat {
       case 'assistant':
         return { changed: this.assistant(ev), request: requestUsage(ev.message) };
       case 'user':
+        if (ev.isReplay === true && !ownReplay(ev)) {
+          // Claude Code's own message (a subagent's hand-back, a task notification) is no message of the chat's: it
+          // must not take a bubble's place, above all not a queued one's, which would then look sent (SA-233).
+          this.turnReplays.other = true;
+          return { changed: false };
+        }
+        if (ev.isReplay === true) {
+          this.turnReplays.own = true;
+        }
         return { changed: this.user(ev) };
       case 'result':
         return this.result(ev);
@@ -1641,12 +1678,17 @@ export class LiveChat {
       (this.interrupting || /^aborted/.test(str(ev.terminal_reason) ?? '') || (ev.subtype === 'error_during_execution' && ev.stop_reason == null && !(Array.isArray(ev.errors) && ev.errors.length)));
     this.interrupting = false;
     this.results++;
+    // Only a turn that replayed Claude Code's own message and none of the chat's is taken for another's: a turn with no
+    // replay at all (a local command) is the chat's, as it always was. A failed or stopped one ends the chat's too.
+    const foreign = !!this.turnReplays.other && !this.turnReplays.own && !isError;
+    this.turnReplays = {};
     const end: TurnEnd = {
       isError: isError && !interrupted,
       error: isError && !interrupted ? resultError(ev) : undefined,
       cost: turnCost(ev),
       durationMs: typeof ev.duration_ms === 'number' ? ev.duration_ms : undefined,
       interrupted,
+      ...(foreign ? { foreign } : {}),
     };
     // Claude Code is no longer waiting on a card still open (an interrupted turn): it can no longer be answered.
     this.abandonPending('The turn ended before it was answered.');
@@ -1662,9 +1704,9 @@ export class LiveChat {
       }
     }
     for (const p of this.pieces) {
-      if (p.kind === 'user' && (p.queued || (p.early && !p.uuid))) {
+      if (p.kind === 'user' && (p.queued || (p.early && !p.uuid) || (foreign && !p.uuid))) {
         // A user message still waiting stays: it is the next turn. So does one sent with Send now that this turn did not
-        // take in: Claude Code runs it next (doc section 1).
+        // take in: Claude Code runs it next (doc section 1). And one sent while Claude Code ran a turn of its own first.
         p.expire = undefined;
       } else if (p.kind === 'user' && p.early) {
         // One this turn took in goes at the next log read, which has it as a queued command, whatever uuid that names.
@@ -3164,10 +3206,11 @@ export class ClaudeChat implements SessionChat {
         this.remote = { ...this.remote, bridge: r.bridge };
         changed = true;
       }
-      if (r.init && !this.busy && this.remote.state !== 'off' && this.child && !this.closing) {
-        // `init` opens every turn (doc section 2). One the chat did not send came through Remote Control: the chat
-        // counts it as running, so Stop works and a message typed meanwhile waits for it.
-        this.opts.log('A turn started through Remote Control.');
+      if (r.init && !this.busy && this.child && !this.closing) {
+        // `init` opens every turn (doc section 2). One the chat did not send came through Remote Control, or Claude Code
+        // started it for a background agent's hand-back or a task's notification (doc section 1a). The chat counts it
+        // as running, so Stop works and a message typed meanwhile waits for it (SA-233).
+        this.opts.log(this.remote.state !== 'off' ? 'A turn started through Remote Control.' : 'A turn started that the chat did not send (a background task or agent reported back).');
         this.busy = true;
         this.requests = new Map();
         changed = true;
@@ -3257,6 +3300,19 @@ export class ClaudeChat implements SessionChat {
    * next turn (doc section 1), so the chat stays busy for it, and nothing queued is written before its `result`.
    */
   private turnEnded(end: TurnEnd): void {
+    if (this.child && this.inFlight !== undefined && end.foreign) {
+      // A turn Claude Code ran for a hand-back or a notification it had queued before the chat's message came: its
+      // replay was Claude Code's own and the message's never came. The message runs as the next turn (doc section 1a),
+      // so the chat stays busy for it, as for a message sent with Send now.
+      this.opts.log('A turn the chat did not send ended first: the message sent runs as the next one.');
+      this.lastTurn = { cost: end.cost, durationMs: end.durationMs };
+      this.opts.onTurnEnd?.({ ...end, model: this.initModel, requests: [...this.requests.values()] });
+      this.requests = new Map();
+      this.stopEarlyWait();
+      this.earlyWait = setTimeout(() => this.earlyTurnMissed(), this.opts.earlyTurnWaitMs ?? EARLY_TURN_WAIT_MS);
+      this.earlyWait.unref?.();
+      return;
+    }
     this.inFlight = undefined;
     this.lastTurn = { cost: end.cost, durationMs: end.durationMs, error: end.isError || undefined, interrupted: end.interrupted || undefined };
     const requests = [...this.requests.values()];
@@ -3279,6 +3335,7 @@ export class ClaudeChat implements SessionChat {
       return;
     }
     this.opts.log('No turn started for the message sent with Send now: taking it as answered.');
+    this.inFlight = undefined;
     this.live.settleEarly();
     this.early.clear();
     this.afterTurn();

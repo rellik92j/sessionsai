@@ -128,6 +128,59 @@ after the `result` otherwise. Writing a queued message early would get it to Cla
 is written, neither the chat nor an interrupt can take it back, which is why the chat holds its queue itself (above).
 Both probes used Claude Code `2.1.332`; a newer CLI that delivers lines differently would need probing again.
 
+## 1a. Subagent hand-backs and background tasks (SA-233)
+
+Probed on 2026-12-03 with Claude Code `2.1.336`, `haiku` for the main thread, a custom agent from `--agents` (Bash
+and Read, `opus`), `--permission-mode auto`, `--replay-user-messages`, and a throwaway folder and sessions. In auto
+mode a subagent reports through the **SubagentHandback** tool rather than its last text, as the orchestrator's
+workers do; in the three runs without `--permission-mode auto` it did not. Seven runs, each one turn plus whatever
+Claude Code ran by itself afterwards.
+
+**A foreground subagent's report comes back as a message Claude Code puts in itself.** With `run_in_background: false`
+the Agent call is an ordinary tool call: the turn stays open until the subagent is done, however long that takes. The
+subagent's own events carry `parent_tool_use_id` (the Agent call's id), and so does a `tool_progress` heartbeat every
+30 s; `system` events `task_started`, `task_progress`, `task_updated`, `task_notification` and
+`background_tasks_changed` come with none. When the subagent calls SubagentHandback, the main thread gets, in order:
+
+1. the Agent call's `tool_result`, which only points at the report ("This agent's report was delivered to you as a
+   message from …"), with `tool_use_result.handback: "send"`;
+2. the replay of each line the chat wrote meanwhile (Send now, section 1), as usual;
+3. the report, as a replayed user message with `isSynthetic: true` and an `origin` of kind `peer`:
+
+```json
+{"type":"user","message":{"role":"user","content":"<agent-message from=\"<agent-id>\">\n[Subagent hand-back] The text below is the final report of a subagent … The report follows:\n  <report>\n</agent-message>"},"session_id":"<session-id>","parent_tool_use_id":null,"uuid":"<uuid>","timestamp":"…","isReplay":true,"isSynthetic":true,"origin":{"kind":"peer","from":"<agent-id>","senderTaskId":"<agent-id>","body":"…","handback":true,"handbackReportText":"<report>","name":"<agent type>","handbackToolUseId":"toolu_…"}}
+```
+
+Then the turn goes on (more tool calls, a reply) and ends with **one** `result`. Nothing in between looks like a turn's
+end: no `result`, no `init`. The log has the report as a `queued_command` attachment with the same `origin` (its
+`source_uuid` is the replay's `uuid`, as for Send now), between a `queue-operation` `enqueue` and a `remove` with
+`reason: "absorbed_mid_turn"`. No log record has the replay's `uuid` as its own.
+
+A background task the subagent started (`run_in_background` on its Bash call) reports to the subagent, not the main
+thread: the main log gets an `enqueue` and an `absorbed_mid_turn` `remove` for its `<task-notification>`, and stdout
+only a `system` `task_notification` with `owned_by_subagent: true`.
+
+**A background agent's report starts a turn of its own.** With `run_in_background: true` the Agent call's result says
+"Async agent launched successfully." at once and the turn ends. When the agent hands back, Claude Code, its stdin still
+open, runs a turn nobody wrote to stdin: `system` `task_notification` (with `handback: "send"`), then `init`, the
+report's replay as above but starting "Another Claude session sent a message:\n<agent-message …", the reply, and a
+`result` with the next `result_index`. A task notification can start such a turn too, with no replay at all. In one
+run an `init` and a `result` with nothing between them followed.
+
+**What the chat does with this.**
+
+- A replay with `isSynthetic`, or an `origin` whose kind is not `human`, or text that starts with `<agent-message` or
+  `<task-notification>` (`ownReplay` in `src/claudeChat.ts`), is none of the chat's messages. It names no bubble.
+  Before, it took the first bubble without a uuid, which mid-turn is a queued one: that message lost its **queued**
+  pill and its Edit and Remove while still waiting in the chat's queue, and its bubble never left the pending part,
+  since no log record has the report's uuid.
+- An `init` while the chat is idle counts the turn as running, whatever started it (before, only with Remote Control
+  on, section 10). So Stop shows, and a message typed meanwhile is queued behind it, not written into it.
+- A message the chat writes just as such a turn starts may run after it, as its own turn (section 1). A `result` whose
+  turn replayed only Claude Code's own message, and not the one the chat sent, is that other turn's. The chat stays
+  busy, as it does for Send now, until the message's own `result`, or until no `init` has come within 10 s. A failed
+  or stopped turn, or one with no replay at all (a local command), still ends the chat's turn as before.
+
 ## 2. The stdout events
 
 Every stdout line is one JSON object with a `type`. Every type below except `control_response` carries
