@@ -5775,6 +5775,119 @@ test("Chat here with the setting's default follows Claude Code's settings: no fl
   }
 });
 
+test("Chat here: Default on the effort chip restarts a process that was given a level, with no --effort, so it runs at its settings' level (SA-242)", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-effort-default-'));
+  const projectsDir = path.join(root, 'claude');
+  const repo = path.join(root, 'repo');
+  const ID = '8a8a8a8a-1111-4222-8333-944455556680';
+  // A stand-in for claude.exe: records its stdin, ends each turn with a result, and answers apply_flag_settings with
+  // the empty success Claude Code gives (doc section 16a).
+  const standIn = path.join(root, 'stand-in.js');
+  fs.writeFileSync(
+    standIn,
+    `const fs = require('fs');
+const stdinLog = ${JSON.stringify(root)} + '/stdin-' + process.pid + '.log';
+let buf = '';
+const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+process.stdin.on('data', (d) => {
+  buf += d;
+  let i;
+  while ((i = buf.indexOf('\\n')) >= 0) {
+    const line = buf.slice(0, i);
+    buf = buf.slice(i + 1);
+    fs.appendFileSync(stdinLog, line + '\\n');
+    const msg = JSON.parse(line);
+    if (msg.type === 'user') {
+      out({ type: 'result', subtype: 'success', is_error: false, result: 'ok', duration_ms: 5 });
+    } else if (msg.type === 'control_request' && msg.request.subtype === 'apply_flag_settings') {
+      out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: {} } });
+    }
+  }
+});
+process.stdin.on('end', () => setTimeout(() => process.exit(0), 50));
+setInterval(() => {}, 1000);
+`,
+  );
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const spawned = [];
+  cp.spawn = (exe, args, opts) => {
+    if (exe !== process.execPath || !args.includes('--input-format')) {
+      return realSpawn(exe, args, opts);
+    }
+    const child = realSpawn(process.execPath, [standIn], opts);
+    spawned.push({ args, child });
+    return child;
+  };
+  const alive = (child) => child.exitCode === null && child.signalCode === null;
+  const savedEnv = process.env.CLAUDE_CODE_EFFORT_LEVEL;
+  delete process.env.CLAUDE_CODE_EFFORT_LEVEL;
+  try {
+    fs.mkdirSync(path.join(repo, '.claude'), { recursive: true });
+    fs.writeFileSync(path.join(repo, '.claude', 'settings.json'), JSON.stringify({ effortLevel: 'low' }));
+    const log = path.join(projectsDir, 'C--repo', `${ID}.jsonl`);
+    const old = new Date(Date.now() - 60_000);
+    writeSession(path.dirname(log), ID, [
+      { type: 'user', message: { content: 'Start the effort default test' }, cwd: repo, uuid: 'ed-1', timestamp: old.toISOString() },
+      { type: 'assistant', message: { id: 'm1', model: 'claude-opus-5-5', content: [{ type: 'text', text: 'Ready.' }] }, uuid: 'ed-2', timestamp: old.toISOString() },
+    ]);
+    fs.utimesSync(log, old, old);
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none'), claudeCommand: process.execPath },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    await activateWithSidebar(state);
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ID}` });
+    const panel = state.panels[0];
+    const posted = (type) => state.panelPosts.filter((m) => m.type === type);
+    const stdin = (n) => {
+      const file = path.join(root, `stdin-${spawned[n].child.pid}.log`);
+      return fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+    };
+    const effortSets = (n) => stdin(n).filter((m) => m.request?.subtype === 'apply_flag_settings');
+
+    await panel.onMessage({ command: 'chatSend', text: 'hello' });
+    await waitFor(() => spawned.length === 1 && stdin(0).some((m) => m.type === 'user') && posted('chatState').at(-1)?.busy === false, 'the first turn to end');
+    assert.ok(!spawned[0].args.includes('--effort'), 'nothing picked: no --effort');
+
+    // A level goes to the running process as apply_flag_settings, with no restart.
+    await panel.onMessage({ command: 'chatEffort', effort: 'high' });
+    await waitFor(() => effortSets(0).length === 1, 'the effort request');
+    assert.deepEqual(effortSets(0)[0].request.settings, { effortLevel: 'high' });
+    assert.ok(alive(spawned[0].child));
+
+    // Default sends no null (Claude Code would run at the model's own default): the process is closed between turns.
+    await panel.onMessage({ command: 'chatEffort', effort: '' });
+    assert.equal(posted('chatState').at(-1).effort, '', 'back to Default');
+    assert.equal(posted('chatState').at(-1).defaultEffort, 'low', "the chip's Default is the settings' level");
+    await waitFor(() => !alive(spawned[0].child), 'the process given a level to exit');
+    assert.equal(effortSets(0).length, 1, 'no apply_flag_settings for Default');
+
+    // The next message resumes the conversation in a process with no --effort, which runs at the settings' level.
+    await panel.onMessage({ command: 'chatSend', text: 'again' });
+    await waitFor(() => spawned.length === 2 && stdin(1).some((m) => m.type === 'user'), 'the second message to reach the new process');
+    assert.equal(spawned[1].args[spawned[1].args.indexOf('--resume') + 1], ID);
+    assert.ok(!spawned[1].args.includes('--effort'), spawned[1].args.join(' '));
+    assert.deepEqual(effortSets(1), []);
+    assert.deepEqual(stdin(1).filter((m) => m.type === 'user').map((m) => m.message.content), ['again']);
+
+    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
+    assert.deepEqual(state.errors, []);
+  } finally {
+    cp.spawn = realSpawn;
+    if (savedEnv === undefined) delete process.env.CLAUDE_CODE_EFFORT_LEVEL;
+    else process.env.CLAUDE_CODE_EFFORT_LEVEL = savedEnv;
+    await stopStandInsAndRemove(root, spawned.map((s) => s.child));
+  }
+});
+
 test("following Claude Code's settings: the mode picker's tooltip names the settings file only while Claude Code reports the mode it gives (SA-209)", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-reported-mode-'));
   const projectsDir = path.join(root, 'claude');

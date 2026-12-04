@@ -3144,7 +3144,6 @@ test('the effort picker offers the levels; a level is passed as --effort, for a 
     request_id: 'effort-1',
     request: { subtype: 'apply_flag_settings', settings: { effortLevel: 'high' } },
   });
-  assert.deepEqual(JSON.parse(setEffortLine('effort-2', undefined)).request.settings, { effortLevel: null }, 'Default is null');
 });
 
 test('a picked effort applies from the first turn of a new session, and goes on every --resume', async () => {
@@ -3178,7 +3177,7 @@ test('a picked effort applies from the first turn of a new session, and goes on 
   assert.ok(!odd.spawns[0].args.includes('--effort'));
 });
 
-test('picking an effort between turns sets the running process with apply_flag_settings, no restart; Default sends null', async () => {
+test('picking an effort between turns sets the running process with apply_flag_settings, no restart', async () => {
   const { chat, spawns, logs } = makeChat();
   chat.send('Say ok.');
   await tick();
@@ -3192,17 +3191,110 @@ test('picking an effort between turns sets the running process with apply_flag_s
   assert.equal(chat.chosenEffort, 'high');
   child.say(effortReply(true, req.request_id));
   assert.ok(logs.some((l) => /set the effort to high/.test(l)));
-  // The same level again sends nothing; Default sends null.
+  // The same level again sends nothing, and neither does an unknown one.
   chat.setEffort('high');
-  assert.equal(effortRequests(child).length, 1);
-  chat.setEffort(undefined);
-  assert.deepEqual(effortRequests(child)[1].request.settings, { effortLevel: null });
-  assert.equal(chat.chosenEffort, undefined);
   chat.setEffort('bogus');
-  assert.equal(effortRequests(child).length, 2, 'an unknown level is ignored');
+  assert.equal(effortRequests(child).length, 1, 'an unknown level is ignored');
+  chat.setEffort('low');
+  assert.deepEqual(effortRequests(child)[1].request.settings, { effortLevel: 'low' });
   chat.send('Say ok again.');
   await tick();
   assert.equal(spawns.length, 1, 'no restart');
+});
+
+// SA-242: `{ effortLevel: null }` puts Claude Code 2.1.336 on the model's own default, not its settings' level, and no
+// request puts it back on the settings' level. So Default restarts a process that was given a level, with no --effort.
+
+test('Default between turns, after a level was sent, restarts the process with no --effort and sends no request', async () => {
+  const { chat, spawns, logs } = makeChat();
+  chat.send('hi');
+  await tick();
+  const { child } = spawns[0];
+  child.say(result());
+  await tick();
+  chat.setEffort('high');
+  const [req] = effortRequests(child);
+  child.say(effortReply(true, req.request_id));
+  chat.setEffort(undefined);
+  assert.equal(chat.chosenEffort, undefined);
+  assert.equal(effortRequests(child).length, 1, 'no apply_flag_settings for Default');
+  assert.ok(child.ended, 'closed at once, between turns');
+  assert.ok(logs.some((l) => /Effort: default \(was high\): restarting Claude Code between turns/.test(l)));
+  chat.send('again');
+  await tick();
+  await tick();
+  assert.equal(spawns.length, 2);
+  assert.equal(spawns[1].args[spawns[1].args.indexOf('--resume') + 1], 'sess-0001', 'the conversation goes on');
+  assert.ok(!spawns[1].args.includes('--effort'), 'no --effort: Claude Code runs at its settings level');
+  assert.deepEqual(effortRequests(spawns[1].child), []);
+  assert.deepEqual(spawns[1].child.users(), ['again']);
+});
+
+test('Default on a process started with --effort restarts it too, and during a turn only after its result', async () => {
+  const { chat, spawns } = makeChat({ effort: 'max' });
+  chat.send('first');
+  await tick();
+  const { child } = spawns[0];
+  assert.equal(argEffort(spawns[0].args), 'max');
+  chat.setEffort(undefined);
+  chat.send('second');
+  await tick();
+  assert.equal(child.ended, false, 'never halfway through a turn');
+  assert.equal(chat.status.sendNow, undefined, 'a restart is due, so no Send now');
+  // A mode picked and picked back in the same turn does not cancel it (SA-177).
+  chat.setMode('acceptEdits');
+  chat.setMode('ask');
+  child.say(result());
+  await tick();
+  assert.ok(child.ended, 'closed once the turn is over');
+  assert.deepEqual(effortRequests(child), [], 'no apply_flag_settings for Default');
+  await tick();
+  await tick();
+  assert.equal(spawns.length, 2);
+  assert.ok(!spawns[1].args.includes('--effort'));
+  assert.deepEqual(spawns[1].child.users(), ['second']);
+});
+
+test('Default with a level still waiting for the turn to end drops the level and restarts nothing', async () => {
+  const { chat, spawns, logs } = makeChat();
+  chat.send('first');
+  await tick();
+  const { child } = spawns[0];
+  chat.setEffort('high');
+  chat.setEffort(undefined);
+  chat.send('second');
+  child.say(result());
+  await tick();
+  assert.deepEqual(effortRequests(child), [], 'the level never went, so nothing is sent');
+  assert.equal(child.ended, false, 'and the process stays');
+  assert.equal(spawns.length, 1);
+  assert.deepEqual(child.users(), ['first', 'second']);
+  assert.ok(logs.some((l) => /^Effort: default \(was high\)\.$/.test(l)));
+});
+
+test('Default with no process up only changes the pick: the next process starts with no --effort', async () => {
+  const { chat, spawns } = makeChat({ effort: 'low' });
+  chat.setEffort(undefined);
+  assert.equal(chat.chosenEffort, undefined);
+  chat.send('hi');
+  await tick();
+  const { child } = spawns[0];
+  assert.ok(!spawns[0].args.includes('--effort'));
+  child.say(result());
+  await tick();
+  // Started with no --effort, so a level picked and dropped in one go leaves it as it is.
+  chat.send('more');
+  await tick();
+  chat.setEffort('medium');
+  chat.setEffort(undefined);
+  child.say(result());
+  await tick();
+  assert.equal(child.ended, false);
+  assert.deepEqual(effortRequests(child), []);
+  // Once a level was sent, Default restarts it.
+  chat.setEffort('medium');
+  chat.setEffort(undefined);
+  assert.ok(child.ended);
 });
 
 test('an effort picked during a turn is sent once the turn ends, before the queued message', async () => {

@@ -4325,11 +4325,73 @@ const SCENARIOS = [
       const again = await waitFor('a second claude process', () => events(ctx.s, ctx.id).filter((e) => e.event === 'start')[1], 15_000);
       assert(again.args.includes('--resume') && argAfter(again.args, '--effort') === 'low', `the next chat started with ${again.args.join(' ')}`);
       await waitFor('the fourth turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 4, 20_000);
-      // Back to Default: the running process goes back to Claude Code's own level.
+      // Back to Default (SA-242): no request, since null would leave Claude Code at the model's own level, not its
+      // settings'. The process, started at low, is closed between turns, and the next message resumes with no --effort.
+      await waitFor('the chat to be ready', async () => /^Ready/.test(await chatState(ctx)), 10_000);
+      const setsBefore = events(ctx.s, ctx.id).filter((e) => e.event === 'effort-set').length;
       await pickChatOption(await transcript(ctx), 'effort', '');
-      const reset = await waitEvent(ctx.s, ctx.id, 'effort-set', (e) => e.effort === null, 5_000);
-      assert(!reset.busy, 'Default reached the process during a turn');
       assert((await pickerEffort(ctx)) === '', `the picker says ${await pickerEffort(ctx)} after Default`);
+      await waitFor('the process at low to exit', () => events(ctx.s, ctx.id).filter((e) => e.event === 'exit').length === 2, 10_000);
+      assert(events(ctx.s, ctx.id).filter((e) => e.event === 'effort-set').length === setsBefore, 'Default sent an effort request');
+      await send(await transcript(ctx), 'Say hello at the default effort again.');
+      const restarted = await waitFor('a third claude process', () => events(ctx.s, ctx.id).filter((e) => e.event === 'start')[2], 15_000);
+      assert(restarted.args.includes('--resume') && !restarted.args.includes('--effort'), `Default, yet the next chat started with ${restarted.args.join(' ')}`);
+      await waitFor('the fifth turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 5, 20_000);
+      assert((await pickerEffort(ctx)) === '', `the picker says ${await pickerEffort(ctx)} after the turn at Default`);
+    },
+  },
+  {
+    name: 'effort-default-returns-to-settings',
+    prompt: "E2E Default on the effort chip goes back to the settings' level",
+    async run(ctx) {
+      // SA-242: Claude Code takes `effortLevel: null` as the model's own default, not its settings' level. The
+      // stand-in does the same (medium), so only a process restarted with no --effort runs at the settings' low.
+      await withProjectSettings(
+        ctx,
+        async () => {
+          const records = () =>
+            logText(ctx.s, ctx.id)
+              .split('\n')
+              .flatMap((l) => {
+                try {
+                  return [JSON.parse(l)];
+                } catch {
+                  return [];
+                }
+              })
+              .filter((r) => r.type === 'assistant');
+          const turnEnds = () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length;
+          const starts = () => events(ctx.s, ctx.id).filter((e) => e.event === 'start');
+          const frame = await openTranscript(ctx);
+          await chatHere(frame);
+          await send(frame, "Say hello at the settings' effort.");
+          const first = await waitEvent(ctx.s, ctx.id, 'start', undefined, 10_000);
+          assert(!first.args.includes('--effort'), `Default, yet started with ${first.args.join(' ')}`);
+          await waitFor('the first turn to end', () => turnEnds() === 1, 20_000);
+          await waitFor('the reply at the settings effort', () => records().at(-1)?.effort === 'low', 10_000);
+          // A level picked between turns goes to the running process.
+          await pickChatOption(await transcript(ctx), 'effort', 'high');
+          await waitEvent(ctx.s, ctx.id, 'effort-set', (e) => e.effort === 'high', 5_000);
+          await send(await transcript(ctx), 'Say hello at high effort.');
+          await waitFor('the second turn to end', () => turnEnds() === 2, 20_000);
+          await waitFor('the reply at high effort', () => records().at(-1)?.effort === 'high', 10_000);
+          await waitFor('the chat to be ready', async () => /^Ready/.test(await chatState(ctx)), 10_000);
+          // Default: the process is restarted with no --effort, and the next reply runs at the settings' level again.
+          await pickChatOption(await transcript(ctx), 'effort', '');
+          await waitEvent(ctx.s, ctx.id, 'exit', undefined, 10_000);
+          await send(await transcript(ctx), "Say hello at the settings' effort again.");
+          const second = await waitFor('a second claude process', () => starts()[1], 15_000);
+          assert(second.args.includes('--resume') && !second.args.includes('--effort'), `the next chat started with ${second.args.join(' ')}`);
+          await waitFor('the third turn to end', () => turnEnds() === 3, 20_000);
+          await waitFor('the reply back at the settings effort', () => records().at(-1)?.effort === 'low', 10_000).catch(() =>
+            assert(false, `the last reply ran at ${records().at(-1)?.effort}, not the settings' low`),
+          );
+          assert(!events(ctx.s, ctx.id).some((e) => e.event === 'effort-set' && e.effort === null), 'Default sent effortLevel null');
+          assert(starts().length === 2, `${starts().length} claude processes, not 2`);
+          assert((await pickerEffort(ctx)) === '', `the picker says ${await pickerEffort(ctx)} after the turn at Default`);
+        },
+        { effortLevel: 'low' },
+      );
     },
   },
   {

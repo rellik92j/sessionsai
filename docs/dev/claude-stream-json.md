@@ -1523,7 +1523,17 @@ layer, so that is what changes it mid-process:
   `set_model`). It names nothing.
 - **The next turn runs at it:** its `assistant` record logged `"effort":"high"` in the same process, after
   `"effort":"low"` for the turn before. Nothing restarted.
-- **`"effortLevel":null`** clears it: the next turn logged the account's default for the model (`medium` here).
+- **`"effortLevel":null`** clears the flag layer, but the next turn runs at **the model's own default, not the level
+  the settings give** (SA-242). This run had no settings effort, so it logged `medium` and could not tell the two apart.
+  A 2.1.336 run could: in a folder whose `.claude/settings.json` set `effortLevel` `low` (`--setting-sources project`,
+  `CLAUDE_CODE_EFFORT_LEVEL` unset), each step read back with the `get_settings` control request, whose
+  `applied.effort` comes from the same resolver a turn uses. A fresh process with no `--effort` was at `low`; after
+  `{"effortLevel":"high"}`, `high`; after `{"effortLevel":null}`, **`medium`**, not `low`. The bundled code agrees: null
+  sets the session's effort to a "default" kind that the resolver does not look up in the settings, unlike the
+  "inherit" kind a process starts with when given no `--effort`, so it falls through to the model's own default.
+- **No request puts a process back on its settings' level.** `{"effortLevel":"auto"}` and `{"effortLevel":"default"}`
+  both got an empty success and changed nothing (still `high`). Only a process started with no `--effort` follows the
+  settings, so that is how the chat's Default gets there (below).
 - **An unknown level is not refused:** `"effortLevel":"bogus"` got the same empty success. The chat only ever sends one
   of the levels its picker offers, so this does not matter to it.
 - The switch writes nothing to the log by itself: between the two turns' records there was no command record, caveat
@@ -1579,7 +1589,13 @@ back on for a Claude-like name with an unknown suffix (the chip claims no level 
 2. **Picking a level** passes it as `--effort` to every process the tab starts (`chatArgs`): a new session's first,
    and every `--resume` after a permission-mode change or End chat. A running process is set with
    `apply_flag_settings`: at once between turns, or once the running turn's `result` is in (before the next queued
-   message is written), never halfway through a turn. **Default** sends `"effortLevel":null` and passes no `--effort`.
+   message is written), never halfway through a turn.
+2a. **Default** passes no `--effort` and sends no request, since `null` would leave the process at the model's own
+   default rather than its settings' level (SA-242). A process that was given a level (started with `--effort`, or sent
+   one) is closed between turns instead, at once when idle or once the running turn's `result` is in, and the next
+   message resumes the session in a process with no `--effort`. That restart shares the refusal's flag (item 3), so no
+   permission mode can cancel it. A process never given a level is already at its settings' level and is left alone,
+   including when the level picked during a turn has not been sent yet: that pending level is dropped.
 3. **A refusal** (an older CLI that does not know the request) restarts the process between turns instead, with
    `--resume` and the new `--effort`, as a permission-mode change does. A refusal that comes during a turn restarts it
    once that turn's `result` is in. That restart has its own flag, so a permission mode Claude Code switches to in the

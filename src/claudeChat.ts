@@ -244,11 +244,12 @@ export const EFFORTS: readonly string[] = ['low', 'medium', 'high', 'xhigh', 'ma
 export const isChatEffort = (v: unknown): v is string => typeof v === 'string' && EFFORTS.includes(v);
 
 /**
- * Sets the running process's effort from its next turn (doc section 16a): the flag-settings layer's `effortLevel`, or
- * Claude Code's own default for none (`null`).
+ * Sets the running process's effort to a level from its next turn (doc section 16a): the flag-settings layer's
+ * `effortLevel`. There is no form for Default: `null` puts Claude Code on the model's own default, not on the level its
+ * settings give, so Default restarts the process with no `--effort` instead (ClaudeChat.setEffort).
  */
-export function setEffortLine(requestId: string, effort: string | undefined): string {
-  return JSON.stringify({ type: 'control_request', request_id: requestId, request: { subtype: 'apply_flag_settings', settings: { effortLevel: effort ?? null } } }) + '\n';
+export function setEffortLine(requestId: string, effort: string): string {
+  return JSON.stringify({ type: 'control_request', request_id: requestId, request: { subtype: 'apply_flag_settings', settings: { effortLevel: effort } } }) + '\n';
 }
 
 /** The flag that asks for hook events (doc section 17). Claude Code has it from 2.1.89; every other chat flag is older. */
@@ -2188,8 +2189,9 @@ export class ClaudeChat implements SessionChat {
   /** A permission-mode change needs a new process after the running turn; a mode the process switched to may cancel it. */
   private restartAfterTurn = false;
   /**
-   * The running process did not take the effort picked (refused, or no reply): it restarts after the running turn, with
-   * `--effort`. Kept apart from restartAfterTurn, so that no permission-mode change cancels it (SA-177).
+   * The running process did not take the effort picked (refused, or no reply), or Default was picked after it was given
+   * a level: it restarts after the running turn, with the picked `--effort` or none. Kept apart from restartAfterTurn,
+   * so that no permission-mode change cancels it (SA-177).
    */
   private effortRestart = false;
   private closing?: Promise<void>;
@@ -2293,10 +2295,15 @@ export class ClaudeChat implements SessionChat {
   /** An effort picked during a turn: `apply_flag_settings` goes once the turn has ended (doc section 16a). */
   private effortAfterTurn = false;
   /**
+   * Whether the running process was given a level: started with `--effort`, or sent one. False for a process started
+   * with no `--effort` and never sent one, which still runs at its settings' level, so Default needs no restart for it.
+   */
+  private processAtLevel = false;
+  /**
    * The chat's own effort requests waiting for their reply, by request id: the level asked for, and the timer that takes
    * the request as refused if no reply comes (EFFORT_REPLY_WAIT_MS).
    */
-  private effortRequests = new Map<string, { effort: string | undefined; timer: ReturnType<typeof setTimeout> }>();
+  private effortRequests = new Map<string, { effort: string; timer: ReturnType<typeof setTimeout> }>();
   /** Effort requests the chat took as refused for want of a reply: a reply that still comes is only logged. */
   private effortGivenUp = new Set<string>();
 
@@ -2417,6 +2424,11 @@ export class ClaudeChat implements SessionChat {
    * `apply_flag_settings` control request: at once between turns, or once the running turn has ended, so a turn never
    * changes effort halfway. It applies from the next turn, with no restart. Every later process starts with `--effort`
    * for it.
+   *
+   * Default has no such request: `null` puts Claude Code on the model's own default, not the level its settings give
+   * (doc section 16a). So a process that was given a level restarts between turns (at once when idle, else after the
+   * turn's `result`) with no `--effort`, and resumes the conversation at its settings' level. One never given a level
+   * is already there: a level still waiting for the turn to end is just dropped.
    */
   setEffort(effort: string | undefined): void {
     if (this.disposed || (effort !== undefined && !isChatEffort(effort)) || effort === this.pickedEffort) {
@@ -2424,12 +2436,24 @@ export class ClaudeChat implements SessionChat {
     }
     const before = this.pickedEffort;
     this.pickedEffort = effort;
-    this.opts.log(`Effort: ${effort ?? 'default'}${before ? ` (was ${before})` : ''}.`);
-    if (this.child && !this.closing) {
-      if (this.busy) {
-        this.effortAfterTurn = true;
+    const was = before ? ` (was ${before})` : '';
+    const running = !!this.child && !this.closing;
+    if (effort === undefined) {
+      this.effortAfterTurn = false;
+      if (running && this.processAtLevel) {
+        this.opts.log(`Effort: default${was}: restarting Claude Code between turns so it runs at its settings' level.`);
+        this.effortRefused();
       } else {
-        this.sendEffort();
+        this.opts.log(`Effort: default${was}.`);
+      }
+    } else {
+      this.opts.log(`Effort: ${effort}${was}.`);
+      if (running) {
+        if (this.busy) {
+          this.effortAfterTurn = true;
+        } else {
+          this.sendEffort();
+        }
       }
     }
     this.opts.onChange();
@@ -2442,8 +2466,13 @@ export class ClaudeChat implements SessionChat {
 
   private sendEffort(): void {
     this.effortAfterTurn = false;
-    const id = `effort-${++this.requestSeq}`;
     const effort = this.pickedEffort;
+    if (!effort) {
+      return;
+    }
+    const id = `effort-${++this.requestSeq}`;
+    // Counted from the send: a refusal restarts the process anyway, so Default restarting it too costs nothing more.
+    this.processAtLevel = true;
     const timer = setTimeout(() => this.effortUnanswered(id), this.opts.effortReplyWaitMs ?? EFFORT_REPLY_WAIT_MS);
     timer.unref?.();
     this.effortRequests.set(id, { effort, timer });
@@ -2466,10 +2495,10 @@ export class ClaudeChat implements SessionChat {
     clearTimeout(asked.timer);
     this.effortRequests.delete(c.requestId);
     if (c.ok) {
-      this.opts.log(`Claude Code set the effort to ${asked.effort ?? 'its default'}.`);
+      this.opts.log(`Claude Code set the effort to ${asked.effort}.`);
       return true;
     }
-    this.opts.log(`Claude Code did not take the effort ${asked.effort ?? 'default'} (${c.error}): restarting it between turns.`);
+    this.opts.log(`Claude Code did not take the effort ${asked.effort} (${c.error}): restarting it between turns.`);
     this.effortRefused();
     return true;
   }
@@ -2482,12 +2511,15 @@ export class ClaudeChat implements SessionChat {
     }
     this.effortRequests.delete(id);
     this.effortGivenUp.add(id);
-    this.opts.log(`No reply to the effort request (${asked.effort ?? 'default'}): taking it as refused and restarting Claude Code between turns.`);
+    this.opts.log(`No reply to the effort request (${asked.effort}): taking it as refused and restarting Claude Code between turns.`);
     this.effortRefused();
     this.opts.onChange();
   }
 
-  /** The running process will not run at the effort picked: a new one, started with `--effort`, takes over between turns. */
+  /**
+   * The running process will not run at the effort picked (a refused level, or Default): a new one, started with
+   * `--effort` for a level and without it for Default, takes over between turns.
+   */
   private effortRefused(): void {
     if (!this.child || this.closing || this.disposed) {
       return;
@@ -2989,6 +3021,7 @@ export class ClaudeChat implements SessionChat {
     this.modelRequests.clear();
     this.effortAfterTurn = false;
     this.effortRestart = false;
+    this.processAtLevel = !!this.pickedEffort;
     this.dropEffortRequests();
     this.opts.log(`Starting: ${where.exe} ${args.join(' ')}${where.cwd ? ` (in ${where.cwd})` : ''}`);
     let child: ChatChild;
