@@ -84,7 +84,7 @@ If you'll come back to a Claude Code session later, you can keep its prompt cach
 
 ![The Keep Prompt Cache Warm menu over a transcript: each duration with the refreshes it takes and what they cost, and what a cold resume would cost](../images/keep-warm.png)
 
-Click the **Prompt cache** tile, or the cache countdown in the bar at the top, while the cache is still warm, and pick **Keep warm for 30 min**, **1 hour**, **4 hours** or **until I stop**. Each choice shows about how many refreshes it takes and what they cost, next to what a cold resume would cost. You can also find **Keep prompt cache warm…** at the end of the ⌄ menu next to **Continue in new session**.
+Click the **Prompt cache** tile, or the cache countdown in the bar at the top, while the cache is still warm, and pick **Keep warm for 30 min**, **1 hour**, **4 hours** or **until I stop**. Each choice shows about how many refreshes it takes and what they cost, next to what a cold resume would cost. For another length, pick **Keep warm for a custom time…** and type a number of hours, such as 2 or 1.5, up to 24. As you type, the box shows when the run would end and about what it would cost; press Escape to start nothing. You can also find **Keep prompt cache warm…** at the end of the ⌄ menu next to **Continue in new session**.
 
 The menu opens with your usual duration already selected, so pressing Enter starts it. That's 1 hour unless you change `claudeSessions.keepWarm.defaultDuration`.
 

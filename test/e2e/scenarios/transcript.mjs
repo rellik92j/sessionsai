@@ -680,7 +680,38 @@ const transcriptOf = (ctx, id, what) => frameWith(ctx.page, `body[data-session*=
 const KEEP_WARM_PROMPT = 'E2E transcript keep-warm from the cache tile';
 const KEEP_WARM_MENUS_PROMPT = 'E2E transcript keep-warm from the timer and the chevron';
 const KEEP_WARM_TITLE = 'Keep Prompt Cache Warm';
-const KEEP_WARM_DURATIONS = ['Keep warm for 30 min', 'Keep warm for 1 hour', 'Keep warm for 4 hours', 'Keep warm until I stop'];
+const KEEP_WARM_CUSTOM = 'Keep warm for a custom time…';
+const KEEP_WARM_DURATIONS = ['Keep warm for 30 min', 'Keep warm for 1 hour', 'Keep warm for 4 hours', 'Keep warm until I stop', KEEP_WARM_CUSTOM];
+const KEEP_WARM_CUSTOM_PROMPT = 'E2E transcript keep-warm for a custom number of hours';
+
+/** The custom choice's input box: its input, and the message under it ('' when none shows). */
+/**
+ * Picks the custom choice and waits for its input box. The box keeps the menu's title, so `pick`'s wait for the title
+ * to go would never end: this waits for the list to go and the input to stay instead.
+ */
+async function pickCustomHours(ctx) {
+  await atPicker(ctx, KEEP_WARM_TITLE);
+  const row = ctx.page.locator('.quick-input-list .monaco-list-row').filter({ has: ctx.page.locator('.label-name', { hasText: KEEP_WARM_CUSTOM }) }).first();
+  await row.waitFor({ state: 'visible', timeout: 10_000 });
+  await row.click();
+  await waitFor(
+    'the hours box',
+    async () => (await quickInput(ctx).isVisible()) && !(await quickInput(ctx).locator('.quick-input-list .monaco-list-row').first().isVisible().catch(() => false)),
+    10_000,
+    150,
+  );
+}
+
+const hoursBox = async (ctx) => {
+  const w = quickInput(ctx);
+  const input = w.locator('.quick-input-box input').first();
+  const message = w.locator('.quick-input-message').first();
+  return {
+    input,
+    value: await input.inputValue().catch(() => ''),
+    message: (await message.isVisible().catch(() => false)) ? ((await message.innerText()) || '').replace(/\s+/g, ' ').trim() : '',
+  };
+};
 
 /**
  * A session whose last request was two minutes ago and wrote a 1-hour cache: warm for 58 more minutes, so keep-warm's
@@ -2039,6 +2070,54 @@ export default {
         assert((await pickerRows(ctx))[0]?.label === 'Stop keeping warm', `the menu while kept warm: ${JSON.stringify(await pickerRows(ctx))}`);
         await pick(ctx, KEEP_WARM_TITLE, 'Stop keeping warm');
         await waitFor('the timer to stop saying kept warm', async () => /^cache \d+m left$/.test((await cacheView(ctx)).timer));
+        assertNoPing(ctx);
+      },
+    },
+    {
+      name: 'transcript-keep-warm-custom-hours',
+      prompt: KEEP_WARM_CUSTOM_PROMPT,
+      log: (info) => logOf(info, warmLog(KEEP_WARM_CUSTOM_PROMPT, false)),
+      async run(ctx) {
+        await openTranscript(ctx);
+        await waitFor('the cache tile to offer keep-warm', async () => (await cacheView(ctx)).offer);
+        // The menu's last choice asks for hours, with the same cold-resume line as the others.
+        await (await page(ctx)).click('.stat.cache');
+        await atPicker(ctx, KEEP_WARM_TITLE);
+        const rows = await pickerRows(ctx);
+        assert(rows.at(-1)?.label === KEEP_WARM_CUSTOM && rows.at(-1).description === 'enter a number of hours, up to 24', `the menu: ${JSON.stringify(rows)}`);
+        await pickCustomHours(ctx);
+        // The input box: same title, the per-refresh cost and the cap in its prompt.
+        const prompt = ((await quickInput(ctx).innerText()) || '').replace(/\s+/g, ' ');
+        assert(prompt.includes(KEEP_WARM_TITLE), `the box's title: ${prompt}`);
+        assert(/a refresh, every 50 min, up to the \$1\.00 cap/.test(prompt), `the box's prompt: ${prompt}`);
+        // Escape starts nothing.
+        await ctx.page.keyboard.press('Escape');
+        await waitFor('the box to close', async () => !(await quickInput(ctx).isVisible()), 10_000);
+        assert(!(await cacheView(ctx)).stop, 'Escape started nothing');
+        // Again: too many hours is refused, with the reason; a valid number shows the run's end and estimate.
+        await (await page(ctx)).click('.stat.cache');
+        await pickCustomHours(ctx);
+        const box = await hoursBox(ctx);
+        await box.input.fill('25');
+        await waitFor('the box to refuse 25 hours', async () => /Enter at most 24 hours/.test((await hoursBox(ctx)).message), 5_000, 100);
+        await ctx.page.keyboard.press('Enter');
+        assert(await quickInput(ctx).isVisible(), 'Enter on a refused value keeps the box open');
+        await box.input.fill('2.5');
+        await waitFor('the box to show the estimate', async () => /^Kept warm until .+: about \d+ refresh/.test((await hoursBox(ctx)).message), 5_000, 100);
+        await ctx.page.keyboard.press('Enter');
+        await waitFor('the box to close', async () => !(await quickInput(ctx).isVisible()), 10_000);
+        // The tile ends the run two and a half hours from now, as the page writes a time of day.
+        const started = Date.now();
+        await waitFor('the tile to say it is kept warm', async () => /^Kept warm until \d/.test((await cacheView(ctx)).value));
+        const v = await cacheView(ctx);
+        const ends = await (await page(ctx)).evaluate(
+          (ats) => ats.map((at) => `Kept warm until ${new Date(at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`),
+          [-60_000, 0, 60_000].map((d) => started + 2.5 * 3_600_000 + d),
+        );
+        assert(ends.includes(v.value), `the tile's end time: ${v.value}, expected one of ${JSON.stringify(ends)}`);
+        assert(/ · \$0\.00 of \$1\.00 this run · /.test(v.sub) && v.stop, `the tile while kept warm: ${JSON.stringify(v)}`);
+        await (await page(ctx)).click('.stat.cache [data-cmd="keepWarmStop"]');
+        await waitFor('the tile to say keep-warm stopped', async () => (await cacheView(ctx)).note === 'Stopped keeping the cache warm.');
         assertNoPing(ctx);
       },
     },

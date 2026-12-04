@@ -93,6 +93,7 @@ function fakeVscode(state) {
     StatusBarAlignment: { Left: 1, Right: 2 },
     ConfigurationTarget: { Global: 1 },
     QuickPickItemKind: { Separator: -1, Default: 0 },
+    InputBoxValidationSeverity: { Info: 1, Warning: 2, Error: 3 },
     extensions: { getExtension: (id) => state.extensions?.[id], onDidChange: () => disposable },
     env: { clipboard: { writeText: async () => {} }, openExternal: async () => {} },
     workspace: {
@@ -7098,7 +7099,7 @@ test("keep-warm from the transcript: the cache tile's and timer's menu, start an
     await panel.onMessage({ command: 'keepWarmMenu' });
     assert.deepEqual(
       asked.items.map((i) => i.label),
-      ['Keep warm for 30 min', 'Keep warm for 1 hour', 'Keep warm for 4 hours', 'Keep warm until I stop'],
+      ['Keep warm for 30 min', 'Keep warm for 1 hour', 'Keep warm for 4 hours', 'Keep warm until I stop', 'Keep warm for a custom time…'],
     );
     assert.equal(asked.options.title, 'Keep Prompt Cache Warm');
     assert.match(asked.options.placeHolder, /Up to \$1\.00 a run/);
@@ -7145,6 +7146,41 @@ test("keep-warm from the transcript: the cache tile's and timer's menu, start an
     await panel.onMessage({ command: 'keepWarmStop' });
     assert.equal(views().at(-1).active, false);
     assert.deepEqual(state.terminals, [], 'nothing was continued');
+
+    // The custom choice asks for hours: the box checks what is typed, and Escape starts nothing.
+    const custom = (items) => items.find((i) => i.label === 'Keep warm for a custom time…');
+    let box2;
+    state.pick = custom;
+    state.input = (options) => ((box2 = options), undefined);
+    const before = views().length;
+    await panel.onMessage({ command: 'keepWarmMenu' });
+    assert.equal(box2.title, 'Keep Prompt Cache Warm');
+    assert.match(box2.prompt, /above 0 and up to 24, such as 1\.5\. \$\d+\.\d+ a refresh, every 50 min, up to the \$0\.50 cap\.$/);
+    assert.deepEqual(box2.validateInput('0'), { message: 'Enter a number of hours above 0.', severity: 3 });
+    assert.deepEqual(box2.validateInput('25'), { message: 'Enter at most 24 hours. For longer, choose Keep warm until I stop.', severity: 3 });
+    assert.equal(box2.validateInput('two').severity, 3);
+    assert.equal(box2.validateInput(''), undefined);
+    const hint = box2.validateInput('2.5');
+    assert.equal(hint.severity, 1);
+    assert.match(hint.message, /^Kept warm until .+: about \d+ refresh/);
+    assert.equal(views().length, before, 'Escape started nothing');
+    // While a run goes, Escape leaves it running.
+    state.pick = (items) => items.find((i) => i.label === 'Keep warm for 30 min');
+    await panel.onMessage({ command: 'keepWarmMenu' });
+    const running = views().at(-1);
+    assert.equal(running.active, true);
+    state.pick = custom;
+    await panel.onMessage({ command: 'keepWarmMenu' });
+    assert.deepEqual(views().at(-1), running, 'the 30-minute run is left as it was');
+    // A valid entry starts a run of that length, under the same cap.
+    state.input = () => '2.5';
+    await panel.onMessage({ command: 'keepWarmMenu' });
+    v = views().at(-1);
+    assert.equal(v.active, true);
+    assert.ok(Math.abs(v.until - (Date.now() + 2.5 * 3_600_000)) < 10_000, 'kept warm for two and a half hours');
+    assert.equal(v.spent, '$0.00 of $0.50 this run');
+    await panel.onMessage({ command: 'keepWarmStop' });
+    delete state.input;
     // From the sidebar, the same command offers no keep-warm entry (the sidebar's own entries are SA-71's).
     picks.length = 0;
     state.pick = (items) => (picks.push({ items }), undefined);
