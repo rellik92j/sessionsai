@@ -276,6 +276,14 @@ async function withUserAutoSettings(ctx, fn) {
     rmSync(file, { force: true });
   }
 }
+/**
+ * A picker as it shows now, in one read: its chip fields and its tooltip text come from the same screen. Two reads (as
+ * chatPicker then chatPickerText do) can straddle a model switch and mix two screens.
+ */
+const chatPickerShown = async (frame, which) => {
+  const p = await chatPicker(frame, which);
+  return { ...p, text: p.title.split('\n')[0].replace(/^[^:]*: /, '') };
+};
 /** The permission-mode picker's entry as its tooltip names it, with its note ("Auto (Claude Code default)"). */
 const modeOptionText = async (ctx) => chatPickerText(await transcript(ctx), 'mode');
 /**
@@ -4250,7 +4258,7 @@ const SCENARIOS = [
           await chatHere(frame);
           const effort = async () => {
             const f = await transcript(ctx);
-            return { ...(await chatPicker(f, 'effort')), text: await chatPickerText(f, 'effort') };
+            return chatPickerShown(f, 'effort');
           };
           const expectEffort = async (value, label, why) =>
             waitFor(why, async () => {
@@ -4291,7 +4299,7 @@ const SCENARIOS = [
             await chatHere(frame);
             const effort = async () => {
               const f = await transcript(ctx);
-              return { ...(await chatPicker(f, 'effort')), text: await chatPickerText(f, 'effort') };
+              return chatPickerShown(f, 'effort');
             };
             const expectEffort = async (label, text, why) =>
               waitFor(why, async () => {
@@ -4329,7 +4337,7 @@ const SCENARIOS = [
             await chatHere(frame);
             const effort = async () => {
               const f = await transcript(ctx);
-              return { ...(await chatPicker(f, 'effort')), text: await chatPickerText(f, 'effort') };
+              return chatPickerShown(f, 'effort');
             };
             const expectEffort = async (value, text, why) =>
               waitFor(why, async () => {
@@ -4383,7 +4391,7 @@ const SCENARIOS = [
           await chatHere(frame);
           const effort = async () => {
             const f = await transcript(ctx);
-            return { ...(await chatPicker(f, 'effort')), text: await chatPickerText(f, 'effort') };
+            return chatPickerShown(f, 'effort');
           };
           const expectEffort = async (value, text, why) =>
             waitFor(why, async () => {
