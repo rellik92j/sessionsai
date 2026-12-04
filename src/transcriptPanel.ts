@@ -36,7 +36,7 @@ import {
   userSetValue,
 } from './claudeChat';
 import { attentionMessage, chatAttention, ChatSeen } from './chatNotify';
-import { claudeDefaults, ClaudeDefaults, settingsFiles } from './claudeSettings';
+import { aliasResolvesTo, claudeDefaults, ClaudeDefaults, effortForModel, settingsFiles } from './claudeSettings';
 import { chatModes, chatSpeaker, chatStateMessage, liveTodos, NoticeButton, renderLive, renderTodos } from './chatView';
 import { COPILOT_EXECUTABLE, CopilotChat, DEFAULT_COPILOT_MODE, isCopilotMode } from './copilotChat';
 import { killTurnTree, turnSpawnOptions } from './copilotProcess';
@@ -430,8 +430,18 @@ function shownDefaults(tab: TranscriptTab) {
     modeSource: follows && !reported ? d?.mode?.source : undefined,
     modeReported: reported || undefined,
     model: d?.model,
-    effort: d?.effort,
+    effort: effortForModel(d, effortModel(tab)),
   };
+}
+
+/**
+ * The model the effort picker's default is for (SA-234): the one the model picker shows, else the one Claude Code's
+ * settings give. An alias is the full model the running chat reports it resolved to, when it reports one of its family.
+ */
+function effortModel(tab: TranscriptTab): string | undefined {
+  const model = shownModel(tab) ?? tab.chatDefaults?.model?.value;
+  const id = (tab.chat ?? tab.ending)?.status.modelId;
+  return model && id && aliasResolvesTo(model, id) ? id : model;
 }
 
 /** What Claude Code's settings give a chat in the session's folder (Claude Code only), read now. */

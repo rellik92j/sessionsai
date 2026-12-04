@@ -5595,7 +5595,7 @@ test("Chat here with the setting's default follows Claude Code's settings: no fl
   delete process.env.CLAUDE_CODE_EFFORT_LEVEL;
   try {
     fs.mkdirSync(path.join(repo, '.claude'), { recursive: true });
-    fs.writeFileSync(path.join(repo, '.claude', 'settings.json'), JSON.stringify({ model: 'haiku', effortLevel: 'low', permissions: { defaultMode: 'acceptEdits' } }));
+    fs.writeFileSync(path.join(repo, '.claude', 'settings.json'), JSON.stringify({ model: 'haiku', effortLevel: 'low', modelSettings: { opus: { effortLevel: 'xhigh' } }, permissions: { defaultMode: 'acceptEdits' } }));
     const old = new Date(Date.now() - 60_000);
     const log = path.join(projectsDir, 'C--repo', `${id}.jsonl`);
     writeSession(path.dirname(log), id, [
@@ -5643,6 +5643,18 @@ test("Chat here with the setting's default follows Claude Code's settings: no fl
     await panel.onMessage({ command: 'chatSend', text: 'again', permissionMode: 'plan' });
     await waitFor(() => spawned.length === 2, 'Claude Code to start again');
     assert.equal(spawned[1][spawned[1].lastIndexOf('--permission-mode') + 1], 'plan');
+
+    // SA-234: the effort default follows the model picked, through the settings' modelSettings; a picked effort stays.
+    await waitFor(() => posted('chatState').at(-1)?.running === false, 'the second process to exit');
+    await panel.onMessage({ command: 'chatModel', model: 'opus' });
+    assert.equal(posted('chatState').at(-1).defaultEffort, 'xhigh');
+    assert.match(posted('chatState').at(-1).defaultEffortSource, /for opus under modelSettings/);
+    await panel.onMessage({ command: 'chatModel', model: 'sonnet' });
+    assert.equal(posted('chatState').at(-1).defaultEffort, 'low');
+    await panel.onMessage({ command: 'chatEffort', effort: 'max' });
+    await panel.onMessage({ command: 'chatModel', model: 'opus' });
+    assert.equal(posted('chatState').at(-1).effort, 'max', 'a picked effort is unchanged');
+    assert.equal(posted('chatState').at(-1).defaultEffort, 'xhigh');
     await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
     assert.deepEqual(state.errors, []);
   } finally {

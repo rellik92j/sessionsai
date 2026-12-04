@@ -124,6 +124,8 @@ The pick belongs to the tab: it doesn't change your Claude Code settings, and ke
 
 Next to the model, pick the effort level Claude works at: **Default** (whatever your Claude Code settings say), **Low**, **Medium**, **High**, **Extra high** or **Max**, the same levels **New Claude Code Session…** offers (where Extra high is `xhigh`, Claude Code's own name for it). The picker starts on **Default**. If your Claude Code settings give a level (`effortLevel` in a settings file, or the `CLAUDE_CODE_EFFORT_LEVEL` environment variable), Default shows it: the button reads **Low**, say, and its list and tooltip **Low (Claude Code default)**. In the list, the level the session's last reply ran at is marked **(last used)**.
 
+A level your settings give for one model, under `modelSettings` (such as `"modelSettings": { "claude-opus-5-5": { "effortLevel": "high" } }`, which Claude Code's `/effort` saves), counts for that model, as Claude Code uses it: Default shows it while the chat runs on that model, and the tooltip names the entry. Pick another model and Default shows that model's level, or the top-level `effortLevel` when no entry names it. A level you picked yourself stays as it is when you change the model.
+
 As with the model, a new level applies from your next message without restarting Claude Code, and picked while Claude is replying, it takes effect once that reply is done. Every chat the tab starts afterwards uses it too. Pick **Default** again to go back to your Claude Code settings.
 
 The pick belongs to the tab and doesn't change your Claude Code settings. If you open another session in the same preview tab, the picker goes back to **Default**; a tab you've kept open (or one with a chat running) keeps its pick.

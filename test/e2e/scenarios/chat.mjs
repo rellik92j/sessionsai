@@ -3848,6 +3848,45 @@ const SCENARIOS = [
     },
   },
   {
+    name: 'claude-settings-per-model-effort',
+    prompt: "E2E the effort picker's default follows the model through modelSettings",
+    async run(ctx) {
+      // The case from SA-234: a top-level effort, and another for one model under modelSettings, keyed by its full name.
+      const settings = { model: 'opus', effortLevel: 'low', modelSettings: { 'claude-opus-5-5': { effortLevel: 'high' } } };
+      await withProjectSettings(
+        ctx,
+        async () => {
+          const frame = await openTranscript(ctx);
+          await chatHere(frame);
+          const effort = async () => {
+            const f = await transcript(ctx);
+            return { ...(await chatPicker(f, 'effort')), text: await chatPickerText(f, 'effort') };
+          };
+          const expectEffort = async (value, label, why) =>
+            waitFor(why, async () => {
+              const e = await effort();
+              return e.value === value && e.label === label && e.text === `${label}${value ? '' : ' (Claude Code default)'}` ? e : false;
+            }, 5_000).catch(async () => assert(false, `${why}: the effort picker shows ${JSON.stringify(await effort())}`));
+          // On the settings' Opus: its per-model level, saying where it is set.
+          const first = await expectEffort('', 'High', 'the per-model effort for the settings model');
+          assert(/for claude-opus-5-5 under modelSettings/.test(first.title), `the effort tooltip reads: ${first.title}`);
+          // Another model, with no per-model level: the top-level one.
+          await pickChatOption(await transcript(ctx), 'model', 'haiku');
+          const other = await expectEffort('', 'Low', 'the top-level effort for Haiku');
+          assert(!/modelSettings/.test(other.title), `the effort tooltip still names modelSettings: ${other.title}`);
+          // Back to Opus: its level again.
+          await pickChatOption(await transcript(ctx), 'model', 'opus');
+          await expectEffort('', 'High', 'the per-model effort for Opus again');
+          // A level picked on the effort chip stays picked whatever the model.
+          await pickChatOption(await transcript(ctx), 'effort', 'medium');
+          await pickChatOption(await transcript(ctx), 'model', 'haiku');
+          await expectEffort('medium', 'Medium', 'the picked effort after a model change');
+        },
+        settings,
+      );
+    },
+  },
+  {
     name: 'claude-user-settings-new-session',
     prompt: "E2E a new session from the sidebar in the user settings' Auto",
     async run(ctx) {
