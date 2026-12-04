@@ -389,13 +389,36 @@ const monthResetShown = async (ctx) =>
   });
 
 /**
+ * Picks Chat here on the session's open transcript, on the frame found again on each try: the page can be rebuilt (a
+ * new frame) under a frame just found, and a `$eval` on that one fails with "Cannot find context with specified id"
+ * (SA-243). A try that picked it already finds the chat bar showing and stops there.
+ */
+const chatHereAgain = (ctx) =>
+  waitFor(
+    'Chat here on the transcript',
+    async () => {
+      await chatHere(await transcript(ctx));
+      return true;
+    },
+    40_000,
+    250,
+  );
+
+/**
  * The login is a subscription again (the stand-in's file gone): a `limits` turn's figures bring the plan line back in
- * place of the spend, and leave the window as the other scenarios expect it.
+ * place of the spend, and leave the window as the other scenarios expect it. The session's transcript is open already.
+ *
+ * The stored billing outlives the scenario (globalState), so until this has run every later transcript shows the
+ * spend: an `api-spend-` scenario that stopped before it once failed `plan-extra-usage` after it with "API spend · API
+ * key" where the Plan usage line should be (SA-243). The `api-spend-` scenarios run it in a `finally`.
  */
 async function backToPlan(ctx) {
-  await chatHere(await openTranscript(ctx));
-  // The page may be rebuilt as the tab comes back (a new frame), so a send that finds its frame gone is tried again
-  // on the new one. Sent during a reply, it waits for that reply and then runs as the next turn.
+  // The tab is not opened again from the sidebar: that rebuilds its page (a new frame) while the frame found right
+  // after the click is still the old one, and chatHere's $eval on it failed with "Cannot find context with specified
+  // id" (SA-243).
+  await chatHereAgain(ctx);
+  // The page may be rebuilt (a new frame), so a send that finds its frame gone is tried again on the new one. Sent
+  // during a reply, it waits for that reply and then runs as the next turn.
   await waitFor(
     'the message to be sent',
     async () => {
@@ -2213,6 +2236,7 @@ const SCENARIOS = [
     prompt: 'E2E API spend with no limit',
     async run(ctx) {
       writeFileSync(apiBillingFile(ctx), '');
+      let passed = false;
       try {
         const from = events(ctx.s).length;
         await openTranscript(ctx);
@@ -2256,10 +2280,13 @@ const SCENARIOS = [
           10_000,
           500,
         );
+        passed = true;
       } finally {
         rmSync(apiBillingFile(ctx), { force: true });
+        // Even when the scenario failed midway, so no API billing is left stored for later scenarios. After a failure,
+        // the failure is what the run reports, not a cleanup that could not finish.
+        await (passed ? backToPlan(ctx) : backToPlan(ctx).catch(() => {}));
       }
-      await backToPlan(ctx);
     },
   },
   {
@@ -2267,9 +2294,11 @@ const SCENARIOS = [
     prompt: 'E2E API spend against a limit',
     async run(ctx) {
       writeFileSync(apiBillingFile(ctx), '');
+      let passed = false;
       try {
         // A chat's own get_usage after its turn finds the API-billed login too.
-        await chatHere(await openTranscript(ctx));
+        await openTranscript(ctx);
+        await chatHereAgain(ctx);
         await send(await transcript(ctx), 'Say something.');
         await waitEvent(ctx.s, ctx.id, 'usage-asked', (e) => e.billing === 'api', 30_000);
         await waitFor('the line to show the API spend', async () => (await usageLine(ctx)).title === 'API spend', 10_000);
@@ -2323,22 +2352,31 @@ const SCENARIOS = [
           /Claude Code's own figure/.test(s.tip) && /"A synthetic note\."/.test(s.tip) && /limit is the one Claude Code reports/.test(s.tip) && /no 5-hour or weekly limits/.test(s.why),
           `the tooltips: ${JSON.stringify(s)}`,
         );
+        passed = true;
       } finally {
         rmSync(apiBillingFile(ctx), { force: true });
-        await setSetting(ctx, 'claudeSessions.apiSpendLimitUsd', undefined);
+        // As in api-spend-no-limit: the setting and the stored billing are put back even after a failure, which is then
+        // what the run reports.
+        for (const restore of [() => setSetting(ctx, 'claudeSessions.apiSpendLimitUsd', undefined), () => backToPlan(ctx)]) {
+          await (passed ? restore() : restore().catch(() => {}));
+        }
       }
-      await backToPlan(ctx);
     },
   },
   {
     name: 'plan-extra-usage',
     prompt: 'E2E plan extra usage on',
     async run(ctx) {
+      await openTranscript(ctx);
+      // This needs a plan's line, which has Check now. The login's billing is stored, so an earlier scenario that left
+      // an API-billed login there shows its spend instead, with no Check now (SA-243): a `limits` turn makes it a plan
+      // again first. The chat it starts does not stop Check now, which runs a process of its own.
+      await waitFor('the usage line to show', async () => !!(await usageLine(ctx)).title, 10_000);
+      if (!(await usageLine(ctx)).checkNow) await backToPlan(ctx);
       writeFileSync(extraUsageFile(ctx), 'on');
       let passed = false;
       try {
         const from = events(ctx.s).length;
-        await openTranscript(ctx);
         await waitFor('the Plan usage line to offer Check now', async () => (await usageLine(ctx)).checkNow, 10_000);
         // Check now on a plan with paid extra usage on: the windows, then Extra usage after them.
         await click(ctx, '#limits-check');
