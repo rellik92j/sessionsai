@@ -6,6 +6,7 @@ const os = require('os');
 const path = require('path');
 const { claudeDefaults, settingsFiles, managedSettingsDir, parseSettings, effortForModel, managedEffort, effortCap, effortAbove, canonicalModel, aliasResolvesTo, ALIAS_MODELS } = require('../out/claudeSettings');
 const { settingsSourceText, chatStateMessage } = require('../out/chatView');
+const { honourE2eEnv } = require('../out/e2eEnv');
 
 /** Settings files as an in-memory map: a string is the file's text, an object its JSON. */
 const files = (map) => (file) => {
@@ -493,9 +494,17 @@ test("the settings files are where Claude Code reads them", () => {
   // Claude Code's state file (SA-235): beside the user's .claude folder, or in CLAUDE_CONFIG_DIR.
   assert.equal(f.globalConfig, path.join('/home/me', '.claude.json'));
   assert.equal(settingsFiles('/repo', { CLAUDE_CONFIG_DIR: '/cfg' }, '/home/me', 'linux', () => []).globalConfig, path.join('/cfg', '.claude.json'));
-  // The e2e stand-in for the managed folder (SA-236), and its drop-ins.
-  const e2e = settingsFiles('/repo', { SESSIONSAI_E2E_MANAGED_SETTINGS: '/sandbox/managed' }, '/home/me', 'linux', (dir) => (dir === '/sandbox/managed/managed-settings.d' ? ['x.json'] : []));
-  assert.deepEqual(e2e.managed, ['/sandbox/managed/managed-settings.json', '/sandbox/managed/managed-settings.d/x.json']);
+  // The e2e stand-in for the managed folder (SA-236), and its drop-ins, outside production mode only (SA-245).
+  const sandbox = (dir) => (dir === '/sandbox/managed/managed-settings.d' ? ['x.json'] : dir === '/etc/claude-code/managed-settings.d' ? ['sys.json'] : []);
+  const e2eVars = { SESSIONSAI_E2E_MANAGED_SETTINGS: '/sandbox/managed' };
+  try {
+    honourE2eEnv(true);
+    assert.deepEqual(settingsFiles('/repo', e2eVars, '/home/me', 'linux', sandbox).managed, ['/sandbox/managed/managed-settings.json', '/sandbox/managed/managed-settings.d/x.json']);
+    honourE2eEnv(false);
+    assert.deepEqual(settingsFiles('/repo', e2eVars, '/home/me', 'linux', sandbox).managed, ['/etc/claude-code/managed-settings.json', '/etc/claude-code/managed-settings.d/sys.json']);
+  } finally {
+    honourE2eEnv(false);
+  }
   const none = settingsFiles(undefined, {}, '/home/me', 'linux', () => []);
   assert.equal(none.project, undefined);
   assert.equal(none.local, undefined);

@@ -4223,6 +4223,16 @@ const SCENARIOS = [
             // Back to Opus: the managed level wins over the pick.
             await pickChatOption(await transcript(ctx), 'model', 'opus');
             await expectEffort('', 'Low (managed settings)', 'the managed effort over the pick');
+            // SA-245: Default, the entry the lock shows, is clicked: nothing changes, and the tab keeps its pick.
+            await pickChatOption(await transcript(ctx), 'effort', '');
+            await expectEffort('', 'Low (managed settings)', 'the managed effort after Default is clicked');
+            // Haiku again: the pick made for it is back, and the first message starts Claude Code at it.
+            await pickChatOption(await transcript(ctx), 'model', 'haiku');
+            await expectEffort('medium', 'Medium', 'the kept pick back on Haiku');
+            await send(await transcript(ctx), 'Say hello at the kept effort.');
+            const start = await waitEvent(ctx.s, ctx.id, 'start', undefined, 10_000);
+            assert(argAfter(start.args, '--model') === 'haiku' && argAfter(start.args, '--effort') === 'medium', `started with ${start.args.join(' ')}`);
+            await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
           },
           { model: 'opus', effortLevel: 'high' },
         );

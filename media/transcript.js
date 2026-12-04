@@ -564,6 +564,8 @@
         if (!b || b.disabled || !p) return;
         const entry = p.entries[Number(b.dataset.pick)];
         closePicker(true);
+        // The entry shown picks nothing. Under a managed effort that is Default, which the chip shows while the tab
+        // keeps its own pick for a model the managed settings do not name (SA-245), so Default there keeps that pick.
         if (entry && entry.value !== p.value) choose(p, entry.value);
       });
       pickMenu.addEventListener('keydown', (e) => {
