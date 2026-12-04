@@ -388,15 +388,25 @@ export async function resetWorkbench(page) {
   });
   await page.keyboard.press(RESET_PRESS);
   await waitFor('every editor and editor group to close', closed, 6_000).catch(async (err) => {
-    const state = await page.evaluate(() => ({
+    throw new Error(`${err.message}; the workbench: ${JSON.stringify(await workbenchState(page))}`);
+  });
+  return afterReset(page);
+}
+
+/**
+ * What the workbench shows, for an error message: whether the window has focus and what has it, the editor tabs, how
+ * many editor groups there are, and any dialog's text.
+ */
+async function workbenchState(page) {
+  return page
+    .evaluate(() => ({
       hasFocus: document.hasFocus(),
       active: document.activeElement ? `${document.activeElement.tagName}.${String(document.activeElement.className).slice(0, 80)}` : null,
       tabs: [...document.querySelectorAll('.part.editor .tabs-container .tab')].map((t) => (t.textContent || '').trim().slice(0, 60)),
+      groups: document.querySelectorAll('.part.editor .editor-group-container').length,
       dialog: (document.querySelector('.monaco-dialog-box')?.textContent || '').trim().slice(0, 160) || null,
-    })).catch(() => ({}));
-    throw new Error(`${err.message}; the workbench: ${JSON.stringify(state)}`);
-  });
-  return afterReset(page);
+    }))
+    .catch(() => ({}));
 }
 
 /** The end of resetWorkbench, once every editor is closed. */
@@ -612,18 +622,69 @@ export async function clickCardAction(side, card, action, timeout = 3_000) {
   await side.click(`${card} [data-action="${action}"]`, { timeout, scroll: 'none' });
 }
 
-/** Opens the session's transcript from its sidebar card and returns the transcript's webview frame. */
+/**
+ * Starts recording, in the sidebar's page, what happens to a click on the card `selector`: `down`, `up` and `click`
+ * for the mouse events (`:card` on that card, `:gone` on a copy of it no longer in the page, `:other` elsewhere), and
+ * `render` each time the whole list is drawn again. `clickTrail` reads it back. The listeners go in once per page; each
+ * call starts a new trail.
+ */
+async function watchCardClick(side, selector) {
+  await side.evaluate((sel) => {
+    window.__e2eClick = { sel, trail: [] };
+    if (window.__e2eClickWatch) return;
+    window.__e2eClickWatch = true;
+    const note = (what) => window.__e2eClick.trail.push(what);
+    for (const [type, name] of [['mousedown', 'down'], ['mouseup', 'up'], ['click', 'click']]) {
+      document.addEventListener(
+        type,
+        (e) => {
+          const card = e.target.closest?.(window.__e2eClick.sel);
+          note(`${name}:${!card ? 'other' : card.isConnected ? 'card' : 'gone'}`);
+        },
+        true,
+      );
+    }
+    const list = document.querySelector('#list.list');
+    if (list) new MutationObserver(() => note('render')).observe(list, { childList: true });
+  }, selector);
+}
+
+/** What `watchCardClick` recorded since it was last called, or `['page reloaded']` if the sidebar's page was replaced. */
+const clickTrail = (side) => side.evaluate(() => window.__e2eClick?.trail ?? ['page reloaded']).catch((err) => [`unreadable: ${err.message.slice(0, 80)}`]);
+
+/**
+ * Opens the session's transcript from its sidebar card and returns the transcript's webview frame.
+ *
+ * The click is checked rather than trusted. The sidebar draws its whole list again (`$list.innerHTML = html`) on every
+ * state message the extension posts: each reload of the session logs (1.5 s after any log is written), a change in
+ * which sessions are live or kept warm, the view being shown again. When one lands between the click's mousedown and
+ * its mouseup, the card under the pointer is a new element by the mouseup, the two have no element in common, and the
+ * browser fires no `click`. Playwright's click still resolves, and nothing opens (SA-262; replacing the card during a
+ * Playwright click does exactly this). So the sidebar's page records the click's events (`watchCardClick`), and a click
+ * that never reached the card is made again, up to twice, with a note in the run's output. One that did reach it is
+ * never repeated, since the extension has the request: if no transcript opens after that, the error says what the
+ * workbench showed.
+ */
 export async function openTranscript(ctx) {
   const side = await sidebar(ctx);
   const card = `.card[data-id$=":${ctx.id}"]`;
-  await centreCard(side, card);
-  await side.click(card);
+  const trails = [];
+  for (let attempt = 1; ; attempt++) {
+    await centreCard(side, card);
+    await watchCardClick(side, card);
+    await side.click(card);
+    let trail = [];
+    const landed = await waitFor('the click to reach the card', async () => (trail = await clickTrail(side)).includes('click:card'), 1_000, 50).catch(() => false);
+    trails.push(trail);
+    if (landed || attempt === 3) break;
+    console.log(`     note: the click on the card of ${ctx.title} did not reach it (${trail.join(' ')}); clicking again`);
+  }
   try {
     return await transcript(ctx);
   } catch (err) {
-    // A lost click shows here. Say whether a box around a webview was scrolled, the known way to lose one.
+    // A scrolled box around a webview is the other known way to lose a click (SA-64, SA-70).
     const boxes = await scrolledWebviews(ctx.page).catch(() => 'unknown');
-    err.message += `; boxes around webviews scrolled: ${JSON.stringify(boxes)}`;
+    err.message += `; the clicks on the card: ${trails.map((t) => `[${t.join(' ')}]`).join(', ')}; boxes around webviews scrolled: ${JSON.stringify(boxes)}; the workbench: ${JSON.stringify(await workbenchState(ctx.page))}`;
     throw err;
   }
 }

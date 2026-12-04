@@ -43,8 +43,9 @@ safe to delete.
 The output has one line per scenario (`ok   chat/stream`), then one count per area, and ends with
 `Total: N passed, M failed`. The command exits 1 if any scenario failed. For each
 failure, `.e2e-out/` holds `<scenario>.png`, a screenshot of the window at the moment it failed (an agent can Read
-it), and `<scenario>.events.json`, what the stand-in recorded. `E2E_KEEP=1` keeps the sandbox folder (settings,
-session logs, the events file) and prints its path.
+it), and `<scenario>.events.json`, what the stand-in recorded. The empty pane at the right of every screenshot, with
+only a maximize and a close button, is VS Code's secondary side bar, not an editor group. `E2E_KEEP=1` keeps the
+sandbox folder (settings, session logs, the events file) and prints its path.
 
 Each run's sandbox is a `run-*` folder in `%LOCALAPPDATA%\sessionsai-e2e\sandboxes` on Windows and
 `~/.cache/sessionsai-e2e/sandboxes` elsewhere, beside the VS Code download, and the run removes it when it ends. It is
@@ -167,6 +168,13 @@ webview sets the scroller's `scrollTop` itself, as `cardButton` in `resume.mjs` 
 the same way: `transcript-prompt-cost`'s card, left above the list by the scenario before, scrolled the sidebar's box by
 0.67 px and its click was now and then lost (SA-70). So `openTranscript` and `cardButton` first centre the card by
 scrolling the list itself (`centreCard` in `harness.mjs`), and `openTranscript`'s timeout names any box left scrolled.
+A click can also be lost with nothing scrolled. The sidebar draws its whole list again on every state message (a reload
+of the logs 1.5 s after any is written, a live or keep-warm change), and one that lands between a click's mousedown and
+mouseup swaps the card under the pointer for a new element: the browser fires no `click`, Playwright's click resolves
+all the same, and nothing opens (SA-262). So `openTranscript` records in the sidebar's page what the click's mouse
+events reached and when the list was drawn again, and clicks again (up to twice, with a `note:` line in the output) when
+no `click` reached the card. A click that did reach it is never repeated; if no transcript opens after it, the timeout
+gives those events and the workbench's tabs, editor groups and focus.
 `centreCard` finds the card and scrolls in one `evaluate`. A `$eval` finds the element and runs the function on it in
 two round trips, and the sidebar re-renders its whole list on every state message, so a re-render in between handed
 the function a card no longer in the page, with no `.list` around it (SA-108).
