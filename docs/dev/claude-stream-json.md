@@ -493,7 +493,8 @@ each with its `\n`, that cover every change and occur once in it. Whole lines re
 never split a character. A MultiEdit gets the same edit as its only entry in `edits`, since the reply goes to the tool
 that asked. Text the same as the proposal sends the input unchanged. Text the same as the file now (an Edit or MultiEdit
 edited back) would be an `old_string` equal to its `new_string`, which Edit rejects, so the card is denied instead with
-"The user reviewed the change and kept the file as it is."
+"The user reviewed the change and kept the file as it is." (`KEPT_MESSAGE` in `src/denyMessages.ts`). It is one of the
+chat's own deny messages, so the call reads as declined both in the live row and in the transcript (SA-238).
 
 **What the transcript does with this (SA-157):** `parseTranscript` shows an Edit or Write whose result record's
 `toolUseResult` has `userModified: true` with what ran: the call's input with `old_string`/`new_string` taken from

@@ -6,7 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { parseTranscript } = require('../out/sessionParser');
-const { isUserDenial, denialNote, USER_DENY_MESSAGE, denyNoteMessage, STOP_DENY_MESSAGE, ENDED_DENY_MESSAGE, DENY_MESSAGE } = require('../out/denyMessages');
+const { isUserDenial, denialNote, USER_DENY_MESSAGE, denyNoteMessage, STOP_DENY_MESSAGE, ENDED_DENY_MESSAGE, DENY_MESSAGE, KEPT_MESSAGE } = require('../out/denyMessages');
 const { collectInsights } = require('../out/insights');
 
 const FIXTURES = path.join(__dirname, 'fixtures', 'claude-code');
@@ -63,6 +63,26 @@ test('the text alone marks a denial when the record has no fields for it; the fi
   assert.deepEqual([tool.result.declined, tool.result.declinedBy, tool.result.note], [true, 'user', 'Keep the old notes, just list them.']);
 });
 
+test('an Edit the user kept as it is from a Chat here card is declined, with or without the record saying so (SA-238)', () => {
+  const ask = {
+    type: 'assistant',
+    uuid: 'k1',
+    timestamp: '2026-11-22T10:00:00.000Z',
+    message: { role: 'assistant', content: [{ type: 'tool_use', id: 'tk', name: 'Edit', input: { file_path: '/work/demo/notes.txt', old_string: 'a', new_string: 'b' } }] },
+  };
+  const result = {
+    type: 'user',
+    uuid: 'k2',
+    timestamp: '2026-11-22T10:00:01.000Z',
+    message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tk', is_error: true, content: KEPT_MESSAGE }] },
+    toolUseResult: `Error: ${KEPT_MESSAGE}`,
+  };
+  for (const r of [result, { ...result, permissionDecision: { decision: 'reject', source: 'user_reject' } }]) {
+    const [tool] = toolsOf(parseTranscript([ask, r].map((x) => JSON.stringify(x)).join('\n')));
+    assert.deepEqual([tool.result.isError, tool.result.declined, tool.result.declinedBy, tool.result.note], [true, true, 'user', undefined]);
+  }
+});
+
 test("a record's user_reject speaks for a lone result only, and never for a result that is not an error", () => {
   const ask = {
     type: 'assistant',
@@ -95,6 +115,7 @@ test('the deny texts the chat and Claude Code use are recognised, and other erro
     STOP_DENY_MESSAGE,
     ENDED_DENY_MESSAGE,
     DENY_MESSAGE,
+    KEPT_MESSAGE,
     "The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). STOP what you are doing and wait for the user to tell you how to proceed.",
     "Error: The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). To tell you how to proceed, the user said:\nTwo\nlines.",
   ]) {

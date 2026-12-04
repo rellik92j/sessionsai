@@ -18,6 +18,11 @@ export const STOP_DENY_MESSAGE = 'Not approved: the user stopped the turn before
 export const ENDED_DENY_MESSAGE = 'Not approved: the chat was closed before the user answered. They can approve it in a later turn.';
 /** Skip on a question card (AskUserQuestion): Claude carries on without the answers. */
 export const ASK_SKIP_MESSAGE = 'The user chose not to answer these questions. Carry on without the answers, or ask again in plain text if you need them.';
+/**
+ * Allow with my edits on an Edit card the user edited back to the file as it is (SA-123): the call is denied, since
+ * there is nothing to change, and Claude is told the user kept the file. It reads as declined, live and logged (SA-238).
+ */
+export const KEPT_MESSAGE = 'The user reviewed the change and kept the file as it is.';
 
 /**
  * Deny with note on a permission card: the user's note follows this. Claude Code hands the message to Claude verbatim
@@ -34,7 +39,7 @@ export function denyNoteMessage(note: string, plan: boolean): string {
   return (plan ? PLAN_DENY_NOTE_PREFIX : USER_DENY_NOTE_PREFIX) + note;
 }
 
-const OWN_DENY_MESSAGES = new Set([DENY_MESSAGE, USER_DENY_MESSAGE, PLAN_DENY_MESSAGE, STOP_DENY_MESSAGE, ENDED_DENY_MESSAGE, ASK_SKIP_MESSAGE]);
+const OWN_DENY_MESSAGES = new Set([DENY_MESSAGE, USER_DENY_MESSAGE, PLAN_DENY_MESSAGE, STOP_DENY_MESSAGE, ENDED_DENY_MESSAGE, ASK_SKIP_MESSAGE, KEPT_MESSAGE]);
 
 /** Whether a tool result's text is one of the chat's own deny messages, with or without the user's note. */
 export const ownDenyMessage = (text: string): boolean =>
