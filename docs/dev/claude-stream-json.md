@@ -415,6 +415,24 @@ and every `init`; a report other than the approved mode adds a notice. As with a
 the next process starts in the mode the user picked (Plan). The answered card says "Plan approved: Claude goes on in
 <mode>".
 
+### How a plan is logged (SA-228)
+
+Read from real session logs on 2026-12-03 (nine ExitPlanMode calls in five sessions; synthetic copies of the record
+shapes in `test/fixtures/claude-code/exit-plan-mode.jsonl`).
+
+- **The call** has `input: {plan, planFilePath}`. One older call had `input: {}`, with no plan at all.
+- **Approved:** a plain `tool_result` whose text opens "User has approved your plan. You can now start coding.", and
+  the record's `toolUseResult` is `{plan, isAgent, filePath}`. Newer builds add `permissionDecision: {decision:
+  "accept", source: "user_temporary"}`. A `plan_mode_exit` attachment follows.
+- **Rejected at the terminal:** an error result, "The user doesn't want to proceed with this tool use. … To tell you
+  how to proceed, the user said:\n<note>", with `toolDenialKind: "user-rejected"`, `userFeedback` (the note) and, in
+  newer builds, `permissionDecision: {decision: "reject", source: "user_reject"}`, as for any rejected call (SA-229).
+  Chat here's Keep planning leaves its own deny message (`PLAN_DENY_MESSAGE`, or `PLAN_DENY_NOTE_PREFIX` and the note).
+- **The mode it was approved into** is not on the result. Claude Code appends session-state records from time to
+  time (`last-prompt`, `mode`, `permission-mode`, …), and in every approved case the first `{"type":"permission-mode",
+  "permissionMode":…}` after the result named the mode the session went on in (`auto` in all of them). The transcript
+  uses that record only when it comes before the next prompt, since by then the user may have picked another mode.
+
 ### Saving a rule to the project's local settings (SA-62)
 
 Tested on 2026-11-29 against the same `2.1.332`, `haiku`, in a fresh throwaway folder holding an empty git repository,

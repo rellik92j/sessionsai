@@ -4,6 +4,7 @@
 import { fileAccess, filePathOf, isCommitCommand, isShellTool } from './tools';
 import { UsageCollector, UsageSummary } from './usage';
 import { answerLoggedAsk, ASK_TOOL_NAME, LoggedAsk, loggedAsk } from './loggedQuestions';
+import { LoggedPlan, loggedPlan, PLAN_TOOL_NAME, settleLoggedPlan } from './loggedPlans';
 import { denialNote, isUserDenial } from './denyMessages';
 
 export type TitleSource = 'custom' | 'ai' | 'prompt' | 'command' | 'none';
@@ -111,6 +112,11 @@ export type TranscriptPart =
        * answers and how it ended. The transcript draws it as the chat's answered question card (SA-227).
        */
       ask?: LoggedAsk;
+      /**
+       * A Claude Code ExitPlanMode call: its plan, and once its result is in, whether it was approved. The transcript
+       * draws it as the chat's plan card (SA-228).
+       */
+      plan?: LoggedPlan;
     }
   | { kind: 'tool_result'; text: string; isError: boolean };
 
@@ -1462,6 +1468,10 @@ export function parseTranscript(text: string, options: TranscriptOptions = {}): 
   // In a subagent's own log: its SubagentHandback calls, shown as its reply, whose "delivered" results are dropped.
   const handbackCalls = new Set<string>();
 
+  // The plan approved last, until the session's mode after it is logged or the next prompt comes: Claude Code logs no
+  // mode with the approval, but its next `permission-mode` record says which mode the session went on in.
+  let approvedPlan: LoggedPlan | undefined;
+
   // Byte positions in the log, counted only up to the lines that hold images, so a log without any costs nothing more.
   let bytesTo = { char: 0, byte: 0 };
   const byteAt = (char: number) => {
@@ -1489,6 +1499,14 @@ export function parseTranscript(text: string, options: TranscriptOptions = {}): 
 
     if (r.type === 'system' && r.subtype === 'compact_boundary') {
       place({ role: 'system', timestamp: r.timestamp, parts: [{ kind: 'text', text: 'Conversation compacted' }] }, owner);
+      continue;
+    }
+
+    if (r.type === 'permission-mode') {
+      if (approvedPlan && typeof r.permissionMode === 'string' && r.permissionMode !== 'plan') {
+        approvedPlan.mode = r.permissionMode;
+      }
+      approvedPlan = undefined;
       continue;
     }
 
@@ -1523,6 +1541,8 @@ export function parseTranscript(text: string, options: TranscriptOptions = {}): 
           const ask = part.name === ASK_TOOL_NAME ? loggedAsk(p.input) : undefined;
           if (ask) {
             part.ask = ask;
+          } else if (part.name === PLAN_TOOL_NAME) {
+            part.plan = loggedPlan(p.input);
           }
           if (part.id) {
             toolUses.set(part.id, part);
@@ -1662,6 +1682,9 @@ export function parseTranscript(text: string, options: TranscriptOptions = {}): 
             // As in showWhatRan, the record's toolUseResult speaks for a lone result only.
             const lone = content.filter((x) => x?.type === 'tool_result').length === 1;
             answerLoggedAsk(call.ask, full, result.isError, lone ? r.toolUseResult : undefined, proposals.get(call));
+          } else if (call.plan) {
+            settleLoggedPlan(call.plan, call.result, loneResult ? r.toolUseResult : undefined);
+            approvedPlan = call.plan.outcome === 'approved' ? call.plan : undefined;
           }
         } else {
           orphans.push({ kind: 'tool_result', ...result });
@@ -1696,6 +1719,8 @@ export function parseTranscript(text: string, options: TranscriptOptions = {}): 
     if (c.kind === 'noise') {
       continue;
     }
+    // The mode logged after a later prompt or command may be one the user picked since, not the plan's.
+    approvedPlan = undefined;
     // A prompt already shown where it was queued mid-turn is not shown again, but it still starts the turn it opens.
     const repeated = c.kind === 'prompt' ? queuedEntries.find((e) => e.parts[0]?.kind === 'text' && e.parts[0].text === c.text) : undefined;
     queuedEntries = [];

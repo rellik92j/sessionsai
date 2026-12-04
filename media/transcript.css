@@ -1467,7 +1467,10 @@ body.has-composer .fab { bottom: calc(var(--composer-h, 110px) + 12px); }
 .chat-ask input:disabled + .ask-label { cursor: default; opacity: 0.6; }
 .ask-answered { margin-top: 7px; }
 /* The same card in the logged conversation (SA-227); hidden while the chat's own card for the call waits below. */
-.logged-ask[hidden] { display: none; }
+.logged-ask[hidden],
+.logged-plan[hidden] { display: none; }
+/* A logged plan is read in full with the conversation around it, not in the live card's scroll box (SA-228). */
+.logged-plan .perm-plan { max-height: none; overflow: visible; }
 .ask-told { white-space: pre-wrap; word-break: break-word; }
 .ask-reply { margin-top: 2px; padding-left: 10px; border-left: 2px solid var(--hairline); white-space: pre-wrap; word-break: break-word; }
 /* A logged answer's selected preview (a mockup or a snippet, kept as plain text) and the user's notes (SA-231). */
