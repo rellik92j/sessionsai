@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { parseTranscript } = require('../out/sessionParser');
-const { canOpenEditDiff, changesByFile, editDiffCalls, editDiffTitle, editSides, readEditSides, readWholeChange, wholeChangeTitle } = require('../out/loggedEdits');
+const { canOpenEditDiff, changesByFile, editDiffCalls, editDiffTitle, editSides, readEditSides, readWholeChange, readWholeChanges, wholeChangeTitle } = require('../out/loggedEdits');
 const { collectInsights } = require('../out/insights');
 
 const FIXTURES = path.join(__dirname, 'fixtures', 'claude-code');
@@ -180,6 +180,20 @@ test("a file's whole change: before the session's first change of it against aft
   const changed = collectInsights(entries).changed;
   const logged = Object.fromEntries(changed.map((f) => [f.path.split('\\').pop(), !!f.beforeLogged]));
   assert.deepEqual(logged, { 'app.ts': true, 'notes.md': true, 'config.json': true, 'large.ts': false, 'old.txt': false });
+});
+
+test("every changed file's whole change in one read, the same as each file's on its own (SA-171)", async () => {
+  const changes = changesByFile(parseTranscript(fs.readFileSync(PATCHES, 'utf8')));
+  const all = await readWholeChanges(PATCHES, changes);
+  assert.deepEqual([...all.keys()], [...changes.keys()]);
+  for (const [file, calls] of changes) {
+    assert.deepEqual(all.get(file), await readWholeChange(PATCHES, calls), file);
+  }
+  // A file with no changes listed has none to build, and a log that cannot be read leaves what the transcript kept.
+  const none = await readWholeChanges(PATCHES, new Map([['/w/none.txt', []]]));
+  assert.deepEqual(none.get('/w/none.txt'), { missing: 'before' });
+  const gone = await readWholeChanges(path.join(path.dirname(PATCHES), 'no-such-log.jsonl'), changes);
+  assert.deepEqual([...gone.keys()], [...changes.keys()]);
 });
 
 test('a change the log has no file before is applied to what the changes before it left', async (t) => {

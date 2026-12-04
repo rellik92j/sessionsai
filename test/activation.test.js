@@ -2084,6 +2084,72 @@ test("Show this session's edits opens a file's whole change in the text diff edi
   }
 });
 
+test("Review all changes opens every changed file's whole change in the multi-file changes editor, naming the files it cannot show (SA-171)", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-review-all-'));
+  const projectsDir = path.join(root, 'claude');
+  const repo = path.join(root, 'repo');
+  const ID = '7c7c7c7c-4444-4333-8444-955566667777';
+  try {
+    fs.mkdirSync(path.join(projectsDir, 'C--repo'), { recursive: true });
+    fs.copyFileSync(path.join(__dirname, 'fixtures', 'claude-code', 'edit-patches.jsonl'), path.join(projectsDir, 'C--repo', `${ID}.jsonl`));
+    relocate(projectsDir, 'C:\\repo', repo);
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none') },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    await activateWithSidebar(state);
+    const opened = [];
+    const diffs = [];
+    state.commands['vscode.changes'] = async (title, resources) => opened.push({ title, resources });
+    state.commands['vscode.diff'] = async (left, right, title) => diffs.push({ left, right, title });
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ID}` });
+    const panel = state.panels[0];
+    // The action is in the Files changed heading, before its count.
+    await waitFor(() => /data-cmd="reviewChanges"/.test(panel.webview.html), 'the Files changed heading with Review all changes');
+    assert.match(panel.webview.html, /<details class="side-section" data-section="changed" open>\s*<summary>[^]*?<span>Files changed<\/span><button class="icon-btn side-head-action" data-cmd="reviewChanges" title="Review all changes: [^"]*"[^>]*>[^]*?<span class="side-count">5<\/span><\/summary>/);
+    const provider = state.contentProviders['sessionsai-edit'];
+    const read = async (u) => (u ? provider.provideTextDocumentContent(u) : undefined);
+    await panel.onMessage({ command: 'reviewChanges' });
+    await waitFor(() => opened.length === 1, 'the changes editor to open');
+    // Titled by the session, one entry per file whose log has the file before the session, in Files changed's order.
+    assert.ok(panel.title);
+    assert.equal(opened[0].title, `Changes in ${panel.title}`);
+    const names = opened[0].resources.map(([file]) => path.basename(file.fsPath));
+    assert.deepEqual(names, ['app.ts', 'notes.md', 'config.json']);
+    // Each entry opens the file on disk, and its sides are the whole-change diff's own, from the same provider.
+    const [app, notes, config] = opened[0].resources;
+    assert.equal(app[0].fsPath, path.join(repo, 'app.ts'));
+    assert.deepEqual([app[1].scheme, app[2].scheme], ['sessionsai-edit', 'sessionsai-edit']);
+    const appBefore = await read(app[1]);
+    assert.match(appBefore, /^const a = 1;\nconst b = 2;\n[\s\S]*const d = 4;/);
+    assert.equal(await read(app[2]), appBefore.replace('const b = 2;', 'const b = 20;').replace('const d = 4;', 'const d = 40;').replace('const f = 6;', 'const f = 60;'));
+    // A file the session created has no left side, so the editor marks it added.
+    assert.equal(notes[1], undefined);
+    assert.equal(await read(notes[2]), '# Notes\n\nA first draft.\n');
+    assert.equal(await read(config[1]), '{\n  "name": "demo",\n  "debug": false\n}\n');
+    // The files it cannot show are named once it is open, not dropped.
+    await waitFor(() => state.infos.some((m) => /could not be shown/.test(m)), 'the message naming the files left out');
+    assert.deepEqual(
+      state.infos.filter((m) => /could not be shown/.test(m)),
+      ["2 files could not be shown: large.ts, old.txt. The log does not record the whole file before the session's edits, or between two of them; Show this session's edits on each lists its edits."],
+    );
+    // The same URIs Show this session's edits opens for one file.
+    await panel.onMessage({ command: 'showEdits', arg: path.join(repo, 'app.ts') });
+    await waitFor(() => diffs.length === 1, "app.ts's whole change to open");
+    assert.deepEqual([diffs[0].left.toString(), diffs[0].right.toString()], [app[1].toString(), app[2].toString()]);
+    assert.deepEqual(state.errors, []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('a logged call a PreToolUse hook refused renders as declined, not failed (SA-140)', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-hook-refused-'));
   const projectsDir = path.join(root, 'claude');

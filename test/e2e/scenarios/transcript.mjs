@@ -443,6 +443,50 @@ async function showSessionEdits(ctx, name) {
   await row.locator('button[data-cmd="showEdits"]').click();
 }
 
+// ---------- every file's whole change in one multi-file diff (SA-171) ----------
+
+const REVIEW_ALL_PROMPT = 'E2E transcript review all changes';
+const GUIDE_BEFORE = '# Guide\n\nhelo world\n';
+
+/**
+ * A session that changed three files, none on disk and none in a repository: app.ts twice (editDiffLog), a markdown
+ * guide once with the file before logged, and server.ts once with no file before (a file of 10,000 characters or more).
+ */
+function reviewAllLog(cwd, log) {
+  editDiffLog(cwd, log, REVIEW_ALL_PROMPT);
+  const guide = path.join(cwd, 'gone', 'docs', 'guide.md');
+  const edit = log.tool(25, 'Edit', { file_path: guide, old_string: 'helo world', new_string: 'hello world', replace_all: false });
+  log.result(28, edit, `The file ${guide} has been updated successfully.`, {
+    extra: {
+      toolUseResult: {
+        filePath: guide,
+        oldString: 'helo world',
+        newString: 'hello world',
+        originalFile: GUIDE_BEFORE,
+        structuredPatch: [{ oldStart: 1, oldLines: 3, newStart: 1, newLines: 3, lines: [' # Guide', ' ', '-helo world', '+hello world'] }],
+        userModified: false,
+        replaceAll: false,
+      },
+    },
+  });
+  const server = path.join(cwd, 'gone', 'server.ts');
+  const big = log.tool(32, 'Edit', { file_path: server, old_string: '  const port = 3000;', new_string: '  const port = 8080;', replace_all: false });
+  log.result(35, big, `The file ${server} has been updated successfully.`, {
+    extra: {
+      toolUseResult: {
+        filePath: server,
+        oldString: '  const port = 3000;',
+        newString: '  const port = 8080;',
+        originalFile: null,
+        structuredPatch: [{ oldStart: 41, oldLines: 3, newStart: 41, newLines: 3, lines: ['   app.use(logger());', '-  const port = 3000;', '+  const port = 8080;', '   app.listen(port);'] }],
+        userModified: false,
+        replaceAll: false,
+      },
+    },
+  });
+  log.text(40, 'The guide and the server are updated too.');
+}
+
 /** The text of every code editor in the window, spaces as spaces: Monaco draws them as no-break spaces. */
 const editorText = (pg) => pg.evaluate(() => [...document.querySelectorAll('.monaco-editor .view-lines')].map((e) => e.textContent || '').join('\n').replace(/ /g, ' '));
 
@@ -1704,6 +1748,57 @@ export default {
         const shown = await editorText(ctx.page);
         assert(shown.includes('-  const port = 3000;') && shown.includes('+  const port = Number(process.env.PORT ?? 3000);'), `the document should list the edit's replaced and replacement text: ${JSON.stringify(shown.slice(0, 400))}`);
         assert(!(await ctx.page.locator('.monaco-diff-editor').count()), 'a diff editor opened with no file before to show');
+      },
+    },
+    {
+      // Review all changes in the Files changed heading (SA-171), while *.md opens in the markdown preview: a
+      // multi-file changes editor titled by the session, with each file's whole change in the session as an entry,
+      // the .md one a text diff, and a message naming the file whose log has no file before the session.
+      name: 'transcript-review-all-changes',
+      prompt: REVIEW_ALL_PROMPT,
+      log: (info) => logOf(info, (log) => reviewAllLog(info.cwd, log)),
+      async run(ctx) {
+        const toasts = ctx.page.locator('.notifications-toasts .notification-toast', { hasText: 'could not be shown' });
+        await withEditorAssociations(ctx, MARKDOWN_PREVIEW, async () => {
+          await openTranscript(ctx);
+          if (!(await (await page(ctx)).$eval('body', (b) => b.classList.contains('side-open')))) await (await page(ctx)).click('#side-toggle');
+          await waitFor('the details panel to open', async () => (await page(ctx)).isVisible('#side-body'));
+          const section = 'details[data-section="changed"]';
+          assert((await text(ctx, `${section} summary .side-count`))[0] === '3', 'three files changed');
+          await (await page(ctx)).click(`${section} summary button[data-cmd="reviewChanges"]`);
+          // VS Code adds the file count to the title: "Changes in <session> (2 files)".
+          const changesTab = ctx.page.locator('.tabs-container .tab', { hasText: 'Changes in ' });
+          await waitFor('the changes editor titled by the session to open', async () => (await changesTab.count()) === 1, 10_000);
+          assert(((await changesTab.textContent()) ?? '').includes(`Changes in ${ctx.title}`), `the changes tab is titled "${await changesTab.textContent()}"`);
+          let entries = [];
+          await waitFor('the changes editor to list the two files it can show, with their text', async () => {
+            entries = await changesEntries(ctx.page);
+            return entries.length === 2 && entries.every((e) => e.right.trim() && e.left.trim());
+          }, 10_000).catch((err) => {
+            throw new Error(`${err.message}; the entries: ${JSON.stringify(entries)}`);
+          });
+          const byName = Object.fromEntries(entries.map((e) => [e.name, e]));
+          assert(JSON.stringify(Object.keys(byName).sort()) === JSON.stringify(['app.ts', 'guide.md']), `the entries: ${JSON.stringify(entries)}`);
+          const { 'app.ts': app, 'guide.md': guide } = byName;
+          // app.ts: the whole file before the first edit against after both, the second applied to what the first left.
+          assert(app.left.includes('export const name = "app";') && app.left.includes('const port = 3000;') && app.left.includes('// a line far from the change'), `app.ts's left side is the file before the session: ${JSON.stringify(app)}`);
+          assert(app.right.includes('export const name = "server";') && app.right.includes('const port = 8080;'), `app.ts's right side is the file after both edits: ${JSON.stringify(app)}`);
+          assert(guide.left.includes('helo world') && guide.right.includes('hello world'), `guide.md is a text diff, the typo on the left and the fix on the right: ${JSON.stringify(guide)}`);
+          // The file it cannot show is named, not dropped.
+          await waitFor('the message naming the file left out', async () => (await toasts.count()) === 1, 10_000);
+          const said = ((await toasts.first().textContent()) ?? '').replace(/\s+/g, ' ');
+          assert(/1 file could not be shown: gone\/server\.ts\./.test(said), `the message says "${said}"`);
+          // A preview would open a moment after the entries draw, so watch for one for a while rather than look once.
+          for (const end = Date.now() + 2_000; Date.now() < end; await new Promise((r) => setTimeout(r, 150))) {
+            assert(!(await markdownPreviewOpen(ctx.page)), 'a markdown preview opened for the review');
+          }
+          // The heading's button did not fold the section it is in. The changes tab's title has the session's too.
+          await ctx.page.locator('.tabs-container .tab', { hasText: ctx.title }).filter({ hasNotText: 'Changes in ' }).first().click();
+          assert(await (await page(ctx)).$eval(section, (d) => d.open), 'Review all changes folded the Files changed section');
+        });
+        // The message goes with the scenario.
+        await toasts.first().hover().catch(() => undefined);
+        await toasts.first().locator('.codicon-notifications-clear').click().catch(() => undefined);
       },
     },
     {
