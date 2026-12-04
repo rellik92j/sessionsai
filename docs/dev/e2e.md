@@ -129,11 +129,19 @@ Windows is where it has been run. The harness has a POSIX terminal stub too, but
 ## Between scenarios
 
 All scenarios share one VS Code window, so before each one the runner calls `resetWorkbench` (in `harness.mjs`): it
-presses Escape to close any picker or menu left open, then closes every editor and editor group
-(`workbench.action.closeAllGroups`, bound in the sandbox's `keybindings.json` to Ctrl+Alt+Shift+F12) and waits until
-the editor area is one empty group. The sandbox sets `terminal.integrated.confirmOnKill` to `never` so closing the
-terminals asks nothing, and lists the command in `terminal.integrated.commandsToSkipShell` so the key works while a
+presses Escape to close any picker or menu left open, then closes every editor and editor group and unlocks the group
+that is left, and waits until the editor area is one empty, unlocked group. One key does both: Ctrl+Alt+Shift+F12, bound
+in the sandbox's `keybindings.json` to `runCommands` with `workbench.action.closeAllGroups` and then
+`workbench.action.unlockEditorGroup`. The sandbox sets `terminal.integrated.confirmOnKill` to `never` so closing the
+terminals asks nothing, and lists `runCommands` in `terminal.integrated.commandsToSkipShell` so the key works while a
 terminal has focus.
+
+The unlock is there because Resume, Continue and Send open their terminal as an editor in a group of its own, and VS
+Code locks that group (`workbench.editor.autoLockGroups`, which covers terminal editors by default). Close All Editor
+Groups keeps that locked group, so before the unlock, every editor a scenario opened after any Resume went into a new
+group to the right of an empty locked one, and each scenario started in a different layout from the one it got when run
+alone (SA-272). The sandbox leaves `autoLockGroups` at its default, so within a scenario an editor opened after a Resume
+still goes beside the terminal, as it does for users.
 
 Before the key, the reset blurs whatever has focus, so the key is pressed in the workbench rather than in a webview. A
 key pressed in a transcript closes the transcript's own webview while the key is still down. That left the window
@@ -145,9 +153,9 @@ scenario took over 20s".
 Two things could stop the key from closing everything, and the reset handles both. An editor with unsaved text (the
 untitled one a session's edits of a file open in) asks whether to save it, and the reset answers Don't Save. And once,
 in a full run, the key stopped reaching the workbench at all after `transcript-compare-markdown` left a markdown
-preview open, and every later scenario's reset timed out. So when the editor area is not empty 4 s after the key, the reset puts
-focus on an editor tab and presses it again. If that fails too, the error names what had focus, the tabs still open
-and any dialog showing.
+preview open, and every later scenario's reset timed out. So when the editor area is not one empty, unlocked group 4 s after the key,
+the reset puts focus on an editor tab and presses it again. If that fails too, the error names what had focus, the tabs
+still open, how many groups are left and how many are locked, and any dialog showing.
 
 The reason: Resume, Continue and Send open their terminal beside the active editor, so each one adds an editor group.
 Over a full run, the dozens of them squeezed the side bar to its narrowest. There a card's hover buttons are wider than the
@@ -617,9 +625,9 @@ overview page only once exactly one overview page is shown: its outer iframe, th
 visible. A page found by its markup alone can be one the workbench is not showing, and a click in it is lost
 (SA-264). The Projects menu is opened with `openProjectMenu`, which checks that the menu opened. If any of these
 waits gives up, the error lists the editor groups, the tabs, and each overview page (shown or not, when it loaded,
-whether its menu is open, whether it has focus). In a full run the overview opens in a second editor group on the right:
-Resume, Continue and Send open their terminal in a group of its own, VS Code locks that group (`workbench.editor.autoLockGroups`),
-and the reset's Close All Editor Groups leaves the one group it keeps still locked, so the next editor goes beside it.
+whether its menu is open, whether it has focus). The overview opens in the one editor group the reset leaves, in a full
+run as when run alone. Before the reset unlocked that group (SA-272, see "Between scenarios"), a full run opened it in a
+second group to the right of an empty one that VS Code had locked for an earlier scenario's terminal.
 
 | Name | What it checks |
 |---|---|

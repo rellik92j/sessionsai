@@ -24,8 +24,15 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 /**
  * What resetWorkbench runs, bound in the sandbox's keybindings.json to a key no scenario presses. The key is written
  * once as VS Code reads it and once as Playwright presses it.
+ *
+ * Close All Editor Groups keeps one group, and when that group held a terminal editor VS Code has locked it
+ * (`workbench.editor.autoLockGroups`), so the next editor a scenario opened went into a new group beside an empty
+ * locked one (SA-272). Unlocking the group that is left, in the same key, gives every scenario the single unlocked
+ * group it gets when it runs alone. `runCommands` runs the two in order, waiting for the close (and any Don't Save
+ * question) before the unlock.
  */
-const RESET_COMMAND = 'workbench.action.closeAllGroups';
+const RESET_COMMAND = 'runCommands';
+const RESET_ARGS = { commands: ['workbench.action.closeAllGroups', 'workbench.action.unlockEditorGroup'] };
 const RESET_KEY = 'ctrl+alt+shift+f12';
 const RESET_PRESS = 'Control+Alt+Shift+F12';
 
@@ -179,7 +186,7 @@ export function makeSandbox(sessions) {
   };
   mkdirSync(path.join(s.userData, 'User'), { recursive: true });
   writeFileSync(path.join(s.userData, 'User', 'settings.json'), JSON.stringify(settings, null, 2));
-  writeFileSync(path.join(s.userData, 'User', 'keybindings.json'), JSON.stringify([{ key: RESET_KEY, command: RESET_COMMAND }], null, 2));
+  writeFileSync(path.join(s.userData, 'User', 'keybindings.json'), JSON.stringify([{ key: RESET_KEY, command: RESET_COMMAND, args: RESET_ARGS }], null, 2));
   return s;
 }
 
@@ -350,23 +357,26 @@ export async function launch(s, { args = [] } = {}) {
 }
 
 /**
- * Puts the workbench back to one empty editor group before a scenario: closes whatever picker or menu is open, then every
- * editor and editor group. Resume, Continue and Send open their terminal beside the active editor, so each adds a group;
- * left open over a full run they squeeze the side bar to its narrowest, where a card's hover buttons no longer fit and
- * clicking one fails. A transcript closed here with a chat still replying lets the reply finish, as closing its tab does.
+ * Puts the workbench back to one empty, unlocked editor group before a scenario: closes whatever picker or menu is open,
+ * then every editor and editor group, and unlocks the group that is left (see RESET_COMMAND). Resume, Continue and Send
+ * open their terminal beside the active editor, so each adds a group; left open over a full run they squeeze the side bar
+ * to its narrowest, where a card's hover buttons no longer fit and clicking one fails. A transcript closed here with a
+ * chat still replying lets the reply finish, as closing its tab does.
  */
 export async function resetWorkbench(page) {
   await page.keyboard.press('Escape').catch(() => undefined);
   await unscrollWebviews(page);
   const editors = page.locator('.part.editor .tabs-container .tab');
   const groups = page.locator('.part.editor .editor-group-container');
-  if ((await editors.count()) === 0 && (await groups.count()) <= 1) return;
+  const locked = page.locator('.part.editor .editor-group-container.locked');
+  const reset = async () => (await editors.count()) === 0 && (await groups.count()) <= 1 && (await locked.count()) === 0;
+  if (await reset()) return;
   const closed = async () => {
     // An editor with unsaved text (an untitled one, like the session's edits of a file) asks whether to save it before
     // it closes, and the dialog holds the close until it is answered. Nothing a scenario leaves open is meant to be kept.
     const dontSave = page.locator('.monaco-dialog-box .monaco-button', { hasText: /^Don.t Save$/ });
     if (await dontSave.count()) await dontSave.first().click();
-    return (await editors.count()) === 0 && (await groups.count()) <= 1;
+    return reset();
   };
   // Take the keyboard out of any webview first. Pressed in a transcript, the key's keydown closes the tab and its
   // webview goes with it before the keyups: the window was then left with focus nowhere, and a scenario once hung
@@ -376,7 +386,7 @@ export async function resetWorkbench(page) {
   });
   await page.keyboard.press(RESET_PRESS);
   try {
-    await waitFor('every editor and editor group to close', closed, 4_000);
+    await waitFor('every editor and editor group to close and the group left to be unlocked', closed, 4_000);
     return afterReset(page);
   } catch {}
   // The key did not reach the workbench. Seen after a markdown preview was the last editor opened: the keyboard stayed
@@ -387,7 +397,7 @@ export async function resetWorkbench(page) {
     document.querySelector('.part.editor .tabs-container .tab')?.focus();
   });
   await page.keyboard.press(RESET_PRESS);
-  await waitFor('every editor and editor group to close', closed, 6_000).catch(async (err) => {
+  await waitFor('every editor and editor group to close and the group left to be unlocked', closed, 6_000).catch(async (err) => {
     throw new Error(`${err.message}; the workbench: ${JSON.stringify(await workbenchState(page))}`);
   });
   return afterReset(page);
@@ -395,7 +405,7 @@ export async function resetWorkbench(page) {
 
 /**
  * What the workbench shows, for an error message: whether the window has focus and what has it, the editor tabs, how
- * many editor groups there are, and any dialog's text.
+ * many editor groups there are and how many of them are locked, and any dialog's text.
  */
 async function workbenchState(page) {
   return page
@@ -404,6 +414,7 @@ async function workbenchState(page) {
       active: document.activeElement ? `${document.activeElement.tagName}.${String(document.activeElement.className).slice(0, 80)}` : null,
       tabs: [...document.querySelectorAll('.part.editor .tabs-container .tab')].map((t) => (t.textContent || '').trim().slice(0, 60)),
       groups: document.querySelectorAll('.part.editor .editor-group-container').length,
+      lockedGroups: document.querySelectorAll('.part.editor .editor-group-container.locked').length,
       dialog: (document.querySelector('.monaco-dialog-box')?.textContent || '').trim().slice(0, 160) || null,
     }))
     .catch(() => ({}));
