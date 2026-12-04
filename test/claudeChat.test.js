@@ -1488,6 +1488,65 @@ test('answered permission and plan cards also leave when the log has their call 
   assert.equal(plan.pieces.filter((p) => p.kind === 'permission').length, 0);
 });
 
+// ---------- Only the call's tool_result block drops an answered card (SA-230) ----------
+
+const dataFlowLog = () => fs.readFileSync(path.join(__dirname, 'fixtures', 'claude-code', 'answered-card-data-flow.jsonl'), 'utf8').split('\n').filter(Boolean);
+
+/** An answered MCP permission card for the fixture's call `toolUseId`. */
+function answeredMcpCard(toolUseId) {
+  const live = new LiveChat();
+  live.apply({ type: 'control_request', request_id: 'req-mcp', request: { subtype: 'can_use_tool', tool_name: 'mcp__notes__save', input: { text: 'A note' }, tool_use_id: toolUseId } });
+  assert.ok(live.answer('req-mcp', true));
+  return live;
+}
+const cards = (live) => live.pieces.filter((p) => p.kind === 'permission').length;
+
+test('a data-flow-records record or a hook attachment naming an answered MCP card\'s call does not drop it; its tool_result does', () => {
+  const lines = dataFlowLog();
+  const id = 'toolu_01DataFlowFixture0000001';
+  const at = (type) => lines.findIndex((l) => JSON.parse(l).type === type);
+  const resultAt = lines.findIndex((l) => l.includes(`"tool_use_id":"${id}"`) && JSON.parse(l).type === 'user');
+  const live = answeredMcpCard(id);
+  // Up to the data-flow record and the hook attachment, both before the call's result: the card stays.
+  assert.ok(lines[at('data-flow-records')].includes(`"tool_use_id":"${id}"`), 'the data-flow record names the call by the same key');
+  assert.ok(lines[at('attachment')].includes(`"toolUseID":"${id}"`));
+  live.forget(lines.slice(0, resultAt).join('\n') + '\n');
+  assert.equal(cards(live), 1, 'the call is still running');
+  // A half-written result line (the read came mid-write) does not count either.
+  live.forget(lines.slice(0, resultAt).join('\n') + '\n' + lines[resultAt].slice(0, 300));
+  assert.equal(cards(live), 1);
+  // The result, with its block's keys in the type-first order: the card goes.
+  assert.ok(lines[resultAt].indexOf('"type":"tool_result"') < lines[resultAt].indexOf('"tool_use_id"'));
+  live.forget(lines.slice(0, resultAt + 1).join('\n') + '\n');
+  assert.equal(cards(live), 0);
+
+  // The second call: data-flow record first, then the result in the tool_use_id-first order.
+  const id2 = 'toolu_01DataFlowFixture0000002';
+  const result2 = lines.findIndex((l) => l.includes(`"tool_use_id":"${id2}"`) && JSON.parse(l).type === 'user');
+  const second = answeredMcpCard(id2);
+  second.forget(lines.slice(0, result2).join('\n') + '\n');
+  assert.equal(cards(second), 1);
+  second.forget(lines.join('\n') + '\n');
+  assert.equal(cards(second), 0);
+  // The whole log without a trailing newline: the last line still parses.
+  const third = answeredMcpCard(id2);
+  third.forget(lines.join('\n'));
+  assert.equal(cards(third), 0);
+});
+
+test('an answered question card leaves on its result while a later Agent call still runs, which stays last', () => {
+  const { live } = askCard();
+  assert.ok(live.answerQuestionsLine('req-ask', [{ options: [0] }, { options: [0] }]));
+  live.apply({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_Q1', content: 'answered' }] }, session_id: 'sess-0010', uuid: 'q-log-2' });
+  live.apply({ type: 'assistant', message: { id: 'msg_A1', role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_A1', name: 'Agent', input: { description: 'Survey the files', prompt: 'Look around.' } }] }, session_id: 'sess-0010', uuid: 'q-asst-agent' });
+  assert.equal(cards(live), 1, 'the answered card is still there before the log read');
+  // The log has the question's result but not yet the Agent call, which is still running.
+  live.forget(['{"type":"user","uuid":"q-user-1"}', '{"type":"assistant","uuid":"q-asst-1"}', resultRecord('toolu_Q1', 'q-log-2')].join('\n') + '\n');
+  assert.equal(cards(live), 0);
+  const last = live.pieces[live.pieces.length - 1];
+  assert.deepEqual([last.kind, last.name], ['tool', 'Agent'], 'the running Agent call is the last thing on the page');
+});
+
 test('AskUserQuestion with no question the card can show falls back to the plain card; decline-prompts declines it', () => {
   assert.equal(askQuestions({ questions: [{ question: 'Pick one', options: [] }, { question: '', options: [{ label: 'A' }] }, { options: [{ label: 'A' }] }, 'junk'] }), undefined);
   assert.equal(askQuestions(undefined), undefined);
