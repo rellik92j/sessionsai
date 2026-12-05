@@ -124,10 +124,15 @@ export class ProgressTracker {
         this.ended = true;
         return;
       }
-      // A tool's result or a message from the main session: the turn carries on.
-      if (!r.isMeta || r.origin?.kind === 'coordinator') {
+      // A tool's result: the turn carries on. A message from the main session, or from the user resuming it from its
+      // transcript view, even after it handed back: a new turn, not finished until that one ends (SA-307).
+      const message = r.isMeta && (r.origin?.kind === 'coordinator' || r.origin?.kind === 'human');
+      if (!r.isMeta || message) {
         this.ended = false;
         this.stopped = false;
+      }
+      if (message) {
+        this.handedBack = false;
       }
       return;
     }

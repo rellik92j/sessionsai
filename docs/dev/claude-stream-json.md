@@ -446,6 +446,41 @@ notice. `trackTasks` (src/liveSessions.ts) marks each task it names `orphaned` r
 included) started before its launch. When none did, the notice was right, and the task is dropped as before. The
 shapes are in `test/fixtures/claude-code/resume-unfinished-notice*.jsonl`.
 
+### "Was resumed by the user" (SA-307)
+
+The user can resume a background subagent from its transcript view in Claude Code (seen with 2.1.332), usually after
+it handed back. The main log then gets a notice with **no `<status>`** and no `<tool-use-id>`:
+
+```
+<task-notification>
+<task-id>…</task-id>
+<summary>Agent "…" was resumed by the user</summary>
+<note>The user resumed this agent from its transcript view; it is running again. …</note>
+</task-notification>
+```
+
+It comes as a `queue-operation` `enqueue`, and later as an `attachment` `queued_command` carrying **the enqueue's
+timestamp**. In the one real case that copy was written after the agent's next notice ("is waiting on", delivered as a
+user record), so read in file order the copy comes late. The run's own log gets the user's words as a `user` record with
+`isMeta` and `origin: {"kind": "human"}` ("The user sent a new message while you were working: …"), then a new turn.
+
+How it is read:
+
+- `trackTasks` ends a task on no notice without a `<status>`. A "was resumed" one lists the agent again, whether it had
+  ended or was still listed (waiting, or `orphaned`), from the notice's time: the row's time counts this run, and
+  `tasksOf` checks it against the processes up at the resume. A task the log never launched is not listed.
+- A resume notice not later than the task's last notice or end is a late copy and changes nothing.
+- Any other notice for a resumed task that is logged no later than the resume (a waiting agent's "is waiting on" user
+  record or `queued_command`, delivered after the resume) was written before it and changes nothing either.
+- An agent listed again after a **hand-back** ends on its next notice, "is waiting on" included: its report was
+  delivered, and before the resume that same notice did not list it. Otherwise it would show as waiting on its own
+  background work for as long as the process lived. The mark lasts through that end, so a second resume of the same
+  agent is read the same way.
+- `ProgressTracker` (src/subagentProgress.ts) takes a `human` or `coordinator` meta record as a new turn, so a run that
+  had handed back or ended reads as working until that turn ends.
+
+The shapes are in `test/fixtures/claude-code/subagent-resumed-*.jsonl`.
+
 ## 4. Interrupting a turn
 
 | Method | What happened | Process afterwards | Log afterwards |
