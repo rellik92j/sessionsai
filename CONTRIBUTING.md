@@ -65,9 +65,9 @@ When an update is applied with **Restart Extensions** and the window is not relo
 
 ### Coverage
 
-`npm run coverage` runs the same build and tests as `npm test`, with V8's coverage on, and fails exactly when they fail. It is local only, and nothing fails on a low figure.
+`npm run coverage` runs the same build and tests as `npm test`, with V8's coverage on, and fails exactly when they fail. Nothing fails on a low figure. CI runs it in place of `npm test` (see [CI and package checks](#ci-and-package-checks)).
 
-- It prints a table of statement, branch, function and line coverage for each `src/*.ts` file and `media/mentions.js`, and writes `coverage/lcov.info` and an HTML report at `coverage/index.html`. The `coverage/` folder is gitignored and never packaged.
+- It prints a table of statement, branch, function and line coverage for each `src/*.ts` file and `media/mentions.js`, and writes `coverage/lcov.info`, an HTML report at `coverage/index.html`, and two Markdown tables (`coverage-summary.md` and `coverage-details.md`) that CI shows on the run's summary page. The `coverage/` folder is gitignored and never packaged.
 - Code is counted whether a test ran it from `out/` or through the bundle in `dist/extension.js`: both are mapped back to `src/` through their source maps and merged. So `transcriptPanel.ts`, which only `activation.test.js` reaches, has a real figure. A `src` file no test loads is listed at 0%.
 - It does not cover the webview scripts in `media/` (`transcript.js`, `sidebar.js`, `overview.js` and the rest) apart from `mentions.js`. They run only inside a webview, which only the end-to-end tests reach.
 - The settings are in `scripts/coverage.config.js`, read by [monocart-coverage-reports](https://github.com/cenfun/monocart-coverage-reports). If the `test` script in `package.json` changes how it runs the tests, change `coverage` to match.
@@ -122,7 +122,10 @@ Its output is added to the session's context. A hook that fails or times out doe
 
 Every pull request to `main`, and every push to it, runs `.github/workflows/test.yml` (the `test` check):
 
-- On Windows: `npm ci`, `npm test`, then the file list `vsce` would package (`node scripts/check-package.mjs --list`), then a throwaway `.vsix` to validate the manifest.
+- On Windows: `npm ci`, `npm run coverage` (the `npm test` suite, run once, with [coverage](#coverage) on), then the file list `vsce` would package (`node scripts/check-package.mjs --list`), then a throwaway `.vsix` to validate the manifest.
+  - The run's summary page (the workflow run's **Summary** in the Actions tab) shows the overall line, branch and function coverage, then a table per file with its uncovered lines. It is shown even when a test failed, with a note that the figures are partial.
+  - `coverage/lcov.info` is uploaded as the run artifact `coverage-lcov`, kept for 14 days. Its paths are rewritten with forward slashes, so tools on any OS can read it. No outside service is involved.
+  - The check fails when a test fails, never on a coverage figure: there is no threshold, and the summary and upload steps cannot fail the job.
 - On Ubuntu and macOS: only `test/copilotProcess.test.js`, because stopping a Copilot CLI turn kills its process group there, which Windows can't exercise.
 
 Two more workflows run outside pull requests:
