@@ -17,6 +17,7 @@ const {
   stopNotRunningNote,
   renderRunMessage,
   renderRunStop,
+  RUN_ELSEWHERE_REASON,
   STOP_FINISHED_REASON,
   STOP_NO_CHAT_REASON,
   STOP_TITLE,
@@ -105,10 +106,17 @@ test('no existing fixture gains a stopped card', () => {
 });
 
 test('Stop is offered for a running run whose session has a chat here, foreground or background', () => {
-  assert.equal(stopBlock({ finished: false, chat: true }), undefined);
-  assert.equal(stopBlock({ finished: true, chat: true }), STOP_FINISHED_REASON);
-  assert.equal(stopBlock({ finished: false, chat: false }), STOP_NO_CHAT_REASON);
-  assert.equal(stopBlock({ finished: true, chat: false }), STOP_FINISHED_REASON, 'finished says more than where it runs');
+  assert.equal(stopBlock({ finished: false, elsewhere: false, chat: true }), undefined);
+  assert.equal(stopBlock({ finished: true, elsewhere: false, chat: true }), STOP_FINISHED_REASON);
+  assert.equal(stopBlock({ finished: false, elsewhere: false, chat: false }), STOP_NO_CHAT_REASON);
+  assert.equal(stopBlock({ finished: true, elsewhere: false, chat: false }), STOP_FINISHED_REASON, 'finished says more than where it runs');
+});
+
+test("Stop is off while another process has the session open, with its box's reason (SA-305)", () => {
+  assert.equal(stopBlock({ finished: false, elsewhere: true, chat: true }), RUN_ELSEWHERE_REASON, 'a chat here as well does not stop it');
+  assert.equal(stopBlock({ finished: false, elsewhere: true, chat: false }), RUN_ELSEWHERE_REASON, 'where it runs, before that no chat is here');
+  assert.equal(stopBlock({ finished: true, elsewhere: true, chat: true }), STOP_FINISHED_REASON, 'finished still says so first');
+  assert.match(RUN_ELSEWHERE_REASON, /messaged or stopped from there/);
 });
 
 test('the confirm names the subagent, and its button is the only way on', () => {

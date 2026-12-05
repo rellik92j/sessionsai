@@ -52,6 +52,7 @@ Claude Code has no way to deliver a message to a subagent directly, so the messa
 The box can send only while all of these are true, and otherwise it's disabled and says why:
 
 - The main session is running in Chat here in this window. A session open in a terminal, in the Claude Code chat or in another window can't pass a message on from here.
+- No other process has the session open, even if you also chat with it here. An agent started from a terminal or another window runs there, and a message passed on from here would make Claude Code start a second copy of the agent, which would redo its work. Send it from where the session is open instead.
 - The agent was started in the background. While a foreground subagent works, the main session is waiting on it and can't take a turn to pass anything on.
 - The agent is still running. Once it has finished, there's nothing to send a message to.
 

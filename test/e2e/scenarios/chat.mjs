@@ -2552,6 +2552,44 @@ const SCENARIOS = [
     },
   },
   {
+    // SA-305: a chat here, and the session opened in a terminal as well. The subagent runs in the terminal's process,
+    // and a message passed on from here would start a second copy of it, so the run's box and its Stop both go off and
+    // say why, until that process exits.
+    name: 'subagent-message-elsewhere',
+    prompt: 'E2E no message for a subagent while the session is open elsewhere',
+    async run(ctx) {
+      const ELSEWHERE = /open in another process .*messaged or stopped from there\. A message sent from here would start a second copy of it\./;
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, 'Start a messageable agent to watch the notes.');
+      const { agentId } = await waitEvent(ctx.s, ctx.id, 'subagent-running', undefined, 20_000);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 20_000);
+      await openRun(ctx, agentId);
+      await waitFor('the run\'s box to take a message', async () => !(await runBox(ctx, agentId)).disabled, 15_000);
+      // The same session open in a terminal's Claude Code: a registry entry under this runner's own pid.
+      const reg = path.join(ctx.s.registry, `${process.pid}.json`);
+      const now = Date.now();
+      writeFileSync(reg, JSON.stringify({ pid: process.pid, sessionId: ctx.id, cwd: ctx.s.work, startedAt: now - 60_000, kind: 'interactive', entrypoint: 'cli', status: 'idle', updatedAt: now }));
+      try {
+        let box;
+        await waitFor('the box to say the session is open in another process', async () => ELSEWHERE.test((box = await runBox(ctx, agentId)).reason), 15_000).catch((e) => {
+          throw new Error(`${e.message}: ${JSON.stringify(box)}`);
+        });
+        assert(box.disabled && box.sendDisabled && !box.help, `the box can be used: ${JSON.stringify(box)}`);
+        const stop = await (await runFrame(ctx, agentId)).$eval('#run-stop', (b) => ({ off: b.getAttribute('aria-disabled') === 'true', tip: b.dataset.tip || b.title || '' }));
+        assert(stop.off && ELSEWHERE.test(stop.tip), `the run's Stop: ${JSON.stringify(stop)}`);
+      } finally {
+        rmSync(reg, { force: true });
+      }
+      // That process exits: the box takes a message again, and nothing was passed on meanwhile.
+      await waitFor('the box to take a message again', async () => {
+        const b = await runBox(ctx, agentId);
+        return !b.disabled && !b.reason && /goes through the main session/.test(b.help);
+      }, 15_000);
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'relay'), 'something was passed on');
+    },
+  },
+  {
     // SA-280: Stop on a running foreground subagent's card. No in the confirm leaves it running; Stop Subagent stops it
     // alone, the card says it was stopped, and the main session's turn carries on to its own end.
     name: 'subagent-stop-card',
@@ -2947,7 +2985,7 @@ const SCENARIOS = [
         await closeSide(ctx);
         await openRun(ctx, LIVE_AGENT);
         await waitFor("its view's Stop to say why it is off", async () =>
-          (await runFrame(ctx, LIVE_AGENT)).$eval('#run-stop', (b) => b.getAttribute('aria-disabled') === 'true' && /not running in Chat here/.test(b.dataset.tip || '')),
+          (await runFrame(ctx, LIVE_AGENT)).$eval('#run-stop', (b) => b.getAttribute('aria-disabled') === 'true' && /open in another process .*messaged or stopped from there/.test(b.dataset.tip || '')),
         10_000);
         // Pressed anyway, it asks nothing and stops nothing. (Playwright will not click an aria-disabled button.)
         await (await runFrame(ctx, LIVE_AGENT)).$eval('#run-stop', (b) => b.click());

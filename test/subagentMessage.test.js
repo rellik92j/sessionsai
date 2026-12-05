@@ -9,6 +9,7 @@ const { relayPrompt } = require('../out/claudeChat');
 const {
   renderRunMessage,
   runMessageBlock,
+  RUN_ELSEWHERE_REASON,
   RUN_FINISHED_REASON,
   RUN_FOREGROUND_REASON,
   RUN_MESSAGE_HELP,
@@ -75,13 +76,26 @@ test('the relay prompt names the agent and keeps the text word for word', () => 
 });
 
 test('the box sends only to a running background run whose session has a chat here', () => {
-  assert.equal(runMessageBlock({ finished: false, chat: true, background: true }), undefined);
-  assert.equal(runMessageBlock({ finished: true, chat: true, background: true }), RUN_FINISHED_REASON);
-  assert.equal(runMessageBlock({ finished: true, chat: false, background: false }), RUN_FINISHED_REASON, 'finished says so first');
-  assert.equal(runMessageBlock({ finished: false, chat: false, background: true }), RUN_NO_CHAT_REASON);
-  assert.equal(runMessageBlock({ finished: false, chat: false, background: undefined }), RUN_NO_CHAT_REASON);
-  assert.equal(runMessageBlock({ finished: false, chat: true, background: false }), RUN_FOREGROUND_REASON);
-  assert.equal(runMessageBlock({ finished: false, chat: true, background: undefined }), RUN_FOREGROUND_REASON, 'not known to be in the background');
+  const here = { finished: false, elsewhere: false };
+  assert.equal(runMessageBlock({ ...here, chat: true, background: true }), undefined);
+  assert.equal(runMessageBlock({ ...here, finished: true, chat: true, background: true }), RUN_FINISHED_REASON);
+  assert.equal(runMessageBlock({ ...here, finished: true, chat: false, background: false }), RUN_FINISHED_REASON, 'finished says so first');
+  assert.equal(runMessageBlock({ ...here, chat: false, background: true }), RUN_NO_CHAT_REASON);
+  assert.equal(runMessageBlock({ ...here, chat: false, background: undefined }), RUN_NO_CHAT_REASON);
+  assert.equal(runMessageBlock({ ...here, chat: true, background: false }), RUN_FOREGROUND_REASON);
+  assert.equal(runMessageBlock({ ...here, chat: true, background: undefined }), RUN_FOREGROUND_REASON, 'not known to be in the background');
+});
+
+test('the box sends nothing while another process has the session open, even with a chat here (SA-305)', () => {
+  // Claude Code would start a second copy of the subagent in this window's process, which redoes its work.
+  for (const chat of [true, false]) {
+    for (const background of [true, false, undefined]) {
+      assert.equal(runMessageBlock({ finished: false, elsewhere: true, chat, background }), RUN_ELSEWHERE_REASON, `chat ${chat}, background ${background}`);
+      assert.equal(runMessageBlock({ finished: true, elsewhere: true, chat, background }), RUN_FINISHED_REASON, 'finished still says so first');
+    }
+  }
+  assert.match(RUN_ELSEWHERE_REASON, /another process/);
+  assert.match(RUN_ELSEWHERE_REASON, /second copy/);
 });
 
 test('the box says how a message goes when it can send, and why not when it cannot', () => {

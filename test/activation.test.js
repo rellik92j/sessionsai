@@ -7852,6 +7852,8 @@ setInterval(() => {}, 1000);
       };
     };
     const NO_CHAT = /not running in Chat here in this window/;
+    // SA-305: while another process has the session, the reason says it runs there.
+    const ELSEWHERE = /open in another process .* so it can only be messaged or stopped from there/;
     const STOP_ON_CARD = new RegExp(`class="[^"]*subagent-stop[^"]*"[^>]*data-arg="${INNER}"`);
 
     // (a) No chat in this window and no process with the session: neither the nested card nor the run offers a Stop.
@@ -7871,7 +7873,7 @@ setInterval(() => {}, 1000);
     await waitFor(() => /class="pill subagent-pill running"/.test(runView(first).card), 'the nested card to show it running');
     v = runView(first);
     assert.doesNotMatch(v.card, STOP_ON_CARD);
-    assert.match(v.stop, NO_CHAT);
+    assert.match(v.stop, ELSEWHERE);
 
     // (c) A chat here as well, started anyway: this window's chat is up, but the process that runs the subagents is the
     // other one, so the run's own Stop stays off as the card's does, and a press anyway asks nothing.
@@ -7888,13 +7890,13 @@ setInterval(() => {}, 1000);
     await waitFor(() => /class="pill subagent-pill running"/.test(runView(run).card), 'the nested card to show it running');
     v = runView(run);
     assert.doesNotMatch(v.card, STOP_ON_CARD);
-    assert.match(v.stop, NO_CHAT, "the run's own Stop follows the card's rule");
+    assert.match(v.stop, ELSEWHERE, "the run's own Stop follows the card's rule");
     warnings.length = 0;
     state.infos.length = 0;
     await run.onMessage({ command: 'stopSubagent', arg: OUTER });
     await run.onMessage({ command: 'stopSubagent', arg: INNER });
     assert.deepEqual(warnings, [], 'no confirm opened');
-    assert.equal(state.infos.filter((m) => NO_CHAT.test(m)).length, 2, `each press says why: ${JSON.stringify(state.infos)}`);
+    assert.equal(state.infos.filter((m) => ELSEWHERE.test(m)).length, 2, `each press says why: ${JSON.stringify(state.infos)}`);
 
     // (d) The other process exits: this window's chat is the session's only one, so both Stops come on.
     fs.rmSync(regFile);
@@ -7924,6 +7926,273 @@ setInterval(() => {}, 1000);
     assert.deepEqual(state.errors, []);
   } finally {
     cp.spawn = realSpawn;
+    await stopStandInsAndRemove(root, spawned);
+  }
+});
+
+test("a background run's Send and Stop are off while another process has the session open, a chat here or not, and a press is checked again (SA-305)", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-run-elsewhere-'));
+  const projectsDir = path.join(root, 'claude');
+  const registry = path.join(root, 'sessions');
+  const repo = path.join(root, 'repo');
+  const noSources = path.join(root, 'none');
+  const id = '3c3c3c3c-1111-4222-8333-930555556666';
+  const BG = 'a3050000000000001';
+  const INNER = 'a3050000000000002';
+  const LATE = 'a3050000000000003';
+  const FIXTURE_ID = '0e0e0e0e-1111-4222-8333-944455556666';
+  const innerLines = fs
+    .readFileSync(path.join(__dirname, 'fixtures', 'claude-code', 'subagent-progress.jsonl'), 'utf8')
+    .split(FIXTURE_ID)
+    .join(id)
+    .split('a7777777777777777')
+    .join(INNER)
+    .split('\n')
+    .filter(Boolean);
+  // A stand-in for claude.exe that answers each message, notes every line it is sent, and stays up until stdin closes.
+  const stdinLog = path.join(root, 'stdin.log');
+  const standIn = path.join(root, 'stand-in.js');
+  fs.writeFileSync(
+    standIn,
+    `const fs = require('fs');
+let buf = '';
+const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+process.stdin.on('data', (d) => {
+  buf += d;
+  let i;
+  while ((i = buf.indexOf('\\n')) >= 0) {
+    const line = buf.slice(0, i);
+    buf = buf.slice(i + 1);
+    fs.appendFileSync(${JSON.stringify(stdinLog)}, line + '\\n');
+    let msg;
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (msg.type === 'user') {
+      out({ type: 'result', subtype: 'success', is_error: false, result: 'ok', duration_ms: 5 });
+    }
+  }
+});
+process.stdin.on('end', () => process.exit(0));
+setInterval(() => {}, 1000);
+`,
+  );
+  const sentLines = () => (fs.existsSync(stdinLog) ? fs.readFileSync(stdinLog, 'utf8') : '');
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const spawned = [];
+  cp.spawn = (exe, args, opts) => {
+    if (exe !== process.execPath || !args.includes('--input-format')) {
+      return realSpawn(exe, args, opts);
+    }
+    const child = realSpawn(process.execPath, [standIn], opts);
+    spawned.push(child);
+    return child;
+  };
+  const fsp = require('fs/promises');
+  const realReadFile = fsp.readFile;
+  const metaReads = new Map();
+  fsp.readFile = function (f, ...rest) {
+    if (typeof f === 'string' && f.endsWith('.meta.json')) {
+      metaReads.set(path.basename(f), (metaReads.get(path.basename(f)) ?? 0) + 1);
+    }
+    return realReadFile.call(this, f, ...rest);
+  };
+  try {
+    const dir = path.join(projectsDir, 'C--repo');
+    const common = { sessionId: id, cwd: 'C:\\repo', version: '2.1.337' };
+    // The main session started BG in the background, and BG waits on a nested run of its own.
+    writeSession(dir, id, [
+      { ...common, isSidechain: false, type: 'user', message: { role: 'user', content: 'Watch the release in the background.' }, uuid: 'm1', timestamp: '2026-10-05T09:59:50.000Z' },
+      {
+        ...common,
+        isSidechain: false,
+        type: 'assistant',
+        message: {
+          id: 'msg_m2',
+          role: 'assistant',
+          model: 'claude-opus-4-1',
+          content: [{ type: 'tool_use', id: 'toolu_bg', name: 'Agent', input: { subagent_type: 'general-purpose', description: 'Watch the release', prompt: 'Watch it.', run_in_background: true } }],
+          stop_reason: 'tool_use',
+          usage: { input_tokens: 3, output_tokens: 5 },
+        },
+        uuid: 'm2',
+        timestamp: '2026-10-05T09:59:51.000Z',
+      },
+      {
+        ...common,
+        isSidechain: false,
+        type: 'user',
+        message: { role: 'user', content: [{ tool_use_id: 'toolu_bg', type: 'tool_result', content: `Async agent launched successfully.\nagentId: ${BG}` }] },
+        toolUseResult: { isAsync: true, status: 'async_launched', agentId: BG, description: 'Watch the release' },
+        uuid: 'm3',
+        timestamp: '2026-10-05T09:59:52.000Z',
+      },
+    ]);
+    const sub = path.join(dir, id, 'subagents');
+    fs.mkdirSync(sub, { recursive: true });
+    fs.writeFileSync(
+      path.join(sub, `agent-${BG}.jsonl`),
+      [
+        { ...common, isSidechain: true, agentId: BG, type: 'user', message: { role: 'user', content: 'Watch it.' }, uuid: 'b1', timestamp: '2026-10-05T09:59:53.000Z' },
+        {
+          ...common,
+          isSidechain: true,
+          agentId: BG,
+          type: 'assistant',
+          message: {
+            id: 'msg_b2',
+            role: 'assistant',
+            model: 'claude-opus-4-1',
+            content: [{ type: 'tool_use', id: 'toolu_nested', name: 'Agent', input: { subagent_type: 'general-purpose', description: 'Find the token counting', prompt: 'Find it.' } }],
+            stop_reason: 'tool_use',
+            usage: { input_tokens: 3, output_tokens: 5 },
+          },
+          uuid: 'b2',
+          timestamp: '2026-10-05T09:59:54.000Z',
+        },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join('\n') + '\n',
+    );
+    fs.writeFileSync(path.join(sub, `agent-${BG}.meta.json`), JSON.stringify({ agentType: 'general-purpose', isBuiltIn: true, description: 'Watch the release', toolUseId: 'toolu_bg', spawnDepth: 1, requestShape: 'background' }));
+    fs.writeFileSync(path.join(sub, `agent-${INNER}.jsonl`), innerLines.slice(0, 6).join('\n') + '\n');
+    fs.writeFileSync(
+      path.join(sub, `agent-${INNER}.meta.json`),
+      JSON.stringify({ agentType: 'general-purpose', isBuiltIn: true, description: 'Find the token counting', toolUseId: 'toolu_nested', parentAgentId: BG, spawnDepth: 2 }),
+    );
+    relocate(dir, 'C:\\repo', repo);
+    // Old enough that Chat here does not take the log for one being written elsewhere.
+    const old = new Date(Date.now() - 600_000);
+    fs.utimesSync(path.join(dir, `${id}.jsonl`), old, old);
+    fs.mkdirSync(registry, { recursive: true });
+    const regFile = path.join(registry, `${process.pid}.json`);
+    const entry = { pid: process.pid, sessionId: id, cwd: repo, startedAt: Date.parse('2026-10-05T09:00:00.000Z'), kind: 'interactive', entrypoint: 'cli', status: 'idle' };
+    const state = {
+      projectsDir,
+      config: { copilotDir: noSources, vscodeUserDir: noSources, claudeCommand: process.execPath },
+      extensions: { 'anthropic.claude-code': { extensionUri: { fsPath: noSources } } },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    const postsOf = new Map();
+    state.onPanel = (p) => {
+      const list = [];
+      postsOf.set(p, list);
+      const post = p.webview.postMessage;
+      p.webview.postMessage = async (m) => (list.push(m), post(m));
+    };
+    const { vscode } = await activateWithSidebar(state);
+    let confirm = async () => undefined;
+    const warnings = [];
+    vscode.window.showWarningMessage = async (m, ...items) => (warnings.push(m), confirm(m, items));
+    const regWatcher = () => state.watchers.find((w) => !w.disposed && w.pattern.base.fsPath === registry);
+    const liveChanged = () => regWatcher().change.forEach((f) => f());
+
+    // A chat here with the session, and the background run's view beside it.
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${id}` });
+    const main = state.panels[0];
+    const handled = main.onMessage({ command: 'chatSend', text: 'hello' });
+    await waitFor(() => postsOf.get(main).some((m) => m.type === 'sent' || m.type === 'sendFailed'), 'the message to be sent');
+    await handled;
+    assert.ok(postsOf.get(main).some((m) => m.type === 'sent'), 'the chat started');
+    assert.deepEqual(warnings, [], 'nothing else had the session, so it asked nothing');
+    await main.onMessage({ command: 'openSubagent', arg: BG });
+    const run = state.panels.at(-1);
+    assert.notEqual(run, main);
+    /** The run's box and Stop as its page shows them now: its page, then what was posted to it since. */
+    const runView = () => {
+      const posts = postsOf.get(run);
+      const send = posts.filter((m) => m.type === 'runMessageState').at(-1);
+      const stop = posts.filter((m) => m.type === 'runStopState').at(-1);
+      return {
+        send: send ? send.blocked : /id="run-message" data-blocked="([^"]*)"/.exec(run.webview.html)?.[1],
+        stop: stop ? stop.blocked : /id="run-stop"[^>]*data-blocked="([^"]*)"/.exec(run.webview.html)?.[1],
+      };
+    };
+    const ELSEWHERE = /open in another process .* so it can only be messaged or stopped from there\. A message sent from here would start a second copy of it\./;
+    await waitFor(() => runView().send === '' && runView().stop === '', 'the box to take a message and Stop to be on');
+
+    // (a) A terminal's Claude Code opens the session too: the subagent runs in that process, so neither works from here.
+    fs.writeFileSync(regFile, JSON.stringify(entry));
+    liveChanged();
+    await waitFor(() => ELSEWHERE.test(runView().send ?? ''), 'the box to say the session is open in another process');
+    await waitFor(() => ELSEWHERE.test(runView().stop ?? ''), 'Stop to say the same');
+    // A press anyway is refused, its text given back, and nothing reaches this window's chat.
+    const before = sentLines();
+    await run.onMessage({ command: 'runMessage', text: 'Also check the docs.' });
+    const refused = postsOf.get(run).filter((m) => m.type === 'runMessageState' && m.refused).at(-1);
+    assert.ok(refused, 'the press was refused');
+    assert.match(refused.blocked, ELSEWHERE);
+    assert.equal(refused.text, 'Also check the docs.');
+    assert.ok(!postsOf.get(run).some((m) => m.type === 'runMessageSent'), 'nothing was sent');
+    state.infos.length = 0;
+    await run.onMessage({ command: 'stopSubagent', arg: BG });
+    assert.deepEqual(warnings, [], 'no confirm opened');
+    assert.ok(state.infos.some((m) => ELSEWHERE.test(m)), `the press says why: ${JSON.stringify(state.infos)}`);
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(sentLines(), before, 'the chat was sent nothing');
+
+    // (b) That process exits: both come back on.
+    fs.rmSync(regFile);
+    liveChanged();
+    await waitFor(() => runView().send === '' && runView().stop === '', 'the box and Stop to come back on');
+
+    // (c) Stop pressed, and the terminal opens the session while its confirm is up: checked again after it, so no
+    // stop_task goes, and the message says why.
+    confirm = async (m, items) => {
+      fs.writeFileSync(regFile, JSON.stringify(entry));
+      liveChanged();
+      await waitFor(() => ELSEWHERE.test(runView().stop ?? ''), 'the live scan to see the other process');
+      return items.find((i) => i === 'Stop Subagent');
+    };
+    state.infos.length = 0;
+    await run.onMessage({ command: 'stopSubagent', arg: BG });
+    assert.equal(warnings.length, 1, 'the confirm opened');
+    assert.ok(state.infos.some((m) => ELSEWHERE.test(m)), `the press says why: ${JSON.stringify(state.infos)}`);
+    await new Promise((r) => setTimeout(r, 300));
+    assert.doesNotMatch(sentLines(), /stop_task/, 'no stop_task was sent');
+    fs.rmSync(regFile);
+    liveChanged();
+    await waitFor(() => runView().send === '', 'the box to come back on');
+
+    // A message from the box now goes through this window's chat.
+    await run.onMessage({ command: 'runMessage', text: 'Also check the docs.' });
+    await waitFor(() => postsOf.get(run).some((m) => m.type === 'runMessageSent'), 'the message to go');
+    await waitFor(() => /message-for-subagent/.test(sentLines()) && sentLines().includes(BG), 'the chat to be asked to pass it on');
+
+    // A log whose meta file comes after it: its meta file is read once, not on each of the log's changes, until the
+    // meta file itself arrives (SA-302 review).
+    const subWatchers = state.watchers.filter((w) => !w.disposed && w.pattern.pattern === `${id}/subagents/*.jsonl`);
+    assert.equal(subWatchers.length, 2, "the session's tab and the run's tab each watch the subagent logs");
+    const metaWatchers = state.watchers.filter((w) => !w.disposed && w.pattern.pattern === `${id}/subagents/*.meta.json`);
+    assert.equal(metaWatchers.length, 1, "only the run's tab watches the meta files");
+    const lateLog = path.join(sub, `agent-${LATE}.jsonl`);
+    const lateMeta = `agent-${LATE}.meta.json`;
+    fs.writeFileSync(lateLog, innerLines.slice(0, 2).join('\n').split(INNER).join(LATE) + '\n');
+    for (let i = 0; i < 3; i++) {
+      subWatchers.at(-1)[i ? 'change' : 'create'].forEach((f) => f({ fsPath: lateLog }));
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.equal(metaReads.get(lateMeta), 1, 'its missing meta file was read once');
+    // Its meta file arrives, naming the run as its parent: read then, and the run's page is drawn again to take it in.
+    fs.writeFileSync(path.join(sub, lateMeta), JSON.stringify({ agentType: 'general-purpose', description: 'Late', toolUseId: 'toolu_late', parentAgentId: BG, spawnDepth: 2 }));
+    const posts = postsOf.get(run).length;
+    const html = run.webview.html;
+    metaWatchers[0].create.forEach((f) => f({ fsPath: path.join(sub, lateMeta) }));
+    await waitFor(() => (metaReads.get(lateMeta) ?? 0) >= 2, 'its meta file to be read when it arrives');
+    await waitFor(() => postsOf.get(run).length > posts || run.webview.html !== html, 'the run view to be drawn again');
+    assert.deepEqual(state.errors, []);
+  } finally {
+    cp.spawn = realSpawn;
+    fsp.readFile = realReadFile;
     await stopStandInsAndRemove(root, spawned);
   }
 });
