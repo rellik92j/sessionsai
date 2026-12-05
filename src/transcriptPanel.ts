@@ -3310,12 +3310,20 @@ async function compareWithBeforeSession(session: SessionInfo, file: string): Pro
     }
     dir = up;
   }
-  const root = (await git(['rev-parse', '--show-toplevel'], dir))?.trim();
+  // Ask git where the folder sits in the repository rather than taking the path relative to its top level: git prints
+  // the top level in its own spelling (long names, a junction's or symlink's target, the drive behind a subst), while
+  // the session's path keeps the one it was given, and the two need not compare equal. dir comes from full, so the
+  // rest of the path is always relative in the same spelling.
+  const [root, prefix = ''] = ((await git(['rev-parse', '--show-toplevel', '--show-prefix'], dir)) ?? '').split(/\r?\n/);
   if (!root || session.startTime === undefined) {
     return false;
   }
+  const rel = path.posix.normalize(prefix + path.relative(dir, full).split(path.sep).join('/'));
+  // Never open a diff whose left side is silently empty: the caller falls back to the session's own edits.
+  if (rel === '..' || rel.startsWith('../') || path.posix.isAbsolute(rel) || path.win32.isAbsolute(rel)) {
+    return false;
+  }
   const rev = (await git(['rev-list', '-1', `--before=${new Date(session.startTime).toISOString()}`, 'HEAD'], root))?.trim() ?? '';
-  const rel = path.relative(root, full).split(path.sep).join('/');
   const name = path.basename(full);
   const left = vscode.Uri.from({ scheme: GIT_SCHEME, path: `/${rel}`, query: JSON.stringify({ root, rev, rel }) });
   const exists = await fs.access(full).then(() => true, () => false);
