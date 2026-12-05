@@ -115,11 +115,52 @@ test('a background agent finishing mid-turn ends at the enqueue, once, and its q
   );
 });
 
+const waitLog = fs.readFileSync(path.join(fixtures, 'waiting-agent-notice-queued-mid-turn.jsonl'), 'utf8');
+const waitRecords = parse(waitLog);
+const WAITING = {
+  kind: 'agent',
+  id: 'a7000000000000007',
+  name: undefined,
+  description: 'Watch the release checks',
+  since: Date.parse('2026-12-05T10:00:01.100Z'),
+  waiting: true,
+  waitingSince: Date.parse('2026-12-05T10:00:08.000Z'),
+};
+const waitingNotice = waitRecords.find((r) => r.type === 'queue-operation' && r.operation === 'enqueue' && String(r.content).includes('is waiting on')).content;
+
+test("a waiting agent's notice queued mid-turn: waitingSince stays at the enqueue through its queued_command and remove", () => {
+  const enqueued = waitRecords.findIndex((r) => r.type === 'queue-operation' && r.content === waitingNotice) + 1;
+  assert.deepEqual(track(waitRecords.slice(0, enqueued - 1)).tasks.map((t) => t.waiting), [undefined], 'not waiting before it');
+  for (let n = enqueued; n <= waitRecords.length; n++) {
+    assert.deepEqual(track(waitRecords.slice(0, n)), { tasks: [WAITING], ended: 0 }, `after record ${n}`);
+  }
+  // Without the enqueue, the queued_command is the first word of the wait, and its time is when it started.
+  const delivered = waitRecords.find((r) => r.attachment?.type === 'queued_command');
+  assert.deepEqual(track(waitRecords.filter((r) => r.type !== 'queue-operation')), {
+    tasks: [{ ...WAITING, waitingSince: Date.parse(delivered.timestamp) }],
+    ended: 0,
+  });
+});
+
+test('a later notice with other text is a new wait and moves waitingSince; the same text again, as a user record, does not', () => {
+  const resumed = waitingNotice.replace('The release checks are running.', 'Half the release checks have passed.');
+  const later = (ts, content) => ({ type: 'user', isSidechain: false, message: { role: 'user', content }, origin: { kind: 'task-notification', producer: 'session-task' }, timestamp: ts });
+  const same = track([...waitRecords, later('2026-12-05T10:05:00.000Z', waitingNotice)]);
+  assert.deepEqual(same, { tasks: [WAITING], ended: 0 });
+  const next = track([...waitRecords, later('2026-12-05T10:05:00.000Z', resumed), later('2026-12-05T10:05:01.000Z', resumed)]);
+  assert.deepEqual(next, { tasks: [{ ...WAITING, waitingSince: Date.parse('2026-12-05T10:05:00.000Z') }], ended: 0 });
+  // Its final notice still ends it.
+  const done = resumed.replace('is waiting on its own background work', 'completed');
+  assert.deepEqual(track([...waitRecords, later('2026-12-05T10:06:00.000Z', done)]), { tasks: [], ended: 1 });
+});
+
 test('the existing fixtures read the same: the whole tracker output in each is unchanged by the enqueue', () => {
   // Each fixture as it ends, and with its queue-operation records left out: the enqueue only ever says sooner what a
   // later record of the same log says too, so the tasks (with every field, waiting ones included) and the count of
-  // those ended are the same either way.
-  for (const name of fs.readdirSync(fixtures).filter((n) => n.endsWith('.jsonl') && n !== 'background-shell-stopped.jsonl')) {
+  // those ended are the same either way. The waiting-notice fixture is the one exception, by design: there the enqueue
+  // is when the wait started, so its waitingSince is earlier (checked above).
+  const skip = new Set(['background-shell-stopped.jsonl', 'waiting-agent-notice-queued-mid-turn.jsonl']);
+  for (const name of fs.readdirSync(fixtures).filter((n) => n.endsWith('.jsonl') && !skip.has(n))) {
     const records = parse(fs.readFileSync(path.join(fixtures, name), 'utf8'));
     const without = records.filter((r) => r?.type !== 'queue-operation');
     assert.deepEqual(track(records), track(without), name);
