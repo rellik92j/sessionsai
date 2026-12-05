@@ -305,7 +305,7 @@ export function activate(context: vscode.ExtensionContext): void {
     const log = await fs.readFile(session.filePath, 'utf8').catch(() => '');
     const anyway = `${verb} Anyway`;
     const choice = await vscode.window.showWarningMessage(
-      liveWarning(session.title, elsewhere[0], tasksOf(await readRunningTasks(log, session.filePath, session.id), elsewhere[0]), doing),
+      liveWarning(session.title, elsewhere[0], tasksOf(await readRunningTasks(log, session.filePath, session.id), elsewhere[0], live.forSession(session.id)), doing),
       { modal: true },
       anyway,
     );

@@ -8197,6 +8197,199 @@ setInterval(() => {}, 1000);
   }
 });
 
+test("a terminal's background subagent stays running after a resume's \"didn't finish\" notice while the terminal holds the session, and ends with it (SA-306)", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-resume-orphan-'));
+  const projectsDir = path.join(root, 'claude');
+  const registry = path.join(root, 'sessions');
+  const repo = path.join(root, 'repo');
+  const noSources = path.join(root, 'none');
+  const id = '3d3d3d3d-1111-4222-8333-930655556666';
+  const BG = 'a3060000000000011';
+  const FIXTURE_ID = '0e0e0e0e-1111-4222-8333-944455556666';
+  const ownLines = fs
+    .readFileSync(path.join(__dirname, 'fixtures', 'claude-code', 'subagent-progress.jsonl'), 'utf8')
+    .split(FIXTURE_ID)
+    .join(id)
+    .split('a7777777777777777')
+    .join(BG)
+    .split('\n')
+    .filter(Boolean);
+  // The main log's resume records, as the fixture has them, moved to this session and agent.
+  const resume = fs
+    .readFileSync(path.join(__dirname, 'fixtures', 'claude-code', 'resume-unfinished-notice.jsonl'), 'utf8')
+    .split('\n')
+    .filter(Boolean)
+    .map((l) => JSON.parse(l.split('e3060000-1111-4222-8333-944455556666').join(id).split('a3060000000000001').join(BG)))
+    .filter((r) => (r.type === 'queue-operation' && r.timestamp >= '2026-12-05T11:00:04') || r.origin?.kind === 'task-notification')
+    .map((r) => ({ ...r, timestamp: r.timestamp.replace('2026-12-05T11:00:04', '2026-10-05T10:00:10') }));
+  assert.equal(resume.length, 3, 'its enqueue, dequeue and user record');
+  const standIn = path.join(root, 'stand-in.js');
+  fs.writeFileSync(
+    standIn,
+    `let buf = '';
+const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+process.stdin.on('data', (d) => {
+  buf += d;
+  let i;
+  while ((i = buf.indexOf('\\n')) >= 0) {
+    const line = buf.slice(0, i);
+    buf = buf.slice(i + 1);
+    try {
+      if (JSON.parse(line).type === 'user') out({ type: 'result', subtype: 'success', is_error: false, result: 'ok', duration_ms: 5 });
+    } catch {}
+  }
+});
+process.stdin.on('end', () => process.exit(0));
+setInterval(() => {}, 1000);
+`,
+  );
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const spawned = [];
+  cp.spawn = (exe, args, opts) => {
+    if (exe !== process.execPath || !args.includes('--input-format')) {
+      return realSpawn(exe, args, opts);
+    }
+    const child = realSpawn(process.execPath, [standIn], opts);
+    spawned.push(child);
+    return child;
+  };
+  try {
+    const dir = path.join(projectsDir, 'C--repo');
+    const common = { sessionId: id, cwd: 'C:\\repo', version: '2.1.337', isSidechain: false };
+    // The terminal started BG in the background and ended its turn; a process that resumed the session since wrote
+    // that BG "didn't finish before the previous session ended". BG's own log has not ended.
+    writeSession(dir, id, [
+      { ...common, type: 'user', message: { role: 'user', content: 'Start the sleeper in the background.' }, uuid: 'm1', timestamp: '2026-10-05T09:59:50.000Z' },
+      {
+        ...common,
+        type: 'assistant',
+        message: {
+          id: 'msg_m2',
+          role: 'assistant',
+          model: 'claude-opus-4-1',
+          content: [{ type: 'tool_use', id: 'toolu_bg', name: 'Agent', input: { subagent_type: 'sleeper', description: 'Sleep a while', prompt: 'go', run_in_background: true } }],
+          stop_reason: 'tool_use',
+          usage: { input_tokens: 3, output_tokens: 5 },
+        },
+        uuid: 'm2',
+        timestamp: '2026-10-05T09:59:51.000Z',
+      },
+      {
+        ...common,
+        type: 'user',
+        message: { role: 'user', content: [{ tool_use_id: 'toolu_bg', type: 'tool_result', content: `Async agent launched successfully.\nagentId: ${BG}` }] },
+        toolUseResult: { isAsync: true, status: 'async_launched', agentId: BG, description: 'Sleep a while' },
+        uuid: 'm3',
+        timestamp: '2026-10-05T09:59:52.000Z',
+      },
+      {
+        ...common,
+        type: 'assistant',
+        message: { id: 'msg_m4', role: 'assistant', model: 'claude-opus-4-1', content: [{ type: 'text', text: 'It is running.' }], stop_reason: 'end_turn', usage: { input_tokens: 3, output_tokens: 5 } },
+        uuid: 'm4',
+        timestamp: '2026-10-05T09:59:53.000Z',
+      },
+      ...resume,
+    ]);
+    const sub = path.join(dir, id, 'subagents');
+    fs.mkdirSync(sub, { recursive: true });
+    fs.writeFileSync(path.join(sub, `agent-${BG}.jsonl`), ownLines.slice(0, 6).join('\n') + '\n');
+    fs.writeFileSync(path.join(sub, `agent-${BG}.meta.json`), JSON.stringify({ agentType: 'sleeper', description: 'Sleep a while', toolUseId: 'toolu_bg', spawnDepth: 1, requestShape: 'background' }));
+    relocate(dir, 'C:\\repo', repo);
+    // Old enough that Chat here does not take the log for one being written elsewhere.
+    const old = new Date(Date.now() - 600_000);
+    fs.utimesSync(path.join(dir, `${id}.jsonl`), old, old);
+    // The terminal: this test's own process stands in for it, started before the launch.
+    fs.mkdirSync(registry, { recursive: true });
+    const regFile = path.join(registry, `${process.pid}.json`);
+    fs.writeFileSync(regFile, JSON.stringify({ pid: process.pid, sessionId: id, cwd: repo, startedAt: Date.parse('2026-10-05T09:00:00.000Z'), kind: 'interactive', entrypoint: 'cli', status: 'idle' }));
+    const state = {
+      projectsDir,
+      config: { copilotDir: noSources, vscodeUserDir: noSources, claudeCommand: process.execPath },
+      extensions: { 'anthropic.claude-code': { extensionUri: { fsPath: noSources } } },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    const postsOf = new Map();
+    state.onPanel = (p) => {
+      const list = [];
+      postsOf.set(p, list);
+      const post = p.webview.postMessage;
+      p.webview.postMessage = async (m) => (list.push(m), post(m));
+    };
+    const { vscode, last } = await activateWithSidebar(state);
+    const warnings = [];
+    vscode.window.showWarningMessage = async (m, ...items) => (warnings.push(m), items.find((i) => i === 'Chat Anyway'));
+    const card = () => last('state').groups.flatMap((g) => g.sessions).find((c) => c.id === `claude:${id}`);
+    await waitFor(() => card()?.live, 'the card to show the session live');
+
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${id}` });
+    const main = state.panels[0];
+    // The notice as the page last got it: drawn with the page, then posted on each change.
+    const notice = () =>
+      postsOf.get(main).filter((m) => m.type === 'liveElsewhere').at(-1)?.html ??
+      /<div class="live-elsewhere" id="live-elsewhere" role="status">([\s\S]*?)<\/ul><\/div>/.exec(main.webview.html)?.[1] ??
+      '';
+    const agentsOf = (html) => /<details class="side-section" data-section="agents"[\s\S]*?<\/details>/.exec(html)?.[0] ?? '';
+    const row = () => agentsOf(postsOf.get(main).filter((m) => m.type === 'update' && typeof m.side === 'string').at(-1)?.side ?? main.webview.html);
+    const RUNNING_ROW = new RegExp(`class="side-row subagent-row running" data-cmd="openSubagent" data-arg="${BG}"`);
+    // The Live notice lists it with its step, and its Session details row runs.
+    assert.match(notice(), /Live in a terminal · idle/);
+    assert.match(notice(), /sleeper &quot;Sleep a while&quot;/, 'the notice lists the agent');
+    assert.match(notice(), /Bash: npm test/, "with its step from its own log");
+    assert.match(row(), RUNNING_ROW, 'its row runs');
+
+    // Chat Anyway: the warning names it as still running, and the chat starts.
+    const handled = main.onMessage({ command: 'chatSend', text: 'hello' });
+    await waitFor(() => postsOf.get(main).some((m) => m.type === 'sent' || m.type === 'sendFailed'), 'the message to be sent');
+    await handled;
+    assert.ok(postsOf.get(main).some((m) => m.type === 'sent'), 'the chat started');
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /is live in a terminal \(idle\), with 1 subagent still running: sleeper "Sleep a while"/);
+    await new Promise((r) => setTimeout(r, 300));
+    assert.match(notice(), /sleeper &quot;Sleep a while&quot;/, 'still listed with a chat here');
+    assert.match(row(), RUNNING_ROW);
+
+    // Its run's view: Send and Stop say the session is open in another process, not that it has finished.
+    await main.onMessage({ command: 'openSubagent', arg: BG });
+    const run = state.panels.at(-1);
+    assert.notEqual(run, main);
+    const runView = () => {
+      const posts = postsOf.get(run);
+      const send = posts.filter((m) => m.type === 'runMessageState').at(-1);
+      const stop = posts.filter((m) => m.type === 'runStopState').at(-1);
+      return {
+        send: send ? send.blocked : /id="run-message" data-blocked="([^"]*)"/.exec(run.webview.html)?.[1],
+        stop: stop ? stop.blocked : /id="run-stop"[^>]*data-blocked="([^"]*)"/.exec(run.webview.html)?.[1],
+      };
+    };
+    const ELSEWHERE = /open in another process .* so it can only be messaged or stopped from there/;
+    const FINISHED = /This subagent has finished/;
+    await waitFor(() => ELSEWHERE.test(runView().send ?? '') && ELSEWHERE.test(runView().stop ?? ''), 'Send and Stop to name the other process');
+    assert.doesNotMatch(runView().send, FINISHED);
+    assert.doesNotMatch(runView().stop, FINISHED);
+
+    // The terminal exits with no word of the agent ending: nothing that predates its launch holds the session, so the
+    // notice was right. It leaves the notice, its row stops running, and its run's view says it has finished.
+    fs.rmSync(regFile);
+    state.watchers.find((w) => !w.disposed && w.pattern.base.fsPath === registry).change.forEach((f) => f());
+    await waitFor(() => !card().live, 'the card to stop showing the session live');
+    await waitFor(() => !/Sleep a while/.test(notice()), 'the agent to leave the notice');
+    await waitFor(() => !RUNNING_ROW.test(row()), 'its row to stop running');
+    await waitFor(() => FINISHED.test(runView().send ?? '') && FINISHED.test(runView().stop ?? ''), 'Send and Stop to say it has finished');
+    assert.deepEqual(state.errors, []);
+  } finally {
+    cp.spawn = realSpawn;
+    await stopStandInsAndRemove(root, spawned);
+  }
+});
+
 test("a subagent's card and Session details row show the model and effort its log records: nothing before its first request, then the latest pair", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-model-effort-'));
   const projectsDir = path.join(root, 'claude');
