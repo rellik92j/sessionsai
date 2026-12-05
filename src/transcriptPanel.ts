@@ -95,7 +95,7 @@ import { diffFile } from './proposedEdit';
 import { imagesLabel, LoggedImage, LOGGED_IMAGE_TYPES, parseTranscript, SessionInfo, SubagentRun, TranscriptEntry, TranscriptPart, TurnStats } from './sessionParser';
 import { findSubagentRun, readSubagentRuns } from './sessionStore';
 import { commandsFromInitialize, fallbackReported, loadReported, ReportedCommands, sameReported, SlashCommand, slashMenu, storedKinds, storedNewest, storeReported, withMcpPrompts } from './slashCommands';
-import { debounceWithMaxWait, modelEffortHtml, modelEffortTitle, progressCounts, SubagentProgress, SubagentProgressReader } from './subagentProgress';
+import { debounceWithMaxWait, modelEffortHtml, modelEffortTitle, progressCounts, SubagentProgress, SubagentProgressReader, type ModelEffort } from './subagentProgress';
 import { parseTranscriptAndTasks } from './transcripts';
 import { diffBlocks, logSignature } from './transcriptUpdate';
 import { canResumeIn, ContinueTarget, isClaude, NO_FOLDER, sessionKey, SessionSource, SourceInfo, SOURCES, sourceOf } from './sources';
@@ -2768,7 +2768,7 @@ export class TranscriptPanels {
    * Why a run's tab cannot send its subagent a message now (`send`, runMessageBlock) and why it cannot stop it (`stop`,
    * stopBlock), each '' when it can, and whether a stop is on its way (SA-280).
    */
-  private async runState(tab: TranscriptTab): Promise<{ send: string; stop: string; stopping: boolean }> {
+  private async runState(tab: TranscriptTab): Promise<{ send: string; stop: string; stopping: boolean; own?: SubagentProgress }> {
     const run = tab.run;
     if (!run?.agentId || !isClaude(tab.session)) {
       return { send: RUN_FINISHED_REASON, stop: STOP_FINISHED_REASON, stopping: false };
@@ -2791,6 +2791,8 @@ export class TranscriptPanels {
       send: runMessageBlock({ finished, chat: !!parent, background }) ?? '',
       stop,
       stopping: !stop && this.stopping.has(`${sessionKey(tab.session)}#${run.agentId}`),
+      // Its own log as read just now: the header's model and effort chip comes from it (SA-281).
+      ...(own ? { own } : {}),
     };
   }
 
@@ -3165,7 +3167,7 @@ export class TranscriptPanels {
     const runStop = runState ? { blocked: runState.stop, stopping: runState.stopping } : undefined;
     const options: HtmlOptions = {
       subagent: run
-        ? { name, agentId: run.agentId ?? '', agentType: run.agentType, description: run.description, blocked: runBlocked, unsent: tab.runUnsent, stop: runStop }
+        ? { name, agentId: run.agentId ?? '', agentType: run.agentType, description: run.description, blocked: runBlocked, unsent: tab.runUnsent, stop: runStop, model: runState?.own }
         : undefined,
       showThinking,
       lineWidth: lineWidthSetting(),
@@ -4081,6 +4083,11 @@ interface HtmlOptions {
     unsent?: RunUnsent[];
     /** Its Stop (SA-280): why it is off ('' when it can stop), and whether a stop is on its way. */
     stop?: { blocked: string; stopping: boolean };
+    /**
+     * The model and effort its own log says its latest request ran at, with any earlier pairs, as its card shows them
+     * (SA-281); none before its first request.
+     */
+    model?: Partial<ModelEffort> & { earlier?: readonly ModelEffort[] };
   };
   /**
    * Offer keep-warm on the prompt cache tile and the top-bar timer (a Claude Code session's own tab), starting with
@@ -5035,6 +5042,8 @@ function renderChips(session: SessionInfo, entries: TranscriptEntry[], sub: Html
   return sub
     ? [
         `<span class="chip agent" title="Agent type"><i class="codicon codicon-hubot"></i>${escapeHtml(sub.agentType ?? sub.name)}</span>`,
+        // The chip its card has, from the same reading of its own log; nothing when no model is recorded (SA-281).
+        modelEffortHtml(sub.model, escapeHtml),
         `<button class="chip parent" data-cmd="openParent" title="Back to the session that ran this agent"><i class="codicon codicon-arrow-left"></i>${escapeHtml(session.title)}</button>`,
         `<span class="chip" title="${escapeHtml(proj || NO_FOLDER)}"><i class="codicon codicon-folder"></i>${escapeHtml(projectName(proj))}</span>`,
         session.gitBranch ? `<span class="chip"><i class="codicon codicon-git-branch"></i>${escapeHtml(session.gitBranch)}</span>` : '',

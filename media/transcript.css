@@ -217,6 +217,8 @@ body.header-pinned .topbar { box-shadow: none; background: var(--vscode-editor-b
   line-height: 20px;
 }
 .chip .codicon { font-size: 13px; }
+/* A subagent run's model and effort, the chip its card has, sits among the header's taller chips. */
+.chips > .subagent-model { align-self: center; }
 .chip.agent { color: var(--vscode-charts-orange, var(--claude)); border-color: color-mix(in srgb, var(--vscode-charts-orange, var(--claude)) 35%, transparent); }
 .chip.pr { color: var(--purple); border-color: color-mix(in srgb, var(--purple) 40%, transparent); cursor: pointer; }
 .chip.pr:hover { background: color-mix(in srgb, var(--purple) 14%, transparent); }
