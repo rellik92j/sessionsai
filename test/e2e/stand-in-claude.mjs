@@ -28,9 +28,14 @@
 //                 result (a queued_command attachment and a late replay), and one reply and one result answer all
 //   "foreground subagent" an Agent call that runs in the foreground: its own log (subagents/agent-<id>.jsonl, with
 //                 its meta file) gains a Read and then a Bash call, SUBAGENT_STEP_MS apart, then its reply; only then
-//                 does the main log get the call's result, and a one-line reply ends the turn (SA-232)
+//                 does the main log get the call's result, and a one-line reply ends the turn (SA-232); "long
+//                 foreground subagent" adds LONG_SUBAGENT_STEPS more Bash steps, about a minute (SA-280)
 //   "messageable agent" a background Agent call whose agent keeps running (a Bash step every MESSAGEABLE_STEP_MS)
 //                 after the turn ends, takes in messages passed on to it, and ends by itself later ("quick": sooner)
+// A stop_task control request stops either kind of subagent where it is (SA-280): its task events at once, its log and
+// meta file as Claude Code leaves a stopped run's; a foreground one's call gets Claude Code's stop text as its result
+// and the turn goes on, and a background one's stop starts a turn of its own (stoppedTurn). Noted as `stop-task` and
+// `subagent-stopped`.
 //   a client-composed turn asking to pass a message on "with SendMessage" (SA-279): a SendMessage call that puts the
 //                 message in that agent's inbox, checked before every other script
 //   anything else a slow reply: REPLY_LINES lines, one every LINE_MS
@@ -71,7 +76,7 @@
 // SESSIONSAI_E2E_MODEL replaces claude-stand-in as the model with no --model, and SESSIONSAI_E2E_PERMISSION_INPUT (a
 // JSON object, `command` and `description`) replaces the Bash input the "permission" script asks about.
 
-import { appendFileSync, readdirSync, readFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { appendFileSync, readdirSync, readFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 
@@ -1099,6 +1104,32 @@ const SUBAGENT_MODEL = 'claude-sonnet-5-5';
 const SUBAGENT_EFFORT = 'low';
 /** The reply the "foreground subagent" turn's subagent sends back. */
 const SUBAGENT_REPLY = 'The stand-in notes have three lines.';
+/** The Bash steps a "long foreground subagent" adds: about a minute, time to open the confirm and stop it (SA-280). */
+const LONG_SUBAGENT_STEPS = 24;
+
+/**
+ * The running subagents a `stop_task` can stop (SA-280), by agent id: each one's stop, which it acts on within 100 ms.
+ * An agent not in here has ended, and a stop_task for it changes nothing, as in Claude Code.
+ */
+const stoppable = new Map();
+
+/**
+ * What Claude Code 2.1.337 writes in a stopped run's own log (docs/dev/claude-stream-json.md section 1b): the call it
+ * was in declined as the user's, then the harness's "[Request interrupted by user for tool use]" row; and in its meta
+ * file, `stoppedByUser` in place of `finished`.
+ */
+function writeStopped(sidechain, toolId, metaFile) {
+  if (toolId) {
+    const rejected = "The user doesn't want to proceed with this tool use. The tool use was rejected. STOP what you are doing and wait for the user to tell you how to proceed.";
+    sidechain({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', content: rejected, is_error: true, tool_use_id: toolId }] }, toolUseResult: 'User rejected tool use', toolDenialKind: 'user-rejected' });
+  }
+  sidechain({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: '[Request interrupted by user for tool use]' }] }, rowSource: 'harness' });
+  try {
+    writeFileSync(metaFile, JSON.stringify({ ...JSON.parse(readFileSync(metaFile, 'utf8')), stoppedByUser: true }));
+  } catch {
+    // No meta file: the log's row says it all the same.
+  }
+}
 
 /**
  * A "foreground subagent" turn (SA-232): an Agent call with no `run_in_background`, so the main log has no result for
@@ -1115,7 +1146,7 @@ const SUBAGENT_REPLY = 'The stand-in notes have three lines.';
  * and a replay with `isSynthetic` (noted as `handback`). The turn then goes on with a Bash call that runs
  * HANDBACK_TOOL_MS before its closing text, so a scenario can check the chat still shows it running.
  */
-async function subagentReply(started, n, handsBack = false) {
+async function subagentReply(started, n, handsBack = false, long = false) {
   const toolUseId = `toolu_e2e_${n}`;
   const agentId = `ae2e${sessionId.replace(/[^a-f0-9]/g, '').slice(-8)}${String(n).padStart(4, '0')}`;
   const description = 'Count the stand-in notes';
@@ -1157,29 +1188,45 @@ async function subagentReply(started, n, handsBack = false) {
   // The subagent runs on a model and effort of its own, logged on each of its assistant records as Claude Code logs
   // them (SA-278): message.model and a top-level effort.
   const message = (content, stopReason) => ({ ...assistantMessage(`msg_e2e_${n}s${++k}`, content, stopReason), model: SUBAGENT_MODEL });
+  let current;
   const step = (name, input, output) => {
     const id = `toolu_e2e_${n}_s${k + 1}`;
+    current = id;
     sidechain({ type: 'assistant', message: message([{ type: 'tool_use', id, name, input }], 'tool_use'), effort: SUBAGENT_EFFORT });
     return () => sidechain({ type: 'user', message: { role: 'user', content: [{ tool_use_id: id, type: 'tool_result', content: output }] } });
   };
   sidechain({ type: 'user', message: { role: 'user', content: prompt } });
-  const steps = [
-    ['Read', { file_path: path.join(cwd, 'stand-in-notes.txt') }, '1\tone\n2\ttwo\n3\tthree'],
-    ['Bash', { command: 'wc -l stand-in-notes.txt', description: 'Count the lines' }, '3 stand-in-notes.txt'],
-  ];
+  const bash = ['Bash', { command: 'wc -l stand-in-notes.txt', description: 'Count the lines' }, '3 stand-in-notes.txt'];
+  const steps = [['Read', { file_path: path.join(cwd, 'stand-in-notes.txt') }, '1\tone\n2\ttwo\n3\tthree'], bash, ...(long ? Array(LONG_SUBAGENT_STEPS).fill(bash) : [])];
+  // stop_task (SA-280) stops it where it is, and the turn goes on.
+  let stopped = false;
+  stoppable.set(agentId, () => (stopped = true));
   for (const [name, input, output] of steps) {
     const done = step(name, input, output);
     note('subagent-running', { agentId, tool: name });
-    for (let waited = 0; waited < SUBAGENT_STEP_MS && !turn.interrupted; waited += 100) {
+    for (let waited = 0; waited < SUBAGENT_STEP_MS && !turn.interrupted && !stopped; waited += 100) {
       await sleep(100);
     }
     if (turn.interrupted) {
+      stoppable.delete(agentId);
       turn.toolRunning = false;
       queue.unshift(...(turn.joined ?? []).map((j) => ({ text: j.text, content: j.content })));
       return interrupted(started, `msg_e2e_${n}a`, '');
     }
+    if (stopped) {
+      writeStopped(sidechain, current, path.join(dir, `agent-${agentId}.meta.json`));
+      turn.toolRunning = false;
+      // The Agent call's result is Claude Code's stop text, and the main session carries on (doc section 1b).
+      const result = { type: 'tool_result', tool_use_id: toolUseId, content: '[Request interrupted by user for tool use]', is_error: true };
+      const uuid = logRecord({ type: 'user', message: { role: 'user', content: [result] }, toolUseResult: 'Error: [Request interrupted by user for tool use]', toolDenialKind: 'interrupted', sourceToolAssistantUUID: lastUuid });
+      out({ type: 'user', message: { role: 'user', content: [result] }, parent_tool_use_id: null, session_id: sessionId, uuid, timestamp: now() });
+      note('subagent-stopped', { agentId });
+      absorbJoined();
+      return closingText(started, `msg_e2e_${n}b`, ['The subagent was stopped before it finished.']);
+    }
     done();
   }
+  stoppable.delete(agentId);
   if (!handsBack) {
     sidechain({ type: 'assistant', message: message([{ type: 'text', text: SUBAGENT_REPLY }], 'end_turn'), effort: SUBAGENT_EFFORT });
     finish();
@@ -1253,6 +1300,47 @@ async function handbackTurn({ agentId, toolUseId }) {
   turn = undefined;
 }
 
+/**
+ * The turn Claude Code runs by itself after a background agent was stopped (SA-280, doc section 1b): the main log's
+ * `enqueue` and the `<task-notification>` that says it was killed, as a user record from the task notifier, its
+ * replay with `isSynthetic`, then a short reply and its own `result`. Noted as `stopped-turn-start` and `turn-end`.
+ */
+async function stoppedTurn({ agentId, toolUseId, description }) {
+  const n = ++turnSeq;
+  const started = Date.now();
+  turn = { interrupted: false };
+  note('stopped-turn-start', { agentId });
+  const text = `<task-notification>\n<task-id>${agentId}</task-id>\n<tool-use-id>${toolUseId}</tool-use-id>\n<status>killed</status>\n<summary>Agent "${description}" was stopped by user</summary>\n</task-notification>`;
+  appendFileSync(logFile, JSON.stringify({ type: 'queue-operation', operation: 'enqueue', timestamp: now(), sessionId, content: text }) + '\n');
+  out({ type: 'system', subtype: 'init', session_id: sessionId, model, permissionMode, tools: ['Bash', 'Edit', 'Read', 'Write'], claude_code_version: VERSION, cwd });
+  const origin = { kind: 'task-notification' };
+  const uuid = logRecord({ type: 'user', message: { role: 'user', content: text }, origin });
+  out({ type: 'user', message: { role: 'user', content: text }, session_id: sessionId, parent_tool_use_id: null, uuid, timestamp: now(), isReplay: true, isSynthetic: true, origin });
+  await closingText(started, `msg_e2e_${n}a`, ['The background agent was stopped.']);
+  turn = undefined;
+}
+
+/** When this process started, as its registry entry says. */
+const STARTED_AT = Date.now();
+let registryFile;
+
+/**
+ * Writes this process's entry in Claude Code's registry of running processes (`<CLAUDE_CONFIG_DIR>/sessions/<pid>.json`),
+ * as Claude Code does, so the transcript's notice lists what this chat still runs in the background ("Still running in
+ * this chat"). Only a "messageable agent" turn writes it, so scenarios with no such agent see no change (SA-280); it
+ * goes when the process exits.
+ */
+function register() {
+  if (registryFile || !process.env.CLAUDE_CONFIG_DIR || !sessionId) {
+    return;
+  }
+  const dir = path.join(process.env.CLAUDE_CONFIG_DIR, 'sessions');
+  mkdirSync(dir, { recursive: true });
+  registryFile = path.join(dir, `${process.pid}.json`);
+  writeFileSync(registryFile, JSON.stringify({ pid: process.pid, sessionId, cwd, startedAt: STARTED_AT, kind: 'interactive', entrypoint: 'sdk-cli', status: 'idle', updatedAt: Date.now() }));
+  process.on('exit', () => rmSync(registryFile, { force: true }));
+}
+
 /** How long a "messageable agent" turn's agent spends on each of its steps. */
 const MESSAGEABLE_STEP_MS = 1500;
 /** How many steps it takes before it ends by itself: time to open its run and send it a message. */
@@ -1276,6 +1364,7 @@ const inbox = new Map();
  * `subagent-finished`) and reports back as a "background agent" does. `subagent-running` once its log has a step.
  */
 async function messageableAgentReply(started, n, quick) {
+  register();
   const toolUseId = `toolu_e2e_${n}`;
   const agentId = `ae2e${sessionId.replace(/[^a-f0-9]/g, '').slice(-8)}${String(n).padStart(4, '0')}`;
   const description = 'Watch the stand-in notes';
@@ -1292,9 +1381,11 @@ async function messageableAgentReply(started, n, quick) {
     parent = uuid;
   };
   const message = (content, stopReason) => assistantMessage(`msg_e2e_${n}s${++k}`, content, stopReason);
+  let current;
   /** A Bash step, with `say` before it in the same message; returns what logs its result. */
   const step = (say) => {
     const id = `toolu_e2e_${n}_s${k + 1}`;
+    current = id;
     const call = { type: 'tool_use', id, name: 'Bash', input: { command: 'wc -l stand-in-notes.txt', description: 'Count the lines' } };
     sidechain({ type: 'assistant', message: message(say ? [{ type: 'text', text: say }, call] : [call], 'tool_use') });
     return () => sidechain({ type: 'user', message: { role: 'user', content: [{ tool_use_id: id, type: 'tool_result', content: '3 stand-in-notes.txt' }] } });
@@ -1312,10 +1403,28 @@ async function messageableAgentReply(started, n, quick) {
     { log: { toolUseResult: { status: 'async_launched', agentId } }, out: { tool_use_result: { status: 'async_launched', agentId } } },
   );
   launched();
+  // stop_task (SA-280) stops it where it is; the main session then runs a turn by itself to say so (stoppedTurn).
+  let stopped = false;
+  stoppable.set(agentId, () => (stopped = true));
+  const wait = async () => {
+    for (let waited = 0; waited < MESSAGEABLE_STEP_MS && !stopped; waited += 100) {
+      await sleep(100);
+    }
+    return stopped;
+  };
+  const stop = () => {
+    writeStopped(sidechain, current, path.join(dir, `agent-${agentId}.meta.json`));
+    inbox.delete(agentId);
+    note('subagent-stopped', { agentId });
+    queue.push({ stoppedNote: { agentId, toolUseId, description } });
+    void pump();
+  };
   void (async () => {
     let steps = quick ? QUICK_MESSAGEABLE_STEPS : MESSAGEABLE_STEPS;
     for (let i = 1; i < steps; i++) {
-      await sleep(MESSAGEABLE_STEP_MS);
+      if (await wait()) {
+        return stop();
+      }
       done();
       // The tool round: what was passed on meanwhile comes in after the result, as Claude Code puts it.
       const got = inbox.get(agentId).splice(0);
@@ -1328,7 +1437,10 @@ async function messageableAgentReply(started, n, quick) {
       }
       done = step(got.length ? `Got your message: ${got.join(' / ')}` : undefined);
     }
-    await sleep(MESSAGEABLE_STEP_MS);
+    if (await wait()) {
+      return stop();
+    }
+    stoppable.delete(agentId);
     done();
     inbox.delete(agentId);
     sidechain({ type: 'assistant', message: message([{ type: 'text', text: 'The stand-in notes still have three lines.' }], 'end_turn') });
@@ -1462,7 +1574,7 @@ async function runTurn(text, blocks, composed = false) {
   } else if (/\bhook\b/i.test(text)) {
     await hookReply(started, n, /slowly/i.test(text));
   } else if (/\bforeground subagent\b/i.test(text)) {
-    await subagentReply(started, n, /\bhands back\b/i.test(text));
+    await subagentReply(started, n, /\bhands back\b/i.test(text), /\blong foreground subagent\b/i.test(text));
   } else if (/\bbackground agent\b/i.test(text)) {
     await backgroundAgentReply(started, n);
   } else if (/\bmessageable agent\b/i.test(text)) {
@@ -1491,6 +1603,8 @@ async function pump() {
     const next = queue.shift();
     if (next.handback) {
       await handbackTurn(next.handback);
+    } else if (next.stoppedNote) {
+      await stoppedTurn(next.stoppedNote);
     } else {
       await runTurn(next.text, next.content, next.composed);
     }
@@ -1541,6 +1655,19 @@ function onLine(line) {
     // An API-key login's account says so (SA-160); otherwise the reply is as it always was.
     const account = apiBilled() ? { account: API_ACCOUNT } : {};
     out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { commands, agents: [], models: [], claude_code_version: VERSION, ...account } } });
+  } else if (msg.type === 'control_request' && msg.request?.subtype === 'stop_task') {
+    // Stops one running subagent and nothing else (SA-280, doc section 1b): its task events at once, then the reply,
+    // which is success whatever the id. The agent writes its stopped log within 100 ms.
+    const taskId = String(msg.request.task_id ?? '');
+    const stop = stoppable.get(taskId);
+    note('stop-task', { taskId, running: !!stop });
+    if (stop) {
+      stoppable.delete(taskId);
+      out({ type: 'system', subtype: 'task_updated', task_id: taskId, patch: { status: 'killed' }, uuid: randomUUID(), session_id: sessionId });
+      out({ type: 'system', subtype: 'task_notification', task_id: taskId, status: 'stopped', summary: 'Agent was stopped', uuid: randomUUID(), session_id: sessionId });
+      stop();
+    }
+    out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: {} } });
   } else if (msg.type === 'control_request' && msg.request?.subtype === 'get_usage') {
     usageReply(msg.request_id);
   } else if (msg.type === 'control_request' && msg.request?.subtype === 'remote_control') {

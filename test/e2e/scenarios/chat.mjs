@@ -675,6 +675,29 @@ const runBox = async (ctx, agentId) =>
     };
   });
 
+/** Opens the transcript's Session details panel, if it is shut. */
+async function openSide(ctx) {
+  const page = await transcript(ctx);
+  if (!(await page.$eval('body', (b) => b.classList.contains('side-open')))) await page.click('#side-toggle');
+}
+
+/** Shuts the Session details panel, if it is open: in the e2e window it lies over the conversation. */
+async function closeSide(ctx) {
+  const page = await transcript(ctx);
+  if (await page.$eval('body', (b) => b.classList.contains('side-open'))) await page.click('#side-toggle');
+}
+
+/**
+ * Presses a subagent's Stop (`press`), waits for the confirm, which names it as `name`, and answers it: `Cancel` or
+ * `Stop Subagent` (SA-280). Returns once the extension has the answer.
+ */
+async function confirmStop(ctx, press, name, answer) {
+  await press();
+  const box = await modal(ctx, `Stop the ${name}?`);
+  await box.locator('.monaco-button', { hasText: answer }).first().click();
+  await waitEvent(ctx.s, ctx.id, 'subagent-stop-confirm', (e) => e.stop === (answer === 'Stop Subagent'), 5_000);
+}
+
 const IDLE_AGENT = 'ae2e0000000000279';
 const IDLE_TASK = 'Watch the release notes';
 
@@ -2330,6 +2353,193 @@ const SCENARIOS = [
       box = await runBox(ctx, agentId);
       assert(box.disabled && box.sendDisabled && !box.help, `the box can still be used: ${JSON.stringify(box)}`);
       assert(!events(ctx.s, ctx.id).some((e) => e.event === 'relay'), 'something was passed on');
+    },
+  },
+  {
+    // SA-280: Stop on a running foreground subagent's card. No in the confirm leaves it running; Stop Subagent stops it
+    // alone, the card says it was stopped, and the main session's turn carries on to its own end.
+    name: 'subagent-stop-card',
+    prompt: 'E2E stop a foreground subagent from its card',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, 'Start a long foreground subagent to count the notes.');
+      const { agentId } = await waitEvent(ctx.s, ctx.id, 'subagent-running', undefined, 20_000);
+      const stopSel = `.conversation .msg.subagent .subagent-stop[data-arg="${agentId}"]`;
+      const card = async () =>
+        (await transcript(ctx)).evaluate((id) => {
+          const msg = [...document.querySelectorAll('.conversation .msg.subagent')].find((m) => m.querySelector(`[data-arg="${id}"]`));
+          const meta = msg?.querySelector('.msg-meta');
+          const kids = [...(meta?.children ?? [])];
+          const stop = meta?.querySelector('.subagent-stop');
+          const mids = kids.map((c) => c.getBoundingClientRect()).map((r) => r.top + r.height / 2);
+          return {
+            stop: !!stop,
+            afterChip: !!stop && kids.indexOf(stop) === kids.indexOf(meta.querySelector('.subagent-model')) + 1,
+            label: stop?.getAttribute('aria-label') || '',
+            oneLine: mids.length > 0 && Math.max(...mids) - Math.min(...mids) <= 4,
+            running: !!msg?.querySelector('.pill.subagent-pill.running'),
+            stoppedPill: msg?.querySelector('.pill.subagent-pill.stopped')?.textContent || '',
+            body: msg?.querySelector('.subagent-reply.stopped')?.textContent || '',
+          };
+        }, agentId);
+      await waitFor('Stop on the running card', async () => (await card()).stop, 15_000);
+      let c = await card();
+      assert(c.afterChip && c.oneLine && c.running, `the card's speaker line: ${JSON.stringify(c)}`);
+      assert(c.label === 'Stop subagent "Count the stand-in notes"', `Stop's accessible name reads "${c.label}"`);
+      // No: nothing is stopped.
+      await confirmStop(ctx, () => click(ctx, stopSel), 'subagent "Count the stand-in notes"', 'Cancel');
+      await new Promise((r) => setTimeout(r, 1_500));
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'stop-task'), 'Cancel in the confirm stopped it');
+      c = await card();
+      assert(c.running && c.stop, `after Cancel the card no longer runs: ${JSON.stringify(c)}`);
+      // Stop Subagent: that subagent stops, and the turn goes on to its end.
+      await confirmStop(ctx, () => click(ctx, stopSel), 'subagent "Count the stand-in notes"', 'Stop Subagent');
+      const stop = await waitEvent(ctx.s, ctx.id, 'stop-task', undefined, 5_000);
+      assert(stop.taskId === agentId && stop.running, `stop_task was ${JSON.stringify(stop)}`);
+      await waitEvent(ctx.s, ctx.id, 'subagent-stopped', (e) => e.agentId === agentId, 5_000);
+      await waitFor('the card to say it was stopped', async () => {
+        c = await card();
+        return c.stoppedPill === 'stopped' && c.body === 'Stopped before it replied.' && !c.stop && !c.running;
+      }, 15_000).catch((e) => {
+        throw new Error(`${e.message}: ${JSON.stringify(c)}`);
+      });
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'interrupt'), 'the main turn was interrupted');
+    },
+  },
+  {
+    // SA-280: Stop on a running background subagent's row in Session details, always shown at the end of its title
+    // line, clear of the model chip.
+    name: 'subagent-stop-side-row',
+    prompt: 'E2E stop a background subagent from Session details',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, 'Start a messageable agent to watch the notes.');
+      const { agentId } = await waitEvent(ctx.s, ctx.id, 'subagent-running', undefined, 20_000);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 20_000);
+      await openSide(ctx);
+      const li = `#side-body details[data-section="agents"] li:has([data-agent="${agentId}"])`;
+      const row = async () =>
+        (await transcript(ctx)).$eval(li, (el) => {
+          const stop = el.querySelector(':scope > .side-stop');
+          const s = stop?.getBoundingClientRect();
+          const chip = el.querySelector('.subagent-model')?.getBoundingClientRect();
+          const main = el.querySelector('.side-main')?.getBoundingClientRect();
+          return {
+            stop: !!stop,
+            shown: !!s && s.width > 0 && getComputedStyle(stop).display !== 'none',
+            clear: !!s && (!chip || chip.right <= s.left) && !!main && main.right <= s.left,
+            onTitleLine: !!s && !!main && Math.abs(s.top + s.height / 2 - (main.top + main.height / 2)) <= 4,
+            running: el.querySelector('.subagent-row')?.classList.contains('running') ?? false,
+            tag: el.querySelector('.side-tag.stopped')?.textContent || '',
+          };
+        }).catch(() => undefined);
+      let r;
+      await waitFor('Stop on the running row', async () => {
+        await openSide(ctx);
+        return !!(r = await row())?.stop;
+      }, 15_000);
+      assert(r.shown && r.clear && r.onTitleLine && r.running, `the row's Stop: ${JSON.stringify(r)}`);
+      // A page drawn again as the run's log grows starts with the panel shut, so it is opened again right before.
+      await confirmStop(ctx, async () => (await openSide(ctx), click(ctx, `${li} .side-stop`)), 'subagent "Watch the stand-in notes"', 'Stop Subagent');
+      const stop = await waitEvent(ctx.s, ctx.id, 'stop-task', undefined, 5_000);
+      assert(stop.taskId === agentId && stop.running, `stop_task was ${JSON.stringify(stop)}`);
+      await waitFor('the row to say it was stopped, with no Stop', async () => {
+        r = await row();
+        return r && !r.stop && !r.running && r.tag === 'Stopped';
+      }, 15_000).catch((e) => {
+        throw new Error(`${e.message}: ${JSON.stringify(r)}`);
+      });
+      // Claude Code runs a turn by itself to say so; the chat is ready again after it.
+      await waitEvent(ctx.s, ctx.id, 'stopped-turn-start', (e) => e.agentId === agentId, 10_000);
+      await waitFor('the chat to be ready again', async () => /^Ready/.test(await chatState(ctx)), 20_000);
+    },
+  },
+  {
+    // SA-280: Stop on a running background subagent's line in the Live notice, after its chip and before Open run.
+    name: 'subagent-stop-notice',
+    prompt: 'E2E stop a background subagent from the Live notice',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, 'Start a messageable agent to watch the notes.');
+      const { agentId } = await waitEvent(ctx.s, ctx.id, 'subagent-running', undefined, 20_000);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 20_000);
+      const line = async () => {
+        await setNoticeWidth(ctx, 1000);
+        return (await transcript(ctx)).$eval(`#live-elsewhere .live-tasks li:has([data-arg="${agentId}"])`, (li) => {
+          const kids = [...li.children];
+          const at = (sel) => kids.indexOf(li.querySelector(sel));
+          const mids = kids.map((c) => c.getBoundingClientRect()).map((b) => b.top + b.height / 2);
+          return { stop: at('.live-stop'), open: at('.live-open'), model: at('.subagent-model'), oneLine: Math.max(...mids) - Math.min(...mids) <= 4 };
+        }).catch(() => undefined);
+      };
+      let n;
+      await waitFor('Stop on the notice line', async () => (n = await line())?.stop >= 0, 15_000);
+      assert(n.stop === n.open - 1 && (n.model < 0 || n.model < n.stop) && n.oneLine, `the notice line: ${JSON.stringify(n)}`);
+      await confirmStop(ctx, () => click(ctx, `#live-elsewhere [data-cmd="stopSubagent"][data-arg="${agentId}"]`), 'subagent "Watch the stand-in notes"', 'Stop Subagent');
+      const stop = await waitEvent(ctx.s, ctx.id, 'stop-task', undefined, 5_000);
+      assert(stop.taskId === agentId && stop.running, `stop_task was ${JSON.stringify(stop)}`);
+      await waitFor('the stopped subagent to leave the notice', async () => !(await line()), 20_000);
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'subagent-finished'), 'it ran to its end instead');
+    },
+  },
+  {
+    // SA-280: Stop in a running background subagent's own view, beside Send. Stopped, it is off and says it finished.
+    name: 'subagent-stop-run-view',
+    prompt: 'E2E stop a background subagent from its own view',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, 'Start a messageable agent to watch the notes.');
+      const { agentId } = await waitEvent(ctx.s, ctx.id, 'subagent-running', undefined, 20_000);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 20_000);
+      await openRun(ctx, agentId);
+      const stopState = async () =>
+        (await runFrame(ctx, agentId)).$eval('#run-stop', (b) => ({ off: b.getAttribute('aria-disabled') === 'true', title: b.title, text: b.textContent || '' }));
+      await waitFor("the run's Stop to be on", async () => !(await stopState()).off, 15_000);
+      await confirmStop(ctx, async () => (await runFrame(ctx, agentId)).click('#run-stop'), 'subagent "Watch the stand-in notes"', 'Stop Subagent');
+      const stop = await waitEvent(ctx.s, ctx.id, 'stop-task', undefined, 5_000);
+      assert(stop.taskId === agentId && stop.running, `stop_task was ${JSON.stringify(stop)}`);
+      let s;
+      await waitFor("the run's Stop to be off, saying it has finished", async () => {
+        s = await stopState();
+        return s.off && /has finished, so there is nothing to stop/.test(s.title);
+      }, 15_000).catch((e) => {
+        throw new Error(`${e.message}: ${JSON.stringify(s)}`);
+      });
+      await waitFor('the box to say the subagent has finished', async () => /has finished/.test((await runBox(ctx, agentId)).reason), 10_000);
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'subagent-finished'), 'it ran to its end instead');
+    },
+  },
+  {
+    // SA-280: a subagent running in a terminal's Claude Code cannot be stopped from here: no Stop on its card, row or
+    // notice line, and its own view's Stop is off and says why.
+    name: 'subagent-stop-unavailable',
+    prompt: 'E2E no Stop for a subagent running in a terminal',
+    files: liveRunFiles,
+    async run(ctx) {
+      const live = goLive(ctx);
+      try {
+        await openTranscript(ctx);
+        await waitFor('the notice to list the running subagent', async () => (await noticeText(ctx)).includes(SUBAGENT), 20_000);
+        await waitFor('its row to show it running', async () => !!(await (await transcript(ctx)).$(`#side-body [data-agent="${LIVE_AGENT}"].running`)), 15_000);
+        const stops = await (await transcript(ctx)).$$eval('[data-cmd="stopSubagent"]', (els) => els.length);
+        assert(stops === 0, `${stops} Stop buttons for a subagent running in a terminal`);
+        await closeSide(ctx);
+        await openRun(ctx, LIVE_AGENT);
+        await waitFor("its view's Stop to say why it is off", async () =>
+          (await runFrame(ctx, LIVE_AGENT)).$eval('#run-stop', (b) => b.getAttribute('aria-disabled') === 'true' && /not running in Chat here/.test(b.title)),
+        10_000);
+        // Pressed anyway, it asks nothing and stops nothing. (Playwright will not click an aria-disabled button.)
+        await (await runFrame(ctx, LIVE_AGENT)).$eval('#run-stop', (b) => b.click());
+        await new Promise((r) => setTimeout(r, 1_000));
+        assert(!(await ctx.page.locator('.monaco-dialog-box').count()), 'a confirm opened');
+      } finally {
+        live.exit();
+      }
     },
   },
   {

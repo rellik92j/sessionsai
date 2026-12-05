@@ -239,9 +239,35 @@ Within about 20 ms: `system` `task_updated`, `system` `task_notification` with `
 says `stopped`, with `owned_by_subagent: true`). For a foreground subagent the Agent call's `tool_result` is
 "[Request interrupted by user for tool use]" and the main session's turn carries on, ending with an ordinary
 `result`; the process stays up. For a background one, `background_tasks_changed` drops it and the main session runs a
-turn by itself to say it was stopped. `initialize` also takes a `perTaskStopAffordance` flag, which is said to make an
-`interrupt` spare running background agents; not probed. Nor were `stop_task` on a subagent's own subagent, or what the
-session log records for a stopped run.
+turn by itself to say it was stopped.
+
+More probes on 2026-12-04 (SA-280, the same setup, a `boss` agent that runs `sleeper` in the foreground; about $0.03):
+
+- **`perTaskStopAffordance`.** The `initialize` schema: a consumer that declares it renders a per-task stop control
+  wired to `stop_task`; an `interrupt` then spares running background agents and shells (Stop only aborts the turn).
+  Without it, an `interrupt` kills them (`task_updated` `killed`, `task_notification` `stopped`). The first client to
+  attach decides. The chat does not declare it (the user's choice), so its **Stop** still ends background agents.
+- **Nested.** A subagent's own subagent has `parent_task_id` and `spawn_depth: 2` in its `task_started`, and
+  `parentAgentId` and `spawnDepth: 2` in its meta file; its log sits flat in the same `subagents/` folder. `stop_task`
+  on it stops only it: in its parent's log the call's result is "[Request interrupted by user for tool use]", and the
+  parent carries on. `stop_task` on the parent stops the child too.
+- **An unknown id.** `stop_task` answers success `{}` all the same. Only a `task_notification` for the id says a stop
+  happened.
+- **The logs.** The stopped run's meta file has `"stoppedByUser": true` in place of `"finished": true` (a child stopped
+  with its parent has neither). Its own log ends with the call it was in declined (`toolDenialKind: "user-rejected"`),
+  a `prompt_snapshot` attachment, and a user record "[Request interrupted by user for tool use]" with
+  `rowSource: "harness"`. In the main log, a foreground run's Agent call has that text as its result
+  (`toolDenialKind: "interrupted"`); a background run gets a `queue-operation` `enqueue` and a user record
+  `<task-notification>` with `<status>killed</status>` and "was stopped by user", with `origin.kind`
+  `task-notification`, and the turn Claude Code runs for it follows.
+
+**What the chat does with this (SA-280).** A running subagent has a Stop on its card, its Session details row, its Live
+notice line and its run's tab, while a Claude Code chat with the session has its process up in this window
+(`stopBlock` in `src/runMessage.ts`). A modal asks first. `ClaudeChat.stopTask` writes `stop_task` with the agent id
+and resolves `stopped` only on that id's `task_notification` (`stopped` or `killed`), or `not-running` after 5 s or
+when the process exits. The page shows "stopped" only from the logs: `ProgressTracker` (`src/subagentProgress.ts`)
+ends a run at the harness row, and `parseSubagentRun` and `parseTranscript` mark a run stopped from the meta flag, the
+row, or the foreground call's result, and drop whatever it last wrote as its reply.
 
 **What the chat does with this (SA-279).** A subagent run's tab has a message box of its own. It can send only when
 the run's own log has not ended (and, for a background run, the main session still lists it), a Claude Code chat with

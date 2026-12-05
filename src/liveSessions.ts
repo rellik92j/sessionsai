@@ -3,6 +3,7 @@ import * as fs from 'fs/promises';
 import * as path from 'path';
 import { escapeHtml, formatDateTime } from './format';
 import { parseAgentMessage, records } from './sessionParser';
+import { stopButtonHtml } from './runMessage';
 import { modelEffortHtml, type ModelEffort } from './subagentProgress';
 
 /**
@@ -592,6 +593,10 @@ export interface LiveTaskProgress {
   effort?: string;
   /** Other model and effort pairs earlier requests in the run used, oldest first. */
   earlier?: ModelEffort[];
+  /** It can be stopped from here (`can`), or a stop is on its way (`stopping`): a Stop before Open run (SA-280). */
+  stop?: 'can' | 'stopping';
+  /** How its Stop names it ('reviewer "Check the diff"'). */
+  name?: string;
 }
 
 const COMPACT = new Intl.NumberFormat('en-US', { notation: 'compact', minimumFractionDigits: 1, maximumFractionDigits: 1 });
@@ -635,7 +640,9 @@ function taskRow(t: RunningTask, progress: LiveTaskProgress | undefined, now: nu
     t.kind === 'agent'
       ? `<button class="subagent-open live-open" data-cmd="openSubagent" data-arg="${escapeHtml(t.id)}" title="Open this run's full log: its tool calls and messages"><i class="codicon codicon-go-to-file"></i>Open run</button>`
       : '';
-  return `<li class="live-task">${icon}${name}${step}${model}${metaHtml}${open}</li>`;
+  // Its Stop, after the model chip and before Open run, when the chat in this window can stop it (SA-280).
+  const stop = t.kind === 'agent' && progress?.stop ? stopButtonHtml(t.id, progress.name ?? label, 'notice', progress.stop === 'stopping') : '';
+  return `<li class="live-task">${icon}${name}${step}${model}${metaHtml}${stop}${open}</li>`;
 }
 
 /**

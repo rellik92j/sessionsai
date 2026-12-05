@@ -6,7 +6,7 @@
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import { shortModelName } from './modelNames';
-import { oneLine } from './sessionParser';
+import { isUserInterrupt, oneLine } from './sessionParser';
 import { UsageCollector } from './usage';
 
 /** The model a request ran on, and the effort level its record gives, if any. */
@@ -31,8 +31,13 @@ export interface SubagentProgress {
   toolUses: number;
   /** The latest act in a short form ("Read src/usage.ts", "Bash: npm test", "Thinking…", "Writing…"). */
   step?: string;
-  /** Its own log says it is done: it handed back, or its last message ended its turn with text. */
+  /** Its own log says it is done: it handed back, its last message ended its turn with text, or it was stopped. */
   finished: boolean;
+  /**
+   * Its own log ends with Claude Code's "[Request interrupted by user…]" row: it was stopped (its own Stop, its parent's,
+   * or the main session's whole-turn Stop) before it handed back.
+   */
+  stopped?: true;
   /** The model its latest request ran on, from that record's `message.model`; none before its first request. */
   model?: string;
   /** The effort its latest request ran at, from that same record's `effort`; none when the record has none. */
@@ -96,6 +101,7 @@ export class ProgressTracker {
   private latest = 0;
   private handedBack = false;
   private ended = false;
+  private stopped = false;
   /** Each model and effort pair its requests used, in the order last used: the latest request's is last. */
   private readonly pairs: ModelEffort[] = [];
 
@@ -112,9 +118,16 @@ export class ProgressTracker {
       return;
     }
     if (r.type === 'user') {
+      if (isUserInterrupt(r)) {
+        // Claude Code's last row for a run that was stopped (docs/dev/claude-stream-json.md section 1b): it ended there.
+        this.stopped = true;
+        this.ended = true;
+        return;
+      }
       // A tool's result or a message from the main session: the turn carries on.
       if (!r.isMeta || r.origin?.kind === 'coordinator') {
         this.ended = false;
+        this.stopped = false;
       }
       return;
     }
@@ -123,6 +136,8 @@ export class ProgressTracker {
     }
     this.usage.add(r, true);
     this.notePair(r);
+    // A request after the stop: it was taken up again (SendMessage resumes a run that has ended).
+    this.stopped = false;
     // As Claude Code counts it: a message's usage once it has output, the latest replacing the one before.
     const u = r.message.usage;
     if (u && typeof u === 'object' && count(u.output_tokens) > 0) {
@@ -180,6 +195,7 @@ export class ProgressTracker {
       toolUses: this.tools.size,
       ...(this.step ? { step: this.step } : {}),
       finished: this.handedBack || this.ended,
+      ...(this.stopped && !this.handedBack ? { stopped: true as const } : {}),
       ...(latest ? { model: latest.model } : {}),
       ...(latest?.effort ? { effort: latest.effort } : {}),
       ...(this.pairs.length > 1 ? { earlier: this.pairs.slice(0, -1).map((p) => ({ ...p })) } : {}),
