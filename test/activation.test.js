@@ -5241,9 +5241,9 @@ setInterval(() => {}, 1000);
 });
 
 test('Compare with before the session opens a text diff, whatever editor the file type is associated with (SA-172)', async () => {
-  // The long form of the temp folder: on a Windows runner it is a short (8.3) name, which git's --show-toplevel spells
-  // out in full, and the file's path inside the repository then comes out wrong (SA-174).
-  const root = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'claude-sessions-compare-'));
+  // The temp folder as the OS gives it: on a Windows runner that is a short (8.3) name, which git's --show-toplevel
+  // spells out in full, so this also covers a session whose path is spelled differently from git's (SA-174).
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-compare-'));
   const projectsDir = path.join(root, 'claude');
   const repo = path.join(root, 'repo');
   const notes = path.join(repo, 'docs', 'notes.md');
@@ -5300,8 +5300,92 @@ test('Compare with before the session opens a text diff, whatever editor the fil
   }
 });
 
+test("Compare with before the session finds the file when the session's path reaches its repository through a junction or symlink (SA-174)", async () => {
+  const root = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'claude-sessions-compare-link-'));
+  const projectsDir = path.join(root, 'claude');
+  const repo = path.join(root, 'repository-with-a-long-name');
+  // The session reached the repository through a link, so its paths are spelled differently from the top level git
+  // prints, which is the link's target. A short (8.3) name or a subst drive differs from git's in the same way.
+  const link = path.join(root, 'via-link');
+  const notes = path.join(link, 'docs', 'notes.md');
+  const gone = path.join(link, 'old', 'gone.md');
+  const ID = '3c3c3c3c-1111-4222-8333-944455557777';
+  try {
+    fs.mkdirSync(path.join(repo, 'docs'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'old'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'docs', 'notes.md'), '# Notes\n\nhelo world\n');
+    fs.writeFileSync(path.join(repo, 'old', 'gone.md'), 'old text\n');
+    const dayBefore = new Date(Date.now() - 2 * 24 * 3600_000).toISOString();
+    const gitEnv = { ...process.env, GIT_AUTHOR_DATE: dayBefore, GIT_COMMITTER_DATE: dayBefore };
+    const run = (...args) => require('child_process').execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', ...args], { cwd: repo, env: gitEnv, stdio: 'pipe' });
+    run('init', '-q');
+    run('add', '.');
+    run('commit', '-q', '-m', 'Add notes');
+    // A junction needs no admin rights on Windows; elsewhere the type is ignored and this is a symlink.
+    fs.symlinkSync(repo, link, 'junction');
+    fs.writeFileSync(notes, '# Notes\n\nhello world\n');
+    // The second file's folder is gone since, so the repository is found from a folder above it.
+    fs.rmSync(path.join(repo, 'old'), { recursive: true, force: true });
+    const at = new Date(Date.now() - 3600_000).toISOString();
+    writeSession(path.join(projectsDir, 'C--via-link'), ID, [
+      { type: 'user', message: { content: 'Fix the typo in the notes' }, cwd: link, uuid: 'l-1', timestamp: at },
+      { type: 'assistant', message: { id: 'm1', content: [
+        { type: 'tool_use', id: 'toolu_l1', name: 'Edit', input: { file_path: notes, old_string: 'helo world', new_string: 'hello world' } },
+        { type: 'tool_use', id: 'toolu_l2', name: 'Write', input: { file_path: gone, content: 'new text\n' } },
+      ] }, cwd: link, uuid: 'l-2', timestamp: at },
+      { type: 'user', message: { content: [
+        { type: 'tool_result', tool_use_id: 'toolu_l1', content: 'The file has been updated.' },
+        { type: 'tool_result', tool_use_id: 'toolu_l2', content: 'The file has been written.' },
+      ] }, cwd: link, uuid: 'l-3', timestamp: at },
+    ]);
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none') },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    await activateWithSidebar(state);
+    const diffs = [];
+    state.commands['vscode.diff'] = async (left, right, title, options) => diffs.push({ left, right, title, options });
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ID}` });
+    const panel = state.panels[0];
+    await waitFor(() => (panel.webview.html.match(/data-cmd="compareFile"/g) || []).length >= 2, 'both changed files with their Compare actions');
+    const provide = (uri) => state.contentProviders['sessionsai-git'].provideTextDocumentContent(uri);
+
+    await panel.onMessage({ command: 'compareFile', arg: notes });
+    await waitFor(() => diffs.length === 1, 'the compare diff to open');
+    assert.match(diffs[0].title, /^notes\.md \(at [0-9a-f]{7}, before the session\) ↔ now$/);
+    assert.equal(diffs[0].left.path, '/docs/notes.md');
+    assert.equal((await provide(diffs[0].left)).replace(/\r\n/g, '\n'), '# Notes\n\nhelo world\n');
+    // The right side keeps the session's own spelling.
+    assert.equal(diffs[0].right.fsPath, notes);
+
+    await panel.onMessage({ command: 'compareFile', arg: gone });
+    await waitFor(() => diffs.length === 2, 'the compare diff of the file whose folder is gone');
+    assert.match(diffs[1].title, /^gone\.md \(at [0-9a-f]{7}, before the session\) ↔ deleted$/);
+    assert.equal(diffs[1].left.path, '/old/gone.md');
+    assert.equal((await provide(diffs[1].left)).replace(/\r\n/g, '\n'), 'old text\n');
+    assert.equal(await provide(diffs[1].right), '');
+    assert.deepEqual(state.errors, []);
+  } finally {
+    // Remove the link itself first, so the cleanup never walks through it.
+    try {
+      fs.unlinkSync(link);
+    } catch {
+      fs.rmSync(link, { force: true });
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("A session's commit opens in the multi-file changes editor, its message from the row's action (SA-170)", async () => {
-  // The long form of the temp folder, as in the compare test above: --show-toplevel spells out a short (8.3) name.
+  // The long form of the temp folder: --show-toplevel spells out a short (8.3) name, and this test compares the paths
+  // it is given with its own.
   const root = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'claude-sessions-commit-'));
   const projectsDir = path.join(root, 'claude');
   const repo = path.join(root, 'repo');
