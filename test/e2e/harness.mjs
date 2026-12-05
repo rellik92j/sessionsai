@@ -128,13 +128,43 @@ export function makeSandbox(sessions) {
   // the terminal's own process with their arguments. This stub stands in for claude there: it records the call (the
   // arguments one by one, so a multi-line handoff arrives whole, and the folder it started in) in the events file and
   // does nothing else. It is a Node script, because a .cmd file cannot take a multi-line argument.
+  //
+  // While the file s.terminalStayUp exists (withTerminalStayingUp), a run with --resume stays up instead, as Claude
+  // Code at its prompt would, for Continue in terminal's round trip (SA-218): it lists itself in the sandbox's registry
+  // of live sessions (status idle; a scenario rewrites the file to make it busy) and records `terminal-up` with its pid.
+  // Each line typed into it is a `terminal-input` event, and `/exit` records `terminal-exit`, takes its registry file
+  // away and exits 0. Every other scenario never makes that file, so its stub exits at once as before.
   const stubScript = path.join(s.bin, 'terminal-stub.mjs');
+  s.terminalStayUp = path.join(s.bin, 'terminal-stay-up');
   writeFileSync(
     stubScript,
-    `import { appendFileSync } from 'node:fs';\n` +
+    `import { appendFileSync, existsSync, rmSync, writeFileSync } from 'node:fs';\n` +
       `const argv = process.argv.slice(2);\n` +
-      `appendFileSync(${JSON.stringify(s.events)}, JSON.stringify({ t: Date.now(), event: 'terminal-resume', args: argv.join(' '), argv, cwd: process.cwd() }) + '\\n');\n` +
-      `console.log('stand-in claude terminal', argv.join(' ').slice(0, 200));\n`,
+      `const record = (e) => appendFileSync(${JSON.stringify(s.events)}, JSON.stringify({ t: Date.now(), ...e }) + '\\n');\n` +
+      `record({ event: 'terminal-resume', args: argv.join(' '), argv, cwd: process.cwd() });\n` +
+      `console.log('stand-in claude terminal', argv.join(' ').slice(0, 200));\n` +
+      `const resumeAt = argv.indexOf('--resume');\n` +
+      `if (resumeAt >= 0 && existsSync(${JSON.stringify(s.terminalStayUp)})) {\n` +
+      `  const session = argv[resumeAt + 1];\n` +
+      `  const entry = ${JSON.stringify(s.registry)} + '/' + process.pid + '.json';\n` +
+      `  writeFileSync(entry, JSON.stringify({ pid: process.pid, sessionId: session, cwd: process.cwd(), startedAt: Date.now(), kind: 'interactive', entrypoint: 'cli', status: 'idle', updatedAt: Date.now() }));\n` +
+      `  process.on('exit', () => rmSync(entry, { force: true }));\n` +
+      `  record({ event: 'terminal-up', session, pid: process.pid, entry });\n` +
+      `  console.log('stand-in claude is at its prompt; type /exit to leave');\n` +
+      `  if (process.stdin.isTTY) process.stdin.setRawMode(true);\n` +
+      `  process.stdin.setEncoding('utf8');\n` +
+      `  let line = '';\n` +
+      `  process.stdin.on('data', (d) => {\n` +
+      `    for (const ch of d) {\n` +
+      `      if (ch === '\\u0003') process.exit(130);\n` +
+      `      if (ch !== '\\r' && ch !== '\\n') { line += ch; continue; }\n` +
+      `      if (!line) continue;\n` +
+      `      record({ event: 'terminal-input', session, text: line });\n` +
+      `      if (line.trim() === '/exit') { record({ event: 'terminal-exit', session }); process.exit(0); }\n` +
+      `      line = '';\n` +
+      `    }\n` +
+      `  });\n` +
+      `}\n`,
   );
   if (process.platform === 'win32') {
     // Windows cannot run a script as a program, so the command is a copy of node.exe next to it (a hard link when the
@@ -905,6 +935,19 @@ export const logged = async (ctx, needle) =>
 
 /** The tab of the session's transcript in the editor area. */
 export const tab = (ctx) => ctx.page.locator('.tabs-container .tab', { hasText: ctx.title }).first();
+
+/**
+ * Runs `fn` with the terminal stub staying up when it resumes a session (Continue in terminal's round trip, SA-218;
+ * see makeSandbox), then lets it exit at once again, as every other scenario expects, whether `fn` passed or not.
+ */
+export async function withTerminalStayingUp(ctx, fn) {
+  writeFileSync(ctx.s.terminalStayUp, '');
+  try {
+    return await fn();
+  } finally {
+    rmSync(ctx.s.terminalStayUp, { force: true });
+  }
+}
 
 /** Markdown files open in the markdown preview, as a person can set in `workbench.editorAssociations` (SA-172). */
 export const MARKDOWN_PREVIEW = { '*.md': 'vscode.markdown.preview.editor' };
