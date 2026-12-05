@@ -331,13 +331,64 @@ export interface TaskTracker {
 /** `sidechain`: the log is a subagent's own, whose records are all sidechain records; otherwise those are skipped. */
 export function trackTasks(options: { sidechain?: boolean } = {}): TaskTracker {
   const calls = new Map<string, { name: unknown; input: any }>();
-  const tasks = new Map<string, RunningTask & { toolUseId?: string; waitingNote?: string }>();
+  type Tracked = RunningTask & { toolUseId?: string; waitingNote?: string; afterHandback?: boolean; resumedAt?: number };
+  const tasks = new Map<string, Tracked>();
+  /**
+   * The tasks that ended, kept so a "was resumed by the user" notice can list one again, and whether a hand-back ended
+   * it last. One listed again stays here too.
+   */
+  const gone = new Map<string, { task: Tracked; handedBack: boolean }>();
+  /** When each task's latest notice or end was logged: a resume notice no later than that is a copy delivered late. */
+  const lastWord = new Map<string, number>();
   let ended = 0;
-  const end = (id: unknown) => {
-    if (typeof id === 'string' && tasks.delete(id)) {
-      ended++;
+  const heard = (id: string, at: number | undefined) => {
+    if (at !== undefined && at > (lastWord.get(id) ?? -Infinity)) {
+      lastWord.set(id, at);
     }
   };
+  const end = (id: unknown, at: number | undefined, handedBack = false) => {
+    const task = typeof id === 'string' ? tasks.get(id) : undefined;
+    if (task) {
+      tasks.delete(task.id);
+      if (!gone.has(task.id)) {
+        // A task resumed and ended again is still one launch that ended.
+        ended++;
+      }
+      gone.set(task.id, { task, handedBack });
+      heard(task.id, at);
+    }
+  };
+  /**
+   * "Agent "x" was resumed by the user" (from its transcript view; no `<status>`): it runs again, so it is listed from
+   * the notice's time, whether it had ended or was still listed (waiting, or marked by a resuming process). One that
+   * had handed back ends on its next notice, as it did before the resume (SA-307).
+   */
+  const resume = (id: string, at: number | undefined) => {
+    const last = lastWord.get(id);
+    if (at !== undefined && last !== undefined && at <= last) {
+      return;
+    }
+    const listed = tasks.get(id);
+    const before = gone.get(id);
+    const task = listed ?? before?.task;
+    if (!task) {
+      return;
+    }
+    const { waiting: _w, waitingSince: _s, waitingNote: _n, orphaned: _o, afterHandback: _h, resumedAt: _r, ...rest } = task;
+    const again: Tracked = { ...rest, since: at ?? task.since };
+    // The mark outlives the end that follows a resume, so a second resume of the same agent keeps it.
+    if (listed ? listed.afterHandback : before?.handedBack || before?.task.afterHandback) {
+      again.afterHandback = true;
+    }
+    if (at !== undefined) {
+      again.resumedAt = at;
+    }
+    tasks.set(id, again);
+    heard(id, at);
+  };
+  /** A notice logged no later than the task's resume was written before it, so it says nothing about the resumed run. */
+  const predatesResume = (task: Tracked, at: number | undefined) =>
+    task.resumedAt !== undefined && at !== undefined && at <= task.resumedAt;
   const add = (r: any) => {
     if (!r || typeof r !== 'object' || (r.isSidechain && !options.sidechain)) {
       return;
@@ -355,22 +406,38 @@ export function trackTasks(options: { sidechain?: boolean } = {}): TaskTracker {
     if (note) {
       const id = tag(note, 'task-id');
       const toolUseId = tag(note, 'tool-use-id');
+      const at = time(r.timestamp);
+      const status = tag(note, 'status');
+      // A notice with no status ends nothing. The one Claude Code writes is a resume from the agent's transcript view.
+      if (status === undefined) {
+        if (id && /\bwas resumed\b/i.test(tag(note, 'summary') ?? '')) {
+          resume(id, at);
+        }
+        return;
+      }
       // A process resuming the session says what the log has no end for "didn't finish before the previous session
       // ended": stopped, with no tool-use-id (every real stop carries one), and one task-id per task, several in one
       // notice for a batch. The process that launched them may still run them (SA-306), so they stay listed, marked.
-      if (!toolUseId && tag(note, 'status') === 'stopped') {
+      if (!toolUseId && status === 'stopped') {
         for (const m of note.matchAll(/<task-id>([\s\S]*?)<\/task-id>/g)) {
           const task = tasks.get(m[1].trim());
-          if (task) {
+          if (task && !predatesResume(task, at)) {
             task.orphaned = true;
+            heard(task.id, at);
           }
         }
         return;
       }
       const task = (id && tasks.get(id)) || [...tasks.values()].find((t) => toolUseId && t.toolUseId === toolUseId);
+      if (task && predatesResume(task, at)) {
+        // A copy of a notice from before the resume, delivered after it (a waiting agent's "is waiting on" user record
+        // or queued_command): the resumed run has not said anything yet.
+        return;
+      }
       if (task) {
-        // "Agent "x" is waiting on its own background work": it stopped, but what it started still runs.
-        if (/\bis waiting on\b/i.test(tag(note, 'summary') ?? '')) {
+        // "Agent "x" is waiting on its own background work": it stopped, but what it started still runs. Not for one
+        // resumed after its hand-back: it delivered its report, and before the resume the same notice did not list it.
+        if (/\bis waiting on\b/i.test(tag(note, 'summary') ?? '') && !task.afterHandback) {
           // The same notice comes again when it is delivered (a queued_command or user record after its enqueue):
           // the agent has waited since the first. A notice with other text is a new wait, after it resumed.
           const again = task.waiting && task.waitingNote === note;
@@ -379,8 +446,14 @@ export function trackTasks(options: { sidechain?: boolean } = {}): TaskTracker {
             task.waitingSince = time(r.timestamp);
           }
           task.waitingNote = note;
+          heard(task.id, at);
         } else {
-          end(task.id);
+          end(task.id, at);
+        }
+      } else {
+        const was = (id && gone.get(id)?.task) || [...gone.values()].find((g) => toolUseId && g.task.toolUseId === toolUseId)?.task;
+        if (was) {
+          heard(was.id, at);
         }
       }
       return;
@@ -389,7 +462,7 @@ export function trackTasks(options: { sidechain?: boolean } = {}): TaskTracker {
       const msg = parseAgentMessage(r);
       if (msg) {
         // A hand-back is the agent's last act.
-        end(msg.from);
+        end(msg.from, time(r.timestamp), true);
       }
       return;
     }
@@ -429,7 +502,7 @@ export function trackTasks(options: { sidechain?: boolean } = {}): TaskTracker {
           toolUseId: p.tool_use_id,
         });
       } else if (isStopTool(call?.name) && !p.is_error) {
-        end(str(result.task_id) ?? str(result.shell_id) ?? str(call!.input.task_id) ?? str(call!.input.shell_id));
+        end(str(result.task_id) ?? str(result.shell_id) ?? str(call!.input.task_id) ?? str(call!.input.shell_id), time(r.timestamp));
       }
     }
   };
@@ -441,7 +514,7 @@ export function trackTasks(options: { sidechain?: boolean } = {}): TaskTracker {
         // A record of a shape this does not know is skipped.
       }
     },
-    tasks: () => [...tasks.values()].map(({ toolUseId: _, waitingNote: _n, ...t }) => t),
+    tasks: () => [...tasks.values()].map(({ toolUseId: _, waitingNote: _n, afterHandback: _h, resumedAt: _r, ...t }) => t),
     ended: () => ended,
   };
 }
