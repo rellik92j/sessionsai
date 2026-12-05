@@ -139,16 +139,27 @@ const LARGE_PNG_DATA = () => (largePng ??= Buffer.concat([Buffer.from(PROMPT_PNG
 const page = (ctx) => transcript(ctx);
 const text = async (ctx, selector) => (await page(ctx)).$$eval(selector, (els) => els.map((e) => (e.textContent || '').replace(/\s+/g, ' ').trim()));
 const count = async (ctx, selector) => (await page(ctx)).$$eval(selector, (els) => els.length);
-/** Distance from the bottom of the page, and whether the element is in the window. */
-const fromBottom = async (ctx) => (await page(ctx)).evaluate(() => document.documentElement.scrollHeight - (window.scrollY + window.innerHeight));
+// The conversation scrolls in <body>, not the window (SA-291). <body> carries the tab's zoom, so its scrollTop is in
+// the zoomed page's pixels; these read and set it in the window's.
+/** How far the conversation is scrolled, in the window's pixels. */
+const scrolledBy = async (ctx) => (await page(ctx)).evaluate(() => document.body.scrollTop * (Number(document.body.style.zoom) || 1));
+/** Scrolls the conversation alone (not VS Code's box around it) to `y` in the window's pixels, or to its end with 'end'. */
+const scrollPage = async (ctx, y) =>
+  (await page(ctx)).evaluate((y) => {
+    const b = document.body;
+    b.scrollTop = y === 'end' ? b.scrollHeight : y / (Number(b.style.zoom) || 1);
+  }, y);
+/** Distance from the bottom of the conversation, and whether the element is in the window. */
+const fromBottom = async (ctx) => (await page(ctx)).evaluate(() => (document.body.scrollHeight - document.body.scrollTop - document.body.clientHeight) * (Number(document.body.style.zoom) || 1));
 /** The thumbnails with their image drawn, by their index on the page. */
 const loadedThumbs = async (ctx) =>
   (await page(ctx)).$$eval('.prompt-image[data-image]', (els) => els.flatMap((el, i) => (el.classList.contains('loaded') ? [i] : [])));
-/** Scrolls the page alone (not VS Code's box around it) so the nth thumbnail is in the middle of the window. */
+/** Scrolls the conversation alone so the nth thumbnail is in the middle of the window. */
 const scrollToThumb = async (ctx, nth) =>
   (await page(ctx)).$$eval('.prompt-image[data-image]', (els, i) => {
     const r = els[i].getBoundingClientRect();
-    window.scrollTo(0, window.scrollY + r.top - window.innerHeight / 2);
+    const b = document.body;
+    b.scrollTop += (r.top - window.innerHeight / 2) / (Number(b.style.zoom) || 1);
   }, nth);
 const inView = async (ctx, selector, nth = 0) =>
   (await page(ctx)).$$eval(selector, (els, i) => {
@@ -579,6 +590,22 @@ function detailsLog(log) {
   log.text(65, `Caching added.\n\n${filler(20)}`);
   log.user(90, 'Third prompt: write it up.');
   log.text(95, `Written up.\n\n${filler(20)}`);
+}
+
+// ---------- the scrollbars beside Session details ----------
+
+const SCROLLBARS_PROMPT = 'E2E transcript scrollbars beside the details panel';
+/** A word only the scrollbar session has, in its first reply: a search for it opens the transcript with the find bar. */
+const SCROLLBARS_NEEDLE = 'quillmarrow';
+
+/** Twenty-four prompts, each with a file read and a reply of a few paragraphs: a long conversation and a long Prompts list. */
+function scrollbarsLog(log) {
+  for (let i = 0; i < 24; i++) {
+    log.user(i * 30, i ? `Prompt ${i + 1} of the scrollbar session.` : SCROLLBARS_PROMPT);
+    const read = log.tool(i * 30 + 5, 'Read', { file_path: path.join(log.cwd, 'src', `part${i}.ts`) });
+    log.result(i * 30 + 6, read, `export const part${i} = ${i};`);
+    log.text(i * 30 + 10, `Reply ${i + 1}${i ? '' : `, about the ${SCROLLBARS_NEEDLE}`}.\n\n${filler(6)}`);
+  }
 }
 
 // ---------- an in-progress to-do past the eighth row ----------
@@ -1572,7 +1599,7 @@ export default {
         // A transcript opens at the latest message, like a chat.
         await waitFor('the page to open at its bottom', async () => (await fromBottom(ctx)) <= 80);
         assert(!(await (await page(ctx)).$eval('#jump', (b) => b.classList.contains('visible'))), 'no jump button while at the bottom');
-        await (await page(ctx)).evaluate(() => window.scrollTo(0, 0));
+        await scrollPage(ctx, 0);
         await waitFor('the jump button to show once scrolled up', async () => (await page(ctx)).$eval('#jump', (b) => b.classList.contains('visible')));
         await (await page(ctx)).click('#jump');
         await waitFor('the page to be back at its bottom', async () => (await fromBottom(ctx)) <= 80);
@@ -1604,7 +1631,7 @@ export default {
         assert(JSON.stringify((await shown())[0]) === JSON.stringify(['']), `the first prompt's image loaded before it was in view: ${JSON.stringify(await shown())}`);
         assert(!(await text(ctx, '.msg.user .bubble')).some((t) => t.includes('[image]') && t.includes('E2E transcript prompt images')), 'the placeholder showed beside the thumbnail');
         // Scrolled up to it, it loads.
-        await (await page(ctx)).evaluate(() => window.scrollTo(0, 0));
+        await scrollPage(ctx, 0);
         await waitFor('the first prompt\'s image once in view', async () => JSON.stringify((await shown())[0]) === JSON.stringify([src]), 10_000);
         // A click opens it full size; Escape closes it.
         await (await page(ctx)).click('.msg.user .prompt-image.loaded');
@@ -1642,7 +1669,7 @@ export default {
         const range = (from, to) => Array.from({ length: to - from }, (_, i) => from + i);
         await waitFor('the four shown first to be let go', async () => JSON.stringify(await loadedThumbs(ctx)) === JSON.stringify(range(0, 60)), 5_000);
         // Back at the bottom, the last one is asked for again and loads; the least recently shown left (59) goes.
-        await (await page(ctx)).evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+        await scrollPage(ctx, 'end');
         await waitFor('the last thumbnail to load again', async () => (await loadedThumbs(ctx)).includes(IMAGE_CACHE_PROMPTS - 1), 10_000);
         await waitFor('the least recently shown to go', async () => JSON.stringify(await loadedThumbs(ctx)) === JSON.stringify([...range(0, 59), IMAGE_CACHE_PROMPTS - 1]), 5_000);
         assert((await count(ctx, '.prompt-image-missing')) === 0, 'an image let go is not the placeholder');
@@ -1675,7 +1702,7 @@ export default {
         }, 5_000);
         const gone = kept[1] === 1 ? 2 : 1;
         // Back down: the one let go is asked for again and loads; now the small one, out of view, is the one let go.
-        await (await page(ctx)).evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+        await scrollPage(ctx, 'end');
         await waitFor(`large image ${gone} to load again`, async () => JSON.stringify(await loadedThumbs(ctx)) === JSON.stringify([1, 2]), 60_000);
         assert((await count(ctx, '.prompt-image-missing')) === 0, 'an image let go is not the placeholder');
         assert((await scrolledWebviews(ctx.page)).length === 0, `a box around a webview was left scrolled: ${JSON.stringify(await scrolledWebviews(ctx.page))}`);
@@ -1830,6 +1857,204 @@ export default {
         // and before the page kept the click to itself, VS Code's own handling of it scrolled the box by 4 px.
         const boxes = await scrolledWebviews(ctx.page);
         assert(!boxes.length, `the jump left the workbench's box around a webview scrolled: ${JSON.stringify(boxes)}`);
+      },
+    },
+    {
+      // The conversation scrolls in <body>, which stops at a docked Session details panel, so its scrollbar runs down
+      // the panel's left edge and the panel's own stays at the window's right: never the two side by side (SA-291).
+      // The keys, a jump to a prompt and the jump button work as they did when the window scrolled.
+      name: 'transcript-details-scrollbars',
+      prompt: SCROLLBARS_PROMPT,
+      log: (info) => logOf(info, scrollbarsLog),
+      async run(ctx) {
+        /** Where the scrollbars and their content are, in the window's pixels. */
+        const bars = async () =>
+          (await page(ctx)).evaluate(() => {
+            const b = document.body;
+            const z = Number(b.style.zoom) || 1;
+            const side = document.getElementById('side');
+            const br = b.getBoundingClientRect();
+            const sr = side.getBoundingClientRect();
+            const sideBar = (side.offsetWidth - side.clientWidth - side.clientLeft) * z;
+            // What is drawn just inside the window's right edge, halfway down: the panel, or the conversation's bar.
+            const atEdge = document.elementFromPoint(window.innerWidth - 3, window.innerHeight / 2);
+            return {
+              width: window.innerWidth,
+              docked: b.classList.contains('side-docked'),
+              open: b.classList.contains('side-open'),
+              rootBar: window.innerWidth - document.documentElement.clientWidth,
+              bodyRight: br.right,
+              pageBar: (b.offsetWidth - b.clientWidth) * z,
+              pageScrolls: b.scrollHeight > b.clientHeight,
+              conversationRight: document.querySelector('.conversation').getBoundingClientRect().right,
+              fabRight: document.getElementById('jump').getBoundingClientRect().right,
+              sideLeft: sr.left,
+              sideRight: sr.right,
+              sideBar,
+              sideScrolls: side.scrollHeight > side.clientHeight,
+              edgeInSide: !!atEdge?.closest('#side'),
+            };
+          });
+        let b;
+        const near = (a, c) => Math.abs(a - c) <= 1;
+        try {
+          await openTranscript(ctx);
+          await waitFor('the page to open at its bottom', async () => (await fromBottom(ctx)) <= 80);
+          // Docked needs 900 of the page's zoomed pixels: zoom out as far as that takes in a narrower tab.
+          const width = await (await page(ctx)).evaluate(() => window.innerWidth);
+          const dockZoom = Math.min(100, Math.floor((width / 900) * 100));
+          assert(dockZoom >= 70, `the transcript tab is ${width}px wide, too narrow to dock Session details even at 70%`);
+          if (dockZoom < 100) {
+            editZoomSetting(ctx, dockZoom);
+            await waitZoom(ctx, dockZoom / 100);
+          }
+          if (!(await (await page(ctx)).$eval('body', (b) => b.classList.contains('side-open')))) await (await page(ctx)).click('#side-toggle');
+          await waitFor('the details panel to open', async () => (await page(ctx)).isVisible('#side-body'));
+          // Every section open and every list in full, so the panel is long enough to scroll as well.
+          await (await page(ctx)).evaluate(() => {
+            document.querySelectorAll('#side details').forEach((d) => (d.open = true));
+            document.querySelectorAll('#side [data-more]').forEach((m) => m.click());
+          });
+          await waitFor('the panel to scroll', async () => (b = await bars()).sideScrolls);
+
+          // Docked and open: the conversation's bar between the conversation and the panel, the panel's at the right.
+          assert(b.docked && b.open && b.pageScrolls, `docked and open, with a conversation that scrolls: ${JSON.stringify(b)}`);
+          assert(b.rootBar === 0, `the window itself shows no scrollbar: ${JSON.stringify(b)}`);
+          assert(b.pageBar > 0 && near(b.bodyRight, b.sideLeft), `the conversation's scrollbar ends at the panel's left edge: ${JSON.stringify(b)}`);
+          assert(b.conversationRight <= b.bodyRight - b.pageBar + 1, `the conversation stays left of its scrollbar: ${JSON.stringify(b)}`);
+          assert(b.sideBar > 0 && near(b.sideRight, b.width), `the panel's own scrollbar is at the window's right edge: ${JSON.stringify(b)}`);
+          assert(b.sideRight - b.sideLeft - b.sideBar > 100, `the panel's content stands between the two scrollbars: ${JSON.stringify(b)}`);
+
+          // The jump button floats clear of the conversation's scrollbar, and takes the reader back to the bottom.
+          await scrollPage(ctx, 0);
+          await waitFor('the jump button to show once scrolled up', async () => (await page(ctx)).$eval('#jump', (j) => j.classList.contains('visible')));
+          b = await bars();
+          assert(b.fabRight <= b.bodyRight - b.pageBar, `the jump button sits left of the conversation's scrollbar: ${JSON.stringify(b)}`);
+          await (await page(ctx)).click('#jump');
+          await waitFor('the jump button to reach the bottom', async () => (await fromBottom(ctx)) <= 80);
+
+          // The keys scroll the conversation from a click into it, with nothing focused. The title is clicked while in
+          // view, so the click scrolls nothing.
+          await scrollPage(ctx, 0);
+          const clicked = Date.now();
+          await (await page(ctx)).click('.hero h1');
+          await waitForKeyboard(ctx, () => page(ctx), 'the transcript to have the keyboard', clicked);
+          const press = (key) => ctx.page.keyboard.press(key);
+          await press('PageDown');
+          await waitFor('Page Down to scroll the conversation down', async () => (await scrolledBy(ctx)) > 100, 5_000);
+          await press('End');
+          await waitFor('End to reach the bottom', async () => (await fromBottom(ctx)) <= 80, 5_000);
+          const end = await scrolledBy(ctx);
+          await press('PageUp');
+          await waitFor('Page Up to scroll the conversation up', async () => (await scrolledBy(ctx)) < end - 100, 5_000);
+          await press('Home');
+          await waitFor('Home to reach the top', async () => (await scrolledBy(ctx)) < 5, 5_000);
+          await press('End');
+          await waitFor('End to reach the bottom again', async () => (await fromBottom(ctx)) <= 80, 5_000);
+          // From a click into the panel, the keys scroll the panel, as before.
+          const sideTop = () => page(ctx).then((f) => f.evaluate(() => document.getElementById('side').scrollTop));
+          await (await page(ctx)).evaluate(() => (document.getElementById('side').scrollTop = 0));
+          await (await page(ctx)).click('#side .side-head');
+          const pageAt = await scrolledBy(ctx);
+          await press('PageDown');
+          await waitFor('Page Down to scroll the panel', async () => (await sideTop()) > 50, 5_000);
+          assert(Math.abs((await scrolledBy(ctx)) - pageAt) < 2, 'Page Down in the panel left the conversation where it was');
+          // With the message box focused, the keys leave the keyboard there.
+          await (await page(ctx)).focus('#composer-input');
+          await press('PageUp');
+          await press('Home');
+          await new Promise((r) => setTimeout(r, 300));
+          assert(await (await page(ctx)).evaluate(() => document.activeElement?.id === 'composer-input'), 'Page Up and Home kept the keyboard in the message box');
+
+          // VS Code's own find (Ctrl+F) is not checked here: in the test window it takes the words but does not move the
+          // page, whether the window scrolls (as before SA-291) or <body> does. It is checked by hand.
+          await scrollPage(ctx, 'end');
+
+          // A prompt in the panel scrolls the conversation to it, and the panel stays docked and open.
+          assert(!(await inView(ctx, '#msg-0')), 'the first prompt is out of view while the page sits at its end');
+          await (await page(ctx)).click('#side details[data-section="prompts"] .side-row.prompt >> nth=0');
+          await waitFor('the conversation to scroll to the first prompt', async () => inView(ctx, '#msg-0'));
+          b = await bars();
+          assert(b.docked && b.open, `the jump left the docked panel open: ${JSON.stringify(b)}`);
+          const boxes = await scrolledWebviews(ctx.page);
+          assert(!boxes.length, `the jump left the workbench's box around a webview scrolled: ${JSON.stringify(boxes)}`);
+
+          // The mouse wheel. Over Session details it scrolls the panel alone: at the panel's end it goes no further, and
+          // the conversation stays put, like VS Code's own side panels. Over the small boxes floating on the
+          // conversation (the jump button, the find bar) it scrolls the conversation, as it did when the window
+          // scrolled (user, SA-291).
+          const wheelOver = async (selector) => {
+            const box = await (await page(ctx)).locator(selector).boundingBox();
+            await ctx.page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+            await ctx.page.mouse.wheel(0, 400);
+          };
+          const movesFrom = (from, what) =>
+            waitFor(what, async () => (await scrolledBy(ctx)) > from + 100, 5_000).then(
+              () => true,
+              () => false,
+            );
+          await scrollPage(ctx, 300);
+          await (await page(ctx)).evaluate(() => {
+            const s = document.getElementById('side');
+            s.scrollTop = s.scrollHeight;
+          });
+          const sideEnd = await sideTop();
+          let from = await scrolledBy(ctx);
+          await wheelOver('#side');
+          await new Promise((r) => setTimeout(r, 600));
+          assert(Math.abs((await scrolledBy(ctx)) - from) < 2, 'a wheel over the panel at its end left the conversation where it was');
+          assert(Math.abs((await sideTop()) - sideEnd) < 2, 'the panel stayed at its end');
+
+          await scrollPage(ctx, 0);
+          await waitFor('the jump button to show again', async () => (await page(ctx)).$eval('#jump', (j) => j.classList.contains('visible')));
+          from = await scrolledBy(ctx);
+          await wheelOver('#jump');
+          const jumpWheel = await movesFrom(from, 'a wheel over the jump button to scroll the conversation');
+
+          // A search for a word in the session opens it again with the find bar.
+          try {
+            await (await sidebar(ctx)).fill('#q', SCROLLBARS_NEEDLE);
+            await waitFor('the search to narrow the sessions to this one', async () => {
+              const ids = await (await sidebar(ctx)).$$eval('.card', (cs) => cs.map((c) => c.dataset.id));
+              return ids.length === 1 && ids[0].endsWith(`:${ctx.id}`);
+            });
+            await (await sidebar(ctx)).click(`.card[data-id$=":${ctx.id}"]`);
+            await frameWith(ctx.page, `body[data-session*="${ctx.id}"][data-highlight]`, 'the transcript opened from the search');
+            await waitFor('the find bar to show', async () => (await page(ctx)).isVisible('.findbar'));
+          } finally {
+            await (await sidebar(ctx)).fill('#q', '').catch(() => undefined);
+          }
+          await scrollPage(ctx, 0);
+          from = await scrolledBy(ctx);
+          await wheelOver('.findbar');
+          const findWheel = await movesFrom(from, 'a wheel over the find bar to scroll the conversation');
+          assert(jumpWheel && findWheel, `a wheel scrolls the conversation over the jump button: ${jumpWheel}, over the find bar: ${findWheel}`);
+
+          // Closed, the conversation's scrollbar is back at the window's right edge.
+          if (!(await (await page(ctx)).$eval('body', (b) => b.classList.contains('side-open')))) {
+            await (await page(ctx)).click('#side-toggle');
+            await waitFor('the details panel to open again', async () => (await page(ctx)).isVisible('#side-body'));
+          }
+          await (await page(ctx)).click('#side-close');
+          await waitFor('the panel to close', async () => !(b = await bars()).open);
+          assert(near(b.bodyRight, b.width) && b.pageBar > 0 && b.rootBar === 0, `closed, the conversation's scrollbar is at the window's edge: ${JSON.stringify(b)}`);
+
+          // Undocked (zoomed so the tab is under 900 of the page's pixels), the open panel covers the conversation and
+          // its scrollbar: only the panel's own shows at the right.
+          const undockZoom = Math.min(200, Math.ceil((width / 900) * 100) + 10);
+          assert(width / (undockZoom / 100) < 900, `the transcript tab is ${width}px wide, too wide to undock Session details even at 200%`);
+          editZoomSetting(ctx, undockZoom);
+          await waitZoom(ctx, undockZoom / 100);
+          await (await page(ctx)).click('#side-toggle');
+          await waitFor('the panel to open over the conversation', async () => {
+            b = await bars();
+            return b.open && !b.docked;
+          });
+          await waitFor('the panel to finish sliding in', async () => near((b = await bars()).sideRight, b.width));
+          assert(near(b.bodyRight, b.width) && b.edgeInSide, `undocked, the panel covers the conversation's scrollbar: ${JSON.stringify(b)}`);
+        } finally {
+          await putZoomBack(ctx);
+        }
       },
     },
     {
@@ -2168,10 +2393,10 @@ export default {
         await waitFor('the page to open at its bottom', async () => (await fromBottom(ctx)) <= 80);
         // Read from the top, with something on the page that a rebuild would lose.
         await (await page(ctx)).evaluate(() => {
-          window.scrollTo(0, 0);
+          document.body.scrollTop = 0;
           window.__e2eKept = true;
         });
-        await waitFor('the page to scroll to its top', async () => (await (await page(ctx)).evaluate(() => window.scrollY)) < 5);
+        await waitFor('the page to scroll to its top', async () => (await scrolledBy(ctx)) < 5);
         // The log grows while the reader is up there.
         const from = log.lines.length;
         log.user(100, 'A follow-up question.');
@@ -2180,7 +2405,7 @@ export default {
         await waitFor('the new messages to appear in the open tab', async () => (await text(ctx, '.conversation')).join(' ').includes('The follow-up answer arrives.'), 20_000);
         const frame = await page(ctx);
         assert(await frame.evaluate(() => window.__e2eKept === true), 'the tab was updated in place, not rebuilt');
-        assert((await frame.evaluate(() => window.scrollY)) < 5, 'the reader stays where they were');
+        assert((await frame.evaluate(() => document.body.scrollTop)) < 5, 'the reader stays where they were');
         await waitFor('the new-messages dot', async () => (await page(ctx)).$eval('#jump', (b) => b.classList.contains('has-new') && b.classList.contains('visible')));
         assert((await (await page(ctx)).$eval('#jump', (b) => b.dataset.tip)) === 'New messages below', 'the jump button says there are new messages');
         // Going to the latest message clears it.
@@ -2260,7 +2485,7 @@ export default {
           await (await page(ctx)).evaluate(() => {
             const m = document.querySelectorAll('.conversation .msg')[8];
             const top = document.querySelector('.topbar').getBoundingClientRect().bottom;
-            window.scrollTo(0, window.scrollY + m.getBoundingClientRect().top - top - 30);
+            document.body.scrollTop += (m.getBoundingClientRect().top - top - 30) / (Number(document.body.style.zoom) || 1);
           });
           const before = await anchor();
           await ctrlWheel(ctx, 100);
@@ -2354,7 +2579,7 @@ export default {
           (await page(ctx)).evaluate((gap) => {
             const bar = document.querySelector('.topbar').getBoundingClientRect().bottom;
             const hero = document.querySelector('.hero').getBoundingClientRect().bottom;
-            window.scrollBy(0, hero - (bar + gap));
+            document.body.scrollTop += (hero - (bar + gap)) / (Number(document.body.style.zoom) || 1);
           }, gap);
         const statsInBar = async () => (await page(ctx)).evaluate(() => document.body.classList.contains('hero-hidden'));
         /** The stats move into the top bar just as the hero goes under it, not sooner or later. */
@@ -2471,7 +2696,7 @@ export default {
             statsInBar: document.body.classList.contains('hero-hidden'),
             pressed: document.getElementById('pin-header').getAttribute('aria-pressed'),
           }));
-        const toEnd = async () => (await page(ctx)).evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+        const toEnd = async () => scrollPage(ctx, 'end');
         try {
           await openTranscript(ctx);
           let l = await layout();
@@ -2551,7 +2776,7 @@ export default {
       async run(ctx) {
         await openTranscript(ctx);
         // Scrolled down, the top bar has the compact stats; its cache timer opens the menu, and does not scroll to the top.
-        await (await page(ctx)).evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+        await scrollPage(ctx, 'end');
         await waitFor('the stats to move into the top bar', async () => (await page(ctx)).evaluate(() => document.body.classList.contains('hero-hidden')));
         await waitFor('the timer to offer keep-warm', async () => (await cacheView(ctx)).timerOffer);
         await (await page(ctx)).click('.topbar-stats .cache');
@@ -2559,7 +2784,7 @@ export default {
         assert(JSON.stringify((await pickerRows(ctx)).map((r) => r.label)) === JSON.stringify(KEEP_WARM_DURATIONS), 'the timer opens the same menu');
         await ctx.page.keyboard.press('Escape');
         await waitFor('the picker to close', async () => !(await quickInput(ctx).isVisible()), 10_000);
-        assert((await (await page(ctx)).evaluate(() => window.scrollY)) > 100, 'the timer did not scroll the page to the top');
+        assert((await scrolledBy(ctx)) > 100, 'the timer did not scroll the page to the top');
         assert(!(await cacheView(ctx)).stop, 'Escape started nothing');
         // The top bar's ⌄ ends with a keep-warm entry, which opens the same menu.
         await (await page(ctx)).click('.topbar [data-cmd="continueInNewSessionWithModel"]');

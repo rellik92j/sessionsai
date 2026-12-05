@@ -15,6 +15,24 @@
     return Number(document.body.style.zoom) || 1;
   }
 
+  // The conversation scrolls in <body>, not the window (transcript.css). <body> stops at the docked Session details
+  // panel, so its scrollbar stands between the conversation and the panel rather than beyond the panel, beside the
+  // panel's own (SA-291). These read and move that scroll in the window's pixels, as the window's own scroll was read:
+  // <body> carries the zoom, so its scrollTop and scrollHeight are in its unzoomed pixels.
+  const scroller = document.body;
+  /** How far the conversation is scrolled. */
+  const pageTop = () => scroller.scrollTop * zoomFactor();
+  /** How tall the scrolled content is. */
+  const pageHeight = () => scroller.scrollHeight * zoomFactor();
+  /** How much of it shows at once. */
+  const pageView = () => scroller.clientHeight * zoomFactor();
+  function scrollPageTo(top, behavior = 'auto') {
+    scroller.scrollTo({ top: top / zoomFactor(), behavior });
+  }
+  function scrollPageBy(dy, behavior = 'auto') {
+    scroller.scrollBy({ top: dy / zoomFactor(), behavior });
+  }
+
   /** Where the header ends when the pin button has pinned it, in the window's pixels; 0 when it isn't pinned. */
   function pinnedBottom() {
     if (!document.body.classList.contains('header-pinned')) return 0;
@@ -31,7 +49,7 @@
 
   /**
    * Brings `el` into view the way `el.scrollIntoView({ block, behavior })` would, but scrolls only this page's own
-   * scrollers: the scrolling boxes around it (a tool's output, a wide code block), then the page. `scrollIntoView`
+   * scrollers: the scrolling boxes around it (a tool's output, a wide code block), then <body>. `scrollIntoView`
    * scrolls every scrollable box up through the frames as well, VS Code's own box around this webview among them, and
    * that box left scrolled by a pixel makes clicks into the tab now and then miss the page (SA-69).
    */
@@ -55,8 +73,8 @@
     // that clears the top bar alone.
     const top = pinnedBottom();
     const margin = block !== 'start' ? 0 : top ? 12 : (parseFloat(getComputedStyle(el).scrollMarginTop) || 0) * zoomFactor();
-    const dy = alignBy(r.top - margin, r.bottom, top, window.innerHeight, block);
-    if (Math.abs(dy) >= 1) window.scrollBy({ top: dy, behavior });
+    const dy = alignBy(r.top - margin, r.bottom, top, pageView(), block);
+    if (Math.abs(dy) >= 1) scrollPageBy(dy, behavior);
   }
 
   document.addEventListener('click', (e) => {
@@ -724,7 +742,7 @@
     /** The chat's pending messages, below the logged conversation; following along keeps the newest in view. */
     function renderLive(html) {
       if (!chatLive) return;
-      const following = document.documentElement.scrollHeight - (window.scrollY + window.innerHeight) <= 80;
+      const following = pageHeight() - (pageTop() + pageView()) <= 80;
       // A question card being answered is drawn again whenever the chat changes: what was picked and typed stays.
       const kept = askKeep();
       const noted = noteKeep();
@@ -732,7 +750,7 @@
       askRestore(kept);
       noteRestore(noted);
       syncAskCards();
-      if (following) window.scrollTo(0, document.documentElement.scrollHeight);
+      if (following) scrollPageTo(pageHeight());
     }
 
     /** The to-do panel: hidden when the extension sends no list, folded to its head line when the user folded it. */
@@ -1976,7 +1994,7 @@
       });
     };
     document.addEventListener('selectionchange', later);
-    window.addEventListener('scroll', later, { passive: true });
+    scroller.addEventListener('scroll', later, { passive: true });
     window.addEventListener('resize', later);
     // Pressed without taking the selection away; the click then quotes what is still selected.
     quoteBtn.addEventListener('mousedown', (e) => e.preventDefault());
@@ -2065,27 +2083,88 @@
   const jump = document.getElementById('jump');
   /** Within this many pixels of the bottom, the reader is following along and new messages scroll into view. */
   const AT_BOTTOM = 80;
-  const fromBottom = () => document.documentElement.scrollHeight - (window.scrollY + window.innerHeight);
+  const fromBottom = () => pageHeight() - (pageTop() + pageView());
+  let barWidth = -1;
   const onScroll = () => {
-    document.body.classList.toggle('scrolled', window.scrollY > 8);
+    document.body.classList.toggle('scrolled', pageTop() > 8);
     const gap = fromBottom();
     if (gap <= AT_BOTTOM) setNewBelow(false);
     jump.classList.toggle('visible', gap > 600 || jump.classList.contains('has-new'));
+    // The buttons and the find bar float clear of <body>'s scrollbar, which shows only while the conversation is
+    // longer than the tab (transcript.css, --page-bar).
+    const w = scroller.offsetWidth - scroller.clientWidth;
+    if (w !== barWidth) {
+      barWidth = w;
+      scroller.style.setProperty('--page-bar', `${w}px`);
+    }
   };
   function setNewBelow(on) {
     jump.classList.toggle('has-new', on);
     jump.title = on ? 'New messages below' : 'Jump to latest';
   }
-  window.addEventListener('scroll', onScroll, { passive: true });
-  jump.addEventListener('click', () => window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'smooth' }));
+  scroller.addEventListener('scroll', onScroll, { passive: true });
+  window.addEventListener('resize', onScroll);
+  jump.addEventListener('click', () => scrollPageTo(pageHeight(), 'smooth'));
+
+  // A small box that floats over the conversation (the jump button, the find bar) passes the mouse wheel on to it, as
+  // it did when the window scrolled. A fixed element's wheel goes to the window, not to <body>, and the window no
+  // longer scrolls. Session details keeps its wheel to itself, like VS Code's own side panels (user, SA-291).
+  function passWheelOn(el) {
+    el.addEventListener(
+      'wheel',
+      (e) => {
+        // Ctrl+wheel zooms (below); a sideways wheel has nothing to scroll here.
+        if (e.ctrlKey || e.metaKey || !e.deltaY) return;
+        e.preventDefault();
+        scrollPageBy(e.deltaMode === 1 ? e.deltaY * 33 : e.deltaMode === 2 ? e.deltaY * pageView() : e.deltaY);
+      },
+      { passive: false },
+    );
+  }
+  passWheelOn(jump);
+
+  // Page Up and Down, Home and End, Space and the arrow keys scroll the conversation with nothing focused, as they did
+  // when the window scrolled. The browser starts a key's scroll from the focused element, or from where the reader last
+  // clicked; on a page nobody has clicked yet it would scroll the window, which no longer moves. A focused button or
+  // link, the message box, and a click into a box that scrolls itself (Session details, a tool's output) keep the
+  // browser's own handling, so the keyboard stays where it is.
+  let pressedIn = null;
+  document.addEventListener('pointerdown', (e) => (pressedIn = e.target instanceof Element ? e.target : null), true);
+  const scrollsItself = (el) => {
+    for (let box = el; box && box !== scroller; box = box.parentElement) {
+      if (/auto|scroll/.test(getComputedStyle(box).overflowY) && box.scrollHeight > box.clientHeight) return true;
+    }
+    return false;
+  };
+  document.addEventListener('keydown', (e) => {
+    if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey) return;
+    if (e.target !== document.body && e.target !== document.documentElement) return;
+    if (pressedIn?.isConnected && scrollsItself(pressedIn)) return;
+    // With Shift, the keys scroll as they do without it, unless there is a selection for them to extend.
+    if (e.shiftKey && e.key !== ' ' && document.getSelection()?.isCollapsed === false) return;
+    const view = pageView();
+    const page = Math.max(view * 0.875, view - 40);
+    const by = {
+      PageDown: page,
+      PageUp: -page,
+      ' ': e.shiftKey ? -page : page,
+      ArrowDown: 40,
+      ArrowUp: -40,
+    }[e.key];
+    if (by !== undefined) scrollPageBy(by, 'smooth');
+    else if (e.key === 'Home') scrollPageTo(0, 'smooth');
+    else if (e.key === 'End') scrollPageTo(pageHeight(), 'smooth');
+    else return;
+    e.preventDefault();
+  });
 
   // ---------- zoom ----------
 
   // Ctrl+wheel (Cmd+wheel on macOS; a trackpad pinch arrives as a ctrl+wheel too) zooms this tab's content, not VS
   // Code's. The extension owns the level: it sends it to every transcript tab and keeps it in the transcriptZoom
   // setting. The level is CSS zoom on <body>, set first thing by a script in the page, so the parts drawn at fixed
-  // pixel sizes (code, cards, pills, the message box) grow with the text. On <body> rather than <html>, the page's own
-  // scrolling (scrollY, scrollHeight, the viewport) stays in plain pixels.
+  // pixel sizes (code, cards, pills, the message box) grow with the text. <body> is also what scrolls, so its scrollTop
+  // is in the zoomed page's pixels; pageTop and the rest above turn it into the window's.
 
   /** How far the wheel has to turn for one step: a mouse notch is about 100, a pinch sends many small deltas. */
   const WHEEL_STEP = 40;
@@ -2158,20 +2237,20 @@
       const r = anchor?.getBoundingClientRect();
       const through = r && r.height ? (readingTop() - r.top) / r.height : 0;
       // The browser's own scroll anchoring would move the page as well, on top of the move made here.
-      document.documentElement.style.overflowAnchor = 'none';
+      scroller.style.overflowAnchor = 'none';
       document.body.style.zoom = String(z);
       document.body.style.setProperty('--zoom', String(z));
       if (following) {
-        window.scrollTo(0, document.documentElement.scrollHeight);
+        scrollPageTo(pageHeight());
       } else if (anchor) {
         for (let i = 0; i < 3; i++) {
           const now = anchor.getBoundingClientRect();
           const off = now.top + through * now.height - readingTop();
           if (Math.abs(off) < 1) break;
-          window.scrollBy(0, off);
+          scrollPageBy(off);
         }
       }
-      requestAnimationFrame(() => (document.documentElement.style.overflowAnchor = ''));
+      requestAnimationFrame(() => (scroller.style.overflowAnchor = ''));
       relayoutSide();
       afterZoom.forEach((f) => f());
       onScroll();
@@ -2615,7 +2694,7 @@
     const bar = document.querySelector('.topbar');
     const placeStats = () =>
       document.body.classList.toggle('hero-hidden', hero.getBoundingClientRect().bottom <= bar.getBoundingClientRect().bottom);
-    window.addEventListener('scroll', placeStats, { passive: true });
+    scroller.addEventListener('scroll', placeStats, { passive: true });
     window.addEventListener('resize', placeStats);
     // A live update can change the hero's height (new chips, a wrapped title), or the bar's, without a scroll. Showing
     // the bar's stats doesn't change its height (.topbar-stats is placed absolutely), so this can't feed back on itself.
@@ -2627,7 +2706,7 @@
     document.getElementById('to-top').addEventListener('click', (e) => {
       // The cache timer in it opens the keep-warm menu instead (the page's click listener sends that).
       if (e.target instanceof Element && e.target.closest('[data-cmd]')) return;
-      window.scrollTo({ top: 0, behavior: 'smooth' });
+      scrollPageTo(0, 'smooth');
     });
   }
 
@@ -2743,6 +2822,7 @@
       if (b.dataset.find === 'close') clearHits();
       else go(b.dataset.find === 'next' ? 1 : -1);
     });
+    passWheelOn(bar);
     document.body.append(bar);
     return bar;
   }
@@ -2788,7 +2868,7 @@
     go(1);
   } else {
     // Open at the latest message, like a chat.
-    window.scrollTo(0, document.documentElement.scrollHeight);
+    scrollPageTo(pageHeight());
   }
   onScroll();
 
@@ -2809,7 +2889,8 @@
   let imageRequestTimer = 0;
   /** Thumbnails near the view now. */
   const imagesInView = new Set();
-  // The page's own document as the root: in a webview (a frame from another origin) the margin is ignored otherwise.
+  // <body>, what scrolls, as the root: in a webview (a frame from another origin) the margin is ignored without one,
+  // and with the document as the root, <body>'s edge would cut it off.
   const imageObserver =
     typeof IntersectionObserver === 'function'
       ? new IntersectionObserver(
@@ -2823,7 +2904,7 @@
               }
             }
           },
-          { root: document, rootMargin: '300px 0px' },
+          { root: scroller, rootMargin: '300px 0px' },
         )
       : null;
 
@@ -3018,7 +3099,7 @@
 
     if (added) {
       if (following) {
-        window.scrollTo(0, document.documentElement.scrollHeight);
+        scrollPageTo(pageHeight());
       } else {
         setNewBelow(true);
       }
