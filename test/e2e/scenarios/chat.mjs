@@ -2498,7 +2498,7 @@ const SCENARIOS = [
       await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 20_000);
       await openRun(ctx, agentId);
       const stopState = async () =>
-        (await runFrame(ctx, agentId)).$eval('#run-stop', (b) => ({ off: b.getAttribute('aria-disabled') === 'true', title: b.title, text: b.textContent || '' }));
+        (await runFrame(ctx, agentId)).$eval('#run-stop', (b) => ({ off: b.getAttribute('aria-disabled') === 'true', title: b.dataset.tip || '', text: b.textContent || '' }));
       await waitFor("the run's Stop to be on", async () => !(await stopState()).off, 15_000);
       await confirmStop(ctx, async () => (await runFrame(ctx, agentId)).click('#run-stop'), 'subagent "Watch the stand-in notes"', 'Stop Subagent');
       const stop = await waitEvent(ctx.s, ctx.id, 'stop-task', undefined, 5_000);
@@ -2531,7 +2531,7 @@ const SCENARIOS = [
         await closeSide(ctx);
         await openRun(ctx, LIVE_AGENT);
         await waitFor("its view's Stop to say why it is off", async () =>
-          (await runFrame(ctx, LIVE_AGENT)).$eval('#run-stop', (b) => b.getAttribute('aria-disabled') === 'true' && /not running in Chat here/.test(b.title)),
+          (await runFrame(ctx, LIVE_AGENT)).$eval('#run-stop', (b) => b.getAttribute('aria-disabled') === 'true' && /not running in Chat here/.test(b.dataset.tip || '')),
         10_000);
         // Pressed anyway, it asks nothing and stops nothing. (Playwright will not click an aria-disabled button.)
         await (await runFrame(ctx, LIVE_AGENT)).$eval('#run-stop', (b) => b.click());
