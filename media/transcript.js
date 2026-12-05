@@ -1759,6 +1759,8 @@
     let blocked = runBox.dataset.blocked || '';
     /** A message is on its way to the extension; the box keeps it until the extension says it went. */
     let sending = false;
+    /** The status says a message was given back unsent; a change of state leaves that note alone. */
+    let unsent = false;
     const grow = () => {
       input.style.height = 'auto';
       input.style.height = `${input.scrollHeight}px`;
@@ -1775,9 +1777,36 @@
       const text = input.value;
       if (blocked || sending || !text.trim()) return;
       sending = true;
+      unsent = false;
       status.textContent = '';
       show();
       vscode.postMessage({ command: 'runMessage', text });
+    };
+    // What is typed in the box, and a "Not sent" note, outlive the page, which is rebuilt as the run's log grows. `seen`:
+    // the messages given back that the page has taken, by number, so one drawn into the page again is not taken twice.
+    const kept = saved.runBox || { draft: '', note: '', seen: [] };
+    const keep = () => {
+      kept.draft = input.value;
+      kept.note = unsent ? status.textContent : '';
+      saved.runBox = kept;
+      vscode.setState({ ...saved });
+    };
+    /** A message the main session took back before passing it on (its Stop, say). */
+    const takeBack = (u) => {
+      if (typeof u?.seq !== 'number') return;
+      if (!kept.seen.includes(u.seq)) {
+        // The text comes back after anything typed since, and the note says why. It stays until the next send,
+        // whatever the box's state does.
+        const text = typeof u.text === 'string' ? u.text : '';
+        if (text.trim()) input.value = input.value.trim() ? `${input.value}\n\n${text}` : text;
+        status.textContent = typeof u.note === 'string' ? u.note : 'Not sent.';
+        unsent = true;
+        kept.seen = [...kept.seen, u.seq].slice(-20);
+        keep();
+        grow();
+        show();
+      }
+      vscode.postMessage({ command: 'runUnsentTaken', seq: u.seq });
     };
     sendBtn.addEventListener('click', send);
     input.addEventListener('keydown', (e) => {
@@ -1789,6 +1818,7 @@
     input.addEventListener('input', () => {
       grow();
       show();
+      keep();
     });
     window.addEventListener('message', (e) => {
       const msg = e.data;
@@ -1797,17 +1827,34 @@
         input.value = '';
         grow();
         status.textContent = 'Sent to the main session, which passes it on. The reply shows here once the subagent has read it.';
+        unsent = false;
+        keep();
         show();
+      } else if (msg?.type === 'runMessageUnsent') {
+        takeBack(msg);
       } else if (msg?.type === 'runMessageState') {
         // A refused send keeps its text in the box, with the reason why it did not go.
         sending = false;
         blocked = typeof msg.blocked === 'string' ? msg.blocked : '';
         if (msg.refused) status.textContent = 'Not sent.';
-        else if (blocked) status.textContent = '';
+        else if (blocked && !unsent) status.textContent = '';
         show();
       }
     });
     document.body.classList.add('has-composer');
+    input.value = kept.draft || '';
+    if (kept.note) {
+      status.textContent = kept.note;
+      unsent = true;
+    }
+    // Given back while the page was being rebuilt: the extension drew them in, and keeps them until the page has them.
+    let pending = [];
+    try {
+      pending = JSON.parse(runBox.dataset.unsent || '[]');
+    } catch {
+      pending = [];
+    }
+    if (Array.isArray(pending)) pending.forEach(takeBack);
     show();
     grow();
     new ResizeObserver(() => document.body.style.setProperty('--composer-h', `${runBox.offsetHeight}px`)).observe(runBox);

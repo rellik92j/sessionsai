@@ -2,6 +2,7 @@
 // to a subagent, so the main session's chat passes one on with SendMessage (docs/dev/claude-stream-json.md section 1b).
 // No VS Code imports here so it can be unit-tested with plain Node.
 
+import type { RelayUnsentWhy } from './claudeChat';
 import { escapeHtml } from './format';
 
 /** The help under the box: how a message goes, and what it costs the main session. */
@@ -15,6 +16,22 @@ export const RUN_NO_CHAT_REASON =
 /** Why the box cannot send: its main session is waiting on it, and takes no turn until it ends. */
 export const RUN_FOREGROUND_REASON =
   "A foreground subagent can't take messages: the main session is waiting on it and cannot pass one on until it ends. Only subagents started in the background can.";
+
+/**
+ * What the run's view says when the main session took its message back unsent (onRelayUnsent): why, and that the text
+ * is back in the box to send again.
+ */
+export function relayUnsentNote(why: RelayUnsentWhy): string {
+  const cause: Record<RelayUnsentWhy, string> = {
+    stop: 'the main session was stopped before it passed your message on',
+    edit: "it was taken out of the main session's queue to edit",
+    remove: "it was removed from the main session's queue",
+    end: 'the chat with the main session was ended before it passed your message on',
+    exit: 'Claude Code exited in the main session before it passed your message on',
+    start: 'Claude Code could not start in the main session',
+  };
+  return `Not sent: ${cause[why] ?? 'the main session did not pass it on'}. Your message is back in the box.`;
+}
 
 /**
  * Why a subagent run's message box cannot send now, or undefined when it can. `finished`: the run's own log has ended,
@@ -36,14 +53,27 @@ export function runMessageBlock(s: { finished: boolean; chat: boolean; backgroun
 }
 
 /**
+ * A message the main session took back unsent, on its way back to the run's box. `seq` tells the page one it has
+ * already taken from one it has not: the extension keeps it, and draws it into the page again, until the page says it
+ * has it (its page can be rebuilt while the message is on its way).
+ */
+export interface RunUnsent {
+  seq: number;
+  text: string;
+  note: string;
+}
+
+/**
  * The box, under a run's transcript. Text goes to the extension (`runMessage`), which has the session's chat pass it
  * on. The help says how it goes and what it costs; when it cannot send (`blocked`, the reason), the box is disabled and
  * the reason takes the help's place. transcript.js keeps both up to date. `name`: the subagent as the page names it.
+ * `unsent`: messages given back that the page has not yet said it has (data-unsent).
  */
-export function renderRunMessage(name: string, blocked = ''): string {
+export function renderRunMessage(name: string, blocked = '', unsent: readonly RunUnsent[] = []): string {
   const off = blocked ? ' disabled' : '';
   const label = `Message to ${name}, passed on by the main session`;
-  return `<footer class="composer run-message" id="run-message" data-blocked="${escapeHtml(blocked)}">
+  const back = unsent.length ? ` data-unsent="${escapeHtml(JSON.stringify(unsent))}"` : '';
+  return `<footer class="composer run-message" id="run-message" data-blocked="${escapeHtml(blocked)}"${back}>
   <div class="composer-box">
     <textarea id="run-message-input" rows="1" placeholder="Message this subagent" aria-label="${escapeHtml(label)}" aria-describedby="run-message-help run-message-reason run-message-status"${off}></textarea>
     <div class="composer-actions">

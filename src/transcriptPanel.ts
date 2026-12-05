@@ -28,6 +28,7 @@ import {
   PermissionPiece,
   pickerMode,
   RECENT_WRITE_MS,
+  RelayUnsent,
   remoteCommand,
   resolveClaudeExecutable,
   resolveExecutable,
@@ -45,7 +46,7 @@ import { AppliedDefaults, DefaultsProber } from './defaultsProbe';
 import { e2eEnv, e2eRecord } from './e2eEnv';
 import { listMentionFiles } from './fileMentions';
 import { escapeHtml, formatDateTime, formatTokens, formatUsd } from './format';
-import { renderRunMessage, RUN_FINISHED_REASON, RUN_NO_CHAT_REASON, runMessageBlock } from './runMessage';
+import { relayUnsentNote, renderRunMessage, RUN_FINISHED_REASON, RUN_NO_CHAT_REASON, runMessageBlock, RunUnsent } from './runMessage';
 import { collectInsights, editsAsDiff, FileTouch, SessionInsights, TodoStatus, TodoTracker, todoTracker, USER_MODIFIED_NOTE } from './insights';
 import { cacheExpiry, COORD_MS, DEFAULT_SPEND_CAP_USD, KeepWarm, KeptWarm, MIN_LEFT_MS, lastWarmed, SessionCacheState, sessionCacheState, SharedState } from './keepWarm';
 import {
@@ -115,6 +116,8 @@ interface TranscriptTab {
   runBlocked?: string;
   /** A run's tab: a message box state check is waiting in the queue. */
   runBoxQueued?: boolean;
+  /** A run's tab: messages the main session gave back unsent that its page has not yet said it has (relayUnsent). */
+  runUnsent?: RunUnsent[];
   /** What the page was last drawn from, so a live update can tell whether the log changed and send only what did. */
   shown?: { file: string; sig: string; blocks: string[]; shape: string };
   /** When the page was last set (webview.html), which FOCUS_ON_LOAD_MS counts from. */
@@ -691,6 +694,9 @@ export class TranscriptPanels {
    * session still has that writer: the guards count it, and window close waits for it.
    */
   private readonly closing = new Map<SessionChat, { key: string; done: Promise<void> }>();
+  /** Numbers the messages given back to a run's tab (relayUnsent), so its page takes each one once. From the clock, so a page
+   * kept from before a reload of the extension does not take a new one for one it has seen. */
+  private runUnsentSeq = Date.now();
   /** When a session's own ended chats last heard from their process, by session key: their log writes are not another writer's. */
   private readonly ownActivity = new Map<string, number>();
   /**
@@ -1807,6 +1813,11 @@ export class TranscriptPanels {
         }
         return;
       }
+      if (msg?.command === 'runUnsentTaken') {
+        // The run's page has a message given back unsent: it need not be drawn into the page again.
+        tab.runUnsent = tab.runUnsent?.filter((u) => u.seq !== msg.seq);
+        return;
+      }
       if (tab.run && SESSION_ACTIONS.has(msg?.command)) {
         // A subagent run is not a session: nothing resumes, continues, sends to or renames it.
         return;
@@ -1946,8 +1957,9 @@ export class TranscriptPanels {
           }
           // Edit or Remove on a queued bubble (SA-117): that one message leaves the queue and the running turn carries
           // on. Edit puts it back in the message box, images and all. One sent meanwhile is not taken: drawn again.
-          const taken = typeof msg.id === 'number' ? tab.chat?.takeQueued(msg.id) : undefined;
-          if (taken && msg.action === 'edit') {
+          // A message for a subagent goes back to its run's view instead (onRelayUnsent), never into this box.
+          const taken = typeof msg.id === 'number' ? tab.chat?.takeQueued(msg.id, msg.action === 'edit' ? 'edit' : 'remove') : undefined;
+          if (taken && msg.action === 'edit' && !taken.relay) {
             panelPost(tab, { ...restoreMessages([taken]), focus: true });
           } else if (!taken) {
             this.postChat(tab);
@@ -2247,6 +2259,8 @@ export class TranscriptPanels {
         },
         // After the page has heard "sent" (which empties the box) for the message that started this.
         onUnsent: (texts: string[], images?: ChatImage[]) => setTimeout(() => panelPost(tab, restoreMessage(texts, images)), 0),
+        // A message for a subagent that was not sent goes back to that run's own view (SA-279), after its "sent".
+        onRelayUnsent: (relays: RelayUnsent[]) => setTimeout(() => this.relayUnsent(tab.session, relays), 0),
         log: (line: string) => logChat(`${session.id.slice(0, 8)} ${line}`),
       };
       if (tab.chatFollows) {
@@ -2770,6 +2784,26 @@ export class TranscriptPanels {
     panelPost(tab, { type: 'runMessageSent' });
   }
 
+  /**
+   * Messages for subagents of `session` that the main chat took back unsent (Stop, Edit or Remove on the queued bubble,
+   * the chat ended, Claude Code exited or would not start). Each goes back to its run's open view, which says it was not
+   * sent and puts the text back in its box; with no such view open it is dropped, with a line in the output log.
+   */
+  private relayUnsent(session: SessionInfo, relays: readonly RelayUnsent[]): void {
+    const key = sessionKey(session);
+    for (const r of relays) {
+      const run = this.tabs().find((t) => t.run?.agentId === r.agentId && !t.disposed && sessionKey(t.session) === key);
+      if (run) {
+        // Kept, and drawn into the page again, until the page says it has it: the page may be rebuilt meanwhile.
+        const back: RunUnsent = { seq: ++this.runUnsentSeq, text: r.text, note: relayUnsentNote(r.why) };
+        (run.runUnsent ??= []).push(back);
+        panelPost(run, { type: 'runMessageUnsent', ...back });
+      } else {
+        logChat(`${session.id.slice(0, 8)} A message for subagent ${r.agentId} was not sent (${r.why}) and its run's view is not open: dropped.`);
+      }
+    }
+  }
+
   /** Whether a chat with the session is in the middle of a reply: a tab's, or one ended and finishing its last turn. */
   chatReplying(session: SessionInfo): boolean {
     const key = sessionKey(session);
@@ -2974,7 +3008,7 @@ export class TranscriptPanels {
     // A run's message box (SA-279): whether it can send now, and why not.
     const runBlocked = run ? await this.runBlock(tab) : undefined;
     const options: HtmlOptions = {
-      subagent: run ? { name, agentId: run.agentId ?? '', agentType: run.agentType, description: run.description, blocked: runBlocked } : undefined,
+      subagent: run ? { name, agentId: run.agentId ?? '', agentType: run.agentType, description: run.description, blocked: runBlocked, unsent: tab.runUnsent } : undefined,
       showThinking,
       lineWidth: lineWidthSetting(),
       pinHeader: pinHeaderSetting(),
@@ -3873,7 +3907,7 @@ interface HtmlOptions {
    * agent in the header and a way back to the session. Its message box passes a message on to the run (SA-279);
    * `blocked` says why it cannot send now ('' or none when it can).
    */
-  subagent?: { name: string; agentId: string; agentType?: string; description?: string; blocked?: string };
+  subagent?: { name: string; agentId: string; agentType?: string; description?: string; blocked?: string; unsent?: RunUnsent[] };
   /**
    * Offer keep-warm on the prompt cache tile and the top-bar timer (a Claude Code session's own tab), starting with
    * `view`, its keep-warm as it stands; the extension sends changes as they come.
@@ -4971,7 +5005,7 @@ function buildPage(session: SessionInfo, o: HtmlOptions, parts: PageParts): stri
 ${blocks}${placeholder}
 </main>
 ${o.chat && !sub ? '<section class="chat-live" id="chat-live" aria-label="Chat in progress" aria-live="polite"></section>' : ''}
-${sub ? renderRunMessage(sub.name, sub.blocked) : renderComposer(session, o)}
+${sub ? renderRunMessage(sub.name, sub.blocked, sub.unsent) : renderComposer(session, o)}
 ${renderSide(parts.side)}
 <button class="fab" id="jump" title="Jump to latest"><i class="codicon codicon-arrow-down"></i></button>
 ${o.resetTextJs ? `<script nonce="${nonce}" src="${o.resetTextJs}"></script>\n` : ''}${o.mentionsJs ? `<script nonce="${nonce}" src="${o.mentionsJs}"></script>\n` : ''}<script nonce="${nonce}" src="${o.js}"></script>

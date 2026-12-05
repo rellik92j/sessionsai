@@ -98,4 +98,15 @@ test('the box says how a message goes when it can send, and why not when it cann
   assert.match(shut, /id="run-message-help" hidden>/);
   assert.match(shut, /id="run-message-reason"><i class="codicon codicon-circle-slash"><\/i><span>A foreground subagent can/);
   assert.ok(!shut.includes('<b>x</b>'), 'the name is escaped');
+  assert.doesNotMatch(open, /data-unsent/, 'nothing given back: no attribute');
+});
+
+test('a message given back unsent is drawn into the run\'s box until its page has it, escaped', () => {
+  const back = [{ seq: 7, text: 'Skip "the <draft>" notes.', note: 'Not sent: x.' }];
+  const html = renderRunMessage('release-checker', '', back);
+  const attr = html.match(/data-unsent="([^"]*)"/);
+  assert.ok(attr, 'the box carries what was given back');
+  assert.ok(!attr[1].includes('<') && !attr[1].includes('"'), 'escaped for the attribute');
+  const decoded = attr[1].replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&#39;/g, "'").replace(/&amp;/g, '&');
+  assert.deepEqual(JSON.parse(decoded), back);
 });

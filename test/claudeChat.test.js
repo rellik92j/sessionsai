@@ -3520,6 +3520,94 @@ test('a message for a subagent goes as a client-composed turn asking the main se
   assert.equal(chat.status.queued, 0);
 });
 
+// ---------- a message for a subagent taken back unsent (SA-279, was SA-284) ----------
+
+/** A chat with a turn running and, queued behind it, a typed message, a message for a subagent, and another typed one. */
+async function chatWithQueuedRelay(overrides = {}) {
+  const relays = [];
+  const made = makeChat({ onRelayUnsent: (r) => relays.push(...r), ...overrides });
+  made.chat.send('first');
+  made.chat.sendToSubagent('a0123456789abcdef', 'Subagent', 'Check the docs too.');
+  made.chat.send('after');
+  made.chat.send('later');
+  await tick();
+  return { ...made, relays };
+}
+const { relayUnsentNote } = require('../out/runMessage');
+const relayBubble = (chat) => chat.live.pieces.find((p) => p.kind === 'user' && p.queued && p.text.startsWith('Pass the message below'));
+
+test('Stop: typed messages go back to the box in their order, a queued relay goes back to its run only', async () => {
+  const { chat, spawns, unsent, relays } = await chatWithQueuedRelay();
+  chat.send('second');
+  // The queue is now: the relay, "after", "later", "second".
+  chat.interrupt();
+  assert.deepEqual(unsent, ['after', 'later', 'second'], 'no wrapper text in the main box');
+  assert.deepEqual(relays, [{ agentId: 'a0123456789abcdef', text: 'Check the docs too.', why: 'stop' }], 'the text the user typed, not the wrapper');
+  assert.equal(chat.status.queued, 0);
+  assert.ok(!spawns[0].child.users().some((u) => u.includes('message-for-subagent')), 'never written');
+});
+
+test('Edit and Remove on a queued relay: it goes back to its run, never to the main box; a typed one comes back as before', async () => {
+  const { chat, unsent, relays } = await chatWithQueuedRelay();
+  const edited = chat.takeQueued(relayBubble(chat).id, 'edit');
+  assert.deepEqual(edited.relay, { agentId: 'a0123456789abcdef', text: 'Check the docs too.' }, 'marked, so the caller keeps it out of the box');
+  assert.deepEqual(relays, [{ agentId: 'a0123456789abcdef', text: 'Check the docs too.', why: 'edit' }]);
+  assert.deepEqual(unsent, []);
+  const typed = chat.live.pieces.find((p) => p.kind === 'user' && p.queued && p.text === 'after');
+  const back = chat.takeQueued(typed.id, 'edit');
+  assert.equal(back.text, 'after');
+  assert.equal(back.relay, undefined);
+  assert.equal(relays.length, 1, 'a typed message is not a relay');
+  assert.equal(chat.status.queued, 1, '"later" still waits');
+
+  chat.sendToSubagent('a0123456789abcdef', 'Subagent', 'Never mind.');
+  chat.takeQueued(relayBubble(chat).id, 'remove');
+  assert.deepEqual(relays.at(-1), { agentId: 'a0123456789abcdef', text: 'Never mind.', why: 'remove' });
+  assert.deepEqual(unsent, []);
+});
+
+test('end(): typed messages go back to the box, a queued relay to its run', async () => {
+  const { chat, spawns, unsent, relays } = await chatWithQueuedRelay();
+  const ended = chat.end(50);
+  // The running turn may finish; nothing queued is written after it.
+  spawns[0].child.say(result());
+  await ended;
+  assert.ok(!spawns[0].child.users().some((u) => u.includes('message-for-subagent')), 'never written');
+  assert.deepEqual(unsent, ['after', 'later']);
+  assert.deepEqual(relays, [{ agentId: 'a0123456789abcdef', text: 'Check the docs too.', why: 'end' }]);
+});
+
+test('a crash: the unheard message and typed ones go back to the box in order, a queued relay to its run', async () => {
+  const { chat, spawns, unsent, relays } = await chatWithQueuedRelay();
+  spawns[0].child.emit('exit', 1, null);
+  assert.deepEqual(unsent, ['first', 'after', 'later']);
+  assert.deepEqual(relays, [{ agentId: 'a0123456789abcdef', text: 'Check the docs too.', why: 'exit' }]);
+});
+
+test('Claude Code would not start: typed messages go back to the box, a relay to its run', async () => {
+  const { unsent, relays } = await chatWithQueuedRelay({
+    spawn: () => {
+      throw new Error('spawn EINVAL');
+    },
+  });
+  assert.deepEqual(unsent, ['first', 'after', 'later']);
+  assert.deepEqual(relays, [{ agentId: 'a0123456789abcdef', text: 'Check the docs too.', why: 'start' }]);
+});
+
+test('with nothing to take a relay back, it is dropped with a log line and still kept out of the box', async () => {
+  const { chat, unsent, logs } = await chatWithQueuedRelay({ onRelayUnsent: undefined });
+  chat.interrupt();
+  assert.deepEqual(unsent, ['after', 'later']);
+  assert.ok(logs.some((l) => /1 message\(s\) for a subagent taken back unsent \(stop\)/.test(l)));
+});
+
+test('relayUnsentNote says why the run\'s message was not sent and that its text is back', () => {
+  for (const why of ['stop', 'edit', 'remove', 'end', 'exit', 'start']) {
+    assert.match(relayUnsentNote(why), /^Not sent: .+\. Your message is back in the box\.$/, why);
+  }
+  assert.match(relayUnsentNote('stop'), /main session was stopped/);
+});
+
 test('userLine marks a composed turn and nothing else', () => {
   assert.deepEqual(JSON.parse(userLine('hi', [], true)), { type: 'user', message: { role: 'user', content: 'hi' }, parent_tool_use_id: null, session_id: '', client_composed: true });
   assert.ok(!('client_composed' in JSON.parse(userLine('hi'))));

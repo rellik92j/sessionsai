@@ -2229,6 +2229,42 @@ const SCENARIOS = [
     },
   },
   {
+    // SA-279 (was SA-284): a message for a subagent queued behind a running main turn, and Stop pressed there. The main
+    // message box does not get the relay's wrapper; the run's view says it was not sent, with its text back in its box.
+    name: 'subagent-message-stopped',
+    prompt: 'E2E a queued message for a subagent, then Stop',
+    async run(ctx) {
+      const typed = 'Skip the "draft" notes.';
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, 'Start a messageable agent to watch the notes.');
+      const { agentId } = await waitEvent(ctx.s, ctx.id, 'subagent-running', undefined, 20_000);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 20_000);
+      // A main turn that holds on a permission card, so a message sent now waits in the queue.
+      await send(await transcript(ctx), 'Run a command that needs permission.');
+      await waitEvent(ctx.s, ctx.id, 'permission-asked', undefined, 15_000);
+      await openRun(ctx, agentId);
+      await waitFor('the run\'s box to take a message', async () => !(await runBox(ctx, agentId)).disabled, 15_000);
+      const run = await runFrame(ctx, agentId);
+      await run.fill('#run-message-input', typed);
+      await run.press('#run-message-input', 'Enter');
+      await waitFor('the box to say it went to the main session', async () => /passes it on/.test((await runBox(ctx, agentId)).status), 10_000);
+      await (await runFrame(ctx, agentId)).click('.topbar [data-cmd="openParent"]');
+      await waitFor('the relay to wait in the main queue', async () => /message-for-subagent|Pass the message below/.test(await liveText(ctx)), 10_000);
+      await click(ctx, '#chat-stop');
+      await waitEvent(ctx.s, ctx.id, 'interrupt', undefined, 5_000);
+      await waitFor('the chat bar to leave the turn', async () => !/Waiting for your answer/.test(await chatState(ctx)), 10_000);
+      const main = await composerText(ctx);
+      assert(!/message-for-subagent|Pass the message below|Skip the/.test(main), `the main box got the relay: "${main}"`);
+      await openRun(ctx, agentId);
+      await waitFor('the run\'s view to say it was not sent, with its text back', async () => {
+        const b = await runBox(ctx, agentId);
+        return b.value === typed && /^Not sent: the main session was stopped/.test(b.status);
+      }, 10_000);
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'relay'), 'the stopped message was passed on');
+    },
+  },
+  {
     // SA-279: where a message can't be passed on, the run's box says why instead of sending: the session has no chat
     // here, then the subagent has finished.
     name: 'subagent-message-unavailable',

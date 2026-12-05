@@ -55,6 +55,8 @@ The box can send only while all of these are true, and otherwise it's disabled a
 - The agent was started in the background. While a foreground subagent works, the main session is waiting on it and can't take a turn to pass anything on.
 - The agent is still running. Once it has finished, there's nothing to send a message to.
 
+A message for an agent that's still waiting in the main session's queue can be taken back before it's passed on: by **Stop** in the main session, by **Edit** or **Remove** on its queued message there, by ending the chat, or by Claude Code exiting. It never lands in the main session's message box. Instead, the run's tab says **Not sent** and why, and puts your text back in its own box so you can send it again. If the run's tab is closed by then, the message is dropped, and the SessionsAI Chat output says so. Messages you typed in the main session come back to its message box as usual.
+
 ## Stop and End chat
 
 A line above the message box says what the chat is doing, such as **Claude is working…** or **Ready** with what the last turn cost and how long it took. When the tab is too narrow for all of it, the line ends in an ellipsis; hover it to read the rest. Its buttons are on the right: **Stop** while a turn runs, then **Remote Control** (see [Remote Control](#remote-control)) and **End chat** (the ×), which show as icons. Hover one to see what it does.
