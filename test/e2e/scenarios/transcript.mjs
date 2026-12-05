@@ -595,6 +595,8 @@ function detailsLog(log) {
 // ---------- the scrollbars beside Session details ----------
 
 const SCROLLBARS_PROMPT = 'E2E transcript scrollbars beside the details panel';
+/** A word only the scrollbar session has, in its first reply: a search for it opens the transcript with the find bar. */
+const SCROLLBARS_NEEDLE = 'quillmarrow';
 
 /** Twenty-four prompts, each with a file read and a reply of a few paragraphs: a long conversation and a long Prompts list. */
 function scrollbarsLog(log) {
@@ -602,7 +604,7 @@ function scrollbarsLog(log) {
     log.user(i * 30, i ? `Prompt ${i + 1} of the scrollbar session.` : SCROLLBARS_PROMPT);
     const read = log.tool(i * 30 + 5, 'Read', { file_path: path.join(log.cwd, 'src', `part${i}.ts`) });
     log.result(i * 30 + 6, read, `export const part${i} = ${i};`);
-    log.text(i * 30 + 10, `Reply ${i + 1}.\n\n${filler(6)}`);
+    log.text(i * 30 + 10, `Reply ${i + 1}${i ? '' : `, about the ${SCROLLBARS_NEEDLE}`}.\n\n${filler(6)}`);
   }
 }
 
@@ -1977,7 +1979,62 @@ export default {
           const boxes = await scrolledWebviews(ctx.page);
           assert(!boxes.length, `the jump left the workbench's box around a webview scrolled: ${JSON.stringify(boxes)}`);
 
+          // The mouse wheel. Over Session details it scrolls the panel alone: at the panel's end it goes no further, and
+          // the conversation stays put, like VS Code's own side panels. Over the small boxes floating on the
+          // conversation (the jump button, the find bar) it scrolls the conversation, as it did when the window
+          // scrolled (user, SA-291).
+          const wheelOver = async (selector) => {
+            const box = await (await page(ctx)).locator(selector).boundingBox();
+            await ctx.page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+            await ctx.page.mouse.wheel(0, 400);
+          };
+          const movesFrom = (from, what) =>
+            waitFor(what, async () => (await scrolledBy(ctx)) > from + 100, 5_000).then(
+              () => true,
+              () => false,
+            );
+          await scrollPage(ctx, 300);
+          await (await page(ctx)).evaluate(() => {
+            const s = document.getElementById('side');
+            s.scrollTop = s.scrollHeight;
+          });
+          const sideEnd = await sideTop();
+          let from = await scrolledBy(ctx);
+          await wheelOver('#side');
+          await new Promise((r) => setTimeout(r, 600));
+          assert(Math.abs((await scrolledBy(ctx)) - from) < 2, 'a wheel over the panel at its end left the conversation where it was');
+          assert(Math.abs((await sideTop()) - sideEnd) < 2, 'the panel stayed at its end');
+
+          await scrollPage(ctx, 0);
+          await waitFor('the jump button to show again', async () => (await page(ctx)).$eval('#jump', (j) => j.classList.contains('visible')));
+          from = await scrolledBy(ctx);
+          await wheelOver('#jump');
+          const jumpWheel = await movesFrom(from, 'a wheel over the jump button to scroll the conversation');
+
+          // A search for a word in the session opens it again with the find bar.
+          try {
+            await (await sidebar(ctx)).fill('#q', SCROLLBARS_NEEDLE);
+            await waitFor('the search to narrow the sessions to this one', async () => {
+              const ids = await (await sidebar(ctx)).$$eval('.card', (cs) => cs.map((c) => c.dataset.id));
+              return ids.length === 1 && ids[0].endsWith(`:${ctx.id}`);
+            });
+            await (await sidebar(ctx)).click(`.card[data-id$=":${ctx.id}"]`);
+            await frameWith(ctx.page, `body[data-session*="${ctx.id}"][data-highlight]`, 'the transcript opened from the search');
+            await waitFor('the find bar to show', async () => (await page(ctx)).isVisible('.findbar'));
+          } finally {
+            await (await sidebar(ctx)).fill('#q', '').catch(() => undefined);
+          }
+          await scrollPage(ctx, 0);
+          from = await scrolledBy(ctx);
+          await wheelOver('.findbar');
+          const findWheel = await movesFrom(from, 'a wheel over the find bar to scroll the conversation');
+          assert(jumpWheel && findWheel, `a wheel scrolls the conversation over the jump button: ${jumpWheel}, over the find bar: ${findWheel}`);
+
           // Closed, the conversation's scrollbar is back at the window's right edge.
+          if (!(await (await page(ctx)).$eval('body', (b) => b.classList.contains('side-open')))) {
+            await (await page(ctx)).click('#side-toggle');
+            await waitFor('the details panel to open again', async () => (await page(ctx)).isVisible('#side-body'));
+          }
           await (await page(ctx)).click('#side-close');
           await waitFor('the panel to close', async () => !(b = await bars()).open);
           assert(near(b.bodyRight, b.width) && b.pageBar > 0 && b.rootBar === 0, `closed, the conversation's scrollbar is at the window's edge: ${JSON.stringify(b)}`);

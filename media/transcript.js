@@ -2075,6 +2075,23 @@
   window.addEventListener('resize', onScroll);
   jump.addEventListener('click', () => scrollPageTo(pageHeight(), 'smooth'));
 
+  // A small box that floats over the conversation (the jump button, the find bar) passes the mouse wheel on to it, as
+  // it did when the window scrolled. A fixed element's wheel goes to the window, not to <body>, and the window no
+  // longer scrolls. Session details keeps its wheel to itself, like VS Code's own side panels (user, SA-291).
+  function passWheelOn(el) {
+    el.addEventListener(
+      'wheel',
+      (e) => {
+        // Ctrl+wheel zooms (below); a sideways wheel has nothing to scroll here.
+        if (e.ctrlKey || e.metaKey || !e.deltaY) return;
+        e.preventDefault();
+        scrollPageBy(e.deltaMode === 1 ? e.deltaY * 33 : e.deltaMode === 2 ? e.deltaY * pageView() : e.deltaY);
+      },
+      { passive: false },
+    );
+  }
+  passWheelOn(jump);
+
   // Page Up and Down, Home and End, Space and the arrow keys scroll the conversation with nothing focused, as they did
   // when the window scrolled. The browser starts a key's scroll from the focused element, or from where the reader last
   // clicked; on a page nobody has clicked yet it would scroll the window, which no longer moves. A focused button or
@@ -2092,6 +2109,8 @@
     if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey) return;
     if (e.target !== document.body && e.target !== document.documentElement) return;
     if (pressedIn?.isConnected && scrollsItself(pressedIn)) return;
+    // With Shift, the keys scroll as they do without it, unless there is a selection for them to extend.
+    if (e.shiftKey && e.key !== ' ' && document.getSelection()?.isCollapsed === false) return;
     const view = pageView();
     const page = Math.max(view * 0.875, view - 40);
     const by = {
@@ -2101,9 +2120,9 @@
       ArrowDown: 40,
       ArrowUp: -40,
     }[e.key];
-    if (by !== undefined && (e.key === ' ' || !e.shiftKey)) scrollPageBy(by, 'smooth');
-    else if (e.key === 'Home' && !e.shiftKey) scrollPageTo(0, 'smooth');
-    else if (e.key === 'End' && !e.shiftKey) scrollPageTo(pageHeight(), 'smooth');
+    if (by !== undefined) scrollPageBy(by, 'smooth');
+    else if (e.key === 'Home') scrollPageTo(0, 'smooth');
+    else if (e.key === 'End') scrollPageTo(pageHeight(), 'smooth');
     else return;
     e.preventDefault();
   });
@@ -2772,6 +2791,7 @@
       if (b.dataset.find === 'close') clearHits();
       else go(b.dataset.find === 'next' ? 1 : -1);
     });
+    passWheelOn(bar);
     document.body.append(bar);
     return bar;
   }
