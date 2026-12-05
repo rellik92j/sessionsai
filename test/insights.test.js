@@ -140,8 +140,8 @@ test('todo list: TodoWrite replaces it, TaskCreate/TaskUpdate change one item', 
       result('u2', 'Updated task #2 status'),
     ),
     [
-      { text: 'Plan', status: 'done', taskId: '1' },
-      { text: 'Build', status: 'active', taskId: '2' },
+      { text: 'Plan', status: 'done', createId: 'c1' },
+      { text: 'Build', status: 'active', createId: 'c2' },
     ],
   );
   assert.deepEqual(todos(call('m1', 'update_todo', { todos: '- [x] One\n- [ ] Two' }), result('m1', 'ok')), [

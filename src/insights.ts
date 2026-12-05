@@ -38,8 +38,11 @@ export type TodoStatus = 'pending' | 'active' | 'done';
 export interface Todo {
   text: string;
   status: TodoStatus;
-  /** The task's id when TaskCreate made it (TodoWrite and the other lists have none): it outlives a rename. */
-  taskId?: string;
+  /**
+   * The tool_use id of the TaskCreate call that made it (TodoWrite and the other lists have none). It is there before
+   * the call's result gives the task its number, is never guessed, and outlives a rename.
+   */
+  createId?: string;
 }
 
 export interface SessionInsights {
@@ -152,7 +155,7 @@ export class TodoTracker {
     } else if (name === 'taskcreate' && args.subject) {
       const id = /#(\d+)/.exec(t.result?.text ?? '')?.[1] ?? String(this.nextTask);
       this.nextTask = Math.max(this.nextTask, Number(id) + 1);
-      const todo: Todo = { text: args.subject, status: 'pending', taskId: id };
+      const todo: Todo = { text: args.subject, status: 'pending', ...(t.id ? { createId: t.id } : {}) };
       this.tasks.set(id, todo);
       this.list.push(todo);
     } else if (name === 'taskupdate' && args.taskId) {

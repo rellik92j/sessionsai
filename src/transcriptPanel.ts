@@ -5098,15 +5098,17 @@ export function renderSideSections(ins: SessionInsights, cwd: string, progress?:
    * behind Show more however long the list, grouped and held as the Subagents section is (subagentsSection).
    */
   const todosSection = () => {
-    // A to-do TaskCreate made is held by its task id, which a rename keeps. One from a whole list (TodoWrite and the
-    // like) has no id: it is held by its text and, for a text written twice, which one it is, counted in the order
-    // Claude wrote them, so the count is the same whichever group each is drawn in (SA-299).
+    // A to-do TaskCreate made is held by that call's id, which a rename keeps. Not by its task number: until the
+    // call's result lands that number is a guess, and parallel creates can answer out of order, so two rows could
+    // share one. One from a whole list (TodoWrite and the like) has no id: it is held by its text and, for a text
+    // written twice, which one it is, counted in the order Claude wrote them, so the count is the same whichever
+    // group each is drawn in (SA-299).
     const seen = new Map<string, number>();
     const rows = ins.todos.map((t) => {
       const nth = (seen.get(t.text) ?? 0) + 1;
       seen.set(t.text, nth);
       return {
-        html: `<li${holdKey(t.taskId ? `task:${t.taskId}` : `text:${nth}:${t.text}`)}><div class="side-row static todo ${t.status}"><i class="codicon codicon-${TODO_ICONS[t.status]}" title="${TODO_LABELS[t.status]}"></i><span class="side-main">${escapeHtml(t.text)}</span></div></li>`,
+        html: `<li${holdKey(t.createId ? `task:${t.createId}` : `text:${nth}:${t.text}`)}><div class="side-row static todo ${t.status}"><i class="codicon codicon-${TODO_ICONS[t.status]}" title="${TODO_LABELS[t.status]}"></i><span class="side-main">${escapeHtml(t.text)}</span></div></li>`,
         active: t.status === 'active',
       };
     });

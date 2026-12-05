@@ -300,7 +300,47 @@ test('To-dos: one TaskCreate made keeps its key when TaskUpdate renames it, so a
   const renamed = [...log, call('t3', 'TaskUpdate', { taskId: '1', subject: 'Write the new parser', status: 'in_progress' }), result('t3', 'Updated task #1')];
   const before = todosOf(renderSideSections(fromLog(log), ''));
   const after = todosOf(renderSideSections(fromLog(renamed), ''));
-  assert.deepEqual(holdKeys(before), [['task:1', 'Write the parser'], ['task:2', 'Run the tests']]);
-  assert.deepEqual(holdKeys(after), [['task:1', 'Write the new parser'], ['task:2', 'Run the tests']]);
+  assert.deepEqual(holdKeys(before), [['task:t1', 'Write the parser'], ['task:t2', 'Run the tests']]);
+  assert.deepEqual(holdKeys(after), [['task:t1', 'Write the new parser'], ['task:t2', 'Run the tests']]);
   assert.deepEqual(holdRows(before, after), ['Write the new parser', 'Run the tests'], 'each once, renamed in place');
+});
+
+test('To-dos: two TaskCreates made at once keep distinct keys whichever result lands first, and through a rename', () => {
+  // A and B are created in one message; B's result lands first and takes #1, so A, still without a result, would be
+  // guessed #1 too if a row were keyed by its task number.
+  const both = {
+    type: 'assistant',
+    uuid: 'c-ab',
+    message: {
+      id: 'msg_ab',
+      role: 'assistant',
+      content: [
+        { type: 'tool_use', id: 'toolu_a', name: 'TaskCreate', input: { subject: 'Write the parser' } },
+        { type: 'tool_use', id: 'toolu_b', name: 'TaskCreate', input: { subject: 'Run the tests' } },
+      ],
+    },
+  };
+  const result = (id, content) => ({ type: 'user', uuid: `r-${id}`, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content }] } });
+  const rename = { type: 'assistant', uuid: 'c-up', message: { id: 'msg_up', role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_up', name: 'TaskUpdate', input: { taskId: '1', subject: 'Run all the tests', status: 'in_progress' } }] } };
+  const stages = [
+    [both],
+    [both, result('toolu_b', 'Task #1 created successfully: Run the tests')],
+    [both, result('toolu_b', 'Task #1 created successfully: Run the tests'), result('toolu_a', 'Task #2 created successfully: Write the parser')],
+    [both, result('toolu_b', 'Task #1 created successfully: Run the tests'), result('toolu_a', 'Task #2 created successfully: Write the parser'), rename, result('toolu_up', 'Updated task #1')],
+  ].map((records) => todosOf(renderSideSections(fromLog([{ type: 'user', uuid: 'u-1', message: { role: 'user', content: 'Plan it' } }, ...records]), '')));
+  // Whatever the key's shape, no two rows share one at any stage.
+  stages.forEach((html, i) => assert.equal(new Set(holdKeys(html).map(([k]) => k)).size, 2, `keys repeat at stage ${i}: ${JSON.stringify(holdKeys(html))}`));
+  const expected = [
+    [['task:toolu_a', 'Write the parser'], ['task:toolu_b', 'Run the tests']],
+    [['task:toolu_a', 'Write the parser'], ['task:toolu_b', 'Run the tests']],
+    [['task:toolu_a', 'Write the parser'], ['task:toolu_b', 'Run the tests']],
+    // B is now in progress, so drawn first under In progress.
+    [['task:toolu_b', 'Run all the tests'], ['task:toolu_a', 'Write the parser']],
+  ];
+  stages.forEach((html, i) => assert.deepEqual(holdKeys(html), expected[i], `stage ${i}`));
+  // Held from the first draw through each later one: both to-dos once each, in the places they were held in.
+  for (let i = 1; i < stages.length; i++) {
+    const held = holdRows(stages[0], stages[i]);
+    assert.deepEqual(held, [expected[i].find(([k]) => k === 'task:toolu_a')[1], expected[i].find(([k]) => k === 'task:toolu_b')[1]], `held through stage ${i}`);
+  }
 });
