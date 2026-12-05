@@ -23,6 +23,8 @@ Each prompt also shows what Claude's reply to it cost and how long it took. See 
 
 Under the stats, **Plan usage** shows how much of your plan's limits you've used, like the 5-hour limit in Claude Code's status line: the 5-hour window and the weekly one, each with a bar and when it resets. The bar is green under 50%, yellow under 80% and red from 80%.
 
+If your plan also has a weekly limit for one model, as some plans have for Opus, it shows after the weekly window, named the way Claude Code's `/usage` names it (for example **Weekly Opus**), with its own bar and reset time. A plan with no per-model limit shows just the two windows. The top bar keeps showing the 5-hour window.
+
 The figures belong to your account, not to one session, so every Claude Code transcript shows the same ones. They come from Claude Code while you chat in a transcript ([Chat here](chat-here.md)) and update after each reply. Without a chat running, the transcript shows the last figures read, with how long ago that was, and a window whose reset time has passed shows as **reset** (`5h reset` in the top bar) instead of its old figure.
 
 While a Claude Code transcript is open and in view, the figures refresh by themselves once they are more than 15 minutes old, so working in a terminal doesn't leave them hours behind. Click **Check now** on the Plan usage line to read them fresh at any time: it asks Claude Code for them in a second or so, without starting a chat or touching a session.
