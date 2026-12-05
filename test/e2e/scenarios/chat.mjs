@@ -1003,6 +1003,9 @@ const LIVE_SCENARIOS = [
             stepDisplay: step ? getComputedStyle(step).display : '',
             nameShown: !!name && name.getBoundingClientRect().width > 0,
             nameTip: name?.getAttribute('title') || '',
+            // SA-287: the model chip keeps its width; the name gives way to it, so the chip is never cut.
+            modelShown: !!li.querySelector('.live-model')?.getBoundingClientRect().width,
+            modelWhole: ((m) => !!m && m.scrollWidth <= m.clientWidth)(li.querySelector('.live-model')),
             timeShown: !!li.querySelector('.live-elapsed')?.getBoundingClientRect().width,
             tokensShown: !!li.querySelector('.live-tokens')?.getBoundingClientRect().width,
             buttonWidth: btn ? btn.getBoundingClientRect().width : 0,
@@ -1037,7 +1040,7 @@ const LIVE_SCENARIOS = [
         }, 15_000).catch((e) => {
           throw new Error(`${e.message}: ${JSON.stringify(wide)}`);
         });
-        assert(wide.nameShown && wide.timeShown && wide.tokensShown && wide.inside, `wide: ${JSON.stringify(wide)}`);
+        assert(wide.nameShown && wide.modelShown && wide.modelWhole && wide.timeShown && wide.tokensShown && wide.inside, `wide: ${JSON.stringify(wide)}`);
         const wideButton = wide.buttonWidth;
         assert(wideButton > 50, `wide, Open run should show its label: ${JSON.stringify(wide)}`);
         // Just over the cut-off (720px inside the notice, an editor of about 790px) the row is still the long one.
@@ -1069,7 +1072,7 @@ const LIVE_SCENARIOS = [
         }, 10_000).catch((e) => {
           throw new Error(`${e.message}: ${JSON.stringify(narrow)}`);
         });
-        assert(narrow.nameShown && narrow.timeShown && narrow.tokensShown && narrow.inside, `narrow: ${JSON.stringify(narrow)}`);
+        assert(narrow.nameShown && narrow.modelShown && narrow.modelWhole && narrow.timeShown && narrow.tokensShown && narrow.inside, `narrow: ${JSON.stringify(narrow)}`);
         assert(narrow.buttonWidth > 0 && narrow.buttonWidth < wideButton - 20, `narrow, Open run should be its icon: ${JSON.stringify(narrow)}`);
         assert(narrow.nameTip.includes('Bash: node scripts/check.js') && /Open this run/.test(narrow.buttonTip), `narrow, the tooltips: ${JSON.stringify(narrow)}`);
         // The button is still reached by its name.
@@ -1109,13 +1112,29 @@ const LIVE_SCENARIOS = [
             message: { id: `msg_e2e_live_run${n}`, type: 'message', role: 'assistant', model: 'claude-opus-5-5', content, stop_reason: stop, usage: { input_tokens: 100, output_tokens: 8 } },
           }) + '\n',
         );
-      /** The Subagents row in Session details: its counts line, its model's tooltip, and its current step ('' when none). */
+      /**
+       * The Subagents row in Session details: its counts line and whether it is cut, its model chip (text, tooltip,
+       * accessible name, and whether it sits on the title's line), and its current step ('' when none).
+       */
       const row = async () =>
-        (await transcript(ctx)).$eval(`#side-body details[data-section="agents"] [data-agent="${LIVE_AGENT}"]`, (el) => ({
-          sub: el.querySelector('.side-sub')?.textContent || '',
-          modelTip: el.querySelector('.side-sub .subagent-model')?.getAttribute('title') || '',
-          step: el.querySelector('.side-step')?.textContent || '',
-        })).catch(() => undefined);
+        (await transcript(ctx)).$eval(`#side-body details[data-section="agents"] [data-agent="${LIVE_AGENT}"]`, (el) => {
+          const sub = el.querySelector('.side-sub');
+          const chip = el.querySelector(':scope > .subagent-model');
+          const main = el.querySelector('.side-main')?.getBoundingClientRect();
+          const c = chip?.getBoundingClientRect();
+          return {
+            sub: sub?.textContent || '',
+            subCut: !!sub && sub.scrollWidth > sub.clientWidth,
+            model: chip?.textContent || '',
+            modelTip: chip?.getAttribute('title') || '',
+            modelName: chip?.getAttribute('aria-label') || '',
+            modelOnTitleLine: !!(c && main && c.width > 0 && Math.abs(c.top + c.height / 2 - (main.top + main.height / 2)) <= 4),
+            // The title gives way before the chip, so the chip is never cut.
+            modelWhole: !!chip && chip.scrollWidth <= chip.clientWidth,
+            titleCut: ((m) => !!m && m.scrollWidth > m.clientWidth)(el.querySelector('.side-main')),
+            step: el.querySelector('.side-step')?.textContent || '',
+          };
+        }).catch(() => undefined);
       /** The notice row's model and effort as shown, and whether the row is still one line. */
       const noticeModel = async () => {
         await setNoticeWidth(ctx, 1000);
@@ -1152,18 +1171,37 @@ const LIVE_SCENARIOS = [
           return r?.sub.includes('1 tool use · 150 in · 20 out') && r.step === 'Bash: npm test';
         }, 15_000);
         assert(await rowFocused(), `the redrawn panel dropped the keyboard to ${await focusedNow()}`);
-        // SA-278: the row says who it is, then what it did: its type, the model and effort of its latest request, the
-        // counts; the tooltip has the full names and the pair its first request ran at.
+        // SA-278, SA-287: the model and effort of its latest request as a chip on the title line, so the second line
+        // keeps its type and counts whole; the tooltip has the full names and the pair its first request ran at.
         const withModel = await row();
-        assert(withModel.sub.startsWith('reviewer · Opus 5.5 · med · 1 tool use'), `the row's line reads "${withModel.sub}"`);
+        assert(withModel.sub.startsWith('reviewer · 1 tool use'), `the row's line reads "${withModel.sub}"`);
+        assert(!withModel.subCut, `the row's counts line is cut: ${JSON.stringify(withModel)}`);
+        assert(withModel.model === 'Opus · med' && withModel.modelOnTitleLine && withModel.modelWhole,`the row's model chip: ${JSON.stringify(withModel)}`);
+        assert(withModel.modelName === 'Model claude-opus-5-5, effort medium', `the chip's accessible name reads ${JSON.stringify(withModel.modelName)}`);
         assert(
           withModel.modelTip === 'Model: claude-opus-5-5 · Effort: medium (its latest request)\nEarlier in this run: Claude Stand In',
           `the row's model tooltip reads ${JSON.stringify(withModel.modelTip)}`,
         );
+        // In a panel too narrow for both, the title gives way (cut with "…") and the chip stays whole on its line.
+        const setSide = async (px) =>
+          (await transcript(ctx)).evaluate((w) => (w ? document.documentElement.style.setProperty('--side', `${w}px`) : document.documentElement.style.removeProperty('--side')), px);
+        await setSide(170);
+        let squeezed;
+        try {
+          await waitFor('the narrowed row to cut its title, not its chip', async () => {
+            squeezed = await row();
+            return !!squeezed?.titleCut;
+          }, 5_000).catch((e) => {
+            throw new Error(`${e.message}: ${JSON.stringify(squeezed)}`);
+          });
+          assert(squeezed.modelWhole && squeezed.modelOnTitleLine, `narrowed, the row's chip is cut or off its line: ${JSON.stringify(squeezed)}`);
+        } finally {
+          await setSide(0);
+        }
         let nm;
         await waitFor('the notice row to show the model and effort on its one line', async () => {
           nm = await noticeModel();
-          return nm?.text === 'Opus 5.5 · med' && nm.width > 0 && nm.oneLine && nm.tip.startsWith('Model: claude-opus-5-5 · Effort: medium');
+          return nm?.text === 'Opus · med' && nm.width > 0 && nm.oneLine && nm.tip.startsWith('Model: claude-opus-5-5 · Effort: medium');
         }, 10_000).catch((e) => {
           throw new Error(`${e.message}: ${JSON.stringify(nm)}`);
         });
@@ -2115,7 +2153,7 @@ const SCENARIOS = [
       assert(!s.none, `the running card says "${s.none}"`);
       assert(s.row === 'Running', `the Agent row's status is "${s.row}" while the subagent runs`);
       // SA-278: the model and effort its own log records, in short on the speaker line, the full names on hover.
-      assert(s.model === 'Sonnet 5.5 · low', `the running card's model and effort read "${s.model}": ${JSON.stringify(s)}`);
+      assert(s.model === 'Sonnet · low', `the running card's model and effort read "${s.model}": ${JSON.stringify(s)}`);
       assert(s.modelTip === 'Model: claude-sonnet-5-5 · Effort: low (its latest request)', `the model's tooltip reads "${s.modelTip}"`);
       assert(s.metaTop >= 0 && s.metaTop <= 4, `the speaker line is not one line: ${JSON.stringify(s)}`);
       assert(!events(ctx.s, ctx.id).some((e) => e.event === 'subagent-done'), 'the subagent was done before the card was checked');
@@ -2124,7 +2162,7 @@ const SCENARIOS = [
       await waitFor('the reply on the card', async () => (await shown()).reply.includes('The stand-in notes have three lines.'), 15_000);
       s = await shown();
       assert(!s.running && !s.pill && !s.none, `the finished card still says it runs, or no reply: ${JSON.stringify(s)}`);
-      assert(s.model === 'Sonnet 5.5 · low', `the finished card's model and effort read "${s.model}"`);
+      assert(s.model === 'Sonnet · low', `the finished card's model and effort read "${s.model}"`);
       await waitFor('the Agent row to show its result', async () => (await shown()).row === 'Succeeded', 10_000);
       await waitFor('the chat to be ready again', async () => /^Ready/.test(await chatState(ctx)), 20_000);
     },

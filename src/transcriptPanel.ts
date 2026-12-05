@@ -4756,9 +4756,10 @@ export function renderSideSections(ins: SessionInsights, cwd: string, progress?:
       'Subagents',
       ins.subagents.map((a) => {
         const p = a.agentId ? progress?.get(a.agentId) : undefined;
-        // Who it is (its type, then the model and effort it ran at), then what it did.
+        // The model and effort it ran at as a chip on the title line, so the second line keeps room for its type and
+        // what it did.
         const model = modelEffortHtml(p, escapeHtml);
-        const sub = escapeHtml(a.type) + (model ? ` · ${model}` : '') + (p ? ` · ${escapeHtml(progressCounts(p, formatTokens))}` : '');
+        const sub = escapeHtml(a.type) + (p ? ` · ${escapeHtml(progressCounts(p, formatTokens))}` : '');
         const tip = p
           ? ` Tokens are counted as in the Tokens tile: ${p.inputTokens.toLocaleString()} prompt tokens in, cache included, and ${p.outputTokens.toLocaleString()} out.`
           : '';
@@ -4766,7 +4767,7 @@ export function renderSideSections(ins: SessionInsights, cwd: string, progress?:
           p?.running && p.step
             ? `<span class="side-step"><i class="codicon codicon-loading codicon-modifier-spin"></i><span>${escapeHtml(p.step)}</span></span>`
             : '';
-        const body = `<span class="side-main">${escapeHtml(a.description || a.type)}</span><span class="side-sub">${sub}</span>${step}`;
+        const body = `<span class="side-main">${escapeHtml(a.description || a.type)}</span>${model}<span class="side-sub">${sub}</span>${step}`;
         const cls = `side-row subagent-row${p?.running ? ' running' : ''}`;
         return a.agentId
           ? `<li><button class="${cls}" data-cmd="openSubagent" data-arg="${escapeHtml(a.agentId)}" data-agent="${escapeHtml(a.agentId)}" title="Open this run's full log.${escapeHtml(tip)}">${body}</button></li>`

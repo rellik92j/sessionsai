@@ -1598,7 +1598,7 @@ test('subagent runs render as their own collapsible speakers in the transcript',
     // A one-off agent: generic label, no pill; its own log names the model it ran on, with no effort recorded (SA-278).
     assert.match(
       blocks[1],
-      /<strong>Subagent<\/strong><span class="subagent-model" title="Model: claude-sonnet-5-5 · Effort: not recorded \(its latest request\)">Sonnet 5\.5<\/span><time/,
+      /<strong>Subagent<\/strong><span class="subagent-model" role="img" aria-label="Model claude-sonnet-5-5" title="Model: claude-sonnet-5-5 · Effort: not recorded \(its latest request\)">Sonnet<\/span><time/,
       'a one-off agent: generic label, no pill, and the model its log records',
     );
     assert.match(blocks[1], /Faster search/);
@@ -7514,10 +7514,10 @@ test("Session details: a subagent's row shows its tokens and tool uses, and its 
     const agentsOf = (html) => /<details class="side-section" data-section="agents"[\s\S]*?<\/details>/.exec(html)?.[0] ?? '';
     const first = agentsOf(state.panels[0].webview.html);
     assert.match(first, /class="side-row subagent-row running" data-cmd="openSubagent" data-arg="a7777777777777777"/);
-    // Who it is (its type and the model its log records, with no effort there), then what it did.
+    // The model its log records (with no effort there) as a chip on the title line; then who it is and what it did.
     assert.match(
       first,
-      /<span class="side-sub">general-purpose · <span class="subagent-model" title="Model: claude-opus-4-1 · Effort: not recorded \(its latest request\)">Opus 4\.1<\/span> · 2 tool uses · 6\.2k in · 70 out<\/span>/,
+      /<span class="side-main">[^<]*<\/span><span class="subagent-model" role="img" aria-label="Model claude-opus-4-1" title="Model: claude-opus-4-1 · Effort: not recorded \(its latest request\)">Opus<\/span><span class="side-sub">general-purpose · 2 tool uses · 6\.2k in · 70 out<\/span>/,
     );
     assert.match(first, /<span class="side-step"><i class="codicon codicon-loading codicon-modifier-spin"><\/i><span>Bash: npm test<\/span><\/span>/);
 
@@ -7751,20 +7751,20 @@ test("a subagent's card and Session details row show the model and effort its lo
     const watcher = state.watchers.find((w) => !w.disposed && w.pattern.pattern === `${id}/subagents/*.jsonl`);
     fs.appendFileSync(runLog, runLines.slice(1, 4).join('\n') + '\n');
     watcher.change.forEach((f) => f());
-    await waitFor(() => latestCard().includes('Opus 5.5 · med'), 'the card to show the model and effort');
+    await waitFor(() => latestCard().includes('Opus · med'), 'the card to show the model and effort');
     assert.match(
       latestCard(),
-      /running<\/span><span class="subagent-model" title="Model: claude-opus-5-5 · Effort: medium \(its latest request\)">Opus 5\.5 · med<\/span>(<time[^]*?<\/time>)?<button class="subagent-open"/,
+      /running<\/span><span class="subagent-model" role="img" aria-label="Model claude-opus-5-5, effort medium" title="Model: claude-opus-5-5 · Effort: medium \(its latest request\)">Opus · med<\/span>(<time[^]*?<\/time>)?<button class="subagent-open"/,
     );
-    await waitFor(() => sides().some((s) => s.includes('Opus 5.5 · med')), 'the row to show the model and effort');
-    assert.match(sides().at(-1), /<span class="side-sub">general-purpose · <span class="subagent-model"[^>]*>Opus 5\.5 · med<\/span> · 1 tool use · /);
+    await waitFor(() => sides().some((s) => s.includes('Opus · med')), 'the row to show the model and effort');
+    assert.match(sides().at(-1), /<\/span><span class="subagent-model"[^>]*>Opus · med<\/span><span class="side-sub">general-purpose · 1 tool use · /);
 
     // A later request on another model and effort: the latest pair shows, the earlier one is in the tooltip.
     fs.appendFileSync(runLog, runLines.slice(4).join('\n') + '\n');
     watcher.change.forEach((f) => f());
-    await waitFor(() => sides().at(-1).includes('Sonnet 5.5 · high'), 'the row to follow the change');
-    assert.match(sides().at(-1), /title="Model: claude-sonnet-5-5 · Effort: high \(its latest request\)\nEarlier in this run: Opus 5\.5 · med">Sonnet 5\.5 · high</);
-    await waitFor(() => latestCard().includes('Sonnet 5.5 · high'), 'the card to follow the change');
+    await waitFor(() => sides().at(-1).includes('Sonnet · high'), 'the row to follow the change');
+    assert.match(sides().at(-1), /title="Model: claude-sonnet-5-5 · Effort: high \(its latest request\)\nEarlier in this run: Opus 5\.5 · med">Sonnet · high</);
+    await waitFor(() => latestCard().includes('Sonnet · high'), 'the card to follow the change');
     assert.deepEqual(state.errors, []);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

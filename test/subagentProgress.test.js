@@ -14,6 +14,8 @@ const {
   modelEffortLabel,
   modelEffortTitle,
   modelEffortHtml,
+  modelEffortChipLabel,
+  modelEffortSpoken,
 } = require('../out/subagentProgress');
 const { parseSession } = require('../out/sessionParser');
 const { formatTokens } = require('../out/format');
@@ -191,7 +193,9 @@ test("model and effort come from the same assistant record: its message.model an
   assert.equal(p.effort, 'medium');
   assert.equal(p.earlier, undefined, 'one request logged as two lines is one pair');
   assert.equal(modelEffortLabel(p), 'Opus 5.5 · med');
+  assert.equal(modelEffortChipLabel(p), 'Opus · med', 'the chip names the family, without the version');
   assert.equal(modelEffortTitle(p), 'Model: claude-opus-5-5 · Effort: medium (its latest request)');
+  assert.equal(modelEffortSpoken(p), 'Model claude-opus-5-5, effort medium');
 });
 
 test('before its first request, and for records with neither, nothing is known and nothing is shown', () => {
@@ -200,6 +204,8 @@ test('before its first request, and for records with neither, nothing is known a
   assert.equal(p.effort, undefined);
   assert.equal(modelEffortLabel(p), '');
   assert.equal(modelEffortTitle(p), '');
+  assert.equal(modelEffortChipLabel(p), '');
+  assert.equal(modelEffortSpoken(p), '');
   assert.equal(modelEffortHtml(p, (s) => s), '');
   // An assistant record with no model and no effort (the same shape with both fields taken out) says nothing either.
   const bare = JSON.parse(meLines[1]);
@@ -221,6 +227,8 @@ test('a model with no effort recorded shows the model alone', () => {
   assert.equal(p.model, 'claude-haiku-4-5', 'its <synthetic> API error record is not a model that ran');
   assert.equal(p.effort, undefined);
   assert.equal(modelEffortLabel(p), 'Haiku 4.5');
+  assert.equal(modelEffortChipLabel(p), 'Haiku');
+  assert.equal(modelEffortSpoken(p), 'Model claude-haiku-4-5');
   assert.equal(modelEffortTitle(p), 'Model: claude-haiku-4-5 · Effort: not recorded (its latest request)');
 });
 
@@ -243,13 +251,33 @@ test('a change mid-run shows the latest pair, the earlier one in the tooltip; a 
   assert.equal(modelEffortLabel(subagentProgress(meUpTo(1) + JSON.stringify(odd) + '\n')), 'Opus 5.5');
 });
 
-test('effort levels in short: medium as med, the others as written; the span escapes and names itself', () => {
+test('effort levels in short: medium as med, the others as written; the chip escapes and names itself', () => {
   for (const [effort, short] of [['low', 'low'], ['medium', 'med'], ['high', 'high'], ['xhigh', 'xhigh'], ['max', 'max'], ['turbo', 'turbo']]) {
     assert.equal(modelEffortLabel({ model: 'claude-opus-5-5', effort }), `Opus 5.5 · ${short}`);
+    assert.equal(modelEffortChipLabel({ model: 'claude-opus-5-5', effort }), `Opus · ${short}`);
   }
   assert.equal(modelEffortLabel(undefined), '');
+  assert.equal(modelEffortChipLabel(undefined), '');
   const html = modelEffortHtml({ model: 'claude-opus-5-5', effort: '<b>' }, (s) => s.replace(/</g, '&lt;').replace(/>/g, '&gt;'), 'live-model');
-  assert.equal(html, '<span class="subagent-model live-model" title="Model: claude-opus-5-5 · Effort: &lt;b&gt; (its latest request)">Opus 5.5 · &lt;b&gt;</span>');
+  assert.equal(
+    html,
+    '<span class="subagent-model live-model" role="img" aria-label="Model claude-opus-5-5, effort &lt;b&gt;" title="Model: claude-opus-5-5 · Effort: &lt;b&gt; (its latest request)">Opus · &lt;b&gt;</span>',
+  );
+});
+
+test('the chip names a known family without its version, and any other model by its short name', () => {
+  for (const [model, chip] of [
+    ['claude-sonnet-5-5', 'Sonnet · low'],
+    ['claude-haiku-4-5', 'Haiku · low'],
+    ['claude-opus-4-1-20250805', 'Opus · low'],
+    ['claude-opus-4-6[1m]', 'Opus · low'],
+    ['claude-nova-1', 'Nova 1 · low'],
+  ]) {
+    assert.equal(modelEffortChipLabel({ model, effort: 'low' }), chip, model);
+  }
+  // The full id stays in the tooltip and the accessible name, whatever the chip leaves out.
+  const html = modelEffortHtml({ model: 'claude-opus-4-6[1m]', effort: 'max' }, (s) => s);
+  assert.match(html, /aria-label="Model claude-opus-4-6\[1m\], effort max" title="Model: claude-opus-4-6\[1m\] · Effort: max/);
 });
 
 test('the reader follows a model change at the next append', async () => {
@@ -285,7 +313,7 @@ test("the still-running notice shows a subagent's model and effort before its ti
   const rows = [...renderLiveNotice([proc], undefined, tasks, progress, 10 + 5_000).matchAll(/<li class="live-task">([\s\S]*?)<\/li>/g)].map((m) => m[1]);
   assert.match(
     rows[0],
-    /<\/span><span class="subagent-model live-model" title="Model: claude-opus-5-5 · Effort: medium \(its latest request\)\nEarlier in this run: Sonnet 5\.5 · high">Opus 5\.5 · med<\/span><span class="live-meta"><time/,
+    /<\/span><span class="subagent-model live-model" role="img" aria-label="Model claude-opus-5-5, effort medium" title="Model: claude-opus-5-5 · Effort: medium \(its latest request\)\nEarlier in this run: Sonnet 5\.5 · high">Opus · med<\/span><span class="live-meta"><time/,
   );
   assert.doesNotMatch(rows[1], /subagent-model/, 'no model in its log: nothing shown');
   assert.doesNotMatch(rows[2], /subagent-model/, 'a shell has no model');
