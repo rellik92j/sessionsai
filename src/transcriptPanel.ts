@@ -1088,15 +1088,30 @@ export class TranscriptPanels {
     }
     const elsewhere = this.liveElsewhere(tab.session);
     const own = elsewhere.length ? undefined : this.hooks.live.ownFor(tab.session.id, this.chatPids());
-    return renderLiveNotice(elsewhere, own, tab.tasks ?? [], this.withShellStops(tab, !elsewhere.length && !!own));
+    return renderLiveNotice(elsewhere, own, tab.tasks ?? [], this.withShellStops(tab));
+  }
+
+  /**
+   * Why this window's chat cannot stop the tab's background shell `taskId` now, or '' when it can (SA-294). The one
+   * rule for both showing the shell's Stop and allowing a press of it (SA-301): the main log as the tab last read it
+   * still lists the shell, no other process has the session open, the live scan sees this window's chat with it, and
+   * that chat's process is up.
+   */
+  private shellStopBlock(tab: TranscriptTab, taskId: string): string {
+    const session = tab.session;
+    if (!tab.tasks?.some((t) => t.kind === 'shell' && t.id === taskId)) {
+      return SHELL_STOP_FINISHED_REASON;
+    }
+    const ownChat = !this.liveElsewhere(session).length && !!this.hooks.live?.ownFor(session.id, this.chatPids());
+    return ownChat && this.relayTab(session) ? '' : SHELL_STOP_NO_CHAT_REASON;
   }
 
   /**
    * The notice's per-task progress (tab.runProgress, the subagents') with each running background shell's Stop added
    * (SA-294): `can`, or `stopping` while a stop is on its way, when this window's chat with the session can stop it
-   * (`ownChat`, and its process up). A stop on its way is forgotten once the main log no longer lists the shell.
+   * (shellStopBlock). A stop on its way is forgotten once the main log no longer lists the shell.
    */
-  private withShellStops(tab: TranscriptTab, ownChat: boolean): ReadonlyMap<string, LiveTaskProgress> | undefined {
+  private withShellStops(tab: TranscriptTab): ReadonlyMap<string, LiveTaskProgress> | undefined {
     const key = sessionKey(tab.session);
     const shells = (tab.tasks ?? []).filter((t) => t.kind === 'shell');
     // Only a tab that has read the main log can say a shell left it.
@@ -1105,11 +1120,12 @@ export class TranscriptPanels {
         this.shellStopping.delete(k);
       }
     }
-    if (!ownChat || !shells.length || !this.relayTab(tab.session)) {
+    const stoppable = shells.filter((t) => !this.shellStopBlock(tab, t.id));
+    if (!stoppable.length) {
       return tab.runProgress;
     }
     const out = new Map(tab.runProgress ?? []);
-    for (const t of shells) {
+    for (const t of stoppable) {
       out.set(t.id, { ...out.get(t.id), stop: this.shellStopping.has(`${key}#${t.id}`) ? 'stopping' : 'can' });
     }
     return out;
@@ -2985,7 +3001,8 @@ export class TranscriptPanels {
     }
     const shell = tab.tasks?.find((t) => t.kind === 'shell' && t.id === taskId);
     const name = shell?.description ?? 'background shell';
-    const blocked = !shell ? SHELL_STOP_FINISHED_REASON : this.liveElsewhere(session).length || !this.relayTab(session) ? SHELL_STOP_NO_CHAT_REASON : '';
+    // The same rule that showed its Stop (SA-301).
+    const blocked = this.shellStopBlock(tab, taskId);
     if (blocked) {
       this.refreshStops(session);
       void vscode.window.showInformationMessage(blocked);
