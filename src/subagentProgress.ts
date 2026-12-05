@@ -214,14 +214,44 @@ export function modelEffortTitle(p: (Partial<ModelEffort> & { earlier?: readonly
   return lines.join('\n');
 }
 
-/** The model and effort as a muted inline span, its full names on hover; '' when the model is not known. */
+/** The model families a chip names by family alone, without the version. */
+const FAMILY = /^(Opus|Sonnet|Haiku)\b/i;
+
+/**
+ * A model and effort as the chip has room for: the family without its version ("Opus · med", "Haiku"), or for a
+ * family it does not know, the short name `shortModelName` gives ("Nova 1 · max"). '' when the model is not known.
+ */
+export function modelEffortChipLabel(p: Partial<ModelEffort> | undefined): string {
+  const name = p?.model ? shortModelName(p.model) : '';
+  if (!name) {
+    return '';
+  }
+  const family = FAMILY.exec(name);
+  const model = family ? family[1][0].toUpperCase() + family[1].slice(1).toLowerCase() : name;
+  return p?.effort ? `${model} · ${SHORT_EFFORT[p.effort] ?? p.effort}` : model;
+}
+
+/** What a screen reader says for the chip: the full model id and effort ("Model claude-opus-5-5, effort medium"). */
+export function modelEffortSpoken(p: Partial<ModelEffort> | undefined): string {
+  if (!p?.model) {
+    return '';
+  }
+  return `Model ${p.model}${p.effort ? `, effort ${p.effort}` : ''}`;
+}
+
+/**
+ * The model and effort as a small chip ("Opus · med") that sits on a title line, its full names on hover and in its
+ * accessible name; '' when the model is not known.
+ */
 export function modelEffortHtml(
   p: (Partial<ModelEffort> & { earlier?: readonly ModelEffort[] }) | undefined,
   escape: (s: string) => string,
   cls = '',
 ): string {
-  const label = modelEffortLabel(p);
-  return label ? `<span class="subagent-model${cls ? ` ${cls}` : ''}" title="${escape(modelEffortTitle(p))}">${escape(label)}</span>` : '';
+  const label = modelEffortChipLabel(p);
+  return label
+    ? `<span class="subagent-model${cls ? ` ${cls}` : ''}" role="img" aria-label="${escape(modelEffortSpoken(p))}" title="${escape(modelEffortTitle(p))}">${escape(label)}</span>`
+    : '';
 }
 
 /** The progress of a whole log at once. */

@@ -1616,7 +1616,7 @@ export default {
         // A finished run in a session read from its log: the model and effort its own log records (SA-278).
         const model = await (await page(ctx)).$eval('.msg.subagent .msg-meta .subagent-model', (m) => ({ text: m.textContent, tip: m.getAttribute('title') })).catch(() => null);
         assert(
-          model?.text === 'Sonnet 5.5 · high' && model.tip === 'Model: claude-sonnet-5-5 · Effort: high (its latest request)',
+          model?.text === 'Sonnet · high' && model.tip === 'Model: claude-sonnet-5-5 · Effort: high (its latest request)',
           `the card's model and effort: ${JSON.stringify(model)}`,
         );
         await (await page(ctx)).click('.msg.subagent .subagent-open');

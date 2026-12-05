@@ -615,8 +615,8 @@ function taskRow(t: RunningTask, progress: LiveTaskProgress | undefined, now: nu
   // The name's tooltip carries the step too: in a narrow editor the step is hidden (media/transcript.css).
   const name = `<span class="live-name" title="${escapeHtml(doing ? `${label}\n${doing}` : label)}">${escapeHtml(label)}</span>`;
   const step = doing ? `<span class="live-step" title="${escapeHtml(doing)}">· ${escapeHtml(doing)}</span>` : '<span class="live-step"></span>';
-  // The model and effort its latest request ran at, before the elapsed time: its own flex item, so in a narrow editor
-  // it is cut with "…" before the time and tokens are (media/transcript.css).
+  // The model and effort its latest request ran at, as a chip before the elapsed time. It keeps its width: in a narrow
+  // editor the step and then the name give way to it (media/transcript.css).
   const model = t.kind === 'agent' ? modelEffortHtml(progress, escapeHtml, 'live-model') : '';
   const meta: string[] = [];
   if (t.since !== undefined) {
