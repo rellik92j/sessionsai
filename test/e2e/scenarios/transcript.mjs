@@ -1799,7 +1799,8 @@ export default {
     },
     {
       // A file whose log has no file before the session's edit (a file of 10,000 characters or more): Show this
-      // session's edits opens the edits as a diff-text document, which says why, and no diff editor.
+      // session's edits opens the edits as a diff-text document, which says why, and no diff editor. The document is
+      // read-only, not untitled: no unsaved dot, and closing its tab asks nothing (SA-197).
       name: 'transcript-session-edits-fallback',
       prompt: SESSION_EDITS_FALLBACK_PROMPT,
       log: (info) => logOf(info, (log) => patchLog(info.cwd, log, SESSION_EDITS_FALLBACK_PROMPT)),
@@ -1810,6 +1811,16 @@ export default {
         const shown = await editorText(ctx.page);
         assert(shown.includes('-  const port = 3000;') && shown.includes('+  const port = Number(process.env.PORT ?? 3000);'), `the document should list the edit's replaced and replacement text: ${JSON.stringify(shown.slice(0, 400))}`);
         assert(!(await ctx.page.locator('.monaco-diff-editor').count()), 'a diff editor opened with no file before to show');
+        const editsTab = ctx.page.locator('.tabs-container .tab', { hasText: "server.ts (this session's edits).diff" });
+        await waitFor('the edits tab to show', async () => (await editsTab.count()) === 1, 5_000);
+        assert(!/\bdirty\b/.test((await editsTab.getAttribute('class')) ?? ''), 'the edits tab is marked unsaved');
+        // Its ".diff" name gives it the diff language, as the untitled document had.
+        const mode = ctx.page.locator('[id="status.editor.mode"]');
+        await waitFor('the status bar to name the diff language', async () => ((await mode.textContent().catch(() => '')) ?? '').trim() === 'Diff', 5_000);
+        await editsTab.hover();
+        await editsTab.locator('.tab-actions .action-label').first().click();
+        await waitFor('the edits tab to close', async () => (await editsTab.count()) === 0, 5_000);
+        assert((await ctx.page.locator('.monaco-dialog-box').count()) === 0, 'a dialog opened as the edits tab closed');
       },
     },
     {

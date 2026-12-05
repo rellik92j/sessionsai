@@ -1,5 +1,5 @@
 import { execFile, spawn } from 'child_process';
-import { randomBytes } from 'crypto';
+import { createHash, randomBytes } from 'crypto';
 import { existsSync, readdirSync, statSync } from 'fs';
 import * as fs from 'fs/promises';
 import * as os from 'os';
@@ -3335,7 +3335,10 @@ async function compareWithBeforeSession(session: SessionInfo, file: string): Pro
 }
 
 const EDIT_SCHEME = 'sessionsai-edit';
-/** The sides of the edit diffs opened (openEditDiff), by their URIs' query, oldest first. */
+/**
+ * The sides of the edit diffs opened (openEditDiff), and the session's edits as diff-text documents (editsDocUri), by
+ * their URIs' query, oldest first.
+ */
 const editTexts = new Map<string, string>();
 /** Sides kept for the provider: the last 20 diffs. VS Code keeps an open document's text itself. */
 const MAX_EDIT_TEXTS = 40;
@@ -3456,7 +3459,8 @@ const NO_FILE_BETWEEN_NOTE = "This log does not record the file between two of t
  * session's first change of it (empty for a file it created) against the file as its last change left it, both read
  * from the log (readWholeChange) and served from memory, so neither git nor the file on disk is needed. When the log
  * does not have what that needs (older Claude Code, a file of 10,000 characters or more, Copilot CLI), the edits as a
- * diff-text document, which says why. Also the fallback of Compare with before the session when there is no repository.
+ * read-only diff-text document (editsDocUri), which says why. Also the fallback of Compare with before the session when
+ * there is no repository.
  */
 async function showSessionEdits(tab: TranscriptTab, file: FileTouch): Promise<void> {
   const shown = tab.edits;
@@ -3472,8 +3476,26 @@ async function showSessionEdits(tab: TranscriptTab, file: FileTouch): Promise<vo
     return;
   }
   const why = 'missing' in change && change.missing === 'between' ? NO_FILE_BETWEEN_NOTE : NO_FILE_BEFORE_NOTE;
-  const doc = await vscode.workspace.openTextDocument({ content: editsAsDiff(file, why), language: 'diff' });
+  const doc = await vscode.workspace.openTextDocument(editsDocUri(tab.session, file.path, shown?.file, editsAsDiff(file, why)));
   await vscode.window.showTextDocument(doc, { preview: true });
+}
+
+/**
+ * The URI of a file's edits as a diff-text document (showSessionEdits), served from memory by the EDIT_SCHEME provider:
+ * read-only, so its tab closes without asking to save, where an untitled one asked (SA-197). Its path is the file's
+ * own with " (this session's edits).diff" added, which titles the tab and gives it the diff language. The query holds a
+ * hash of the text, so the document reopened after the session made more edits is not the open one VS Code would
+ * otherwise reuse with the old text.
+ */
+function editsDocUri(session: SessionInfo, file: string, log: string | undefined, text: string): vscode.Uri {
+  const uriPath = `/${resolveSessionPath(session, file).replace(/\\/g, '/').replace(/^\/+/, '')} (this session's edits).diff`;
+  const query = JSON.stringify({ log, edits: file, text: createHash('sha1').update(text).digest('hex').slice(0, 12) });
+  editTexts.delete(query);
+  editTexts.set(query, text);
+  while (editTexts.size > MAX_EDIT_TEXTS) {
+    editTexts.delete(editTexts.keys().next().value as string);
+  }
+  return vscode.Uri.from({ scheme: EDIT_SCHEME, path: uriPath, query });
 }
 
 /** How many of the files Review all changes could not show its message names before "and N more". */

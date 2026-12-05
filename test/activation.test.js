@@ -2138,14 +2138,23 @@ test("Show this session's edits opens a file's whole change in the text diff edi
     const notes = await open('notes.md');
     assert.equal(notes.title, 'notes.md (new in the session) ↔ after its change');
     assert.deepEqual([notes.before, notes.after], ['', '# Notes\n\nA first draft.\n']);
-    // No file before the first edit: the edits as a diff-text document, which says why.
+    // No file before the first edit: the edits as a diff-text document, which says why. It is served read-only from
+    // memory, not opened untitled, so its tab closes without asking to save (SA-197), under the file's path with
+    // ".diff" added, which titles the tab and gives it the diff language.
     const before = (state.opened ?? []).length;
     await show('large.ts');
     await waitFor(() => (state.opened ?? []).length > before, 'the edits as a diff-text document');
     const doc = state.opened.at(-1);
-    assert.equal(doc.language, 'diff');
-    assert.match(doc.content, /^--- .*large\.ts \(before the session's edits\)\n\+\+\+ .*\n# This log does not record the file before the edits, /);
-    assert.match(doc.content, /-const limit = 5;\n\+const limit = 50;/);
+    assert.equal(doc.content, undefined, 'opened untitled');
+    const largePath = `/${path.join(repo, 'large.ts').replace(/\\/g, '/').replace(/^\/+/, '')} (this session's edits).diff`;
+    assert.deepEqual([doc.scheme, doc.path], ['sessionsai-edit', largePath]);
+    const content = await provider.provideTextDocumentContent(doc);
+    assert.match(content, /^--- .*large\.ts \(before the session's edits\)\n\+\+\+ .*\n# This log does not record the file before the edits, /);
+    assert.match(content, /-const limit = 5;\n\+const limit = 50;/);
+    // Opened again with the same edits: the same URI, so VS Code shows the open document rather than a second one.
+    await show('large.ts');
+    await waitFor(() => state.opened.length > before + 1, 'the edits document to open again');
+    assert.equal(state.opened.at(-1).toString(), doc.toString());
     assert.equal(diffs.length, 0);
     assert.deepEqual(state.errors, []);
   } finally {
