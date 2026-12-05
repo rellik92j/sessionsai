@@ -609,6 +609,13 @@ export function frameWith(page, selector, what = selector, timeout = 20_000) {
 }
 
 /**
+ * The extension's own diagnostic lines (docs/dev/e2e.md): what it checked, not anything it started. A scenario that
+ * asserts nothing ran for a session leaves these out. `chat-spawned` and the rest of the process's lines are not here.
+ */
+const EXTENSION_TRACE = new Set(['focus-on-load', 'chat-send', 'chat-send-closed', 'may-start-chat', 'chat-send-done']);
+export const isExtensionTrace = (e) => EXTENSION_TRACE.has(e.event);
+
+/**
  * What the stand-in (and the terminal stub) recorded about one session, or every session, oldest first. `i` is the
  * event's position in the file, which orders events from different processes.
  */
