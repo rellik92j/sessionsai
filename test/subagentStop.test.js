@@ -169,3 +169,28 @@ test("the Live notice's Stop sits after the chip and before Open run, only when 
   assert.doesNotMatch(renderLiveNotice([], own, tasks, new Map([[BG, { step: 'x' }]]), 1000), /live-stop/);
   assert.match(renderLiveNotice([], own, tasks, new Map([[BG, { stop: 'stopping' }]]), 1000), /live-stop stopping"[^>]* disabled/);
 });
+
+test("a run's view finds the runs it started itself, by the parentAgentId in their meta files, as cards (SA-295)", async () => {
+  const { readNestedRuns } = require('../out/sessionStore');
+  const nested = await readNestedRuns(mainLog, SESSION, FG);
+  assert.deepEqual(nested.map((r) => r.agentId), [NESTED]);
+  assert.equal(nested[0].file, sub(NESTED));
+  assert.equal(nested[0].stopped, true);
+  assert.deepEqual(await readNestedRuns(mainLog, SESSION, BG), [], 'a run that started none');
+  assert.deepEqual(await readNestedRuns(path.join(dir, 'missing.jsonl'), 'missing', FG), [], 'no subagents folder');
+  // The parent's log with its Agent call and no result yet, as while the nested run goes on: its card carries the
+  // nested run's agent id, which its Stop and Open run need, and the run counts among the view's subagents.
+  const rec = (o) => JSON.stringify({ isSidechain: true, agentId: FG, sessionId: SESSION, timestamp: '2026-12-04T09:00:04.000Z', ...o });
+  const log = [
+    rec({ type: 'user', message: { role: 'user', content: 'Run sleep 10 three times.' } }),
+    rec({ type: 'assistant', message: { id: 'm1', role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_NESTED', name: 'Agent', input: { subagent_type: 'sleeper', description: 'Sleep once', prompt: 'Sleep.' } }] } }),
+  ].join('\n');
+  const entries = parseTranscript(log, { sidechain: true, sessionId: SESSION, subagents: nested });
+  const card = entries.find((e) => e.role === 'subagent');
+  assert.equal(card.subagent.agentId, NESTED);
+  assert.equal(card.subagent.toolUseId, 'toolu_NESTED');
+  const insights = collectInsights(entries);
+  assert.deepEqual(insights.subagents, [{ type: 'sleeper', description: 'Sleep once', agentId: NESTED, pending: true }]);
+  // Without the runs, as before: the card has no agent id, so nothing on it to open or stop.
+  assert.equal(parseTranscript(log, { sidechain: true }).find((e) => e.role === 'subagent')?.subagent.agentId, undefined);
+});

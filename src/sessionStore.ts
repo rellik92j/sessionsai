@@ -98,6 +98,33 @@ export async function readSubagentRuns(sessionFile: string, id: string): Promise
   );
 }
 
+/**
+ * The runs a subagent started itself (spawn depth 2 and on), found by the `parentAgentId` in each run's meta file. Only
+ * the small meta files are read for the others, since a run's view is drawn again every time its own log grows.
+ */
+export async function readNestedRuns(sessionFile: string, id: string, parentAgentId: string): Promise<SubagentRun[]> {
+  const { files } = await subagentLogs(path.join(path.dirname(sessionFile), id, 'subagents'));
+  const runs = await Promise.all(
+    files.map(async (f): Promise<SubagentRun | undefined> => {
+      const meta = await fs.readFile(f.replace(/\.jsonl$/, '.meta.json'), 'utf8').catch(() => undefined);
+      let parent: unknown;
+      try {
+        parent = meta ? JSON.parse(meta)?.parentAgentId : undefined;
+      } catch {
+        // An unreadable meta file ties the run to no parent.
+      }
+      if (parent !== parentAgentId) {
+        return undefined;
+      }
+      const run = parseSubagentRun(await fs.readFile(f, 'utf8').catch(() => ''), meta);
+      run.file = f;
+      run.agentId ??= /^agent-([\w-]+)\.jsonl$/.exec(path.basename(f))?.[1];
+      return run;
+    }),
+  );
+  return runs.filter((r): r is SubagentRun => !!r);
+}
+
 /** One subagent run of a session, found by its agent id; undefined when its log is gone or answered another session. */
 export async function findSubagentRun(sessionFile: string, id: string, agentId: string): Promise<SubagentRun | undefined> {
   return (await readSubagentRuns(sessionFile, id)).find((r) => r.agentId === agentId && (!r.sessionId || r.sessionId === id));
