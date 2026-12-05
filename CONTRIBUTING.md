@@ -108,7 +108,7 @@ See [`docs/dev/e2e.md`](docs/dev/e2e.md) for how it stays isolated, the stand-in
 - `screenshots.mjs` retakes the screenshots in `docs/images/` over the sample sessions `screenshots/sample-sessions.mjs` writes (see [`screenshots.md`](docs/dev/screenshots.md)).
 - `trial-claude-stream.mjs` and `trial-keep-warm.mjs` are the trial drivers behind `claude-stream-json.md` and `keep-alive.md`. They call the real `claude` CLI.
 - `prepare-keep-warm-check.mjs`, `keep-session-warm.mjs` and `show-session-cache.mjs` are for the manual cache checks in `keep-alive.md`. `keep-session-warm.mjs` calls the real `claude` CLI.
-- `usage-now.mjs` prints one line with the plan's 5-hour and weekly usage, the same check as the Plan usage line's Check now (it starts a throwaway `claude -p` that runs no turn, so it costs no tokens). The answer is cached for 5 minutes in the temp folder, and a failed check prints `Plan usage: unavailable (<reason>)` and exits 0.
+- `usage-now.mjs` prints one line with the plan's 5-hour and weekly usage, the same check as the Plan usage line's Check now (it starts a throwaway `claude -p` that runs no turn, so it costs no tokens). The answer is cached for 5 minutes in the temp folder, and a failed check prints `Plan usage: unavailable (<reason>)` and exits 0. `--hook SubagentStart` (or `--hook SessionStart`) prints the same line as hook JSON.
 
 To give your own Claude Code sessions that line at start, add a `SessionStart` hook that runs it to a settings file that stays local, such as `.claude/settings.json` (gitignored) or `~/.claude/settings.json`. Use the absolute path of your checkout's copy:
 
@@ -116,7 +116,21 @@ To give your own Claude Code sessions that line at start, add a `SessionStart` h
 { "hooks": { "SessionStart": [{ "hooks": [{ "type": "command", "command": "node \"/path/to/sessionsai/scripts/usage-now.mjs\"", "timeout": 40 }] }] } }
 ```
 
-Its output is added to the session's context. A hook that fails or times out does not stop the session from starting, and the check's own `claude` loads no settings or hooks, so it cannot start itself again. Subagents do not run `SessionStart`, so they do not get the line.
+Its output is added to the session's context. A hook that fails or times out does not stop the session from starting, and the check's own `claude` loads no settings or hooks, so it cannot start itself again.
+
+Subagents do not run `SessionStart`. To give each subagent the line when it starts, add a `SubagentStart` hook to the same settings file as the `SessionStart` one. A subagent runs the hooks of the session that started it, so that file covers it. The `--hook SubagentStart` flag is required: it prints the line as hook JSON (`hookSpecificOutput.additionalContext`), and a subagent is given only that. Plain output from a `SubagentStart` hook never reaches it.
+
+```json
+{ "hooks": { "SubagentStart": [{ "hooks": [{ "type": "command", "command": "node \"/path/to/sessionsai/scripts/usage-now.mjs\" --hook SubagentStart", "timeout": 40 }] }] } }
+```
+
+With both hooks, the file's `hooks` object has a `SessionStart` key and a `SubagentStart` key side by side. To give the line only to some agent types, add a `matcher`, which is matched against the subagent's agent type:
+
+```json
+{ "hooks": { "SubagentStart": [{ "matcher": "ext-worker|reviewer|release-manager", "hooks": [{ "type": "command", "command": "node \"/path/to/sessionsai/scripts/usage-now.mjs\" --hook SubagentStart", "timeout": 40 }] }] } }
+```
+
+Both hooks share the 5-minute cache, so a subagent started within 5 minutes of the last check gets that figure in under 0.1 s; otherwise the check adds about 1 s to its start. A failed check gives the subagent `Plan usage: unavailable (<reason>)`, and a hook that fails or times out does not stop the subagent from starting.
 
 ## CI and package checks
 
