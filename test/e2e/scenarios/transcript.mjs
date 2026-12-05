@@ -547,6 +547,7 @@ function runFiles({ id, cwd }) {
     side(1, { type: 'user', message: { role: 'user', content: 'Check that the release is ready to ship and report back.' } }),
     side(2, {
       type: 'assistant',
+      effort: 'high',
       message: { id: 'msg_e2e_run1', type: 'message', role: 'assistant', model: 'claude-sonnet-5-5', content: [{ type: 'text', text: 'Checked every item on the release list.' }], usage: { input_tokens: 500, output_tokens: 40 } },
     }),
   ];
@@ -1612,6 +1613,12 @@ export default {
         const card = (await text(ctx, '.msg.subagent'))[0];
         assert(card && /Check the release/.test(card), `the subagent's block should show in the session: "${card}"`);
         assert((await text(ctx, '.msg.subagent .subagent-open'))[0] === 'Open run', 'the block has an Open run button');
+        // A finished run in a session read from its log: the model and effort its own log records (SA-278).
+        const model = await (await page(ctx)).$eval('.msg.subagent .msg-meta .subagent-model', (m) => ({ text: m.textContent, tip: m.getAttribute('title') })).catch(() => null);
+        assert(
+          model?.text === 'Sonnet 5.5 · high' && model.tip === 'Model: claude-sonnet-5-5 · Effort: high (its latest request)',
+          `the card's model and effort: ${JSON.stringify(model)}`,
+        );
         await (await page(ctx)).click('.msg.subagent .subagent-open');
         // The run opens as a transcript of its own log, with no message box.
         const run = await frameWith(ctx.page, 'body.subagent-run', 'the subagent run');

@@ -5,8 +5,17 @@
 
 import * as fs from 'fs/promises';
 import * as path from 'path';
+import { shortModelName } from './chatView';
 import { oneLine } from './sessionParser';
 import { UsageCollector } from './usage';
+
+/** The model a request ran on, and the effort level its record gives, if any. */
+export interface ModelEffort {
+  /** The full model id, as `message.model` gives it (`claude-opus-5-5`). */
+  model: string;
+  /** The effort level the request ran at (`medium`), when its record says; a model with no effort setting has none. */
+  effort?: string;
+}
 
 export interface SubagentProgress {
   /** Prompt tokens (input, cache writes and cache reads), as the Tokens tile's "in". */
@@ -24,6 +33,12 @@ export interface SubagentProgress {
   step?: string;
   /** Its own log says it is done: it handed back, or its last message ended its turn with text. */
   finished: boolean;
+  /** The model its latest request ran on, from that record's `message.model`; none before its first request. */
+  model?: string;
+  /** The effort its latest request ran at, from that same record's `effort`; none when the record has none. */
+  effort?: string;
+  /** The other model and effort pairs its earlier requests used, oldest first; none when it never changed. */
+  earlier?: ModelEffort[];
 }
 
 /** The tool call that is a subagent's last act. */
@@ -81,6 +96,8 @@ export class ProgressTracker {
   private latest = 0;
   private handedBack = false;
   private ended = false;
+  /** Each model and effort pair its requests used, in the order last used: the latest request's is last. */
+  private readonly pairs: ModelEffort[] = [];
 
   add(r: any): void {
     try {
@@ -105,6 +122,7 @@ export class ProgressTracker {
       return;
     }
     this.usage.add(r, true);
+    this.notePair(r);
     // As Claude Code counts it: a message's usage once it has output, the latest replacing the one before.
     const u = r.message.usage;
     if (u && typeof u === 'object' && count(u.output_tokens) > 0) {
@@ -132,8 +150,29 @@ export class ProgressTracker {
     }
   }
 
+  /**
+   * The request's model and effort, a pair from the one record. A model in angle brackets (`<synthetic>`) is no
+   * request that ran, so it is skipped, as the Tokens tile skips it; an effort that is not a string is left unknown.
+   */
+  private notePair(r: any): void {
+    const model = str(r.message.model)?.trim();
+    if (!model || model.startsWith('<')) {
+      return;
+    }
+    const effort = str(r.effort)?.trim();
+    const at = this.pairs.findIndex((p) => p.model === model && p.effort === effort);
+    if (at >= 0 && at === this.pairs.length - 1) {
+      return;
+    }
+    if (at >= 0) {
+      this.pairs.splice(at, 1);
+    }
+    this.pairs.push(effort ? { model, effort } : { model });
+  }
+
   progress(): SubagentProgress {
     const t = this.usage.summary()?.tokens;
+    const latest = this.pairs[this.pairs.length - 1];
     return {
       inputTokens: t ? t.input + t.cacheWrite5m + t.cacheWrite1h + t.cacheRead : 0,
       outputTokens: t?.output ?? 0,
@@ -141,8 +180,48 @@ export class ProgressTracker {
       toolUses: this.tools.size,
       ...(this.step ? { step: this.step } : {}),
       finished: this.handedBack || this.ended,
+      ...(latest ? { model: latest.model } : {}),
+      ...(latest?.effort ? { effort: latest.effort } : {}),
+      ...(this.pairs.length > 1 ? { earlier: this.pairs.slice(0, -1).map((p) => ({ ...p })) } : {}),
     };
   }
+}
+
+/** Effort levels in the short form a row has room for; any other level is written as it is. */
+const SHORT_EFFORT: Record<string, string> = { medium: 'med' };
+
+/** A model and effort in short ("Opus 5.5 · med", "Haiku 4.5"), or '' when the model is not known. */
+export function modelEffortLabel(p: Partial<ModelEffort> | undefined): string {
+  const model = p?.model ? shortModelName(p.model) : '';
+  if (!model) {
+    return '';
+  }
+  return p?.effort ? `${model} · ${SHORT_EFFORT[p.effort] ?? p.effort}` : model;
+}
+
+/**
+ * The full names behind `modelEffortLabel`, for its tooltip: "Model: claude-opus-5-5 · Effort: medium", "Effort: not
+ * recorded" when the record has none, and the earlier pairs when the run changed. '' when the model is not known.
+ */
+export function modelEffortTitle(p: (Partial<ModelEffort> & { earlier?: readonly ModelEffort[] }) | undefined): string {
+  if (!p?.model) {
+    return '';
+  }
+  const lines = [`Model: ${p.model} · Effort: ${p.effort ?? 'not recorded'} (its latest request)`];
+  if (p.earlier?.length) {
+    lines.push(`Earlier in this run: ${p.earlier.map((e) => modelEffortLabel(e)).join(', ')}`);
+  }
+  return lines.join('\n');
+}
+
+/** The model and effort as a muted inline span, its full names on hover; '' when the model is not known. */
+export function modelEffortHtml(
+  p: (Partial<ModelEffort> & { earlier?: readonly ModelEffort[] }) | undefined,
+  escape: (s: string) => string,
+  cls = '',
+): string {
+  const label = modelEffortLabel(p);
+  return label ? `<span class="subagent-model${cls ? ` ${cls}` : ''}" title="${escape(modelEffortTitle(p))}">${escape(label)}</span>` : '';
 }
 
 /** The progress of a whole log at once. */

@@ -1017,15 +1017,27 @@ const LIVE_SCENARIOS = [
             uuid: `${LIVE_AGENT}-${n}`,
             timestamp: new Date().toISOString(),
             type: 'assistant',
-            message: { id: `msg_e2e_live_run${n}`, type: 'message', role: 'assistant', model: 'claude-stand-in', content, stop_reason: stop, usage: { input_tokens: 100, output_tokens: 8 } },
+            // From here on it runs on another model and effort than its first request (SA-278).
+            effort: 'medium',
+            message: { id: `msg_e2e_live_run${n}`, type: 'message', role: 'assistant', model: 'claude-opus-5-5', content, stop_reason: stop, usage: { input_tokens: 100, output_tokens: 8 } },
           }) + '\n',
         );
-      /** The Subagents row in Session details: its counts line and its current step ('' when none). */
+      /** The Subagents row in Session details: its counts line, its model's tooltip, and its current step ('' when none). */
       const row = async () =>
         (await transcript(ctx)).$eval(`#side-body details[data-section="agents"] [data-agent="${LIVE_AGENT}"]`, (el) => ({
           sub: el.querySelector('.side-sub')?.textContent || '',
+          modelTip: el.querySelector('.side-sub .subagent-model')?.getAttribute('title') || '',
           step: el.querySelector('.side-step')?.textContent || '',
         })).catch(() => undefined);
+      /** The notice row's model and effort as shown, and whether the row is still one line. */
+      const noticeModel = async () => {
+        await setNoticeWidth(ctx, 1000);
+        return (await transcript(ctx)).$eval(`#live-elsewhere .live-tasks li:has([data-arg="${LIVE_AGENT}"])`, (li) => {
+          const m = li.querySelector('.live-model');
+          const mids = [...li.children].map((c) => c.getBoundingClientRect().top + c.getBoundingClientRect().height / 2);
+          return { text: m?.textContent || '', tip: m?.getAttribute('title') || '', width: m?.getBoundingClientRect().width ?? 0, oneLine: Math.max(...mids) - Math.min(...mids) <= 4 };
+        }).catch(() => undefined);
+      };
       try {
         await openTranscript(ctx);
         await waitFor('the transcript notice to list the subagent', async () => (await noticeText(ctx)).includes(SUBAGENT), 20_000);
@@ -1053,6 +1065,21 @@ const LIVE_SCENARIOS = [
           return r?.sub.includes('1 tool use · 150 in · 20 out') && r.step === 'Bash: npm test';
         }, 15_000);
         assert(await rowFocused(), `the redrawn panel dropped the keyboard to ${await focusedNow()}`);
+        // SA-278: the row says who it is, then what it did: its type, the model and effort of its latest request, the
+        // counts; the tooltip has the full names and the pair its first request ran at.
+        const withModel = await row();
+        assert(withModel.sub.startsWith('reviewer · Opus 5.5 · med · 1 tool use'), `the row's line reads "${withModel.sub}"`);
+        assert(
+          withModel.modelTip === 'Model: claude-opus-5-5 · Effort: medium (its latest request)\nEarlier in this run: Claude Stand In',
+          `the row's model tooltip reads ${JSON.stringify(withModel.modelTip)}`,
+        );
+        let nm;
+        await waitFor('the notice row to show the model and effort on its one line', async () => {
+          nm = await noticeModel();
+          return nm?.text === 'Opus 5.5 · med' && nm.width > 0 && nm.oneLine && nm.tip.startsWith('Model: claude-opus-5-5 · Effort: medium');
+        }, 10_000).catch((e) => {
+          throw new Error(`${e.message}: ${JSON.stringify(nm)}`);
+        });
         // The notice's row shows it too, with the latest request's tokens (100 in + 8 out), not the running total.
         await waitFor('the notice to show the same step and its tokens', async () => {
           const r = (await noticeRows(ctx)).find((x) => x.text.includes(SUBAGENT));
@@ -1979,6 +2006,14 @@ const SCENARIOS = [
             none: card?.querySelector('.subagent-reply.none')?.textContent || '',
             reply: card?.querySelector('.subagent-reply .md')?.textContent || '',
             row: row?.querySelector('.status')?.getAttribute('title') || '',
+            model: card?.querySelector('.msg-meta .subagent-model')?.textContent || '',
+            modelTip: card?.querySelector('.msg-meta .subagent-model')?.getAttribute('title') || '',
+            metaTop: (() => {
+              // The model sits on the speaker line, on one line with the name: every part centred on one height.
+              const parts = [...(card?.querySelector('.msg-meta')?.children ?? [])].map((c) => c.getBoundingClientRect());
+              const mids = parts.map((r) => r.top + r.height / 2);
+              return mids.length ? Math.max(...mids) - Math.min(...mids) : -1;
+            })(),
           };
         });
       const frame = await openTranscript(ctx);
@@ -1992,12 +2027,17 @@ const SCENARIOS = [
       assert(s.pill, `the card has no running pill: ${JSON.stringify(s)}`);
       assert(!s.none, `the running card says "${s.none}"`);
       assert(s.row === 'Running', `the Agent row's status is "${s.row}" while the subagent runs`);
+      // SA-278: the model and effort its own log records, in short on the speaker line, the full names on hover.
+      assert(s.model === 'Sonnet 5.5 · low', `the running card's model and effort read "${s.model}": ${JSON.stringify(s)}`);
+      assert(s.modelTip === 'Model: claude-sonnet-5-5 · Effort: low (its latest request)', `the model's tooltip reads "${s.modelTip}"`);
+      assert(s.metaTop >= 0 && s.metaTop <= 4, `the speaker line is not one line: ${JSON.stringify(s)}`);
       assert(!events(ctx.s, ctx.id).some((e) => e.event === 'subagent-done'), 'the subagent was done before the card was checked');
       // Its result arrives: the card shows the reply, the row its tick.
       await waitEvent(ctx.s, ctx.id, 'subagent-done');
       await waitFor('the reply on the card', async () => (await shown()).reply.includes('The stand-in notes have three lines.'), 15_000);
       s = await shown();
       assert(!s.running && !s.pill && !s.none, `the finished card still says it runs, or no reply: ${JSON.stringify(s)}`);
+      assert(s.model === 'Sonnet 5.5 · low', `the finished card's model and effort read "${s.model}"`);
       await waitFor('the Agent row to show its result', async () => (await shown()).row === 'Succeeded', 10_000);
       await waitFor('the chat to be ready again', async () => /^Ready/.test(await chatState(ctx)), 20_000);
     },
