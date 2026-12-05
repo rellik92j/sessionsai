@@ -793,7 +793,9 @@ function taskRow(t: RunningTask, progress: LiveTaskProgress | undefined, now: nu
  * The transcript's notice above the message box. With `elsewhere`, the session is live in another Claude Code
  * process: where, idle or working, and the subagents and shells it still runs. Without, `own` is the tab's own chat
  * process and only what it still runs is listed. `progress` gives a running subagent's current step and tokens, by
- * agent id; `now` is the clock the elapsed times start from. Empty when neither has anything to say.
+ * agent id; `now` is the clock the elapsed times start from. `holders` is every live process with the session open,
+ * this window's chats included, which a task a resuming process called unfinished is checked against, as the Agents
+ * row and the run view check it (SA-308); by default `elsewhere` and `own`. Empty when neither has anything to say.
  */
 export function renderLiveNotice(
   elsewhere: LiveProcess[],
@@ -801,12 +803,13 @@ export function renderLiveNotice(
   tasks: RunningTask[],
   progress?: ReadonlyMap<string, LiveTaskProgress>,
   now = Date.now(),
+  holders: readonly LiveProcess[] = own ? [...elsewhere, own] : elsewhere,
 ): string {
   const proc = elsewhere[0] ?? own;
   if (!proc) {
     return '';
   }
-  const running = tasksOf(tasks, proc, own ? [...elsewhere, own] : elsewhere);
+  const running = tasksOf(tasks, proc, holders);
   if (!elsewhere.length && !running.length) {
     return '';
   }

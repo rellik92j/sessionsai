@@ -125,3 +125,22 @@ test('the Live notice lists an orphaned agent under the terminal that launched i
   const warning = live.liveWarning('T', terminal, live.tasksOf(tasks, terminal, [terminal, chat]), 'Chatting here as well');
   assert.match(warning, /with 1 subagent still running: sleeper "Sleep a while"/);
 });
+
+test("the Live notice and the Agents row agree on an agent this window's chat launched and a terminal's resume orphaned", () => {
+  // This window's chat launched it, then a terminal resumed the session and wrote the "didn't finish" notice. The notice
+  // shows the terminal (elsewhere) and no own chat, but checks the agent against every holder, as the row does (SA-308).
+  const tasks = track(single).tasks;
+  const chat = proc('2026-12-05T10:00:00.000Z');
+  const terminal = { ...proc('2026-12-05T11:00:03.000Z'), pid: 2, entrypoint: 'cli', status: 'idle' };
+  const holders = [terminal, chat];
+  const row = live.tasksOf(tasks, terminal, holders);
+  assert.deepEqual(row.map((t) => t.id), [SLEEPER.id], 'the row lists it as running');
+  const html = live.renderLiveNotice([terminal], undefined, tasks, undefined, Date.parse('2026-12-05T11:01:00.000Z'), holders);
+  assert.match(html, /sleeper &quot;Sleep a while&quot;/, 'and so does the notice');
+  assert.equal([...html.matchAll(/class="live-task"/g)].length, row.length);
+  // Without the holders, only the terminal counts, and it started after the launch.
+  assert.doesNotMatch(live.renderLiveNotice([terminal], undefined, tasks), /live-task/);
+  // Once this window's chat is gone, neither lists it.
+  assert.deepEqual(live.tasksOf(tasks, terminal, [terminal]), []);
+  assert.doesNotMatch(live.renderLiveNotice([terminal], undefined, tasks, undefined, undefined, [terminal]), /live-task/);
+});

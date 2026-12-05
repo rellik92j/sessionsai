@@ -1102,7 +1102,8 @@ export class TranscriptPanels {
     }
     const elsewhere = this.liveElsewhere(tab.session);
     const own = elsewhere.length ? undefined : this.hooks.live.ownFor(tab.session.id, this.chatPids());
-    return renderLiveNotice(elsewhere, own, tab.tasks ?? [], this.withShellStops(tab));
+    // An orphaned task is checked against every holder, this window's chat included, as the Agents row checks it (SA-308).
+    return renderLiveNotice(elsewhere, own, tab.tasks ?? [], this.withShellStops(tab), Date.now(), this.holders(tab.session));
   }
 
   /**
