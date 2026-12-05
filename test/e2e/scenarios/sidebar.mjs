@@ -10,7 +10,7 @@
 
 import { mkdirSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { assert, clickMenuItem, copied, events, frameWith, logPath, openCommandPalette, projectDirName, scrolledWebviews, sidebar, transcript, waitFor } from '../harness.mjs';
+import { assert, centreCard, checkTooltipAccessibility, checkTooltipFocus, checkTooltipHover, clickMenuItem, copied, events, frameWith, logPath, openCommandPalette, projectDirName, scrolledWebviews, sidebar, transcript, waitFor } from '../harness.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const MIN = 60_000;
@@ -638,18 +638,18 @@ const scenarios = [
         assert((await card.locator('.excerpt').textContent()).includes('Commit the fix when the tests pass'), 'the card does not show the latest prompt');
         assert((await card.locator('.tag.agent').textContent()).trim() === 'planner', 'the card does not show the agent it ran as');
         assert((await card.locator('.tag.source').textContent()).includes('Claude'), 'the card does not show its tool');
-        assert((await card.locator('.tag[title="Git branch"]').textContent()).trim() === 'feat/login', 'the card does not show its git branch');
-        const prompts = card.locator('.tag[title$="prompts"]');
+        assert((await card.locator('.tag[data-tip="Git branch"]').textContent()).trim() === 'feat/login', 'the card does not show its git branch');
+        const prompts = card.locator('.tag[data-tip$="prompts"]');
         assert((await prompts.textContent()).trim() === '2', 'the card does not count its 2 prompts');
         assert((await card.locator('.tag.pr').textContent()).trim() === '#7', 'the card does not show its pull request');
-        assert((await card.locator('.tag[title^="Cost at Claude API prices"]').textContent()).trim() === '$0.42', 'the card does not show the cost, $0.42');
+        assert((await card.locator('.tag[data-tip^="Cost at Claude API prices"]').textContent()).trim() === '$0.42', 'the card does not show the cost, $0.42');
         assert(!(await has('.live')), 'a session ten minutes old is marked live');
         // A session with nothing worth knowing about shows none of these.
         const plain = frame.locator(cardSel(FLAKY));
-        assert((await plain.locator('.tag.agent, .tag.pr, [title^="Cost at"]').count()) === 0, 'a plain session shows an agent, a pull request or a cost');
-        assert((await plain.locator('.tag[title="Git branch"]').textContent()).trim() === 'main', 'the plain session does not show its branch');
+        assert((await plain.locator('.tag.agent, .tag.pr, [data-tip^="Cost at"]').count()) === 0, 'a plain session shows an agent, a pull request or a cost');
+        assert((await plain.locator('.tag[data-tip="Git branch"]').textContent()).trim() === 'main', 'the plain session does not show its branch');
         // The scenario's own session has a model without a price: no cost either.
-        assert((await frame.locator(`${cardSel(ctx.id)} [title^="Cost at"]`).count()) === 0, 'a session with no priced usage shows a cost');
+        assert((await frame.locator(`${cardSel(ctx.id)} [data-tip^="Cost at"]`).count()) === 0, 'a session with no priced usage shows a cost');
         // Hovering shows the quick actions.
         await card.hover();
         for (const a of ['resume', 'continueInNewSession', 'openTranscript', 'copyId']) {
@@ -998,6 +998,35 @@ const scenarios = [
             await pick(page, KEPT_WARM_TITLE, 'Stop all').catch(() => undefined);
           }
         }
+      },
+    },
+    // ---- tooltips (SA-289): media/tooltip.js, not Chromium's own ----
+    {
+      name: 'sidebar-tooltip-hover-stays',
+      prompt: 'E2E sidebar tooltip hover',
+      async run(ctx) {
+        const frame = await sidebar(ctx);
+        const card = cardSel(ctx.id);
+        await centreCard(frame, card);
+        // The card's prompt count: a tag in the middle of the list, with cards below it.
+        await checkTooltipHover(ctx, frame, frame.locator(`${card} .meta .tag[data-tip$="prompt"], ${card} .meta .tag[data-tip$="prompts"]`).first(), frame.locator(`${card} .title`));
+      },
+    },
+    {
+      name: 'sidebar-tooltip-keyboard-focus',
+      prompt: 'E2E sidebar tooltip keyboard',
+      async run(ctx) {
+        const frame = await sidebar(ctx);
+        // From the search box, Tab goes to the toolbar's buttons beside it.
+        await checkTooltipFocus(ctx, frame, frame.locator('#q'), ['Tab']);
+      },
+    },
+    {
+      name: 'sidebar-tooltip-a11y-unchanged',
+      prompt: 'E2E sidebar tooltip accessibility',
+      async run(ctx) {
+        // Every title the list wrote: the same names and descriptions in Chromium's accessibility tree as before.
+        await checkTooltipAccessibility(ctx, await sidebar(ctx), 'the sidebar');
       },
     },
     {

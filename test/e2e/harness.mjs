@@ -801,7 +801,7 @@ export const chatPicker = (frame, which) =>
   frame.$eval(`#chat-${which}`, (b) => ({
     value: b.dataset.value ?? '',
     label: b.querySelector('.chat-pick-label')?.textContent || '',
-    title: b.title || '',
+    title: b.dataset.tip || '',
     name: b.getAttribute('aria-label') || '',
   }));
 
@@ -1096,4 +1096,200 @@ export async function selectText(frame, selector, needle) {
 
 export function assert(ok, message) {
   if (!ok) throw new Error(message);
+}
+
+// ---------- tooltips (SA-289) ----------
+// Every page loads media/tooltip.js, which moves each `title` to `data-tip` as it appears and shows it in its own
+// tooltip (`.sessions-tip`). A scenario reads what an element says on hover from `data-tip` (`el.dataset.tip`), never
+// `title`, which the page no longer has. See docs/dev/tooltips.md.
+
+/** The page's tooltip: whether it is open, its text, the side of its element it is on, and its box in page pixels. */
+export async function tooltipState(frame) {
+  const s = await frame.evaluate(() => {
+    const t = document.querySelector('.sessions-tip');
+    return t ? { open: !t.hidden, text: t.textContent, side: t.dataset.side || '' } : null;
+  });
+  assert(s, 'the page has no tooltip element: media/tooltip.js did not load');
+  return { ...s, box: s.open ? await frame.locator('.sessions-tip').boundingBox() : null };
+}
+
+/** How long the pointer rests before a tooltip opens: VS Code's `workbench.hover.delay`, as the page was given it. */
+export const tooltipDelay = (frame) => frame.evaluate(() => (document.body.dataset.hoverDelay ? Number(document.body.dataset.hoverDelay) : 500));
+
+/** Moves the pointer to the point at fractions `fx`, `fy` of `box` (page pixels), in steps, as a hand does. */
+const pointTo = (page, box, fx = 0.5, fy = 0.5, steps = 5) => page.mouse.move(box.x + box.width * fx, box.y + box.height * fy, { steps });
+
+/**
+ * Hovers `target` (a locator in `frame`) and checks the tooltip behaves as VS Code's hover does: not at once, then after
+ * the delay with `text` (the element's `data-tip`, when not given), below the element and so below the pointer, and
+ * with no native `title` left to show. It stays, without moving, while the pointer moves about the element and then
+ * onto the tooltip, longer than the close grace; and it closes once the pointer goes to `away` (a locator with no
+ * tooltip). Returns the element's and the tooltip's boxes.
+ */
+export async function checkTooltipHover(ctx, frame, target, away, text) {
+  const { page } = ctx;
+  await target.waitFor({ state: 'visible', timeout: 10_000 });
+  const want = text ?? (await target.getAttribute('data-tip'));
+  assert(want, 'the element has no tooltip');
+  assert((await target.getAttribute('title')) === null, `the element still has a native title, which Chromium would show: ${want}`);
+  const delay = await tooltipDelay(frame);
+  // Start from somewhere with no tooltip.
+  await pointTo(page, await away.boundingBox());
+  await waitFor('no tooltip before the hover', async () => !(await tooltipState(frame)).open, 3_000);
+  const el = await target.boundingBox();
+  const at = Date.now();
+  await pointTo(page, el);
+  if (Date.now() - at < delay / 2) assert(!(await tooltipState(frame)).open, 'the tooltip opened at once, with no delay');
+  const shown = await waitFor(`the tooltip "${want}" to open`, async () => {
+    const s = await tooltipState(frame);
+    return s.open && s.text === want ? s : undefined;
+  }, delay + 5_000, 50);
+  const pointerY = el.y + el.height / 2;
+  assert(shown.side === 'below', `the tooltip opened ${shown.side} its element, with room below`);
+  assert(shown.box.y >= el.y + el.height - 0.5, `the tooltip (top ${shown.box.y}) is not below its element (bottom ${el.y + el.height})`);
+  assert(shown.box.y > pointerY, `the tooltip (top ${shown.box.y}) is not below the pointer (${pointerY})`);
+  // About the element: it stays where it is.
+  await pointTo(page, el, 0.9, 0.85);
+  await pointTo(page, el, 0.1, 0.2);
+  await sleep(400);
+  const still = await tooltipState(frame);
+  assert(still.open && still.text === want, 'the tooltip closed while the pointer was on its element');
+  assert(Math.abs(still.box.x - shown.box.x) < 1 && Math.abs(still.box.y - shown.box.y) < 1, `the tooltip moved with the pointer: ${JSON.stringify([shown.box, still.box])}`);
+  // Down across the gap and onto the tooltip, then a rest there longer than the grace.
+  await page.mouse.move(el.x + Math.min(el.width / 2, 10), el.y + el.height - 1, { steps: 2 });
+  await page.mouse.move(still.box.x + Math.min(still.box.width / 2, 20), still.box.y + still.box.height / 2, { steps: 6 });
+  await sleep(600);
+  const onTip = await tooltipState(frame);
+  assert(onTip.open && onTip.text === want, 'the tooltip closed when the pointer moved onto it');
+  // Off both: it closes.
+  await pointTo(page, await away.boundingBox(), 0.5, 0.5, 8);
+  await waitFor('the tooltip to close once the pointer left', async () => !(await tooltipState(frame)).open, 3_000);
+  return { element: el, tooltip: shown.box };
+}
+
+/**
+ * Moves focus with the keyboard (`keys`, pressed in turn, after a click on `start`), and checks that the element it
+ * lands on shows its tooltip, below it, and that Escape closes the tooltip and leaves the focus where it was. Returns
+ * the focused element's tooltip text.
+ */
+export async function checkTooltipFocus(ctx, frame, start, keys) {
+  const { page } = ctx;
+  await start.click();
+  for (const k of keys) await page.keyboard.press(k);
+  const tip = await frame.evaluate(() => {
+    window.__e2eFocused = document.activeElement;
+    return document.activeElement?.getAttribute('data-tip') || '';
+  });
+  assert(tip, `the keyboard focus landed on an element with no tooltip: ${await frame.evaluate(() => document.activeElement?.outerHTML.slice(0, 120))}`);
+  const delay = await tooltipDelay(frame);
+  const shown = await waitFor(`the tooltip "${tip}" to open for the focus`, async () => {
+    const s = await tooltipState(frame);
+    return s.open && s.text === tip ? s : undefined;
+  }, delay + 5_000, 50);
+  const el = await frame.locator(':focus').boundingBox();
+  const clear = shown.side === 'above' ? shown.box.y + shown.box.height <= el.y + 0.5 : shown.box.y >= el.y + el.height - 0.5;
+  assert(clear, `the tooltip is over its element: ${JSON.stringify({ tip: shown.box, el })}`);
+  await page.keyboard.press('Escape');
+  await waitFor('Escape to close the tooltip', async () => !(await tooltipState(frame)).open, 3_000);
+  assert(await frame.evaluate(() => document.activeElement === window.__e2eFocused), 'Escape moved the focus');
+  return tip;
+}
+
+/**
+ * What a screen reader is told about the page, with the tooltips taken over and with every `title` put back as the
+ * page wrote it, from Chromium's own accessibility tree (over CDP). Each is a list of `role|name|description` for
+ * every node, sorted, with digits blanked so a clock ticking in between does not count, and icon-font glyphs (private-
+ * use characters) left out of names. `checkTooltipAccessibility` compares them.
+ */
+export async function tooltipAccessibility(ctx, frame) {
+  // A webview's page shares the CDP session of the frame VS Code wraps it in, which runs in a process of its own. The
+  // tree is asked for there, by the page's own frame id.
+  let cdp;
+  const tried = [];
+  for (let f = frame; !cdp; f = f.parentFrame()) {
+    assert(f, 'no frame above the page has a CDP session');
+    cdp = await ctx.page
+      .context()
+      .newCDPSession(f.parentFrame() ? f : ctx.page)
+      .catch((err) => void tried.push(`${f.url()}: ${err.message.split('\n')[0]}`));
+  }
+  const { frameTree } = await cdp.send('Page.getFrameTree');
+  const ids = [];
+  const urls = [];
+  const walk = (t) => {
+    urls.push(t.frame.url);
+    if (t.frame.url === frame.url()) ids.push(t.frame.id);
+    for (const c of t.childFrames || []) walk(c);
+  };
+  walk(frameTree);
+  // VS Code writes the page into a frame inside its wrapper, which CDP lists under the wrapper's own URL: the one child.
+  if (!ids.length && frameTree.frame.url !== frame.url() && frameTree.childFrames?.length === 1) ids.push(frameTree.childFrames[0].frame.id);
+  assert(ids.length === 1, `${ids.length} frames have the page's URL (${frame.url()}), not one. Tried: ${JSON.stringify(tried)}; frames: ${JSON.stringify(urls)}`);
+  const settle = () => frame.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+  const read = async () => {
+    await settle();
+    const { nodes } = await cdp.send('Accessibility.getFullAXTree', { frameId: ids[0] });
+    return nodes
+      .filter((n) => !n.ignored)
+      .map((n) => `${n.role?.value ?? ''}|${(n.name?.value ?? '').replace(/[-]/g, '').trim()}|${n.description?.value ?? ''}`.replace(/\d+/g, '#'))
+      .sort();
+  };
+  try {
+    await cdp.send('Accessibility.enable');
+    const after = await read();
+    const counts = await frame.evaluate(() => {
+      const tips = document.querySelectorAll('[data-tip]').length;
+      window.__sessionsTooltip.pause();
+      return { tips, titles: document.querySelectorAll('[title]').length };
+    });
+    let before;
+    try {
+      before = await read();
+    } finally {
+      await frame.evaluate(() => window.__sessionsTooltip.resume());
+    }
+    return { before, after, ...counts };
+  } finally {
+    await cdp.detach().catch(() => {});
+  }
+}
+
+/**
+ * Checks `tooltipAccessibility`'s two trees are the same, and names the first differences when not. Returns how many
+ * tooltips the page has, and the icon-only buttons whose title went from description to name (see below).
+ */
+export async function checkTooltipAccessibility(ctx, frame, what) {
+  const { before, after, tips, titles } = await tooltipAccessibility(ctx, frame);
+  assert(tips > 0 && tips === titles, `${what}: ${tips} tooltips, but ${titles} titles put back`);
+  const left = [...before];
+  const extra = [];
+  for (const a of after) {
+    const i = left.indexOf(a);
+    if (i >= 0) left.splice(i, 1);
+    else extra.push(a);
+  }
+  // The one change allowed: an icon-only button. Chromium named it by its icon font's glyph (a private-use character,
+  // which `read` blanks) and so read its title as a description; now the title is its name (the user's choice). Only
+  // the button role: any other role whose title moved from description to name is a change, and fails below.
+  const named = [];
+  for (let i = left.length - 1; i >= 0; i--) {
+    const [role, name, description] = left[i].split('|');
+    const j = role === 'button' && !name && description ? extra.indexOf(`${role}|${description}|`) : -1;
+    if (j >= 0) {
+      named.push(description);
+      left.splice(i, 1);
+      extra.splice(j, 1);
+    }
+  }
+  const byRole = (list) => {
+    const counts = {};
+    for (const n of list) counts[n.split('|')[0]] = (counts[n.split('|')[0]] || 0) + 1;
+    return JSON.stringify(counts);
+  };
+  assert(
+    !left.length && !extra.length,
+    `${what}: the accessibility tree changed (by role: ${byRole(left)} with titles only, ${byRole(extra)} with the tooltips only). With titles only: ${JSON.stringify(left.slice(0, 8))}; with the tooltips only: ${JSON.stringify(extra.slice(0, 8))}`,
+  );
+  console.log(`     note: ${what}: ${tips} tooltips; allowed differences by role: ${named.length ? `{"button":${named.length}}` : 'none'} (icon-only buttons now named by their tooltip, not by their icon's glyph)`);
+  return { tips, named };
 }

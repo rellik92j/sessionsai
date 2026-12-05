@@ -254,10 +254,10 @@ const scenarios = [
         assert((await cli.locator('.title').textContent()).trim() === COPILOT_TITLE, 'the Copilot CLI card does not show its summary as the title');
         assert((await chat.locator('.title').textContent()).trim() === VSCHAT_TITLE, 'the VS Code Chat card does not show its title');
         // What a card knows about each: Copilot CLI has a branch and two prompts; a chat has two prompts and no branch.
-        assert((await cli.locator('.tag[title="Git branch"]').textContent()).trim() === 'feature/router', 'the Copilot CLI card does not show its branch');
-        assert((await cli.locator('.tag[title$="prompts"]').textContent()).trim() === '2', 'the Copilot CLI card does not count its 2 prompts');
-        assert((await chat.locator('.tag[title$="prompts"]').textContent()).trim() === '2', 'the VS Code Chat card does not count its 2 prompts');
-        assert((await chat.locator('.tag[title="Git branch"]').count()) === 0, 'the VS Code Chat card shows a branch');
+        assert((await cli.locator('.tag[data-tip="Git branch"]').textContent()).trim() === 'feature/router', 'the Copilot CLI card does not show its branch');
+        assert((await cli.locator('.tag[data-tip$="prompts"]').textContent()).trim() === '2', 'the Copilot CLI card does not count its 2 prompts');
+        assert((await chat.locator('.tag[data-tip$="prompts"]').textContent()).trim() === '2', 'the VS Code Chat card does not count its 2 prompts');
+        assert((await chat.locator('.tag[data-tip="Git branch"]').count()) === 0, 'the VS Code Chat card shows a branch');
         // The source chips list both tools; a click on one shows just that tool's sessions.
         for (const id of ['copilot-cli', 'vscode-chat']) assert(await has(side, chipSel(id)), `there is no ${id} source chip`);
         await clearSearch(side);
@@ -271,11 +271,11 @@ const scenarios = [
         // Hovering shows the actions each tool has: Resume worded for the tool, and no Claude Code chat.
         await onlyMine(side);
         await cli.hover();
-        assert((await cli.locator('[data-action="resume"]').getAttribute('title')).startsWith('Resume this session with the GitHub Copilot CLI'), 'the Copilot CLI card does not offer Resume');
+        assert((await cli.locator('[data-action="resume"]').getAttribute('data-tip')).startsWith('Resume this session with the GitHub Copilot CLI'), 'the Copilot CLI card does not offer Resume');
         assert(await cli.locator('[data-action="continueInNewSession"]').isVisible(), 'the Copilot CLI card does not offer Continue');
         await chat.hover();
-        assert((await chat.locator('[data-action="resume"]').getAttribute('title')).startsWith('Open this conversation in VS Code Chat'), 'the VS Code Chat card does not offer Open in Chat');
-        assert(/new chat/i.test(await chat.locator('[data-action="continueInNewSession"]').getAttribute('title')), 'the VS Code Chat card does not offer a new chat');
+        assert((await chat.locator('[data-action="resume"]').getAttribute('data-tip')).startsWith('Open this conversation in VS Code Chat'), 'the VS Code Chat card does not offer Open in Chat');
+        assert(/new chat/i.test(await chat.locator('[data-action="continueInNewSession"]').getAttribute('data-tip')), 'the VS Code Chat card does not offer a new chat');
         for (const card of [cli, chat]) assert((await card.locator('[data-action="openInClaudeCode"]').count()) === 0, 'a card that is not a Claude Code session offers Open in Claude Code chat');
       });
     },
@@ -333,7 +333,7 @@ const scenarios = [
           await waitFor('the failed call to open', () => frame.$eval('details.tool.failed', (d) => d.open));
           assert((await text(frame, 'details.tool.failed .tool-body'))[0].includes('exit code 1'), 'the failed call does not show its error');
           // The page is a Copilot CLI session's: its own Resume, and no Claude Code buttons.
-          assert((await frame.getAttribute('[data-cmd="resume"]', 'title')).includes('GitHub Copilot CLI'), 'Resume is not for the GitHub Copilot CLI');
+          assert((await frame.getAttribute('[data-cmd="resume"]', 'data-tip')).includes('GitHub Copilot CLI'), 'Resume is not for the GitHub Copilot CLI');
           for (const cmd of ['rename', 'openInClaudeCode']) assert(!(await has(frame, `[data-cmd="${cmd}"]`)), `the page offers ${cmd}`);
         } finally {
           await closeTab(ctx.page, COPILOT_TITLE);
@@ -366,7 +366,7 @@ const scenarios = [
           assert((await text(frame, 'details.tool .tool-body'))[0].includes('export function login() {}'), 'the tool call does not show its output');
           // Open in Chat is this tool's Resume.
           assert((await frame.textContent('[data-cmd="resume"] span')).trim() === 'Open in Chat', 'Resume is not worded Open in Chat');
-          assert(/new chat/i.test(await frame.getAttribute('[data-cmd="continueInNewSession"]', 'title')), 'Continue is not a new chat');
+          assert(/new chat/i.test(await frame.getAttribute('[data-cmd="continueInNewSession"]', 'data-tip')), 'Continue is not a new chat');
           for (const cmd of ['rename', 'openInClaudeCode']) assert(!(await has(frame, `[data-cmd="${cmd}"]`)), `the page offers ${cmd}`);
         } finally {
           await closeTab(ctx.page, VSCHAT_TITLE);

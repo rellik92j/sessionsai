@@ -44,7 +44,7 @@ const loggedTool = async (ctx, name) =>
     const row = rows.at(-1);
     const next = row?.nextElementSibling;
     const note = next?.classList.contains('tool-declined-note') ? next.textContent.trim() : undefined;
-    return row ? { cls: row.className, title: row.querySelector('summary .status')?.getAttribute('title'), note } : undefined;
+    return row ? { cls: row.className, title: row.querySelector('summary .status')?.getAttribute('data-tip'), note } : undefined;
   }, name);
 
 /**
@@ -156,7 +156,7 @@ const composerLayout = async (ctx, width) =>
       composer: Math.round(r(composer).width),
       chips: chips.map((c) => {
         const label = c.querySelector('.chat-pick-label');
-        return { id: c.id, width: Math.round(r(c).width), label: shown(label) ? label.textContent : '', cut: shown(label) && label.scrollWidth > label.clientWidth + 1, caret: shown(c.querySelector('.chat-pick-caret')), name: c.getAttribute('aria-label') || '', title: c.title.split('\n')[0] };
+        return { id: c.id, width: Math.round(r(c).width), label: shown(label) ? label.textContent : '', cut: shown(label) && label.scrollWidth > label.clientWidth + 1, caret: shown(c.querySelector('.chat-pick-caret')), name: c.getAttribute('aria-label') || '', title: (c.dataset.tip || '').split('\n')[0] };
       }),
       chipsInBox: chips.length > 0 && chips.every((c) => box.contains(c) && within(c, b)),
       chipsLeftOfSend: chips.every((c) => r(c).right <= r(send).left),
@@ -170,7 +170,7 @@ const composerLayout = async (ctx, width) =>
       barRowInside: row.every((el) => within(el, r(bar))),
       barAboveBox: r(bar).bottom <= b.top,
       barButtons: row.filter((el) => el.tagName === 'BUTTON').map((el) => el.id),
-      state: { text: state.textContent, title: state.title, oneLine: r(state).height <= 22 },
+      state: { text: state.textContent, title: state.dataset.tip || '', oneLine: r(state).height <= 22 },
       noSpill: composer.scrollWidth <= composer.clientWidth + 1,
     };
   }, width);
@@ -325,7 +325,7 @@ const usageLine = async (ctx) =>
       title: box?.querySelector('.limits-title')?.textContent.trim() || '',
       /** The kind of login detected, and the title's tooltip saying why the line shows spend (SA-160). */
       kind: box?.querySelector('.limits-kind')?.textContent.trim() || '',
-      why: box?.querySelector('.limits-title')?.title || '',
+      why: box?.querySelector('.limits-title')?.dataset.tip || '',
       source: month?.querySelector('.limit-source')?.textContent.trim() || '',
       /** The line's parts, as their text. */
       parts: box ? [...box.children].map((el) => el.textContent.trim().replace(/\s+/g, ' ')) : [],
@@ -334,7 +334,7 @@ const usageLine = async (ctx) =>
       level: month ? month.className.replace('limit', '').trim() : '',
       bar: month?.querySelector('.meter span')?.style.width,
       reset: month?.querySelector('.limit-reset')?.textContent || '',
-      tip: month?.title || '',
+      tip: month?.dataset.tip || '',
       setLimit: !!box?.querySelector('#spend-limit-set'),
       checkNow: !!box?.querySelector('#limits-check'),
       five: box?.querySelector('.limit[data-window="five_hour"] .limit-pct')?.textContent,
@@ -369,7 +369,7 @@ const planLine = async (ctx) =>
         reset: extra.querySelector('.limit-reset')?.textContent || '',
         level: extra.className.replace(/\b(limit|extra)\b/g, '').trim(),
         bar: extra.querySelector('.meter span')?.style.width,
-        tip: extra.title,
+        tip: extra.dataset.tip || '',
       },
       checking: !!box?.querySelector('#limits-check')?.disabled,
       strip: strip && !strip.hidden ? { text: strip.textContent.trim(), level: strip.className } : undefined,
@@ -864,7 +864,7 @@ const noticeRows = async (ctx) => {
         text: li.textContent || '',
         oneLine: mids.length > 0 && Math.max(...mids) - Math.min(...mids) <= 4,
         elapsed: time?.textContent || '',
-        started: time?.getAttribute('title') || '',
+        started: time?.getAttribute('data-tip') || '',
         tokens: li.querySelector('.live-tokens')?.textContent || '',
       };
     }),
@@ -1025,14 +1025,14 @@ const LIVE_SCENARIOS = [
             stepShown: !!step && step.getBoundingClientRect().width > 0,
             stepDisplay: step ? getComputedStyle(step).display : '',
             nameShown: !!name && name.getBoundingClientRect().width > 0,
-            nameTip: name?.getAttribute('title') || '',
+            nameTip: name?.getAttribute('data-tip') || '',
             // SA-287: the model chip keeps its width; the name gives way to it, so the chip is never cut.
             modelShown: !!li.querySelector('.live-model')?.getBoundingClientRect().width,
             modelWhole: ((m) => !!m && m.scrollWidth <= m.clientWidth)(li.querySelector('.live-model')),
             timeShown: !!li.querySelector('.live-elapsed')?.getBoundingClientRect().width,
             tokensShown: !!li.querySelector('.live-tokens')?.getBoundingClientRect().width,
             buttonWidth: btn ? btn.getBoundingClientRect().width : 0,
-            buttonTip: btn?.getAttribute('title') || '',
+            buttonTip: btn?.getAttribute('data-tip') || '',
             inside: shown.every((c) => c.getBoundingClientRect().right <= right + 0.5),
           };
         });
@@ -1149,7 +1149,7 @@ const LIVE_SCENARIOS = [
             sub: sub?.textContent || '',
             subCut: !!sub && sub.scrollWidth > sub.clientWidth,
             model: chip?.textContent || '',
-            modelTip: chip?.getAttribute('title') || '',
+            modelTip: chip?.getAttribute('data-tip') || '',
             modelName: chip?.getAttribute('aria-label') || '',
             modelOnTitleLine: !!(c && main && c.width > 0 && Math.abs(c.top + c.height / 2 - (main.top + main.height / 2)) <= 4),
             // The title gives way before the chip, so the chip is never cut.
@@ -1164,7 +1164,7 @@ const LIVE_SCENARIOS = [
         return (await transcript(ctx)).$eval(`#live-elsewhere .live-tasks li:has([data-arg="${LIVE_AGENT}"])`, (li) => {
           const m = li.querySelector('.live-model');
           const mids = [...li.children].map((c) => c.getBoundingClientRect().top + c.getBoundingClientRect().height / 2);
-          return { text: m?.textContent || '', tip: m?.getAttribute('title') || '', width: m?.getBoundingClientRect().width ?? 0, oneLine: Math.max(...mids) - Math.min(...mids) <= 4 };
+          return { text: m?.textContent || '', tip: m?.getAttribute('data-tip') || '', width: m?.getBoundingClientRect().width ?? 0, oneLine: Math.max(...mids) - Math.min(...mids) <= 4 };
         }).catch(() => undefined);
       };
       try {
@@ -1878,7 +1878,7 @@ const QUEUED_SCENARIOS = [
       const after = 'Then this one.';
       await queueBehindReply(ctx, [early, after]);
       assert(JSON.stringify(await queuedButtons(ctx, early)) === '["send","edit","remove"]', `the queued bubble has ${JSON.stringify(await queuedButtons(ctx, early))}`);
-      const tip = await (await transcript(ctx)).locator('#chat-live .chat-pending.queued', { hasText: early }).locator('button[data-queued="send"]').getAttribute('title');
+      const tip = await (await transcript(ctx)).locator('#chat-live .chat-pending.queued', { hasText: early }).locator('button[data-queued="send"]').getAttribute('data-tip');
       assert(/If no tool call is running, it runs as its own turn once this reply ends/.test(tip ?? ''), `Send now's tooltip is "${tip}"`);
       await queuedAction(ctx, early, 'send');
       // Sent: marked so, with no buttons; the one still queued keeps all three.
@@ -2153,9 +2153,9 @@ const SCENARIOS = [
             pill: !!card?.querySelector('.pill.subagent-pill.running'),
             none: card?.querySelector('.subagent-reply.none')?.textContent || '',
             reply: card?.querySelector('.subagent-reply .md')?.textContent || '',
-            row: row?.querySelector('.status')?.getAttribute('title') || '',
+            row: row?.querySelector('.status')?.getAttribute('data-tip') || '',
             model: card?.querySelector('.msg-meta .subagent-model')?.textContent || '',
-            modelTip: card?.querySelector('.msg-meta .subagent-model')?.getAttribute('title') || '',
+            modelTip: card?.querySelector('.msg-meta .subagent-model')?.getAttribute('data-tip') || '',
             metaTop: (() => {
               // The model sits on the speaker line, on one line with the name: every part centred on one height.
               const parts = [...(card?.querySelector('.msg-meta')?.children ?? [])].map((c) => c.getBoundingClientRect());
@@ -2498,7 +2498,7 @@ const SCENARIOS = [
       await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 20_000);
       await openRun(ctx, agentId);
       const stopState = async () =>
-        (await runFrame(ctx, agentId)).$eval('#run-stop', (b) => ({ off: b.getAttribute('aria-disabled') === 'true', title: b.title, text: b.textContent || '' }));
+        (await runFrame(ctx, agentId)).$eval('#run-stop', (b) => ({ off: b.getAttribute('aria-disabled') === 'true', title: b.dataset.tip || '', text: b.textContent || '' }));
       await waitFor("the run's Stop to be on", async () => !(await stopState()).off, 15_000);
       await confirmStop(ctx, async () => (await runFrame(ctx, agentId)).click('#run-stop'), 'subagent "Watch the stand-in notes"', 'Stop Subagent');
       const stop = await waitEvent(ctx.s, ctx.id, 'stop-task', undefined, 5_000);
@@ -2531,7 +2531,7 @@ const SCENARIOS = [
         await closeSide(ctx);
         await openRun(ctx, LIVE_AGENT);
         await waitFor("its view's Stop to say why it is off", async () =>
-          (await runFrame(ctx, LIVE_AGENT)).$eval('#run-stop', (b) => b.getAttribute('aria-disabled') === 'true' && /not running in Chat here/.test(b.title)),
+          (await runFrame(ctx, LIVE_AGENT)).$eval('#run-stop', (b) => b.getAttribute('aria-disabled') === 'true' && /not running in Chat here/.test(b.dataset.tip || '')),
         10_000);
         // Pressed anyway, it asks nothing and stops nothing. (Playwright will not click an aria-disabled button.)
         await (await runFrame(ctx, LIVE_AGENT)).$eval('#run-stop', (b) => b.click());
@@ -2558,7 +2558,7 @@ const SCENARIOS = [
             new Promise((resolve) => {
               const look = () => {
                 const row = [...document.querySelectorAll('#chat-live .chat-tool')].find((r) => r.querySelector('.tool-name')?.textContent === 'Bash');
-                return row && row.classList.contains('denied') ? row.querySelector('.status')?.getAttribute('title') : undefined;
+                return row && row.classList.contains('denied') ? row.querySelector('.status')?.getAttribute('data-tip') : undefined;
               };
               const seen = new MutationObserver(() => {
                 const title = look();
@@ -2602,7 +2602,7 @@ const SCENARIOS = [
         (await transcript(ctx)).evaluate(() => {
           const rows = [...document.querySelectorAll('details.tool')].filter((r) => !r.closest('#chat-live') && r.querySelector('.tool-name')?.textContent === 'Bash');
           const row = rows.at(-1);
-          return row ? { cls: row.className, title: row.querySelector('summary .status')?.getAttribute('title') } : undefined;
+          return row ? { cls: row.className, title: row.querySelector('summary .status')?.getAttribute('data-tip') } : undefined;
         });
       const frame = await openTranscript(ctx);
       await chatHere(frame);
@@ -3258,7 +3258,7 @@ const SCENARIOS = [
               const look = () => {
                 const row = [...document.querySelectorAll('#chat-live .chat-tool')].find((r) => r.querySelector('.tool-name')?.textContent === 'Edit');
                 if (!row) return 'gone: the log read dropped the live row first';
-                const title = row.querySelector('.status')?.getAttribute('title');
+                const title = row.querySelector('.status')?.getAttribute('data-tip');
                 return title !== 'Running' ? `${row.classList.contains('denied') ? 'denied' : 'not denied'}: ${title}` : undefined;
               };
               const now = look();
@@ -3464,7 +3464,7 @@ const SCENARIOS = [
       const card = await liveText(ctx);
       assert(/Allow for this session/.test(card), 'no Allow for this session button');
       assert(/For this session: allows Bash\(echo \*\) without asking; switches the permission mode to Accept edits/.test(card), `the card does not say what it grants: ${card}`);
-      const title = await (await transcript(ctx)).$eval(button, (el) => el.getAttribute('title') || '');
+      const title = await (await transcript(ctx)).$eval(button, (el) => el.getAttribute('data-tip') || '');
       assert(/Nothing is written to settings files/.test(title), `the button's title does not say it writes no settings: ${title}`);
       await click(ctx, button);
       const answer = await waitEvent(ctx.s, ctx.id, 'permission-answered', undefined, 5_000);
@@ -3512,7 +3512,7 @@ const SCENARIOS = [
       const card = await liveText(ctx);
       // Only the Bash rule Claude Code offered for localSettings, not the Accept edits mode it offered for the session.
       assert(/Always allow saves Bash\(echo \*\) to \.claude\/settings\.local\.json\./.test(card), `the card does not show the rule it saves: ${card}`);
-      const title = await (await transcript(ctx)).$eval(button, (el) => el.getAttribute('title') || '');
+      const title = await (await transcript(ctx)).$eval(button, (el) => el.getAttribute('data-tip') || '');
       assert(/save Bash\(echo \*\) to this project's \.claude\/settings\.local\.json/.test(title), `the button's title does not name the rule and the file: ${title}`);
       assert(/git status/.test(title), `the button's title does not say what happens when the file is not ignored: ${title}`);
       await click(ctx, button);
@@ -3712,7 +3712,7 @@ const SCENARIOS = [
       }, 5_000);
       const b1 = await button();
       assert(b1.pressed === 'true' && b1.label === 'Remote Control' && !b1.text, `the button while on: ${JSON.stringify(b1)}`);
-      const look = await (await transcript(ctx)).$eval('#chat-remote', (el) => ({ on: el.classList.contains('on'), title: el.title }));
+      const look = await (await transcript(ctx)).$eval('#chat-remote', (el) => ({ on: el.classList.contains('on'), title: el.dataset.tip || '' }));
       assert(look.on && look.title.startsWith('Remote Control is on.'), `the button does not look or say on: ${JSON.stringify(look)}`);
       await click(ctx, '#chat-remote-info button[data-rc="copy"]');
       await ctx.page.locator('.statusbar', { hasText: 'Copied to clipboard' }).first().waitFor({ state: 'visible', timeout: 5_000 });
@@ -4290,7 +4290,7 @@ const SCENARIOS = [
           (els, name) => {
             const el = els.find((e) => e.querySelector('.slash-name')?.textContent === name);
             const t = (sel) => el?.querySelector(sel)?.textContent ?? null;
-            return el ? { note: t('.slash-note'), hint: t('.slash-hint'), alias: t('.slash-alias'), kind: t('.slash-kind'), title: el.getAttribute('title') } : null;
+            return el ? { note: t('.slash-note'), hint: t('.slash-hint'), alias: t('.slash-alias'), kind: t('.slash-kind'), title: el.getAttribute('data-tip') } : null;
           },
           name,
         );
@@ -5551,7 +5551,7 @@ const SCENARIOS = [
       const end = f.locator('#chat-bar').getByRole('button', { name: 'End chat', exact: true });
       await end.waitFor({ state: 'visible', timeout: 10_000 });
       await rc.waitFor({ state: 'visible', timeout: 5_000 });
-      const look = async (l) => l.evaluate((b) => ({ id: b.id, text: b.textContent.trim(), title: b.title, pressed: b.getAttribute('aria-pressed'), width: Math.round(b.getBoundingClientRect().width) }));
+      const look = async (l) => l.evaluate((b) => ({ id: b.id, text: b.textContent.trim(), title: b.dataset.tip || '', pressed: b.getAttribute('aria-pressed'), width: Math.round(b.getBoundingClientRect().width) }));
       const r = await look(rc);
       const e = await look(end);
       assert(r.id === 'chat-remote' && !r.text && r.width < 40 && r.pressed === 'false' && /^Turn on Remote Control/.test(r.title), `Remote Control: ${JSON.stringify(r)}`);

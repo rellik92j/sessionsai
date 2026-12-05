@@ -12,7 +12,7 @@
 
 import { mkdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { ROOT, assert, openCommandPalette, projectDirName, sidebar, transcript, waitFor } from '../harness.mjs';
+import { ROOT, assert, checkTooltipAccessibility, checkTooltipHover, openCommandPalette, projectDirName, sidebar, transcript, waitFor } from '../harness.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const MIN = 60_000;
@@ -464,6 +464,22 @@ const COST_OF = Object.fromEntries(ALL_IDS.map((id) => [id, totalsOf(byId[id])])
 
 const scenarios = [
   {
+    // SA-289: the overview's tooltips are media/tooltip.js's too, and a screen reader is told what it was told before.
+    name: 'overview-tooltips',
+    prompt: 'E2E overview tooltips',
+    async run(ctx) {
+      try {
+        const frame = await openOverview(ctx);
+        await frame.locator('.session').first().waitFor({ timeout: 10_000 });
+        await checkTooltipHover(ctx, frame, frame.locator('#refresh'), frame.locator('h1'), 'Refresh');
+        await checkTooltipAccessibility(ctx, frame, 'the overview');
+      } finally {
+        await closeTabs(ctx.page, OVERVIEW_TAB);
+        await closeTabs(ctx.page, ctx.title);
+      }
+    },
+  },
+  {
     name: 'overview-opens',
     prompt: 'E2E overview opens',
     async run(ctx) {
@@ -761,13 +777,13 @@ const scenarios = [
         // The cost, always; the context once it is more than half full, and yellow from 80%; the cache while it is warm.
         const a = card(frame, AUTH);
         await a.waitFor({ timeout: 10_000 });
-        const costTag = (c) => c.locator('.tag[title^="Cost at Claude API prices"]');
+        const costTag = (c) => c.locator('.tag[data-tip^="Cost at Claude API prices"]');
         assert(clean(await costTag(a).textContent()) === usd(auth.cost), `the card does not show the cost ${usd(auth.cost)}`);
         const ctxTag = a.locator('.tag.ctx');
         const pct = Math.round((auth.used / auth.limit) * 100);
         assert(clean(await ctxTag.textContent()) === `${pct}%`, `the card does not show the context at ${pct}%`);
         assert(/\bwarn\b/.test(await ctxTag.getAttribute('class')), 'the card does not warn at 85% of the context');
-        assert((await ctxTag.getAttribute('title')).includes(`${pct}% full at the last request`), 'the context badge does not explain itself');
+        assert((await ctxTag.getAttribute('data-tip')).includes(`${pct}% full at the last request`), 'the context badge does not explain itself');
         const cacheTag = a.locator('.tag.cache');
         assert(/^\d+m$/.test(clean(await cacheTag.textContent())), `the warm cache shows "${clean(await cacheTag.textContent())}", not minutes left`);
         const left = Number(clean(await cacheTag.textContent()).replace('m', ''));
@@ -846,7 +862,7 @@ const scenarios = [
           assert(strip.includes(part), `the top bar's figures lack "${part}": ${strip}`);
         }
         assert(/cache \d+m left/.test(strip), `the top bar does not count down the cache: ${strip}`);
-        assert((await frame.$eval('.strip-stats [title^="Context window at the last request"]', (el) => el.classList.contains('warn'))) === true, 'the top bar does not warn at 85% of the context');
+        assert((await frame.$eval('.strip-stats [data-tip^="Context window at the last request"]', (el) => el.classList.contains('warn'))) === true, 'the top bar does not warn at 85% of the context');
         // The message box says why not to simply resume.
         await waitFor('the message box to explain the context', async () => /Context is 85% full\./.test(await frame.textContent('#composer-status')));
       } finally {
@@ -924,7 +940,7 @@ const scenarios = [
         const turns = byId[AUTH].turns.map((turn) => usd(priced(turn).cost));
         assert(costs.length === turns.length, `the details panel shows ${costs.length} prompt costs, not ${turns.length}`);
         turns.forEach((c, i) => assert(costs[i].startsWith(c), `prompt ${i + 1} costs ${costs[i]} in the details panel, not ${c}`));
-        const titles = await frame.$$eval('.side-row.prompt .side-cost', (els) => els.map((e) => e.title));
+        const titles = await frame.$$eval('.side-row.prompt .side-cost', (els) => els.map((e) => e.dataset.tip || ''));
         byId[AUTH].turns.forEach((turn, i) => {
           const u = turn.usage;
           const want = `1 request, ${tokens(u.output_tokens)} output tokens`;

@@ -46,6 +46,7 @@ Everything the extension runs is bundled into `dist/extension.js` by esbuild. Th
 | `src/usageLimits.ts` | The plan's 5-hour and weekly usage limits, from Claude Code's `rate_limit_event` and `get_usage` reply |
 | `src/usageCheck.ts` | **Check now** on the Plan usage line: one short `claude -p` process with no session that asks for the usage limits |
 | `src/overview.ts`, `src/overviewPanel.ts`, `media/overview.*` | The overview tab: `overview.ts` builds the numbers, the panel picks the projects |
+| `src/tooltips.ts`, `media/tooltip.*` | The tooltips of all three webviews, shown from each element's `title` (see `docs/dev/tooltips.md`) |
 | `src/handoff.ts` | The prompt that starts Continue in New Session |
 | `src/agents.ts` | The Claude Code agents a new session can start as, and the `claude` arguments that launch it |
 | `src/keepWarm.ts`, `src/keepWarmView.ts` | Keep prompt cache warm: the refresh schedule, spend cap and cross-window claims, and what the transcript's cache tile, the menu and the status bar show |
@@ -96,6 +97,7 @@ See [`docs/dev/e2e.md`](docs/dev/e2e.md) for how it stays isolated, the stand-in
 - [`copilot-chat.md`](docs/dev/copilot-chat.md): Copilot CLI's JSON output, stdin prompts and tool allowances.
 - [`keep-alive.md`](docs/dev/keep-alive.md): keeping a session's prompt cache warm.
 - [`e2e.md`](docs/dev/e2e.md): the end-to-end tests.
+- [`tooltips.md`](docs/dev/tooltips.md): the webviews' shared tooltip, and the rule for new UI (write `title`).
 - [`screenshots.md`](docs/dev/screenshots.md): retaking the screenshots in `docs/images/`.
 - [`release.md`](docs/dev/release.md): version numbers, and publishing a release or a preview to the Marketplace.
 

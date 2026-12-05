@@ -422,6 +422,9 @@ test('bundled extension activates, fills the sidebar, and renders a transcript',
     provider.resolveWebviewView(view);
     assert.match(view.webview.html, /sidebar\.js/);
     assert.match(view.webview.html, /codicon\.css/);
+    // The shared tooltips (SA-289): their stylesheet, and their script before the page's own, which writes the titles.
+    assert.match(view.webview.html, /tooltip\.css/);
+    assert.match(view.webview.html, /src="[^"]*tooltip\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*sidebar\.js"/);
 
     handler({ type: 'ready' });
     const msg = await waitForLoadedState(posted);
@@ -743,6 +746,8 @@ test('bundled extension activates, fills the sidebar, and renders a transcript',
     const overview = state.panels[state.panels.length - 1];
     assert.equal(state.panels.length, panelsBefore + 1, 'overview opened once');
     assert.match(overview.webview.html, /overview\.js/);
+    assert.match(overview.webview.html, /tooltip\.css/);
+    assert.match(overview.webview.html, /src="[^"]*tooltip\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*overview\.js"/);
     state.panelPosts.length = 0;
     overview.onMessage({ type: 'ready', range: 7, scope: 'workspace' });
     const ov = state.panelPosts.filter((m) => m.type === 'state').pop();
@@ -775,7 +780,7 @@ test('bundled extension activates, fills the sidebar, and renders a transcript',
     vscode.workspace.workspaceFolders = [];
 
     // Assets referenced by the webviews must exist on disk.
-    for (const f of ['media/sidebar.js', 'media/sidebar.css', 'media/transcript.js', 'media/transcript.css', 'media/overview.js', 'media/overview.css','node_modules/@vscode/codicons/dist/codicon.css', 'node_modules/@vscode/codicons/dist/codicon.ttf']) {
+    for (const f of ['media/sidebar.js', 'media/sidebar.css', 'media/transcript.js', 'media/transcript.css', 'media/overview.js', 'media/overview.css', 'media/tooltip.js', 'media/tooltip.css', 'node_modules/@vscode/codicons/dist/codicon.css', 'node_modules/@vscode/codicons/dist/codicon.ttf']) {
       assert.ok(fs.existsSync(path.join(extDir, f)), `${f} exists`);
     }
   } finally {
@@ -3672,7 +3677,8 @@ test("Chat here: the @ menu's list is the session folder's files, sent when the 
     fs.utimesSync(log, old, old);
     const state = {
       projectsDir,
-      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none'), claudeCommand: process.execPath, reuseTranscriptTab: false },
+      // `hover.delay` is VS Code's workbench.hover.delay: the fake settings have one list for every section.
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none'), claudeCommand: process.execPath, reuseTranscriptTab: false, 'hover.delay': 750 },
       providers: {},
       commands: {},
       panels: [],
@@ -3687,6 +3693,10 @@ test("Chat here: the @ menu's list is the session folder's files, sent when the 
     // The page has the list box and the script that handles the mentions' text, loaded before transcript.js.
     assert.match(panel.webview.html, /id="mention-menu" role="listbox"[^>]*hidden/);
     assert.match(panel.webview.html, /src="[^"]*mentions\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*transcript\.js"/);
+    // The shared tooltips (SA-289) load first, with VS Code's hover delay on <body>.
+    assert.match(panel.webview.html, /<script nonce="[^"]*" src="[^"]*tooltip\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*resetText\.js"/);
+    assert.match(panel.webview.html, /<link rel="stylesheet" href="[^"]*tooltip\.css">/);
+    assert.match(panel.webview.html, /<body [^>]*data-hover-delay="750"/);
     assert.equal(composer(panel.webview.html).chat.mentions, true);
     const lists = () => state.panelPosts.filter((m) => m.type === 'mentionFiles');
     // The temp folder is in no git repository, so the folder is walked, node_modules skipped.
