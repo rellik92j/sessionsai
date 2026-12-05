@@ -97,7 +97,7 @@ import { projectName, projectPath, SessionModel } from './model';
 import { PermissionDiffs } from './permissionDiff';
 import { diffFile } from './proposedEdit';
 import { imagesLabel, LoggedImage, LOGGED_IMAGE_TYPES, parseTranscript, SessionInfo, SubagentRun, TranscriptEntry, TranscriptPart, TurnStats } from './sessionParser';
-import { findSubagentRun, readNestedRuns, readSubagentRuns } from './sessionStore';
+import { findSubagentRun, readNestedRuns, readSubagentRuns, runParent } from './sessionStore';
 import { commandsFromInitialize, fallbackReported, loadReported, ReportedCommands, sameReported, SlashCommand, slashMenu, storedKinds, storedNewest, storeReported, withMcpPrompts } from './slashCommands';
 import { debounceWithMaxWait, modelEffortHtml, modelEffortTitle, progressCounts, SubagentProgress, SubagentProgressReader, type ModelEffort } from './subagentProgress';
 import { parseTranscriptAndTasks } from './transcripts';
@@ -832,8 +832,13 @@ export class TranscriptPanels {
     hooks.live?.onDidChange(() => {
       for (const tab of this.tabs()) {
         this.postLive(tab);
-        // A process that exits takes its subagents' current steps with it.
-        this.refreshSubagents(tab);
+        if (tab.run) {
+          // Its own Stop and its cards': another process that has the session open now, or no longer, decides them.
+          this.refreshRunBox(tab);
+        } else {
+          // A process that exits takes its subagents' current steps with it.
+          this.refreshSubagents(tab);
+        }
       }
     });
     vscode.window.onDidChangeWindowState((state) => {
@@ -1107,6 +1112,17 @@ export class TranscriptPanels {
   }
 
   /**
+   * Whether this window's chat can stop the session's subagents now (SA-280): no other process has the session open,
+   * and this window's chat with it has its process up. The one chat rule for a subagent's Stop wherever it shows: its
+   * card, its Agent row, its notice line, and its own run's view (SA-302). Unlike shellStopBlock it does not wait for
+   * the live scan to see the chat (ownFor): the cards and rows are drawn from the logs, not from the scan, and the press
+   * goes through the chat's own process, which relayTab already proves is up.
+   */
+  private canStopSubagents(session: SessionInfo): boolean {
+    return !this.liveElsewhere(session).length && !!this.relayTab(session);
+  }
+
+  /**
    * The notice's per-task progress (tab.runProgress, the subagents') with each running background shell's Stop added
    * (SA-294): `can`, or `stopping` while a stop is on its way, when this window's chat with the session can stop it
    * (shellStopBlock). A stop on its way is forgotten once the main log no longer lists the shell.
@@ -1153,7 +1169,7 @@ export class TranscriptPanels {
     const tasks = proc ? tasksOf(tab.tasks ?? [], proc) : tab.tasks ?? [];
     const dir = path.join(path.dirname(session.filePath), session.id, 'subagents');
     // A running subagent can be stopped from here only through this window's chat with the session (SA-280).
-    const stopper = !elsewhere.length && !!this.relayTab(session);
+    const stopper = this.canStopSubagents(session);
     const key = sessionKey(session);
     const out = new Map<string, RowProgress>();
     const runProgress = new Map<string, LiveTaskProgress>();
@@ -2841,7 +2857,8 @@ export class TranscriptPanels {
     // A foreground run whose call has its result in the main log has ended too.
     const returned = !!known && !known.background && !known.pending;
     const finished = !!own?.finished || dropped;
-    const stop = stopBlock({ finished: finished || returned, chat: !!parent }) ?? '';
+    // The same chat rule as the cards' and rows' Stop: none while another process has the session open (SA-302).
+    const stop = stopBlock({ finished: finished || returned, chat: this.canStopSubagents(tab.session) }) ?? '';
     if (finished || returned) {
       this.stopping.delete(`${sessionKey(tab.session)}#${run.agentId}`);
     }
@@ -3407,11 +3424,15 @@ export class TranscriptPanels {
   /**
    * A running subagent writes only its own log, below the session's folder, where the extension's watcher does not
    * look; a session tab whose details list subagents (any Agent call) watches those logs, so their rows follow along.
+   * A run's tab with Agent calls of its own does the same for the runs it started itself (SA-302): while it waits on a
+   * foreground one its own log does not change, so only the nested run's log moves that card's step and tokens on.
+   * The session's other runs share the folder and are left alone: their meta files name another parent.
    */
   private watchSubagents(tab: TranscriptTab): void {
     const session = tab.session;
-    const watch = !tab.disposed && !tab.run && isClaude(session) && !!tab.insights?.subagents.length;
-    const key = watch ? session.filePath : undefined;
+    const run = tab.run;
+    const watch = !tab.disposed && isClaude(session) && !!tab.insights?.subagents.length && (!run || (!!run.agentId && !!run.file));
+    const key = watch ? (run?.file ?? session.filePath) : undefined;
     if (tab.subWatcher?.key === key) {
       return;
     }
@@ -3456,13 +3477,40 @@ export class TranscriptPanels {
       }
       refresh.call();
     };
-    watcher.onDidChange(changed);
-    watcher.onDidCreate((uri) => {
-      // A run that started after the page was drawn: its log is new, so the page is drawn again to take it in (a
-      // foreground run's main log does not change until it is done).
-      redraw();
-      changed(uri);
-    });
+    if (run?.agentId) {
+      const parent = run.agentId;
+      // The session's runs whose meta files name another parent: a meta file's parent never changes once written.
+      const others = new Set<string>([parent]);
+      const runChanged = (uri: vscode.Uri) => {
+        const agentId = /^agent-([\w-]+)\.jsonl$/.exec(path.basename(uri.fsPath))?.[1];
+        if (!agentId || others.has(agentId) || tab.disposed) {
+          // Its own log is watchRun's.
+          return;
+        }
+        if (tab.insights?.subagents.some((a) => a.agentId === agentId)) {
+          refresh.call();
+          return;
+        }
+        void runParent(uri.fsPath).then((p) => {
+          if (p === parent) {
+            // One it started that its page has not tied to its Agent call yet.
+            changed(uri);
+          } else if (p !== undefined) {
+            others.add(agentId);
+          }
+        });
+      };
+      watcher.onDidChange(runChanged);
+      watcher.onDidCreate(runChanged);
+    } else {
+      watcher.onDidChange(changed);
+      watcher.onDidCreate((uri) => {
+        // A run that started after the page was drawn: its log is new, so the page is drawn again to take it in (a
+        // foreground run's main log does not change until it is done).
+        redraw();
+        changed(uri);
+      });
+    }
     tab.subWatcher = {
       key,
       disposable: {

@@ -99,6 +99,32 @@ export async function readSubagentRuns(sessionFile: string, id: string): Promise
 }
 
 /**
+ * The run that started this one, from its meta file's text: its `parentAgentId`, '' for none or unreadable JSON, and
+ * undefined with no meta file.
+ */
+function metaParent(meta: string | undefined): string | undefined {
+  if (meta === undefined) {
+    return undefined;
+  }
+  try {
+    const parent: unknown = JSON.parse(meta)?.parentAgentId;
+    return typeof parent === 'string' ? parent : '';
+  } catch {
+    // An unreadable meta file ties the run to no parent.
+    return '';
+  }
+}
+
+/**
+ * The agent id of the run that started the run whose log is `logFile` (SA-302): '' when its meta file names none (a
+ * run the main session started) or cannot be read as JSON, and undefined while it has no meta file at all.
+ */
+export async function runParent(logFile: string): Promise<string | undefined> {
+  const meta = await fs.readFile(logFile.replace(/\.jsonl$/, '.meta.json'), 'utf8').catch(() => undefined);
+  return metaParent(meta);
+}
+
+/**
  * The runs a subagent started itself (spawn depth 2 and on), found by the `parentAgentId` in each run's meta file. Only
  * the small meta files are read for the others, since a run's view is drawn again every time its own log grows.
  */
@@ -107,13 +133,7 @@ export async function readNestedRuns(sessionFile: string, id: string, parentAgen
   const runs = await Promise.all(
     files.map(async (f): Promise<SubagentRun | undefined> => {
       const meta = await fs.readFile(f.replace(/\.jsonl$/, '.meta.json'), 'utf8').catch(() => undefined);
-      let parent: unknown;
-      try {
-        parent = meta ? JSON.parse(meta)?.parentAgentId : undefined;
-      } catch {
-        // An unreadable meta file ties the run to no parent.
-      }
-      if (parent !== parentAgentId) {
+      if (metaParent(meta) !== parentAgentId) {
         return undefined;
       }
       const run = parseSubagentRun(await fs.readFile(f, 'utf8').catch(() => ''), meta);
