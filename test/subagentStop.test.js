@@ -190,7 +190,7 @@ test("a run's view finds the runs it started itself, by the parentAgentId in the
   assert.equal(card.subagent.agentId, NESTED);
   assert.equal(card.subagent.toolUseId, 'toolu_NESTED');
   const insights = collectInsights(entries);
-  assert.deepEqual(insights.subagents, [{ type: 'sleeper', description: 'Sleep once', agentId: NESTED, pending: true }]);
+  assert.deepEqual(insights.subagents, [{ type: 'sleeper', description: 'Sleep once', callId: 'toolu_NESTED', agentId: NESTED, pending: true }]);
   // Without the runs, as before: the card has no agent id, so nothing on it to open or stop.
   assert.equal(parseTranscript(log, { sidechain: true }).find((e) => e.role === 'subagent')?.subagent.agentId, undefined);
 });

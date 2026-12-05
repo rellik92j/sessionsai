@@ -5063,9 +5063,10 @@ export function renderSideSections(ins: SessionInsights, cwd: string, progress?:
     const cls = `side-row subagent-row${p?.running ? ' running' : ''}`;
     // Its Stop sits beside the row's button, over the end of its title line, while it can be stopped from here.
     const stop = p?.stop && a.agentId ? stopButtonHtml(a.agentId, stopName(a.type, a.description), 'row', p.stop === 'stopping') : '';
-    // Held by its place in the order the subagents started, not by its run id: a row has no id until its run's log
-    // has been read, and one that gets it while held must still be found (SA-299).
-    const hold = holdKey(String(order));
+    // Held by its Agent call's id, not by its run id: a row has no run id until its run's log has been read, and one
+    // that gets it while held must still be found (SA-299). Not by its place in the list either: a second process
+    // writing the same session can put an earlier call ahead of it. Its place only for a call with no id.
+    const hold = holdKey(a.callId ? `call:${a.callId}` : `order:${order}`);
     return a.agentId
       ? `<li${stop ? ' class="has-stop"' : ''}${hold}><button class="${cls}" data-cmd="openSubagent" data-arg="${escapeHtml(a.agentId)}" data-agent="${escapeHtml(a.agentId)}" title="Open this run's full log.${escapeHtml(tip)}">${body}</button>${stop}</li>`
       : `<li${hold}><div class="${cls} static">${body}</div></li>`;
@@ -5097,14 +5098,15 @@ export function renderSideSections(ins: SessionInsights, cwd: string, progress?:
    * behind Show more however long the list, grouped and held as the Subagents section is (subagentsSection).
    */
   const todosSection = () => {
-    // A to-do has no id: it is held by its text and, for a text written twice, which one it is, counted in the order
+    // A to-do TaskCreate made is held by its task id, which a rename keeps. One from a whole list (TodoWrite and the
+    // like) has no id: it is held by its text and, for a text written twice, which one it is, counted in the order
     // Claude wrote them, so the count is the same whichever group each is drawn in (SA-299).
     const seen = new Map<string, number>();
     const rows = ins.todos.map((t) => {
       const nth = (seen.get(t.text) ?? 0) + 1;
       seen.set(t.text, nth);
       return {
-        html: `<li${holdKey(`${nth}:${t.text}`)}><div class="side-row static todo ${t.status}"><i class="codicon codicon-${TODO_ICONS[t.status]}" title="${TODO_LABELS[t.status]}"></i><span class="side-main">${escapeHtml(t.text)}</span></div></li>`,
+        html: `<li${holdKey(t.taskId ? `task:${t.taskId}` : `text:${nth}:${t.text}`)}><div class="side-row static todo ${t.status}"><i class="codicon codicon-${TODO_ICONS[t.status]}" title="${TODO_LABELS[t.status]}"></i><span class="side-main">${escapeHtml(t.text)}</span></div></li>`,
         active: t.status === 'active',
       };
     });

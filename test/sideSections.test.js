@@ -38,8 +38,10 @@ const insights = (over) => ({
   ...over,
 });
 const agentId = (n) => `a${String(n).padStart(16, '0')}`;
+/** The tool_use id of the Agent call that started the `n`th subagent. */
+const callId = (n) => `toolu_call${String(n).padStart(4, '0')}`;
 /** `n` subagents in the order they started, each with a run log read. */
-const subagents = (n) => Array.from({ length: n }, (_, i) => ({ type: 'Explore', description: `Task ${i + 1}`, agentId: agentId(i + 1) }));
+const subagents = (n) => Array.from({ length: n }, (_, i) => ({ type: 'Explore', description: `Task ${i + 1}`, callId: callId(i + 1), agentId: agentId(i + 1) }));
 const progress = (running) =>
   new Map(
     Array.from({ length: 12 }, (_, i) => [
@@ -159,7 +161,7 @@ test('To-dos: with none in progress, the section is drawn exactly as before', ()
     const html = todosOf(renderSideSections(insights({ todos: list }), ''));
     const before = `<details class="side-section" data-section="todos" open>
       <summary><i class="codicon codicon-checklist"></i><span>To-dos <span class="side-progress">${list.filter((t) => t.status === 'done').length} of ${list.length} done</span></span><span class="side-count">${list.length}</span></summary>
-      <ul class="side-list">${list.map((t, i) => `<li${i < 8 ? '' : ' hidden data-extra'} data-hold="1:${t.text}"><div class="side-row static todo ${t.status}"><i class="codicon codicon-${icons[t.status]}" title="${labels[t.status]}"></i><span class="side-main">${t.text}</span></div></li>`).join('')}</ul>
+      <ul class="side-list">${list.map((t, i) => `<li${i < 8 ? '' : ' hidden data-extra'} data-hold="text:1:${t.text}"><div class="side-row static todo ${t.status}"><i class="codicon codicon-${icons[t.status]}" title="${labels[t.status]}"></i><span class="side-main">${t.text}</span></div></li>`).join('')}</ul>
       ${list.length > 8 ? `<button class="side-more" data-more>Show ${list.length - 8} more</button>` : ''}
     </details>`;
     assert.equal(html, before);
@@ -199,12 +201,12 @@ const holdRows = (before, after) => {
 test('Subagents: a row keeps its hold key when its run id arrives, so a held section shows it once', () => {
   // The 11th has started, but its run log has not been read: no id, so a static row in a flat list.
   const list = subagents(11);
-  const before = agentsOf(renderSideSections(insights({ subagents: [...list.slice(0, 10), { type: 'Explore', description: 'Task 11' }] }), '', progress([])));
-  assert.match(before, /<li hidden data-extra data-hold="10"><div class="side-row subagent-row static">/);
+  const before = agentsOf(renderSideSections(insights({ subagents: [...list.slice(0, 10), { type: 'Explore', description: 'Task 11', callId: callId(11) }] }), '', progress([])));
+  assert.match(before, /<li hidden data-extra data-hold="call:toolu_call0011"><div class="side-row subagent-row static">/);
   // Its log is read: it has an id, is running, and goes first under Running.
   const after = agentsOf(renderSideSections(insights({ subagents: list }), '', progress([11])));
   assert.equal(group(after, 'running').rows[0][0], 'Task 11');
-  assert.match(after, /<li data-hold="10"><button class="side-row subagent-row running" data-cmd="openSubagent" data-arg="a0000000000000011"/);
+  assert.match(after, /<li data-hold="call:toolu_call0011"><button class="side-row subagent-row running" data-cmd="openSubagent" data-arg="a0000000000000011"/);
   const held = holdRows(before, after);
   assert.deepEqual(held, list.map((a) => a.description), 'each subagent once, in the place it was');
 });
@@ -218,13 +220,13 @@ test('To-dos: two with the same text keep their keys in the order written, which
   const idle = todosOf(renderSideSections(insights({ todos: list(false) }), ''));
   const busy = todosOf(renderSideSections(insights({ todos: list(true) }), ''));
   // The second "Run the tests" is drawn first, under In progress, and is still the second.
-  assert.match(busy, /aria-labelledby="side-todos-active">[\s\S]*?<li data-hold="2:Run the tests"><div class="side-row static todo active">/);
-  assert.match(busy, /aria-labelledby="side-todos-others">[\s\S]*?<li data-hold="1:Run the tests"><div class="side-row static todo done">/);
+  assert.match(busy, /aria-labelledby="side-todos-active">[\s\S]*?<li data-hold="text:2:Run the tests"><div class="side-row static todo active">/);
+  assert.match(busy, /aria-labelledby="side-todos-others">[\s\S]*?<li data-hold="text:1:Run the tests"><div class="side-row static todo done">/);
   // Held while it starts (or once it is back in one list): each key names the same to-do in both draws, so a held
   // row is swapped for itself, the done one stays done, and the two never trade places.
   const statuses = (html) => [...html.matchAll(/data-hold="([^"]*)"><div class="side-row static todo (\w+)"/g)].map((m) => [m[1], m[2]]);
-  assert.deepEqual(statuses(idle), [['1:Run the tests', 'done'], ['1:Fix the parser', 'done'], ['2:Run the tests', 'pending']]);
-  assert.deepEqual(statuses(busy), [['2:Run the tests', 'active'], ['1:Run the tests', 'done'], ['1:Fix the parser', 'done']]);
+  assert.deepEqual(statuses(idle), [['text:1:Run the tests', 'done'], ['text:1:Fix the parser', 'done'], ['text:2:Run the tests', 'pending']]);
+  assert.deepEqual(statuses(busy), [['text:2:Run the tests', 'active'], ['text:1:Run the tests', 'done'], ['text:1:Fix the parser', 'done']]);
 });
 
 test('Held sections: every row of Subagents and To-dos has a hold key, unique in its section', () => {
@@ -237,4 +239,68 @@ test('Held sections: every row of Subagents and To-dos has a hold key, unique in
     assert.ok(keys.every((k) => k !== undefined), `a row with no key: ${lis.find((li) => !li.includes('data-hold'))}`);
     assert.equal(new Set(keys).size, n, 'keys repeat');
   }
+});
+
+// The rows' hold keys as the log gives them: parsed and collected the way the panel does.
+const { parseTranscript } = require('../out/sessionParser');
+const { collectInsights } = require('../out/insights');
+const fromLog = (records) => collectInsights(parseTranscript(records.map((r) => JSON.stringify(r)).join('\n') + '\n'));
+/** [hold key, row text] for each row of a section, in the order drawn. */
+const holdKeys = (section) => [...section.matchAll(/<li[^>]*? data-hold="([^"]*)"[^>]*>[\s\S]*?<span class="side-main">([^<]*)<\/span>/g)].map((m) => [m[1], m[2]]);
+
+test('Subagents: in a forked log, an Agent call placed ahead of a held row leaves every row its key', () => {
+  // Two Claude Code processes write one session. A asks, starts a subagent; B asks, starts one; then A's second
+  // Agent call lands, parented on A's turn, so the parser puts it under A's prompt, ahead of B's.
+  const prompt = (uuid, parentUuid, content) => ({ type: 'user', uuid, parentUuid, message: { role: 'user', content } });
+  const agent = (uuid, parentUuid, id, description) => ({
+    type: 'assistant',
+    uuid,
+    parentUuid,
+    message: { id: `msg_${id}`, role: 'assistant', content: [{ type: 'tool_use', id, name: 'Agent', input: { subagent_type: 'Explore', description } }] },
+  });
+  const result = (uuid, parentUuid, id) => ({ type: 'user', uuid, parentUuid, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: 'done' }] } });
+  const log = [
+    prompt('u-a', null, 'Question A'),
+    agent('c-a1', 'u-a', 'toolu_fa1', 'A first'),
+    result('r-a1', 'c-a1', 'toolu_fa1'),
+    prompt('u-b', 'r-a1', 'Question B'),
+    agent('c-b1', 'u-b', 'toolu_fb1', 'B agent'),
+    result('r-b1', 'c-b1', 'toolu_fb1'),
+  ];
+  const forked = [...log, agent('c-a2', 'r-a1', 'toolu_fa2', 'A late')];
+  const before = fromLog(log);
+  const after = fromLog(forked);
+  assert.deepEqual(before.subagents.map((a) => a.description), ['A first', 'B agent']);
+  assert.deepEqual(after.subagents.map((a) => a.description), ['A first', 'A late', 'B agent'], 'the late call is placed under its own prompt');
+  const keysBefore = new Map(holdKeys(agentsOf(renderSideSections(before, ''))));
+  const keysAfter = new Map(holdKeys(agentsOf(renderSideSections(after, ''))));
+  for (const [key, text] of keysBefore) {
+    assert.equal(keysAfter.get(key), text, `the row held as ${key} is still ${text}`);
+  }
+  assert.equal(keysAfter.size, 3);
+  const html = agentsOf(renderSideSections(after, ''));
+  assert.deepEqual(holdRows(agentsOf(renderSideSections(before, '')), html), ['A first', 'B agent', 'A late'], 'held: each once, the new one at the end');
+});
+
+test('Subagents: a call with no tool_use id is held by its place in the order they started', () => {
+  const html = agentsOf(renderSideSections(insights({ subagents: [{ type: 'Explore', description: 'No id' }, ...subagents(1)] }), ''));
+  assert.deepEqual(holdKeys(html), [['order:0', 'No id'], [`call:${callId(1)}`, 'Task 1']]);
+});
+
+test('To-dos: one TaskCreate made keeps its key when TaskUpdate renames it, so a held section shows it once', () => {
+  const call = (id, name, input) => ({ type: 'assistant', uuid: `c-${id}`, message: { id: `msg_${id}`, role: 'assistant', content: [{ type: 'tool_use', id, name, input }] } });
+  const result = (id, content) => ({ type: 'user', uuid: `r-${id}`, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content }] } });
+  const log = [
+    { type: 'user', uuid: 'u-1', message: { role: 'user', content: 'Plan it' } },
+    call('t1', 'TaskCreate', { subject: 'Write the parser' }),
+    result('t1', 'Task #1 created successfully: Write the parser'),
+    call('t2', 'TaskCreate', { subject: 'Run the tests' }),
+    result('t2', 'Task #2 created successfully: Run the tests'),
+  ];
+  const renamed = [...log, call('t3', 'TaskUpdate', { taskId: '1', subject: 'Write the new parser', status: 'in_progress' }), result('t3', 'Updated task #1')];
+  const before = todosOf(renderSideSections(fromLog(log), ''));
+  const after = todosOf(renderSideSections(fromLog(renamed), ''));
+  assert.deepEqual(holdKeys(before), [['task:1', 'Write the parser'], ['task:2', 'Run the tests']]);
+  assert.deepEqual(holdKeys(after), [['task:1', 'Write the new parser'], ['task:2', 'Run the tests']]);
+  assert.deepEqual(holdRows(before, after), ['Write the new parser', 'Run the tests'], 'each once, renamed in place');
 });

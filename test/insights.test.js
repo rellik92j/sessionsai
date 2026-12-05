@@ -51,7 +51,7 @@ test('insights: files, commits, PRs, skills, commands, subagents, web, MCP, prom
   assert.deepEqual(ins.pullRequests, ['https://github.com/me/repo/pull/42']);
   assert.deepEqual(ins.skills, [{ name: 'ship-change', count: 1 }]);
   assert.deepEqual(ins.commands, [{ name: '/start-change', count: 1 }]);
-  assert.deepEqual(ins.subagents, [{ type: 'Explore', description: 'Find callers' }]);
+  assert.deepEqual(ins.subagents, [{ type: 'Explore', description: 'Find callers', callId: 't8' }]);
   assert.deepEqual(ins.web, [{ kind: 'fetch', text: 'https://example.com/doc' }]);
   assert.deepEqual(ins.mcpServers, [{ name: 'Gmail', count: 1 }]);
   assert.equal(ins.failedTools, 2);
@@ -140,8 +140,8 @@ test('todo list: TodoWrite replaces it, TaskCreate/TaskUpdate change one item', 
       result('u2', 'Updated task #2 status'),
     ),
     [
-      { text: 'Plan', status: 'done' },
-      { text: 'Build', status: 'active' },
+      { text: 'Plan', status: 'done', taskId: '1' },
+      { text: 'Build', status: 'active', taskId: '2' },
     ],
   );
   assert.deepEqual(todos(call('m1', 'update_todo', { todos: '- [x] One\n- [ ] Two' }), result('m1', 'ok')), [
