@@ -1,4 +1,5 @@
-# Every pull request to main, and every push to main: install, build, run the tests, and check what would ship.
+# Every pull request to main, and every push to main: install, build, run the tests with coverage, and check what
+# would ship.
 name: Test
 
 on:
@@ -34,13 +35,54 @@ jobs:
 
       - run: npm ci
 
-      # Compiles, bundles dist/extension.js, then runs test/*.test.js (including activation.test.js against the
-      # bundle). realData.test.js skips itself here: the runner has no ~/.claude/projects.
-      - run: npm test
+      # `npm test` with coverage on, so the suite runs once: compiles, bundles dist/extension.js, then runs
+      # test/*.test.js (including activation.test.js against the bundle). realData.test.js skips itself here: the
+      # runner has no ~/.claude/projects. It fails exactly when a test fails; there is no coverage threshold.
+      # The figures go to coverage/ (settings in scripts/coverage.config.js).
+      - name: Run the tests with coverage
+        id: tests
+        run: npm run coverage
+
+      # The overall figures and a table per file, on the run's summary page. Shown even when a test failed, with a
+      # note that the figures are partial. Never fails the job.
+      - name: Coverage summary
+        if: ${{ !cancelled() && hashFiles('coverage/coverage-summary.md') != '' }}
+        continue-on-error: true
+        env:
+          TESTS_OUTCOME: ${{ steps.tests.outcome }}
+        run: |
+          {
+            cat coverage/coverage-summary.md
+            if [ "$TESTS_OUTCOME" != success ]; then
+              echo
+              echo '> Some tests failed, so these figures are lower than usual.'
+            fi
+            echo
+            echo '### Per file'
+            echo
+            # Drop the report's own title, already printed above.
+            tail -n +2 coverage/coverage-details.md
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # lcov.info as a run artifact, kept 14 days. The runner is Windows, so its paths come out as src\agents.ts:
+      # they are turned into forward slashes first, which tools on every OS read.
+      - name: Use forward slashes in lcov.info
+        if: ${{ !cancelled() && hashFiles('coverage/lcov.info') != '' }}
+        continue-on-error: true
+        run: sed -i '/^SF:/s:[\\]:/:g' coverage/lcov.info
+      - name: Upload lcov.info
+        if: ${{ !cancelled() && hashFiles('coverage/lcov.info') != '' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-lcov
+          path: coverage/lcov.info
+          retention-days: 14
 
       # The rules live in scripts/check-package.mjs, which every local `vsce package` also runs (vscode:prepublish).
       # Here it can only catch a .vscodeignore rule going missing: gitignored local-only folders (.claude/, .tmp/)
       # never exist on the runner. A real file in one of them is caught when packaging locally, where releases are built.
+      # coverage/, written by the test step above, does exist here, so its rule is checked against real files.
       - name: Check what the .vsix would contain
         run: node scripts/check-package.mjs --list
 

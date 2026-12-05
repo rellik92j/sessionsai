@@ -10,7 +10,7 @@
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { assert, copied, events, frameWith, logPath, MARKDOWN_PREVIEW, markdownPreviewOpen, openCommandPalette, openTranscript, resetWorkbench, scrolledWebviews, sidebar, tab, textDiffOriginal, textDiffShows, transcript, waitFor, withEditorAssociations } from '../harness.mjs';
+import { assert, copied, events, frameWith, logPath, MARKDOWN_PREVIEW, markdownPreviewOpen, openCommandPalette, openTranscript, resetWorkbench, scrolledWebviews, sidebar, tab, textDiffOriginal, textDiffShows, transcript, waitFor, waitForKeyboard, withEditorAssociations } from '../harness.mjs';
 
 // ---------- building logs ----------
 
@@ -386,6 +386,7 @@ function writeLog(cwd, log, prompt = WRITE_PROMPT) {
 
 const EDIT_DIFF_PROMPT = 'E2E transcript open an edit in the diff editor';
 const EDIT_DIFF_MD_PROMPT = 'E2E transcript open a markdown edit in the diff editor';
+const EDIT_DIFF_AGAIN_PROMPT = 'E2E transcript open diffs beside the transcript';
 const APP_BEFORE = 'export const name = "app";\nconst port = 3000;\n// a line far from the change\nexport {};\n';
 
 /**
@@ -1352,10 +1353,9 @@ export default {
           const diffTab = ctx.page.locator('.tabs-container .tab', { hasText: title });
           await waitFor(`the diff tab "${title}" to open`, async () => (await diffTab.count()) === 1, 10_000);
         };
-        // Open diff opens beside the active editor group, and VS Code learns that a webview was clicked only from a check
-        // every 250 ms. When the second Open diff reaches the extension before that check, the first diff's group is
-        // still the active one and the second diff opens in a third group beside it, not in its place (SA-263). So each
-        // check reads the diff editor whose tab has the title just opened, not the first one in the window.
+        // Each check reads the diff editor whose tab has the title just opened, not the first one in the window: until
+        // SA-268, a second Open diff that reached the extension before VS Code's 250 ms check of the webview's focus
+        // opened in a third group, beside the first diff's (SA-263).
         // The two sides of a diff editor are also filled separately, so the left side is waited for, not read once: read
         // once, a reused tab can still show the previous diff there (SA-224).
         const leftSide = async (title, what, ok) => {
@@ -1378,6 +1378,66 @@ export default {
         await openDiff(1, second);
         await waitFor("a text diff editor with the edit's new text on its right", () => textDiffShows(ctx.page, 'export const name = "server";', second), 10_000);
         await leftSide(second, 'the left side to be the replaced text alone', (t) => t.includes('export const name = "app";') && !t.includes('const port'));
+      },
+    },
+    {
+      // A diff opened from the transcript while VS Code still has the last diff's group as the active one goes beside
+      // the transcript all the same, in place of that diff, not in a third group (SA-268). VS Code makes a clicked
+      // webview's group active only once a check it runs every 250 ms sees the click, so a second Open diff clicked
+      // straight after the first can reach the extension first. The second and third clicks here are the button's own
+      // click() in the page, which sends the same message and never gives the page the focus, so VS Code never sees
+      // them and the first diff's group stays the active one: the case a quick click hits now and then, every time.
+      name: 'transcript-edit-diff-beside-transcript',
+      prompt: EDIT_DIFF_AGAIN_PROMPT,
+      log: (info) => logOf(info, (log) => editDiffLog(info.cwd, log, EDIT_DIFF_AGAIN_PROMPT)),
+      async run(ctx) {
+        await openTranscript(ctx);
+        const frame = await page(ctx);
+        // Session details' Show this session's edits on app.ts. The panel stays shut, since in a narrow window it lies
+        // over the rows: the button's click() needs no panel open.
+        const changed = frame.locator('details[data-section="changed"] li.has-actions', { hasText: 'app.ts' });
+        await waitFor('the changed file app.ts', async () => (await changed.count()) === 1);
+        // Both edit rows open, so their Open diff buttons are there.
+        const rows = frame.locator('details.tool');
+        for (const i of [0, 1]) {
+          await rows.nth(i).locator('summary').click();
+          await waitFor(`tool row ${i + 1} to open`, async () => rows.nth(i).evaluate((el) => el.open));
+        }
+        /** Each editor group, left to right: its tabs' titles and whether it is the active group. */
+        const groups = () =>
+          ctx.page.evaluate(() =>
+            [...document.querySelectorAll('.part.editor .editor-group-container')].map((g) => ({
+              active: g.classList.contains('active'),
+              tabs: [...g.querySelectorAll('.tabs-container .tab')].map((t) => (t.textContent || '').trim()),
+            })),
+          );
+        /** Waits for the diff titled `title` to be the one tab of a second group, beside the transcript's, and no third. */
+        const besideTranscript = async (title, what) => {
+          let last = [];
+          await waitFor(what, async () => {
+            last = await groups();
+            return last.length === 2 && last[0].tabs.some((t) => t.includes(ctx.title)) && last[1].tabs.length === 1 && last[1].tabs[0].includes(title);
+          }, 10_000).catch((err) => {
+            throw new Error(`${err.message}; the editor groups: ${JSON.stringify(last)}`);
+          });
+        };
+        // The first Open diff, a real click: the diff opens beside the transcript and its group becomes the active one.
+        const first = 'app.ts, edit 1 of 2';
+        await rows.nth(0).locator('button[data-cmd="openEditDiff"]').click();
+        await besideTranscript(first, 'the first diff to open beside the transcript');
+        await waitFor("the first diff's group to be the active one", async () => (await groups())[1]?.active === true);
+        await waitFor("the first diff's text", () => textDiffShows(ctx.page, 'const port = 8080;', first), 10_000);
+        // Show this session's edits on app.ts, with the first diff's group still the active one.
+        const whole = 'app.ts (before the session) ↔ after its 2 changes';
+        await changed.locator('button[data-cmd="showEdits"]').evaluate((b) => b.click());
+        await besideTranscript(whole, "the file's whole change to take the first diff's place");
+        assert((await groups())[1].active, "the whole change's group is the active one");
+        await waitFor("the whole change's text", () => textDiffShows(ctx.page, 'export const name = "server";', whole), 10_000);
+        // And the second edit's Open diff, on a row already open.
+        const second = 'app.ts, edit 2 of 2, changed text only';
+        await rows.nth(1).locator('button[data-cmd="openEditDiff"]').evaluate((b) => b.click());
+        await besideTranscript(second, "the second diff to take the whole change's place");
+        await waitFor("the second diff's text", () => textDiffShows(ctx.page, 'export const name = "server";', second), 10_000);
       },
     },
     {
@@ -1580,6 +1640,7 @@ export default {
           });
           // The reset before the scenario left no tab to reuse, so the click opens a new one.
           assert((await ctx.page.locator('.part.editor .tabs-container .tab').count()) === 0, 'the editor area is empty before the click');
+          const clicked = Date.now();
           await (await sidebar(ctx)).click(`.card[data-id$=":${ctx.id}"]`);
           await frameWith(ctx.page, `body[data-session*="${ctx.id}"][data-highlight]`, 'the transcript opened from the search');
           await waitFor('the matches to be marked', async () => (await count(ctx, 'mark.hit')) === 3);
@@ -1591,8 +1652,9 @@ export default {
           assert(!(await inView(ctx, 'mark.hit', 2)), 'the last match is further down, out of view');
           assert((await count(ctx, 'details.tool mark.hit')) === 0, 'a match inside a tool call is not marked');
           // F3 and Shift+F3 move between matches. The transcript opened into an empty editor area, so it is a new tab,
-          // and a new tab takes the keyboard once its page has loaded: no click into the page first (SA-61).
-          await waitFor('the new transcript tab to take the keyboard', async () => (await page(ctx)).evaluate(() => document.hasFocus()), 5_000);
+          // and a new tab takes the keyboard once its page has loaded: no click into the page first (SA-61). If another
+          // window took the OS focus meanwhile, waitForKeyboard takes it back (SA-274).
+          await waitForKeyboard(ctx, () => page(ctx), 'the new transcript tab to take the keyboard', clicked);
           const which = async () => (await text(ctx, '.findbar .find-count'))[0];
           const press = async (key) => (await page(ctx)).press('body', key);
           await press('F3');
@@ -2029,8 +2091,9 @@ export default {
           await waitFor('the level to reach the setting', async () => zoomInSettings(ctx) === 70, 5_000);
 
           // Ctrl+0 with the tab's page focused puts it back to 100%.
+          const clicked = Date.now();
           await (await page(ctx)).click('.hero h1');
-          await waitFor('the transcript to have the keyboard', async () => (await page(ctx)).evaluate(() => document.hasFocus()), 5_000);
+          await waitForKeyboard(ctx, () => page(ctx), 'the transcript to have the keyboard', clicked);
           await (await page(ctx)).press('body', 'Control+0');
           await waitZoom(ctx, 1, 'Ctrl+0 to reset the zoom to 100%');
           assert(await (await page(ctx)).evaluate(() => document.hasFocus()), 'Ctrl+0 left the keyboard in the transcript (it did not focus the side bar)');

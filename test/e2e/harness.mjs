@@ -486,6 +486,84 @@ export async function waitFor(what, check, timeout = 15_000, every = 150) {
 }
 
 /**
+ * Waits until the webview page `frame()` returns has the keyboard (`document.hasFocus()`), as a new transcript tab's page
+ * should once it has loaded. `since` is when the scenario opened the tab or clicked into the page.
+ *
+ * A webview's page has the keyboard only while VS Code's window is the one with the OS focus. Another window that takes
+ * it (another e2e run's VS Code, started while this one runs, or any other program) leaves every page here with
+ * `hasFocus()` false, however the extension focused the tab, and the wait used to time out (SA-274). So when the wait
+ * runs out and the window has lost the OS focus, this takes it back and waits once more, with a `note:` line. That hides
+ * no fault of the extension's: a window that gets the focus back gives the keyboard to whatever had it in the window, so
+ * a tab the extension never focused still fails. On a timeout the error says why: see `focusState`.
+ */
+export async function waitForKeyboard(ctx, frame, what, since, timeout = 5_000) {
+  const hasKeyboard = async () => (await frame()).evaluate(() => document.hasFocus());
+  try {
+    return await waitFor(what, hasKeyboard, timeout);
+  } catch (err) {
+    let last = err;
+    if ((await windowHasFocus(ctx)) === false) {
+      console.log(`     note: another window had the OS focus while waiting for ${what}; taking it back`);
+      await focusWindow(ctx);
+      try {
+        return await waitFor(what, hasKeyboard, timeout);
+      } catch (again) {
+        last = again;
+      }
+    }
+    throw new Error(`${last.message}; ${JSON.stringify(await focusState(ctx, since))}`);
+  }
+}
+
+/** Whether the scenario's VS Code window has the OS focus, as Electron's main process sees it; undefined if it cannot say. */
+async function windowHasFocus(ctx) {
+  const win = await ctx.app.browserWindow(ctx.page).catch(() => undefined);
+  return win?.evaluate((w) => w.isFocused()).catch(() => undefined);
+}
+
+/**
+ * Gives the scenario's VS Code window the OS focus back. Windows lets a program that is not in front only flash its
+ * taskbar button, so if `focus()` alone does not do it, the window is put on top for a moment first.
+ */
+async function focusWindow(ctx) {
+  const win = await ctx.app.browserWindow(ctx.page).catch(() => undefined);
+  if (!win) return;
+  await win.evaluate((w) => w.focus()).catch(() => undefined);
+  if (await waitFor('the window to take the focus', () => windowHasFocus(ctx), 1_000).catch(() => false)) return;
+  await win
+    .evaluate((w) => {
+      w.setAlwaysOnTop(true);
+      w.focus();
+      w.setAlwaysOnTop(false);
+    })
+    .catch(() => undefined);
+}
+
+/**
+ * Why a page has or has not the keyboard, for an error message (SA-274). `windowFocused` is whether the scenario's VS
+ * Code window has the OS focus now, as Electron's main process sees it. The workbench's own page cannot say: under
+ * Playwright its `document.hasFocus()` stays true, and so does `vscode.window.state.focused`, while another window has
+ * the focus. `focusOnLoad` is the extension's check when the tab's first page loaded (`focus-on-load` in
+ * src/transcriptPanel.ts, ms after `since`): whether the tab was active, the window's focus as the extension saw it, how
+ * often the keyboard went elsewhere since the tab opened, how long after it was set the page loaded, and whether it
+ * focused the tab again. `active` is the element of the workbench that has the focus (`IFRAME.webview` when a webview
+ * does).
+ */
+export async function focusState(ctx, since) {
+  const load = events(ctx.s)
+    .filter((e) => e.event === 'focus-on-load' && e.session === ctx.id && e.t >= since)
+    .at(-1);
+  const { t, i, event, session, ...focusOnLoad } = load ?? {};
+  return {
+    windowFocused: (await windowHasFocus(ctx)) ?? 'unknown',
+    focusOnLoad: load ? { at: t - since, ...focusOnLoad } : 'not recorded',
+    active: await ctx.page
+      .evaluate(() => (document.activeElement ? `${document.activeElement.tagName}.${String(document.activeElement.className).slice(0, 60)}` : null))
+      .catch((err) => err.message),
+  };
+}
+
+/**
  * The webview frame whose document has `selector`. VS Code puts each webview in two nested iframes; Playwright lists
  * every frame, so this finds the inner one by what is in it rather than by VS Code's own markup.
  */
@@ -864,11 +942,9 @@ export async function withEditorAssociations(ctx, associations, fn) {
  * Monaco draws spaces as no-break spaces; they come back as spaces.
  *
  * With `title`, only the diff editor in the editor group whose tab in front has `title` in it is read. Without it, the
- * first and last `.view-lines` in the whole window are, which is right only while one diff editor is open. Open diff
- * opens beside the active editor group, and VS Code makes a clicked webview's group active only once a check it runs
- * every 250 ms sees the click. When the extension opens a second diff before that, it opens in a third group instead of
- * replacing the first diff, and the window's first `.view-lines` is still the first diff's left side (SA-263). So a
- * scenario that opens more than one diff passes the title of the one it just opened.
+ * first and last `.view-lines` in the whole window are, which is right only while one diff editor is open. A diff left
+ * open in another group (as a second Open diff once was, SA-263) would otherwise be read in place of the one just
+ * opened, so a scenario that opens more than one diff passes the title of the one it just opened.
  */
 const textDiffSides = (page, title) =>
   page.evaluate((t) => {

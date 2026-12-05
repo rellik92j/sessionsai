@@ -103,8 +103,8 @@ Windows is where it has been run. The harness has a POSIX terminal stub too, but
   runs `fn`, and removes them again. With `MARKDOWN_PREVIEW` (`*.md` to the markdown preview), it is how a scenario
   checks that a diff opens as a text diff (`textDiffShows`, `textDiffOriginal`) and not in the preview
   (`markdownPreviewOpen`). Without a title those two read the first diff editor in the window; a scenario that opens
-  more than one diff passes the title of the one it just opened, because a second diff can open in a group of its own
-  instead of replacing the first (see `transcript-open-edit-diff` below).
+  more than one diff passes the title of the one it just opened, so a diff left open in another group is never read
+  instead (see `transcript-open-edit-diff` below).
 - **Reveal Log** (Reveal Log in File Explorer, from a card's menu or the transcript's ⌄) never opens the system's file
   manager in a test: when the environment variable `SESSIONSAI_E2E_REVEAL` names a file, the extension appends a
   `reveal-log` line (with `file`) there instead (`revealInOS` in `src/extension.ts`). The harness points it at the
@@ -212,6 +212,27 @@ sidebar search box in `transcript-search-highlights` (SA-70). A key pressed on t
 that has happened, since `body` cannot take focus, so a scenario that presses keys in a new transcript first waits until
 the page's `document.hasFocus()` is true, as `transcript-search-highlights` does before F3. It does not click into the
 page: that would hide a tab that never took the keyboard.
+
+That wait is `waitForKeyboard(ctx, frame, what, since)` in `harness.mjs`. A webview's page has the keyboard only while VS
+Code's window has the OS focus. When another window takes it (another e2e run's VS Code, started while this one runs, or
+any other program), every page in the window reads `document.hasFocus()` false, however the extension focused the tab.
+`transcript-search-highlights` timed out that way twice while other workers' e2e runs were going (SA-274), and a second
+window opened and focused in the test's VS Code before the click gives the same failure and the same screenshot. In
+that reproduction the window could not see the loss for itself: the workbench page's `document.hasFocus()` stayed true,
+and so did `vscode.window.state.focused`, so the extension counted the window as focused and focused the tab as it
+should. Only Electron's main process knew (`BrowserWindow.isFocused()`). So when the wait runs out and the window has lost the OS focus, `waitForKeyboard` gives it
+back (`focus()`, then on top for a moment if Windows only flashes the taskbar button) and waits once more, with a
+`note: another window had the OS focus` line. That hides nothing the extension does wrong: a window that gets the focus
+back gives the keyboard to whatever had it inside the window, so a tab the extension never focused still fails. A
+timeout names the window's focus, the element that has the focus in the workbench, and the extension's own check when
+the page loaded: the extension appends a `focus-on-load` line to the events file (`session`, `first`, `active`,
+`windowFocused`, `focusMovesSinceOpen`, `sinceSetMs`, `refocused`), in development mode only (`e2eRecord` in
+`src/e2eEnv.ts`).
+
+Two other causes were checked and did not fit. A slow page: with sixteen busy processes running (in one run at
+above-normal priority), or beside other e2e runs, the page loaded 170 to 765 ms after it was set, well inside
+`FOCUS_ON_LOAD_MS`, and the tab was focused each time. And the re-focus skipped because the window lost focus: in the
+reproduction VS Code never reported the loss, so `focusMoves` did not change and the extension did focus the tab.
 
 Opening a new tab also takes longer than switching the preview tab, so what a click or double-click sets off lands
 later. A double-click is two clicks and then the double-click: the first click opens the preview tab, and the
@@ -547,7 +568,8 @@ Area `transcript`, `test/e2e/scenarios/transcript.mjs`, reading a session as a c
 | `transcript-question-endings` | Three logged AskUserQuestion calls that ended the other ways (SA-252). Text typed instead of picking (`response`) shows as the reply under a muted "Typed reply" label, and the card says Answered. A request for more questions (`followUp`) keeps the answer so far ("Gravel") and the typed text and says Asked for more questions, not Answered. A card that went idle (`afkTimeoutMs` 120000) keeps the selection ("Small") and says "No response after 2 min" and that Claude went on with what was selected, with no result text shown. |
 | `transcript-edit-line-numbers` | An Edit whose result logs a `structuredPatch` of two hunks: opened, its rows are context, removed and added lines with the old and new line numbers in the gutter and `⋯` between the hunks, the changed words marked; removed, added and context lines and a marked word each have their own colour. A second Edit of 241 changed lines shows 200 rows, "… 41 more lines", and "−1 +240" in its label. |
 | `transcript-write-rows` | A Write that created its file (`type: "create"`) shows its content as added lines numbered from 1; a Write that overwrote it (`type: "update"`) shows the logged diff against the file before. Neither shows its JSON input. |
-| `transcript-open-edit-diff` | Two Edits of a file that is not on disk and in no repository. Open diff on the first, whose log has the file before (`originalFile`), opens a text diff tab titled `app.ts, edit 1 of 2`: the whole file before on the left, with a line the edit did not touch, and the file after on the right. Open diff on the second, whose log has no file before, opens `app.ts, edit 2 of 2, changed text only`: the replaced text alone on the left, the replacement on the right. The second diff usually replaces the first in its tab, but now and then opens in a third group beside it: Open diff opens beside the active group, and VS Code makes the transcript's group active again only when a check it runs every 250 ms sees the click in the page. So each check reads the diff editor with the title just opened. |
+| `transcript-open-edit-diff` | Two Edits of a file that is not on disk and in no repository. Open diff on the first, whose log has the file before (`originalFile`), opens a text diff tab titled `app.ts, edit 1 of 2`: the whole file before on the left, with a line the edit did not touch, and the file after on the right. Open diff on the second, whose log has no file before, opens `app.ts, edit 2 of 2, changed text only`: the replaced text alone on the left, the replacement on the right. Each check reads the diff editor with the title just opened, so a first diff still in the window is never read instead. |
+| `transcript-edit-diff-beside-transcript` | The same session, with Session details open and both edit rows open. Open diff on the first edit (a real click) opens `app.ts, edit 1 of 2` in a second group, which becomes the active one. Then, with that group still active, Show this session's edits on `app.ts` and the second edit's Open diff each take the last diff's place in that group: two groups throughout, the transcript's and one diff. Those two clicks are the buttons' own `click()` in the page, which never gives the page the focus, so VS Code never makes the transcript's group active: the state a second click hits when it reaches the extension before VS Code's 250 ms check of the webview's focus. With `ViewColumn.Beside` they opened a third group. |
 | `transcript-open-edit-diff-markdown` | With `*.md` associated to the markdown preview (`withEditorAssociations`), Open diff on a Write that overwrote `NOTES.md` opens `NOTES.md, edit 2 of 2` as a text diff editor, the file before on the left and after on the right, with no markdown preview. |
 | `transcript-jump-to-latest` | A transcript opens at its bottom with no jump button; scrolled up, the button shows, and clicking it goes back to the bottom. |
 | `transcript-mid-turn-and-session-messages` | A prompt logged as a queued command shows with the "sent mid-turn" pill (a typed one does not); another session's message is a card with its sender, "session message" pill and text. |
