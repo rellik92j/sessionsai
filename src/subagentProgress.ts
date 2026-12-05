@@ -5,7 +5,7 @@
 
 import * as fs from 'fs/promises';
 import * as path from 'path';
-import { shortModelName } from './chatView';
+import { shortModelName } from './modelNames';
 import { oneLine } from './sessionParser';
 import { UsageCollector } from './usage';
 

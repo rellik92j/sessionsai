@@ -207,17 +207,8 @@ export function questionAnswers(questions: readonly AskQuestion[], picks: unknow
 
 // ---------- the model (doc section 16) ----------
 
-/**
- * The models the chat's model picker offers, as `claude --model` and the `set_model` control request take them: each
- * alias is the latest model of its family, so the list does not go stale. The picker also shows the model the session
- * runs on when that is not one of these (a full name, from `init` or the log).
- */
-export const CHAT_MODELS: readonly { id: string; label: string }[] = [
-  { id: 'opus', label: 'Opus' },
-  { id: 'sonnet', label: 'Sonnet' },
-  { id: 'haiku', label: 'Haiku' },
-  { id: 'fable', label: 'Fable' },
-];
+// The picker's models live in modelNames.ts, which imports nothing; they are still reachable from here.
+export { CHAT_MODELS } from './modelNames';
 
 /**
  * Whether `v` can be passed as a model: an alias or a full name (`claude-opus-5-5`, `claude-opus-5-5[1m]`, a provider's
