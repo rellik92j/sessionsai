@@ -86,7 +86,7 @@ import {
   toDurationId,
   usd,
 } from './keepWarmView';
-import { LiveProcess, LiveSessions, LiveTaskProgress, liveWarning, readRunningTasks, renderLiveNotice, RunningTask, settleWaitingFromDisk, tasksOf, trackTasks, unorphaned } from './liveSessions';
+import { LiveProcess, liveProc, LiveSessions, LiveTaskProgress, liveTasks, liveWarning, readRunningTasks, renderLiveNotice, RunningTask, SessionLive, settleWaitingFromDisk, tasksOf, trackTasks, unorphaned } from './liveSessions';
 import { launchFolder } from './launchFolder';
 import { changeCounts, editChange, renderChange } from './lineDiff';
 import { canOpenEditDiff, changesByFile, editDiffCalls, editDiffTitle, readEditSides, readWholeChange, readWholeChanges, wholeChangeTitle } from './loggedEdits';
@@ -1095,14 +1095,20 @@ export class TranscriptPanels {
     return isClaude(session) ? this.hooks.live?.forSession(session.id) ?? [] : [];
   }
 
+  /**
+   * Who has the session open, as the Live notice and the Agents row both see it (SA-308): the other processes, this
+   * window's chat, and every holder. Nobody for a session not Claude Code's.
+   */
+  private sessionLive(session: SessionInfo): SessionLive {
+    return (isClaude(session) && this.hooks.live?.sessionLive(session.id, this.chatPids())) || { elsewhere: [], holders: [] };
+  }
+
   /** The notice for the tab: where else the session is live and what it still runs, or what this tab's chat runs. */
   private liveHtml(tab: TranscriptTab): string {
     if (tab.run || !isClaude(tab.session) || !this.hooks.live) {
       return '';
     }
-    const elsewhere = this.liveElsewhere(tab.session);
-    const own = elsewhere.length ? undefined : this.hooks.live.ownFor(tab.session.id, this.chatPids());
-    return renderLiveNotice(elsewhere, own, tab.tasks ?? [], this.withShellStops(tab));
+    return renderLiveNotice(this.sessionLive(tab.session), tab.tasks ?? [], this.withShellStops(tab));
   }
 
   /**
@@ -1175,14 +1181,13 @@ export class TranscriptPanels {
       return undefined;
     }
     tab.progress ??= new SubagentProgressReader();
-    const elsewhere = this.liveElsewhere(session);
-    const proc = elsewhere[0] ?? this.hooks.live?.ownFor(session.id, this.chatPids());
+    const held = this.sessionLive(session);
     // A run's tab has no chat: the session's tab in this window may have one.
     const chatTab = tab.run ? this.tabs().find((t) => !t.run && !t.disposed && sessionKey(t.session) === sessionKey(session) && (t.chat ?? t.ending)) : tab;
-    const live = !!proc || !!(chatTab?.chat ?? chatTab?.ending);
-    // A task a resuming process called unfinished runs only while a process from before its launch holds the session.
-    const holders = this.holders(session);
-    const tasks = proc ? tasksOf(tab.tasks ?? [], proc, holders) : unorphaned(tab.tasks ?? [], holders);
+    const live = !!liveProc(held) || !!(chatTab?.chat ?? chatTab?.ending);
+    // The tasks the Live notice lists too (SA-308): one a resuming process called unfinished runs only while a process
+    // from before its launch holds the session.
+    const tasks = liveTasks(held, tab.tasks ?? []);
     const dir = path.join(path.dirname(session.filePath), session.id, 'subagents');
     // A running subagent can be stopped from here only through this window's chat with the session (SA-280).
     const stopper = this.canStopSubagents(session);
