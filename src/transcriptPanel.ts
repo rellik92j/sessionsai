@@ -2093,6 +2093,9 @@ export class TranscriptPanels {
           break;
         }
         case 'chatSend': {
+          // An e2e scenario whose first message never starts the stand-in can tell from these where the send stopped
+          // (SA-293): here, waiting for an ended chat (chat-send-closed), in the checks (may-start-chat), or after.
+          e2eRecord({ event: 'chat-send', session: tab.session.id, chars: typeof msg.text === 'string' ? msg.text.length : null, chat: !!tab.chat, active: !!tab.chat?.active });
           // `/clear` would move the chat to a new session this tab does not show (doc section 13): it stays in the box,
           // and the tab says why and offers Continue in new session.
           if (isClaude(tab.session) && typeof msg.text === 'string' && isClearCommand(msg.text)) {
@@ -2144,6 +2147,7 @@ export class TranscriptPanels {
             typeof images !== 'string' &&
             (!!text.trim() || images.length > 0) &&
             (await this.chatSend(tab, images.length ? { text, images } : { text }, stale ? undefined : msg.permissionMode, accepted));
+          e2eRecord({ event: 'chat-send-done', session: tab.session.id, ok: !!ok, answered });
           if (ok) {
             accepted();
           } else if (!answered) {
@@ -2416,7 +2420,9 @@ export class TranscriptPanels {
         accepted();
         this.postChat(tab);
       }
+      const closing = Date.now();
       await this.closed(key);
+      e2eRecord({ event: 'chat-send-closed', session: session.id, waited: waits, ms: Date.now() - closing });
       // A waiting message can be taken back meanwhile (the session was let go of elsewhere): it is in the box again.
       const ok = (!waits || tab.waiting === texts) && !tab.disposed && (await this.mayStartChat(tab));
       if (waits && tab.waiting === texts) {
@@ -2638,9 +2644,26 @@ export class TranscriptPanels {
    * the session is open in a terminal (Remote Control's tab notice), so the user is not told twice.
    */
   private async mayStartChat(tab: TranscriptTab, terminalToast = true): Promise<boolean> {
+    // In an e2e run each step that can wait is recorded as it starts, so a send that never comes back shows the step it
+    // stopped in, and the end gives the answer and the check that gave it (SA-293).
+    const started = Date.now();
+    const step = (phase: string, extra: Record<string, unknown> = {}) =>
+      e2eRecord({ event: 'may-start-chat', session: tab.session.id, phase, ms: Date.now() - started, ...extra });
+    step('start');
+    const result = await this.startChecks(tab, terminalToast, step);
+    step('end', { ok: result.ok, why: result.why });
+    return result.ok;
+  }
+
+  /** mayStartChat's checks, with the one that decided (`why`). `step` records a step that can wait, as it starts. */
+  private async startChecks(
+    tab: TranscriptTab,
+    terminalToast: boolean,
+    step: (phase: string, extra?: Record<string, unknown>) => void,
+  ): Promise<{ ok: boolean; why: string }> {
     if (tab.draft) {
       // A new session has no log, terminal or other process yet: nothing else can be writing it.
-      return true;
+      return { ok: true, why: 'draft' };
     }
     const session = tab.session;
     const tool = SOURCES[sourceOf(session)].label;
@@ -2652,9 +2675,10 @@ export class TranscriptPanels {
     const terminal = this.hooks.terminalFor?.(session);
     // Sent to a terminal from a tab (SA-218): the tab's notice says so and offers the way back, so no toast does.
     if ((terminal && !terminalToast) || this.terminalOut.has(sessionKey(session))) {
-      return false;
+      return { ok: false, why: 'terminal-out' };
     }
     if (terminal) {
+      step('terminal-toast');
       const choice = await vscode.window.showWarningMessage(
         `This session is open in a terminal. Chatting here as well would put two ${tool} processes on one session, and they fork its log. Send your message in that terminal, or close it first.`,
         'Show Terminal',
@@ -2662,33 +2686,37 @@ export class TranscriptPanels {
       if (choice === 'Show Terminal') {
         terminal.show();
       }
-      return false;
+      return { ok: false, why: 'terminal' };
     }
     // Another Claude Code process has the session open, even one idle at its prompt that has not written for minutes.
     if (this.hooks.live) {
+      step('live-refresh');
       await this.hooks.live.refresh();
       const elsewhere = this.liveElsewhere(session);
+      step('live-refreshed', { elsewhere: elsewhere.map((p) => p.pid) });
       if (elsewhere.length) {
         const log = await fs.readFile(session.filePath, 'utf8').catch(() => '');
+        step('live-dialog');
         const choice = await vscode.window.showWarningMessage(
           liveWarning(session.title, elsewhere[0], tasksOf(await readRunningTasks(log, session.filePath, session.id), elsewhere[0], this.holders(session)), 'Chatting here as well'),
           { modal: true },
           'Chat Anyway',
         );
-        return choice === 'Chat Anyway';
+        return { ok: choice === 'Chat Anyway', why: 'live-elsewhere' };
       }
     }
     const mtime = statSync(session.filePath, { throwIfNoEntry: false })?.mtimeMs ?? 0;
     const ownWrite = Math.max(tab.chat?.lastActivity ?? 0, this.ownActivity.get(sessionKey(session)) ?? 0) + 3000;
     if (Date.now() - mtime < RECENT_WRITE_MS && mtime > ownWrite) {
+      step('recent-write-dialog', { writtenMsAgo: Date.now() - mtime });
       const choice = await vscode.window.showWarningMessage(
         `This session's log was written ${Math.max(1, Math.round((Date.now() - mtime) / 1000))}s ago, so it may be open somewhere else (${isClaude(session) ? 'a terminal or the Claude Code chat' : 'a terminal'}). Two ${tool} processes on one session fork its log.`,
         { modal: true },
         'Chat Anyway',
       );
-      return choice === 'Chat Anyway';
+      return { ok: choice === 'Chat Anyway', why: 'recent-write' };
     }
-    return true;
+    return { ok: true, why: 'clear' };
   }
 
   /** Redraws the pending part of the chat soon, coalescing the many changes a streamed reply makes. */
@@ -4006,7 +4034,14 @@ function spawnChat(exe: string, args: string[], cwd: string | undefined) {
   cwd = cwd && launchFolder(cwd);
   const standIn = e2eEnv(STAND_IN_ENV);
   if (standIn && exe === standIn) {
-    return spawn(process.execPath, [standIn, ...args], { cwd, shell: false, windowsHide: true, stdio: 'pipe', env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } });
+    const child = spawn(process.execPath, [standIn, ...args], { cwd, shell: false, windowsHide: true, stdio: 'pipe', env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } });
+    // The stand-in notes `start` once it runs; these say whether it was started at all, and how it ended (SA-293).
+    const resume = args.indexOf('--resume');
+    const session = resume >= 0 ? args[resume + 1] : null;
+    e2eRecord({ event: 'chat-spawned', session, pid: child.pid ?? null });
+    child.on('error', (err) => e2eRecord({ event: 'chat-spawn-error', session, error: err.message }));
+    child.on('exit', (code, signal) => e2eRecord({ event: 'chat-exited', session, pid: child.pid ?? null, code, signal }));
+    return child;
   }
   return spawn(exe, args, { cwd, shell: false, windowsHide: true, stdio: 'pipe' });
 }

@@ -4,7 +4,7 @@
 
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { assert, chatHere, chatPicker, chatPickerEntries, chatPickerText, click, clickMenuItem, events, frameWith, logPath, logText, logged, MARKDOWN_PREVIEW, markdownPreviewOpen, modal, openChatPicker, openCommandPalette, openTranscript, pickChatOption, pickModeAndSendAtOnce, resetWorkbench, send, sidebar, sidebarMenu, tab, textDiffShows, tooltipDelay, tooltipState, transcript, waitEvent, waitFor, waitForKeyboard, waitInTranscript, withEditorAssociations, withTerminalStayingUp } from '../harness.mjs';
+import { assert, chatHere, chatPicker, chatPickerEntries, chatPickerText, click, clickMenuItem, events, frameWith, isExtensionTrace, logPath, logText, logged, MARKDOWN_PREVIEW, markdownPreviewOpen, modal, openChatPicker, openCommandPalette, openTranscript, pickChatOption, pickModeAndSendAtOnce, resetWorkbench, send, sidebar, sidebarMenu, tab, textDiffShows, tooltipDelay, tooltipState, transcript, waitEvent, waitFor, waitForKeyboard, waitInTranscript, withEditorAssociations, withTerminalStayingUp } from '../harness.mjs';
 
 const FIRST_LINE = 'Line 2 of the stand-in reply.';
 const LAST_LINE = 'Line 12 of the stand-in reply. Done.';
@@ -1704,7 +1704,7 @@ const COPILOT_SCENARIOS = [
       await giveImages(frame, [{ name: 'a.png', type: 'image/png', data: PNG }]);
       await waitFor('the note saying Copilot takes no images', async () => /only Claude Code sessions take them/.test(await composerNote(ctx)), 5_000);
       assert((await thumbnails(ctx)).length === 0, 'a thumbnail was added');
-      assert(!events(ctx.s, ctx.id).some((e) => e.event !== 'focus-on-load'), 'Copilot was started');
+      assert(!events(ctx.s, ctx.id).some((e) => !isExtensionTrace(e)), 'Copilot was started');
     },
   },
   {
@@ -1725,7 +1725,7 @@ const COPILOT_SCENARIOS = [
       await pastePlainTextFromMenu(ctx, () => frame.$eval('#composer-input', (el) => el.setSelectionRange(el.value.length, el.value.length)));
       await waitFor('the cells pasted a second time', async () => (await composerText(ctx)) === CELLS_IN_BOX + CELLS_IN_BOX, 5_000);
       assert(!(await composerNote(ctx)), `a note showed: "${await composerNote(ctx)}"`);
-      assert(!events(ctx.s, ctx.id).some((e) => e.event !== 'focus-on-load'), 'Copilot was started');
+      assert(!events(ctx.s, ctx.id).some((e) => !isExtensionTrace(e)), 'Copilot was started');
     },
   },
   {
@@ -1938,7 +1938,7 @@ const COPILOT_SCENARIOS = [
       const refused = /id, "e2e00000-shell&echo-e2e-injected", has characters a shell could run as a command/;
       const nothingRan = async (what) => {
         await new Promise((r) => setTimeout(r, 2_000));
-        const ran = events(ctx.s).filter((e) => e.event !== 'focus-on-load' && String(e.session ?? e.args ?? '').includes(SHELL_ID.split('&')[0]));
+        const ran = events(ctx.s).filter((e) => !isExtensionTrace(e) && String(e.session ?? e.args ?? '').includes(SHELL_ID.split('&')[0]));
         assert(!ran.length, `${what} started something: ${JSON.stringify(ran)}`);
       };
       const refusedToast = async (what) => {

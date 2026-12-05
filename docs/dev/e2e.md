@@ -240,6 +240,27 @@ above-normal priority), or beside other e2e runs, the page loaded 170 to 765 ms 
 `FOCUS_ON_LOAD_MS`, and the tab was focused each time. And the re-focus skipped because the window lost focus: in the
 reproduction VS Code never reported the loss, so `focusMoves` did not change and the extension did focus the tab.
 
+A Chat here message is traced the same way, from the extension's side, so a first message that never starts the
+stand-in shows where it stopped (SA-293: once, `subagent-message-stopped` timed out waiting for `subagent-running` with
+the box emptied and no `start` from the stand-in). Each line carries the `session`:
+
+- `chat-send` when the page's message arrives (`chars`, and whether the tab had a chat and it was up);
+- `chat-send-closed` once the wait for an ended chat of the session to exit is over (`waited`, `ms`);
+- `may-start-chat`, the checks before a chat process starts, one line per step as it starts (`phase`: `start`,
+  `live-refresh`, `live-refreshed` with the `elsewhere` pids, `terminal-toast`, `live-dialog`, `recent-write-dialog`)
+  and an `end` line with `ok` and `why` (`draft`, `terminal-out`, `terminal`, `live-elsewhere`, `recent-write`,
+  `clear`), each with `ms` since the start;
+- `chat-spawned` (`pid`) when the extension starts the stand-in, `chat-spawn-error` if that fails, and `chat-exited`
+  (`code`, `signal`) when it ends. A start with no `--resume` (a new session's chat, the defaults probe) has a null
+  `session`, so a scenario's `.events.json` leaves it out;
+- `chat-send-done` when the extension has answered the page (`ok`; `answered` when the box was emptied earlier, for a
+  message that waited for an ended chat).
+
+So a failure whose last line is a `may-start-chat` step stopped in that step; one with `chat-send-done` and
+`chat-spawned` but no `start` had the stand-in started and never running; one with no `chat-send` never reached the
+extension. These lines and `focus-on-load` say what the extension checked, not that anything started, so a scenario
+that asserts nothing ran for a session leaves them out with `isExtensionTrace(e)` from `harness.mjs`.
+
 Opening a new tab also takes longer than switching the preview tab, so what a click or double-click sets off lands
 later. A double-click is two clicks and then the double-click: the first click opens the preview tab, and the
 double-click then turns it into a tab of its own and brings it forward, which closes a menu or palette opened in the
