@@ -121,6 +121,59 @@ test('usage-now: runCheck against a stand-in process answers, errors, and cleans
   assert.equal(fs.existsSync(cwd), false);
 });
 
+test('usage-now: --hook names a known event, anything else falls back to the plain line with a warning', async () => {
+  const { parseArgs } = await load();
+  assert.deepEqual(parseArgs([]), {});
+  assert.deepEqual(parseArgs(['--hook', 'SubagentStart']), { hook: 'SubagentStart' });
+  assert.deepEqual(parseArgs(['--hook=SessionStart']), { hook: 'SessionStart' });
+  for (const argv of [['--hook'], ['--hook', 'subagentstart'], ['--hook', 'SubagentStop'], ['--hook=']]) {
+    const r = parseArgs(argv);
+    assert.equal(r.hook, undefined, argv.join(' '));
+    assert.match(r.warning, /--hook needs one of SubagentStart, SessionStart/);
+  }
+});
+
+test('usage-now: hookOutput is one line of hook JSON carrying the line as additionalContext', async () => {
+  const { hookOutput, unavailableLine } = await load();
+  const line = 'Plan usage: 5-hour 47% (resets 07:20 UTC / 00:20 UTC-7), weekly 36% "quoted"';
+  const out = hookOutput('SubagentStart', line);
+  assert.ok(!out.includes('\n'));
+  assert.deepEqual(JSON.parse(out), { hookSpecificOutput: { hookEventName: 'SubagentStart', additionalContext: line } });
+  // A failed check is carried the same way.
+  const failed = JSON.parse(hookOutput('SessionStart', unavailableLine('no answer within 30s')));
+  assert.equal(failed.hookSpecificOutput.hookEventName, 'SessionStart');
+  assert.equal(failed.hookSpecificOutput.additionalContext, 'Plan usage: unavailable (no answer within 30s)');
+});
+
+test('usage-now: the script exits 0 with hook JSON for --hook, and the plain line without it, when the check fails', async () => {
+  const { spawnSync } = require('node:child_process');
+  // Its own temp folder, so the real cache file is neither read nor written, and a claude that does not exist.
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-now-test-'));
+  const script = path.join(__dirname, '..', 'scripts', 'usage-now.mjs');
+  const env = { ...process.env, TMP: tmp, TEMP: tmp, TMPDIR: tmp, CLAUDE_BIN: path.join(tmp, 'no-such-claude-binary') };
+  const run = (...args) => spawnSync(process.execPath, [script, ...args], { env, encoding: 'utf8', timeout: 20_000 });
+
+  const hook = run('--hook', 'SubagentStart');
+  assert.equal(hook.status, 0);
+  const lines = hook.stdout.trim().split(/\r?\n/);
+  assert.equal(lines.length, 1);
+  const parsed = JSON.parse(lines[0]);
+  assert.equal(parsed.hookSpecificOutput.hookEventName, 'SubagentStart');
+  assert.match(parsed.hookSpecificOutput.additionalContext, /^Plan usage: unavailable \(/);
+  assert.equal(hook.stderr, '');
+
+  // The failure is cached now (in `tmp`); the default output is that same plain line, not JSON.
+  const plain = run();
+  assert.equal(plain.status, 0);
+  assert.equal(plain.stdout, `${parsed.hookSpecificOutput.additionalContext}\n`);
+  assert.ok(fs.existsSync(path.join(tmp, 'sessionsai-usage-now.json')));
+
+  const typo = run('--hook', 'SubagentStop');
+  assert.equal(typo.status, 0);
+  assert.equal(typo.stdout, plain.stdout);
+  assert.match(typo.stderr, /--hook needs one of/);
+});
+
 test('usage-now: runCheck with no such executable, and one that never answers, are errors', async () => {
   const { runCheck } = await load();
   const missing = await runCheck({ exe: path.join(os.tmpdir(), 'no-such-claude-binary'), timeoutMs: 5000 });

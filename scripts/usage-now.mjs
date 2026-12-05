@@ -9,6 +9,12 @@
 // hook running this never blocks a session. Not part of the extension: not bundled, and `scripts/` is not packaged.
 //
 //   node scripts/usage-now.mjs            (CLAUDE_BIN names the executable when `claude` is not on PATH)
+//   node scripts/usage-now.mjs --hook SubagentStart
+//
+// `--hook <Event>` (SubagentStart or SessionStart) prints the same line wrapped in hook JSON,
+// `{"hookSpecificOutput":{"hookEventName":"<Event>","additionalContext":"<line>"}}` (SA-283). A SubagentStart hook needs
+// it: Claude Code passes a subagent only the `additionalContext`, and drops plain output. A missing or unknown event
+// prints the plain line, with a note on stderr, and still exits 0.
 
 import { spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -199,11 +205,38 @@ export function runCheck({ exe = process.env.CLAUDE_BIN || 'claude', timeoutMs =
   });
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
-  try {
-    console.log(await lineWithCache({ check: () => runCheck() }));
-  } catch (err) {
-    console.log(unavailableLine(err?.message ?? err));
+/** The hook events whose JSON output can carry `additionalContext`, as `--hook` takes them. */
+export const HOOK_EVENTS = ['SubagentStart', 'SessionStart'];
+
+/**
+ * The command line: `{ hook }` for `--hook <Event>` or `--hook=<Event>` with a known event, `{}` for none, and
+ * `{ warning }` (and no hook, so the plain line) for a missing or unknown one. Other arguments are ignored.
+ */
+export function parseArgs(argv) {
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a !== '--hook' && !a.startsWith('--hook=')) continue;
+    const event = a === '--hook' ? argv[i + 1] : a.slice('--hook='.length);
+    if (HOOK_EVENTS.includes(event)) return { hook: event };
+    return { warning: `usage-now: --hook needs one of ${HOOK_EVENTS.join(', ')}${event ? `, not "${event}"` : ''}; printing the plain line` };
   }
+  return {};
+}
+
+/** The one line of hook JSON that hands `line` to the session or subagent as added context. */
+export function hookOutput(event, line) {
+  return JSON.stringify({ hookSpecificOutput: { hookEventName: event, additionalContext: line } });
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+  const { hook, warning } = parseArgs(process.argv.slice(2));
+  if (warning) console.error(warning);
+  let line;
+  try {
+    line = await lineWithCache({ check: () => runCheck() });
+  } catch (err) {
+    line = unavailableLine(err?.message ?? err);
+  }
+  console.log(hook ? hookOutput(hook, line) : line);
   process.exit(0);
 }
