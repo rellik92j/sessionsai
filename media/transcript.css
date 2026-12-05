@@ -1187,6 +1187,11 @@ body.has-composer .fab { bottom: calc(var(--composer-h, 110px) + 12px); }
   color: var(--muted);
 }
 .composer-status .codicon { font-size: 12px; align-self: center; }
+/* A subagent run's message box (SA-279): its help, or why it cannot send, under the box. */
+.run-message .composer-status[hidden] { display: none; }
+.run-message .composer-status { flex-wrap: nowrap; }
+.run-message .run-message-reason { color: var(--vscode-charts-yellow, #cca700); }
+.run-message textarea:disabled { cursor: not-allowed; opacity: 0.6; }
 .composer-status .why { color: var(--vscode-charts-yellow, #cca700); }
 
 .composer-menu {

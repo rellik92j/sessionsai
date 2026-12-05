@@ -43,6 +43,20 @@ While Claude waits for a subagent it started, the turn is still running, however
 
 An agent Claude started in the background can report back after the turn has ended. Claude Code then starts a turn of its own to read the report. The tab shows that turn running too, with **Stop**, and a message you type meanwhile is queued behind it rather than sent into it.
 
+### Messaging a background agent while it works
+
+You can send a message to an agent Claude started in the background while it's still running. Click **Open run** on the agent (in the transcript, under Subagents in **Session details**, or in the notice above the message box) and type in the message box at the bottom of the run's tab.
+
+Claude Code has no way to deliver a message to a subagent directly, so the message goes through the main session: SessionsAI asks Claude there to pass it on to the agent word for word, and Claude does so with its SendMessage tool. This costs the main session a short turn, which you see in its chat like any other message, along with the SendMessage call. If the main session is busy, the message waits in its queue until the running turn ends. The agent reads the message at its next step and sees it as coming from the main session, not from you directly. The message then shows in the run, marked **passed on mid-run**, followed by the agent's reply.
+
+The box can send only while all of these are true, and otherwise it's disabled and says why:
+
+- The main session is running in Chat here in this window. A session open in a terminal, in the Claude Code chat or in another window can't pass a message on from here.
+- The agent was started in the background. While a foreground subagent works, the main session is waiting on it and can't take a turn to pass anything on.
+- The agent is still running. Once it has finished, there's nothing to send a message to.
+
+A message for an agent that's still waiting in the main session's queue can be taken back before it's passed on: by **Stop** in the main session, by **Edit** or **Remove** on its queued message there, by ending the chat, or by Claude Code exiting. It never lands in the main session's message box. Instead, the run's tab says **Not sent** and why, and puts your text back in its own box so you can send it again. If the run's tab is closed by then, the message is dropped, and the SessionsAI Chat output says so. Messages you typed in the main session come back to its message box as usual.
+
 ## Stop and End chat
 
 A line above the message box says what the chat is doing, such as **Claude is working…** or **Ready** with what the last turn cost and how long it took. When the tab is too narrow for all of it, the line ends in an ellipsis; hover it to read the rest. Its buttons are on the right: **Stop** while a turn runs, then **Remote Control** (see [Remote Control](#remote-control)) and **End chat** (the ×), which show as icons. Hover one to see what it does.

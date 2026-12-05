@@ -337,6 +337,29 @@ export interface ChatImage {
 export interface ChatMessage {
   text: string;
   images?: ChatImage[];
+  /**
+   * Text SessionsAI composed rather than the user typed (a message relayed to a subagent): sent with `client_composed`,
+   * so Claude Code delivers it as written, with no slash command or `@path` mention expanded (userLine).
+   */
+  composed?: true;
+  /**
+   * A message passed on to a running subagent (sendToSubagent): the subagent's id and the text the user typed for it.
+   * Taken back unsent, it goes back to the run's own view (onRelayUnsent), never into the main message box.
+   */
+  relay?: { agentId: string; text: string };
+}
+
+/**
+ * Why a relayed message was taken back unsent: Stop, Edit or Remove on its queued bubble, the chat ended, its process
+ * exited before taking it, or the process could not start.
+ */
+export type RelayUnsentWhy = 'stop' | 'edit' | 'remove' | 'end' | 'exit' | 'start';
+
+/** A relayed message taken back unsent: for the run's view, which shows it was not sent and gives its text back. */
+export interface RelayUnsent {
+  agentId: string;
+  text: string;
+  why: RelayUnsentWhy;
 }
 
 /** The image types the API takes; the message box refuses any other. */
@@ -403,16 +426,32 @@ export function chatImages(raw: unknown): ChatImage[] | string {
 
 /**
  * One user turn, as a stdin line. With images, `content` is a list of blocks: the text, then one `image` block per
- * image (doc section 12). Without, it is the plain string, as before.
+ * image (doc section 12). Without, it is the plain string, as before. `composed`: SessionsAI wrote the text, not the
+ * user, so the line carries `client_composed: true` and Claude Code runs no slash command and expands no `@path` in it
+ * (doc section 1b).
  */
-export function userLine(text: string, images: readonly ChatImage[] = []): string {
+export function userLine(text: string, images: readonly ChatImage[] = [], composed = false): string {
   const content = images.length
     ? [
         ...(text ? [{ type: 'text', text }] : []),
         ...images.map((i) => ({ type: 'image', source: { type: 'base64', media_type: i.mediaType, data: i.data } })),
       ]
     : text;
-  return JSON.stringify({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null, session_id: '' }) + '\n';
+  return JSON.stringify({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null, session_id: '', ...(composed ? { client_composed: true } : {}) }) + '\n';
+}
+
+/**
+ * The turn that asks the main session to pass `text` on to its running background subagent `agentId` with SendMessage
+ * (doc section 1b). Claude Code has no way to write to a subagent itself, so the main session relays it; the subagent
+ * takes it in at its next tool round, as a message from "the coordinator". `name` is how the subagent is shown. The
+ * text goes inside a tag, word for word, so a line in it cannot read as part of the instruction.
+ */
+export function relayPrompt(agentId: string, name: string, text: string): string {
+  return (
+    `Pass the message below on to the running subagent ${name} (agent ID ${agentId}) with SendMessage, to: "${agentId}", ` +
+    'word for word, and do nothing else. The user typed it in that subagent\'s own view in SessionsAI.\n\n' +
+    `<message-for-subagent>\n${text}\n</message-for-subagent>`
+  );
 }
 
 /** Stops the running turn; the process stays up for the next one (doc section 4). */
@@ -1988,6 +2027,11 @@ export interface ChatOptions {
   onChange: () => void;
   /** Messages that were taken back unsent (Stop, or a process that would not start), for the message box. */
   onUnsent: (texts: string[], images?: ChatImage[]) => void;
+  /**
+   * Messages for a subagent that were taken back unsent (sendToSubagent), for the run's own view; they never go to
+   * onUnsent. Without it they are dropped, with a log line.
+   */
+  onRelayUnsent?: (relays: RelayUnsent[]) => void;
   /** Diagnostics: stderr, spawns and exits. */
   log: (line: string) => void;
   /**
@@ -2118,9 +2162,10 @@ export interface SessionChat {
   interrupt(): void;
   /**
    * Takes one message still waiting out of the queue, by its bubble's id (LivePiece `id`), and leaves the running turn
-   * alone: the message and its images, or undefined when it is no longer waiting. Edit and Remove on a queued bubble.
+   * alone: the message and its images, or undefined when it is no longer waiting. Edit and Remove on a queued bubble
+   * (`action`). One with `relay` set has gone back to its run's view and is not for the message box.
    */
-  takeQueued(id: number): ChatMessage | undefined;
+  takeQueued(id: number, action?: 'edit' | 'remove'): ChatMessage | undefined;
   /**
    * Send now on a queued bubble (SA-136): that message leaves the queue and goes to the running process at once; false
    * when it is no longer waiting or Send now is not offered (status.sendNow). Only a CLI that keeps one process across
@@ -2635,6 +2680,23 @@ export class ClaudeChat implements SessionChat {
   }
 
   /**
+   * Passes `text` on to the running background subagent `agentId` (shown as `name`): a turn of the main session that
+   * asks it to send the text on with SendMessage (relayPrompt), sent as client-composed. It goes the way a typed message
+   * does: at once when the chat is idle, queued behind a running turn otherwise, and shown in the chat as it goes.
+   */
+  sendToSubagent(agentId: string, name: string, text: string): void {
+    if (this.disposed || !text.trim()) {
+      return;
+    }
+    const prompt = relayPrompt(agentId, name, text);
+    this.live.addUser(prompt, this.busy || this.queue.length > 0 || !!this.closing, 0);
+    this.queue.push({ text: prompt, composed: true, relay: { agentId, text } });
+    this.opts.log(`A message for subagent ${agentId} goes through the main session (${prompt.length} characters).`);
+    this.opts.onChange();
+    void this.pump();
+  }
+
+  /**
    * The user answered a permission card: Allow lets the tool run, Deny declines it and Claude carries on. Only the
    * oldest open card can be answered, so requests go in order; an answer to any other is ignored. "Allow for this
    * session" (`scope` `session`) also sends the card's grants, which last as long as this process. "Always allow"
@@ -2808,7 +2870,7 @@ export class ClaudeChat implements SessionChat {
     const dropped = this.queue.splice(0);
     if (dropped.length) {
       this.live.dropQueued();
-      this.giveBack(dropped);
+      this.giveBack(dropped, 'stop');
     }
     if (this.busy && this.child) {
       this.denyPending(STOP_DENY_MESSAGE, 'Stopped before it was answered.');
@@ -2818,13 +2880,20 @@ export class ClaudeChat implements SessionChat {
     this.opts.onChange();
   }
 
-  /** One waiting message out of the queue (SA-117); the running turn, and the other messages, carry on as they were. */
-  takeQueued(id: number): ChatMessage | undefined {
+  /**
+   * One waiting message out of the queue (SA-117); the running turn, and the other messages, carry on as they were. A
+   * message for a subagent goes back to the run's view (onRelayUnsent) and comes back with `relay` set, which the
+   * caller must not put in the main message box.
+   */
+  takeQueued(id: number, action: 'edit' | 'remove' = 'edit'): ChatMessage | undefined {
     const at = this.live.takeQueued(id, this.queue.length, this.opts.log);
     if (at < 0) {
       return undefined;
     }
     const [message] = this.queue.splice(at, 1);
+    if (message.relay) {
+      this.giveBack([message], action);
+    }
     this.opts.onChange();
     return message;
   }
@@ -2851,7 +2920,7 @@ export class ClaudeChat implements SessionChat {
     const [message] = this.queue.splice(at, 1);
     this.early.set(id, message);
     this.opts.log(`Send now: a queued message went to the running turn (${this.queue.length} still queued).`);
-    this.write(userLine(message.text, message.images));
+    this.write(userLine(message.text, message.images, message.composed));
     this.opts.onChange();
     return true;
   }
@@ -2947,7 +3016,7 @@ export class ClaudeChat implements SessionChat {
       this.denyPending(ENDED_DENY_MESSAGE, 'The chat was ended before it was answered.');
       const unsent = this.queue.splice(0);
       this.live.dropQueued();
-      this.giveBack(unsent);
+      this.giveBack(unsent, 'end');
     }
     return this.close(true);
   }
@@ -2998,7 +3067,7 @@ export class ClaudeChat implements SessionChat {
     this.heard = false;
     this.requests = new Map();
     this.live.markSent();
-    this.write(userLine(message.text, message.images));
+    this.write(userLine(message.text, message.images, message.composed));
     this.opts.onChange();
   }
 
@@ -3118,17 +3187,26 @@ export class ClaudeChat implements SessionChat {
     this.remoteOffNow();
     this.live.dropUnsent();
     this.live.notice(text, 'error');
-    this.giveBack(unsent);
+    this.giveBack(unsent, 'start');
     this.opts.onChange();
   }
 
-  /** Messages taken back unsent go to the message box: their texts, and their images with them. */
-  private giveBack(messages: ChatMessage[]): void {
-    if (messages.length) {
+  /**
+   * Messages taken back unsent go to the message box: their texts, and their images with them, in their order. One for a
+   * subagent (`relay`) never does: its own text goes back to the run's view (onRelayUnsent), with `why`.
+   */
+  private giveBack(messages: ChatMessage[], why: RelayUnsentWhy): void {
+    const typed = messages.filter((m) => !m.relay);
+    const relays = messages.flatMap((m) => (m.relay ? [{ agentId: m.relay.agentId, text: m.relay.text, why }] : []));
+    if (typed.length) {
       this.opts.onUnsent(
-        messages.map((m) => m.text),
-        messages.flatMap((m) => m.images ?? []),
+        typed.map((m) => m.text),
+        typed.flatMap((m) => m.images ?? []),
       );
+    }
+    if (relays.length) {
+      this.opts.log(`${relays.length} message(s) for a subagent taken back unsent (${why}); they stay out of the message box.`);
+      this.opts.onRelayUnsent?.(relays);
     }
   }
 
@@ -3141,7 +3219,7 @@ export class ClaudeChat implements SessionChat {
     }
     this.child = undefined;
     // Messages sent with Send now that it never took in went with it: they come back to the box (SA-136).
-    this.giveBack(this.takeBackEarly());
+    this.giveBack(this.takeBackEarly(), 'exit');
     if (this.earlyWait) {
       // It exited between a turn's result and the turn it owed a message sent with Send now (End chat now, say).
       this.stopEarlyWait();
@@ -3183,7 +3261,7 @@ export class ClaudeChat implements SessionChat {
       this.live.expireAll();
       this.busy = false;
       this.inFlight = undefined;
-      this.giveBack(unsent);
+      this.giveBack(unsent, 'exit');
     }
     this.opts.onChange();
   }
@@ -3209,7 +3287,7 @@ export class ClaudeChat implements SessionChat {
       return true;
     }
     if (resend) {
-      this.write(userLine(resend.text, resend.images));
+      this.write(userLine(resend.text, resend.images, resend.composed));
     }
     if (remote) {
       this.remoteWanted = true;

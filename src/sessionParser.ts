@@ -142,6 +142,12 @@ export interface TranscriptEntry {
    */
   queued?: true;
   /**
+   * On a user prompt in a subagent's own log: a message the main session passed on to it while it ran (its SendMessage
+   * call), which the subagent took in at its next tool round. Logged as a `queued_command` attachment whose origin is
+   * the coordinator (Claude Code only).
+   */
+  relayed?: true;
+  /**
    * On an assistant entry: a reply from another branch of the conversation. Two Claude Code processes wrote to the
    * same session at once, and this reply, logged after the other process's later prompts, is shown under the prompt it
    * answers (Claude Code only).
@@ -360,6 +366,11 @@ export interface SubagentRun {
   agentType?: string;
   isBuiltIn?: boolean;
   description?: string;
+  /**
+   * Started in the background (true) or the foreground (false), from the meta file's `requestShape`; undefined when the
+   * meta file does not say, as older Claude Code versions' do not.
+   */
+  background?: boolean;
   prompt?: string;
   reply?: string;
   /** When the reply was written. */
@@ -662,6 +673,25 @@ function queuedPrompt(r: any): { text: string; images?: number } | undefined {
   }
   const c = classifyUserContent(a.prompt);
   return c.kind === 'prompt' ? c : undefined;
+}
+
+/**
+ * The text of a message the main session passed on to a running subagent (SendMessage), as the subagent's own log has
+ * it: a `queued_command` attachment, meta, whose origin is the coordinator (Claude Code 2.1.337,
+ * docs/dev/claude-stream-json.md section 1b). Undefined for any other record, or one with no text.
+ */
+function relayedMessage(r: any): string | undefined {
+  const a = r?.type === 'attachment' ? r.attachment : undefined;
+  if (!a || a.type !== 'queued_command' || a.origin?.kind !== 'coordinator') {
+    return undefined;
+  }
+  const text =
+    typeof a.prompt === 'string'
+      ? a.prompt
+      : Array.isArray(a.prompt)
+        ? a.prompt.filter((p: any) => p?.type === 'text' && typeof p.text === 'string').map((p: any) => p.text).join('\n')
+        : '';
+  return text.trim() ? text : undefined;
 }
 
 /** The content a record's images are in: a user record's message, or a prompt queued mid-turn as a block list. */
@@ -1179,6 +1209,9 @@ export function parseSubagentRun(log: string, metaText?: string): SubagentRun {
     run.agentType = str(meta.agentType);
     run.isBuiltIn = typeof meta.isBuiltIn === 'boolean' ? meta.isBuiltIn : undefined;
     run.description = str(meta.description);
+    if (meta.requestShape === 'background' || meta.requestShape === 'foreground') {
+      run.background = meta.requestShape === 'background';
+    }
   }
   let handback: string | undefined;
   let lastId: unknown;
@@ -1606,6 +1639,13 @@ export function parseTranscript(text: string, options: TranscriptOptions = {}): 
           }
           continue;
         }
+      }
+      // In a subagent's own log: a message the main session passed on with SendMessage while it ran, shown where the
+      // subagent took it in. Its turn goes on, as for a prompt typed mid-turn.
+      const relayed = options.sidechain ? relayedMessage(r) : undefined;
+      if (relayed) {
+        place({ role: 'user', timestamp: r.timestamp ?? r.attachment?.timestamp, parts: [{ kind: 'text', text: relayed }], relayed: true }, owner);
+        continue;
       }
       // A prompt typed mid-turn: shown where Claude took it in. The running turn goes on, so its cost stays with
       // the prompt that started it.

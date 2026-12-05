@@ -1700,6 +1700,16 @@ test("a subagent's full run opens from the transcript as a read-only transcript 
       assert.doesNotMatch(run, new RegExp(`data-cmd="${cmd}"`), cmd);
     }
     assert.doesNotMatch(run, /id="composer"/);
+    // Its own message box (SA-279) says why it can't send: the run has handed back. One sent anyway is refused.
+    assert.match(run, /<footer class="composer run-message" id="run-message" data-blocked="This subagent has finished/);
+    assert.match(run, /<textarea id="run-message-input"[^>]* disabled>/);
+    const runPosts = state.panelPosts.length;
+    await panel.onMessage({ command: 'runMessage', text: 'Also check the docs.' });
+    const refused = state.panelPosts.slice(runPosts).filter((m) => m.type === 'runMessageState');
+    assert.equal(refused.length, 1);
+    assert.equal(refused[0].refused, true);
+    assert.match(refused[0].blocked, /has finished/);
+    assert.ok(!state.panelPosts.slice(runPosts).some((m) => m.type === 'runMessageSent'), 'nothing was sent');
     // And the messages are ignored even if one arrives.
     for (const command of ['resume', 'continueInNewSession', 'openInClaudeCode', 'rename']) {
       await panel.onMessage({ command });

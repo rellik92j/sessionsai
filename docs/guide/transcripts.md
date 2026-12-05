@@ -44,7 +44,9 @@ While a subagent that Claude waits on is still working, its card says **Running*
 
 Beside its name, a subagent's card shows the model and effort it runs at, in short, such as `Opus 5.5 · med`, or `Haiku 4.5` alone for a model with no effort setting. Hover over it for the full model name and effort level. They are the ones its latest request actually ran at, as its own log records them, not the ones Claude asked for. If they changed during the run, the tooltip also lists the earlier ones. Nothing is shown until the subagent has made its first request, or when its log does not record a model, for example in older sessions.
 
-Click **Open run** on a subagent, or its row under Subagents in **Session details**, to read its whole run read-only: every tool call, command and message. A run's top bar has **Back to session**, **Reload**, a button to copy the agent ID and one to open the subagent's raw log.
+Click **Open run** on a subagent, or its row under Subagents in **Session details**, to read its whole run: every tool call, command and message. A run's top bar has **Back to session**, **Reload**, a button to copy the agent ID and one to open the subagent's raw log.
+
+A run's tab has a message box of its own. While the session runs in [Chat here](chat-here.md#messaging-a-background-agent-while-it-works) and an agent it started in the background is still working, you can send that agent a message from there; the main session passes it on. Otherwise the box is disabled and says why.
 
 ### Two processes on one session
 
