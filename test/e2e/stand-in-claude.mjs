@@ -29,6 +29,10 @@
 //   "foreground subagent" an Agent call that runs in the foreground: its own log (subagents/agent-<id>.jsonl, with
 //                 its meta file) gains a Read and then a Bash call, SUBAGENT_STEP_MS apart, then its reply; only then
 //                 does the main log get the call's result, and a one-line reply ends the turn (SA-232)
+//   "messageable agent" a background Agent call whose agent keeps running (a Bash step every MESSAGEABLE_STEP_MS)
+//                 after the turn ends, takes in messages passed on to it, and ends by itself later ("quick": sooner)
+//   a client-composed turn asking to pass a message on "with SendMessage" (SA-279): a SendMessage call that puts the
+//                 message in that agent's inbox, checked before every other script
 //   anything else a slow reply: REPLY_LINES lines, one every LINE_MS
 //   "limits"      a slow reply that also sends a rate_limit_event (doc section 11) before its result: 42% of the
 //                 5-hour window in the first such turn, 86% in later ones, and 12% of the weekly window
@@ -1249,6 +1253,118 @@ async function handbackTurn({ agentId, toolUseId }) {
   turn = undefined;
 }
 
+/** How long a "messageable agent" turn's agent spends on each of its steps. */
+const MESSAGEABLE_STEP_MS = 1500;
+/** How many steps it takes before it ends by itself: time to open its run and send it a message. */
+const MESSAGEABLE_STEPS = 40;
+/** The same with "quick" in the message: it ends by itself soon after it starts. */
+const QUICK_MESSAGEABLE_STEPS = 8;
+/**
+ * Messages passed on with SendMessage (relayReply) to each "messageable agent" still running, by agent id, waiting for
+ * its next tool round. An agent not in here has ended.
+ */
+const inbox = new Map();
+
+/**
+ * A "messageable agent" turn (SA-279): an Agent call with `run_in_background: true`, launched as in a "background
+ * agent" turn, whose agent keeps running after the turn has ended, so it can be sent a message. It writes its own log
+ * under `<session>/subagents/` (with a meta file whose `requestShape` is `background`, as Claude Code 2.1.337 writes):
+ * its prompt, then a Bash call every MESSAGEABLE_STEP_MS. At each tool round it takes in what was passed on to it
+ * meanwhile, as Claude Code logs it there (a `queued_command` attachment, meta, whose origin is the coordinator; doc
+ * section 1b), noted as `subagent-got-message`, and answers it in its next message. Two steps after its first message,
+ * or after MESSAGEABLE_STEPS (QUICK_MESSAGEABLE_STEPS with "quick"), it ends with an `end_turn` reply (noted as
+ * `subagent-finished`) and reports back as a "background agent" does. `subagent-running` once its log has a step.
+ */
+async function messageableAgentReply(started, n, quick) {
+  const toolUseId = `toolu_e2e_${n}`;
+  const agentId = `ae2e${sessionId.replace(/[^a-f0-9]/g, '').slice(-8)}${String(n).padStart(4, '0')}`;
+  const description = 'Watch the stand-in notes';
+  const prompt = 'Watch the stand-in notes until told otherwise.';
+  const dir = path.join(path.dirname(logFile), sessionId, 'subagents');
+  mkdirSync(dir, { recursive: true });
+  const runLog = path.join(dir, `agent-${agentId}.jsonl`);
+  writeFileSync(path.join(dir, `agent-${agentId}.meta.json`), JSON.stringify({ agentType: 'general-purpose', isBuiltIn: true, description, toolUseId, spawnDepth: 1, requestShape: 'background' }));
+  let parent = null;
+  let k = 0;
+  const sidechain = (rec) => {
+    const uuid = randomUUID();
+    appendFileSync(runLog, JSON.stringify({ parentUuid: parent, isSidechain: true, agentId, ...rec, uuid, timestamp: now(), userType: 'external', entrypoint: 'sdk-cli', cwd, sessionId, version: VERSION }) + '\n');
+    parent = uuid;
+  };
+  const message = (content, stopReason) => assistantMessage(`msg_e2e_${n}s${++k}`, content, stopReason);
+  /** A Bash step, with `say` before it in the same message; returns what logs its result. */
+  const step = (say) => {
+    const id = `toolu_e2e_${n}_s${k + 1}`;
+    const call = { type: 'tool_use', id, name: 'Bash', input: { command: 'wc -l stand-in-notes.txt', description: 'Count the lines' } };
+    sidechain({ type: 'assistant', message: message(say ? [{ type: 'text', text: say }, call] : [call], 'tool_use') });
+    return () => sidechain({ type: 'user', message: { role: 'user', content: [{ tool_use_id: id, type: 'tool_result', content: '3 stand-in-notes.txt' }] } });
+  };
+  sidechain({ type: 'user', message: { role: 'user', content: prompt } });
+  let done = step();
+  inbox.set(agentId, []);
+  note('subagent-running', { agentId, tool: 'Bash' });
+  const launched = toolCall(
+    `msg_e2e_${n}a`,
+    toolUseId,
+    'Agent',
+    { subagent_type: 'general-purpose', description, prompt, run_in_background: true },
+    { type: 'tool_result', tool_use_id: toolUseId, content: [{ type: 'text', text: `Async agent launched successfully.\nagentId: ${agentId}` }] },
+    { log: { toolUseResult: { status: 'async_launched', agentId } }, out: { tool_use_result: { status: 'async_launched', agentId } } },
+  );
+  launched();
+  void (async () => {
+    let steps = quick ? QUICK_MESSAGEABLE_STEPS : MESSAGEABLE_STEPS;
+    for (let i = 1; i < steps; i++) {
+      await sleep(MESSAGEABLE_STEP_MS);
+      done();
+      // The tool round: what was passed on meanwhile comes in after the result, as Claude Code puts it.
+      const got = inbox.get(agentId).splice(0);
+      for (const text of got) {
+        sidechain({ type: 'attachment', attachment: { type: 'queued_command', prompt: text, source_uuid: randomUUID(), origin: { kind: 'coordinator' }, isMeta: true } });
+        note('subagent-got-message', { agentId, text });
+      }
+      if (got.length) {
+        steps = Math.min(steps, i + 2);
+      }
+      done = step(got.length ? `Got your message: ${got.join(' / ')}` : undefined);
+    }
+    await sleep(MESSAGEABLE_STEP_MS);
+    done();
+    inbox.delete(agentId);
+    sidechain({ type: 'assistant', message: message([{ type: 'text', text: 'The stand-in notes still have three lines.' }], 'end_turn') });
+    note('subagent-finished', { agentId });
+    queue.push({ handback: { agentId, toolUseId: `toolu_e2e_${n}_back` } });
+    void pump();
+  })();
+  return closingText(started, `msg_e2e_${n}b`, ['The agent is watching the notes in the background.']);
+}
+
+/**
+ * The turn Chat here sends to pass a message on to a running background subagent (SA-279): Claude calls SendMessage
+ * with the agent id and the text the message names (relayPrompt in src/claudeChat.ts), and its result says it was
+ * queued for that agent's next tool round, as Claude Code's does; then a one-line reply. The text goes in the agent's
+ * inbox when it still runs; otherwise the result is an error. Noted as `relay`, with `to`, `message` and `delivered`.
+ */
+async function relayReply(started, n, text) {
+  const to = /\(agent ID ([\w-]+)\)/.exec(text)?.[1] ?? '';
+  const message = /<message-for-subagent>\n([\s\S]*)\n<\/message-for-subagent>$/.exec(text)?.[1] ?? '';
+  const id = `toolu_e2e_${n}`;
+  const running = inbox.has(to);
+  const sent = toolCall(
+    `msg_e2e_${n}a`,
+    id,
+    'SendMessage',
+    { to, message, summary: 'Pass on the message' },
+    { type: 'tool_result', tool_use_id: id, content: running ? `Message queued for delivery to ${to} at its next tool round.` : `No running agent named ${to}.`, is_error: !running },
+  );
+  if (running) {
+    inbox.get(to).push(message);
+  }
+  sent();
+  note('relay', { to, message, delivered: running });
+  return closingText(started, `msg_e2e_${n}b`, ['Passed it on.']);
+}
+
 /** Lines written while a tool call ran join the turn at its result (longToolReply, subagentReply's hand-back). */
 function absorbJoined() {
   for (const j of turn.joined ?? []) {
@@ -1280,13 +1396,13 @@ function handBack(agentId, report, handbackToolUseId, ownTurn) {
   note('handback', { agentId });
 }
 
-async function runTurn(text, blocks) {
+async function runTurn(text, blocks, composed = false) {
   const n = ++turnSeq;
   const started = Date.now();
   turn = { interrupted: false };
   const content = blocks ?? text;
   const images = (blocks ?? []).filter((b) => b?.type === 'image').map((b) => ({ mediaType: b.source?.media_type, bytes: Buffer.from(b.source?.data ?? '', 'base64').length }));
-  note('turn-start', images.length ? { text, images } : { text });
+  note('turn-start', { text, ...(images.length ? { images } : {}), ...(composed ? { composed } : {}) });
   if (/lingering/i.test(text)) {
     lingering = true;
   }
@@ -1326,7 +1442,10 @@ async function runTurn(text, blocks) {
     await sleep(150);
     replay(uuid);
   }
-  if (/\bplan card\b/i.test(text)) {
+  if (composed && /\bwith SendMessage\b/.test(text)) {
+    // Checked first: the message passed on can have any script's word in it.
+    await relayReply(started, n, text);
+  } else if (/\bplan card\b/i.test(text)) {
     await planReply(started, n);
   } else if (/\btwo questions\b/i.test(text)) {
     await twoQuestionsReply(started, n);
@@ -1346,6 +1465,8 @@ async function runTurn(text, blocks) {
     await subagentReply(started, n, /\bhands back\b/i.test(text));
   } else if (/\bbackground agent\b/i.test(text)) {
     await backgroundAgentReply(started, n);
+  } else if (/\bmessageable agent\b/i.test(text)) {
+    await messageableAgentReply(started, n, /\bquick\b/i.test(text));
   } else {
     await slowReply(started, n, /limits/i.test(text));
   }
@@ -1371,7 +1492,7 @@ async function pump() {
     if (next.handback) {
       await handbackTurn(next.handback);
     } else {
-      await runTurn(next.text, next.content);
+      await runTurn(next.text, next.content, next.composed);
     }
   }
   busy = false;
@@ -1404,7 +1525,7 @@ function onLine(line) {
       note('enqueued-mid-turn', { text });
       return;
     }
-    queue.push({ text, content: Array.isArray(c) ? c : undefined });
+    queue.push({ text, content: Array.isArray(c) ? c : undefined, composed: msg.client_composed === true });
     void pump();
   } else if (msg.type === 'control_request' && msg.request?.subtype === 'interrupt') {
     note('interrupt');

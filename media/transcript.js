@@ -1745,6 +1745,74 @@
     new ResizeObserver(() => document.body.style.setProperty('--composer-h', `${composer.offsetHeight}px`)).observe(composer);
   }
 
+  // ---------- a subagent run's message box (SA-279) ----------
+
+  // A running background subagent can be sent a message: the main session's chat passes it on. The box is disabled,
+  // with the reason in place of the help, whenever that can't happen; the extension says when that changes.
+  const runBox = document.getElementById('run-message');
+  if (runBox) {
+    const input = document.getElementById('run-message-input');
+    const sendBtn = document.getElementById('run-message-send');
+    const help = document.getElementById('run-message-help');
+    const reason = document.getElementById('run-message-reason');
+    const status = document.getElementById('run-message-status');
+    let blocked = runBox.dataset.blocked || '';
+    /** A message is on its way to the extension; the box keeps it until the extension says it went. */
+    let sending = false;
+    const grow = () => {
+      input.style.height = 'auto';
+      input.style.height = `${input.scrollHeight}px`;
+    };
+    const show = () => {
+      input.disabled = !!blocked;
+      sendBtn.disabled = !!blocked || sending || !input.value.trim();
+      reason.hidden = !blocked;
+      reason.querySelector('span').textContent = blocked;
+      help.hidden = !!blocked;
+      runBox.dataset.blocked = blocked;
+    };
+    const send = () => {
+      const text = input.value;
+      if (blocked || sending || !text.trim()) return;
+      sending = true;
+      status.textContent = '';
+      show();
+      vscode.postMessage({ command: 'runMessage', text });
+    };
+    sendBtn.addEventListener('click', send);
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+        e.preventDefault();
+        send();
+      }
+    });
+    input.addEventListener('input', () => {
+      grow();
+      show();
+    });
+    window.addEventListener('message', (e) => {
+      const msg = e.data;
+      if (msg?.type === 'runMessageSent') {
+        sending = false;
+        input.value = '';
+        grow();
+        status.textContent = 'Sent to the main session, which passes it on. The reply shows here once the subagent has read it.';
+        show();
+      } else if (msg?.type === 'runMessageState') {
+        // A refused send keeps its text in the box, with the reason why it did not go.
+        sending = false;
+        blocked = typeof msg.blocked === 'string' ? msg.blocked : '';
+        if (msg.refused) status.textContent = 'Not sent.';
+        else if (blocked) status.textContent = '';
+        show();
+      }
+    });
+    document.body.classList.add('has-composer');
+    show();
+    grow();
+    new ResizeObserver(() => document.body.style.setProperty('--composer-h', `${runBox.offsetHeight}px`)).observe(runBox);
+  }
+
   // ---------- quote in reply ----------
 
   // Text selected in the conversation (or in the reply streaming in) offers Quote in reply, just under the selection.

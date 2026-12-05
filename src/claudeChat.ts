@@ -337,6 +337,11 @@ export interface ChatImage {
 export interface ChatMessage {
   text: string;
   images?: ChatImage[];
+  /**
+   * Text SessionsAI composed rather than the user typed (a message relayed to a subagent): sent with `client_composed`,
+   * so Claude Code delivers it as written, with no slash command or `@path` mention expanded (userLine).
+   */
+  composed?: true;
 }
 
 /** The image types the API takes; the message box refuses any other. */
@@ -403,16 +408,32 @@ export function chatImages(raw: unknown): ChatImage[] | string {
 
 /**
  * One user turn, as a stdin line. With images, `content` is a list of blocks: the text, then one `image` block per
- * image (doc section 12). Without, it is the plain string, as before.
+ * image (doc section 12). Without, it is the plain string, as before. `composed`: SessionsAI wrote the text, not the
+ * user, so the line carries `client_composed: true` and Claude Code runs no slash command and expands no `@path` in it
+ * (doc section 1b).
  */
-export function userLine(text: string, images: readonly ChatImage[] = []): string {
+export function userLine(text: string, images: readonly ChatImage[] = [], composed = false): string {
   const content = images.length
     ? [
         ...(text ? [{ type: 'text', text }] : []),
         ...images.map((i) => ({ type: 'image', source: { type: 'base64', media_type: i.mediaType, data: i.data } })),
       ]
     : text;
-  return JSON.stringify({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null, session_id: '' }) + '\n';
+  return JSON.stringify({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null, session_id: '', ...(composed ? { client_composed: true } : {}) }) + '\n';
+}
+
+/**
+ * The turn that asks the main session to pass `text` on to its running background subagent `agentId` with SendMessage
+ * (doc section 1b). Claude Code has no way to write to a subagent itself, so the main session relays it; the subagent
+ * takes it in at its next tool round, as a message from "the coordinator". `name` is how the subagent is shown. The
+ * text goes inside a tag, word for word, so a line in it cannot read as part of the instruction.
+ */
+export function relayPrompt(agentId: string, name: string, text: string): string {
+  return (
+    `Pass the message below on to the running subagent ${name} (agent ID ${agentId}) with SendMessage, to: "${agentId}", ` +
+    'word for word, and do nothing else. The user typed it in that subagent\'s own view in SessionsAI.\n\n' +
+    `<message-for-subagent>\n${text}\n</message-for-subagent>`
+  );
 }
 
 /** Stops the running turn; the process stays up for the next one (doc section 4). */
@@ -2635,6 +2656,23 @@ export class ClaudeChat implements SessionChat {
   }
 
   /**
+   * Passes `text` on to the running background subagent `agentId` (shown as `name`): a turn of the main session that
+   * asks it to send the text on with SendMessage (relayPrompt), sent as client-composed. It goes the way a typed message
+   * does: at once when the chat is idle, queued behind a running turn otherwise, and shown in the chat as it goes.
+   */
+  sendToSubagent(agentId: string, name: string, text: string): void {
+    if (this.disposed || !text.trim()) {
+      return;
+    }
+    const prompt = relayPrompt(agentId, name, text);
+    this.live.addUser(prompt, this.busy || this.queue.length > 0 || !!this.closing, 0);
+    this.queue.push({ text: prompt, composed: true });
+    this.opts.log(`A message for subagent ${agentId} goes through the main session (${prompt.length} characters).`);
+    this.opts.onChange();
+    void this.pump();
+  }
+
+  /**
    * The user answered a permission card: Allow lets the tool run, Deny declines it and Claude carries on. Only the
    * oldest open card can be answered, so requests go in order; an answer to any other is ignored. "Allow for this
    * session" (`scope` `session`) also sends the card's grants, which last as long as this process. "Always allow"
@@ -2851,7 +2889,7 @@ export class ClaudeChat implements SessionChat {
     const [message] = this.queue.splice(at, 1);
     this.early.set(id, message);
     this.opts.log(`Send now: a queued message went to the running turn (${this.queue.length} still queued).`);
-    this.write(userLine(message.text, message.images));
+    this.write(userLine(message.text, message.images, message.composed));
     this.opts.onChange();
     return true;
   }
@@ -2998,7 +3036,7 @@ export class ClaudeChat implements SessionChat {
     this.heard = false;
     this.requests = new Map();
     this.live.markSent();
-    this.write(userLine(message.text, message.images));
+    this.write(userLine(message.text, message.images, message.composed));
     this.opts.onChange();
   }
 
@@ -3209,7 +3247,7 @@ export class ClaudeChat implements SessionChat {
       return true;
     }
     if (resend) {
-      this.write(userLine(resend.text, resend.images));
+      this.write(userLine(resend.text, resend.images, resend.composed));
     }
     if (remote) {
       this.remoteWanted = true;

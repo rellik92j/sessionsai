@@ -183,6 +183,76 @@ run an `init` and a `result` with nothing between them followed.
   busy, as it does for Send now, until the message's own `result`, or until no `init` has come within 10 s. A failed
   or stopped turn, or one with no replay at all (a local command), still ends the chat's turn as before.
 
+## 1b. A message for a running subagent, and stopping one (SA-279, SA-280)
+
+Probed on 2026-12-04 with Claude Code `2.1.337`, the native `claude.exe` on Windows, `haiku`,
+`--setting-sources project`, `--replay-user-messages`, `initialize` sent first, and a custom agent from `--agents`
+(`sleeper`, Bash only) that runs `sleep 10` three times and quotes every message that reached it. Five runs in a
+throwaway folder, about $0.03 in all, plus one run of one turn for `client_composed` below.
+
+**Claude Code takes no message addressed to a subagent.** Nothing in its control requests delivers text to a task or
+an agent. The closest are `stop_task` (below), `background_tasks` (moves a foreground task to the background, as
+Ctrl+B does), `get_task_output` and `cancel_async_message`; the peer-message ones (`set_peer_delivery`,
+`decide_held_peer_message`) are about messages from other sessions. The user message's own fields route nothing:
+
+| What was written to stdin, 6 s into a subagent's run | What happened |
+|---|---|
+| A user line with `parent_tool_use_id` set to the Agent call's id | Not routed. The subagent said it got no message. The line was replayed on the main thread right after the Agent call's `tool_result`, and the main session answered it. |
+| A user line with `agent_id` set to the subagent's `task_id` | The same. The main session then called `SendMessage {to: <task_id>}` on its own, which resumed the finished subagent: a new `task_started` whose `tool_use_id` is the SendMessage call, and a second `result`. |
+
+`agent_id` on a user message is output only in the schema ("ID of the subagent that produced this message"). The
+terminal's own agent view appears to have a direct path (a message queued to the agent with an `origin` of kind
+`human`), which stream-json does not reach. Not checked in a terminal.
+
+**The main session can pass one on with SendMessage, to a background subagent.** The `task_id` in `task_started` is
+the agent id (the `agent-<id>.jsonl` log's). With the agent started with `run_in_background: true` and the turn over,
+a plain user turn asking the main session to "send this to agent <task_id> with SendMessage, word for word" ran one
+short turn (a ToolSearch for SendMessage, then `SendMessage {to, message, summary}`, about 3.5 s and its own
+`result`). The tool's result: "Message queued for delivery to <agent> at its next tool round." The subagent took it in
+at its next tool round, in the same run, and quoted it. Its own log has it as:
+
+```json
+{"parentUuid":"<uuid>","isSidechain":true,"agentId":"<agent-id>","attachment":{"type":"queued_command","prompt":"<the message>","source_uuid":"<uuid>","origin":{"kind":"coordinator"},"isMeta":true,"reminderId":"<hex>"},"type":"attachment","uuid":"<uuid>","timestamp":"…","rendered":[{"content":"<system-reminder id=\"<hex>\">\nThe coordinator sent a message while you were working:\n<the message>\n\nAddress this before completing your current task.\n</system-reminder id=\"<hex>\">"}],"renderedRole":"system","…":"…"}
+```
+
+with no `commandMode`. What the subagent wrote after it is ordinary sidechain records in the same log, and on stdout
+events with `parent_tool_use_id` set to the original Agent call and `agent_id` to the task id. A **foreground**
+subagent cannot be reached this way: the main session is inside the Agent call until the subagent ends, so a turn
+written meanwhile runs only after that, as in the first two rows. The meta file beside the run's log says which it
+is: `"requestShape":"background"` or `"foreground"`, and `"finished":true` (or `"stoppedByUser":true`) once it has
+ended.
+
+**`client_composed` on the user line.** `{"type":"user",…,"client_composed":true}` makes Claude Code deliver the text
+as written: no slash command is run (a turn starting `/help` was answered as text), and no `@path` is expanded. The
+log has it as an ordinary user record (with `queueSkipSlashCommands` and `queueSkipAttachments`), not a meta one, and
+the replay carries its `uuid` as usual, so the chat's bubble for it goes once the log has it. The schema also says the
+context Claude Code normally attaches at the start of a turn is skipped for it.
+
+**Stopping one subagent: `stop_task`.**
+
+```json
+{"type":"control_request","request_id":"<id>","request":{"subtype":"stop_task","task_id":"<the task_id from task_started>"}}
+```
+
+Within about 20 ms: `system` `task_updated`, `system` `task_notification` with `status: "stopped"`, then a
+`control_response` success with `{}`. A Bash call the subagent was running is stopped too (its own `task_notification`
+says `stopped`, with `owned_by_subagent: true`). For a foreground subagent the Agent call's `tool_result` is
+"[Request interrupted by user for tool use]" and the main session's turn carries on, ending with an ordinary
+`result`; the process stays up. For a background one, `background_tasks_changed` drops it and the main session runs a
+turn by itself to say it was stopped. `initialize` also takes a `perTaskStopAffordance` flag, which is said to make an
+`interrupt` spare running background agents; not probed. Nor were `stop_task` on a subagent's own subagent, or what the
+session log records for a stopped run.
+
+**What the chat does with this (SA-279).** A subagent run's tab has a message box of its own. It can send only when
+the run's own log has not ended (and, for a background run, the main session still lists it), a Claude Code chat with
+the session has its process up in this window, and the run was started in the background (the main session's log
+says so, else the meta file's `requestShape`). Otherwise it is disabled and says which of the three is missing
+(`runMessageBlock` in `src/runMessage.ts`). A message sent goes to that chat as a client-composed turn
+(`relayPrompt` and `ClaudeChat.sendToSubagent` in `src/claudeChat.ts`): an instruction to pass it on with
+SendMessage, word for word, to the agent id, and the text inside a `<message-for-subagent>` tag. It is queued behind
+a running turn like a typed message. The run's transcript shows the `queued_command` above as a prompt marked
+"passed on mid-run". The relay depends on the main session's model doing as asked; in the probe it did.
+
 ## 2. The stdout events
 
 Every stdout line is one JSON object with a `type`. Every type below except `control_response` carries

@@ -45,6 +45,7 @@ import { AppliedDefaults, DefaultsProber } from './defaultsProbe';
 import { e2eEnv, e2eRecord } from './e2eEnv';
 import { listMentionFiles } from './fileMentions';
 import { escapeHtml, formatDateTime, formatTokens, formatUsd } from './format';
+import { renderRunMessage, RUN_FINISHED_REASON, RUN_NO_CHAT_REASON, runMessageBlock } from './runMessage';
 import { collectInsights, editsAsDiff, FileTouch, SessionInsights, TodoStatus, TodoTracker, todoTracker, USER_MODIFIED_NOTE } from './insights';
 import { cacheExpiry, COORD_MS, DEFAULT_SPEND_CAP_USD, KeepWarm, KeptWarm, MIN_LEFT_MS, lastWarmed, SessionCacheState, sessionCacheState, SharedState } from './keepWarm';
 import {
@@ -103,8 +104,17 @@ interface TranscriptTab {
   insights?: SessionInsights;
   /** Claude's to-do list as the log last read leaves it, which the chat's to-do panel carries on from (chatTodos). */
   todos?: TodoTracker;
-  /** Set when the tab shows one of the session's subagent runs instead of the session: read-only, no resume or send. */
+  /**
+   * Set when the tab shows one of the session's subagent runs instead of the session: no resume, and nothing sent to
+   * the session itself. Its own message box passes a message on to the run through the session's chat (runMessage).
+   */
   run?: SubagentRun;
+  /** A run's tab: reads the run's own log incrementally, to tell whether it has ended (runBlock). */
+  runReader?: SubagentProgressReader;
+  /** A run's tab: why its message box cannot send, as the page last got it ('' when it can). */
+  runBlocked?: string;
+  /** A run's tab: a message box state check is waiting in the queue. */
+  runBoxQueued?: boolean;
   /** What the page was last drawn from, so a live update can tell whether the log changed and send only what did. */
   shown?: { file: string; sig: string; blocks: string[]; shape: string };
   /** When the page was last set (webview.html), which FOCUS_ON_LOAD_MS counts from. */
@@ -1720,6 +1730,10 @@ export class TranscriptPanels {
       // Closing the tab ends its chat: stdin closed, killed if it will not exit.
       clearTimeout(tab.liveTimer);
       void this.retire(tab);
+      // The session's open runs can no longer pass a message on through this tab's chat.
+      if (!tab.run) {
+        this.refreshRunBoxes(tab.session);
+      }
       void this.diffs.closeAll(tab);
       forgetReviews(tab);
       if (this.preview === tab) {
@@ -1783,6 +1797,13 @@ export class TranscriptPanels {
         const images = shown ? await loadPromptImages(shown.file, shown.byId, msg.ids) : [];
         if (!tab.disposed && images.length) {
           panelPost(tab, { type: 'images', images });
+        }
+        return;
+      }
+      if (msg?.command === 'runMessage') {
+        // A run's own message box: passed on to the subagent through the session's chat.
+        if (tab.run) {
+          await this.runMessage(tab, msg.text);
         }
         return;
       }
@@ -2215,6 +2236,8 @@ export class TranscriptPanels {
             this.notifyAttention(changed, tab);
           }
           this.scheduleLive(tab);
+          // Its process starting or exiting decides whether the session's open runs can be sent a message (SA-279).
+          this.refreshRunBoxes(tab.session);
           // Ended and finishing its reply, it may be shown by another tab of the session too (showEnding).
           for (const t of this.tabs()) {
             if (t !== tab && made && t.ending === made) {
@@ -2665,6 +2688,88 @@ export class TranscriptPanels {
     );
   }
 
+  /**
+   * The tab whose chat can pass a message on to one of the session's subagents (SA-279): a Claude Code chat with the
+   * session whose process is up. A background subagent lives in that process, so a chat whose process has exited (or
+   * one ended and finishing) cannot reach it.
+   */
+  private relayTab(session: SessionInfo): TranscriptTab | undefined {
+    const key = sessionKey(session);
+    return this.tabs().find((t) => !t.run && !t.disposed && sessionKey(t.session) === key && t.chat instanceof ClaudeChat && t.chat.pid !== undefined);
+  }
+
+  /**
+   * Why a run's tab cannot send its subagent a message now, or '' when it can (runMessageBlock). Whether it has ended
+   * comes from its own log; whether it runs in the background from the main session's log as its chat's tab last read
+   * it, else from the run's meta file.
+   */
+  private async runBlock(tab: TranscriptTab): Promise<string> {
+    const run = tab.run;
+    if (!run?.agentId || !isClaude(tab.session)) {
+      return RUN_FINISHED_REASON;
+    }
+    tab.runReader ??= new SubagentProgressReader();
+    const own = run.file ? await tab.runReader.read(run.file) : undefined;
+    const parent = this.relayTab(tab.session);
+    const known = parent?.insights?.subagents.find((a) => a.agentId === run.agentId);
+    const background = known ? !!known.background : run.background;
+    // A background run the main session no longer lists has been reported on or stopped, whatever its own log says.
+    const dropped = !!known?.background && !!parent?.tasks && !parent.tasks.some((t) => t.kind === 'agent' && t.id === run.agentId);
+    return runMessageBlock({ finished: !!own?.finished || dropped, chat: !!parent, background }) ?? '';
+  }
+
+  /** Brings a run's message box up to date: whether it can send, and why not. */
+  private refreshRunBox(tab: TranscriptTab): void {
+    if (!tab.run || tab.disposed || tab.runBoxQueued || !tab.shown) {
+      return;
+    }
+    tab.runBoxQueued = true;
+    tab.queue = tab.queue
+      .then(async () => {
+        tab.runBoxQueued = false;
+        if (tab.disposed || !tab.run) {
+          return;
+        }
+        const blocked = await this.runBlock(tab);
+        if (blocked !== tab.runBlocked) {
+          tab.runBlocked = blocked;
+          panelPost(tab, { type: 'runMessageState', blocked });
+        }
+      })
+      .catch(() => undefined);
+  }
+
+  /** Every open run of the session: a chat with it started, ended, or read its log again. */
+  private refreshRunBoxes(session: SessionInfo): void {
+    const key = sessionKey(session);
+    for (const t of this.tabs()) {
+      if (t.run && sessionKey(t.session) === key) {
+        this.refreshRunBox(t);
+      }
+    }
+  }
+
+  /**
+   * The run's message box sent `text` (SA-279): the session's chat passes it on to the subagent (sendToSubagent). Checked
+   * again first, since things may have changed since the box last heard; refused, the box says why and keeps the text.
+   */
+  private async runMessage(tab: TranscriptTab, text: unknown): Promise<void> {
+    const run = tab.run;
+    if (!run || typeof text !== 'string' || !text.trim()) {
+      return;
+    }
+    const blocked = await this.runBlock(tab);
+    const chat = blocked || tab.disposed ? undefined : this.relayTab(tab.session)?.chat;
+    if (!(chat instanceof ClaudeChat) || !run.agentId) {
+      tab.runBlocked = blocked || RUN_NO_CHAT_REASON;
+      panelPost(tab, { type: 'runMessageState', blocked: tab.runBlocked, refused: true });
+      return;
+    }
+    const name = run.description ? `${subagentName(run)} "${run.description}"` : subagentName(run);
+    chat.sendToSubagent(run.agentId, name, text);
+    panelPost(tab, { type: 'runMessageSent' });
+  }
+
   /** Whether a chat with the session is in the middle of a reply: a tab's, or one ended and finishing its last turn. */
   chatReplying(session: SessionInfo): boolean {
     const key = sessionKey(session);
@@ -2866,8 +2971,10 @@ export class TranscriptPanels {
       this.autoCheckLimits();
     }
     const menu = !run && canChatHere(session) ? this.commandsMenu(session) : undefined;
+    // A run's message box (SA-279): whether it can send now, and why not.
+    const runBlocked = run ? await this.runBlock(tab) : undefined;
     const options: HtmlOptions = {
-      subagent: run ? { name, agentId: run.agentId ?? '', agentType: run.agentType, description: run.description } : undefined,
+      subagent: run ? { name, agentId: run.agentId ?? '', agentType: run.agentType, description: run.description, blocked: runBlocked } : undefined,
       showThinking,
       lineWidth: lineWidthSetting(),
       pinHeader: pinHeaderSetting(),
@@ -2918,7 +3025,12 @@ export class TranscriptPanels {
         // A subagent or shell finished (or started) in the log just read.
         webview.postMessage({ type: 'liveElsewhere', html: options.liveNotice });
       }
+      if (runBlocked !== undefined && runBlocked !== tab.runBlocked) {
+        // The run ended in the log just read.
+        webview.postMessage({ type: 'runMessageState', blocked: runBlocked });
+      }
     }
+    tab.runBlocked = runBlocked;
     tab.liveHtml = options.liveNotice;
     tab.sideHtml = parts.side;
     tab.shown = { file, sig, blocks: parts.blocks, shape: parts.shape };
@@ -2927,6 +3039,10 @@ export class TranscriptPanels {
     tab.edits = { file, calls: editDiffCalls(entries), changes: changesByFile(entries) };
     this.watchRun(tab);
     this.watchSubagents(tab);
+    if (!run && isClaude(session)) {
+      // What the session's log now says of its background subagents decides whether their open runs can be sent to.
+      this.refreshRunBoxes(session);
+    }
     if (forgot && !full && shown && shown.shape === parts.shape) {
       // Right after the update that brought the same messages in from the log, so nothing shows twice.
       this.postChat(tab);
@@ -3753,10 +3869,11 @@ interface HtmlOptions {
   /** Shown in the shared preview tab: offer "Keep open". */
   preview?: boolean;
   /**
-   * The page shows one of the session's subagent runs (from its own log), not the session: read-only, with the agent
-   * in the header and a way back to the session.
+   * The page shows one of the session's subagent runs (from its own log), not the session: no session actions, with the
+   * agent in the header and a way back to the session. Its message box passes a message on to the run (SA-279);
+   * `blocked` says why it cannot send now ('' or none when it can).
    */
-  subagent?: { name: string; agentId: string; agentType?: string; description?: string };
+  subagent?: { name: string; agentId: string; agentType?: string; description?: string; blocked?: string };
   /**
    * Offer keep-warm on the prompt cache tile and the top-bar timer (a Claude Code session's own tab), starting with
    * `view`, its keep-warm as it stands; the extension sends changes as they come.
@@ -4147,9 +4264,11 @@ function renderEntry(
     // The thumbnails stand in for the parser's "[image]" placeholder; a thumbnail that cannot be drawn shows it instead.
     const parts = images.length ? e.parts.filter((p) => !(p.kind === 'text' && p.text === imagesLabel(images.length))) : e.parts;
     const body = renderParts(parts, 'user', showThinking) + renderPromptImages(images);
-    const queued = e.queued
-      ? '<span class="pill" title="Sent while Claude was still working on an earlier prompt. Claude read it during that turn."><i class="codicon codicon-history"></i>sent mid-turn</span>'
-      : '';
+    const queued = e.relayed
+      ? '<span class="pill relayed" title="Passed on by the main session while this subagent was working. The subagent read it at its next step."><i class="codicon codicon-mail"></i>passed on mid-run</span>'
+      : e.queued
+        ? '<span class="pill" title="Sent while Claude was still working on an earlier prompt. Claude read it during that turn."><i class="codicon codicon-history"></i>sent mid-turn</span>'
+        : '';
     return body
       ? `<div class="msg user" id="msg-${index}"><div class="msg-meta">${turnChip(e.turn)}${queued}${escapeHtml(speakers?.user ?? 'You')} ${time(e.timestamp)}</div><div class="bubble">${body}</div></div>`
       : '';
@@ -4852,7 +4971,7 @@ function buildPage(session: SessionInfo, o: HtmlOptions, parts: PageParts): stri
 ${blocks}${placeholder}
 </main>
 ${o.chat && !sub ? '<section class="chat-live" id="chat-live" aria-label="Chat in progress" aria-live="polite"></section>' : ''}
-${sub ? '' : renderComposer(session, o)}
+${sub ? renderRunMessage(sub.name, sub.blocked) : renderComposer(session, o)}
 ${renderSide(parts.side)}
 <button class="fab" id="jump" title="Jump to latest"><i class="codicon codicon-arrow-down"></i></button>
 ${o.resetTextJs ? `<script nonce="${nonce}" src="${o.resetTextJs}"></script>\n` : ''}${o.mentionsJs ? `<script nonce="${nonce}" src="${o.mentionsJs}"></script>\n` : ''}<script nonce="${nonce}" src="${o.js}"></script>

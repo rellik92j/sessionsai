@@ -3481,3 +3481,46 @@ test("the chat bar's state carries the effort picked and the session's last one"
   assert.equal(s.usedEffort, 'medium');
   assert.equal(chatStateMessage(undefined, 'ask').effort, '', 'Default');
 });
+
+test('a message for a subagent goes as a client-composed turn asking the main session to pass it on (SA-279)', async () => {
+  const { chat, spawns } = makeChat();
+  const text = 'Also check "the docs" folder\n/help is not a command here, nor is @notes.txt a file.';
+  chat.sendToSubagent('a0123456789abcdef', 'Subagent "Watch the build"', text);
+  await tick();
+  const { child } = spawns[0];
+  const userLines = () => child.written.map((l) => JSON.parse(l)).filter((m) => m.type === 'user');
+  const [line] = userLines();
+  assert.equal(line.client_composed, true, 'Claude Code runs no slash command and expands no @path in it');
+  assert.equal(line.parent_tool_use_id, null, 'a main-thread turn: Claude Code routes nothing to a subagent itself');
+  assert.ok(line.message.content.includes(`<message-for-subagent>\n${text}\n</message-for-subagent>`), 'the text, word for word');
+  assert.match(
+    line.message.content,
+    /^Pass the message below on to the running subagent Subagent "Watch the build" \(agent ID a0123456789abcdef\) with SendMessage, to: "a0123456789abcdef"/,
+  );
+  // Shown in the chat as it goes, like any message; a typed one after it is not composed, and waits its turn.
+  assert.equal(chat.live.pieces.filter((p) => p.kind === 'user').length, 1);
+  chat.send('And a typed one.');
+  child.say(result());
+  await tick();
+  assert.equal(userLines().length, 2);
+  assert.equal(userLines()[1].message.content, 'And a typed one.');
+  assert.ok(!('client_composed' in userLines()[1]), 'a typed message is sent as before');
+  // Queued behind a running turn, it waits like a typed one.
+  chat.sendToSubagent('a0123456789abcdef', 'Subagent', 'Later.');
+  await tick();
+  assert.equal(userLines().length, 2, 'not written while a turn runs');
+  assert.equal(chat.status.queued, 1);
+  child.say(result());
+  await tick();
+  const last = userLines().at(-1);
+  assert.equal(last.client_composed, true);
+  assert.match(last.message.content, /<message-for-subagent>\nLater\.\n<\/message-for-subagent>$/);
+  // An empty message is not sent.
+  chat.sendToSubagent('a0123456789abcdef', 'Subagent', '  \n ');
+  assert.equal(chat.status.queued, 0);
+});
+
+test('userLine marks a composed turn and nothing else', () => {
+  assert.deepEqual(JSON.parse(userLine('hi', [], true)), { type: 'user', message: { role: 'user', content: 'hi' }, parent_tool_use_id: null, session_id: '', client_composed: true });
+  assert.ok(!('client_composed' in JSON.parse(userLine('hi'))));
+});

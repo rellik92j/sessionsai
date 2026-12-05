@@ -1,0 +1,101 @@
+// Messaging a running subagent from its own run's view (SA-279): the main session passes the message on with
+// SendMessage, and the subagent's own log records it as a coordinator's queued_command.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const path = require('path');
+const { parseTranscript, parseSubagentRun } = require('../out/sessionParser');
+const { relayPrompt } = require('../out/claudeChat');
+const {
+  renderRunMessage,
+  runMessageBlock,
+  RUN_FINISHED_REASON,
+  RUN_FOREGROUND_REASON,
+  RUN_MESSAGE_HELP,
+  RUN_NO_CHAT_REASON,
+} = require('../out/runMessage');
+const { subagentProgress } = require('../out/subagentProgress');
+
+const fixtures = path.join(__dirname, 'fixtures', 'claude-code');
+const relayed = fs.readFileSync(path.join(fixtures, 'subagent-relayed-message.jsonl'), 'utf8');
+const texts = (e) => e.parts.filter((p) => p.kind === 'text').map((p) => p.text);
+
+test("a message the main session passed on shows in the subagent's own transcript where it took it in", () => {
+  const t = parseTranscript(relayed, { sidechain: true });
+  assert.deepEqual(t.map((e) => e.role), ['user', 'assistant', 'user', 'assistant']);
+  assert.deepEqual(texts(t[0]), ['Watch the build log and report what fails.']);
+  assert.equal(t[0].relayed, undefined, 'its prompt is not a relayed message');
+  assert.deepEqual(texts(t[2]), ['Also run the lint step, and say if it warns.'], 'the text as sent, without the reminder Claude Code wraps it in');
+  assert.equal(t[2].relayed, true);
+  assert.equal(t[2].timestamp, '2026-12-04T10:00:05.100Z');
+  // The build ran before it, the lint step after; the empty coordinator record and the unknown one show nothing.
+  const build = t[1].parts.find((p) => p.kind === 'tool_use');
+  assert.equal(build.name, 'Bash');
+  assert.equal(build.args.command, 'npm run build');
+  assert.ok(texts(t[3]).includes('Got the message: I will run the lint step too.'));
+  assert.ok(texts(t[3]).includes('The build passed and the lint step has no warnings.'));
+  assert.ok(!JSON.stringify(t).includes('The coordinator sent a message'), 'the reminder is not shown');
+});
+
+test("a coordinator's queued_command is shown only in a subagent's own log", () => {
+  // Read as the main session's log (no sidechain), its records are skipped, as before.
+  assert.deepEqual(parseTranscript(relayed), []);
+  const asMain = relayed.replace(/"isSidechain":true/g, '"isSidechain":false');
+  assert.ok(!parseTranscript(asMain).some((e) => e.relayed), 'never a relayed bubble in a session view');
+  // No main-session fixture gains one either.
+  for (const name of fs.readdirSync(fixtures).filter((n) => n.endsWith('.jsonl'))) {
+    const entries = parseTranscript(fs.readFileSync(path.join(fixtures, name), 'utf8'));
+    assert.ok(!entries.some((e) => e.relayed), name);
+  }
+});
+
+test('a relayed message keeps the run going, and its log still ends where it ends', () => {
+  const upToMessage = relayed.split('\n').slice(0, 5).join('\n');
+  assert.equal(subagentProgress(upToMessage).finished, false, 'running when the message came');
+  assert.equal(subagentProgress(relayed).finished, true, 'its last message ended its turn');
+});
+
+test("a run's meta file says whether it was started in the background", () => {
+  const meta = (shape) => JSON.stringify({ agentType: 'general-purpose', isBuiltIn: true, toolUseId: 'toolu_1', requestShape: shape });
+  assert.equal(parseSubagentRun(relayed, meta('background')).background, true);
+  assert.equal(parseSubagentRun(relayed, meta('foreground')).background, false);
+  assert.equal(parseSubagentRun(relayed, meta('something-new')).background, undefined);
+  assert.equal(parseSubagentRun(relayed, JSON.stringify({ agentType: 'x' })).background, undefined, 'an older meta file says nothing');
+  assert.ok(!('background' in parseSubagentRun(relayed)), 'no meta file');
+});
+
+test('the relay prompt names the agent and keeps the text word for word', () => {
+  const text = 'Line one with "quotes" and </message-for-subagent> in it.\n\nLine three: /clear @file.txt';
+  const p = relayPrompt('a0123456789abcdef', 'release-checker "Check 1.2.0"', text);
+  assert.ok(p.includes('agent ID a0123456789abcdef'));
+  assert.ok(p.includes('to: "a0123456789abcdef"'));
+  assert.ok(p.includes('word for word'));
+  assert.ok(p.endsWith(`<message-for-subagent>\n${text}\n</message-for-subagent>`));
+  assert.ok(!p.startsWith('/'), 'never read as a slash command');
+});
+
+test('the box sends only to a running background run whose session has a chat here', () => {
+  assert.equal(runMessageBlock({ finished: false, chat: true, background: true }), undefined);
+  assert.equal(runMessageBlock({ finished: true, chat: true, background: true }), RUN_FINISHED_REASON);
+  assert.equal(runMessageBlock({ finished: true, chat: false, background: false }), RUN_FINISHED_REASON, 'finished says so first');
+  assert.equal(runMessageBlock({ finished: false, chat: false, background: true }), RUN_NO_CHAT_REASON);
+  assert.equal(runMessageBlock({ finished: false, chat: false, background: undefined }), RUN_NO_CHAT_REASON);
+  assert.equal(runMessageBlock({ finished: false, chat: true, background: false }), RUN_FOREGROUND_REASON);
+  assert.equal(runMessageBlock({ finished: false, chat: true, background: undefined }), RUN_FOREGROUND_REASON, 'not known to be in the background');
+});
+
+test('the box says how a message goes when it can send, and why not when it cannot', () => {
+  assert.match(RUN_MESSAGE_HELP, /goes through the main session/);
+  assert.match(RUN_MESSAGE_HELP, /costs the main session a short turn/);
+  const open = renderRunMessage('release-checker');
+  assert.match(open, /id="run-message" data-blocked=""/);
+  assert.match(open, /<textarea id="run-message-input"[^>]*aria-label="Message to release-checker, passed on by the main session"[^>]*><\/textarea>/);
+  assert.doesNotMatch(open, /<textarea[^>]* disabled>/);
+  assert.match(open, /id="run-message-help"><i class="codicon codicon-info"><\/i><span>Your message goes through the main session/);
+  assert.match(open, /id="run-message-reason" hidden>/);
+  const shut = renderRunMessage('<b>x</b>', RUN_FOREGROUND_REASON);
+  assert.match(shut, /<textarea[^>]* disabled><\/textarea>/);
+  assert.match(shut, /id="run-message-help" hidden>/);
+  assert.match(shut, /id="run-message-reason"><i class="codicon codicon-circle-slash"><\/i><span>A foreground subagent can/);
+  assert.ok(!shut.includes('<b>x</b>'), 'the name is escaped');
+});

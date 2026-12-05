@@ -645,6 +645,93 @@ function letGoWhileWaiting({ name, prompt, from, open, choice }) {
   };
 }
 
+// ---------- a message for a running subagent (SA-279) ----------
+
+/** A subagent run's tab, by its agent id. */
+const runFrame = (ctx, agentId) => frameWith(ctx.page, `body.subagent-run[data-session*="${ctx.id}#${agentId}"]`, `the run of ${agentId}`);
+
+/** Clicks Open run on the subagent's block in the session's transcript, once it shows, and returns the run's tab. */
+async function openRun(ctx, agentId) {
+  const button = `.conversation .subagent-open[data-arg="${agentId}"]`;
+  await waitFor(`Open run on the block of ${agentId}`, async () => !!(await (await transcript(ctx)).$(button)), 15_000);
+  await click(ctx, button);
+  return runFrame(ctx, agentId);
+}
+
+/** The run's message box as its page shows it. */
+const runBox = async (ctx, agentId) =>
+  (await runFrame(ctx, agentId)).evaluate(() => {
+    const shown = (id) => {
+      const el = document.getElementById(id);
+      return el && !el.hidden ? el.textContent || '' : '';
+    };
+    return {
+      disabled: document.getElementById('run-message-input').disabled,
+      sendDisabled: document.getElementById('run-message-send').disabled,
+      value: document.getElementById('run-message-input').value,
+      help: shown('run-message-help'),
+      reason: shown('run-message-reason'),
+      status: shown('run-message-status'),
+    };
+  });
+
+const IDLE_AGENT = 'ae2e0000000000279';
+const IDLE_TASK = 'Watch the release notes';
+
+/**
+ * A background subagent the session's log launched and its own log has no end for, as a session open in a terminal
+ * leaves it: the launch appended to the session's log (the run's log is in idleRunFiles).
+ */
+function launchIdleRun(ctx) {
+  // Ten minutes old, so Chat here later does not take the log for one being written elsewhere and ask first.
+  const at = (s) => new Date(Date.now() - 600_000 - s * 1000).toISOString();
+  const common = { isSidechain: false, sessionId: ctx.id, cwd: ctx.s.work, version: '2.1.337' };
+  const records = [
+    { ...common, type: 'user', message: { role: 'user', content: 'Watch the release notes in the background.' }, uuid: `${ctx.id}-w1`, timestamp: at(40) },
+    {
+      ...common,
+      type: 'assistant',
+      message: {
+        id: `msg_idle_${ctx.id.slice(-4)}`,
+        role: 'assistant',
+        model: 'claude-stand-in',
+        content: [{ type: 'tool_use', id: 'toolu_idle_agent', name: 'Agent', input: { subagent_type: 'general-purpose', description: IDLE_TASK, prompt: 'Watch them.', run_in_background: true } }],
+        usage: { input_tokens: 3, output_tokens: 5 },
+      },
+      uuid: `${ctx.id}-w2`,
+      timestamp: at(39),
+    },
+    {
+      ...common,
+      type: 'user',
+      message: { role: 'user', content: [{ tool_use_id: 'toolu_idle_agent', type: 'tool_result', content: `Async agent launched successfully.\nagentId: ${IDLE_AGENT}` }] },
+      toolUseResult: { isAsync: true, status: 'async_launched', agentId: IDLE_AGENT, description: IDLE_TASK },
+      uuid: `${ctx.id}-w3`,
+      timestamp: at(38),
+    },
+  ];
+  appendFileSync(logPath(ctx.s, ctx.id), records.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  const old = new Date(Date.now() - 600_000);
+  utimesSync(logPath(ctx.s, ctx.id), old, old);
+}
+
+/** The idle run's own log, mid-step (a Bash call with no result yet), and its meta file saying it is a background run. */
+function idleRunFiles({ id, cwd }) {
+  const side = (n, rec) => JSON.stringify({ isSidechain: true, agentId: IDLE_AGENT, sessionId: id, cwd, uuid: `${IDLE_AGENT}-${n}`, timestamp: new Date(Date.now() - 30_000 + n * 1000).toISOString(), ...rec });
+  const lines = [
+    side(1, { type: 'user', message: { role: 'user', content: 'Watch them.' } }),
+    side(2, {
+      type: 'assistant',
+      message: { id: 'msg_e2e_idle_run1', type: 'message', role: 'assistant', model: 'claude-stand-in', content: [{ type: 'tool_use', id: 'toolu_idle_s1', name: 'Bash', input: { command: 'sleep 60' } }], stop_reason: 'tool_use', usage: { input_tokens: 50, output_tokens: 12 } },
+    }),
+  ];
+  const meta = { agentType: 'general-purpose', isBuiltIn: true, description: IDLE_TASK, toolUseId: 'toolu_idle_agent', spawnDepth: 1, requestShape: 'background' };
+  return {
+    [`${id}/subagents/agent-${IDLE_AGENT}.jsonl`]: lines.join('\n') + '\n',
+    [`${id}/subagents/agent-${IDLE_AGENT}.meta.json`]: JSON.stringify(meta),
+  };
+}
+
 // ---------- a session live in another Claude Code process ----------
 
 const LIVE_LABEL = 'Live in a terminal · idle';
@@ -2097,6 +2184,78 @@ const SCENARIOS = [
       assert(ends === 2, `${ends} turns had ended before the message went, not 2`);
       await waitFor('the chat to be ready again', async () => /^Ready/.test(await chatState(ctx)), 30_000);
       await waitFor('the typed message to show once', async () => (await userBubbles(ctx, typed)) === 1, 15_000);
+    },
+  },
+  {
+    // SA-279: a running background subagent is sent a message from its own run's view. The main session passes it on
+    // with SendMessage, and the subagent's reply shows in that view.
+    name: 'subagent-message-send',
+    prompt: 'E2E a message for a running background subagent',
+    async run(ctx) {
+      const typed = 'Also count the "blank" lines.';
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, 'Start a messageable agent to watch the notes.');
+      const { agentId } = await waitEvent(ctx.s, ctx.id, 'subagent-running', undefined, 20_000);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 20_000);
+      await openRun(ctx, agentId);
+      await waitFor('the run\'s box to take a message', async () => !(await runBox(ctx, agentId)).disabled, 15_000);
+      let box = await runBox(ctx, agentId);
+      assert(/goes through the main session/.test(box.help) && /costs the main session a short turn/.test(box.help), `the help says "${box.help}"`);
+      assert(!box.reason, `the box gives a reason while it can send: "${box.reason}"`);
+      assert(box.sendDisabled, 'Send is offered with nothing typed');
+      const run = await runFrame(ctx, agentId);
+      await run.fill('#run-message-input', typed);
+      await run.press('#run-message-input', 'Enter');
+      // The main session gets a client-composed turn naming the agent, and passes the text on word for word.
+      const relay = await waitEvent(ctx.s, ctx.id, 'relay', undefined, 15_000);
+      assert(relay.to === agentId && relay.message === typed && relay.delivered, `the relay was ${JSON.stringify(relay)}`);
+      const turn = events(ctx.s, ctx.id).find((e) => e.event === 'turn-start' && e.composed && e.text.includes(typed));
+      assert(turn, 'the relay turn was not sent as client-composed');
+      await waitFor('the box to empty and say it went', async () => {
+        const b = await runBox(ctx, agentId);
+        return !b.value && /passes it on/.test(b.status);
+      }, 10_000);
+      // The subagent takes it in at its next step, and both show in its own view.
+      await waitEvent(ctx.s, ctx.id, 'subagent-got-message', (e) => e.agentId === agentId && e.text === typed, 15_000);
+      await waitFor('the passed-on message and the reply in the run', async () =>
+        (await runFrame(ctx, agentId)).evaluate((t) => {
+          const msg = [...document.querySelectorAll('.conversation .msg.user')].find((m) => (m.textContent || '').includes(t));
+          return !!msg?.querySelector('.pill.relayed') && (document.querySelector('.conversation')?.textContent || '').includes(`Got your message: ${t}`);
+        }, typed),
+      15_000);
+      box = await runBox(ctx, agentId);
+      assert(!box.disabled, 'the box went off while the subagent still runs');
+    },
+  },
+  {
+    // SA-279: where a message can't be passed on, the run's box says why instead of sending: the session has no chat
+    // here, then the subagent has finished.
+    name: 'subagent-message-unavailable',
+    prompt: 'E2E no message for a subagent that cannot take one',
+    files: idleRunFiles,
+    async run(ctx) {
+      launchIdleRun(ctx);
+      await openTranscript(ctx);
+      await openRun(ctx, IDLE_AGENT);
+      await waitFor('the run\'s box to say why it cannot send', async () => /not running in Chat here/.test((await runBox(ctx, IDLE_AGENT)).reason), 10_000);
+      let box = await runBox(ctx, IDLE_AGENT);
+      assert(box.disabled && box.sendDisabled, `the box can be used: ${JSON.stringify(box)}`);
+      assert(!box.help, 'the help shows beside the reason');
+      // A chat here with the session, and a background subagent that ends by itself soon.
+      await (await runFrame(ctx, IDLE_AGENT)).click('.topbar [data-cmd="openParent"]');
+      const frame = await transcript(ctx);
+      await chatHere(frame);
+      await send(frame, 'Start a quick messageable agent to watch the notes.');
+      const { agentId } = await waitEvent(ctx.s, ctx.id, 'subagent-running', undefined, 20_000);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 20_000);
+      await openRun(ctx, agentId);
+      await waitFor('the box to take a message while it runs', async () => !(await runBox(ctx, agentId)).disabled, 10_000);
+      await waitEvent(ctx.s, ctx.id, 'subagent-finished', (e) => e.agentId === agentId, 30_000);
+      await waitFor('the box to say the subagent has finished', async () => /has finished/.test((await runBox(ctx, agentId)).reason), 10_000);
+      box = await runBox(ctx, agentId);
+      assert(box.disabled && box.sendDisabled && !box.help, `the box can still be used: ${JSON.stringify(box)}`);
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'relay'), 'something was passed on');
     },
   },
   {
