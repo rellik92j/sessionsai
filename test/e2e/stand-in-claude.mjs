@@ -32,10 +32,15 @@
 //                 foreground subagent" adds LONG_SUBAGENT_STEPS more Bash steps, about a minute (SA-280)
 //   "messageable agent" a background Agent call whose agent keeps running (a Bash step every MESSAGEABLE_STEP_MS)
 //                 after the turn ends, takes in messages passed on to it, and ends by itself later ("quick": sooner)
+//   "background shells" two Bash calls with `run_in_background: true` (SA-294), each launched as Claude Code 2.1.337
+//                 launches one (task_started, local_bash, backgrounded; the result's backgroundTaskId), then a one-line
+//                 reply; the shells "run" until stopped. Noted as `shells-running` with their task ids
 // A stop_task control request stops either kind of subagent where it is (SA-280): its task events at once, its log and
 // meta file as Claude Code leaves a stopped run's; a foreground one's call gets Claude Code's stop text as its result
 // and the turn goes on, and a background one's stop starts a turn of its own (stoppedTurn). Noted as `stop-task` and
-// `subagent-stopped`.
+// `subagent-stopped`. For a background shell's task id (SA-294) it sends the same events and writes only the main log's
+// `queue-operation` `enqueue` of the killed notification, with no turn, as Claude Code does for a shell stopped while
+// the session is idle (doc section 1b). Noted as `stop-task` (`kind: 'shell'`).
 //   a client-composed turn asking to pass a message on "with SendMessage" (SA-279): a SendMessage call that puts the
 //                 message in that agent's inbox, checked before every other script
 //   anything else a slow reply: REPLY_LINES lines, one every LINE_MS
@@ -1341,6 +1346,58 @@ function register() {
   process.on('exit', () => rmSync(registryFile, { force: true }));
 }
 
+/** The background shells a "background shells" turn started and no stop_task has stopped, by task id (SA-294). */
+const shells = new Map();
+
+/**
+ * A "background shells" turn (SA-294): two Bash calls with `run_in_background: true`, each as Claude Code 2.1.337 makes
+ * one (doc section 1b): the call, `task_started` with `task_type: local_bash` and `is_backgrounded`, and the result
+ * whose `toolUseResult.backgroundTaskId` is the task id, then a one-line reply. Writes the registry entry, so the
+ * notice lists the shells as this chat's. Noted as `shells-running`.
+ */
+async function backgroundShellsReply(started, n) {
+  register();
+  const specs = [
+    { command: 'npm run watch -- --notes', description: 'Watch the stand-in notes' },
+    { command: 'tail -f stand-in.log', description: 'Tail the stand-in log' },
+  ];
+  const ids = [];
+  for (const [i, spec] of specs.entries()) {
+    const toolUseId = `toolu_e2e_${n}_sh${i}`;
+    const taskId = `be2e${String(n).padStart(2, '0')}${i}${sessionId.replace(/[^a-z0-9]/g, '').slice(-4)}`;
+    const text = `Command running in background with ID: ${taskId}. Output is being written to: ${path.join(path.dirname(logFile), sessionId, 'tasks', `${taskId}.output`)}. You will be notified when it completes.`;
+    const result = { stdout: '', stderr: '', interrupted: false, isImage: false, noOutputExpected: false, backgroundTaskId: taskId };
+    const done = toolCall(`msg_e2e_${n}s${i}`, toolUseId, 'Bash', { ...spec, run_in_background: true }, { type: 'tool_result', tool_use_id: toolUseId, content: text, is_error: false }, {
+      log: { toolUseResult: result },
+      out: { tool_use_result: result },
+    });
+    out({ type: 'system', subtype: 'task_started', task_id: taskId, task_type: 'local_bash', tool_use_id: toolUseId, description: spec.description, is_backgrounded: true, uuid: randomUUID(), session_id: sessionId });
+    done();
+    shells.set(taskId, { toolUseId, description: spec.description });
+    ids.push(taskId);
+    await sleep(100);
+  }
+  note('shells-running', { taskIds: ids });
+  return closingText(started, `msg_e2e_${n}c`, ['Both shells are running in the background.']);
+}
+
+/**
+ * stop_task for a background shell (SA-294): what Claude Code 2.1.337 sends and writes for one stopped while the
+ * session is idle (doc section 1b): `task_updated` killed, `task_notification` stopped, `background_tasks_changed` with
+ * the shells left; in the main log only a `queue-operation` `enqueue` of the killed notification, and no turn.
+ */
+function stopShell(taskId) {
+  const shell = shells.get(taskId);
+  shells.delete(taskId);
+  out({ type: 'system', subtype: 'task_updated', task_id: taskId, patch: { status: 'killed', end_time: Date.now() }, uuid: randomUUID(), session_id: sessionId });
+  out({ type: 'system', subtype: 'task_notification', task_id: taskId, tool_use_id: shell.toolUseId, status: 'stopped', summary: shell.description, uuid: randomUUID(), session_id: sessionId });
+  const left = [...shells].map(([id, s]) => ({ task_id: id, task_type: 'local_bash', description: s.description }));
+  out({ type: 'system', subtype: 'background_tasks_changed', tasks: left, uuid: randomUUID(), session_id: sessionId });
+  const output = path.join(path.dirname(logFile), sessionId, 'tasks', `${taskId}.output`);
+  const text = `<task-notification>\n<task-id>${taskId}</task-id>\n<tool-use-id>${shell.toolUseId}</tool-use-id>\n<output-file>${output}</output-file>\n<status>killed</status>\n<summary>Task "${shell.description}" was stopped by the user or by the app connected to this session</summary>\n</task-notification>`;
+  appendFileSync(logFile, JSON.stringify({ type: 'queue-operation', operation: 'enqueue', timestamp: now(), sessionId, content: text }) + '\n');
+}
+
 /** How long a "messageable agent" turn's agent spends on each of its steps. */
 const MESSAGEABLE_STEP_MS = 1500;
 /** How many steps it takes before it ends by itself: time to open its run and send it a message. */
@@ -1579,6 +1636,8 @@ async function runTurn(text, blocks, composed = false) {
     await backgroundAgentReply(started, n);
   } else if (/\bmessageable agent\b/i.test(text)) {
     await messageableAgentReply(started, n, /\bquick\b/i.test(text));
+  } else if (/\bbackground shells\b/i.test(text)) {
+    await backgroundShellsReply(started, n);
   } else {
     await slowReply(started, n, /limits/i.test(text));
   }
@@ -1660,7 +1719,13 @@ function onLine(line) {
     // which is success whatever the id. The agent writes its stopped log within 100 ms.
     const taskId = String(msg.request.task_id ?? '');
     const stop = stoppable.get(taskId);
-    note('stop-task', { taskId, running: !!stop });
+    if (shells.has(taskId)) {
+      // A background shell (SA-294).
+      note('stop-task', { taskId, running: true, kind: 'shell' });
+      stopShell(taskId);
+    } else {
+      note('stop-task', { taskId, running: !!stop });
+    }
     if (stop) {
       stoppable.delete(taskId);
       out({ type: 'system', subtype: 'task_updated', task_id: taskId, patch: { status: 'killed' }, uuid: randomUUID(), session_id: sessionId });

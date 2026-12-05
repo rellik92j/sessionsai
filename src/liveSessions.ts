@@ -3,7 +3,7 @@ import * as fs from 'fs/promises';
 import * as path from 'path';
 import { escapeHtml, formatDateTime } from './format';
 import { parseAgentMessage, records } from './sessionParser';
-import { stopButtonHtml } from './runMessage';
+import { shellStopButtonHtml, stopButtonHtml } from './runMessage';
 import { modelEffortHtml, type ModelEffort } from './subagentProgress';
 
 /**
@@ -269,6 +269,8 @@ export interface RunningTask {
   /** A named agent's type; undefined for a built-in one-off agent. */
   name?: string;
   description?: string;
+  /** A shell's command, as the call gave it; its Stop's confirm names it. */
+  command?: string;
   /** When it was launched (ms since epoch). */
   since?: number;
   /** The agent has stopped but waits on background work of its own. */
@@ -287,8 +289,11 @@ const time = (ts: unknown): number | undefined => {
 const tag = (text: string, name: string) => new RegExp(`<${name}>([\\s\\S]*?)</${name}>`).exec(text)?.[1]?.trim();
 
 /**
- * The text of a record that may carry a task notification: a user message, or a prompt queued mid-turn. In a
- * subagent's own log the notification follows a "[SYSTEM NOTIFICATION ...]" preamble, and the record's origin says so.
+ * The text of a record that may carry a task notification: a user message, a prompt queued mid-turn, or the queue's
+ * `enqueue` of it. In a subagent's own log the notification follows a "[SYSTEM NOTIFICATION ...]" preamble, and the
+ * record's origin says so. The `enqueue` is written the moment a task ends; a session that is idle then writes nothing
+ * else of it until its next prompt (docs/dev/claude-stream-json.md section 1b), so it is the only word of a background
+ * shell stopped while idle.
  */
 function notificationText(r: any): string | undefined {
   let raw: unknown;
@@ -297,6 +302,8 @@ function notificationText(r: any): string | undefined {
     raw = typeof c === 'string' ? c : Array.isArray(c) ? c.filter((p) => p?.type === 'text').map((p) => p.text).join('\n') : undefined;
   } else if (r.type === 'attachment' && r.attachment?.type === 'queued_command') {
     raw = r.attachment.prompt;
+  } else if (r.type === 'queue-operation' && r.operation === 'enqueue') {
+    raw = r.content;
   }
   if (typeof raw !== 'string') {
     return undefined;
@@ -387,8 +394,16 @@ export function trackTasks(options: { sidechain?: boolean } = {}): TaskTracker {
         }
       } else if (str(result.backgroundTaskId)) {
         const id = result.backgroundTaskId as string;
-        const command = str(call?.input.command)?.split(/\r?\n/)[0];
-        tasks.set(id, { kind: 'shell', id, description: str(call?.input.description) ?? command, since: time(r.timestamp), toolUseId: p.tool_use_id });
+        const full = str(call?.input.command);
+        const command = full?.split(/\r?\n/)[0];
+        tasks.set(id, {
+          kind: 'shell',
+          id,
+          description: str(call?.input.description) ?? command,
+          ...(full ? { command: full } : {}),
+          since: time(r.timestamp),
+          toolUseId: p.tool_use_id,
+        });
       } else if (isStopTool(call?.name) && !p.is_error) {
         end(str(result.task_id) ?? str(result.shell_id) ?? str(call!.input.task_id) ?? str(call!.input.shell_id));
       }
@@ -593,7 +608,10 @@ export interface LiveTaskProgress {
   effort?: string;
   /** Other model and effort pairs earlier requests in the run used, oldest first. */
   earlier?: ModelEffort[];
-  /** It can be stopped from here (`can`), or a stop is on its way (`stopping`): a Stop before Open run (SA-280). */
+  /**
+   * It can be stopped from here (`can`), or a stop is on its way (`stopping`): a Stop before Open run (SA-280), or at the
+   * end of a background shell's row, the only thing a shell's entry here says (SA-294).
+   */
   stop?: 'can' | 'stopping';
   /** How its Stop names it ('reviewer "Check the diff"'). */
   name?: string;
@@ -640,8 +658,14 @@ function taskRow(t: RunningTask, progress: LiveTaskProgress | undefined, now: nu
     t.kind === 'agent'
       ? `<button class="subagent-open live-open" data-cmd="openSubagent" data-arg="${escapeHtml(t.id)}" title="Open this run's full log: its tool calls and messages"><i class="codicon codicon-go-to-file"></i>Open run</button>`
       : '';
-  // Its Stop, after the model chip and before Open run, when the chat in this window can stop it (SA-280).
-  const stop = t.kind === 'agent' && progress?.stop ? stopButtonHtml(t.id, progress.name ?? label, 'notice', progress.stop === 'stopping') : '';
+  // Its Stop, after the model chip and before Open run, when the chat in this window can stop it (SA-280); a shell's at
+  // the row's end (SA-294).
+  const stopping = progress?.stop === 'stopping';
+  const stop = !progress?.stop
+    ? ''
+    : t.kind === 'agent'
+      ? stopButtonHtml(t.id, progress.name ?? label, 'notice', stopping)
+      : shellStopButtonHtml(t.id, label, stopping);
   return `<li class="live-task">${icon}${name}${step}${model}${metaHtml}${stop}${open}</li>`;
 }
 
@@ -666,7 +690,12 @@ export function renderLiveNotice(
   if (!elsewhere.length && !running.length) {
     return '';
   }
-  const items = running.map((t) => taskRow(t, progress?.get(t.id), now)).join('');
+  // Only this window's own chat can stop what it runs: the notice for another process never offers a Stop.
+  const progressOf = (t: RunningTask): LiveTaskProgress | undefined => {
+    const p = progress?.get(t.id);
+    return p?.stop && elsewhere.length ? { ...p, stop: undefined } : p;
+  };
+  const items = running.map((t) => taskRow(t, progressOf(t), now)).join('');
   const others = elsewhere.length - 1;
   const more = others > 0 ? ` <span class="since">(and ${others} more process${others > 1 ? 'es' : ''})</span>` : '';
   const head = elsewhere.length

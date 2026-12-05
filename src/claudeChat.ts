@@ -2713,17 +2713,18 @@ export class ClaudeChat implements SessionChat {
   }
 
   /**
-   * Stops one running subagent, `agentId`, and leaves the main session's turn running (stop_task, doc section 1b). A
-   * subagent it started stops with it. Resolves `stopped` once Claude Code's `task_notification` for it says so, and
-   * `not-running` when none comes within STOP_TASK_WAIT_MS or the process is not up: Claude Code's reply to the request
-   * says success whatever the id, so it proves nothing. A second call for the same id while one waits shares it.
+   * Stops one running task, `taskId`, and leaves the main session's turn running (stop_task, doc section 1b): a
+   * subagent by its agent id (a subagent it started stops with it), or a background shell by its task id (SA-294).
+   * Resolves `stopped` once Claude Code's `task_notification` for it says so, and `not-running` when none comes within
+   * STOP_TASK_WAIT_MS or the process is not up: Claude Code's reply to the request says success whatever the id, so it
+   * proves nothing. A second call for the same id while one waits shares it.
    */
-  stopTask(agentId: string): Promise<StopTaskResult> {
-    const waiting = this.stops.get(agentId);
+  stopTask(taskId: string): Promise<StopTaskResult> {
+    const waiting = this.stops.get(taskId);
     if (waiting) {
       return waiting.done;
     }
-    if (this.disposed || !this.child || !/^[\w-]+$/.test(agentId)) {
+    if (this.disposed || !this.child || !/^[\w-]+$/.test(taskId)) {
       return Promise.resolve('not-running');
     }
     let settle!: (r: StopTaskResult) => void;
@@ -2731,15 +2732,15 @@ export class ClaudeChat implements SessionChat {
       const timer = setTimeout(() => settle('not-running'), STOP_TASK_WAIT_MS);
       settle = (r) => {
         clearTimeout(timer);
-        if (this.stops.get(agentId)?.done === done) {
-          this.stops.delete(agentId);
+        if (this.stops.get(taskId)?.done === done) {
+          this.stops.delete(taskId);
         }
-        this.opts.log(`Stop subagent ${agentId}: ${r}.`);
+        this.opts.log(`Stop task ${taskId}: ${r}.`);
         resolve(r);
       };
     });
-    this.stops.set(agentId, { done, settle });
-    this.write(stopTaskLine(`stop-task-${++this.requestSeq}`, agentId));
+    this.stops.set(taskId, { done, settle });
+    this.write(stopTaskLine(`stop-task-${++this.requestSeq}`, taskId));
     return done;
   }
 

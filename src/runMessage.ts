@@ -111,6 +111,50 @@ export function stopButtonHtml(agentId: string, name: string, where: 'card' | 'r
   return `<button class="${cls}${stopping ? ' stopping' : ''}" data-cmd="stopSubagent" data-arg="${escapeHtml(agentId)}" title="${escapeHtml(stopping ? STOPPING_TITLE : STOP_TITLE)}" aria-label="${escapeHtml(label)}"${stopping ? ' disabled' : ''}><i class="codicon codicon-${stopping ? 'loading codicon-modifier-spin' : 'debug-stop'}"></i>${text}</button>`;
 }
 
+/** The tooltip of a background shell's Stop that can be pressed (SA-294). */
+export const SHELL_STOP_TITLE = 'Stop this background shell and let the main session carry on. Asks first.';
+/** The tooltip of a background shell's Stop already pressed. */
+export const SHELL_STOPPING_TITLE = 'Stopping this background shell…';
+/** Why a shell cannot be stopped: the main session's log says it has ended. */
+export const SHELL_STOP_FINISHED_REASON = 'This background shell has finished, so there is nothing to stop.';
+/** Why a shell cannot be stopped: no chat with its session runs in this window, and only that chat's process can stop it. */
+export const SHELL_STOP_NO_CHAT_REASON =
+  'The session is not running in Chat here in this window, so this background shell cannot be stopped from here. A session open in a terminal or in another window can only stop it there.';
+
+/** The longest a command is quoted in the confirm; a longer one is cut with "…". */
+const CONFIRM_COMMAND_MAX = 300;
+
+/**
+ * The confirm before a background shell is stopped (SA-294): it names the shell and the command it runs, says what
+ * follows, and has the one button that stops it.
+ */
+export function shellStopConfirm(name: string, command: string | undefined): { message: string; detail: string; button: string } {
+  const cmd = command?.trim();
+  const quoted = cmd ? (cmd.length > CONFIRM_COMMAND_MAX ? `${cmd.slice(0, CONFIRM_COMMAND_MAX - 1)}…` : cmd) : '';
+  return {
+    message: `Stop the background shell "${name}"?`,
+    detail:
+      `${quoted ? `Command: ${quoted}\n\n` : ''}` +
+      'It ends where it is, and the main session carries on. Claude is told it was stopped at its next step, or with your next message when it is idle. This cannot be undone.',
+    button: 'Stop Shell',
+  };
+}
+
+/** What the notice says when a shell's Stop found nothing to stop: it ended first. */
+export function shellNotRunningNote(name: string): string {
+  return `The background shell "${name}" had already finished, so there was nothing to stop.`;
+}
+
+/**
+ * A running background shell's Stop at the end of its Live notice row (SA-294): an icon only, as a subagent's is
+ * there. The page's click handler posts `stopShell` with the task id; the extension asks first. While a stop is on its
+ * way (`stopping`) it is disabled and says so. `label`: the row's name for it ('background shell "npm test"').
+ */
+export function shellStopButtonHtml(taskId: string, label: string, stopping = false): string {
+  label = `${stopping ? 'Stopping' : 'Stop'} ${label}`;
+  return `<button class="icon-btn live-stop${stopping ? ' stopping' : ''}" data-cmd="stopShell" data-arg="${escapeHtml(taskId)}" title="${escapeHtml(stopping ? SHELL_STOPPING_TITLE : SHELL_STOP_TITLE)}" aria-label="${escapeHtml(label)}"${stopping ? ' disabled' : ''}><i class="codicon codicon-${stopping ? 'loading codicon-modifier-spin' : 'debug-stop'}"></i></button>`;
+}
+
 /**
  * The Stop in a run's own view, beside its message box's Send. Unlike the others it shows when it cannot stop, off
  * (aria-disabled, so its tooltip with the reason still shows) and saying why.

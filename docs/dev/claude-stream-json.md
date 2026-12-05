@@ -269,6 +269,31 @@ when the process exits. The page shows "stopped" only from the logs: `ProgressTr
 ends a run at the harness row, and `parseSubagentRun` and `parseTranscript` mark a run stopped from the meta flag, the
 row, or the foreground call's result, and drop whatever it last wrote as its reply.
 
+**Stopping a background shell (SA-294).** Probed on 2026-12-04 and again on 2026-12-05 (2.1.337, native `claude.exe`
+on Windows, haiku, a throwaway folder, `--setting-sources project`; once with `perTaskStopAffordance` declared and once
+without, as the chat runs; about $0.015 together). The results were the same both times.
+
+- **The id.** A Bash call with `run_in_background: true` gets `system` `task_started` with `task_type: "local_bash"`,
+  `is_backgrounded: true` and a `task_id` like `bhxqfgix5`, the same id as the result's `toolUseResult.backgroundTaskId`
+  in the log. A foreground Bash call gets a `task_started` too, with `is_backgrounded: false`.
+- **Mid-turn.** `stop_task` with that id: within about 80 ms `task_updated` (`status: killed`), `task_notification`
+  (`status: "stopped"`, `summary` the call's description), `background_tasks_changed` with the shells left, and the
+  success reply. Only that shell's process ends; other background shells and the foreground call that was running go
+  on, and so does the turn. The model gets the notification with its next tool result.
+- **Idle.** The same four events in about 10 ms, and **no turn follows** (unlike a background agent's stop). The
+  notification waits in the queue for the next prompt.
+- **The log.** At once, a `queue-operation` `enqueue` whose `content` is a `<task-notification>` with `<task-id>`,
+  `<tool-use-id>`, `<status>killed</status>` and `<summary>Task "<description>" was stopped by the user or by the app
+  connected to this session</summary>`. Mid-turn, once the running tool call ends, a `queued_command` attachment
+  (`commandMode: "task-notification"`) with the same text, then a `queue-operation` `remove`
+  (`reason: "absorbed_mid_turn"`). Idle, nothing more until the next prompt. No `system` record or tool result.
+- **With `perTaskStopAffordance`**, an `interrupt` mid-turn left a background shell running.
+
+**What the chat does with this (SA-294).** `trackTasks` (`src/liveSessions.ts`) also reads a task notification from the
+`enqueue`, so a shell stopped while the session is idle leaves the Live notice at once rather than at the next prompt.
+A running shell's notice line has a Stop while a Claude Code chat with the session has its process up in this window. A
+modal names the shell and its command first; `ClaudeChat.stopTask` sends the shell's task id, as for a subagent.
+
 **What the chat does with this (SA-279).** A subagent run's tab has a message box of its own. It can send only when
 the run's own log has not ended (and, for a background run, the main session still lists it), a Claude Code chat with
 the session has its process up in this window, and the run was started in the background (the main session's log

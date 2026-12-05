@@ -3665,6 +3665,23 @@ test('stopTask: a run that ended by itself first, the process exiting, or no cha
   assert.equal(await gone, 'not-running');
 });
 
+test("stopTask stops a background shell by its task id, as Claude Code's notification for it says (SA-294)", async () => {
+  const { chat, spawns } = makeChat();
+  chat.send('Start a background shell.');
+  await tick();
+  const { child } = spawns[0];
+  const done = chat.stopTask('bhxqfgix5');
+  const [req] = stopRequests(child);
+  assert.deepEqual(req.request, { subtype: 'stop_task', task_id: 'bhxqfgix5' });
+  // What Claude Code 2.1.337 writes for a stopped shell: the task's update, its notification, the list, then the reply.
+  child.say({ type: 'system', subtype: 'task_updated', task_id: 'bhxqfgix5', patch: { status: 'killed' }, session_id: 'sess-0001' });
+  child.say({ type: 'system', subtype: 'task_notification', task_id: 'bhxqfgix5', tool_use_id: 'toolu_SH', status: 'stopped', summary: 'Watch the build', session_id: 'sess-0001' });
+  child.say({ type: 'system', subtype: 'background_tasks_changed', tasks: [], session_id: 'sess-0001' });
+  child.say({ type: 'control_response', response: { subtype: 'success', request_id: req.request_id, response: {} } });
+  assert.equal(await done, 'stopped');
+  assert.ok(!child.controls().some((m) => m.request?.subtype === 'interrupt'), 'the turn is not interrupted');
+});
+
 test('stopTask gives up when no notification comes in time', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const { chat } = makeChat();

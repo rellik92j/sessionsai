@@ -2679,6 +2679,72 @@ const SCENARIOS = [
     },
   },
   {
+    // SA-294: Stop at the end of a running background shell's row in the Live notice. It asks first, naming the shell
+    // and its command: No leaves it running; Stop Shell stops that shell only, and its row goes with no turn run.
+    name: 'live-shell-stop',
+    prompt: 'E2E stop a background shell from the Live notice',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, 'Start two background shells to watch the notes.');
+      const { taskIds } = await waitEvent(ctx.s, ctx.id, 'shells-running', undefined, 20_000);
+      const [first, second] = taskIds;
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 20_000);
+      const rows = async () => {
+        await setNoticeWidth(ctx, 1000);
+        return (await transcript(ctx))
+          .$$eval('#live-elsewhere:not([hidden]) .live-tasks li', (lis) =>
+            lis.map((li) => {
+              const stop = li.querySelector('[data-cmd="stopShell"]');
+              const mids = [...li.children].map((c) => c.getBoundingClientRect()).map((b) => b.top + b.height / 2);
+              return {
+                name: li.querySelector('.live-name')?.textContent || '',
+                stop: stop?.dataset.arg || '',
+                label: stop?.getAttribute('aria-label') || '',
+                last: li.lastElementChild === stop,
+                oneLine: Math.max(...mids) - Math.min(...mids) <= 4,
+              };
+            }),
+          )
+          .catch(() => []);
+      };
+      let r;
+      await waitFor('a Stop on both shell rows, each on one line', async () => (r = await rows()).filter((x) => x.stop).length === 2 && r.every((x) => x.oneLine), 15_000).catch((e) => {
+        throw new Error(`${e.message}: ${JSON.stringify(r)}`);
+      });
+      assert(r.every((x) => x.last && x.oneLine), `the rows: ${JSON.stringify(r)}`);
+      assert(r[0].stop === first && r[0].label === 'Stop background shell "Watch the stand-in notes"', `the first row: ${JSON.stringify(r[0])}`);
+      const press = () => click(ctx, `#live-elsewhere [data-cmd="stopShell"][data-arg="${first}"]`);
+      const ask = async (answer) => {
+        await press();
+        const box = await modal(ctx, 'Stop the background shell "Watch the stand-in notes"?');
+        const text = (await box.textContent()) || '';
+        assert(text.includes('Command: npm run watch -- --notes'), `the confirm says: ${text}`);
+        await box.locator('.monaco-button', { hasText: answer }).first().click();
+        await waitEvent(ctx.s, ctx.id, 'shell-stop-confirm', (e) => e.taskId === first && e.stop === (answer === 'Stop Shell'), 5_000);
+      };
+      // No: nothing is stopped.
+      await ask('Cancel');
+      await new Promise((res) => setTimeout(res, 1_500));
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'stop-task'), 'Cancel in the confirm stopped it');
+      r = await rows();
+      assert(r.filter((x) => x.stop).length === 2, `after Cancel: ${JSON.stringify(r)}`);
+      // Stop Shell: that shell stops, its row goes, the other stays.
+      await ask('Stop Shell');
+      const stop = await waitEvent(ctx.s, ctx.id, 'stop-task', undefined, 5_000);
+      assert(stop.taskId === first && stop.running && stop.kind === 'shell', `stop_task was ${JSON.stringify(stop)}`);
+      await waitFor('the stopped shell to leave the notice, the other to stay', async () => {
+        r = await rows();
+        return r.length === 1 && r[0].stop === second;
+      }, 20_000).catch((e) => {
+        throw new Error(`${e.message}: ${JSON.stringify(r)}`);
+      });
+      // Claude Code runs no turn for a shell stopped while idle: Claude hears of it with the next message.
+      assert(events(ctx.s, ctx.id).filter((e) => e.event === 'turn-start').length === 1, 'a turn ran after the stop');
+      assert(/^Ready/.test(await chatState(ctx)), `the chat says: ${await chatState(ctx)}`);
+    },
+  },
+  {
     // SA-280: Stop in a running background subagent's own view, beside Send. Stopped, it is off and says it finished.
     name: 'subagent-stop-run-view',
     prompt: 'E2E stop a background subagent from its own view',
