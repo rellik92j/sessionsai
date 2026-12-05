@@ -213,6 +213,27 @@ that has happened, since `body` cannot take focus, so a scenario that presses ke
 the page's `document.hasFocus()` is true, as `transcript-search-highlights` does before F3. It does not click into the
 page: that would hide a tab that never took the keyboard.
 
+That wait is `waitForKeyboard(ctx, frame, what, since)` in `harness.mjs`. A webview's page has the keyboard only while VS
+Code's window has the OS focus. When another window takes it (another e2e run's VS Code, started while this one runs, or
+any other program), every page in the window reads `document.hasFocus()` false, however the extension focused the tab.
+`transcript-search-highlights` timed out that way twice while other workers' e2e runs were going (SA-274), and a second
+window opened and focused in the test's VS Code before the click gives the same failure and the same screenshot. In
+that reproduction the window could not see the loss for itself: the workbench page's `document.hasFocus()` stayed true,
+and so did `vscode.window.state.focused`, so the extension counted the window as focused and focused the tab as it
+should. Only Electron's main process knew (`BrowserWindow.isFocused()`). So when the wait runs out and the window has lost the OS focus, `waitForKeyboard` gives it
+back (`focus()`, then on top for a moment if Windows only flashes the taskbar button) and waits once more, with a
+`note: another window had the OS focus` line. That hides nothing the extension does wrong: a window that gets the focus
+back gives the keyboard to whatever had it inside the window, so a tab the extension never focused still fails. A
+timeout names the window's focus, the element that has the focus in the workbench, and the extension's own check when
+the page loaded: the extension appends a `focus-on-load` line to the events file (`session`, `first`, `active`,
+`windowFocused`, `focusMovesSinceOpen`, `sinceSetMs`, `refocused`), in development mode only (`e2eRecord` in
+`src/e2eEnv.ts`).
+
+Two other causes were checked and did not fit. A slow page: with sixteen busy processes running (in one run at
+above-normal priority), or beside other e2e runs, the page loaded 170 to 765 ms after it was set, well inside
+`FOCUS_ON_LOAD_MS`, and the tab was focused each time. And the re-focus skipped because the window lost focus: in the
+reproduction VS Code never reported the loss, so `focusMoves` did not change and the extension did focus the tab.
+
 Opening a new tab also takes longer than switching the preview tab, so what a click or double-click sets off lands
 later. A double-click is two clicks and then the double-click: the first click opens the preview tab, and the
 double-click then turns it into a tab of its own and brings it forward, which closes a menu or palette opened in the
