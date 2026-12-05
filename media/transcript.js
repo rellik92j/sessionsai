@@ -516,7 +516,8 @@
     /**
      * The model picker (Claude Code only): the aliases, and the model the session runs on when it is none of them (a
      * full name, from init or the log), added as it first shows under its short name ("Opus 5.5"). With no model known
-     * yet (a new session before its first reply), "Default", which cannot be picked back once another is; when Claude
+     * yet (a new session before its first reply), "Default". Default (no --model) can be picked, and picked back after
+     * another model, while no chat runs in the tab (SA-312, modelDefaultPickable); once one does, it cannot. When Claude
      * Code's settings name a model, that entry names it as Claude Code's default. When none does (SA-266), it names the
      * model Claude Code said it starts on, or says it is the account's default until Claude Code has said which.
      */
