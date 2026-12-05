@@ -4,7 +4,7 @@
 
 import { promises as fs } from 'fs';
 import { DIFF_TOOLS, proposedContent } from './proposedEdit';
-import { fileBeforeFromLogLine, FileBeforeRef, LogRecordRef, originalFileOf, PatchHunk, patchHunks, TranscriptEntry, TranscriptPart } from './sessionParser';
+import { LogRecordRef, originalFileOf, PatchHunk, patchHunks, TranscriptEntry, TranscriptPart } from './sessionParser';
 import { fileAccess, filePathOf } from './tools';
 
 type ToolPart = Extract<TranscriptPart, { kind: 'tool_use' }>;
@@ -32,35 +32,75 @@ async function readLines(file: string, lines: readonly number[]): Promise<Map<nu
   return out;
 }
 
+const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+
 /**
- * Each file as it was before its edit, in the order given, read from the log at `logFile` (the session's, or a
- * subagent run's for its own transcript) with one read however many there are: empty for a call that created the
- * file; undefined for none given, one the log does not have, a line that no longer holds that call's result (the log
- * was rewritten), or a log that cannot be read.
+ * Whether a log record is `call`'s result record. Its one tool result's `tool_use_id` is the call's id; a record with
+ * no tool_use_id at all (a shape this does not know) is the call's only when its `toolUseResult.filePath` is the call's
+ * file. A record with several tool results says nothing about which call its `toolUseResult` is for (as the parser
+ * reads it), so it is no call's.
  */
-export async function readFilesBefore(logFile: string, refs: readonly (FileBeforeRef | undefined)[]): Promise<(string | undefined)[]> {
-  const lines = refs.flatMap((ref) => (ref && 'line' in ref ? [ref.line] : []));
+function isResultOf(r: Record<string, unknown>, call: ToolPart): boolean {
+  const content = isRecord(r.message) && Array.isArray(r.message.content) ? r.message.content : [];
+  const results = content.filter((p) => isRecord(p) && p.type === 'tool_result') as Record<string, unknown>[];
+  if (results.some((p) => typeof p.tool_use_id === 'string')) {
+    return results.length === 1 && !!call.id && results[0].tool_use_id === call.id;
+  }
+  const u = r.toolUseResult;
+  const file = isRecord(u) && typeof u.filePath === 'string' ? u.filePath.trim() : '';
+  return !!file && file === filePathOf(call.args);
+}
+
+/**
+ * The record on the log line `ref` names, from that line's text, when it is still `call`'s result record: the same
+ * uuid, when the ref has one, and the call's result (isResultOf). Undefined when it is not (the log was rewritten), so
+ * another call's result or file before is never read as this one's.
+ */
+function resultRecordFromLogLine(lineText: string, ref: LogRecordRef, call: ToolPart): Record<string, unknown> | undefined {
+  let r: unknown;
+  try {
+    // trim, as numberedRecords does: a byte-order mark on line 0, a `\r` from CRLF line ends.
+    r = JSON.parse(lineText.trim());
+  } catch {
+    return undefined;
+  }
+  if (!isRecord(r) || (ref.uuid !== undefined && r.uuid !== ref.uuid) || !isResultOf(r, call)) {
+    return undefined;
+  }
+  return r;
+}
+
+/**
+ * The file as it was before each call's edit (`fileBefore`), in the order given, read from the log at `logFile` (the
+ * session's, or a subagent run's for its own transcript) with one read however many there are: empty for a call that
+ * created the file; undefined for none given, a call the log does not have it for, a line that no longer holds that
+ * call's result (the log was rewritten), or a log that cannot be read.
+ */
+export async function readFilesBefore(logFile: string, calls: readonly (ToolPart | undefined)[]): Promise<(string | undefined)[]> {
+  const lines = calls.flatMap((call) => (call?.fileBefore && 'line' in call.fileBefore ? [call.fileBefore.line] : []));
   let text: Map<number, string>;
   try {
     text = await readLines(logFile, lines);
   } catch {
     text = new Map();
   }
-  return refs.map((ref) => {
-    if (!ref) {
+  return calls.map((call) => {
+    const ref = call?.fileBefore;
+    if (!call || !ref) {
       return undefined;
     }
     if ('created' in ref) {
       return '';
     }
     const line = text.get(ref.line);
-    return line === undefined ? undefined : fileBeforeFromLogLine(line, ref);
+    const r = line === undefined ? undefined : resultRecordFromLogLine(line, ref, call);
+    return r && originalFileOf(r.toolUseResult);
   });
 }
 
 /** The file as it was just before this Edit, MultiEdit or Write (`originalFile`), or undefined when the log lacks it. */
 export async function readFileBefore(logFile: string, call: ToolPart): Promise<string | undefined> {
-  return (await readFilesBefore(logFile, [call.fileBefore]))[0];
+  return (await readFilesBefore(logFile, [call]))[0];
 }
 
 /**
@@ -92,7 +132,7 @@ export function firstChangeOf(entries: readonly TranscriptEntry[], path: string)
 export async function readFilesBeforeSession(logFile: string, entries: readonly TranscriptEntry[], paths: readonly string[]): Promise<(string | undefined)[]> {
   return readFilesBefore(
     logFile,
-    paths.map((path) => firstChangeOf(entries, path)?.fileBefore),
+    paths.map((path) => firstChangeOf(entries, path)),
   );
 }
 
@@ -113,8 +153,6 @@ export interface EditSides {
 /** What stands between two hunks, or two edits of a MultiEdit, on both sides of a diff of the changed text alone. */
 const BETWEEN = '⋯';
 
-const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
-
 /**
  * Whether a tool row offers to open its change in VS Code's diff editor: an Edit, MultiEdit or Write (or another
  * source's call with a replaced and replacement text) on a named file, with an id to ask for it by, that did not fail.
@@ -123,19 +161,13 @@ export function canOpenEditDiff(p: ToolPart): boolean {
   return !!p.id && !p.result?.isError && !!filePathOf(p.args) && (DIFF_TOOLS.has(p.name) || !!p.diff);
 }
 
-/** The record's `toolUseResult`, from the text of the line `ref` names, or undefined when that line is not it any more. */
-function useResultFromLogLine(lineText: string, ref: LogRecordRef): Record<string, unknown> | undefined {
-  let r: any;
-  try {
-    // trim, as numberedRecords does: a byte-order mark on line 0, a `\r` from CRLF line ends.
-    r = JSON.parse(lineText.trim());
-  } catch {
-    return undefined;
-  }
-  if (!isRecord(r) || (ref.uuid !== undefined && r.uuid !== ref.uuid)) {
-    return undefined;
-  }
-  return isRecord(r.toolUseResult) ? r.toolUseResult : undefined;
+/**
+ * `call`'s result record's `toolUseResult`, from the text of the line `ref` names, or undefined when that line is not
+ * the call's result record any more (resultRecordFromLogLine).
+ */
+function useResultFromLogLine(lineText: string, ref: LogRecordRef, call: ToolPart): Record<string, unknown> | undefined {
+  const r = resultRecordFromLogLine(lineText, ref, call);
+  return r && isRecord(r.toolUseResult) ? r.toolUseResult : undefined;
 }
 
 /**
@@ -235,7 +267,7 @@ export async function readEditSides(logFile: string, call: ToolPart): Promise<Ed
   if (ref) {
     try {
       const line = (await readLines(logFile, [ref.line])).get(ref.line);
-      u = line === undefined ? undefined : useResultFromLogLine(line, ref);
+      u = line === undefined ? undefined : useResultFromLogLine(line, ref, call);
     } catch {
       // The log cannot be read: what the transcript kept is shown.
     }
@@ -373,9 +405,10 @@ export async function readWholeChanges(logFile: string, byFile: ReadonlyMap<stri
   }
   const out = new Map<string, WholeChange | WholeChangeGap>();
   for (const [file, calls] of byFile) {
-    const results = calls.map(({ resultRef: ref }) => {
+    const results = calls.map((call) => {
+      const ref = call.resultRef;
       const line = ref && text.get(ref.line);
-      return ref && line !== undefined ? useResultFromLogLine(line, ref) : undefined;
+      return ref && line !== undefined ? useResultFromLogLine(line, ref, call) : undefined;
     });
     out.set(file, calls.length ? wholeChange(calls, results) : { missing: 'before' });
   }

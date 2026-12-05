@@ -2168,3 +2168,9 @@ With the file before, the right side is the call applied to it (`proposedContent
 user-modified edit shows what ran); otherwise the diff is the changed text alone: an Edit's old against new text, a
 MultiEdit's edits one after another, or an overwriting Write's hunks. An old-style record (neither field) keeps no
 `resultRef` and parses as before.
+
+**Checking the line is still the call's (SA-216):** the log can be rewritten between parsing and reading, so both
+readers use a line only while it is still that call's result record: the same uuid when the record had one, and its one
+`tool_result`'s `tool_use_id` is the call's id (or, for a record with no `tool_use_id` at all, `toolUseResult.filePath`
+is the call's file). Otherwise they fall back to what the transcript kept, never to another call's result or file
+before. The uuid alone is no guard for a record that has none.

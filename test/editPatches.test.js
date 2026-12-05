@@ -69,7 +69,7 @@ test('the file before a given edit is read from the log on demand', async () => 
   assert.equal(await readFileBefore(LOG, large), undefined);
   assert.equal(await readFileBefore(LOG, old), undefined);
   // All at once, with one read of the log.
-  assert.deepEqual(await readFilesBefore(LOG, tools.map((t) => t.fileBefore)), [APP0, APP1, '', CONFIG0, undefined, undefined]);
+  assert.deepEqual(await readFilesBefore(LOG, tools), [APP0, APP1, '', CONFIG0, undefined, undefined]);
 });
 
 test("the file before the session's first change of it, read on demand", async () => {
@@ -114,7 +114,7 @@ test('a log rewritten or gone since it was parsed gives no file before, rather t
   // A line inserted at the top: every result is one line further down.
   const moved = path.join(dir, 'moved.jsonl');
   fs.writeFileSync(moved, '{"type":"summary","summary":"x"}\n' + text);
-  assert.deepEqual(await readFilesBefore(moved, tools.map((t) => t.fileBefore)), [undefined, undefined, '', undefined, undefined, undefined]);
+  assert.deepEqual(await readFilesBefore(moved, tools), [undefined, undefined, '', undefined, undefined, undefined]);
   // Cut short.
   const cut = path.join(dir, 'cut.jsonl');
   fs.writeFileSync(cut, text.split('\n').slice(0, 3).join('\n'));

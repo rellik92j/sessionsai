@@ -208,7 +208,10 @@ export interface PatchHunk {
  */
 export type FileBeforeRef = { created: true } | LogRecordRef;
 
-/** A record of the log: its line (counted from 0, as LoggedImage's), and its uuid, so a rewritten log is noticed. */
+/**
+ * A record of the log: its line (counted from 0, as LoggedImage's), and its uuid, so a rewritten log is noticed. The
+ * readers (loggedEdits.ts) also check that the line is still the call's result, for a record with no uuid.
+ */
 export type LogRecordRef = { line: number; uuid?: string };
 
 /** The tools whose results carry a structuredPatch and the file before. */
@@ -280,27 +283,6 @@ export function originalFileOf(useResult: unknown): string | undefined {
   }
   const u = useResult as Record<string, unknown>;
   return typeof u.originalFile === 'string' ? u.originalFile : typeof u.originalFileContents === 'string' ? u.originalFileContents : undefined;
-}
-
-/**
- * The file before an edit, from the text of the log line its FileBeforeRef names, or undefined when that line no
- * longer holds the call's result (the log was rewritten) or the result has no file before.
- */
-export function fileBeforeFromLogLine(lineText: string, ref: FileBeforeRef): string | undefined {
-  if ('created' in ref) {
-    return '';
-  }
-  let r: any;
-  try {
-    // trim, as numberedRecords does: a byte-order mark on line 0, a `\r` from CRLF line ends.
-    r = JSON.parse(lineText.trim());
-  } catch {
-    return undefined;
-  }
-  if (!r || typeof r !== 'object' || (ref.uuid !== undefined && r.uuid !== ref.uuid)) {
-    return undefined;
-  }
-  return originalFileOf(r.toolUseResult);
 }
 
 /** The image types the transcript draws: the ones the API takes. Anything else keeps the placeholder. */
