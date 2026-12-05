@@ -4,7 +4,8 @@
 //     src/*.ts, and the two are merged into one figure per file;
 //   - media/mentions.js is the one webview script the unit tests load; the rest of media/ runs only in webviews;
 //   - every src/*.ts no test loads is listed too, at 0%.
-// It writes a table to the terminal and coverage/lcov.info and coverage/index.html. Nothing fails on a low figure.
+// It writes a table to the terminal, coverage/lcov.info, coverage/index.html, and the two Markdown tables CI puts on
+// the run's summary page (coverage-summary.md, coverage-details.md). Nothing fails on a low figure.
 // If the `test` script in package.json changes how it runs the tests, change the `coverage` script to match.
 
 const path = require('path');
@@ -23,7 +24,14 @@ function repoPath(url) {
 module.exports = {
   name: 'SessionsAI unit test coverage',
   outputDir: './coverage',
-  reports: ['console-details', 'lcovonly', 'html'],
+  reports: [
+    'console-details',
+    'lcovonly',
+    'html',
+    // Markdown for CI's job summary (.github/workflows/test.yml appends both). Plain text, no colour marks.
+    ['markdown-summary', { color: '', metrics: ['lines', 'branches', 'functions'] }],
+    ['markdown-details', { color: '', metrics: ['lines', 'branches', 'functions'] }],
+  ],
   entryFilter: (entry) => {
     const rel = repoPath(entry.url);
     return rel !== null && (/^out\/[^/]+\.js$/.test(rel) || rel === 'dist/extension.js' || rel === 'media/mentions.js');

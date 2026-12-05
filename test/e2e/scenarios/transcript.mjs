@@ -10,7 +10,7 @@
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { assert, copied, events, frameWith, logPath, MARKDOWN_PREVIEW, markdownPreviewOpen, openCommandPalette, openTranscript, resetWorkbench, scrolledWebviews, sidebar, tab, textDiffOriginal, textDiffShows, transcript, waitFor, withEditorAssociations } from '../harness.mjs';
+import { assert, copied, events, frameWith, logPath, MARKDOWN_PREVIEW, markdownPreviewOpen, openCommandPalette, openTranscript, resetWorkbench, scrolledWebviews, sidebar, tab, textDiffOriginal, textDiffShows, transcript, waitFor, waitForKeyboard, withEditorAssociations } from '../harness.mjs';
 
 // ---------- building logs ----------
 
@@ -1640,6 +1640,7 @@ export default {
           });
           // The reset before the scenario left no tab to reuse, so the click opens a new one.
           assert((await ctx.page.locator('.part.editor .tabs-container .tab').count()) === 0, 'the editor area is empty before the click');
+          const clicked = Date.now();
           await (await sidebar(ctx)).click(`.card[data-id$=":${ctx.id}"]`);
           await frameWith(ctx.page, `body[data-session*="${ctx.id}"][data-highlight]`, 'the transcript opened from the search');
           await waitFor('the matches to be marked', async () => (await count(ctx, 'mark.hit')) === 3);
@@ -1651,8 +1652,9 @@ export default {
           assert(!(await inView(ctx, 'mark.hit', 2)), 'the last match is further down, out of view');
           assert((await count(ctx, 'details.tool mark.hit')) === 0, 'a match inside a tool call is not marked');
           // F3 and Shift+F3 move between matches. The transcript opened into an empty editor area, so it is a new tab,
-          // and a new tab takes the keyboard once its page has loaded: no click into the page first (SA-61).
-          await waitFor('the new transcript tab to take the keyboard', async () => (await page(ctx)).evaluate(() => document.hasFocus()), 5_000);
+          // and a new tab takes the keyboard once its page has loaded: no click into the page first (SA-61). If another
+          // window took the OS focus meanwhile, waitForKeyboard takes it back (SA-274).
+          await waitForKeyboard(ctx, () => page(ctx), 'the new transcript tab to take the keyboard', clicked);
           const which = async () => (await text(ctx, '.findbar .find-count'))[0];
           const press = async (key) => (await page(ctx)).press('body', key);
           await press('F3');
@@ -2089,8 +2091,9 @@ export default {
           await waitFor('the level to reach the setting', async () => zoomInSettings(ctx) === 70, 5_000);
 
           // Ctrl+0 with the tab's page focused puts it back to 100%.
+          const clicked = Date.now();
           await (await page(ctx)).click('.hero h1');
-          await waitFor('the transcript to have the keyboard', async () => (await page(ctx)).evaluate(() => document.hasFocus()), 5_000);
+          await waitForKeyboard(ctx, () => page(ctx), 'the transcript to have the keyboard', clicked);
           await (await page(ctx)).press('body', 'Control+0');
           await waitZoom(ctx, 1, 'Ctrl+0 to reset the zoom to 100%');
           assert(await (await page(ctx)).evaluate(() => document.hasFocus()), 'Ctrl+0 left the keyboard in the transcript (it did not focus the side bar)');
