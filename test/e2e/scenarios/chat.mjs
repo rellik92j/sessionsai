@@ -1266,6 +1266,109 @@ const LIVE_SCENARIOS = [
     },
   },
   {
+    // SA-286: a long session's running subagent is the 11th row, past the 8 Session details shows; it goes first
+    // under Running, and goes back to its place in the order once it has finished and the pointer has left.
+    name: 'live-subagents-running-past-eight',
+    prompt: 'E2E live elsewhere, a running subagent past the eighth row',
+    files: liveRunFiles,
+    async run(ctx) {
+      // Ten subagents that ran in the foreground and handed back, before the background one goLive starts.
+      const common = { isSidechain: false, sessionId: ctx.id, cwd: ctx.s.work, version: '2.1.332' };
+      const at = new Date(Date.now() - 60_000).toISOString();
+      const calls = Array.from({ length: 10 }, (_, i) => ({ id: `toolu_e2e_done_${i + 1}`, description: `Earlier task ${i + 1}` }));
+      appendFileSync(
+        logPath(ctx.s, ctx.id),
+        [
+          {
+            ...common,
+            type: 'assistant',
+            message: {
+              id: `msg_e2e_done_${ctx.id.slice(-4)}`,
+              role: 'assistant',
+              model: 'claude-stand-in',
+              content: calls.map((c) => ({ type: 'tool_use', id: c.id, name: 'Agent', input: { subagent_type: 'Explore', description: c.description, prompt: 'Look.' } })),
+              stop_reason: 'tool_use',
+              usage: { input_tokens: 3, output_tokens: 5 },
+            },
+            uuid: `${ctx.id}-d1`,
+            timestamp: at,
+          },
+          {
+            ...common,
+            type: 'user',
+            message: { role: 'user', content: calls.map((c) => ({ tool_use_id: c.id, type: 'tool_result', content: [{ type: 'text', text: 'Done.' }] })) },
+            uuid: `${ctx.id}-d2`,
+            timestamp: at,
+          },
+        ]
+          .map((r) => JSON.stringify(r))
+          .join('\n') + '\n',
+      );
+      const live = goLive(ctx);
+      const rowSel = `#side-body details[data-section="agents"] [data-agent="${LIVE_AGENT}"]`;
+      /** Where the live subagent's row is: its group, its place among the section's rows, and whether it shows. */
+      const where = async () =>
+        (await transcript(ctx)).evaluate((sel) => {
+          const b = document.querySelector(sel);
+          const section = document.querySelector('#side-body details[data-section="agents"]');
+          if (!b || !section) return undefined;
+          const li = b.closest('li');
+          return {
+            group: b.closest('.side-group')?.querySelector('.side-group-head')?.textContent || '',
+            index: [...section.querySelectorAll('.side-list > li')].indexOf(li),
+            shown: !li.hidden && b.getBoundingClientRect().height > 0,
+            running: b.classList.contains('running'),
+            heads: [...section.querySelectorAll('.side-group-head')].map((h) => h.textContent),
+            groupNames: [...section.querySelectorAll('[role="group"]')].map((g) => document.getElementById(g.getAttribute('aria-labelledby'))?.textContent || ''),
+            more: section.querySelector('[data-more]')?.textContent || '',
+            count: section.querySelector('.side-count')?.textContent || '',
+          };
+        }, rowSel);
+      try {
+        await openTranscript(ctx);
+        await waitFor('the transcript notice to list the subagent', async () => (await noticeText(ctx)).includes(SUBAGENT), 20_000);
+        const frame = await transcript(ctx);
+        if (!(await frame.$eval('body', (b) => b.classList.contains('side-open')))) await frame.click('#side-toggle');
+        // Running: first, under Running, shown without Show more; Done holds the other ten, 7 of them shown.
+        let w;
+        await waitFor('the running subagent to show first under Running', async () => {
+          w = await where();
+          return w?.running && w.group === 'Running1' && w.index === 0 && w.shown;
+        }, 15_000).catch((e) => {
+          throw new Error(`${e.message}: ${JSON.stringify(w)}`);
+        });
+        assert(w.count === '11', `the section's count reads ${w.count}`);
+        assert(JSON.stringify(w.heads) === '["Running1","Done10"]' && JSON.stringify(w.groupNames) === '["Running1","Done10"]', `the groups: ${JSON.stringify(w)}`);
+        assert(w.more === 'Show 3 more', `Show more reads "${w.more}"`);
+        // It finishes while the pointer is on its row: the row loses its step but keeps its place.
+        const back = frame;
+        await back.hover(rowSel);
+        live.endSubagent();
+        await waitFor('the finished row to stay put under the pointer', async () => {
+          w = await where();
+          return w && !w.running && w.group === 'Running1' && w.index === 0 && w.shown;
+        }, 20_000).catch((e) => {
+          throw new Error(`${e.message}: ${JSON.stringify(w)}`);
+        });
+        // The pointer leaves: it goes back to its place, the 11th row, behind Show more, and the sub-headings go.
+        await back.hover('.hero h1');
+        await waitFor('the row to go back to its place once the pointer has left', async () => {
+          w = await where();
+          return w && w.index === 10 && !w.shown && w.heads.length === 0 && w.more === 'Show 3 more';
+        }, 10_000).catch((e) => {
+          throw new Error(`${e.message}: ${JSON.stringify(w)}`);
+        });
+        // Show more brings it back, and its row still opens the run.
+        await back.click('#side-body details[data-section="agents"] [data-more]');
+        await back.click(rowSel);
+        const run = await frameWith(ctx.page, 'body.subagent-run', 'the subagent run');
+        await waitFor("the run to show the subagent's own log", async () => /Read the diff and left two notes/.test(await run.innerText('.conversation')));
+      } finally {
+        live.exit();
+      }
+    },
+  },
+  {
     name: 'live-chat-here',
     prompt: 'E2E live elsewhere, Chat here',
     async run(ctx) {

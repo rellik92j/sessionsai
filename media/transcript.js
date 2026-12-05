@@ -2004,6 +2004,9 @@
     const sections = saved.sections || {};
     side?.querySelectorAll('details[data-section]').forEach((d) => {
       if (d.dataset.section in sections) d.open = sections[d.dataset.section];
+      // A section held through a redraw (holdAgents) is wired already.
+      if (d.dataset.wired) return;
+      d.dataset.wired = '1';
       d.addEventListener('toggle', () => {
         saved.sections = { ...(saved.sections || {}), [d.dataset.section]: d.open };
         vscode.setState({ ...saved });
@@ -2974,24 +2977,7 @@
       applyFills(heroStats);
     }
 
-    const sideBody = document.getElementById('side-body');
-    if (sideBody && changed('side', u.side)) {
-      // Sections whose "Show more" was clicked stay expanded.
-      const expanded = Array.from(sideBody.querySelectorAll('details[data-section]'))
-        .filter((d) => !d.querySelector('[data-more]') && d.querySelector('[data-extra]'))
-        .map((d) => d.dataset.section);
-      // A running subagent redraws the panel every second or so; whatever had the keyboard keeps it.
-      const focus = sideFocus(sideBody);
-      sideBody.innerHTML = u.side;
-      for (const id of expanded) {
-        const d = sideBody.querySelector(`details[data-section="${id}"]`);
-        d?.querySelectorAll('[data-extra]').forEach((li) => (li.hidden = false));
-        d?.querySelector('[data-more]')?.remove();
-      }
-      applyFills(sideBody);
-      wireSections();
-      focus?.();
-    }
+    if (changed('side', u.side)) drawSide(u.side);
     updateCache();
 
     if (added) {
@@ -3002,6 +2988,82 @@
       }
     }
     onScroll();
+  }
+
+  /** Draws Session details afresh from `html`, keeping what the user had there: expanded lists, the keyboard, and rows held still. */
+  function drawSide(html) {
+    const sideBody = document.getElementById('side-body');
+    if (!sideBody) return;
+    // Sections whose "Show more" was clicked stay expanded.
+    const expanded = Array.from(sideBody.querySelectorAll('details[data-section]'))
+      .filter((d) => !d.querySelector('[data-more]') && d.querySelector('[data-extra]'))
+      .map((d) => d.dataset.section);
+    // A running subagent redraws the panel every second or so; whatever had the keyboard keeps it.
+    const focus = sideFocus(sideBody);
+    const agents = sideBody.querySelector('details[data-section="agents"]');
+    const held = agents && (agents.matches(':hover') || agents.matches(':focus-within')) ? agents : null;
+    sideBody.innerHTML = html;
+    if (held) holdAgents(held, sideBody);
+    for (const id of expanded) {
+      const d = sideBody.querySelector(`details[data-section="${id}"]`);
+      d?.querySelectorAll('[data-extra]').forEach((li) => (li.hidden = false));
+      d?.querySelector('[data-more]')?.remove();
+    }
+    applyFills(sideBody);
+    wireSections();
+    focus?.();
+  }
+
+  /**
+   * While the pointer or the keyboard is in the Subagents section, a redraw keeps its rows where they are (SA-286):
+   * the section drawn before stays, each row in it swapped for its redrawn self, so a subagent that finishes stays in
+   * the Running group and one that starts goes after the last row shown, and nothing moves under the pointer. Once
+   * the pointer and the keyboard have left, the section is drawn afresh and the rows take their groups.
+   */
+  function holdAgents(held, root) {
+    const fresh = root.querySelector('details[data-section="agents"]');
+    if (!fresh) return;
+    const rowOf = (el) => el.closest('li');
+    const freshRows = new Map([...fresh.querySelectorAll('.subagent-row[data-agent]')].map((b) => [b.dataset.agent, rowOf(b)]));
+    for (const b of [...held.querySelectorAll('.subagent-row[data-agent]')]) {
+      const li = rowOf(b);
+      const next = freshRows.get(b.dataset.agent);
+      freshRows.delete(b.dataset.agent);
+      if (!next) {
+        li.remove();
+        continue;
+      }
+      next.hidden = li.hidden;
+      next.toggleAttribute('data-extra', li.hasAttribute('data-extra'));
+      li.replaceWith(next);
+    }
+    let last = [...held.querySelectorAll('.side-list > li:not([hidden])')].pop();
+    for (const li of freshRows.values()) {
+      li.hidden = false;
+      li.removeAttribute('data-extra');
+      if (last) last.after(li);
+      else held.querySelector('.side-list')?.append(li);
+      last = li;
+    }
+    held.querySelectorAll('.side-group').forEach((g) => {
+      const n = g.querySelector('.side-group-head span');
+      if (n) n.textContent = String(g.querySelectorAll('.side-list > li').length);
+    });
+    held.querySelector('summary')?.replaceWith(fresh.querySelector('summary'));
+    const hidden = held.querySelectorAll('li[data-extra][hidden]').length;
+    const more = held.querySelector('[data-more]');
+    if (more && hidden) more.textContent = `Show ${hidden} more`;
+    else more?.remove();
+    fresh.replaceWith(held);
+    if (!held.dataset.holds) {
+      held.dataset.holds = '1';
+      const release = () =>
+        setTimeout(() => {
+          if (held.isConnected && typeof lastSent.side === 'string' && !held.matches(':hover') && !held.matches(':focus-within')) drawSide(lastSent.side);
+        }, 0);
+      held.addEventListener('pointerleave', release);
+      held.addEventListener('focusout', release);
+    }
   }
 
   /**
