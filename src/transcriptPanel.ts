@@ -50,6 +50,7 @@ import { escapeHtml, formatDateTime, formatTokens, formatUsd } from './format';
 import {
   renderRunMessage,
   routeRelaysUnsent,
+  RUN_ELSEWHERE_REASON,
   RUN_FINISHED_REASON,
   RUN_NO_CHAT_REASON,
   runMessageBlock,
@@ -1120,6 +1121,11 @@ export class TranscriptPanels {
    */
   private canStopSubagents(session: SessionInfo): boolean {
     return !this.liveElsewhere(session).length && !!this.relayTab(session);
+  }
+
+  /** Why a running subagent of the session cannot be stopped from here (canStopSubagents is false): the stopBlock reason. */
+  private subagentStopReason(session: SessionInfo): string {
+    return this.liveElsewhere(session).length ? RUN_ELSEWHERE_REASON : STOP_NO_CHAT_REASON;
   }
 
   /**
@@ -2857,13 +2863,15 @@ export class TranscriptPanels {
     // A foreground run whose call has its result in the main log has ended too.
     const returned = !!known && !known.background && !known.pending;
     const finished = !!own?.finished || dropped;
-    // The same chat rule as the cards' and rows' Stop: none while another process has the session open (SA-302).
-    const stop = stopBlock({ finished: finished || returned, chat: this.canStopSubagents(tab.session) }) ?? '';
+    // The same chat rule as the cards' and rows' Stop (canStopSubagents): none while another process has the session
+    // open (SA-302), whose process runs the subagent. A message from here would start a second copy of it (SA-305).
+    const elsewhere = this.liveElsewhere(tab.session).length > 0;
+    const stop = stopBlock({ finished: finished || returned, elsewhere, chat: !!parent }) ?? '';
     if (finished || returned) {
       this.stopping.delete(`${sessionKey(tab.session)}#${run.agentId}`);
     }
     return {
-      send: runMessageBlock({ finished, chat: !!parent, background }) ?? '',
+      send: runMessageBlock({ finished, elsewhere, chat: !!parent, background }) ?? '',
       stop,
       stopping: !stop && this.stopping.has(`${sessionKey(tab.session)}#${run.agentId}`),
       // Its own log as read just now: the header's model and effort chip comes from it (SA-281).
@@ -2964,7 +2972,7 @@ export class TranscriptPanels {
       const a = tab.insights?.subagents.find((s) => s.agentId === agentId);
       const p = tab.insights ? (await this.subagentProgress(tab, tab.insights))?.get(agentId) : undefined;
       name = stopName(a?.type, a?.description);
-      blocked = p?.stop ? '' : p?.running ? STOP_NO_CHAT_REASON : STOP_FINISHED_REASON;
+      blocked = p?.stop ? '' : p?.running ? this.subagentStopReason(session) : STOP_FINISHED_REASON;
     }
     if (blocked) {
       this.refreshStops(session);
@@ -2977,11 +2985,11 @@ export class TranscriptPanels {
     if (pick !== ask.button || this.stopping.has(key)) {
       return;
     }
-    // The chat may have gone while the modal was open.
-    const chat = this.relayTab(session)?.chat;
+    // The chat may have gone while the modal was open, or another process opened the session: the same rule again.
+    const chat = this.canStopSubagents(session) ? this.relayTab(session)?.chat : undefined;
     if (!(chat instanceof ClaudeChat)) {
       this.refreshStops(session);
-      void vscode.window.showInformationMessage(STOP_NO_CHAT_REASON);
+      void vscode.window.showInformationMessage(this.subagentStopReason(session));
       return;
     }
     this.stopping.add(key);
@@ -3031,11 +3039,13 @@ export class TranscriptPanels {
     if (pick !== ask.button || this.shellStopping.has(key)) {
       return;
     }
-    // The chat may have gone while the modal was open.
-    const chat = this.relayTab(session)?.chat;
+    // The chat may have gone while the modal was open, or the shell ended, or another process opened the session: the
+    // same rule again.
+    const after = this.shellStopBlock(tab, taskId);
+    const chat = after ? undefined : this.relayTab(session)?.chat;
     if (!(chat instanceof ClaudeChat)) {
       this.refreshStops(session);
-      void vscode.window.showInformationMessage(SHELL_STOP_NO_CHAT_REASON);
+      void vscode.window.showInformationMessage(after || SHELL_STOP_NO_CHAT_REASON);
       return;
     }
     this.shellStopping.add(key);
@@ -3477,10 +3487,32 @@ export class TranscriptPanels {
       }
       refresh.call();
     };
+    let metaWatcher: vscode.FileSystemWatcher | undefined;
     if (run?.agentId) {
       const parent = run.agentId;
       // The session's runs whose meta files name another parent: a meta file's parent never changes once written.
       const others = new Set<string>([parent]);
+      // Runs whose logs came before their meta files: only the meta file's own arrival is read for them, not each line
+      // their logs grow by.
+      const noMeta = new Set<string>();
+      const readParent = (agentId: string, log: vscode.Uri) => {
+        void runParent(log.fsPath).then((p) => {
+          if (tab.disposed) {
+            return;
+          }
+          if (p === undefined) {
+            noMeta.add(agentId);
+            return;
+          }
+          noMeta.delete(agentId);
+          if (p === parent) {
+            // One it started that its page has not tied to its Agent call yet.
+            changed(log);
+          } else {
+            others.add(agentId);
+          }
+        });
+      };
       const runChanged = (uri: vscode.Uri) => {
         const agentId = /^agent-([\w-]+)\.jsonl$/.exec(path.basename(uri.fsPath))?.[1];
         if (!agentId || others.has(agentId) || tab.disposed) {
@@ -3491,17 +3523,22 @@ export class TranscriptPanels {
           refresh.call();
           return;
         }
-        void runParent(uri.fsPath).then((p) => {
-          if (p === parent) {
-            // One it started that its page has not tied to its Agent call yet.
-            changed(uri);
-          } else if (p !== undefined) {
-            others.add(agentId);
-          }
-        });
+        if (!noMeta.has(agentId)) {
+          readParent(agentId, uri);
+        }
       };
       watcher.onDidChange(runChanged);
       watcher.onDidCreate(runChanged);
+      metaWatcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(base, `${session.id}/subagents/*.meta.json`));
+      const metaChanged = (uri: vscode.Uri) => {
+        const agentId = /^agent-([\w-]+)\.meta\.json$/.exec(path.basename(uri.fsPath))?.[1];
+        if (!agentId || others.has(agentId) || tab.disposed || tab.insights?.subagents.some((a) => a.agentId === agentId)) {
+          return;
+        }
+        readParent(agentId, vscode.Uri.file(uri.fsPath.replace(/\.meta\.json$/, '.jsonl')));
+      };
+      metaWatcher.onDidCreate(metaChanged);
+      metaWatcher.onDidChange(metaChanged);
     } else {
       watcher.onDidChange(changed);
       watcher.onDidCreate((uri) => {
@@ -3517,6 +3554,7 @@ export class TranscriptPanels {
         dispose: () => {
           refresh.cancel();
           watcher.dispose();
+          metaWatcher?.dispose();
         },
       },
     };

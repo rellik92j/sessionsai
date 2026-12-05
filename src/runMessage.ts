@@ -16,6 +16,14 @@ export const RUN_NO_CHAT_REASON =
 /** Why the box cannot send: its main session is waiting on it, and takes no turn until it ends. */
 export const RUN_FOREGROUND_REASON =
   "A foreground subagent can't take messages: the main session is waiting on it and cannot pass one on until it ends. Only subagents started in the background can.";
+/**
+ * Why neither the box nor the Stop of a run works (SA-305): another Claude Code process (a terminal's, or another
+ * window's) has its session open, and the session's subagents run in that process. A chat here passing a message on
+ * would make Claude Code start a second copy of the subagent from its log, which redoes its work (docs/dev/
+ * claude-stream-json.md section 1b), and its stop_task cannot reach a run in another process.
+ */
+export const RUN_ELSEWHERE_REASON =
+  'The main session is open in another process (a terminal or another window), and this subagent runs there, so it can only be messaged or stopped from there. A message sent from here would start a second copy of it.';
 
 /**
  * What the run's view says when the main session took its message back unsent (onRelayUnsent): why, and that the text
@@ -35,13 +43,17 @@ export function relayUnsentNote(why: RelayUnsentWhy): string {
 
 /**
  * Why a subagent run's message box cannot send now, or undefined when it can. `finished`: the run's own log has ended,
- * or the main session no longer lists it as running. `chat`: a chat with the main session has its process up in this
- * window. `background`: the run was started in the background; undefined when nothing says. Only a running background
- * run of a session with such a chat can be sent to.
+ * or the main session no longer lists it as running. `elsewhere`: another process has the main session open (SA-305);
+ * it comes before `chat`, since starting a chat here would not help. `chat`: a chat with the main session has its
+ * process up in this window. `background`: the run was started in the background; undefined when nothing says. Only a
+ * running background run of a session with such a chat, and open nowhere else, can be sent to.
  */
-export function runMessageBlock(s: { finished: boolean; chat: boolean; background: boolean | undefined }): string | undefined {
+export function runMessageBlock(s: { finished: boolean; elsewhere: boolean; chat: boolean; background: boolean | undefined }): string | undefined {
   if (s.finished) {
     return RUN_FINISHED_REASON;
+  }
+  if (s.elsewhere) {
+    return RUN_ELSEWHERE_REASON;
   }
   if (!s.chat) {
     return RUN_NO_CHAT_REASON;
@@ -59,13 +71,17 @@ export const STOP_NO_CHAT_REASON =
   'The main session is not running in Chat here in this window, so this subagent cannot be stopped from here. A session open in a terminal or in another window can only stop it there.';
 
 /**
- * Why a subagent run cannot be stopped from here now, or undefined when it can (SA-280). `finished` and `chat` as for
- * runMessageBlock. Unlike a message, a stop reaches a foreground run as well as a background one: Claude Code's
- * stop_task stops either, and the main session carries on.
+ * Why a subagent run cannot be stopped from here now, or undefined when it can (SA-280). `finished`, `elsewhere` and
+ * `chat` as for runMessageBlock, with the same reason as its box while another process has the session (SA-305).
+ * Unlike a message, a stop reaches a foreground run as well as a background one: Claude Code's stop_task stops either,
+ * and the main session carries on.
  */
-export function stopBlock(s: { finished: boolean; chat: boolean }): string | undefined {
+export function stopBlock(s: { finished: boolean; elsewhere: boolean; chat: boolean }): string | undefined {
   if (s.finished) {
     return STOP_FINISHED_REASON;
+  }
+  if (s.elsewhere) {
+    return RUN_ELSEWHERE_REASON;
   }
   if (!s.chat) {
     return STOP_NO_CHAT_REASON;

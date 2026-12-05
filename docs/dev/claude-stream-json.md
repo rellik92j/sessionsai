@@ -304,6 +304,28 @@ SendMessage, word for word, to the agent id, and the text inside a `<message-for
 a running turn like a typed message. The run's transcript shows the `queued_command` above as a prompt marked
 "passed on mid-run". The relay depends on the main session's model doing as asked; in the probe it did.
 
+**A message relayed by another process (SA-305).** Probed on 2026-12-05 (2.1.337, native `claude.exe` on Windows,
+haiku, a throwaway folder, `--setting-sources project`, `--permission-prompt-tool stdio`, the chat's flags plus
+`--agents` with a `sleeper` that runs `sleep 15` four times and quotes every message that reached it; about $0.02).
+Process A started the sleeper in the background and ended its turn. Two seconds later process B started with
+`--resume` on the same session, as Chat here does after Chat Anyway, and was sent the chat's `relayPrompt` naming A's
+agent id as a `client_composed` turn.
+
+- At start-up, before any turn, B emits `task_notification` `status: "stopped"` for A's agent ("Background agent …
+  didn't finish before the previous session ended") and writes the same into the shared main log as a
+  `queue-operation` `enqueue` `<task-notification>` with `<status>stopped</status>`, though A's copy is still running.
+- B's model calls `SendMessage {to: <id>}`. Nothing errors and nothing is dropped: the result is
+  `{"success":true,"message":"Resuming agent …","resumedAgentId":…}`, and B emits a new `task_started` for the same
+  id. **B starts a second copy of the subagent from its log**, which redoes the work while A's copy goes on. Only B's
+  copy gets the message; both copies report back to their own main process.
+- Both copies append to the same `subagents/agent-<id>.jsonl`, interleaved.
+
+So a message passed on by a process that does not run the subagent duplicates it, with every side effect it has. A
+run's box (`runMessageBlock`) is therefore off while another process has the session open (`liveElsewhere`), even
+with a chat here, and says so; the run's Stop (`stopBlock`) gives the same reason, since `stop_task` from here cannot
+reach a run in another process either. A press of either is checked again against the same rule, the Stop after its
+confirm too.
+
 ## 2. The stdout events
 
 Every stdout line is one JSON object with a `type`. Every type below except `control_response` carries
