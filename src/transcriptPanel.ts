@@ -42,7 +42,7 @@ import { COPILOT_EXECUTABLE, CopilotChat, DEFAULT_COPILOT_MODE, isCopilotMode } 
 import { killTurnTree, turnSpawnOptions } from './copilotProcess';
 import { CommandsProber } from './commandProbe';
 import { AppliedDefaults, DefaultsProber } from './defaultsProbe';
-import { e2eEnv } from './e2eEnv';
+import { e2eEnv, e2eRecord } from './e2eEnv';
 import { listMentionFiles } from './fileMentions';
 import { escapeHtml, formatDateTime, formatTokens, formatUsd } from './format';
 import { collectInsights, editsAsDiff, FileTouch, SessionInsights, TodoStatus, TodoTracker, todoTracker, USER_MODIFIED_NOTE } from './insights';
@@ -1738,10 +1738,15 @@ export class TranscriptPanels {
     let focusOnLoad = true;
     panel.webview.onDidReceiveMessage(async (msg) => {
       if (msg?.command === 'pageLoaded') {
-        const inTime = tab.pageSetAt !== undefined && Date.now() - tab.pageSetAt <= FOCUS_ON_LOAD_MS;
-        if (focusOnLoad && panel.active && this.focusMoves === tab.focusMovesAtOpen && inTime) {
+        const sinceSet = tab.pageSetAt === undefined ? undefined : Date.now() - tab.pageSetAt;
+        const inTime = sinceSet !== undefined && sinceSet <= FOCUS_ON_LOAD_MS;
+        const movedSince = this.focusMoves - tab.focusMovesAtOpen;
+        const refocus = focusOnLoad && panel.active && movedSince === 0 && inTime;
+        if (refocus) {
           panel.reveal(panel.viewColumn, false);
         }
+        // An e2e scenario that waits for a new tab to take the keyboard names which check said no (SA-274).
+        e2eRecord({ event: 'focus-on-load', session: tab.session.id, first: focusOnLoad, active: panel.active, windowFocused: vscode.window.state.focused, focusMovesSinceOpen: movedSince, sinceSetMs: sinceSet ?? null, refocused: refocus });
         focusOnLoad = false;
         return;
       }
