@@ -46,7 +46,7 @@ import { AppliedDefaults, DefaultsProber } from './defaultsProbe';
 import { e2eEnv, e2eRecord } from './e2eEnv';
 import { listMentionFiles } from './fileMentions';
 import { escapeHtml, formatDateTime, formatTokens, formatUsd } from './format';
-import { relayUnsentNote, renderRunMessage, RUN_FINISHED_REASON, RUN_NO_CHAT_REASON, runMessageBlock, RunUnsent } from './runMessage';
+import { renderRunMessage, routeRelaysUnsent, RUN_FINISHED_REASON, RUN_NO_CHAT_REASON, runMessageBlock, RunUnsent } from './runMessage';
 import { collectInsights, editsAsDiff, FileTouch, SessionInsights, TodoStatus, TodoTracker, todoTracker, USER_MODIFIED_NOTE } from './insights';
 import { cacheExpiry, COORD_MS, DEFAULT_SPEND_CAP_USD, KeepWarm, KeptWarm, MIN_LEFT_MS, lastWarmed, SessionCacheState, sessionCacheState, SharedState } from './keepWarm';
 import {
@@ -1768,6 +1768,12 @@ export class TranscriptPanels {
         // An e2e scenario that waits for a new tab to take the keyboard names which check said no (SA-274).
         e2eRecord({ event: 'focus-on-load', session: tab.session.id, first: focusOnLoad, active: panel.active, windowFocused: vscode.window.state.focused, focusMovesSinceOpen: movedSince, sinceSetMs: sinceSet ?? null, refocused: refocus });
         focusOnLoad = false;
+        // A run's messages given back unsent that its page has not yet said it has (SA-279): one posted while this page
+        // was still loading was lost, and a page drawn before it was given back does not have it. The page takes each
+        // once, by its number.
+        for (const back of tab.run ? tab.runUnsent ?? [] : []) {
+          panelPost(tab, { type: 'runMessageUnsent', ...back });
+        }
         return;
       }
       if (msg?.command === 'zoom') {
@@ -2776,7 +2782,8 @@ export class TranscriptPanels {
     const chat = blocked || tab.disposed ? undefined : this.relayTab(tab.session)?.chat;
     if (!(chat instanceof ClaudeChat) || !run.agentId) {
       tab.runBlocked = blocked || RUN_NO_CHAT_REASON;
-      panelPost(tab, { type: 'runMessageState', blocked: tab.runBlocked, refused: true });
+      // The text goes back with the refusal: a page rebuilt since the send no longer has it in its box.
+      panelPost(tab, { type: 'runMessageState', blocked: tab.runBlocked, refused: true, text });
       return;
     }
     const name = run.description ? `${subagentName(run)} "${run.description}"` : subagentName(run);
@@ -2791,17 +2798,19 @@ export class TranscriptPanels {
    */
   private relayUnsent(session: SessionInfo, relays: readonly RelayUnsent[]): void {
     const key = sessionKey(session);
-    for (const r of relays) {
-      const run = this.tabs().find((t) => t.run?.agentId === r.agentId && !t.disposed && sessionKey(t.session) === key);
-      if (run) {
-        // Kept, and drawn into the page again, until the page says it has it: the page may be rebuilt meanwhile.
-        const back: RunUnsent = { seq: ++this.runUnsentSeq, text: r.text, note: relayUnsentNote(r.why) };
-        (run.runUnsent ??= []).push(back);
-        panelPost(run, { type: 'runMessageUnsent', ...back });
-      } else {
-        logChat(`${session.id.slice(0, 8)} A message for subagent ${r.agentId} was not sent (${r.why}) and its run's view is not open: dropped.`);
-      }
+    const { back, dropped } = routeRelaysUnsent(
+      session.id,
+      relays,
+      (agentId) => this.tabs().find((t) => t.run?.agentId === agentId && !t.disposed && sessionKey(t.session) === key),
+      () => ++this.runUnsentSeq,
+    );
+    for (const { run, unsent } of back) {
+      // Kept, and drawn into the page again or posted again when it loads, until the page says it has it: the page may
+      // be rebuilt meanwhile.
+      (run.runUnsent ??= []).push(unsent);
+      panelPost(run, { type: 'runMessageUnsent', ...unsent });
     }
+    dropped.forEach(logChat);
   }
 
   /** Whether a chat with the session is in the middle of a reply: a tab's, or one ended and finishing its last turn. */

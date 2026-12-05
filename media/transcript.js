@@ -1767,6 +1767,8 @@
     };
     const show = () => {
       input.disabled = !!blocked;
+      // What is being sent stays on show, unchanged, until the extension says whether it went.
+      input.readOnly = sending;
       sendBtn.disabled = !!blocked || sending || !input.value.trim();
       reason.hidden = !blocked;
       reason.querySelector('span').textContent = blocked;
@@ -1779,6 +1781,10 @@
       sending = true;
       unsent = false;
       status.textContent = '';
+      // Not kept as the draft any more: a page rebuilt before the extension answers starts with an empty box, and gets
+      // the text back only if the send is refused (runMessageState) or given back (runMessageUnsent). Kept, it would
+      // come back in the box with no word of having gone, to be sent twice.
+      keep();
       show();
       vscode.postMessage({ command: 'runMessage', text });
     };
@@ -1786,10 +1792,14 @@
     // the messages given back that the page has taken, by number, so one drawn into the page again is not taken twice.
     const kept = saved.runBox || { draft: '', note: '', seen: [] };
     const keep = () => {
-      kept.draft = input.value;
+      kept.draft = sending ? '' : input.value;
       kept.note = unsent ? status.textContent : '';
       saved.runBox = kept;
       vscode.setState({ ...saved });
+    };
+    /** `text` back in the box, after anything typed since. */
+    const putBack = (text) => {
+      if (typeof text === 'string' && text.trim()) input.value = input.value.trim() ? `${input.value}\n\n${text}` : text;
     };
     /** A message the main session took back before passing it on (its Stop, say). */
     const takeBack = (u) => {
@@ -1797,8 +1807,7 @@
       if (!kept.seen.includes(u.seq)) {
         // The text comes back after anything typed since, and the note says why. It stays until the next send,
         // whatever the box's state does.
-        const text = typeof u.text === 'string' ? u.text : '';
-        if (text.trim()) input.value = input.value.trim() ? `${input.value}\n\n${text}` : text;
+        putBack(u.text);
         status.textContent = typeof u.note === 'string' ? u.note : 'Not sent.';
         unsent = true;
         kept.seen = [...kept.seen, u.seq].slice(-20);
@@ -1823,8 +1832,10 @@
     window.addEventListener('message', (e) => {
       const msg = e.data;
       if (msg?.type === 'runMessageSent') {
+        // Only this page's own send leaves the box; a page rebuilt since then has nothing of it there, and what has
+        // been typed in it meanwhile stays.
+        if (sending) input.value = '';
         sending = false;
-        input.value = '';
         grow();
         status.textContent = 'Sent to the main session, which passes it on. The reply shows here once the subagent has read it.';
         unsent = false;
@@ -1833,11 +1844,15 @@
       } else if (msg?.type === 'runMessageUnsent') {
         takeBack(msg);
       } else if (msg?.type === 'runMessageState') {
-        // A refused send keeps its text in the box, with the reason why it did not go.
+        // A refused send keeps its text in the box, with the reason why it did not go. A page rebuilt since the send
+        // gets it back from the extension.
+        if (msg.refused && !sending) putBack(msg.text);
         sending = false;
         blocked = typeof msg.blocked === 'string' ? msg.blocked : '';
         if (msg.refused) status.textContent = 'Not sent.';
         else if (blocked && !unsent) status.textContent = '';
+        keep();
+        grow();
         show();
       }
     });

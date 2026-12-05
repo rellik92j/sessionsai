@@ -110,3 +110,32 @@ test('a message given back unsent is drawn into the run\'s box until its page ha
   const decoded = attr[1].replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&#39;/g, "'").replace(/&amp;/g, '&');
   assert.deepEqual(JSON.parse(decoded), back);
 });
+
+test("a message given back unsent goes to its run's open view, or is dropped with a line in the output log", () => {
+  const { routeRelaysUnsent } = require('../out/runMessage');
+  const open = { name: 'the run tab of a1' };
+  let seq = 40;
+  const { back, dropped } = routeRelaysUnsent(
+    '5e1f0c2a-1111-4222-8333-944455556666',
+    [
+      { agentId: 'a1', text: 'Skip the drafts.', why: 'stop' },
+      { agentId: 'a2', text: 'Also lint.', why: 'end' },
+      { agentId: 'a1', text: 'And the notes.', why: 'edit' },
+    ],
+    (agentId) => (agentId === 'a1' ? open : undefined),
+    () => ++seq,
+  );
+  // The open view gets each of its own, numbered in order, with its text and why it was not sent.
+  assert.deepEqual(
+    back.map((b) => [b.run, b.unsent.seq, b.unsent.text]),
+    [
+      [open, 41, 'Skip the drafts.'],
+      [open, 42, 'And the notes.'],
+    ],
+  );
+  assert.match(back[0].unsent.note, /^Not sent: the main session was stopped/);
+  assert.match(back[1].unsent.note, /^Not sent: it was taken out of the main session's queue to edit/);
+  // With no view of its run open, the message is dropped: the output log says whose it was and why, not its text.
+  assert.deepEqual(dropped, ["5e1f0c2a A message for subagent a2 was not sent (end) and its run's view is not open: dropped."]);
+  assert.equal(seq, 42, 'a dropped message takes no number');
+});

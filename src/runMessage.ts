@@ -64,6 +64,30 @@ export interface RunUnsent {
 }
 
 /**
+ * Where each message the main session of `sessionId` took back unsent goes (onRelayUnsent): to its run's open view,
+ * found by `findRun` from the agent's id, numbered by `nextSeq`; or, with no such view open, nowhere, with the line for
+ * the output log that says it was dropped.
+ */
+export function routeRelaysUnsent<T>(
+  sessionId: string,
+  relays: readonly { agentId: string; text: string; why: RelayUnsentWhy }[],
+  findRun: (agentId: string) => T | undefined,
+  nextSeq: () => number,
+): { back: { run: T; unsent: RunUnsent }[]; dropped: string[] } {
+  const back: { run: T; unsent: RunUnsent }[] = [];
+  const dropped: string[] = [];
+  for (const r of relays) {
+    const run = findRun(r.agentId);
+    if (run !== undefined) {
+      back.push({ run, unsent: { seq: nextSeq(), text: r.text, note: relayUnsentNote(r.why) } });
+    } else {
+      dropped.push(`${sessionId.slice(0, 8)} A message for subagent ${r.agentId} was not sent (${r.why}) and its run's view is not open: dropped.`);
+    }
+  }
+  return { back, dropped };
+}
+
+/**
  * The box, under a run's transcript. Text goes to the extension (`runMessage`), which has the session's chat pass it
  * on. The help says how it goes and what it costs; when it cannot send (`blocked`, the reason), the box is disabled and
  * the reason takes the help's place. transcript.js keeps both up to date. `name`: the subagent as the page names it.
