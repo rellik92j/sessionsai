@@ -4,6 +4,50 @@ All notable changes to SessionsAI (published as Claude Sessions before 0.4.0) ar
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 Numbers in parentheses are the pull requests that made each change. Each version heading links to its GitHub release, which has the release notes and the `.vsix` for installing that version with **Install from VSIX…**.
 
+## [0.5.103](https://github.com/rellik92j/sessionsai/releases/tag/v0.5.103) - 2026-12-05 (preview)
+
+### Added
+- **Continue in terminal, and come back.** A Claude Code transcript's ⌃ menu next to Send has **Continue in terminal**. It ends the tab's chat and resumes the session in a terminal with the tab's model and effort, while the tab stays open with your unsent text. With `claudeSessions.terminalLocation` set to `editor` (the default) the terminal opens as a tab beside the transcript; with `panel` it opens in the panel. Either way it takes the keyboard. While the session is out, its tabs show **Show Terminal** and **Back to chat here**, which asks Claude Code in the terminal to exit (or, mid-reply, offers **Exit When Done** or **Close Terminal Now**) and picks the session up in Chat here again. (#325, #327)
+- **Stop one subagent.** A running subagent has its own **Stop** on its transcript card, on its row under Subagents in Session details, on its line in the Live notice and beside Send in its **Open run** tab, a nested subagent's card in its parent's run included. After you confirm **Stop Subagent**, that subagent and any it started stop, and Claude's turn carries on. The card then reads **Stopped before it replied.** and its row is tagged **Stopped**. Stop needs the session's Claude Code chat running in this window. (#301, #308, #316)
+- **Stop a background shell.** A background shell Claude started, such as a watcher or a dev server, has a **Stop** on its line in the Live notice. After you confirm **Stop Shell**, only that shell ends. (#307, #314)
+- **Message a running background subagent.** A background subagent's **Open run** tab has a message box. What you send goes to the subagent through the main session (a short turn), and the run shows it as a prompt marked **passed on mid-run**. The box is off, and says why, for a foreground subagent, a finished one, or a session not running in Chat here in this window or also open in another Claude Code process. (#297, #318)
+- **Each subagent's model and effort.** A chip such as `Opus 5.5 · med` shows on a subagent's card, its row under Subagents in Session details, its line in the Live notice and its **Open run** tab's header, from what its latest request ran on. Hover it for the full model id and level. In a narrow column the card keeps its line whole and **Stop** and **Open run** show as icons. (#296, #299, #303, #304)
+- **Review all changes.** The Files changed heading in Session details has **Review all changes**, which opens every file the session changed in VS Code's multi-file changes editor, each with its whole change in the session. A file whose log lacks what that needs is named in a message instead. (#280)
+- **Per-model weekly limits on the Plan usage line.** If your plan has a weekly limit for one model, the line shows it as its own row, such as "Weekly Opus", with its %, bar and reset time, once that model has some use that week. (#324)
+- **Keep warm for a custom time.** The Keep Prompt Cache Warm menu ends with **Keep warm for a custom time…**, which takes a number of hours (`2`, `1.5`, `3h`), from 1 minute up to 24 hours, and shows the end time and estimated cost as you type. (#253, #255)
+- **A wider Session details panel.** Drag the panel's left edge, or use the arrow keys on it, to make it wider, up to half the tab; double-click it to reset. The width is kept in the new `claudeSessions.transcriptDetailsWidth` setting, the same in every transcript tab. (#330)
+- **The session's permission mode on the transcript's top bar**, after the model, named as the Chat here mode picker names it. (#331)
+- **Paste as Plain Text.** The message box's right-click menu has **Paste as Plain Text**, next to Cut, Copy and Paste. (#242)
+
+### Changed
+- **The Chat here pickers sit in the message box.** The mode, model and effort chips are now in a toolbar along the bottom of the message box, beside Send. The row above the box holds the chat's state on one line, with Stop and the now icon-only **Remote Control** and **End chat** buttons. A split editor gets a narrower layout. (#269)
+- **The Chat here pickers start on what the session last used.** Opening a Claude Code session in its transcript starts the mode, model and effort pickers on what the session last ran in, rather than the defaults. (#329)
+- **The effort chip shows the level Claude Code really runs at.** It follows a per-model level under `modelSettings` (alias keys such as `opus` included), shows a managed-settings level as winning, marked **(managed settings)**, shows a `maxEffortLevel` cap and an organization's per-model cap, and no longer shows your top-level `effortLevel` for newer models that ignore it. **Default** on the chips names the level and model Claude Code applies, and picking **Default** again returns a running chat to your settings' level. (#244, #249, #257, #261, #263, #265, #274, #282)
+- **Tooltips open below their element and stay while you hover them**, in the sidebar, transcript tabs and overview, as VS Code's own hovers do, so a large pointer no longer covers them. (#302, #317)
+- **The transcript has one scrollbar beside Session details.** With the panel open, the conversation scrolls in its own area, with its scrollbar at the panel's left edge instead of beyond it. (#326)
+- **Logged questions show more of what happened.** A question card in a transcript shows the preview of the option picked and any notes, a reply typed instead of picking, a request for more questions, an idle timeout, and why a question went unanswered (skipped, replied in chat or dismissed). (#247, #258, #264)
+- **A logged plan reads as a plan card**, approved or not, with the mode it was approved into, instead of a raw tool row. (#250)
+- **A tool call you denied reads as declined** in the transcript, with your note, instead of as failed; so does an edit you kept as it was. (#245, #248)
+- **A running foreground subagent shows as running** on its transcript card, instead of "No reply recorded." (#246)
+- **Running subagents and the in-progress to-do stay in view** in Session details' Subagents and To-dos lists, instead of past the eighth row behind **Show N more**. (#306, #310)
+- **A reopened tab follows a reply that is still finishing.** If you close a Chat here tab mid-reply and open the session again, the new tab shows the reply finishing, with Stop and Queue, and notifies you when it ends out of view. (#256, #259)
+- **The effort quick pick names xhigh "Extra high"** in New Claude Code Session and Continue, as the chip does. (#279)
+- **The short Still running rows show in an ordinary split editor**, not only a very narrow one. (#271)
+- **Pasting Excel cells puts in the text, not a picture.** When the clipboard has text beside an image, as Excel, Word, PowerPoint and OneNote give, the text goes in. (#242)
+
+### Fixed
+- **Question cards stay next to the text that asks them** when a turn asks more than one question. (#243)
+- **Chat here keeps track of turns that involve subagents**: a subagent's hand-back is no longer taken for your own message, and a turn a background agent's report starts counts as running. (#251)
+- **An answered permission card for an MCP tool stays until its call has run.** (#254)
+- **A permission mode picked just before Send applies to that turn.** (#270)
+- **A message sent while the one before it is still being taken is kept**, and queues on Enter, and never sends twice. (#283, #290)
+- **Open diff and Show this session's edits always open beside the transcript**, not in a third group. (#289)
+- **Show this session's edits closes without asking to save**, when it lists the edits as text. (#294)
+- **Compare with before the session finds the file under any spelling of its path**, such as a Windows short name, a junction or a symlinked folder, instead of showing an empty left side. (#295)
+- **Open diff never shows another edit's change** when a rewritten log moved the edit's result. (#293)
+- **A subagent no longer shows twice in Session details** when its run id arrives while the pointer is over the list. (#311)
+- **A background subagent stays listed as running** when it is still running in a terminal after Chat here resumed the session, and after you resume it yourself in Claude Code. (#319, #320, #321)
+
 ## [0.5.102](https://github.com/rellik92j/sessionsai/releases/tag/v0.5.102) - 2026-12-01 (preview)
 
 ### Added
