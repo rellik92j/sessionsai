@@ -4674,7 +4674,7 @@ setInterval(() => {}, 1000);
   }
 });
 
-test('Continue in terminal: the chat ends, the session goes to a terminal and comes back to Chat here, idle, busy, closed by hand or exited at once (SA-218); the terminal is an editor tab beside the transcript (SA-219)', async () => {
+test('Continue in terminal: the chat ends, the session goes to a terminal and comes back to Chat here, idle, busy, closed by hand or exited at once (SA-218); the terminal is an editor tab beside the transcript, or in the panel when terminalLocation says so (SA-219)', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-out-'));
   const projectsDir = path.join(root, 'claude');
   const registry = path.join(root, 'sessions');
@@ -4746,10 +4746,10 @@ setInterval(() => {}, 1000);
     vscode.window.showWarningMessage = async (m, ...items) => (warnings.push(m), typeof answer === 'function' ? answer(m, items) : answer);
     await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ID}` });
     const panel = state.panels[0];
-    // The transcript is the active editor, in the first group; the user keeps CLI terminals in the panel (SA-219).
+    // The transcript is the active editor, in the first group; CLI terminals open as editor tabs, the default (SA-219).
     panel.active = true;
     panel.viewColumn = 1;
-    state.config.terminalLocation = 'panel';
+    state.config.terminalLocation = 'editor';
     let disposed = false;
     const ownDispose = panel.dispose;
     panel.dispose = () => ((disposed = true), ownDispose?.());
@@ -4794,7 +4794,7 @@ setInterval(() => {}, 1000);
     assert.deepEqual(t.shellArgs, ['--resume', ID, '--model', 'opus', '--effort', 'high']);
     assert.equal(t.sent, undefined, 'argv, never typed into a shell');
     assert.equal(t.shown, 1);
-    // An editor tab beside the transcript, taking the keyboard, though terminalLocation says panel (SA-219).
+    // An editor tab beside the transcript, taking the keyboard (SA-219).
     assert.deepEqual(t.location, { viewColumn: -2 }, 'ViewColumn.Beside, beside the active transcript');
     assert.equal(disposed, false, 'the tab stays open');
     assert.deepEqual(posted('sendFailed').concat(posted('sent'), posted('chatRestore')), [], 'the box is left as it is');
@@ -4862,6 +4862,24 @@ setInterval(() => {}, 1000);
     await cameBack();
     panel.active = true;
     panel.viewColumn = 1;
+
+    // The user keeps CLI terminals in the panel: Continue in terminal follows the setting, and the terminal still
+    // closes once its process has ended (SA-219). The rest of this test runs with the panel setting.
+    state.config.terminalLocation = 'panel';
+    t = await goOut();
+    assert.equal(t.location, 1, 'TerminalLocation.Panel, not beside the transcript');
+    assert.equal(t.shown, 1);
+    await panel.onMessage({ command: 'showTerminal' });
+    assert.equal(t.shown, 2, 'Show Terminal finds it in the panel');
+    register('idle');
+    await panel.onMessage({ command: 'backToChat' });
+    await waitFor(() => t.typed?.length === 2, 'the Enter after /exit');
+    assert.deepEqual(t.typed, ['/exit', '\r'], 'Back to chat here reaches it in the panel');
+    unregister();
+    state.panelPosts.length = 0;
+    state.closeTerminal(t.terminal, { code: 0, reason: 2 });
+    await cameBack();
+    assert.equal(t.disposed, true, 'its process ended, so it is closed in the panel too');
 
     // Back while busy, Exit When Done: asked first; /exit goes once the process is idle.
     t = await goOut();

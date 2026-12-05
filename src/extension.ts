@@ -197,28 +197,30 @@ function resumeFolder(session: SessionInfo): string | undefined {
 }
 
 /**
- * A terminal whose own process is Claude Code, started with `args`, in `cwd`, named for the session. `location`, when
- * given, is where it opens in place of `claudeSessions.terminalLocation`'s place.
+ * A terminal whose own process is Claude Code, started with `args`, in `cwd`, named for the session. `editorLocation`,
+ * when given, is which editor group it opens in while `claudeSessions.terminalLocation` is `editor`; with `panel` the
+ * terminal opens in the panel all the same.
  */
 function claudeResumeTerminal(
   session: SessionInfo,
   cwd: string | undefined,
   args: string[],
-  location?: vscode.TerminalOptions['location'],
+  editorLocation?: vscode.TerminalEditorLocationOptions,
 ): vscode.Terminal {
   const [shellPath, ...shellArgs] = claudeCommandParts();
   const options = claudeTerminalOptions(`${SOURCES[sourceOf(session)].label} · ${session.title.slice(0, 40)}`, cwd);
+  const inPanel = options.location === vscode.TerminalLocation.Panel;
   return vscode.window.createTerminal({
     ...options,
-    location: location ?? options.location,
+    location: editorLocation && !inPanel ? editorLocation : options.location,
     shellPath,
     shellArgs: [...shellArgs, ...args],
   });
 }
 
 /**
- * Where Continue in terminal opens its terminal (SA-219): an editor tab in the group beside the transcript, whatever
- * `claudeSessions.terminalLocation` says, so going between the two is a tab click. ViewColumn.Beside is beside the
+ * Where Continue in terminal opens its terminal (SA-219) while `claudeSessions.terminalLocation` is `editor`: an editor
+ * tab in the group beside the transcript, so going between the two is a tab click. ViewColumn.Beside is beside the
  * active group, which is the transcript's when its ⌃ menu was used; if another editor has been made active since (while
  * a reply finished, say), the column after the transcript's is used instead, or the transcript's own group when it is
  * already in the last column there is. With no transcript to go by, beside the active group.
@@ -731,7 +733,8 @@ export function activate(context: vscode.ExtensionContext): void {
       return undefined;
     }
     const cwd = resumeFolder(session);
-    // Where the transcript is now, after any question above: the terminal goes in the group beside it (SA-219).
+    // Where the transcript is now, after any question above: an editor terminal goes in the group beside it (SA-219);
+    // with terminalLocation `panel` it goes in the panel.
     const terminal = claudeResumeTerminal(session, cwd, claudeResumeArgs(session.id, overrides), besideTranscript(transcript?.()));
     sessionTerminals.set(sessionKey(session), terminal);
     terminal.show();

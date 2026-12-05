@@ -3281,7 +3281,8 @@ export class TranscriptPanels {
       this.terminalEnded(out.terminal, true);
     }
     // The tab's own picks go with it; a mode does not, as the terminal may be where the user goes to change it.
-    // The terminal opens as an editor tab beside this one (SA-219), so going between the two is a tab click.
+    // With terminalLocation `editor`, the terminal opens as an editor tab beside this one (SA-219), so going between the
+    // two is a tab click.
     const started = await this.hooks.continueInTerminal(session, { model: tab.chatModel, effort: tab.chatEffort }, () =>
       tab.disposed ? undefined : tab.panel,
     );
