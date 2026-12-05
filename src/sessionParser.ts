@@ -46,6 +46,15 @@ export interface SessionInfo {
   agent?: string;
   version?: string;
   model?: string;
+  /**
+   * Claude Code only: the permission mode the session last ran in, as the CLI names it (`default`, `acceptEdits`,
+   * `plan`, `auto`, `dontAsk`, `bypassPermissions`, or a name this build does not know), from the `permissionMode` its
+   * prompt records carry and its `permission-mode` records (a mode changed mid-session), whichever came last. Unset for
+   * a log with neither (Claude Code before 2.1.219 was not checked). Chat here's pickers start on it (SA-312).
+   */
+  permissionMode?: string;
+  /** Claude Code only: with `permissionMode` `plan`, the last other mode logged before it, if any. */
+  modeBeforePlan?: string;
   /** Prompts, peer messages and Claude's replies (no tool I/O or thinking), for full-text search. */
   searchText: string;
   /** Tokens, cost, context and cache state; undefined when the log records no API usage. */
@@ -848,6 +857,17 @@ export function parseSession(
     searchParts.push(peer.text);
   };
 
+  /** The last mode other than `plan` logged so far, for modeBeforePlan. */
+  let lastNonPlan: string | undefined;
+  const noteMode = (mode: unknown) => {
+    if (typeof mode === 'string' && mode) {
+      info.permissionMode = mode;
+      if (mode !== 'plan') {
+        lastNonPlan = mode;
+      }
+    }
+  };
+
   for (const r of records(text)) {
     if (!r || typeof r !== 'object') {
       continue;
@@ -858,6 +878,12 @@ export function parseSession(
       usage.sent(r);
     }
     switch (r.type) {
+      case 'permission-mode':
+        // The mode changed mid-session (shift-tab, a plan approved): the session runs on in it.
+        if (!r.isSidechain) {
+          noteMode(r.permissionMode);
+        }
+        continue;
       case 'custom-title':
         if (typeof r.customTitle === 'string' && r.customTitle.trim()) {
           customTitle = r.customTitle.trim();
@@ -936,6 +962,10 @@ export function parseSession(
     }
     if (typeof r.version === 'string') {
       info.version = r.version;
+    }
+    if (r.type === 'user') {
+      // A prompt record carries the mode it was sent in; a tool result carries none.
+      noteMode(r.permissionMode);
     }
     const t = parseTime(r.timestamp);
     if (t !== undefined) {
@@ -1038,6 +1068,9 @@ export function parseSession(
     }
   }
   info.usage = usage.summary();
+  if (info.permissionMode === 'plan' && lastNonPlan) {
+    info.modeBeforePlan = lastNonPlan;
+  }
   info.assistantCount = assistantIds.size;
   info.searchText = searchParts.join('\n');
   info.changedFiles = [...changedFiles];
