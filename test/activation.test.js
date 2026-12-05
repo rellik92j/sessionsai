@@ -7871,6 +7871,8 @@ setInterval(() => {}, 1000);
     fs.writeFileSync(regFile, JSON.stringify(entry));
     liveChanged();
     await waitFor(() => /class="pill subagent-pill running"/.test(runView(first).card), 'the nested card to show it running');
+    // The card's patch and the run's Stop state are posted from separate refreshes, in no set order (SA-311).
+    await waitFor(() => ELSEWHERE.test(runView(first).stop ?? ''), "the run's Stop to say another process has the session");
     v = runView(first);
     assert.doesNotMatch(v.card, STOP_ON_CARD);
     assert.match(v.stop, ELSEWHERE);
@@ -7888,6 +7890,7 @@ setInterval(() => {}, 1000);
     const run = state.panels.at(-1);
     assert.notEqual(run, first, "the chat's tab stays; the run opens beside it");
     await waitFor(() => /class="pill subagent-pill running"/.test(runView(run).card), 'the nested card to show it running');
+    await waitFor(() => ELSEWHERE.test(runView(run).stop ?? ''), "the run's Stop to say another process has the session");
     v = runView(run);
     assert.doesNotMatch(v.card, STOP_ON_CARD);
     assert.match(v.stop, ELSEWHERE, "the run's own Stop follows the card's rule");
