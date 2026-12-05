@@ -92,4 +92,6 @@ The CLIs and VS Code Chat send your message at once. The Claude Code chat can on
 
 Once it's sent, the transcript tab closes, as it does after **Resume** (see `claudeSessions.closeTranscriptOnResume`). If the session is already running in one of SessionsAI's terminals, that terminal comes forward and your message is copied to the clipboard to paste there.
 
+A second message typed and sent before the first has gone isn't queued behind it: it stays in the box, with a note that it wasn't sent, since the tab may close as the first one goes.
+
 An unsent message stays in the box when you reload the transcript.

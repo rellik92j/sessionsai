@@ -251,11 +251,16 @@
     let sending = false;
     /**
      * While a send waits to be taken (`sent` or `sendFailed`): what it took from the box, the text as sent and the image
-     * objects. The box keeps both until then, and is emptied of them only if they are still what it holds (SA-265).
+     * objects, and where it went (`target`). The box keeps both until then, and is emptied of them only if they are
+     * still what it holds (SA-265). `lifted` is set when the page itself put text in the box meanwhile (a restore, Quote
+     * in reply): the sent text left the box then, and a `sendFailed` puts it back, before (`start`) or after (`end`)
+     * what the box holds (SA-275).
      */
     let pending = null;
     /** Enter (or Send) pressed on new text while a send was pending: it goes once that send is taken. */
     let queued = null;
+    /** Enter (or Send) pressed on new text while a send to another tool was pending: not sent, and the note says so. */
+    let held = false;
 
     const info = () => cfg.targets.find((t) => t.id === target) || cfg.targets[0];
     // "Chat here" (Claude Code and Copilot CLI sessions): the reply streams into this tab from the CLI in the background.
@@ -986,7 +991,19 @@
 
     /** The box holds just what the pending send took from it: nothing typed or added since. */
     function unchanged() {
-      return !!pending && input.value.trim() === pending.text && images.every((im) => pending.images.includes(im));
+      return !!pending && !pending.lifted && input.value.trim() === pending.text && images.every((im) => pending.images.includes(im));
+    }
+
+    /**
+     * The page is about to put text in the box (a restore, Quote in reply) while a send waits to be taken. If the box
+     * still holds just the text that send took, that text leaves the box now: it is on its way, and left beside the new
+     * text, `sent` could no longer tell it apart, so the next Enter would send it again (SA-275). Text typed or changed
+     * since is the person's and stays. `where` is where a `sendFailed` puts it back: `start` or `end` of the box.
+     */
+    function liftPending(where) {
+      if (!pending || pending.lifted || !pending.text || input.value.trim() !== pending.text) return;
+      input.value = '';
+      pending.lifted = where;
     }
 
     // ---------- images pasted or dropped into the box ----------
@@ -1151,7 +1168,14 @@
       if (sending) {
         // The send before is not taken yet. Enter again on the same text does nothing (it is on its way); new text waits
         // its turn and goes once that one is taken, so a quick follow-up is neither dropped nor wiped (SA-265).
-        if (!queued && !unchanged()) {
+        if (pending && pending.target !== 'here' && !unchanged()) {
+          // Except behind a send to another tool: that one usually closes this tab once it has gone
+          // (closeTranscriptOnResume), which would drop a queued message, and with the tab kept the queued one would
+          // start a second hand-off. So new text stays in the box, unsent, and the note promises nothing (SA-275).
+          const to = cfg.targets.find((t) => t.id === pending.target);
+          held = true;
+          note(`Not sent, as the message before it is still on its way${to ? ` to ${to.label}` : ''}. This tab may close once it has gone.`);
+        } else if (!queued && !unchanged()) {
           queued = { pickModel: !!pickModel };
           note('Sends once the message before it is taken.');
         }
@@ -1160,7 +1184,7 @@
         return;
       }
       sending = true;
-      pending = { text, images: images.slice() };
+      pending = { text, images: images.slice(), target };
       sendBtn.disabled = true;
       setMenu(false);
       if (target === 'here') {
@@ -1600,12 +1624,14 @@
         describe();
         if (!menu.hidden) renderMenu();
       } else if (e.data?.type === 'sent') {
-        // What was sent leaves the box. Anything typed or added while it waited to be taken stays (SA-265).
+        // What was sent leaves the box. Anything typed or added while it waited to be taken stays (SA-265). Text the
+        // page put in meanwhile is all that is left once the sent text has been lifted out (SA-275).
         const took = pending;
-        if (!took || input.value.trim() === took.text) input.value = '';
+        if (!took || (!took.lifted && input.value.trim() === took.text)) input.value = '';
         images = took ? images.filter((im) => !took.images.includes(im)) : [];
         sending = false;
         pending = null;
+        held = false;
         saveDraft();
         note('');
         renderImages();
@@ -1615,12 +1641,22 @@
       } else if (e.data?.type === 'sendFailed') {
         // Cancelled or refused: the text stays, ready to send again. A message queued behind it is not sent: it stays in
         // the box, and the note says why.
+        const took = pending;
         sending = false;
         pending = null;
+        if (took && took.lifted) {
+          // The page put text in the box meanwhile, and the sent text left it then: it comes back beside that text.
+          const rest = input.value.replace(/\s+$/, '');
+          input.value = !rest.trim() ? took.text : took.lifted === 'start' ? `${took.text}\n\n${rest}` : `${rest}\n\n${took.text}`;
+          saveDraft();
+        }
         if (queued) {
           queued = null;
           note('Not sent, as the message before it was not taken. Press Enter to send it.');
+        } else if (held) {
+          note('');
         }
+        held = false;
         grow();
         input.focus();
       } else if (e.data?.type === 'chatLive') {
@@ -1643,7 +1679,12 @@
         // Messages that never reached Claude (Stop, or Claude Code would not start) come back to the box, with their
         // images. A refused `/rc` (ifEmpty) comes back only if nothing has been typed since; the chat says why.
         if (e.data.ifEmpty && input.value.trim()) return;
-        if (e.data.text) input.value = input.value.trim() ? `${e.data.text}\n\n${input.value}` : e.data.text;
+        if (e.data.text) {
+          // A send still waiting to be taken leaves the box first (SA-275). The restored messages are older, so should
+          // it fail, it comes back after them.
+          liftPending('end');
+          input.value = input.value.trim() ? `${e.data.text}\n\n${input.value}` : e.data.text;
+        }
         saveDraft();
         if (Array.isArray(e.data.images) && e.data.images.length) {
           const back = e.data.images.map((im) => ({ mediaType: im.mediaType, data: im.data, size: (im.data.length / 4) * 3 - (im.data.match(/=*$/)[0].length) }));
@@ -1668,6 +1709,9 @@
       // The box keeps its cursor once the mouse goes down in the conversation to select, so the quote goes there.
       composer.quote = (passage) => {
         const quoted = passage.replace(/\r\n?/g, '\n').replace(/^\n+|\s+$/g, '').split('\n').map((l) => (l.trim() ? `> ${l}` : '>')).join('\n');
+        // A send still waiting to be taken leaves the box first (SA-275). Should it fail, it comes back on the side of
+        // the quote the cursor was on: after it only when the cursor was at its very start.
+        liftPending(input.selectionStart === 0 && input.selectionEnd === 0 ? 'end' : 'start');
         const at = input.selectionStart ?? input.value.length;
         const end = input.selectionEnd ?? at;
         const before = input.value.slice(0, at);

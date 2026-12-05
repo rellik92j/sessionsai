@@ -1606,8 +1606,9 @@ async function queueBehindReply(ctx, texts, images) {
 // ---------- a message typed while the send before it is still being taken (SA-265) ----------
 
 /**
- * Holds back the `sent` messages the extension posts to the page, until `releaseSent`. The gap between a send and the
- * page hearing it was taken is milliseconds when the extension host is idle; holding makes it as long as a step needs.
+ * Holds back the `sent` and `sendFailed` messages the extension posts to the page, until `releaseSent`. The gap between
+ * a send and the page hearing it was taken (or refused) is milliseconds when the extension host is idle; holding makes
+ * it as long as a step needs.
  * A listener of the scenario's own cannot get ahead of the page's: on the window itself, listeners run in the order
  * they were added, capturing or not. So this takes the message one step earlier: VS Code's webview host frame hands
  * each one on with `contentWindow.postMessage`, and that frame is the page's origin, so it finds this page's own
@@ -1619,19 +1620,19 @@ const holdSent = async (ctx) =>
       const post = window.postMessage.bind(window);
       window.__e2eSent = { holding: false, held: [] };
       window.postMessage = (message, ...rest) => {
-        if (message?.type === 'sent' && window.__e2eSent.holding) window.__e2eSent.held.push(message);
+        if ((message?.type === 'sent' || message?.type === 'sendFailed') && window.__e2eSent.holding) window.__e2eSent.held.push(message);
         else post(message, ...rest);
       };
     }
     window.__e2eSent.holding = true;
   });
-/** How many `sent` messages are held. Throws if the page holding them has gone (rebuilt), which would lose them. */
+/** How many `sent` or `sendFailed` messages are held. Throws if the page holding them has gone (rebuilt), which would lose them. */
 const heldSent = async (ctx) =>
   (await transcript(ctx)).evaluate(() => {
     if (!window.__e2eSent) throw new Error('the page was rebuilt while a sent message was held');
     return window.__e2eSent.held.length;
   });
-/** Stops holding and hands the page each held `sent`, in order, as the extension would have; returns how many. */
+/** Stops holding and hands the page each held message, in order, as the extension would have; returns how many. */
 const releaseSent = async (ctx) =>
   (await transcript(ctx)).evaluate(() => {
     if (!window.__e2eSent) throw new Error('the page was rebuilt while a sent message was held');
@@ -5296,6 +5297,102 @@ const SCENARIOS = [
       await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text === third, 45_000);
       const turns = events(ctx.s, ctx.id).filter((e) => e.event === 'turn-start').map((e) => e.text);
       assert(JSON.stringify(turns) === JSON.stringify([first, second, third]), `the turns were ${JSON.stringify(turns)}`);
+    },
+  },
+  {
+    name: 'send-before-taken-restore-and-quote-not-resent',
+    prompt: 'E2E the page fills the box while a send is being taken',
+    async run(ctx) {
+      const first = 'Tell me twelve lines.';
+      const restored = 'Taken back from the queue while the first was being taken.';
+      const second = 'Sent before a quote went in.';
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+
+      // A restore (Stop, Edit on a queued message) lands while the first is taken but not yet heard: the first leaves
+      // the box, which holds only what came back, so the next Enter cannot send the first again (SA-275).
+      await holdSent(ctx);
+      await send(await transcript(ctx), first);
+      await waitFor('the extension to take the first message', async () => (await heldSent(ctx)) === 1, 15_000);
+      await (await transcript(ctx)).evaluate((text) => window.postMessage({ type: 'chatRestore', text }, '*'), restored);
+      await waitFor('the restored message in the box, without the first', async () => (await composerText(ctx)) === restored, 5_000);
+      assert((await releaseSent(ctx)) === 1, 'no sent message was held for the first');
+      assert((await composerText(ctx)) === restored, `the box holds ${JSON.stringify(await composerText(ctx))} after the first was taken`);
+      assert(!(await composerNote(ctx)), `a note shows after the first was taken: "${await composerNote(ctx)}"`);
+      await (await transcript(ctx)).press('#composer-input', 'Enter');
+      await waitFor('the restored message to be sent', async () => (await composerText(ctx)) === '', 5_000);
+
+      // Quote in reply while the second is taken but not yet heard: the box holds just the quote, then and after.
+      await holdSent(ctx);
+      await send(await transcript(ctx), second);
+      await waitFor('the extension to take the second message', async () => (await heldSent(ctx)) === 1, 15_000);
+      const selected = await (await transcript(ctx)).evaluate(() => {
+        const reply = [...document.querySelectorAll('.conversation .msg.assistant .md p')].find((p) => /Ready when you are/.test(p.textContent || ''));
+        if (!reply) return '';
+        window.getSelection().selectAllChildren(reply);
+        return window.getSelection().toString().trim();
+      });
+      assert(selected === 'Ready when you are.', `the reply to quote was not found: ${JSON.stringify(selected)}`);
+      await waitFor('Quote in reply to show', () => transcript(ctx).then((f) => f.$eval('#quote-reply', (b) => !b.hidden)), 5_000);
+      await (await transcript(ctx)).click('#quote-reply');
+      const quote = '> Ready when you are.';
+      await waitFor('the quote alone in the box', async () => (await composerText(ctx)).trim() === quote, 5_000);
+      assert((await releaseSent(ctx)) === 1, 'no sent message was held for the second');
+      assert((await composerText(ctx)).trim() === quote, `the box holds ${JSON.stringify(await composerText(ctx))} after the second was taken`);
+      await (await transcript(ctx)).press('#composer-input', 'Enter');
+      await waitFor('the quote to be sent', async () => (await composerText(ctx)) === '', 5_000);
+
+      // Claude gets each message once, in order: neither the first nor the second a second time.
+      await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text === quote, 60_000);
+      const turns = events(ctx.s, ctx.id).filter((e) => e.event === 'turn-start').map((e) => e.text);
+      assert(JSON.stringify(turns) === JSON.stringify([first, restored, second, quote]), `the turns were ${JSON.stringify(turns)}`);
+
+      // A send that is refused (/clear here) after a restore landed: the refused text comes back, after the restored
+      // text, so nothing typed is lost.
+      const again = 'Restored while /clear was being refused.';
+      await holdSent(ctx);
+      await send(await transcript(ctx), '/clear');
+      await waitFor('the extension to refuse /clear', async () => (await heldSent(ctx)) === 1, 15_000);
+      await (await transcript(ctx)).evaluate((text) => window.postMessage({ type: 'chatRestore', text }, '*'), again);
+      await waitFor('the restored message in the box, without /clear', async () => (await composerText(ctx)) === again, 5_000);
+      assert((await releaseSent(ctx)) === 1, 'no sendFailed was held for /clear');
+      await waitFor('/clear back in the box after the restored text', async () => (await composerText(ctx)) === `${again}\n\n/clear`, 5_000);
+      await (await transcript(ctx)).fill('#composer-input', '');
+    },
+  },
+  {
+    name: 'send-to-cli-before-taken-not-queued',
+    prompt: 'E2E type while a send to the CLI is being taken',
+    async run(ctx) {
+      const first = 'Carry on in the terminal.';
+      const second = 'Typed while the terminal send was being taken.';
+      let frame = await openTranscript(ctx);
+      // Another tool: the Claude Code CLI. With closeTranscriptOnResume off (the sandbox), the tab stays and hears `sent`.
+      if (await frame.$eval('#composer-menu', (m) => m.hidden)) await frame.click('#composer-more');
+      await frame.click('#composer-menu [data-target="claude"]');
+      if (await frame.$eval('#composer-menu', (m) => !m.hidden)) await frame.click('#composer-more');
+
+      await holdSent(ctx);
+      await send(await transcript(ctx), first);
+      await waitFor('the terminal to be started with the first message', () => events(ctx.s, ctx.id).some((e) => e.event === 'terminal-resume' && e.argv?.includes(first)), 20_000);
+      await waitFor('the extension to take the first message', async () => (await heldSent(ctx)) === 1, 15_000);
+      // Enter on new text before the page hears the first went: nothing is queued, the text stays, and the note says
+      // why without promising a send (the tab would close first with closeTranscriptOnResume on).
+      await send(await transcript(ctx), second);
+      await waitFor('the note that the second was not sent', async () => /^Not sent, as the message before it is still on its way to Claude Code CLI\./.test(await composerNote(ctx)), 5_000);
+      assert(!/Sends once/.test(await composerNote(ctx)), `the note promises a send: "${await composerNote(ctx)}"`);
+      assert((await composerText(ctx)) === second, `the box holds "${await composerText(ctx)}" while the first is being taken`);
+      assert((await releaseSent(ctx)) === 1, 'no sent message was held for the first');
+      assert((await composerText(ctx)) === second, `the box holds "${await composerText(ctx)}" after the first was taken`);
+      assert(!(await composerNote(ctx)), `a note shows after the first was taken: "${await composerNote(ctx)}"`);
+      await new Promise((r) => setTimeout(r, 2_000));
+      const runs = events(ctx.s, ctx.id).filter((e) => e.event === 'terminal-resume');
+      assert(runs.length === 1, `the terminal was started ${runs.length} times: ${JSON.stringify(runs.map((e) => e.argv))}`);
+
+      // Leave the box empty and on Chat here, as the other scenarios expect.
+      frame = await transcript(ctx);
+      await frame.fill('#composer-input', '');
+      await chatHere(frame);
     },
   },
   ...LIVE_SCENARIOS,
