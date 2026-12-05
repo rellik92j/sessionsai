@@ -38,7 +38,10 @@ A webview's tooltip can't leave its frame, unlike VS Code's, so in a narrow side
 
 ## Screen readers
 
-`title` gave an element its accessible name when nothing else named it, and a description otherwise. The module
+`title` gave a control, an image or a field its accessible name when nothing else named it, and a description
+otherwise. Generic text (a `span`, `div` or `i`) and a `time` are never named from a title: Chromium leaves their name
+empty and reads the title as their description, whether or not they have text. An icon inside a button or link is the
+exception: the control's name is built from the icon's title, so the icon is labelled. The module
 keeps that: `ariaKind` sets `aria-label` where the title was the name and `aria-description` where it was a
 description, and adds nothing where the author's own `aria-description` or `aria-describedby` already wins. It
 records what it set in `data-tip-aria`, so it never removes an `aria-label` a page set itself.

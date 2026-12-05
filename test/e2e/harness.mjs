@@ -1269,18 +1269,27 @@ export async function checkTooltipAccessibility(ctx, frame, what) {
     else extra.push(a);
   }
   // The one change allowed: an icon-only button. Chromium named it by its icon font's glyph (a private-use character,
-  // which `read` blanks) and so read its title as a description; now the title is its name, as the plan has it.
+  // which `read` blanks) and so read its title as a description; now the title is its name (the user's choice). Only
+  // the button role: any other role whose title moved from description to name is a change, and fails below.
   const named = [];
   for (let i = left.length - 1; i >= 0; i--) {
     const [role, name, description] = left[i].split('|');
-    const j = !name && description ? extra.indexOf(`${role}|${description}|`) : -1;
+    const j = role === 'button' && !name && description ? extra.indexOf(`${role}|${description}|`) : -1;
     if (j >= 0) {
       named.push(description);
       left.splice(i, 1);
       extra.splice(j, 1);
     }
   }
-  assert(!left.length && !extra.length, `${what}: the accessibility tree changed. With titles only: ${JSON.stringify(left.slice(0, 8))}; with the tooltips only: ${JSON.stringify(extra.slice(0, 8))}`);
-  if (named.length) console.log(`     note: ${what}: ${tips} tooltips; ${named.length} icon-only buttons now named by theirs, not by their icon's glyph`);
+  const byRole = (list) => {
+    const counts = {};
+    for (const n of list) counts[n.split('|')[0]] = (counts[n.split('|')[0]] || 0) + 1;
+    return JSON.stringify(counts);
+  };
+  assert(
+    !left.length && !extra.length,
+    `${what}: the accessibility tree changed (by role: ${byRole(left)} with titles only, ${byRole(extra)} with the tooltips only). With titles only: ${JSON.stringify(left.slice(0, 8))}; with the tooltips only: ${JSON.stringify(extra.slice(0, 8))}`,
+  );
+  console.log(`     note: ${what}: ${tips} tooltips; allowed differences by role: ${named.length ? `{"button":${named.length}}` : 'none'} (icon-only buttons now named by their tooltip, not by their icon's glyph)`);
   return { tips, named };
 }

@@ -38,15 +38,33 @@
   const CONTENT_TAGS = new Set(['button', 'summary', 'option', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'td', 'th', 'tr']);
   const FIELD_TAGS = new Set(['input', 'textarea', 'select']);
   const BUTTON_INPUTS = new Set(['button', 'submit', 'reset']);
+  // Roles Chromium names from `title` when nothing else names them: controls, images and fields. Every other role (a
+  // span or div's generic, `time`, a paragraph, a list item) is not named from it: Chromium reads the title as the
+  // element's description, with its name left empty, so the takeover does the same.
+  const TITLE_NAMED_ROLES = new Set([
+    ...CONTENT_ROLES, 'img', 'textbox', 'searchbox', 'combobox', 'listbox', 'slider', 'spinbutton',
+  ]);
+
+  /** Whether Chromium would name `e` from its title when nothing else names it (see TITLE_NAMED_ROLES). */
+  function namedFromTitle(e) {
+    const tag = e.tag;
+    const role = (e.role || '').trim().split(/\s+/)[0] || '';
+    if (role) return TITLE_NAMED_ROLES.has(role);
+    return CONTENT_TAGS.has(tag) || FIELD_TAGS.has(tag) || tag === 'img' || (tag === 'a' && !!e.href);
+  }
 
   /**
    * What a `title` was to assistive technology, so the takeover can say the same with ARIA: 'label' where it was the
-   * element's accessible name (nothing else names it), 'description' where something else names it and the title
-   * described it, and 'none' where the author's own description wins over a title anyway.
+   * element's accessible name (nothing else names it, and its role is one Chromium names from a title), 'description'
+   * where something else names it or its role is not named from a title (generic text, a date), and 'none' where the
+   * author's own description wins over a title anyway.
    *
-   * One deliberate difference: an icon-only button. Chromium names it by its icon font's glyph (a private-use
-   * character from CSS `content`), which is no name to a person, and so read its title as a description. Here the
-   * title is its name, which is what the title was for.
+   * An icon inside a control named from its content (an icon-only button's icon) is the one exception to the role
+   * rule: Chromium builds the control's name from the icon's title, so an `aria-label` on the icon keeps that name.
+   *
+   * One deliberate difference from Chromium: an icon-only button. Chromium names it by its icon font's glyph (a
+   * private-use character from CSS `content`), which is no name to a person, and so reads its title as a description.
+   * Here the title is its name, which is what the title was for (the user's choice).
    *
    * `e` describes the element as it stands without anything this module added: `tag` (lower case), `role` (the role
    * attribute, if any), `type` (an input's), `href` (an `a` that has one), `ariaLabel`/`labelledBy` (non-empty),
@@ -69,7 +87,8 @@
     // Text inside something named by its content (a figure in a button): that name is built from the text, not the
     // title, and an aria-label here would replace the text in it. The title can only have described it.
     if (!named && e.content && e.inNamed) named = true;
-    if (!named) return 'label';
+    // Nothing names it: the title did, where its role is one named from a title, or it is an icon in such a control.
+    if (!named && (namedFromTitle(e) || e.inNamed)) return 'label';
     return e.described ? 'none' : 'description';
   }
 
@@ -134,7 +153,7 @@
       labelled,
       value: !!(el.getAttribute('value') || '').trim(),
       content,
-      inNamed: content && insideNamedByContent(el),
+      inNamed: insideNamedByContent(el),
     };
   }
 
