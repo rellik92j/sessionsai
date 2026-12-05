@@ -76,6 +76,8 @@ The **Session details** panel (the sidebar button at the top right) lists what t
 - tool calls, with failures;
 - every prompt, so you can jump between them.
 
+In a wide editor the panel sits beside the conversation, and the conversation's scrollbar runs down the panel's left edge while the panel's own is at the right. In a narrow one the panel opens over the conversation instead.
+
 Each subagent's row shows its description with the same model and effort label beside it (see [Subagents](#subagents)), and under them its type, how many tool calls it made and the tokens it used (counted the same way as the **Tokens** tile). While a subagent is running, its row also shows what it is doing now, such as `Bash: npm test` or `Thinking…`, and keeps up as it works; the same step appears beside it in the [notice above the message box](#sessions-that-are-still-running). When it finishes, the step goes and the totals stay.
 
 Subagents are listed in the order they started. Each list in Session details shows its first eight rows, with **Show N more** for the rest. While any subagent is running, the Subagents list splits in two: **Running** at the top lists every running subagent, however many, and **Done** lists the rest below it, still in the order they started. So a running subagent is never behind **Show N more**, even in a long session. When it finishes, it moves back to its place under **Done**. While the pointer or keyboard focus is in the list, rows stay where they are, so nothing moves while you go to click one. They move once you leave the list.

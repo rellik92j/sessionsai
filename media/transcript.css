@@ -22,7 +22,15 @@
 body.line-comfortable { --measure: 80ch; }
 body.line-narrow { --measure: 64ch; }
 
+/* The conversation scrolls in <body>, not the window, so a docked Session details panel can end <body> at its left
+   edge (body.side-docked below) and the conversation's scrollbar stands between the two, not beyond the panel beside
+   its own (SA-291). <html> stays still; overflow other than visible on it keeps <body>'s overflow on <body>. <body> is
+   zoomed (transcript.js), and vh grows with the zoom, so the window's height is divided by it. */
+html { height: 100%; overflow: hidden; }
+
 body {
+  height: calc(100vh / var(--zoom, 1));
+  overflow-y: auto;
   margin: 0;
   padding: 0 24px 96px;
   color: var(--vscode-foreground);
@@ -855,7 +863,8 @@ body.hide-tools .tool-group { display: none; }
 
 .fab {
   position: fixed;
-  right: 24px;
+  /* Clear of <body>'s scrollbar; transcript.js keeps --page-bar at its width. */
+  right: calc(24px + var(--page-bar, 0px));
   bottom: 24px;
   width: 38px;
   height: 38px;
@@ -920,7 +929,7 @@ mark.hit.current {
 .findbar {
   position: fixed;
   top: 52px;
-  right: 24px;
+  right: calc(24px + var(--page-bar, 0px));
   z-index: 20;
   display: flex;
   align-items: center;
@@ -998,10 +1007,12 @@ mark.hit.current {
 }
 body.side-open .side { transform: none; visibility: visible; }
 /* Wide enough: the conversation moves over instead of being covered. transcript.js sets side-docked from 900 of the
-   page's zoomed pixels (SIDE_DOCK_WIDTH), which leaves the conversation about 550, enough for a full line of prose. */
-body.side-docked.side-open { padding-right: calc(var(--side) + 24px); }
-body.side-docked.side-open .findbar { right: calc(var(--side) + 24px); }
-body.side-docked.side-open .fab { right: calc(var(--side) + 24px); }
+   page's zoomed pixels (SIDE_DOCK_WIDTH), which leaves the conversation about 550, enough for a full line of prose.
+   <body> ends where the panel starts, so its scrollbar runs down the panel's left edge. Narrower, the panel covers
+   the conversation and <body>'s scrollbar with it, so only the panel's own shows at the right. */
+body.side-docked.side-open { margin-right: var(--side); }
+body.side-docked.side-open .findbar { right: calc(var(--side) + 24px + var(--page-bar, 0px)); }
+body.side-docked.side-open .fab { right: calc(var(--side) + 24px + var(--page-bar, 0px)); }
 body.side-open:not(.side-docked) .side { box-shadow: -8px 0 24px -12px var(--vscode-widget-shadow, rgba(0, 0, 0, 0.5)); }
 #side-toggle.active { background: var(--vscode-toolbar-activeBackground, var(--subtle-2)); }
 
