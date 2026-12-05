@@ -264,6 +264,29 @@ async function withProjectSettings(ctx, fn, settings = { permissions: { defaultM
   }
 }
 /**
+ * A scenario's `log`: the harness's default seeded session (one prompt, one reply, no mode or effort recorded), but
+ * with the reply on `model`. A scenario about the settings' defaults seeds its session on the settings' model, so the
+ * pickers do not start on a different model the session last used (SA-312) and the settings' defaults still show.
+ */
+const seededOn = (model, prompt) => ({ id, cwd }) => {
+  const common = { isSidechain: false, userType: 'external', entrypoint: 'cli', cwd, sessionId: id, version: '2.1.332', gitBranch: 'main' };
+  const at = (ms) => new Date(Date.now() - 86_400_000 + ms).toISOString();
+  const u1 = `${id.slice(0, 8)}-0000-4000-8000-000000000001`;
+  const u2 = `${id.slice(0, 8)}-0000-4000-8000-000000000002`;
+  const records = [
+    { parentUuid: null, ...common, type: 'user', message: { role: 'user', content: prompt }, uuid: u1, timestamp: at(0) },
+    {
+      parentUuid: u1,
+      ...common,
+      type: 'assistant',
+      message: { model, id: `msg_seed_${id.slice(-4)}`, type: 'message', role: 'assistant', content: [{ type: 'text', text: 'Ready when you are.' }], stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 3, output_tokens: 5 } },
+      uuid: u2,
+      timestamp: at(2000),
+    },
+  ];
+  return records.map((r) => JSON.stringify(r)).join('\n') + '\n';
+};
+/**
  * Runs `fn` with user settings, `<CLAUDE_CONFIG_DIR>/settings.json`, that set Auto and nothing else, as a user's
  * `~/.claude/settings.json` does with no project settings in the folder (SA-207); then removes them.
  */
@@ -5585,6 +5608,8 @@ const SCENARIOS = [
   {
     name: 'claude-settings-continue',
     prompt: "E2E continue a session in Claude Code's settings' mode, model and effort",
+    // Seeded on the settings' model, so the pickers show the settings' defaults, not a last-used model (SA-312).
+    log: seededOn('claude-haiku-5-5', "E2E continue a session in Claude Code's settings' mode, model and effort"),
     async run(ctx) {
       await withProjectSettings(ctx, async () => {
         const frame = await openTranscript(ctx);
@@ -5606,6 +5631,8 @@ const SCENARIOS = [
   {
     name: 'claude-settings-per-model-effort',
     prompt: "E2E the effort picker's default follows the model through modelSettings",
+    // Seeded on the settings' model, so the pickers show the settings' defaults, not a last-used model (SA-312).
+    log: seededOn('claude-opus-5-5', "E2E the effort picker's default follows the model through modelSettings"),
     async run(ctx) {
       // The case from SA-234: a top-level effort, and another for one model under modelSettings, keyed by its full name.
       const settings = { model: 'opus', effortLevel: 'low', modelSettings: { 'claude-opus-5-5': { effortLevel: 'high' } } };
@@ -5645,6 +5672,8 @@ const SCENARIOS = [
   {
     name: 'claude-user-effort-older-models-only',
     prompt: "E2E the user's top-level effort is the default for an older model, not a newer one",
+    // Seeded on the settings' model, so the pickers show the settings' defaults, not a last-used model (SA-312).
+    log: seededOn('claude-opus-4-6', "E2E the user's top-level effort is the default for an older model, not a newer one"),
     async run(ctx) {
       // SA-235: Claude Code gives the user's own top-level effortLevel only to older models; newer ones start at theirs.
       const userFile = path.join(ctx.s.claudeConfig, 'settings.json');
@@ -5718,6 +5747,8 @@ const SCENARIOS = [
   {
     name: 'claude-effort-default-unknown',
     prompt: "E2E the effort chip says whose default it is when Claude Code cannot say the level",
+    // Seeded on the settings' model, so the pickers show the settings' defaults, not a last-used model (SA-312).
+    log: seededOn('claude-nodefault-stand-in', "E2E the effort chip says whose default it is when Claude Code cannot say the level"),
     async run(ctx) {
       // SA-266: the probe fails (as a Claude Code that cannot start does), for a model no other scenario asks about, so
       // no earlier answer stands in: the chip names no level, and says whose default it is and why the user's does not count.
@@ -5785,6 +5816,8 @@ const SCENARIOS = [
   {
     name: 'claude-managed-effort-wins',
     prompt: 'E2E a managed effort for the model wins over the level picked on the effort chip',
+    // Seeded on the settings' model, so the pickers show the settings' defaults, not a last-used model (SA-312).
+    log: seededOn('claude-opus-5-5', 'E2E a managed effort for the model wins over the level picked on the effort chip'),
     async run(ctx) {
       // SA-236: managed settings apply above every other level, so the chip shows their level and offers no other.
       // Synthetic managed settings in the sandbox's stand-in folder; never the system's.
@@ -5844,6 +5877,8 @@ const SCENARIOS = [
   {
     name: 'claude-max-effort-cap',
     prompt: 'E2E a maxEffortLevel for the model caps the levels on the effort chip, a picked one included',
+    // Seeded on the settings' model, so the pickers show the settings' defaults, not a last-used model (SA-312).
+    log: seededOn('claude-opus-5-5', 'E2E a maxEffortLevel for the model caps the levels on the effort chip, a picked one included'),
     async run(ctx) {
       // SA-241: Claude Code runs any level above maxEffortLevel at it, so the chip says so and offers none above it.
       // SA-255: an organization's per-model cap, which Claude Code caches in its state file, caps a model too, on

@@ -45,8 +45,9 @@ export function lastUsedMode(session: SessionInfo, start: string): { mode?: Perm
  * is the one a chat with no --model starts on (Claude Code's settings, or what it reported), when known. Nothing when
  * the log names no model, or the same model as `fallback`.
  *
- * The log's model id never carries `[1m]`, so a session that sent a prompt above 200K tokens gets the `[1m]` form, as
- * passing the bare id would drop it to the standard window. One of a family with a 1M form that never went above 200K
+ * The log's model id never carries `[1m]`, so a session on a family with a 1M form (Opus, Sonnet, Fable) that sent a
+ * prompt above 200K tokens on that model (`usage.peakContext`) gets the `[1m]` form, as passing the bare id would drop
+ * it to the standard window. Other families (Haiku, say) have no 1M form and are passed as logged. One of a family with a 1M form that never went above 200K
  * may have run with either window, which nothing on disk says: it gets nothing, so the chat keeps the default model
  * rather than risk dropping a 1M window.
  */
@@ -61,11 +62,14 @@ export function lastUsedModel(session: SessionInfo, fallback: string | undefined
   if (/\[1m\]$/i.test(model)) {
     return model;
   }
+  if (!ONE_M_FAMILIES.test(canonicalModel(model) ?? model)) {
+    return model;
+  }
   if ((session.usage?.peakContext ?? 0) > STANDARD_CONTEXT) {
     const oneM = `${model}[1m]`;
     return isChatModel(oneM) ? oneM : undefined;
   }
-  return ONE_M_FAMILIES.test(canonicalModel(model) ?? model) ? undefined : model;
+  return undefined;
 }
 
 /**

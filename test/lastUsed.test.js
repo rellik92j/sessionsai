@@ -87,7 +87,8 @@ test('lastUsedModel: the session model when it differs from the default, and nev
   assert.equal(lastUsedModel(s('-bad model'), 'opus'), undefined);
   // Above 200K tokens, the session ran with the 1M window: its [1m] form.
   assert.equal(lastUsedModel(s('claude-sonnet-5-5', STANDARD_CONTEXT + 1), 'opus'), 'claude-sonnet-5-5[1m]');
-  assert.equal(lastUsedModel(s('claude-haiku-4-5', 350_000), 'opus'), 'claude-haiku-4-5[1m]');
+  // Haiku has no 1M form: passed as logged, whatever the peak.
+  assert.equal(lastUsedModel(s('claude-haiku-4-5', 350_000), 'opus'), 'claude-haiku-4-5');
   // A family with a 1M form that stayed under 200K may have had either window: not started on.
   assert.equal(lastUsedModel(s('claude-sonnet-5-5', 150_000), 'opus'), undefined);
   assert.equal(lastUsedModel(s('claude-fable-5-1'), 'opus'), undefined);
@@ -96,6 +97,23 @@ test('lastUsedModel: the session model when it differs from the default, and nev
   assert.equal(lastUsedModel(s('claude-opus-5-5', 500_000), 'opus[1m]'), undefined);
   // Already in its [1m] form.
   assert.equal(lastUsedModel(s('claude-sonnet-5-5[1m]'), 'opus'), 'claude-sonnet-5-5[1m]');
+});
+
+test('the scan: the peak context counts only requests on the last model, so Opus past 200K then Haiku starts on plain Haiku', () => {
+  const big = { input_tokens: 10, cache_read_input_tokens: 300_000, output_tokens: 5 };
+  const opus = (id, usage) => {
+    const r = reply(id, {}, usage);
+    r.message.model = 'claude-opus-5-5';
+    return r;
+  };
+  const switched = parse(jsonl(prompt('hi'), opus('m1', big), prompt('now on haiku'), reply('m2')));
+  assert.equal(switched.model, 'claude-haiku-5-5');
+  assert.equal(switched.usage.peakContext, 10);
+  assert.equal(lastUsedModel(switched, 'opus'), 'claude-haiku-5-5');
+  // Still on Opus at the end: its own peak counts, and it gets the [1m] form.
+  const stayed = parse(jsonl(prompt('hi'), opus('m1', big), prompt('more'), opus('m2', { input_tokens: 10, output_tokens: 5 })));
+  assert.equal(stayed.usage.peakContext, 300_010);
+  assert.equal(lastUsedModel(stayed, 'haiku'), 'claude-opus-5-5[1m]');
 });
 
 test('lastUsedEffort: the last level when the picker offers it and it is not the default or managed', () => {
