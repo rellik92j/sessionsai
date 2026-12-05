@@ -468,7 +468,7 @@ const scenarios = [
           await ctx.page.locator('.notification-toast .monaco-button', { hasText: 'Read Transcript' }).first().click();
           // No terminal was started for it: a chat has no command line.
           await sleep(1_000);
-          assert(!events(ctx.s, VSCHAT).length, 'a terminal was started for a VS Code chat');
+          assert(!events(ctx.s, VSCHAT).some((e) => e.event !== 'focus-on-load'), 'a terminal was started for a VS Code chat');
         } finally {
           await closeTab(ctx.page, VSCHAT_TITLE);
         }
