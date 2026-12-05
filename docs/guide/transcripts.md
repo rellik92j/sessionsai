@@ -113,6 +113,8 @@ Besides **Resume**, **Continue in new session** and its ⌄ menu (see [Continuin
 - the pin, to [keep the header in view](usage-and-cost.md#keep-the-header-in-view);
 - the **Session details** button.
 
+Once you scroll into the conversation, the bar also shows a [one-line version of the stats](usage-and-cost.md#the-compact-bar). For a Claude Code session it starts with the model and effort, then the permission mode the session last ran in, named as the [Chat here](chat-here.md) mode picker names it (for example **Auto** or **Accept edits**). A mode the picker doesn't offer, such as `bypassPermissions`, shows under Claude Code's own name for it. While a chat runs in the tab, it shows that chat's mode instead; hover it to see which of the two it is. Nothing shows when the log records no mode, as in older sessions.
+
 ## An open transcript keeps up with its session
 
 When the session's log grows (you're talking to Claude in a terminal, say, or in another chat), new messages and results appear in the tab as they arrive, without moving your scroll position, losing a half-typed message or collapsing what you expanded. If you're at the bottom, the tab follows along. If you've scrolled up, the jump-to-latest button gets a dot and reads "New messages below" until you reach the bottom.

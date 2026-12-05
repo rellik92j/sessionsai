@@ -4346,6 +4346,15 @@ const SCENARIOS = [
     },
     async run(ctx) {
       const frame = await openTranscript(ctx);
+      // SA-313: the top bar names the mode the session last ran in, beside the model, as the picker names it.
+      const stripMode = async () =>
+        (await transcript(ctx)).$eval('.strip-stats', (strip) => {
+          const el = strip.querySelector(':scope > .mode');
+          return el && { text: el.textContent.trim(), tip: el.getAttribute('data-tip') || el.title, afterModel: !!el.previousElementSibling?.classList.contains('model') };
+        });
+      const logged = await stripMode();
+      assert(logged && logged.text === 'Auto' && logged.afterModel, `the top bar's mode is ${JSON.stringify(logged)}, not Auto after the model`);
+      assert(logged.tip === 'Permission mode this session last ran in: Auto', `the top bar's mode tooltip says "${logged.tip}"`);
       await chatHere(frame);
       // Auto, Haiku and High, each marked as last used. The model and level show once Claude Code has said what a chat
       // with no flag would run on, which they differ from.
@@ -4366,6 +4375,12 @@ const SCENARIOS = [
       assert(argAfter(start.args, '--model') === 'claude-haiku-5-5', `started on ${argAfter(start.args, '--model')}, not claude-haiku-5-5`);
       assert(argAfter(start.args, '--effort') === 'low', `started at ${argAfter(start.args, '--effort')}, not the picked low`);
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
+      // While the chat runs, the top bar shows the chat's own mode.
+      await waitFor(
+        "the top bar to show the running chat's mode",
+        async () => (await stripMode())?.tip === 'Permission mode of the chat running here: Auto',
+        10_000,
+      );
     },
   },
   {

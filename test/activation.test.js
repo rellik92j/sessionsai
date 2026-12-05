@@ -461,7 +461,7 @@ test('bundled extension activates, fills the sidebar, and renders a transcript',
     // The same stats, compact, in the sticky top bar, with a second tool-call switch.
     assert.match(html, /<div class="topbar-stats"><button class="strip-stats" id="to-top"[^>]*>.*claude-opus-5-5 · high.*20k \/ 1M · 2%.*\$0\.17/);
     // Each figure's text in a span of its own, which a narrow bar cuts short, and its whole value in the title.
-    assert.match(html, /<span title="Model: claude-opus-5-5 · high"><i class="codicon codicon-sparkle"><\/i><span>claude-opus-5-5 · high<\/span><\/span>/);
+    assert.match(html, /<span class="model" title="Model: claude-opus-5-5 · high"><i class="codicon codicon-sparkle"><\/i><span>claude-opus-5-5 · high<\/span><\/span>/);
     assert.match(html, /<span title="Context window at the last request: 20k \/ 1M · 2%"><i class="codicon codicon-pie-chart"><\/i><span>20k \/ 1M · 2%<\/span><\/span>/);
     assert.match(html, /<span title="Cost at Claude API prices: \$0\.17"><i class="codicon codicon-credit-card"><\/i><span>\$0\.17<\/span><\/span>/);
     assert.match(html, /<span title="Tokens in and out: (\S+ in · \S+ out)"><i class="codicon codicon-symbol-numeric"><\/i><span>\1<\/span><\/span>/);
@@ -6332,7 +6332,7 @@ test('Chat here starts in the mode claudeSessions.chatPermissionMode names, read
   }
 });
 
-test('Chat here pickers start on the mode, model and effort the session last ran with; a pick wins, and none recorded keeps the defaults (SA-312)', async () => {
+test('Chat here pickers start on the mode, model and effort the session last ran with; a pick wins, and none recorded keeps the defaults (SA-312); the top bar names the last mode (SA-313)', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-last-used-'));
   const projectsDir = path.join(root, 'claude');
   const repo = path.join(root, 'repo');
@@ -6447,10 +6447,26 @@ test('Chat here pickers start on the mode, model and effort the session last ran
     assert.equal(n.modelLastUsed, false);
     assert.equal(n.effort, '');
     assert.equal(n.effortLastUsed, false);
+    // SA-313: the top bar names the last mode beside the model, as the picker names it; with none recorded, nothing.
+    const stripOf = (panel) => /<button class="strip-stats"[^>]*>(.*?)<\/button>/s.exec(panel.webview.html)[1];
+    assert.match(stripOf(a), /class="model"[^>]*>.*?<span>claude-haiku-5-5 · high<\/span><\/span><span class="mode" data-mode-log="Auto" title="Permission mode this session last ran in: Auto"><i class="codicon codicon-shield"><\/i><span>Auto<\/span><\/span>/s);
+    assert.doesNotMatch(stripOf(c), /class="mode"/);
     const third = await send(c, 'ask');
     assert.equal(flag(third, '--permission-mode'), undefined);
     assert.equal(flag(third, '--model'), undefined);
     assert.equal(flag(third, '--effort'), undefined);
+    // The log records a mode, then another, while the tab is open: the top bar's update follows each, and one the
+    // picker has no entry for keeps its CLI name.
+    const cLog = path.join(projectsDir, 'C--repo', `${ids[2]}.jsonl`);
+    const sessionWatcher = state.watchers.find((w) => w.pattern.pattern === '*/*.jsonl');
+    const modeAfter = async (cli, shown) => {
+      fs.appendFileSync(cLog, JSON.stringify({ type: 'permission-mode', permissionMode: cli }) + '\n');
+      sessionWatcher.change.forEach((f) => f());
+      const want = `<span class="mode" data-mode-log="${shown}" title="Permission mode this session last ran in: ${shown}"><i class="codicon codicon-shield"></i><span>${shown}</span></span>`;
+      await waitFor(() => state.panelPosts.some((m) => m.type === 'update' && (m.strip || '').includes(want)), `the top bar to show ${shown}`, 5000);
+    };
+    await modeAfter('plan', 'Plan');
+    await modeAfter('bypassPermissions', 'bypassPermissions');
     await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
     assert.deepEqual(state.errors, []);
   } finally {

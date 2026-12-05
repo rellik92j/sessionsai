@@ -13,6 +13,7 @@ import {
   ChatMessage,
   CHAT_MODELS,
   ClaudeChat,
+  cliModeName,
   DEFAULT_PERMISSION_MODE,
   EFFORTS,
   FOLLOW_CLAUDE_CODE,
@@ -5614,8 +5615,11 @@ function renderStatsStrip(items: string, toolCount: number, limits: boolean): st
   return `<div class="topbar-stats"><button class="strip-stats" id="to-top" title="Back to the top">${items}</button>${limitsItem}${toggle}</div>`;
 }
 
+/** The top bar's permission mode tooltip, before the mode, for the mode the log last records (SA-313). */
+const STRIP_MODE_LOGGED = 'Permission mode this session last ran in';
+
 /**
- * The compact stats themselves: model, context, cache, cost, tokens. `keepWarm`: the timer opens the keep-warm menu.
+ * The compact stats themselves: model, permission mode, context, cache, cost, tokens. `keepWarm`: the timer opens the keep-warm menu.
  * Each is an icon and its text in a span of its own, which the page shortens to an ellipsis when the bar is too narrow
  * (fitStrip in transcript.js), so each title holds the whole value. The cache's text and title are the page's.
  */
@@ -5625,7 +5629,16 @@ function stripItems(session: SessionInfo, keepWarm = false): string[] {
   const figure = (icon: string, label: string, value: string, cls = '') =>
     `<span${cls ? ` class="${cls}"` : ''} title="${label}: ${value}"><i class="codicon codicon-${icon}"></i><span>${value}</span></span>`;
   if (session.model) {
-    items.push(figure('sparkle', 'Model', `${escapeHtml(session.model)}${u?.effort ? ` · ${escapeHtml(u.effort)}` : ''}`));
+    items.push(figure('sparkle', 'Model', `${escapeHtml(session.model)}${u?.effort ? ` · ${escapeHtml(u.effort)}` : ''}`, 'model'));
+  }
+  // The permission mode the session last ran in, from its log (SA-313), named as the Chat here picker names it. While a
+  // chat runs, the page shows the chat's mode here instead (renderStripMode in transcript.js), and data-mode-log keeps
+  // this one for when it stops.
+  if (session.permissionMode) {
+    const name = escapeHtml(cliModeName(session.permissionMode));
+    items.push(
+      `<span class="mode" data-mode-log="${name}" title="${STRIP_MODE_LOGGED}: ${name}"><i class="codicon codicon-shield"></i><span>${name}</span></span>`,
+    );
   }
   if (u?.context) {
     const fill = u.context.tokens / u.context.limit;
@@ -6049,7 +6062,7 @@ export function pageParts(session: SessionInfo, entries: TranscriptEntry[], o: H
   // The parent's usage covers the whole session; a run shows only its per-prompt cost, beside each prompt.
   const usage = sub ? undefined : session.usage;
   const keepWarm = !sub && !!o.keepWarm;
-  const strip = stripItems(sub ? { ...session, usage: undefined, model: undefined } : session, keepWarm).join('');
+  const strip = stripItems(sub ? { ...session, usage: undefined, model: undefined, permissionMode: undefined } : session, keepWarm).join('');
   const composer = sub ? undefined : composerData(session, o);
   return {
     title: sub ? `${sub.name}: ${sub.description ?? 'subagent run'}` : session.title,

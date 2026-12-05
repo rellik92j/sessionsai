@@ -249,6 +249,9 @@
    */
   const cacheExpiresWith = (logExpires) => Math.max(Number(logExpires) || 0, (keepWarm && keepWarm.expiresAt) || 0);
 
+  /** Puts the running chat's permission mode on the top bar (SA-313); set by the message box, which knows the chat. */
+  let renderStripMode = () => {};
+
   // ---------- message box ----------
 
   // Type the next message at the bottom of the transcript; it goes to this session or, when that isn't wise or
@@ -363,6 +366,7 @@
       renderMode(s);
       renderModel(s);
       renderEffort(s);
+      renderStripMode();
       const yours = s.waiting > 1 ? `Your ${s.waiting} messages start` : 'Your message starts';
       const who = chat.assistant || 'Claude';
       chatState.textContent = s.finishing
@@ -471,6 +475,40 @@
       ].filter(Boolean);
       renderChip(modePick);
     }
+
+    /**
+     * The top bar's permission mode (SA-313). The page is drawn with the mode the session's log last records; while a
+     * chat runs here it shows the chat's own mode instead, named as the picker names it, and goes back to the log's
+     * when the chat stops (a mode only the chat had is taken off again).
+     */
+    renderStripMode = () => {
+      const strip = document.querySelector('.strip-stats');
+      // Claude Code only (the effort picker is), as only its log records a mode for the bar to start from.
+      if (!strip || !modePick || !chat.efforts) return;
+      const s = chatStatus || {};
+      let el = strip.querySelector(':scope > .mode');
+      const set = (name, title) => {
+        const text = el.lastElementChild;
+        if (text.textContent !== name) text.textContent = name;
+        // tooltip.js moves a title to data-tip, so either may hold the one shown now.
+        if (el.title !== title && el.getAttribute('data-tip') !== title) el.title = title;
+      };
+      if (!(s.running || s.busy) || !s.mode) {
+        if (el && el.dataset.modeLog === undefined) el.remove();
+        else if (el) set(el.dataset.modeLog, `Permission mode this session last ran in: ${el.dataset.modeLog}`);
+        return;
+      }
+      const name = (modePick.entries.find((e) => e.value === s.mode) || {}).label || s.mode;
+      if (!el) {
+        el = document.createElement('span');
+        el.className = 'mode';
+        el.innerHTML = '<i class="codicon codicon-shield"></i><span></span>';
+        const model = strip.querySelector(':scope > .model');
+        if (model) model.after(el);
+        else strip.prepend(el);
+      }
+      set(name, `Permission mode of the chat running here: ${name}`);
+    };
 
     /** A model's full name, for the list and the tooltip, when its short name is not simply an alias's. */
     const modelDetail = (v, label) => (v && label !== v && !chat.models.some((m) => m.id === v) ? v : '');
@@ -3231,6 +3269,7 @@
     setHtml('.hero .chips', u.chips);
     setText('[data-tool-label]', u.toolLabel);
     setHtml('.strip-stats', u.strip);
+    renderStripMode();
 
     const heroStats = document.getElementById('hero-stats');
     if (heroStats && changed('heroStats', u.heroStats)) {
