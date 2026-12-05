@@ -264,6 +264,29 @@ async function withProjectSettings(ctx, fn, settings = { permissions: { defaultM
   }
 }
 /**
+ * A scenario's `log`: the harness's default seeded session (one prompt, one reply, no mode or effort recorded), but
+ * with the reply on `model`. A scenario about the settings' defaults seeds its session on the settings' model, so the
+ * pickers do not start on a different model the session last used (SA-312) and the settings' defaults still show.
+ */
+const seededOn = (model, prompt) => ({ id, cwd }) => {
+  const common = { isSidechain: false, userType: 'external', entrypoint: 'cli', cwd, sessionId: id, version: '2.1.332', gitBranch: 'main' };
+  const at = (ms) => new Date(Date.now() - 86_400_000 + ms).toISOString();
+  const u1 = `${id.slice(0, 8)}-0000-4000-8000-000000000001`;
+  const u2 = `${id.slice(0, 8)}-0000-4000-8000-000000000002`;
+  const records = [
+    { parentUuid: null, ...common, type: 'user', message: { role: 'user', content: prompt }, uuid: u1, timestamp: at(0) },
+    {
+      parentUuid: u1,
+      ...common,
+      type: 'assistant',
+      message: { model, id: `msg_seed_${id.slice(-4)}`, type: 'message', role: 'assistant', content: [{ type: 'text', text: 'Ready when you are.' }], stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 3, output_tokens: 5 } },
+      uuid: u2,
+      timestamp: at(2000),
+    },
+  ];
+  return records.map((r) => JSON.stringify(r)).join('\n') + '\n';
+};
+/**
  * Runs `fn` with user settings, `<CLAUDE_CONFIG_DIR>/settings.json`, that set Auto and nothing else, as a user's
  * `~/.claude/settings.json` does with no project settings in the folder (SA-207); then removes them.
  */
@@ -4218,18 +4241,17 @@ const SCENARIOS = [
       const all = events(ctx.s, ctx.id);
       assert(all.filter((e) => e.event === 'permission-asked').length === 1, 'asked again after Allow for this session');
       assert(all.filter((e) => e.event === 'start').length === 1, 'the process was restarted, which drops the session grants');
-      // The grant's mode ends with the process: after End chat the picker is back on the mode Claude Code's settings give
-      // (none in the sandbox, so Ask me), and the next chat in this tab starts with no --permission-mode, not in Accept
-      // edits (SA-86).
+      // The grant ends with the process, but the session last ran in Accept edits (its log says so), so after End chat
+      // the picker stays on Accept edits, marked as last used, and the next chat in this tab starts in it (SA-312).
       await click(ctx, '#chat-end');
       await waitEvent(ctx.s, ctx.id, 'exit', undefined, 10_000);
-      await waitFor('the picker to go back to Ask me', async () => (await pickerMode(ctx)) === 'ask', 5_000);
+      await waitFor('the picker to show Accept edits as last used', async () => (await pickerMode(ctx)) === 'acceptEdits' && /\(last used\)/.test(await chatPickerText(await transcript(ctx), 'mode')), 10_000);
       await send(await transcript(ctx), 'Say hello in the next chat.');
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed' && events(ctx.s, ctx.id).filter((x) => x.event === 'turn-end').length >= 3, 15_000);
       const starts = events(ctx.s, ctx.id).filter((e) => e.event === 'start');
       assert(starts.length === 2, `expected a second process, got ${starts.length} starts`);
       const args = starts[1].args;
-      assert(!args.includes('--permission-mode'), `the next chat started in "${argAfter(args, '--permission-mode')}", not in the settings' mode (no flag)`);
+      assert(argAfter(args, '--permission-mode') === 'acceptEdits', `the next chat started in "${argAfter(args, '--permission-mode')}", not in the session's last mode, acceptEdits`);
     },
   },
   {
@@ -4290,6 +4312,55 @@ const SCENARIOS = [
       } finally {
         await setSetting(ctx, 'claudeSessions.chatPermissionMode', undefined);
       }
+    },
+  },
+  {
+    // SA-312: the pickers start on the mode, model and effort the session last ran with, from its log, and a chat
+    // resumes with them; a pick before sending wins.
+    name: 'chat-starts-on-last-used',
+    prompt: 'E2E start the pickers on what the session last used',
+    log: ({ id, cwd }) => {
+      const common = { isSidechain: false, userType: 'external', entrypoint: 'cli', cwd, sessionId: id, version: '2.1.337', gitBranch: 'main' };
+      const at = (ms) => new Date(Date.now() - 86_400_000 + ms).toISOString();
+      const u1 = `${id.slice(0, 8)}-0000-4000-8000-000000003121`;
+      const a1 = `${id.slice(0, 8)}-0000-4000-8000-000000003122`;
+      const records = [
+        { parentUuid: null, ...common, type: 'user', message: { role: 'user', content: 'E2E start the pickers on what the session last used' }, uuid: u1, timestamp: at(0), permissionMode: 'default' },
+        { type: 'permission-mode', permissionMode: 'auto', sessionId: id },
+        {
+          parentUuid: u1,
+          ...common,
+          type: 'assistant',
+          message: { model: 'claude-haiku-5-5', id: `msg_seed_${id.slice(-4)}`, type: 'message', role: 'assistant', content: [{ type: 'text', text: 'Ready when you are.' }], stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 3, output_tokens: 5 } },
+          effort: 'high',
+          uuid: a1,
+          timestamp: at(2000),
+        },
+      ];
+      return records.map((r) => JSON.stringify(r)).join('\n') + '\n';
+    },
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      // Auto, Haiku and High, each marked as last used. The model and level show once Claude Code has said what a chat
+      // with no flag would run on, which they differ from.
+      await waitFor('the mode picker to start on Auto', async () => (await pickerMode(ctx)) === 'auto', 10_000);
+      assert(/\(last used\)/.test(await chatPickerText(await transcript(ctx), 'mode')), `the mode picker reads ${await chatPickerText(await transcript(ctx), 'mode')}`);
+      await waitFor('the model picker to start on Haiku', async () => (await pickerModel(ctx)) === 'claude-haiku-5-5', 15_000);
+      assert(/\(last used\)/.test(await chatPickerText(await transcript(ctx), 'model')), `the model picker reads ${await chatPickerText(await transcript(ctx), 'model')}`);
+      await waitFor('the effort picker to start on High', async () => (await pickerEffort(ctx)) === 'high', 15_000);
+      // Default can be picked over the session's model until a chat starts.
+      const models = await chatPickerEntries(await transcript(ctx), 'model');
+      assert(models.some((m) => m.value === '' && !m.disabled), `the model list has no pickable Default: ${JSON.stringify(models)}`);
+      // A pick before sending wins over the session's level; the rest resume as shown.
+      await pickChatOption(await transcript(ctx), 'effort', 'low');
+      await waitFor('the effort picker to say Low', async () => (await pickerEffort(ctx)) === 'low', 5_000);
+      await send(await transcript(ctx), 'Say hello as before.');
+      const start = await waitEvent(ctx.s, ctx.id, 'start', undefined, 10_000);
+      assert(argAfter(start.args, '--permission-mode') === 'auto', `started in ${argAfter(start.args, '--permission-mode')}, not auto`);
+      assert(argAfter(start.args, '--model') === 'claude-haiku-5-5', `started on ${argAfter(start.args, '--model')}, not claude-haiku-5-5`);
+      assert(argAfter(start.args, '--effort') === 'low', `started at ${argAfter(start.args, '--effort')}, not the picked low`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
     },
   },
   {
@@ -5537,6 +5608,8 @@ const SCENARIOS = [
   {
     name: 'claude-settings-continue',
     prompt: "E2E continue a session in Claude Code's settings' mode, model and effort",
+    // Seeded on the settings' model, so the pickers show the settings' defaults, not a last-used model (SA-312).
+    log: seededOn('claude-haiku-5-5', "E2E continue a session in Claude Code's settings' mode, model and effort"),
     async run(ctx) {
       await withProjectSettings(ctx, async () => {
         const frame = await openTranscript(ctx);
@@ -5558,6 +5631,8 @@ const SCENARIOS = [
   {
     name: 'claude-settings-per-model-effort',
     prompt: "E2E the effort picker's default follows the model through modelSettings",
+    // Seeded on the settings' model, so the pickers show the settings' defaults, not a last-used model (SA-312).
+    log: seededOn('claude-opus-5-5', "E2E the effort picker's default follows the model through modelSettings"),
     async run(ctx) {
       // The case from SA-234: a top-level effort, and another for one model under modelSettings, keyed by its full name.
       const settings = { model: 'opus', effortLevel: 'low', modelSettings: { 'claude-opus-5-5': { effortLevel: 'high' } } };
@@ -5597,6 +5672,8 @@ const SCENARIOS = [
   {
     name: 'claude-user-effort-older-models-only',
     prompt: "E2E the user's top-level effort is the default for an older model, not a newer one",
+    // Seeded on the settings' model, so the pickers show the settings' defaults, not a last-used model (SA-312).
+    log: seededOn('claude-opus-4-6', "E2E the user's top-level effort is the default for an older model, not a newer one"),
     async run(ctx) {
       // SA-235: Claude Code gives the user's own top-level effortLevel only to older models; newer ones start at theirs.
       const userFile = path.join(ctx.s.claudeConfig, 'settings.json');
@@ -5670,6 +5747,8 @@ const SCENARIOS = [
   {
     name: 'claude-effort-default-unknown',
     prompt: "E2E the effort chip says whose default it is when Claude Code cannot say the level",
+    // Seeded on the settings' model, so the pickers show the settings' defaults, not a last-used model (SA-312).
+    log: seededOn('claude-nodefault-stand-in', "E2E the effort chip says whose default it is when Claude Code cannot say the level"),
     async run(ctx) {
       // SA-266: the probe fails (as a Claude Code that cannot start does), for a model no other scenario asks about, so
       // no earlier answer stands in: the chip names no level, and says whose default it is and why the user's does not count.
@@ -5737,6 +5816,8 @@ const SCENARIOS = [
   {
     name: 'claude-managed-effort-wins',
     prompt: 'E2E a managed effort for the model wins over the level picked on the effort chip',
+    // Seeded on the settings' model, so the pickers show the settings' defaults, not a last-used model (SA-312).
+    log: seededOn('claude-opus-5-5', 'E2E a managed effort for the model wins over the level picked on the effort chip'),
     async run(ctx) {
       // SA-236: managed settings apply above every other level, so the chip shows their level and offers no other.
       // Synthetic managed settings in the sandbox's stand-in folder; never the system's.
@@ -5796,6 +5877,8 @@ const SCENARIOS = [
   {
     name: 'claude-max-effort-cap',
     prompt: 'E2E a maxEffortLevel for the model caps the levels on the effort chip, a picked one included',
+    // Seeded on the settings' model, so the pickers show the settings' defaults, not a last-used model (SA-312).
+    log: seededOn('claude-opus-5-5', 'E2E a maxEffortLevel for the model caps the levels on the effort chip, a picked one included'),
     async run(ctx) {
       // SA-241: Claude Code runs any level above maxEffortLevel at it, so the chip says so and offers none above it.
       // SA-255: an organization's per-model cap, which Claude Code caches in its state file, caps a model too, on
