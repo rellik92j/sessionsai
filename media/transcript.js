@@ -3000,7 +3000,7 @@
       .map((d) => d.dataset.section);
     // A running subagent redraws the panel every second or so; whatever had the keyboard keeps it.
     const focus = sideFocus(sideBody);
-    const held = Object.keys(HELD_SECTIONS)
+    const held = HELD_SECTIONS
       .map((id) => sideBody.querySelector(`details[data-section="${id}"]`))
       .filter((d) => d && (d.matches(':hover') || d.matches(':focus-within')));
     sideBody.innerHTML = html;
@@ -3016,26 +3016,12 @@
   }
 
   /**
-   * The Session details sections that group their rows while some are live, and so hold still under the pointer
-   * (holdSection), by section id: each with the selector for a row's element and the key that finds the same row in a
-   * redraw. A subagent is keyed by its run id (SA-286); a to-do has no id, so by its text and, for a text written
-   * twice, which one it is (SA-290).
+   * The ids of the Session details sections that group their rows while some are live (SA-286, SA-290), and so hold
+   * still under the pointer (holdSection). Each row there carries a `data-hold` key, from the extension, that finds
+   * the same row in a redraw: it does not depend on the group a row is drawn in or on the run id a subagent gets
+   * once its log has been read (SA-299).
    */
-  const HELD_SECTIONS = {
-    agents: { row: '.subagent-row[data-agent]', keys: (els) => els.map((b) => b.dataset.agent) },
-    todos: {
-      row: '.side-row.todo',
-      keys: (els) => {
-        const seen = new Map();
-        return els.map((el) => {
-          const text = el.querySelector('.side-main')?.textContent ?? '';
-          const n = (seen.get(text) ?? 0) + 1;
-          seen.set(text, n);
-          return `${n}\u0000${text}`;
-        });
-      },
-    },
-  };
+  const HELD_SECTIONS = ['agents', 'todos'];
 
   /**
    * While the pointer or the keyboard is in a section of HELD_SECTIONS, a redraw keeps its rows where they are
@@ -3045,15 +3031,9 @@
    * drawn afresh and the rows take their groups.
    */
   function holdSection(held, root) {
-    const spec = HELD_SECTIONS[held.dataset.section];
     const fresh = root.querySelector(`details[data-section="${held.dataset.section}"]`);
-    if (!spec || !fresh) return;
-    const rowOf = (el) => el.closest('li');
-    const keyed = (section) => {
-      const els = [...section.querySelectorAll(spec.row)];
-      const keys = spec.keys(els);
-      return els.map((el, i) => [keys[i], rowOf(el)]);
-    };
+    if (!fresh) return;
+    const keyed = (section) => [...section.querySelectorAll('.side-list > li[data-hold]')].map((li) => [li.dataset.hold, li]);
     const freshRows = new Map(keyed(fresh));
     for (const [key, li] of keyed(held)) {
       const next = freshRows.get(key);

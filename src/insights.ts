@@ -38,6 +38,11 @@ export type TodoStatus = 'pending' | 'active' | 'done';
 export interface Todo {
   text: string;
   status: TodoStatus;
+  /**
+   * The tool_use id of the TaskCreate call that made it (TodoWrite and the other lists have none). It is there before
+   * the call's result gives the task its number, is never guessed, and outlives a rename.
+   */
+  createId?: string;
 }
 
 export interface SessionInsights {
@@ -55,10 +60,11 @@ export interface SessionInsights {
   /** Slash commands typed as prompts ("/model", "/start-change …"), by name. */
   commands: { name: string; count: number }[];
   /**
-   * Agent calls; `agentId` when the run's log was read, so its full run can be opened. `background` when it was
+   * Agent calls; `callId` is the call's tool_use id, which it has from the start and keeps wherever a forked log
+   * places the call; `agentId` when the run's log was read, so its full run can be opened. `background` when it was
    * launched in the background, `pending` when it ran in the foreground and its call has no result yet.
    */
-  subagents: { type: string; description: string; agentId?: string; background?: true; pending?: true }[];
+  subagents: { type: string; description: string; callId?: string; agentId?: string; background?: true; pending?: true }[];
   web: { kind: 'fetch' | 'search'; text: string }[];
   /** MCP servers whose tools were called, with call counts. */
   mcpServers: { name: string; count: number }[];
@@ -149,7 +155,7 @@ export class TodoTracker {
     } else if (name === 'taskcreate' && args.subject) {
       const id = /#(\d+)/.exec(t.result?.text ?? '')?.[1] ?? String(this.nextTask);
       this.nextTask = Math.max(this.nextTask, Number(id) + 1);
-      const todo: Todo = { text: args.subject, status: 'pending' };
+      const todo: Todo = { text: args.subject, status: 'pending', ...(t.id ? { createId: t.id } : {}) };
       this.tasks.set(id, todo);
       this.list.push(todo);
     } else if (name === 'taskupdate' && args.taskId) {
@@ -283,6 +289,7 @@ export function collectInsights(entries: TranscriptEntry[]): SessionInsights {
         subagents.push({
           type: p.args?.subagent_type || 'general-purpose',
           description: p.args?.description ?? '',
+          ...(p.id ? { callId: p.id } : {}),
           ...(agentId ? { agentId } : {}),
           ...(bg ? { background: true as const } : !p.result ? { pending: true as const } : {}),
         });

@@ -281,7 +281,8 @@ test('the to-do list follows each TodoWrite and TaskCreate/TaskUpdate as they st
   const seen = [];
   for (const ev of stream('todos.jsonl')) {
     live.apply(ev);
-    seen.push(JSON.stringify(liveTodos(undefined, live.pieces)));
+    // What the panel shows: the text and state (the call a task is held by is checked below).
+    seen.push(JSON.stringify(liveTodos(undefined, live.pieces).map(({ text, status }) => ({ text, status }))));
   }
   const lists = [...new Set(seen)].map((s) => JSON.parse(s));
   assert.deepEqual(lists, [
@@ -312,6 +313,7 @@ test('the to-do list follows each TodoWrite and TaskCreate/TaskUpdate as they st
   ]);
   // A live TaskCreate takes its id from its result, so the TaskUpdate that names #4 finds it.
   assert.equal(live.pieces.find((p) => p.kind === 'tool' && p.name === 'TaskCreate').result, 'Task #4 created successfully: Send the summary');
+  assert.equal(liveTodos(undefined, live.pieces).at(-1).createId, 'toolu_C1', 'held by the call that made it');
 });
 
 test('the list carries on from the log: a live call changes what the log left, and the log copy stays as it was', () => {
@@ -332,10 +334,10 @@ test('the list carries on from the log: a live call changes what the log left, a
   // A failed call changes nothing.
   live.apply({ type: 'assistant', uuid: 'a5', message: { id: 'm5', content: [{ type: 'tool_use', id: 't5', name: 'TodoWrite', input: { todos: [] } }] } });
   live.apply({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't5', is_error: true, content: 'boom' }] } });
-  assert.deepEqual(liveTodos(base, live.pieces), [{ text: 'Build', status: 'active' }]);
+  assert.deepEqual(liveTodos(base, live.pieces), [{ text: 'Build', status: 'active', createId: 't2' }]);
   assert.deepEqual(base.todos, [
-    { text: 'Plan', status: 'pending' },
-    { text: 'Build', status: 'pending' },
+    { text: 'Plan', status: 'pending', createId: 't1' },
+    { text: 'Build', status: 'pending', createId: 't2' },
   ]);
   // A TaskCreate still without a result takes the next id after the log's.
   const copy = base.clone();
@@ -360,13 +362,13 @@ test('a TaskCreate the log has already is not counted again from the live stream
   live.apply({ type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 't1', name: 'TaskCreate', input: {} } } });
   assert.equal(live.forget(log), false, 'still streaming, no uuid: the piece stays');
   live.apply({ type: 'assistant', uuid: 'a1', message: { id: 'm1', content: [{ type: 'tool_use', id: 't1', name: 'TaskCreate', input: { subject: 'Plan' } }] } });
-  assert.deepEqual(liveTodos(base, live.pieces), [{ text: 'Plan', status: 'pending' }]);
+  assert.deepEqual(liveTodos(base, live.pieces), [{ text: 'Plan', status: 'pending', createId: 't1' }]);
   // Its result, and a TaskUpdate the log does not have yet, still carry on from it.
   live.apply({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'Task #1 created successfully: Plan' }] } });
   live.apply({ type: 'assistant', uuid: 'a2', message: { id: 'm2', content: [{ type: 'tool_use', id: 't2', name: 'TaskUpdate', input: { taskId: '1', status: 'in_progress' } }] } });
-  assert.deepEqual(liveTodos(base, live.pieces), [{ text: 'Plan', status: 'active' }]);
+  assert.deepEqual(liveTodos(base, live.pieces), [{ text: 'Plan', status: 'active', createId: 't1' }]);
   // Without the log's copy, the live call alone makes the task.
-  assert.deepEqual(liveTodos(undefined, live.pieces), [{ text: 'Plan', status: 'active' }]);
+  assert.deepEqual(liveTodos(undefined, live.pieces), [{ text: 'Plan', status: 'active', createId: 't1' }]);
 });
 
 test('the to-do panel: hidden with no list, and once every item is done and the turn is over', () => {

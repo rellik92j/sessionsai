@@ -1369,6 +1369,99 @@ const LIVE_SCENARIOS = [
     },
   },
   {
+    // SA-299: the subagent's run log is written while the pointer holds the Subagents section still. Its row had no
+    // run id before, and gets one in the redraw: the held section shows it once, in its place, and the counts match
+    // the rows; once the pointer has left, it goes first under Running.
+    name: 'live-subagent-id-arrives-while-held',
+    prompt: 'E2E live elsewhere, a subagent run log read while the section is held',
+    async run(ctx) {
+      const common = { isSidechain: false, sessionId: ctx.id, cwd: ctx.s.work, version: '2.1.332' };
+      const at = new Date(Date.now() - 60_000).toISOString();
+      const calls = Array.from({ length: 10 }, (_, i) => ({ id: `toolu_e2e_held_${i + 1}`, description: `Earlier task ${i + 1}` }));
+      appendFileSync(
+        logPath(ctx.s, ctx.id),
+        [
+          {
+            ...common,
+            type: 'assistant',
+            message: {
+              id: `msg_e2e_held_${ctx.id.slice(-4)}`,
+              role: 'assistant',
+              model: 'claude-stand-in',
+              content: calls.map((c) => ({ type: 'tool_use', id: c.id, name: 'Agent', input: { subagent_type: 'Explore', description: c.description, prompt: 'Look.' } })),
+              stop_reason: 'tool_use',
+              usage: { input_tokens: 3, output_tokens: 5 },
+            },
+            uuid: `${ctx.id}-h1`,
+            timestamp: at,
+          },
+          {
+            ...common,
+            type: 'user',
+            message: { role: 'user', content: calls.map((c) => ({ tool_use_id: c.id, type: 'tool_result', content: [{ type: 'text', text: 'Done.' }] })) },
+            uuid: `${ctx.id}-h2`,
+            timestamp: at,
+          },
+        ]
+          .map((r) => JSON.stringify(r))
+          .join('\n') + '\n',
+      );
+      // The background subagent starts, but its own log is not there yet: its row has no run id.
+      const live = goLive(ctx);
+      const sectionSel = '#side-body details[data-section="agents"]';
+      /** The Subagents section as shown: each row's title and whether it has a run id, the heading's count, and the groups. */
+      const state = async () =>
+        (await transcript(ctx)).evaluate((sel) => {
+          const section = document.querySelector(sel);
+          if (!section) return undefined;
+          const lis = [...section.querySelectorAll('.side-list > li')];
+          return {
+            rows: lis.map((li) => ({ title: li.querySelector('.side-main')?.textContent || '', id: li.querySelector('[data-agent]')?.dataset.agent || '', shown: !li.hidden })),
+            count: Number(section.querySelector('.side-count')?.textContent || 0),
+            heads: [...section.querySelectorAll('.side-group-head')].map((h) => h.textContent),
+            groupTotal: [...section.querySelectorAll('.side-group-head span')].reduce((n, s) => n + Number(s.textContent), 0),
+            held: section.matches(':hover'),
+          };
+        }, sectionSel);
+      let w;
+      const until = (what, check, timeout = 15_000) =>
+        waitFor(what, async () => {
+          w = await state();
+          return !!w && check(w);
+        }, timeout).catch((e) => {
+          throw new Error(`${e.message}: ${JSON.stringify(w)}`);
+        });
+      const mine = (s) => s.rows.filter((r) => r.title === SUBAGENT);
+      try {
+        await openTranscript(ctx);
+        await waitFor('the transcript notice to list the subagent', async () => (await noticeText(ctx)).includes(SUBAGENT), 20_000);
+        const frame = await transcript(ctx);
+        if (!(await frame.$eval('body', (b) => b.classList.contains('side-open')))) await frame.click('#side-toggle');
+        await until('the subagent to show as the 11th row, with no run id', (s) => s.count === 11 && s.rows.length === 11 && mine(s).length === 1 && !mine(s)[0].id);
+        // The pointer is on the section; its run log is written, and the page is drawn again with the row's run id.
+        await frame.hover(`${sectionSel} .side-list > li:first-child`);
+        const projectDir = path.dirname(logPath(ctx.s, ctx.id));
+        const files = liveRunFiles({ id: ctx.id, cwd: ctx.s.work });
+        for (const rel of Object.keys(files).sort((a, b) => Number(b.endsWith('.meta.json')) - Number(a.endsWith('.meta.json')))) {
+          mkdirSync(path.dirname(path.join(projectDir, rel)), { recursive: true });
+          writeFileSync(path.join(projectDir, rel), files[rel]);
+        }
+        await until('the held row to take its run id', (s) => s.rows.some((r) => r.id === LIVE_AGENT), 20_000);
+        assert(w.held, `the pointer left the section: ${JSON.stringify(w)}`);
+        assert(mine(w).length === 1, `the subagent shows ${mine(w).length} times while held: ${JSON.stringify(w)}`);
+        assert(w.rows.length === w.count && w.count === 11, `the section counts ${w.count} and shows ${w.rows.length} rows: ${JSON.stringify(w)}`);
+        assert(!w.heads.length || w.groupTotal === w.rows.length, `the groups count ${w.groupTotal} of ${w.rows.length} rows: ${JSON.stringify(w)}`);
+        assert(w.rows.indexOf(mine(w)[0]) === 10 && !mine(w)[0].shown, `the row moved while held: ${JSON.stringify(w)}`);
+        // The pointer leaves: it goes first under Running, once.
+        await frame.hover('.hero h1');
+        await until('the running subagent to go first under Running once the pointer has left', (s) => s.heads[0] === 'Running1' && s.rows[0]?.id === LIVE_AGENT && s.rows[0].shown);
+        assert(mine(w).length === 1 && w.rows.length === 11 && w.groupTotal === 11 && JSON.stringify(w.heads) === '["Running1","Done10"]', `once released: ${JSON.stringify(w)}`);
+      } finally {
+        live.exit();
+      }
+    },
+  },
+  {
     name: 'live-chat-here',
     prompt: 'E2E live elsewhere, Chat here',
     async run(ctx) {
