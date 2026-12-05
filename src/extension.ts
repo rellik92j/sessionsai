@@ -196,14 +196,43 @@ function resumeFolder(session: SessionInfo): string | undefined {
   return undefined;
 }
 
-/** A terminal whose own process is Claude Code, started with `args`, in `cwd`, named for the session. */
-function claudeResumeTerminal(session: SessionInfo, cwd: string | undefined, args: string[]): vscode.Terminal {
+/**
+ * A terminal whose own process is Claude Code, started with `args`, in `cwd`, named for the session. `editorLocation`,
+ * when given, is which editor group it opens in while `claudeSessions.terminalLocation` is `editor`; with `panel` the
+ * terminal opens in the panel all the same.
+ */
+function claudeResumeTerminal(
+  session: SessionInfo,
+  cwd: string | undefined,
+  args: string[],
+  editorLocation?: vscode.TerminalEditorLocationOptions,
+): vscode.Terminal {
   const [shellPath, ...shellArgs] = claudeCommandParts();
+  const options = claudeTerminalOptions(`${SOURCES[sourceOf(session)].label} · ${session.title.slice(0, 40)}`, cwd);
+  const inPanel = options.location === vscode.TerminalLocation.Panel;
   return vscode.window.createTerminal({
-    ...claudeTerminalOptions(`${SOURCES[sourceOf(session)].label} · ${session.title.slice(0, 40)}`, cwd),
+    ...options,
+    location: editorLocation && !inPanel ? editorLocation : options.location,
     shellPath,
     shellArgs: [...shellArgs, ...args],
   });
+}
+
+/**
+ * Where Continue in terminal opens its terminal (SA-219) while `claudeSessions.terminalLocation` is `editor`: an editor
+ * tab in the group beside the transcript, so going between the two is a tab click. ViewColumn.Beside is beside the
+ * active group, which is the transcript's when its ⌃ menu was used; if another editor has been made active since (while
+ * a reply finished, say), the column after the transcript's is used instead, or the transcript's own group when it is
+ * already in the last column there is. With no transcript to go by, beside the active group.
+ */
+function besideTranscript(
+  transcript: { active: boolean; viewColumn?: vscode.ViewColumn } | undefined,
+): vscode.TerminalEditorLocationOptions {
+  const column = transcript?.viewColumn;
+  if (!transcript || transcript.active || column === undefined || column < 1) {
+    return { viewColumn: vscode.ViewColumn.Beside };
+  }
+  return { viewColumn: column < 9 ? ((column + 1) as vscode.ViewColumn) : column };
 }
 
 /** `git status --short --branch` in the folder, or undefined when it isn't a repository or git isn't available. */
@@ -234,7 +263,7 @@ export function activate(context: vscode.ExtensionContext): void {
   const transcripts = new TranscriptPanels(context.extensionUri, hasClaudeCode, model, composerTarget, {
     rememberTarget: (s, target) => void context.globalState?.update(composerKey(s), target),
     terminalFor: openTerminal,
-    continueInTerminal: (s, overrides) => continueInTerminal(s, overrides),
+    continueInTerminal: (s, overrides, transcript) => continueInTerminal(s, overrides, transcript),
     live,
     limits: {
       load: () => context.globalState?.get(USAGE_LIMITS_KEY),
@@ -684,7 +713,11 @@ export function activate(context: vscode.ExtensionContext): void {
    * idle chat is not asked about, since ending it is what the user just chose. Resolves to the terminal; to 'shown'
    * when one already had the session (brought forward instead); or to undefined when refused or cancelled.
    */
-  const continueInTerminal = async (session: SessionInfo, overrides: Overrides): Promise<vscode.Terminal | 'shown' | undefined> => {
+  const continueInTerminal = async (
+    session: SessionInfo,
+    overrides: Overrides,
+    transcript?: () => vscode.WebviewPanel | undefined,
+  ): Promise<vscode.Terminal | 'shown' | undefined> => {
     if (!isClaude(session) || refusesUnsafeId(session)) {
       return undefined;
     }
@@ -699,9 +732,18 @@ export function activate(context: vscode.ExtensionContext): void {
     if (!(await notLiveElsewhere(session, 'Resume', 'Resuming it in a terminal'))) {
       return undefined;
     }
-    const terminal = claudeResumeTerminal(session, resumeFolder(session), claudeResumeArgs(session.id, overrides));
+    const cwd = resumeFolder(session);
+    // Where the transcript is now, after any question above: an editor terminal goes in the group beside it (SA-219);
+    // with terminalLocation `panel` it goes in the panel.
+    const terminal = claudeResumeTerminal(session, cwd, claudeResumeArgs(session.id, overrides), besideTranscript(transcript?.()));
     sessionTerminals.set(sessionKey(session), terminal);
     terminal.show();
+    // A show() made before the new terminal is ready leaves the keyboard in the transcript, whose menu was just used, so
+    // it is shown again once its process has started (SA-219).
+    void terminal.processId?.then(
+      () => terminal.exitStatus === undefined && terminal.show(),
+      () => undefined,
+    );
     return terminal;
   };
 

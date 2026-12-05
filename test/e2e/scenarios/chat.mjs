@@ -1577,6 +1577,31 @@ async function backInChat(ctx) {
   });
 }
 
+/**
+ * Where the terminal's editor tab is beside the transcript's (SA-219): each one's editor group (its index among the
+ * editor area's groups, -1 when it has no tab there) and whether the terminal's group starts at or right of the
+ * transcript group's right edge.
+ */
+const terminalPlace = (ctx) =>
+  ctx.page.evaluate(
+    ({ transcriptTitle, terminalName }) => {
+      const groups = [...document.querySelectorAll('.part.editor .editor-group-container')];
+      const groupOf = (has) => groups.findIndex((g) => [...g.querySelectorAll('.tabs-container .tab')].some((t) => has(t.textContent || '')));
+      const transcript = groupOf((text) => text.includes(transcriptTitle) && !text.includes(terminalName));
+      const terminal = groupOf((text) => text.includes(terminalName));
+      const right = transcript >= 0 && terminal >= 0 && groups[terminal].getBoundingClientRect().left >= groups[transcript].getBoundingClientRect().right - 2;
+      return { groups: groups.length, transcript, terminal, right };
+    },
+    { transcriptTitle: ctx.title, terminalName: `Claude Code · ${ctx.title.slice(0, 40)}` },
+  );
+/** Whether the keyboard is in a terminal, and in which part of the window: 'editor' or 'panel' (or false). */
+const terminalKeyboard = (ctx) =>
+  ctx.page.evaluate(() => {
+    const el = document.activeElement;
+    if (!el?.closest('.terminal-wrapper, .xterm')) return false;
+    return el.closest('.part.panel') ? 'panel' : el.closest('.part.editor') ? 'editor' : 'elsewhere';
+  });
+
 /** Sets the status the stand-in terminal's registry file gives its process: 'busy' or 'idle'. */
 function terminalStatus(up, status) {
   const entry = JSON.parse(readFileSync(up.entry, 'utf8'));
@@ -1603,6 +1628,13 @@ const TERMINAL_ROUND_TRIP_SCENARIOS = [
         assert(!(await ctx.page.locator('.monaco-dialog-box').count()), 'a modal asked before ending an idle chat');
         assert((await composerText(ctx)) === kept, `the box holds "${await composerText(ctx)}"`);
         assert((await terminalTab(ctx).count()) === 1, 'no terminal tab');
+        // The terminal is an editor tab in the group beside the transcript's, and has the keyboard (SA-219).
+        const place = await terminalPlace(ctx);
+        assert(place.transcript >= 0 && place.terminal === place.transcript + 1 && place.right, `the terminal is not beside the transcript: ${JSON.stringify(place)}`);
+        await waitFor('the terminal to have the keyboard', async () => (await terminalKeyboard(ctx)) === 'editor', 5_000).catch(async (err) => {
+          const where = await ctx.page.evaluate(() => ({ active: document.activeElement?.className || document.activeElement?.tagName, hasFocus: document.hasFocus() }));
+          throw new Error(`${err.message}; workbench ${JSON.stringify(where)}`);
+        });
         // While out, Enter keeps the text in the box, unsent, and starts nothing.
         const started = starts(ctx).length;
         await (await transcript(ctx)).press('#composer-input', 'Enter');
@@ -1616,12 +1648,34 @@ const TERMINAL_ROUND_TRIP_SCENARIOS = [
         await waitEvent(ctx.s, ctx.id, 'terminal-exit', undefined, 10_000);
         await backInChat(ctx);
         assert((await composerText(ctx)) === kept, `the box holds "${await composerText(ctx)}" after coming back`);
+        await waitFor('the terminal tab to close once its process exited', async () => (await terminalTab(ctx).count()) === 0, 5_000);
         // The next message resumes the session in a new chat process.
         await (await transcript(ctx)).press('#composer-input', 'Enter');
         await waitFor('a new chat to start', () => starts(ctx).length === started + 1, 20_000);
         assert(argAfter(starts(ctx).at(-1).args, '--resume') === ctx.id, `the chat started with ${JSON.stringify(starts(ctx).at(-1).args)}`);
         await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text === kept, 20_000);
         await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 20_000);
+        // Out again, and the terminal moved into the panel: Show Terminal and Back to chat here still find it (SA-219).
+        // The chat idle first, so going out asks nothing.
+        await waitFor('the chat to be ready again', async () => /^Ready/.test(await chatState(ctx)), 20_000);
+        await goToTerminal(ctx);
+        await waitFor('the terminal to have the keyboard', async () => (await terminalKeyboard(ctx)) === 'editor', 5_000);
+        await openCommandPalette(ctx.page);
+        await ctx.page.keyboard.type('Terminal: Move Terminal into Panel');
+        await ctx.page.locator('.quick-input-list .monaco-list-row', { hasText: 'Move Terminal into Panel' }).first().waitFor({ state: 'visible', timeout: 10_000 });
+        await ctx.page.keyboard.press('Enter');
+        await waitFor('the terminal to leave the editor area', async () => (await terminalTab(ctx).count()) === 0, 10_000);
+        // The keyboard back in the transcript first, so Show Terminal is what moves it.
+        await click(ctx, '#composer-input');
+        await waitFor('the keyboard to leave the terminal', async () => !(await terminalKeyboard(ctx)), 5_000);
+        await click(ctx, SHOW_BUTTON);
+        await waitFor('Show Terminal to give the terminal in the panel the keyboard', async () => (await terminalKeyboard(ctx)) === 'panel', 5_000);
+        assert(OUT_NOTICE.test(await tabNoticeText(ctx)), 'Show Terminal took the notice away');
+        const exits = events(ctx.s, ctx.id).filter((e) => e.event === 'terminal-exit').length;
+        await click(ctx, BACK_BUTTON);
+        await waitFor('/exit typed into the terminal in the panel', () => events(ctx.s, ctx.id).filter((e) => e.event === 'terminal-input' && e.text === '/exit').length === 2, 10_000);
+        await waitFor('the terminal to exit', () => events(ctx.s, ctx.id).filter((e) => e.event === 'terminal-exit').length === exits + 1, 10_000);
+        await backInChat(ctx);
       });
     },
   },
