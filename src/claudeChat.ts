@@ -450,6 +450,21 @@ export function interruptLine(requestId: string): string {
   return JSON.stringify({ type: 'control_request', request_id: requestId, request: { subtype: 'interrupt' } }) + '\n';
 }
 
+/**
+ * Stops one running task, a subagent by its agent id (the `task_id` of its `task_started`), and leaves the turn and the
+ * rest running (doc section 1b). Claude Code answers success even for an id it does not know, so only a
+ * `task_notification` for the id says it stopped.
+ */
+export function stopTaskLine(requestId: string, taskId: string): string {
+  return JSON.stringify({ type: 'control_request', request_id: requestId, request: { subtype: 'stop_task', task_id: taskId } }) + '\n';
+}
+
+/** How long `stopTask` waits for the task's `task_notification` before it takes the task for one not running. */
+export const STOP_TASK_WAIT_MS = 5000;
+
+/** How a `stopTask` went: the task's notification said it stopped, or none came (it had ended, or was never there). */
+export type StopTaskResult = 'stopped' | 'not-running';
+
 /** Declines a `can_use_tool` request: the tool result is an error whose text is `message` (doc section 6). */
 export function denyLine(requestId: string, message = DENY_MESSAGE): string {
   return JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: requestId, response: { behavior: 'deny', message } } }) + '\n';
@@ -1002,6 +1017,8 @@ export interface ApplyResult {
   limits?: UsageLimits;
   /** A `system`/`status` event's `permissionMode`: the mode the process switched to mid-turn (doc section 6a). */
   mode?: string;
+  /** A `system`/`task_notification`: a task (a subagent, by its agent id, or a shell) ended, and how. */
+  taskEnded?: { taskId: string; status: string };
   /** The live pieces changed. */
   changed: boolean;
 }
@@ -1407,6 +1424,12 @@ export class LiveChat {
     }
     if (ev.type === 'control_cancel_request') {
       return { changed: this.cancelRequest(str(ev.request_id)) };
+    }
+    if (ev.type === 'system' && ev.subtype === 'task_notification') {
+      // Whoever's task it was (a subagent's own subagent too): only stopTask waits on it, by its id.
+      const taskId = str(ev.task_id);
+      const status = str(ev.status);
+      return taskId && status ? { changed: false, taskEnded: { taskId, status } } : none;
     }
     // A subagent's own stream: its records go to its own log, not this session's.
     if (ev.parent_tool_use_id) {
@@ -2242,6 +2265,8 @@ export class ClaudeChat implements SessionChat {
   private hookEventsRefused = false;
   private lastTurn?: ChatStatus['lastTurn'];
   private requestSeq = 0;
+  /** stop_task requests waiting for their task's notification, by task id (stopTask). */
+  private readonly stops = new Map<string, { done: Promise<StopTaskResult>; settle: (r: StopTaskResult) => void }>();
   /**
    * The message of the running turn, and whether the process has written a whole line since it was sent, the reply to
    * the chat's `initialize` aside.
@@ -2685,6 +2710,42 @@ export class ClaudeChat implements SessionChat {
     this.opts.log(`A message for subagent ${agentId} goes through the main session (${prompt.length} characters).`);
     this.opts.onChange();
     void this.pump();
+  }
+
+  /**
+   * Stops one running subagent, `agentId`, and leaves the main session's turn running (stop_task, doc section 1b). A
+   * subagent it started stops with it. Resolves `stopped` once Claude Code's `task_notification` for it says so, and
+   * `not-running` when none comes within STOP_TASK_WAIT_MS or the process is not up: Claude Code's reply to the request
+   * says success whatever the id, so it proves nothing. A second call for the same id while one waits shares it.
+   */
+  stopTask(agentId: string): Promise<StopTaskResult> {
+    const waiting = this.stops.get(agentId);
+    if (waiting) {
+      return waiting.done;
+    }
+    if (this.disposed || !this.child || !/^[\w-]+$/.test(agentId)) {
+      return Promise.resolve('not-running');
+    }
+    let settle!: (r: StopTaskResult) => void;
+    const done = new Promise<StopTaskResult>((resolve) => {
+      const timer = setTimeout(() => settle('not-running'), STOP_TASK_WAIT_MS);
+      settle = (r) => {
+        clearTimeout(timer);
+        if (this.stops.get(agentId)?.done === done) {
+          this.stops.delete(agentId);
+        }
+        this.opts.log(`Stop subagent ${agentId}: ${r}.`);
+        resolve(r);
+      };
+    });
+    this.stops.set(agentId, { done, settle });
+    this.write(stopTaskLine(`stop-task-${++this.requestSeq}`, agentId));
+    return done;
+  }
+
+  /** A task's notification: a stop waiting on it is settled, stopped or not (it ended by itself first). */
+  private taskEnded(taskId: string, status: string): void {
+    this.stops.get(taskId)?.settle(status === 'stopped' || status === 'killed' ? 'stopped' : 'not-running');
   }
 
   /**
@@ -3209,6 +3270,10 @@ export class ClaudeChat implements SessionChat {
       return;
     }
     this.child = undefined;
+    // A subagent waiting to be stopped went with the process.
+    for (const s of [...this.stops.values()]) {
+      s.settle('not-running');
+    }
     // Messages sent with Send now that it never took in went with it: they come back to the box (SA-136).
     this.giveBack(this.takeBackEarly(), 'exit');
     if (this.earlyWait) {
@@ -3339,6 +3404,9 @@ export class ClaudeChat implements SessionChat {
       }
       if (r.limits) {
         this.opts.onLimits?.(r.limits);
+      }
+      if (r.taskEnded) {
+        this.taskEnded(r.taskEnded.taskId, r.taskEnded.status);
       }
       if (r.bridge && this.remote.state !== 'off') {
         this.remote = { ...this.remote, bridge: r.bridge };

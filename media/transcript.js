@@ -1818,6 +1818,26 @@
       vscode.postMessage({ command: 'runUnsentTaken', seq: u.seq });
     };
     sendBtn.addEventListener('click', send);
+    // The run's Stop (SA-280): off, with the reason as its tooltip, when it cannot stop; the extension asks first.
+    const stopBtn = document.getElementById('run-stop');
+    const showStop = (blockedWhy, stopping) => {
+      if (!stopBtn) return;
+      const off = !!blockedWhy || !!stopping;
+      stopBtn.setAttribute('aria-disabled', String(off));
+      stopBtn.dataset.blocked = blockedWhy || '';
+      stopBtn.classList.toggle('stopping', !!stopping);
+      stopBtn.title = stopping ? 'Stopping this subagent…' : blockedWhy || 'Stop this subagent and let the main session carry on. Asks first.';
+      const icon = stopBtn.querySelector('.codicon');
+      icon.className = `codicon codicon-${stopping ? 'loading codicon-modifier-spin' : 'debug-stop'}`;
+      stopBtn.querySelector('span').textContent = stopping ? 'Stopping…' : 'Stop subagent';
+    };
+    stopBtn?.addEventListener('click', () => {
+      if (stopBtn.getAttribute('aria-disabled') === 'true') return;
+      vscode.postMessage({ command: 'stopSubagent', arg: stopBtn.dataset.agent });
+    });
+    window.addEventListener('message', (e) => {
+      if (e.data?.type === 'runStopState') showStop(typeof e.data.blocked === 'string' ? e.data.blocked : '', e.data.stopping === true);
+    });
     input.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
         e.preventDefault();

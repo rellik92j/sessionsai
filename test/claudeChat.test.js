@@ -3612,3 +3612,65 @@ test('userLine marks a composed turn and nothing else', () => {
   assert.deepEqual(JSON.parse(userLine('hi', [], true)), { type: 'user', message: { role: 'user', content: 'hi' }, parent_tool_use_id: null, session_id: '', client_composed: true });
   assert.ok(!('client_composed' in JSON.parse(userLine('hi'))));
 });
+
+// ---------- stopping one subagent (SA-280) ----------
+
+const { stopTaskLine, STOP_TASK_WAIT_MS } = require('../out/claudeChat');
+const stopRequests = (child) => child.controls().filter((m) => m.type === 'control_request' && m.request?.subtype === 'stop_task');
+const taskNote = (taskId, status) => ({ type: 'system', subtype: 'task_notification', task_id: taskId, tool_use_id: 'toolu_X', status, summary: 'Agent stopped', session_id: 'sess-0001' });
+
+test('the stop_task line names the task and nothing else', () => {
+  const line = stopTaskLine('stop-task-3', 'a0123456789abcdef');
+  assert.ok(line.endsWith('\n'));
+  assert.deepEqual(JSON.parse(line), { type: 'control_request', request_id: 'stop-task-3', request: { subtype: 'stop_task', task_id: 'a0123456789abcdef' } });
+});
+
+test("stopTask writes stop_task and says stopped only on the task's own notification, not on the reply", async () => {
+  const { chat, spawns } = makeChat();
+  chat.send('Start a subagent.');
+  await tick();
+  const { child } = spawns[0];
+  let settled;
+  const done = chat.stopTask('a0123456789abcdef').then((r) => (settled = r));
+  const [req] = stopRequests(child);
+  assert.equal(req.request.task_id, 'a0123456789abcdef');
+  // A second press while it waits shares the same request.
+  void chat.stopTask('a0123456789abcdef');
+  assert.equal(stopRequests(child).length, 1);
+  // Claude Code's success reply comes for any id, so it settles nothing; another task's notification neither.
+  child.say({ type: 'control_response', response: { subtype: 'success', request_id: req.request_id, response: {} } });
+  child.say(taskNote('b0000001', 'stopped'));
+  await tick();
+  assert.equal(settled, undefined);
+  child.say(taskNote('a0123456789abcdef', 'stopped'));
+  assert.equal(await done, 'stopped');
+  // The turn it stopped from goes on: the chat is still replying.
+  assert.equal(chat.replying, true);
+  assert.ok(!child.controls().some((m) => m.request?.subtype === 'interrupt'), 'the turn is not interrupted');
+});
+
+test('stopTask: a run that ended by itself first, the process exiting, or no chat process, is not running', async () => {
+  const { chat, spawns } = makeChat();
+  assert.equal(await chat.stopTask('a0123456789abcdef'), 'not-running', 'no process: nothing written');
+  chat.send('Start a subagent.');
+  await tick();
+  const { child } = spawns[0];
+  assert.equal(await chat.stopTask('not an id!'), 'not-running');
+  assert.equal(stopRequests(child).length, 0, 'an id that is not one is never written');
+  const ended = chat.stopTask('a0123456789abcdef');
+  child.say(taskNote('a0123456789abcdef', 'completed'));
+  assert.equal(await ended, 'not-running');
+  const gone = chat.stopTask('a0123456789abcdef');
+  child.emit('exit', 1, null);
+  assert.equal(await gone, 'not-running');
+});
+
+test('stopTask gives up when no notification comes in time', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { chat } = makeChat();
+  chat.send('Start a subagent.');
+  await tick();
+  const waiting = chat.stopTask('a0123456789abcdef');
+  t.mock.timers.tick(STOP_TASK_WAIT_MS);
+  assert.equal(await waiting, 'not-running');
+});

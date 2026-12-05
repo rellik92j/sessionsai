@@ -52,6 +52,75 @@ export function runMessageBlock(s: { finished: boolean; chat: boolean; backgroun
   return undefined;
 }
 
+/** Why a run's Stop is off: the run has ended. */
+export const STOP_FINISHED_REASON = 'This subagent has finished, so there is nothing to stop.';
+/** Why a run's Stop is off: no chat with its session runs in this window, and only that chat's process can stop it. */
+export const STOP_NO_CHAT_REASON =
+  'The main session is not running in Chat here in this window, so this subagent cannot be stopped from here. A session open in a terminal or in another window can only stop it there.';
+
+/**
+ * Why a subagent run cannot be stopped from here now, or undefined when it can (SA-280). `finished` and `chat` as for
+ * runMessageBlock. Unlike a message, a stop reaches a foreground run as well as a background one: Claude Code's
+ * stop_task stops either, and the main session carries on.
+ */
+export function stopBlock(s: { finished: boolean; chat: boolean }): string | undefined {
+  if (s.finished) {
+    return STOP_FINISHED_REASON;
+  }
+  if (!s.chat) {
+    return STOP_NO_CHAT_REASON;
+  }
+  return undefined;
+}
+
+/** A subagent as the confirm names it: its agent type when it has one, and what it was asked to do. */
+export function stopName(type: string | undefined, description: string | undefined): string {
+  const named = type && type !== 'general-purpose' ? type : 'subagent';
+  return description ? `${named} "${description}"` : named;
+}
+
+/** The confirm before a subagent is stopped: what is asked, what follows, and the one button that stops it. */
+export function stopConfirm(name: string): { message: string; detail: string; button: string } {
+  return {
+    message: `Stop the ${name}?`,
+    detail:
+      'It stops where it is, with any subagents it started, and does not send its reply. The main session carries on without it. This cannot be undone.',
+    button: 'Stop Subagent',
+  };
+}
+
+/** What the notice says when a Stop found nothing to stop: the run ended first. */
+export function stopNotRunningNote(name: string): string {
+  return `The ${name} had already finished, so there was nothing to stop.`;
+}
+
+/** The tooltip of a Stop that can be pressed. */
+export const STOP_TITLE = 'Stop this subagent and let the main session carry on. Asks first.';
+/** The tooltip of a Stop already pressed, while Claude Code stops the run. */
+export const STOPPING_TITLE = 'Stopping this subagent…';
+
+/**
+ * A running subagent's Stop (SA-280) on its card (`card`: an icon and "Stop"), its Session details row or its Live
+ * notice row (an icon only). The page's click handler posts `stopSubagent` with the agent id; the extension asks
+ * first. While a stop is on its way (`stopping`) it is disabled and says so.
+ */
+export function stopButtonHtml(agentId: string, name: string, where: 'card' | 'row' | 'notice', stopping = false): string {
+  const cls = where === 'card' ? 'subagent-stop' : where === 'row' ? 'icon-btn side-stop' : 'icon-btn live-stop';
+  const label = stopping ? `Stopping ${name}` : `Stop ${name}`;
+  const text = where === 'card' ? `<span>${stopping ? 'Stopping…' : 'Stop'}</span>` : '';
+  return `<button class="${cls}${stopping ? ' stopping' : ''}" data-cmd="stopSubagent" data-arg="${escapeHtml(agentId)}" title="${escapeHtml(stopping ? STOPPING_TITLE : STOP_TITLE)}" aria-label="${escapeHtml(label)}"${stopping ? ' disabled' : ''}><i class="codicon codicon-${stopping ? 'loading codicon-modifier-spin' : 'debug-stop'}"></i>${text}</button>`;
+}
+
+/**
+ * The Stop in a run's own view, beside its message box's Send. Unlike the others it shows when it cannot stop, off
+ * (aria-disabled, so its tooltip with the reason still shows) and saying why.
+ */
+export function renderRunStop(stop: { blocked: string; stopping?: boolean; agentId: string }): string {
+  const off = !!stop.blocked || !!stop.stopping;
+  const title = stop.stopping ? STOPPING_TITLE : stop.blocked || STOP_TITLE;
+  return `<button class="btn run-stop${stop.stopping ? ' stopping' : ''}" id="run-stop" data-agent="${escapeHtml(stop.agentId)}" data-blocked="${escapeHtml(stop.blocked)}" title="${escapeHtml(title)}" aria-disabled="${off}"><i class="codicon codicon-${stop.stopping ? 'loading codicon-modifier-spin' : 'debug-stop'}"></i><span>${stop.stopping ? 'Stopping…' : 'Stop subagent'}</span></button>`;
+}
+
 /**
  * A message the main session took back unsent, on its way back to the run's box. `seq` tells the page one it has
  * already taken from one it has not: the extension keeps it, and draws it into the page again, until the page says it
@@ -91,9 +160,15 @@ export function routeRelaysUnsent<T>(
  * The box, under a run's transcript. Text goes to the extension (`runMessage`), which has the session's chat pass it
  * on. The help says how it goes and what it costs; when it cannot send (`blocked`, the reason), the box is disabled and
  * the reason takes the help's place. transcript.js keeps both up to date. `name`: the subagent as the page names it.
- * `unsent`: messages given back that the page has not yet said it has (data-unsent).
+ * `unsent`: messages given back that the page has not yet said it has (data-unsent). `stop`: the run's Stop (SA-280),
+ * why it is off ('' when it can stop), and whether a stop is on its way.
  */
-export function renderRunMessage(name: string, blocked = '', unsent: readonly RunUnsent[] = []): string {
+export function renderRunMessage(
+  name: string,
+  blocked = '',
+  unsent: readonly RunUnsent[] = [],
+  stop: { blocked: string; stopping?: boolean; agentId: string } = { blocked: STOP_FINISHED_REASON, agentId: '' },
+): string {
   const off = blocked ? ' disabled' : '';
   const label = `Message to ${name}, passed on by the main session`;
   const back = unsent.length ? ` data-unsent="${escapeHtml(JSON.stringify(unsent))}"` : '';
@@ -101,6 +176,7 @@ export function renderRunMessage(name: string, blocked = '', unsent: readonly Ru
   <div class="composer-box">
     <textarea id="run-message-input" rows="1" placeholder="Message this subagent" aria-label="${escapeHtml(label)}" aria-describedby="run-message-help run-message-reason run-message-status"${off}></textarea>
     <div class="composer-actions">
+      ${renderRunStop(stop)}
       <button class="btn primary" id="run-message-send" title="Send (Enter). Shift+Enter adds a line." disabled><i class="codicon codicon-send"></i><span>Send</span></button>
     </div>
   </div>

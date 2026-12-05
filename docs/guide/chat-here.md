@@ -57,11 +57,26 @@ The box can send only while all of these are true, and otherwise it's disabled a
 
 A message for an agent that's still waiting in the main session's queue can be taken back before it's passed on: by **Stop** in the main session, by **Edit** or **Remove** on its queued message there, by ending the chat, or by Claude Code exiting. It never lands in the main session's message box. Instead, the run's tab says **Not sent** and why, and puts your text back in its own box so you can send it again. If the run's tab is closed by then, the message is dropped, and the SessionsAI Chat output says so. Messages you typed in the main session come back to its message box as usual.
 
+### Stopping one subagent
+
+**Stop** in the chat's status line stops the whole turn, along with any agents running in the background. To stop only one subagent and let Claude carry on, use the subagent's own **Stop**. It shows while the subagent is running, in four places:
+
+- on its card in the transcript, after its model label;
+- at the end of its row under Subagents in **Session details**;
+- on its line in the notice above the message box, before **Open run**;
+- beside **Send** in its own run's tab.
+
+It works for a subagent Claude waits on and for one started in the background. SessionsAI asks first, naming the subagent, and stops nothing unless you click **Stop Subagent**. The subagent stops where it is, along with any subagents it started, and doesn't send a reply. A subagent Claude was waiting on ends Claude's wait, and Claude carries on with the rest of its turn. For one in the background, Claude Code starts a short turn of its own to tell Claude that it was stopped. Stopping can't be undone.
+
+The button says **Stopping…** until Claude Code confirms the stop. The card then says **stopped**. If the subagent finished on its own first, a message says there was nothing to stop.
+
+A subagent can be stopped only from the window where the session runs in Chat here. For a session open in a terminal, in the Claude Code chat or in another window, the card, row and notice have no Stop. The run's tab shows its Stop turned off, and hovering it says why. Once a subagent has finished, there's nothing to stop.
+
 ## Stop and End chat
 
 A line above the message box says what the chat is doing, such as **Claude is working…** or **Ready** with what the last turn cost and how long it took. When the tab is too narrow for all of it, the line ends in an ellipsis; hover it to read the rest. Its buttons are on the right: **Stop** while a turn runs, then **Remote Control** (see [Remote Control](#remote-control)) and **End chat** (the ×), which show as icons. Hover one to see what it does.
 
-**Stop** interrupts the running turn without ending the chat. **End chat** closes the Claude Code process, as closing the tab does.
+**Stop** interrupts the running turn without ending the chat. To stop one subagent instead, see [Stopping one subagent](#stopping-one-subagent). **End chat** closes the Claude Code process, as closing the tab does.
 
 If Claude is still replying when you end the chat or close the tab, the reply is not cut off: it finishes and is saved to the session, and then the process exits. Messages still queued come back to the message box instead of being sent. Until then the tab shows the reply finishing, and **Stop** still interrupts it. If you closed the tab, opening the session's transcript again shows the same finishing reply, with **Stop**.
 

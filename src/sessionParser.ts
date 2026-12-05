@@ -165,6 +165,8 @@ export interface TranscriptEntry {
     background?: true;
     /** A reply that reached the main session where this entry sits (an `<agent-message>`), not a launch. */
     handback?: true;
+    /** The run was stopped before it handed back: its own log or meta file, or its Agent call's result, says so. */
+    stopped?: true;
   };
   /**
    * On a user prompt: where each of its images sits in the log, in the order sent (Claude Code only). The bytes stay
@@ -377,6 +379,37 @@ export interface SubagentRun {
   timestamp?: string;
   /** The log file it was read from (set by readSubagentRuns). */
   file?: string;
+  /**
+   * Stopped before it handed back: the meta file's `stoppedByUser`, or its own log ending with Claude Code's
+   * "[Request interrupted by user…]" row (a run stopped because its parent was has only the row).
+   */
+  stopped?: true;
+}
+
+/** The text Claude Code puts in where a turn or a run was stopped (a user record, or an interrupted call's result). */
+const INTERRUPTED = /^\[Request interrupted by user\b/;
+
+/** Whether a text is Claude Code's "[Request interrupted by user…]". */
+export function isInterruptedText(text: string): boolean {
+  return INTERRUPTED.test(text.trim());
+}
+
+/**
+ * Whether a log record is the user row Claude Code writes where a turn or a subagent's run was stopped: a user record
+ * whose only content is "[Request interrupted by user…]" text, not a tool's result.
+ */
+export function isUserInterrupt(r: any): boolean {
+  if (r?.type !== 'user') {
+    return false;
+  }
+  const c = r.message?.content;
+  if (typeof c === 'string') {
+    return isInterruptedText(c);
+  }
+  if (!Array.isArray(c) || !c.length || !c.every((p) => p?.type === 'text' && typeof p.text === 'string')) {
+    return false;
+  }
+  return isInterruptedText(c.map((p) => p.text).join('\n'));
 }
 
 const MAX_TITLE = 120;
@@ -1216,12 +1249,21 @@ export function parseSubagentRun(log: string, metaText?: string): SubagentRun {
   let handback: string | undefined;
   let lastId: unknown;
   let lastText: string[] = [];
+  /** The log's last word is Claude Code's stop row: nothing the run wrote came after it. */
+  let stoppedRow = false;
   for (const r of records(log)) {
     if (!r || typeof r !== 'object') {
       continue;
     }
     run.agentId ??= str(r.agentId);
     run.sessionId ??= str(r.sessionId);
+    if (isUserInterrupt(r)) {
+      stoppedRow = true;
+      continue;
+    }
+    if (r.type === 'assistant') {
+      stoppedRow = false;
+    }
     if (r.type === 'user' && run.prompt === undefined && !r.isMeta) {
       const content = r.message?.content;
       const raw =
@@ -1258,7 +1300,13 @@ export function parseSubagentRun(log: string, metaText?: string): SubagentRun {
       }
     }
   }
-  const reply = handback ?? lastText.join('\n\n');
+  // Stopped before it handed back: what it last wrote was not a reply. A meta file that says it finished, written after
+  // a resumed run ended, outweighs a stop row from before.
+  const stopped = handback === undefined && ((meta?.stoppedByUser === true && meta?.finished !== true) || stoppedRow);
+  if (stopped) {
+    run.stopped = true;
+  }
+  const reply = handback ?? (stopped ? '' : lastText.join('\n\n'));
   if (reply.trim()) {
     run.reply = reply;
   }
@@ -1329,6 +1377,9 @@ export function parseTranscript(text: string, options: TranscriptOptions = {}): 
     }
     if (background) {
       entry.subagent!.background = true;
+    }
+    if (run.stopped) {
+      entry.subagent!.stopped = true;
     }
     return entry;
   };
@@ -1718,6 +1769,11 @@ export function parseTranscript(text: string, options: TranscriptOptions = {}): 
         // A background launch whose log is missing still gets its block, from what the call says.
         const entry = run || (background && call) ? subagentEntry(run ?? {}, call, r.timestamp, background) : undefined;
         if (entry) {
+          // A foreground run stopped mid-way (its own Stop or the turn's): its call's result is Claude Code's stop text.
+          if (!background && isInterruptedText(full)) {
+            entry.subagent!.stopped = true;
+            entry.parts = [];
+          }
           answered.push(entry);
         }
         if (background) {

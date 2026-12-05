@@ -48,6 +48,8 @@ Click **Open run** on a subagent, or its row under Subagents in **Session detail
 
 A run's tab has a message box of its own. While the session runs in [Chat here](chat-here.md#messaging-a-background-agent-while-it-works) and an agent it started in the background is still working, you can send that agent a message from there; the main session passes it on. Otherwise the box is disabled and says why.
 
+While the session runs in Chat here, a running subagent also has a **Stop** button: on its card, on its row in **Session details**, on its line in the notice above the message box, and beside **Send** in its own run's tab. It stops that subagent only, and Claude carries on without it (see [Stopping one subagent](chat-here.md#stopping-one-subagent)). A subagent that was stopped shows a **stopped** label on its card, with **Stopped before it replied.** in place of a reply, and a **Stopped** tag on its row in Session details.
+
 ### Two processes on one session
 
 If two Claude Code processes write to the same session at once, its log forks into two branches. Each reply stays under the prompt it answers, and a reply that was logged after the other branch went on is marked **other branch**. When the other branch's real answer arrives, the placeholder reply ("No response requested.") that closed that turn is hidden.
