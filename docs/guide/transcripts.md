@@ -42,6 +42,8 @@ Subagents show as their own green speaker with the prompt Claude gave them and t
 
 While a subagent that Claude waits on is still working, its card says **Running** with what it is doing now, such as `Running · Bash: npm test`, and the tool call that started it shows a spinner. The reply takes its place when it arrives. **No reply recorded.** means the subagent stopped without one, for example because the Claude Code process that ran it has exited.
 
+Beside its name, a subagent's card shows the model and effort it runs at, in short, such as `Opus 5.5 · med`, or `Haiku 4.5` alone for a model with no effort setting. Hover over it for the full model name and effort level. They are the ones its latest request actually ran at, as its own log records them, not the ones Claude asked for. If they changed during the run, the tooltip also lists the earlier ones. Nothing is shown until the subagent has made its first request, or when its log does not record a model, for example in older sessions.
+
 Click **Open run** on a subagent, or its row under Subagents in **Session details**, to read its whole run read-only: every tool call, command and message. A run's top bar has **Back to session**, **Reload**, a button to copy the agent ID and one to open the subagent's raw log.
 
 ### Two processes on one session
@@ -68,7 +70,7 @@ The **Session details** panel (the sidebar button at the top right) lists what t
 - tool calls, with failures;
 - every prompt, so you can jump between them.
 
-Each subagent's row shows how many tool calls it made and the tokens it used (counted the same way as the **Tokens** tile). While a subagent is running, its row also shows what it is doing now, such as `Bash: npm test` or `Thinking…`, and keeps up as it works; the same step appears beside it in the [notice above the message box](#sessions-that-are-still-running). When it finishes, the step goes and the totals stay.
+Each subagent's row shows its type and the model and effort it ran at, then how many tool calls it made and the tokens it used (counted the same way as the **Tokens** tile). While a subagent is running, its row also shows what it is doing now, such as `Bash: npm test` or `Thinking…`, and keeps up as it works; the same step appears beside it in the [notice above the message box](#sessions-that-are-still-running). When it finishes, the step goes and the totals stay.
 
 Hover a changed file for three actions:
 
@@ -113,6 +115,7 @@ Each subagent or shell is one line, like Claude Code's own agent list:
 
 - its name;
 - for a subagent, what it is doing now (hover for the whole step);
+- for a subagent, the model and effort it is running at, such as `Opus 5.5 · med` (see [Subagents](#subagents));
 - how long it has been running (hover for when it started);
 - for a subagent, its tokens as Claude Code counts them (`↓ 27.4k`, the size of its latest request).
 

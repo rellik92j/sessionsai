@@ -5,7 +5,16 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { subagentProgress, toolStep, progressCounts, SubagentProgressReader, debounceWithMaxWait } = require('../out/subagentProgress');
+const {
+  subagentProgress,
+  toolStep,
+  progressCounts,
+  SubagentProgressReader,
+  debounceWithMaxWait,
+  modelEffortLabel,
+  modelEffortTitle,
+  modelEffortHtml,
+} = require('../out/subagentProgress');
 const { parseSession } = require('../out/sessionParser');
 const { formatTokens } = require('../out/format');
 const { renderLiveNotice } = require('../out/liveSessions');
@@ -169,4 +178,115 @@ test('the refresh debounce waits for a pause, but fires at least every maxWait w
   l.cancel();
   t.mock.timers.tick(120);
   assert.equal(lone.length, 1, 'cancelled');
+});
+
+// SA-278: the model and effort a run's latest request ran at, from its own log, never a guess.
+const meLog = fs.readFileSync(path.join(__dirname, 'fixtures', 'claude-code', 'subagent-model-effort.jsonl'), 'utf8');
+const meLines = meLog.split('\n').filter(Boolean);
+const meUpTo = (n) => meLines.slice(0, n).join('\n') + '\n';
+
+test("model and effort come from the same assistant record: its message.model and its top-level effort", () => {
+  const p = subagentProgress(meUpTo(3));
+  assert.equal(p.model, 'claude-opus-5-5');
+  assert.equal(p.effort, 'medium');
+  assert.equal(p.earlier, undefined, 'one request logged as two lines is one pair');
+  assert.equal(modelEffortLabel(p), 'Opus 5.5 · med');
+  assert.equal(modelEffortTitle(p), 'Model: claude-opus-5-5 · Effort: medium (its latest request)');
+});
+
+test('before its first request, and for records with neither, nothing is known and nothing is shown', () => {
+  const p = subagentProgress(meUpTo(1));
+  assert.equal(p.model, undefined);
+  assert.equal(p.effort, undefined);
+  assert.equal(modelEffortLabel(p), '');
+  assert.equal(modelEffortTitle(p), '');
+  assert.equal(modelEffortHtml(p, (s) => s), '');
+  // An assistant record with no model and no effort (the same shape with both fields taken out) says nothing either.
+  const bare = JSON.parse(meLines[1]);
+  delete bare.message.model;
+  delete bare.effort;
+  const q = subagentProgress(meUpTo(1) + JSON.stringify(bare) + '\n');
+  assert.equal(q.step, 'Thinking…', 'the record still counts for its step');
+  assert.equal(q.model, undefined);
+  assert.equal(q.effort, undefined);
+  // An effort with no model is not shown on its own.
+  const effortOnly = JSON.parse(meLines[1]);
+  delete effortOnly.message.model;
+  assert.equal(modelEffortLabel(subagentProgress(meUpTo(1) + JSON.stringify(effortOnly) + '\n')), '');
+});
+
+test('a model with no effort recorded shows the model alone', () => {
+  const haiku = fs.readFileSync(path.join(__dirname, 'fixtures', 'claude-code', 'subagent-latest-tokens.jsonl'), 'utf8');
+  const p = subagentProgress(haiku);
+  assert.equal(p.model, 'claude-haiku-4-5', 'its <synthetic> API error record is not a model that ran');
+  assert.equal(p.effort, undefined);
+  assert.equal(modelEffortLabel(p), 'Haiku 4.5');
+  assert.equal(modelEffortTitle(p), 'Model: claude-haiku-4-5 · Effort: not recorded (its latest request)');
+});
+
+test('a change mid-run shows the latest pair, the earlier one in the tooltip; a <synthetic> model, a hook record and a broken line are skipped', () => {
+  assert.equal(subagentProgress(meUpTo(5)).model, 'claude-opus-5-5', 'the <synthetic> error record changes nothing');
+  const p = subagentProgress(meLog + '{"type":"assistant","message":{\n' + JSON.stringify({ type: 'some-new-record', model: 'x' }) + '\n');
+  assert.equal(p.model, 'claude-sonnet-5-5');
+  assert.equal(p.effort, 'high');
+  assert.deepEqual(p.earlier, [{ model: 'claude-opus-5-5', effort: 'medium' }]);
+  assert.equal(modelEffortLabel(p), 'Sonnet 5.5 · high');
+  assert.equal(modelEffortTitle(p), 'Model: claude-sonnet-5-5 · Effort: high (its latest request)\nEarlier in this run: Opus 5.5 · med');
+  // Back to the first pair: it is the latest again, and the other is the earlier one.
+  const back = JSON.parse(meLines[2]);
+  const q = subagentProgress(meLog + JSON.stringify(back) + '\n');
+  assert.equal(modelEffortLabel(q), 'Opus 5.5 · med');
+  assert.deepEqual(q.earlier, [{ model: 'claude-sonnet-5-5', effort: 'high' }]);
+  // An effort that is not a string is not recorded.
+  const odd = JSON.parse(meLines[1]);
+  odd.effort = 3;
+  assert.equal(modelEffortLabel(subagentProgress(meUpTo(1) + JSON.stringify(odd) + '\n')), 'Opus 5.5');
+});
+
+test('effort levels in short: medium as med, the others as written; the span escapes and names itself', () => {
+  for (const [effort, short] of [['low', 'low'], ['medium', 'med'], ['high', 'high'], ['xhigh', 'xhigh'], ['max', 'max'], ['turbo', 'turbo']]) {
+    assert.equal(modelEffortLabel({ model: 'claude-opus-5-5', effort }), `Opus 5.5 · ${short}`);
+  }
+  assert.equal(modelEffortLabel(undefined), '');
+  const html = modelEffortHtml({ model: 'claude-opus-5-5', effort: '<b>' }, (s) => s.replace(/</g, '&lt;').replace(/>/g, '&gt;'), 'live-model');
+  assert.equal(html, '<span class="subagent-model live-model" title="Model: claude-opus-5-5 · Effort: &lt;b&gt; (its latest request)">Opus 5.5 · &lt;b&gt;</span>');
+});
+
+test('the reader follows a model change at the next append', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'subagent-model-'));
+  try {
+    const file = path.join(dir, 'agent-a9999999999999999.jsonl');
+    const reader = new SubagentProgressReader();
+    fs.writeFileSync(file, meUpTo(1));
+    assert.equal((await reader.read(file)).model, undefined);
+    fs.appendFileSync(file, meLines.slice(1, 4).join('\n') + '\n');
+    assert.equal(modelEffortLabel(await reader.read(file)), 'Opus 5.5 · med');
+    fs.appendFileSync(file, meLines.slice(4).join('\n') + '\n');
+    const p = await reader.read(file);
+    assert.equal(modelEffortLabel(p), 'Sonnet 5.5 · high');
+    assert.deepEqual(p.earlier, [{ model: 'claude-opus-5-5', effort: 'medium' }]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the still-running notice shows a subagent's model and effort before its time, and nothing when not known", () => {
+  const proc = { pid: 1, sessionId: 's', kind: 'interactive', status: 'idle', startedAt: 0 };
+  const tasks = [
+    { kind: 'agent', id: 'a1', name: 'reviewer', description: 'Review it', since: 10 },
+    { kind: 'agent', id: 'a2', name: 'scout', description: 'Look', since: 10 },
+    { kind: 'shell', id: 'b1', description: 'npm test', since: 10 },
+  ];
+  const progress = new Map([
+    ['a1', { step: 'Read x', tokens: 900, model: 'claude-opus-5-5', effort: 'medium', earlier: [{ model: 'claude-sonnet-5-5', effort: 'high' }] }],
+    ['a2', { step: 'Read y', tokens: 900 }],
+    ['b1', { model: 'claude-opus-5-5', effort: 'medium' }],
+  ]);
+  const rows = [...renderLiveNotice([proc], undefined, tasks, progress, 10 + 5_000).matchAll(/<li class="live-task">([\s\S]*?)<\/li>/g)].map((m) => m[1]);
+  assert.match(
+    rows[0],
+    /<\/span><span class="subagent-model live-model" title="Model: claude-opus-5-5 · Effort: medium \(its latest request\)\nEarlier in this run: Sonnet 5\.5 · high">Opus 5\.5 · med<\/span><span class="live-meta"><time/,
+  );
+  assert.doesNotMatch(rows[1], /subagent-model/, 'no model in its log: nothing shown');
+  assert.doesNotMatch(rows[2], /subagent-model/, 'a shell has no model');
 });

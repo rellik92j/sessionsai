@@ -78,7 +78,7 @@ import { diffFile } from './proposedEdit';
 import { imagesLabel, LoggedImage, LOGGED_IMAGE_TYPES, parseTranscript, SessionInfo, SubagentRun, TranscriptEntry, TranscriptPart, TurnStats } from './sessionParser';
 import { findSubagentRun, readSubagentRuns } from './sessionStore';
 import { commandsFromInitialize, fallbackReported, loadReported, ReportedCommands, sameReported, SlashCommand, slashMenu, storedKinds, storedNewest, storeReported, withMcpPrompts } from './slashCommands';
-import { debounceWithMaxWait, progressCounts, SubagentProgress, SubagentProgressReader } from './subagentProgress';
+import { debounceWithMaxWait, modelEffortHtml, modelEffortTitle, progressCounts, SubagentProgress, SubagentProgressReader } from './subagentProgress';
 import { parseTranscriptAndTasks } from './transcripts';
 import { diffBlocks, logSignature } from './transcriptUpdate';
 import { canResumeIn, ContinueTarget, isClaude, NO_FOLDER, sessionKey, SessionSource, SourceInfo, SOURCES, sourceOf } from './sources';
@@ -1078,7 +1078,7 @@ export class TranscriptPanels {
       const running = live && open && !p.finished;
       out.set(a.agentId, { ...p, running });
       if (running && (p.step || p.latestTokens)) {
-        runProgress.set(a.agentId, { step: p.step, tokens: p.latestTokens || undefined });
+        runProgress.set(a.agentId, { step: p.step, tokens: p.latestTokens || undefined, model: p.model, effort: p.effort, earlier: p.earlier });
       }
     }
     tab.runProgress = runProgress.size ? runProgress : undefined;
@@ -4027,9 +4027,20 @@ function runningCalls(entries: readonly TranscriptEntry[], progress: ReadonlyMap
   return out;
 }
 
-/** The running calls and their steps as one string, to tell whether a redraw would change anything. */
+/**
+ * The running calls and their steps, and each subagent card's model and effort, as one string, to tell whether a
+ * redraw would change anything: a card redraws when its label first shows or changes, not on every append.
+ */
 function runningKey(entries: readonly TranscriptEntry[], progress: ReadonlyMap<string, RowProgress> | undefined): string {
-  return JSON.stringify([...runningCalls(entries, progress)]);
+  const models = new Map<string, string>();
+  for (const e of entries) {
+    const id = e.role === 'subagent' ? e.subagent?.agentId : undefined;
+    const p = id ? progress?.get(id) : undefined;
+    if (id && p?.model) {
+      models.set(id, modelEffortTitle(p));
+    }
+  }
+  return JSON.stringify([[...runningCalls(entries, progress)], [...models]]);
 }
 
 /** The text a running subagent's card shows: that it runs, and its current step when its log has one. */
@@ -4037,8 +4048,11 @@ function runningLabel(step: string | undefined): string {
   return step ? `Running · ${step}` : 'Running';
 }
 
-/** A subagent's run: its own speaker, with the prompt it was given and the reply it sent back. */
-function renderSubagent(e: TranscriptEntry, running?: RunningCalls): string {
+/**
+ * A subagent's run: its own speaker, with the prompt it was given and the reply it sent back. `progress` (by agent id)
+ * gives the model and effort its own log says its latest request ran at, shown on the speaker line.
+ */
+function renderSubagent(e: TranscriptEntry, running?: RunningCalls, progress?: ReadonlyMap<string, RowProgress>): string {
   const s = e.subagent ?? {};
   const name = s.name ?? 'Subagent';
   // Still running: what its log holds so far is not its reply yet, so the card says it runs instead.
@@ -4066,6 +4080,8 @@ function renderSubagent(e: TranscriptEntry, running?: RunningCalls): string {
         ? '<span class="pill subagent-pill"><i class="codicon codicon-run-all"></i>background</span>'
         : '';
   const desc = s.handback ? (s.description ? `Reply: ${s.description}` : 'Reply') : s.description ?? 'Prompt and reply';
+  // Nothing when its log records no model (none yet, or no log of its own): never a guess.
+  const model = modelEffortHtml(s.agentId ? progress?.get(s.agentId) : undefined, escapeHtml);
   // Only a run whose log was read has an agent id, so a missing log gets no control that would lead nowhere.
   const openRun = s.agentId
     ? `<button class="subagent-open" data-cmd="openSubagent" data-arg="${escapeHtml(s.agentId)}" title="Open this run's full log: its tool calls and messages"><i class="codicon codicon-go-to-file"></i>Open run</button>`
@@ -4074,7 +4090,7 @@ function renderSubagent(e: TranscriptEntry, running?: RunningCalls): string {
     <div class="msg subagent${s.handback ? ' handback' : ''}">
       <div class="avatar subagent-avatar" title="${escapeHtml(name)}"><i class="codicon codicon-hubot"></i></div>
       <div class="msg-main">
-        <div class="msg-meta"><strong>${escapeHtml(name)}</strong>${s.name ? '<span class="pill subagent-pill">subagent</span>' : ''}${state}${time(e.timestamp)}${openRun}</div>
+        <div class="msg-meta"><strong>${escapeHtml(name)}</strong>${s.name ? '<span class="pill subagent-pill">subagent</span>' : ''}${state}${model}${time(e.timestamp)}${openRun}</div>
         <details class="subagent-card"${open ? ' open' : ''}>
           <summary>
             <i class="codicon codicon-chevron-right"></i>
@@ -4110,9 +4126,17 @@ function renderPromptImages(images: readonly LoggedImage[]): string {
   return `<div class="prompt-images">${items.join('')}</div>`;
 }
 
-function renderEntry(e: TranscriptEntry, showThinking: boolean, source: SourceInfo, index: number, speakers?: Speakers, running?: RunningCalls): string {
+function renderEntry(
+  e: TranscriptEntry,
+  showThinking: boolean,
+  source: SourceInfo,
+  index: number,
+  speakers?: Speakers,
+  running?: RunningCalls,
+  progress?: ReadonlyMap<string, RowProgress>,
+): string {
   if (e.role === 'subagent') {
-    return renderSubagent(e, running);
+    return renderSubagent(e, running, progress);
   }
   if (e.role === 'system') {
     const text = e.parts.map((p) => ('text' in p ? p.text : '')).join(' ');
@@ -4570,7 +4594,9 @@ export function renderSideSections(ins: SessionInsights, cwd: string, progress?:
       'Subagents',
       ins.subagents.map((a) => {
         const p = a.agentId ? progress?.get(a.agentId) : undefined;
-        const sub = escapeHtml(a.type) + (p ? ` · ${escapeHtml(progressCounts(p, formatTokens))}` : '');
+        // Who it is (its type, then the model and effort it ran at), then what it did.
+        const model = modelEffortHtml(p, escapeHtml);
+        const sub = escapeHtml(a.type) + (model ? ` · ${model}` : '') + (p ? ` · ${escapeHtml(progressCounts(p, formatTokens))}` : '');
         const tip = p
           ? ` Tokens are counted as in the Tokens tile: ${p.inputTokens.toLocaleString()} prompt tokens in, cache included, and ${p.outputTokens.toLocaleString()} out.`
           : '';
@@ -4692,7 +4718,7 @@ function renderBlocks(session: SessionInfo, entries: readonly TranscriptEntry[],
       html = `<div class="divider day"><span>${escapeHtml(dayLabel(e.timestamp))}</span></div>`;
       lastDay = day;
     }
-    blocks.push(html + renderEntry(e, o.showThinking, source, index, speakers, running));
+    blocks.push(html + renderEntry(e, o.showThinking, source, index, speakers, running, o.subagentProgress));
   }
   return blocks;
 }

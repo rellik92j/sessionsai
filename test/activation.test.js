@@ -1595,7 +1595,12 @@ test('subagent runs render as their own collapsible speakers in the transcript',
     assert.match(blocks[0], /codicon-run-all"><\/i>background<\/span>/);
     assert.match(blocks[0], /Started in the background/);
     assert.doesNotMatch(blocks[0], /88 of 88 pass/);
-    assert.match(blocks[1], /<strong>Subagent<\/strong><time/, 'a one-off agent: generic label, no pill');
+    // A one-off agent: generic label, no pill; its own log names the model it ran on, with no effort recorded (SA-278).
+    assert.match(
+      blocks[1],
+      /<strong>Subagent<\/strong><span class="subagent-model" title="Model: claude-sonnet-5-5 · Effort: not recorded \(its latest request\)">Sonnet 5\.5<\/span><time/,
+      'a one-off agent: generic label, no pill, and the model its log records',
+    );
     assert.match(blocks[1], /Faster search/);
     const handbacks = [...html.matchAll(/<div class="msg subagent handback">[\s\S]*?<\/details>\s*<\/div>\s*<\/div>/g)].map((m) => m[0]);
     assert.equal(handbacks.length, 1);
@@ -7499,7 +7504,11 @@ test("Session details: a subagent's row shows its tokens and tool uses, and its 
     const agentsOf = (html) => /<details class="side-section" data-section="agents"[\s\S]*?<\/details>/.exec(html)?.[0] ?? '';
     const first = agentsOf(state.panels[0].webview.html);
     assert.match(first, /class="side-row subagent-row running" data-cmd="openSubagent" data-arg="a7777777777777777"/);
-    assert.match(first, /<span class="side-sub">general-purpose · 2 tool uses · 6\.2k in · 70 out<\/span>/);
+    // Who it is (its type and the model its log records, with no effort there), then what it did.
+    assert.match(
+      first,
+      /<span class="side-sub">general-purpose · <span class="subagent-model" title="Model: claude-opus-4-1 · Effort: not recorded \(its latest request\)">Opus 4\.1<\/span> · 2 tool uses · 6\.2k in · 70 out<\/span>/,
+    );
     assert.match(first, /<span class="side-step"><i class="codicon codicon-loading codicon-modifier-spin"><\/i><span>Bash: npm test<\/span><\/span>/);
 
     // The run's log grows: only the side panel is sent, with the new step and counts.
@@ -7665,6 +7674,87 @@ test("a foreground subagent still running shows as running on its card and Agent
     assert.doesNotMatch(latestCard(), /Running|No reply recorded/);
     await waitFor(() => /status ok" title="Succeeded"/.test(latestRow()), 'the Agent row to show its result');
     assert.doesNotMatch(latestRow(), RUNNING_ROW);
+    assert.deepEqual(state.errors, []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a subagent's card and Session details row show the model and effort its log records: nothing before its first request, then the latest pair", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-model-effort-'));
+  const projectsDir = path.join(root, 'claude');
+  const registry = path.join(root, 'sessions');
+  const noSources = path.join(root, 'none');
+  const id = '2b2b2b2b-1111-4222-8333-944455556666';
+  const AGENT = 'a9999999999999999';
+  const runLines = fs.readFileSync(path.join(__dirname, 'fixtures', 'claude-code', 'subagent-model-effort.jsonl'), 'utf8').split('\n').filter(Boolean);
+  try {
+    const dir = path.join(projectsDir, 'C--repo');
+    const common = { sessionId: id, cwd: 'C:\\repo', version: '2.1.340', isSidechain: false };
+    writeSession(dir, id, [
+      { ...common, type: 'user', message: { role: 'user', content: 'Have someone review the prices.' }, uuid: 'm1', timestamp: '2026-10-09T08:59:58.000Z' },
+      {
+        ...common,
+        type: 'assistant',
+        effort: 'high',
+        message: {
+          id: 'msg_main_1',
+          role: 'assistant',
+          model: 'claude-opus-5-5',
+          content: [{ type: 'tool_use', id: 'toolu_me_agent', name: 'Agent', input: { subagent_type: 'general-purpose', description: 'Review the price table', prompt: 'Review the price table.' } }],
+          stop_reason: 'tool_use',
+          usage: { input_tokens: 3, output_tokens: 5 },
+        },
+        uuid: 'm2',
+        timestamp: '2026-10-09T08:59:59.000Z',
+      },
+    ]);
+    const sub = path.join(dir, id, 'subagents');
+    fs.mkdirSync(sub, { recursive: true });
+    const runLog = path.join(sub, `agent-${AGENT}.jsonl`);
+    // Only its prompt so far: no request has run, so nothing says which model it is on.
+    fs.writeFileSync(runLog, runLines.slice(0, 1).join('\n') + '\n');
+    fs.writeFileSync(path.join(sub, `agent-${AGENT}.meta.json`), JSON.stringify({ agentType: 'general-purpose', model: 'sonnet', description: 'Review the price table', toolUseId: 'toolu_me_agent' }));
+    relocate(dir, 'C:\\repo', path.join(root, 'repo'));
+    fs.mkdirSync(registry, { recursive: true });
+    const regFile = path.join(registry, `${process.pid}.json`);
+    fs.writeFileSync(regFile, JSON.stringify({ pid: process.pid, sessionId: id, cwd: path.join(root, 'repo'), startedAt: Date.parse('2026-10-09T08:00:00.000Z'), kind: 'interactive', entrypoint: 'cli', status: 'busy' }));
+    const state = { projectsDir, config: { copilotDir: noSources, vscodeUserDir: noSources }, providers: {}, commands: {}, panels: [], panelPosts: [], errors: [], terminals: [] };
+    const { last } = await activateWithSidebar(state);
+    const card = () => last('state').groups.flatMap((g) => g.sessions).find((c) => c.id === `claude:${id}`);
+    await waitFor(() => card()?.live, 'the card to show the session live');
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${id}` });
+    const agentsOf = (html) => /<details class="side-section" data-section="agents"[\s\S]*?<\/details>/.exec(html)?.[0] ?? '';
+    const cardOf = (html) => {
+      const at = html.indexOf('<span class="subagent-desc">Review the price table</span>');
+      return at < 0 ? '' : html.slice(html.lastIndexOf('<div class="msg subagent', at), at);
+    };
+    const page = state.panels[0].webview.html;
+    assert.match(cardOf(page), /subagent-pill running/);
+    assert.doesNotMatch(cardOf(page), /subagent-model/, "before its first request: nothing, and never meta.json's requested model");
+    assert.doesNotMatch(agentsOf(page), /subagent-model|Sonnet/);
+
+    // Its first request: the card is redrawn with the model and effort, and the row shows them too.
+    const patches = () => state.panelPosts.filter((m) => m.type === 'update' && m.patch).flatMap((m) => m.patch.blocks.map((b) => b.html));
+    const latestCard = () => patches().map(cardOf).filter(Boolean).at(-1) ?? '';
+    const sides = () => state.panelPosts.filter((m) => m.type === 'update' && typeof m.side === 'string' && !m.patch).map((m) => agentsOf(m.side));
+    const watcher = state.watchers.find((w) => !w.disposed && w.pattern.pattern === `${id}/subagents/*.jsonl`);
+    fs.appendFileSync(runLog, runLines.slice(1, 4).join('\n') + '\n');
+    watcher.change.forEach((f) => f());
+    await waitFor(() => latestCard().includes('Opus 5.5 · med'), 'the card to show the model and effort');
+    assert.match(
+      latestCard(),
+      /running<\/span><span class="subagent-model" title="Model: claude-opus-5-5 · Effort: medium \(its latest request\)">Opus 5\.5 · med<\/span>(<time[^]*?<\/time>)?<button class="subagent-open"/,
+    );
+    await waitFor(() => sides().some((s) => s.includes('Opus 5.5 · med')), 'the row to show the model and effort');
+    assert.match(sides().at(-1), /<span class="side-sub">general-purpose · <span class="subagent-model"[^>]*>Opus 5\.5 · med<\/span> · 1 tool use · /);
+
+    // A later request on another model and effort: the latest pair shows, the earlier one is in the tooltip.
+    fs.appendFileSync(runLog, runLines.slice(4).join('\n') + '\n');
+    watcher.change.forEach((f) => f());
+    await waitFor(() => sides().at(-1).includes('Sonnet 5.5 · high'), 'the row to follow the change');
+    assert.match(sides().at(-1), /title="Model: claude-sonnet-5-5 · Effort: high \(its latest request\)\nEarlier in this run: Opus 5\.5 · med">Sonnet 5\.5 · high</);
+    await waitFor(() => latestCard().includes('Sonnet 5.5 · high'), 'the card to follow the change');
     assert.deepEqual(state.errors, []);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

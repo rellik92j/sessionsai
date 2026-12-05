@@ -1090,6 +1090,9 @@ async function hookReply(started, n, slowly) {
 
 /** How long a "foreground subagent" turn's subagent spends on each of its steps, so a scenario can see it running. */
 const SUBAGENT_STEP_MS = 2500;
+/** The model and effort the "foreground subagent" turn's subagent runs at, unlike the main session's. */
+const SUBAGENT_MODEL = 'claude-sonnet-5-5';
+const SUBAGENT_EFFORT = 'low';
 /** The reply the "foreground subagent" turn's subagent sends back. */
 const SUBAGENT_REPLY = 'The stand-in notes have three lines.';
 
@@ -1147,10 +1150,12 @@ async function subagentReply(started, n, handsBack = false) {
     appendFileSync(runLog, JSON.stringify({ parentUuid: parent, isSidechain: true, agentId, ...rec, uuid, timestamp: now(), userType: 'external', entrypoint: 'sdk-cli', cwd, sessionId, version: VERSION }) + '\n');
     parent = uuid;
   };
-  const message = (content, stopReason) => assistantMessage(`msg_e2e_${n}s${++k}`, content, stopReason);
+  // The subagent runs on a model and effort of its own, logged on each of its assistant records as Claude Code logs
+  // them (SA-278): message.model and a top-level effort.
+  const message = (content, stopReason) => ({ ...assistantMessage(`msg_e2e_${n}s${++k}`, content, stopReason), model: SUBAGENT_MODEL });
   const step = (name, input, output) => {
     const id = `toolu_e2e_${n}_s${k + 1}`;
-    sidechain({ type: 'assistant', message: message([{ type: 'tool_use', id, name, input }], 'tool_use') });
+    sidechain({ type: 'assistant', message: message([{ type: 'tool_use', id, name, input }], 'tool_use'), effort: SUBAGENT_EFFORT });
     return () => sidechain({ type: 'user', message: { role: 'user', content: [{ tool_use_id: id, type: 'tool_result', content: output }] } });
   };
   sidechain({ type: 'user', message: { role: 'user', content: prompt } });
@@ -1172,7 +1177,7 @@ async function subagentReply(started, n, handsBack = false) {
     done();
   }
   if (!handsBack) {
-    sidechain({ type: 'assistant', message: message([{ type: 'text', text: SUBAGENT_REPLY }], 'end_turn') });
+    sidechain({ type: 'assistant', message: message([{ type: 'text', text: SUBAGENT_REPLY }], 'end_turn'), effort: SUBAGENT_EFFORT });
     finish();
     note('subagent-done', { agentId });
     return closingText(started, `msg_e2e_${n}b`, ['The subagent counted the notes.']);

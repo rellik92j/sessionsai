@@ -3,6 +3,7 @@ import * as fs from 'fs/promises';
 import * as path from 'path';
 import { escapeHtml, formatDateTime } from './format';
 import { parseAgentMessage, records } from './sessionParser';
+import { modelEffortHtml, type ModelEffort } from './subagentProgress';
 
 /**
  * Which sessions are running in a Claude Code process right now, and what they still have running in the background.
@@ -586,6 +587,11 @@ export interface LiveTaskProgress {
   step?: string;
   /** Its latest request's prompt plus output tokens: the figure Claude Code's agent list shows as "↓ N tokens". */
   tokens?: number;
+  /** The model its latest request ran on, and that request's effort, when its log records them. */
+  model?: string;
+  effort?: string;
+  /** Other model and effort pairs earlier requests in the run used, oldest first. */
+  earlier?: ModelEffort[];
 }
 
 const COMPACT = new Intl.NumberFormat('en-US', { notation: 'compact', minimumFractionDigits: 1, maximumFractionDigits: 1 });
@@ -598,8 +604,8 @@ export function agentTokens(n: number): string {
 const TOKENS_TITLE = "Tokens in this run's latest request, prompt and output, as Claude Code's agent list counts them";
 
 /**
- * One running task as one line: icon, name, what it does now, how long it has run, its tokens, and Open run for a
- * subagent. The name and the step are cut with "…" to fit, the whole of each on hover.
+ * One running task as one line: icon, name, what it does now, its model and effort, how long it has run, its tokens,
+ * and Open run for a subagent. The name and the step are cut with "…" to fit, the whole of each on hover.
  */
 function taskRow(t: RunningTask, progress: LiveTaskProgress | undefined, now: number): string {
   const icon = `<i class="codicon codicon-${t.kind === 'shell' ? 'terminal' : 'hubot'}"></i>`;
@@ -609,6 +615,9 @@ function taskRow(t: RunningTask, progress: LiveTaskProgress | undefined, now: nu
   // The name's tooltip carries the step too: in a narrow editor the step is hidden (media/transcript.css).
   const name = `<span class="live-name" title="${escapeHtml(doing ? `${label}\n${doing}` : label)}">${escapeHtml(label)}</span>`;
   const step = doing ? `<span class="live-step" title="${escapeHtml(doing)}">· ${escapeHtml(doing)}</span>` : '<span class="live-step"></span>';
+  // The model and effort its latest request ran at, before the elapsed time: its own flex item, so in a narrow editor
+  // it is cut with "…" before the time and tokens are (media/transcript.css).
+  const model = t.kind === 'agent' ? modelEffortHtml(progress, escapeHtml, 'live-model') : '';
   const meta: string[] = [];
   if (t.since !== undefined) {
     // The page's script ticks it from data-since (media/transcript.js).
@@ -626,7 +635,7 @@ function taskRow(t: RunningTask, progress: LiveTaskProgress | undefined, now: nu
     t.kind === 'agent'
       ? `<button class="subagent-open live-open" data-cmd="openSubagent" data-arg="${escapeHtml(t.id)}" title="Open this run's full log: its tool calls and messages"><i class="codicon codicon-go-to-file"></i>Open run</button>`
       : '';
-  return `<li class="live-task">${icon}${name}${step}${metaHtml}${open}</li>`;
+  return `<li class="live-task">${icon}${name}${step}${model}${metaHtml}${open}</li>`;
 }
 
 /**

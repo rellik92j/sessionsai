@@ -387,6 +387,9 @@ body.header-pinned .topbar { box-shadow: none; background: var(--vscode-editor-b
 }
 .msg-meta strong { color: var(--vscode-foreground); font-weight: 600; }
 .msg-meta time { font-size: 11px; opacity: 0.8; }
+/* A subagent's model and effort (its latest request's), muted and on one line, cut with "…" before anything else is. */
+.subagent-model { color: var(--muted); font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.msg-meta .subagent-model { flex: 0 1 auto; }
 .pill {
   font-size: 10.5px;
   padding: 0 7px;
@@ -1533,6 +1536,9 @@ body.has-composer .fab { bottom: calc(var(--composer-h, 110px) + 12px); }
 .live-elsewhere .live-tasks .live-name { flex: 0 1 auto; min-width: 3em; max-width: 60%; overflow: hidden; text-overflow: ellipsis; }
 .live-elsewhere .live-tasks .live-step { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--muted); }
 .live-elsewhere .live-tasks .live-meta { flex: none; color: var(--muted); font-variant-numeric: tabular-nums; }
+/* The model and effort give way before the elapsed time and tokens do; a "·" joins them to the time after. */
+.live-elsewhere .live-tasks .live-model { flex: 0 1 auto; min-width: 2em; }
+.live-elsewhere .live-tasks .live-model + .live-meta::before { content: '· '; }
 .live-elsewhere .since { color: var(--muted); }
 /* A running subagent's Open run, at the end of its row, in the notice's yellow rather than the block's green. */
 .live-elsewhere .live-tasks .live-open { flex: none; margin-left: 0; color: var(--vscode-foreground); }
