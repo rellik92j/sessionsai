@@ -615,6 +615,7 @@ export const REPORTED_MODE_SOURCE = 'Claude Code reports this mode, not the one 
  * for the model; unset: not known). `defaults.effortUserSkipped`: the user's own top-level `effortLevel`, which Claude
  * Code does not apply to that model (SA-235). `defaults.modelOwn`: no settings file names a model, so a chat with no
  * --model starts on the one Claude Code picks itself, `model` when it has said which.
+ * `lastUsed` (SA-312): which pickers show what the session last ran with, from its log, rather than a default.
  */
 export function chatStateMessage(
   status: ChatStatus | undefined,
@@ -636,6 +637,7 @@ export function chatStateMessage(
     modelOwn?: { model?: string };
   },
   modeSeq = 0,
+  lastUsed?: { mode?: boolean; modeUnoffered?: string; model?: boolean; effort?: boolean; modelDefaultPickable?: boolean },
 ) {
   // SA-266: with no settings level for the model, the level Claude Code reported as the model's own default.
   const own = !defaults?.effort ? defaults?.effortOwn : undefined;
@@ -703,6 +705,14 @@ export function chatStateMessage(
     // Claude Code only: the effort picker's value ('' for Default), and the level to mark as the session's last.
     effort: effort?.picked ?? '',
     usedEffort: effort?.used,
+    // SA-312: with nothing picked and no chat, the pickers start on what the session last ran with, from its log: each
+    // flag says the picker shows that, and the page marks it as last used. `modeUnoffered`: the mode it last ran in when
+    // Chat here does not offer it. `modelDefaultPickable`: Default can be picked over the session's model (no chat yet).
+    modeLastUsed: !status && !!lastUsed?.mode,
+    modeUnoffered: !status ? lastUsed?.modeUnoffered : undefined,
+    modelLastUsed: !status && !!lastUsed?.model,
+    effortLastUsed: !status && !!lastUsed?.effort,
+    modelDefaultPickable: !status && !!lastUsed?.modelDefaultPickable,
     last,
     // Remote Control (Claude Code only): off, turning on, or on with the link to show.
     remote:

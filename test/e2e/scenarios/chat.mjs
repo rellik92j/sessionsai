@@ -4218,18 +4218,17 @@ const SCENARIOS = [
       const all = events(ctx.s, ctx.id);
       assert(all.filter((e) => e.event === 'permission-asked').length === 1, 'asked again after Allow for this session');
       assert(all.filter((e) => e.event === 'start').length === 1, 'the process was restarted, which drops the session grants');
-      // The grant's mode ends with the process: after End chat the picker is back on the mode Claude Code's settings give
-      // (none in the sandbox, so Ask me), and the next chat in this tab starts with no --permission-mode, not in Accept
-      // edits (SA-86).
+      // The grant ends with the process, but the session last ran in Accept edits (its log says so), so after End chat
+      // the picker stays on Accept edits, marked as last used, and the next chat in this tab starts in it (SA-312).
       await click(ctx, '#chat-end');
       await waitEvent(ctx.s, ctx.id, 'exit', undefined, 10_000);
-      await waitFor('the picker to go back to Ask me', async () => (await pickerMode(ctx)) === 'ask', 5_000);
+      await waitFor('the picker to show Accept edits as last used', async () => (await pickerMode(ctx)) === 'acceptEdits' && /\(last used\)/.test(await chatPickerText(await transcript(ctx), 'mode')), 10_000);
       await send(await transcript(ctx), 'Say hello in the next chat.');
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed' && events(ctx.s, ctx.id).filter((x) => x.event === 'turn-end').length >= 3, 15_000);
       const starts = events(ctx.s, ctx.id).filter((e) => e.event === 'start');
       assert(starts.length === 2, `expected a second process, got ${starts.length} starts`);
       const args = starts[1].args;
-      assert(!args.includes('--permission-mode'), `the next chat started in "${argAfter(args, '--permission-mode')}", not in the settings' mode (no flag)`);
+      assert(argAfter(args, '--permission-mode') === 'acceptEdits', `the next chat started in "${argAfter(args, '--permission-mode')}", not in the session's last mode, acceptEdits`);
     },
   },
   {
@@ -4290,6 +4289,55 @@ const SCENARIOS = [
       } finally {
         await setSetting(ctx, 'claudeSessions.chatPermissionMode', undefined);
       }
+    },
+  },
+  {
+    // SA-312: the pickers start on the mode, model and effort the session last ran with, from its log, and a chat
+    // resumes with them; a pick before sending wins.
+    name: 'chat-starts-on-last-used',
+    prompt: 'E2E start the pickers on what the session last used',
+    log: ({ id, cwd }) => {
+      const common = { isSidechain: false, userType: 'external', entrypoint: 'cli', cwd, sessionId: id, version: '2.1.337', gitBranch: 'main' };
+      const at = (ms) => new Date(Date.now() - 86_400_000 + ms).toISOString();
+      const u1 = `${id.slice(0, 8)}-0000-4000-8000-000000003121`;
+      const a1 = `${id.slice(0, 8)}-0000-4000-8000-000000003122`;
+      const records = [
+        { parentUuid: null, ...common, type: 'user', message: { role: 'user', content: 'E2E start the pickers on what the session last used' }, uuid: u1, timestamp: at(0), permissionMode: 'default' },
+        { type: 'permission-mode', permissionMode: 'auto', sessionId: id },
+        {
+          parentUuid: u1,
+          ...common,
+          type: 'assistant',
+          message: { model: 'claude-haiku-5-5', id: `msg_seed_${id.slice(-4)}`, type: 'message', role: 'assistant', content: [{ type: 'text', text: 'Ready when you are.' }], stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 3, output_tokens: 5 } },
+          effort: 'high',
+          uuid: a1,
+          timestamp: at(2000),
+        },
+      ];
+      return records.map((r) => JSON.stringify(r)).join('\n') + '\n';
+    },
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      // Auto, Haiku and High, each marked as last used. The model and level show once Claude Code has said what a chat
+      // with no flag would run on, which they differ from.
+      await waitFor('the mode picker to start on Auto', async () => (await pickerMode(ctx)) === 'auto', 10_000);
+      assert(/\(last used\)/.test(await chatPickerText(await transcript(ctx), 'mode')), `the mode picker reads ${await chatPickerText(await transcript(ctx), 'mode')}`);
+      await waitFor('the model picker to start on Haiku', async () => (await pickerModel(ctx)) === 'claude-haiku-5-5', 15_000);
+      assert(/\(last used\)/.test(await chatPickerText(await transcript(ctx), 'model')), `the model picker reads ${await chatPickerText(await transcript(ctx), 'model')}`);
+      await waitFor('the effort picker to start on High', async () => (await pickerEffort(ctx)) === 'high', 15_000);
+      // Default can be picked over the session's model until a chat starts.
+      const models = await chatPickerEntries(await transcript(ctx), 'model');
+      assert(models.some((m) => m.value === '' && !m.disabled), `the model list has no pickable Default: ${JSON.stringify(models)}`);
+      // A pick before sending wins over the session's level; the rest resume as shown.
+      await pickChatOption(await transcript(ctx), 'effort', 'low');
+      await waitFor('the effort picker to say Low', async () => (await pickerEffort(ctx)) === 'low', 5_000);
+      await send(await transcript(ctx), 'Say hello as before.');
+      const start = await waitEvent(ctx.s, ctx.id, 'start', undefined, 10_000);
+      assert(argAfter(start.args, '--permission-mode') === 'auto', `started in ${argAfter(start.args, '--permission-mode')}, not auto`);
+      assert(argAfter(start.args, '--model') === 'claude-haiku-5-5', `started on ${argAfter(start.args, '--model')}, not claude-haiku-5-5`);
+      assert(argAfter(start.args, '--effort') === 'low', `started at ${argAfter(start.args, '--effort')}, not the picked low`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
     },
   },
   {
