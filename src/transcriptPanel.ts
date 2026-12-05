@@ -44,6 +44,7 @@ import { COPILOT_EXECUTABLE, CopilotChat, DEFAULT_COPILOT_MODE, isCopilotMode } 
 import { killTurnTree, turnSpawnOptions } from './copilotProcess';
 import { CommandsProber } from './commandProbe';
 import { AppliedDefaults, DefaultsProber } from './defaultsProbe';
+import { lastUsedEffort, lastUsedMode, lastUsedModel } from './lastUsed';
 import { e2eEnv, e2eRecord } from './e2eEnv';
 import { listMentionFiles } from './fileMentions';
 import { escapeHtml, formatDateTime, formatTokens, formatUsd } from './format';
@@ -205,14 +206,22 @@ interface TranscriptTab {
    */
   chatBeforePlan?: PermissionMode;
   /**
+   * Claude Code only (SA-312): chatMode is the mode the session last ran in, from its log, not the setting's or Claude
+   * Code's settings'. Set while no mode is picked and no chat runs (resetMode).
+   */
+  chatModeLastUsed?: boolean;
+  /** Claude Code only (SA-312): the mode the session last ran in when Chat here does not offer it, so it starts in another. */
+  chatModeUnoffered?: string;
+  /**
    * The model picked in this tab's model picker (Claude Code only): every chat the tab starts passes it as `--model`,
-   * and a running one switches to it from its next turn. None: Claude Code's own choice, and the picker shows the
-   * session's model.
+   * and a running one switches to it from its next turn. '' is Default picked: no --model. None: nothing picked, so
+   * the model the session last ran on (seedModel, SA-312), else Claude Code's own choice.
    */
   chatModel?: string;
   /**
    * The effort level picked in this tab's effort picker (Claude Code only): every chat the tab starts passes it as
-   * `--effort`, and a running one is set to it from its next turn. None: Default, Claude Code's own level.
+   * `--effort`, and a running one is set to it from its next turn. '' is Default picked: Claude Code's own level. None:
+   * nothing picked, so the level the session last ran at (seedEffort, SA-312), else Default.
    */
   chatEffort?: string;
   /** Streamed text arrives many times a second; the page is redrawn at most this often. */
@@ -508,19 +517,72 @@ function notePlanPick(tab: { chatBeforePlan?: PermissionMode }, picked: string, 
   }
 }
 
-/**
- * What the model picker shows (Claude Code only): what the tab's chat runs on or was switched to, else the model picked
- * in the tab, else the session's own from its log. None when nothing says (a new session before its first reply).
- */
-const shownModel = (tab: TranscriptTab): string | undefined =>
-  isClaude(tab.session) ? (tab.chat?.status.model ?? tab.chatModel ?? (tab.chatDefaults?.model ? undefined : tab.session.model)) : undefined;
+/** What Claude Code reported it applies for a model (DefaultsProber.answer), undefined for the model with no --model. */
+type Probed = (model: string | undefined) => AppliedDefaults | undefined;
 
 /**
- * What the effort picker shows (Claude Code only): the level picked in the tab (none is Default), and the level the
- * session's last request ran at, from its log, which the picker marks as last used.
+ * The model the session last ran on, which the model picker starts on and a chat passes as `--model` while none is
+ * picked (SA-312, lastUsedModel): nothing when it is the one a chat with no --model starts on (Claude Code's settings,
+ * else what `probed` says Claude Code picks itself), or that is not known yet. A new session's tab, and a subagent
+ * run's, have none.
  */
-const shownEffort = (tab: TranscriptTab): { picked?: string; used?: string } | undefined =>
-  isClaude(tab.session) ? { picked: tab.chatEffort, used: tab.session.usage?.effort } : undefined;
+function seedModel(tab: TranscriptTab, probed?: Probed): string | undefined {
+  if (!isClaude(tab.session) || tab.draft || tab.run) {
+    return undefined;
+  }
+  // Until it is known what a chat with no --model starts on, the session's model may well be it: nothing is seeded.
+  const fallback = tab.chatDefaults?.model?.value ?? probed?.(undefined)?.model;
+  return fallback ? lastUsedModel(tab.session, fallback) : undefined;
+}
+
+/** The model a chat the tab starts passes as `--model`: the one picked ('' is Default: none), else the session's last. */
+const chatModelFlag = (tab: TranscriptTab, probed?: Probed): string | undefined =>
+  tab.chatModel !== undefined ? tab.chatModel || undefined : seedModel(tab, probed);
+
+/**
+ * What the model picker shows (Claude Code only): what the tab's chat runs on or was switched to, else the model picked
+ * in the tab ('' is Default), else the one the session last ran on (seedModel), else the session's own from its log
+ * when Claude Code's settings name none. None when nothing says (a new session before its first reply).
+ */
+function shownModel(tab: TranscriptTab, probed?: Probed): string | undefined {
+  if (!isClaude(tab.session)) {
+    return undefined;
+  }
+  if (tab.chat?.status.model) {
+    return tab.chat.status.model;
+  }
+  if (tab.chatModel !== undefined) {
+    return tab.chatModel || undefined;
+  }
+  return seedModel(tab, probed) ?? (tab.chatDefaults?.model ? undefined : tab.session.model);
+}
+
+/**
+ * The level the session's last request ran at, which the effort picker starts on and a chat passes as `--effort` while
+ * none is picked (SA-312, lastUsedEffort): nothing when it is the level a chat with no --effort runs at (`defaults`, as
+ * shownDefaults gives them), or managed settings fix the level.
+ */
+function seedEffort(tab: TranscriptTab, defaults: ReturnType<typeof shownDefaults>): string | undefined {
+  if (!isClaude(tab.session) || tab.draft || tab.run) {
+    return undefined;
+  }
+  // Until the level a chat with no --effort runs at is known (null: Claude Code reports none for the model), the
+  // session's level may well be it: nothing is seeded.
+  const fallback = defaults?.effort?.value ?? defaults?.effortOwn?.level;
+  return fallback !== undefined ? lastUsedEffort(tab.session, fallback, !!defaults?.effortManaged) : undefined;
+}
+
+/** The level a chat the tab starts passes as `--effort`: the one picked ('' is Default: none), else `seed`. */
+const chatEffortFlag = (tab: TranscriptTab, seed: string | undefined): string | undefined =>
+  tab.chatEffort !== undefined ? tab.chatEffort || undefined : seed;
+
+/**
+ * What the effort picker shows (Claude Code only): the level picked in the tab, else `seed`, the level the session last
+ * ran at (none is Default), and the level the session's last request ran at, from its log, which the picker marks as
+ * last used.
+ */
+const shownEffort = (tab: TranscriptTab, seed?: string): { picked?: string; used?: string } | undefined =>
+  isClaude(tab.session) ? { picked: chatEffortFlag(tab, seed), used: tab.session.usage?.effort } : undefined;
 
 /**
  * What Claude Code's settings give the tab's pickers (SA-86): whether the mode is theirs (no mode picked), and the model
@@ -535,7 +597,7 @@ const shownEffort = (tab: TranscriptTab): { picked?: string; used?: string } | u
  * model (`effortUserSkipped`, SA-235); for the model, the one a chat with no --model starts on (`modelOwn`). Asked with
  * undefined for no model. Without `probed`, or before it has an answer, they name no level or model.
  */
-function shownDefaults(tab: TranscriptTab, probed?: (model: string | undefined) => AppliedDefaults | undefined) {
+function shownDefaults(tab: TranscriptTab, probed?: Probed) {
   if (!isClaude(tab.session)) {
     return undefined;
   }
@@ -543,7 +605,7 @@ function shownDefaults(tab: TranscriptTab, probed?: (model: string | undefined) 
   const d = tab.chatDefaults;
   const follows = status ? !!status.modeFromSettings : !!tab.chatFollows;
   const reported = !!status?.modeFromSettings && status.mode !== settingsShownMode(d);
-  const { model, report } = effortModel(tab);
+  const { model, report } = effortModel(tab, probed);
   const { effort, effortOwn, effortUserSkipped, modelOwn } = ownDefaults(d, model, process.env, report, probed);
   return {
     mode: follows,
@@ -567,11 +629,11 @@ function shownDefaults(tab: TranscriptTab, probed?: (model: string | undefined) 
  * the model a chat with no --model starts on): the effort's model when no settings file sets a level for it, and none
  * when no settings file names a model. Only a Claude Code session's own tab has the chips.
  */
-function defaultsWanted(tab: TranscriptTab): Set<string | undefined> {
+function defaultsWanted(tab: TranscriptTab, probed?: Probed): Set<string | undefined> {
   if (tab.run || !isClaude(tab.session)) {
     return new Set();
   }
-  const { model, report } = effortModel(tab);
+  const { model, report } = effortModel(tab, probed);
   return ownDefaultsWanted(tab.chatDefaults, model, process.env, report);
 }
 
@@ -581,8 +643,8 @@ function defaultsWanted(tab: TranscriptTab): Set<string | undefined> {
  * `report` is set when the model is the one the chat reported (SA-237), so an alias key in `modelSettings` can match it
  * by family, with the alias it was started on or switched to.
  */
-function effortModel(tab: TranscriptTab): { model?: string; report?: ModelReport } {
-  const model = shownModel(tab) ?? tab.chatDefaults?.model?.value;
+function effortModel(tab: TranscriptTab, probed?: Probed): { model?: string; report?: ModelReport } {
+  const model = shownModel(tab, probed) ?? tab.chatDefaults?.model?.value;
   const id = (tab.chat ?? tab.ending)?.status.modelId;
   if (!model || !id) {
     return { model };
@@ -611,14 +673,40 @@ const settingsShownMode = (d: ClaudeDefaults | undefined): string => {
 /**
  * Sets a tab's starting mode from the `claudeSessions.chatPermissionMode` setting, and reads Claude Code's settings for
  * the session: as the tab opens, and as it switches to a session with no mode picked. A Plan picked earlier in the tab
- * no longer stands, so a chat that starts in Plan from the setting approves its plan into Ask me (SA-189).
+ * no longer stands, so a chat that starts in Plan from the setting approves its plan into Ask me (SA-189). The mode the
+ * session last ran in wins over the setting (resetMode, SA-312).
  */
-function applyStartMode(tab: Pick<TranscriptTab, 'chatMode' | 'chatFollows' | 'chatDefaults' | 'chatBeforePlan'>, session: SessionInfo): void {
-  tab.chatBeforePlan = undefined;
+function applyStartMode(tab: ModeFields, session: SessionInfo): void {
   tab.chatDefaults = readDefaults(session);
+  resetMode(tab, session);
+}
+
+type ModeFields = Pick<TranscriptTab, 'chatMode' | 'chatFollows' | 'chatDefaults' | 'chatBeforePlan' | 'chatModeLastUsed' | 'chatModeUnoffered' | 'draft' | 'run'>;
+
+/**
+ * Sets a tab's mode as no pick has it, from the Claude Code settings it last read: the mode the session last ran in,
+ * from its log (SA-312), which wins over the `claudeSessions.chatPermissionMode` setting; else the setting's mode, or
+ * Claude Code's settings' when the setting follows them. A mode the session ran in that Chat here does not offer is
+ * never started in (lastUsedMode), and is kept for the picker's tooltip.
+ */
+function resetMode(tab: ModeFields, session: SessionInfo): void {
+  tab.chatBeforePlan = undefined;
+  tab.chatModeLastUsed = undefined;
+  tab.chatModeUnoffered = undefined;
   const start = defaultChatMode(session);
   tab.chatFollows = start === FOLLOW_CLAUDE_CODE;
   tab.chatMode = tab.chatFollows ? settingsShownMode(tab.chatDefaults) : start;
+  if (!isClaude(session) || tab.draft || tab.run) {
+    return;
+  }
+  const last = lastUsedMode(session, tab.chatMode);
+  tab.chatModeUnoffered = last.unoffered;
+  if (last.mode) {
+    tab.chatMode = last.mode;
+    tab.chatFollows = false;
+    tab.chatModeLastUsed = true;
+    tab.chatBeforePlan = last.beforePlan;
+  }
 }
 
 /**
@@ -1803,7 +1891,10 @@ export class TranscriptPanels {
         tab.chatMode = kept;
         // What Claude Code's settings give may have changed since the tab read them.
         tab.chatDefaults = readDefaults(session);
-        if (tab.chatFollows && !tab.chat) {
+        if (!tab.chatModePicked && !tab.chat && isClaude(session)) {
+          // No mode picked: the one the session last ran in may have moved on too (SA-312).
+          resetMode(tab, session);
+        } else if (tab.chatFollows && !tab.chat) {
           tab.chatMode = settingsShownMode(tab.chatDefaults);
         }
       }
@@ -2194,14 +2285,19 @@ export class TranscriptPanels {
           if (isClaude(tab.session) && isChatModel(msg.model)) {
             tab.chatModel = msg.model;
             tab.chat?.setModel?.(msg.model);
+          } else if (isClaude(tab.session) && msg.model === '' && !tab.chat) {
+            // Default, over the model the session last ran on (SA-312): the next chat starts with no --model. The tab's
+            // chat has no way back to that, so while it has one it is not taken.
+            tab.chatModel = '';
           }
           this.postChat(tab);
           break;
         case 'chatEffort':
-          // The effort picker (Claude Code only): '' is Default. The next turn runs at it, here and in later chats.
+          // The effort picker (Claude Code only): '' is Default, kept as a pick so it wins over the level the session
+          // last ran at (SA-312). The next turn runs at it, here and in later chats.
           if (isClaude(tab.session) && (msg.effort === '' || isChatEffort(msg.effort))) {
-            tab.chatEffort = msg.effort || undefined;
-            tab.chat?.setEffort?.(tab.chatEffort);
+            tab.chatEffort = msg.effort;
+            tab.chat?.setEffort?.(tab.chatEffort || undefined);
           }
           this.postChat(tab);
           break;
@@ -2462,7 +2558,7 @@ export class TranscriptPanels {
         sessionId: session.id,
         onChange: () => {
           // A model Claude Code refused is put back in the chat: the tab's next chat must not start on it either.
-          if (tab.chat instanceof ClaudeChat && tab.chatModel !== undefined) {
+          if (tab.chat instanceof ClaudeChat && tab.chatModel) {
             tab.chatModel = tab.chat.chosenModel;
           }
           const changed = made ?? tab.chat;
@@ -2491,6 +2587,9 @@ export class TranscriptPanels {
         tab.chatMode = settingsShownMode(tab.chatDefaults);
       }
       const mode = tab.chatMode;
+      // With nothing picked, the model and level the session last ran on (SA-312), as the pickers show them.
+      const probed: Probed = (m) => this.defaultsProber.answer(m);
+      const effortSeed = seedEffort(tab, shownDefaults(tab, probed));
       tab.chat =
         sourceOf(session) === 'copilot-cli'
           ? new CopilotChat({ ...common, mode: isCopilotMode(mode) ? mode : DEFAULT_COPILOT_MODE, launch: () => copilotLaunch(tab.session), spawn: spawnCopilot })
@@ -2510,8 +2609,8 @@ export class TranscriptPanels {
               settingsMode: tab.chatFollows && isClaude(session) ? (tab.chatDefaults?.mode?.value ?? 'default') : undefined,
               beforePlan: tab.chatBeforePlan,
               // A new session's tab included: the model picked before the first message applies from the first turn.
-              model: tab.chatModel,
-              effort: tab.chatEffort,
+              model: chatModelFlag(tab, probed),
+              effort: chatEffortFlag(tab, effortSeed),
               // The agent a new session starts as; a resumed one keeps the agent it started as.
               agent: tab.draft?.agent,
               launch: () => chatLaunch(tab.session, !!tab.draft),
@@ -2776,8 +2875,22 @@ export class TranscriptPanels {
 
   /** The chat bar's state message: the pickers, the state line, Remote Control, and whether the session is out (SA-218). */
   private chatState(tab: TranscriptTab, status: SessionChat['status'] | undefined) {
+    const probed: Probed = (m) => this.defaultsProber.answer(m);
+    const defaults = this.chatDefaults(tab);
+    const effortSeed = seedEffort(tab, defaults);
+    // What the pickers show from the session's log (SA-312), marked as last used while no chat runs and nothing is picked.
+    const idle = !tab.chat && !tab.ending && isClaude(tab.session);
+    const lastUsed = idle
+      ? {
+          mode: !!tab.chatModeLastUsed && !tab.chatModePicked,
+          modeUnoffered: tab.chatModePicked ? undefined : tab.chatModeUnoffered,
+          model: tab.chatModel === undefined && !!seedModel(tab, probed),
+          effort: tab.chatEffort === undefined && !!effortSeed,
+          modelDefaultPickable: true,
+        }
+      : undefined;
     return {
-      ...chatStateMessage(status, tab.chatMode, tab.waiting?.length ?? 0, !!tab.remoteStarting, shownModel(tab), shownEffort(tab), this.chatDefaults(tab), tab.chatModeSeq),
+      ...chatStateMessage(status, tab.chatMode, tab.waiting?.length ?? 0, !!tab.remoteStarting, shownModel(tab, probed), shownEffort(tab, effortSeed), defaults, tab.chatModeSeq, lastUsed),
       terminalOut: this.terminalOut.has(sessionKey(tab.session)),
     };
   }
@@ -2806,7 +2919,7 @@ export class TranscriptPanels {
    * leaves the chips saying whose default it is, without the level or model.
    */
   private chatDefaults(tab: TranscriptTab): ReturnType<typeof shownDefaults> {
-    const wanted = defaultsWanted(tab);
+    const wanted = defaultsWanted(tab, (m) => this.defaultsProber.answer(m));
     if (wanted.size && !tab.disposed) {
       const stamp = this.defaultsStamp();
       for (const model of wanted) {
@@ -2910,6 +3023,11 @@ export class TranscriptPanels {
       for (const t of new Set([tab, ...this.tabs()])) {
         if (t.ending === chat) {
           t.ending = undefined;
+          // With no mode picked, the next chat starts in the mode the ended one left the session in (SA-312).
+          if (!t.disposed && !t.chat && !t.chatModePicked && !t.run && isClaude(t.session)) {
+            t.session = this.model.find(sessionKey(t.session)) ?? t.session;
+            resetMode(t, t.session);
+          }
           this.postChat(t);
         }
       }
@@ -3277,7 +3395,10 @@ export class TranscriptPanels {
       this.terminalEnded(out.terminal, true);
     }
     // The tab's own picks go with it; a mode does not, as the terminal may be where the user goes to change it.
-    const started = await this.hooks.continueInTerminal(session, { model: tab.chatModel, effort: tab.chatEffort });
+    // With nothing picked, the model and level the session last ran on, as the pickers show them (SA-312).
+    const probed: Probed = (m) => this.defaultsProber.answer(m);
+    const overrides = { model: chatModelFlag(tab, probed), effort: chatEffortFlag(tab, seedEffort(tab, shownDefaults(tab, probed))) };
+    const started = await this.hooks.continueInTerminal(session, overrides);
     if (!started || started === 'shown') {
       return;
     }
@@ -3487,7 +3608,10 @@ export class TranscriptPanels {
       }
       // What the terminal changed in Claude Code's settings shows on the pickers' defaults; picks made here stay.
       t.chatDefaults = readDefaults(t.session);
-      if (t.chatFollows && !t.chat) {
+      if (!t.chatModePicked && !t.chat && isClaude(t.session)) {
+        // The mode the session last ran in may be the terminal's now (SA-312).
+        resetMode(t, t.session);
+      } else if (t.chatFollows && !t.chat) {
         t.chatMode = settingsShownMode(t.chatDefaults);
       }
       if (early && t === out.tab) {
@@ -3658,6 +3782,10 @@ export class TranscriptPanels {
       // The session's stats come from the model, which has re-read the log by the time it fires.
       if (!run) {
         tab.session = this.model.find(sessionKey(tab.session)) ?? tab.session;
+        // With no mode picked and no chat, the mode follows the one the session last ran in, wherever it ran (SA-312).
+        if (!tab.chatModePicked && !tab.chat && !tab.ending && isClaude(tab.session)) {
+          resetMode(tab, tab.session);
+        }
       }
     }
     const session = tab.session;

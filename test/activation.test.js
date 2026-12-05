@@ -6288,6 +6288,137 @@ test('Chat here starts in the mode claudeSessions.chatPermissionMode names, read
   }
 });
 
+test('Chat here pickers start on the mode, model and effort the session last ran with; a pick wins, and none recorded keeps the defaults (SA-312)', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-last-used-'));
+  const projectsDir = path.join(root, 'claude');
+  const repo = path.join(root, 'repo');
+  const ids = ['8a8a8a8a-1111-4222-8333-944455553121', '8a8a8a8a-1111-4222-8333-944455553122', '8a8a8a8a-1111-4222-8333-944455553123'];
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const spawned = [];
+  cp.spawn = (exe, args, opts) => {
+    if (exe !== process.execPath || !args.includes('--input-format')) {
+      return realSpawn(exe, args, opts);
+    }
+    spawned.push(args);
+    return realSpawn(process.execPath, ['-e', ''], opts);
+  };
+  const names = ['ANTHROPIC_MODEL', 'CLAUDE_CODE_EFFORT_LEVEL'];
+  const savedEnv = Object.fromEntries(names.map((k) => [k, process.env[k]]));
+  for (const k of names) delete process.env[k];
+  try {
+    // Claude Code's settings name the model and level, so the defaults are known without asking Claude Code.
+    fs.mkdirSync(path.join(repo, '.claude'), { recursive: true });
+    fs.writeFileSync(path.join(repo, '.claude', 'settings.json'), JSON.stringify({ model: 'opus', effortLevel: 'medium' }));
+    const old = new Date(Date.now() - 60_000);
+    const t = old.toISOString();
+    const logs = [
+      // Last ran in Auto, on Haiku, at High.
+      (i) => [
+        { type: 'user', message: { content: `Last used ${i}` }, cwd: repo, uuid: `lu-${i}-1`, timestamp: t, permissionMode: 'default' },
+        { type: 'permission-mode', permissionMode: 'auto' },
+        { type: 'assistant', message: { id: `m${i}`, model: 'claude-haiku-5-5', content: [{ type: 'text', text: 'Ready.' }], usage: { input_tokens: 5, output_tokens: 2 } }, effort: 'high', uuid: `lu-${i}-2`, timestamp: t },
+      ],
+      null,
+      // Nothing recorded but the default model.
+      (i) => [
+        { type: 'user', message: { content: `Last used ${i}` }, cwd: repo, uuid: `lu-${i}-1`, timestamp: t },
+        { type: 'assistant', message: { id: `m${i}`, model: 'claude-opus-5-5', content: [{ type: 'text', text: 'Ready.' }], usage: { input_tokens: 5, output_tokens: 2 } }, uuid: `lu-${i}-2`, timestamp: t },
+      ],
+    ];
+    for (const [i, id] of ids.entries()) {
+      const log = path.join(projectsDir, 'C--repo', `${id}.jsonl`);
+      writeSession(path.dirname(log), id, (logs[i] ?? logs[0])(i));
+      fs.utimesSync(log, old, old);
+    }
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none'), claudeCommand: process.execPath },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    await activateWithSidebar(state);
+    const pageState = (panel) => JSON.parse(/"state":(\{[^{}]*\})/.exec(panel.webview.html.replace(/&quot;/g, '"'))[1]);
+    const flag = (args, name) => (args.includes(name) ? args[args.lastIndexOf(name) + 1] : undefined);
+    const send = async (panel, permissionMode) => {
+      const n = spawned.length;
+      await panel.onMessage({ command: 'chatSend', text: 'hello', permissionMode });
+      await waitFor(() => spawned.length === n + 1, 'Claude Code to start');
+      return spawned[n];
+    };
+
+    // The pickers start on Auto, Haiku and High, each marked as last used, and the first message resumes with them.
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ids[0]}` }, true);
+    const a = state.panels[0];
+    const s = pageState(a);
+    assert.equal(s.mode, 'auto');
+    assert.equal(s.modeLastUsed, true);
+    assert.equal(s.modeDefault, false);
+    assert.equal(s.model, 'claude-haiku-5-5');
+    assert.equal(s.modelLastUsed, true);
+    assert.equal(s.modelDefaultPickable, true);
+    assert.equal(s.effort, 'high');
+    assert.equal(s.effortLastUsed, true);
+    // The settings' own values still name the Default entries.
+    assert.equal(s.defaultModel, 'opus');
+    assert.equal(s.defaultEffort, 'medium');
+    const first = await send(a, 'auto');
+    assert.equal(flag(first, '--permission-mode'), 'auto');
+    assert.equal(flag(first, '--model'), 'claude-haiku-5-5');
+    assert.equal(flag(first, '--effort'), 'high');
+
+    // Picks before sending win, Default included: no --model and no --effort.
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ids[1]}` }, true);
+    const b = state.panels[1];
+    assert.equal(pageState(b).model, 'claude-haiku-5-5');
+    state.panelPosts.length = 0;
+    await b.onMessage({ command: 'chatMode', mode: 'acceptEdits', seq: 1 });
+    await b.onMessage({ command: 'chatModel', model: '' });
+    await b.onMessage({ command: 'chatEffort', effort: '' });
+    const picked = state.panelPosts.filter((m) => m.type === 'chatState').at(-1);
+    assert.equal(picked.mode, 'acceptEdits');
+    assert.equal(picked.modeLastUsed, false);
+    assert.equal(picked.model, undefined);
+    assert.equal(picked.modelLastUsed, false);
+    assert.equal(picked.effort, '');
+    assert.equal(picked.effortLastUsed, false);
+    const second = await send(b, 'acceptEdits');
+    assert.equal(flag(second, '--permission-mode'), 'acceptEdits');
+    assert.equal(flag(second, '--model'), undefined);
+    assert.equal(flag(second, '--effort'), undefined);
+
+    // Nothing recorded, and the default model: the pickers show the defaults, and no flag is passed.
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ids[2]}` }, true);
+    const c = state.panels[2];
+    const n = pageState(c);
+    assert.equal(n.mode, 'ask');
+    assert.equal(n.modeDefault, true);
+    assert.equal(n.modeLastUsed, false);
+    assert.equal(n.model, undefined);
+    assert.equal(n.modelLastUsed, false);
+    assert.equal(n.effort, '');
+    assert.equal(n.effortLastUsed, false);
+    const third = await send(c, 'ask');
+    assert.equal(flag(third, '--permission-mode'), undefined);
+    assert.equal(flag(third, '--model'), undefined);
+    assert.equal(flag(third, '--effort'), undefined);
+    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
+    assert.deepEqual(state.errors, []);
+  } finally {
+    cp.spawn = realSpawn;
+    for (const k of names) {
+      if (savedEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedEnv[k];
+    }
+    await stopStandInsAndRemove(root);
+  }
+});
+
 test('A chat that starts in Plan from the setting approves its plan into Ask me, whatever Plan was once picked over in the tab (SA-189)', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-plan-start-'));
   const projectsDir = path.join(root, 'claude');
@@ -6706,7 +6837,8 @@ test('The e2e stand-in variables for claude and the managed settings folder coun
     const log = path.join(projectsDir, 'C--repo', `${id}.jsonl`);
     writeSession(path.dirname(log), id, [
       { type: 'user', message: { content: 'Stand-in variables test' }, cwd: repo, uuid: 'e2e-1', timestamp: old.toISOString() },
-      { type: 'assistant', message: { id: 'm1', model: 'claude-haiku-4-5', content: [{ type: 'text', text: 'Ready.' }] }, uuid: 'e2e-2', timestamp: old.toISOString() },
+      // The model the settings' alias stands for, so the session's last model (SA-312) is not another one to start on.
+      { type: 'assistant', message: { id: 'm1', model: 'claude-haiku-5-5', content: [{ type: 'text', text: 'Ready.' }] }, uuid: 'e2e-2', timestamp: old.toISOString() },
     ]);
     fs.utimesSync(log, old, old);
     // Production is 1 and Development 2 in the fake's ExtensionMode, as in VS Code's.
