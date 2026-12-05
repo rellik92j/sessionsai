@@ -2520,13 +2520,13 @@ const SCENARIOS = [
       const frame = await openTranscript(ctx);
       await chatHere(frame);
       await send(frame, 'Start a long foreground subagent to count the notes.');
-      const { agentId } = await waitEvent(ctx.s, ctx.id, 'subagent-running', undefined, 20_000);
+      const first = await waitEvent(ctx.s, ctx.id, 'subagent-running', undefined, 20_000);
       /**
        * Sets the card's column (what its container query measures) to `px` and reads its speaker line as drawn: each
        * part's box and whether its text is cut, the rows it makes (parts centred on one height), and Stop and Open run.
        * Set on every call, in case the page has been drawn afresh.
        */
-      const line = async (px) =>
+      const line = async (agentId, px) =>
         (await transcript(ctx)).evaluate(
           ({ id, w }) => {
             const msg = [...document.querySelectorAll('.conversation .msg.subagent')].find((m) => m.querySelector(`[data-arg="${id}"]`));
@@ -2566,38 +2566,52 @@ const SCENARIOS = [
           },
           { id: agentId, w: px },
         );
-      await waitFor('Stop on the running card', async () => !!(await line(700))?.stopWidth, 15_000);
-      // Wide: one line, every label shown.
-      const wide = await line(700);
-      assert(wide.rows === 1 && !wide.overlap && wide.inside, `at 700 px the line is not one clean line: ${JSON.stringify(wide)}`);
-      assert(wide.stopWidth > 35 && wide.openWidth > 50, `at 700 px Stop or Open run lost its label: ${JSON.stringify(wide)}`);
-      // The running pill and the model chip (this subagent has no type, so no "subagent" pill).
-      assert(wide.pills.length >= 2 && wide.pills.every((p) => !p.cut), `at 700 px a pill or the chip is cut: ${JSON.stringify(wide)}`);
-      const pillHeight = Math.max(...wide.pills.map((p) => p.height));
-      // Narrow (a 300 px column) and narrower: the pills stay whole, Stop and Open run are their icons, and what does
-      // not fit wraps whole with nothing overlapping or past the end of the line.
-      for (const px of [300, 200]) {
-        const narrow = await line(px);
-        const where = `at ${px} px: ${JSON.stringify(narrow)}`;
-        assert(Math.abs(narrow.width - px) <= 1, `the column did not narrow ${where}`);
-        assert(narrow.pills.length === wide.pills.length && narrow.pills.every((p) => !p.cut && p.height <= pillHeight + 1), `a pill or the chip is cut or on two lines ${where}`);
-        assert(!narrow.overlap && narrow.inside, `parts overlap or stick out ${where}`);
-        assert(narrow.rows <= (px === 300 ? 2 : 3), `the line breaks into too many rows ${where}`);
-        assert(narrow.stopWidth > 0 && narrow.stopWidth < wide.stopWidth - 15, `Stop is not its icon ${where}`);
-        assert(narrow.openWidth > 0 && narrow.openWidth < wide.openWidth - 20 && narrow.openLast, `Open run is not its icon at the end ${where}`);
-        assert(narrow.stopLabel === 'Stop subagent "Count the stand-in notes"' && /Open this run/.test(narrow.openTip), `the names and tooltips ${where}`);
-      }
-      // Both icons are still reached by their names.
-      await line(300);
-      const now = await transcript(ctx);
-      const byName = {
-        open: await now.locator(`.conversation .subagent-open[data-arg="${agentId}"]`).and(now.getByRole('button', { name: 'Open run' })).count(),
-        stop: await now.locator(`.conversation .subagent-stop[data-arg="${agentId}"]`).and(now.getByRole('button', { name: 'Stop subagent "Count the stand-in notes"' })).count(),
+      /**
+       * One running card through 700, 300 and 200 px. A typed one (SA-298) has the "subagent" pill too, so its line is
+       * the widest the card makes: type pill, running pill, model chip, Stop, time, Open run.
+       */
+      const measure = async (agentId, name, typed) => {
+        const extra = typed ? 1 : 0;
+        await waitFor(`Stop on the running ${name} card`, async () => !!(await line(agentId, 700))?.stopWidth, 15_000);
+        // Wide: one line, every label shown.
+        const wide = await line(agentId, 700);
+        assert(wide.rows === 1 && !wide.overlap && wide.inside, `${name}, at 700 px the line is not one clean line: ${JSON.stringify(wide)}`);
+        assert(wide.stopWidth > 35 && wide.openWidth > 50, `${name}, at 700 px Stop or Open run lost its label: ${JSON.stringify(wide)}`);
+        // The running pill and the model chip, and for a typed subagent the "subagent" pill as well.
+        assert(wide.pills.length >= 2 + extra && wide.pills.every((p) => !p.cut), `${name}, at 700 px a pill or the chip is cut: ${JSON.stringify(wide)}`);
+        assert(wide.pills.some((p) => p.text === 'subagent') === typed, `${name}: the "subagent" pill is ${typed ? 'missing' : 'there'}: ${JSON.stringify(wide)}`);
+        const pillHeight = Math.max(...wide.pills.map((p) => p.height));
+        // Narrow (a 300 px column) and narrower: the pills stay whole, Stop and Open run are their icons, and what does
+        // not fit wraps whole with nothing overlapping or past the end of the line.
+        for (const px of [300, 200]) {
+          const narrow = await line(agentId, px);
+          const where = `${name}, at ${px} px: ${JSON.stringify(narrow)}`;
+          assert(Math.abs(narrow.width - px) <= 1, `the column did not narrow ${where}`);
+          assert(narrow.pills.length === wide.pills.length && narrow.pills.every((p) => !p.cut && p.height <= pillHeight + 1), `a pill or the chip is cut or on two lines ${where}`);
+          assert(!narrow.overlap && narrow.inside, `parts overlap or stick out ${where}`);
+          assert(narrow.rows <= (px === 300 ? 2 : 3), `the line breaks into too many rows ${where}`);
+          assert(narrow.stopWidth > 0 && narrow.stopWidth < wide.stopWidth - 15, `Stop is not its icon ${where}`);
+          assert(narrow.openWidth > 0 && narrow.openWidth < wide.openWidth - 20 && narrow.openLast, `Open run is not its icon at the end ${where}`);
+          assert(narrow.stopLabel === `Stop ${name} "Count the stand-in notes"` && /Open this run/.test(narrow.openTip), `the names and tooltips ${where}`);
+        }
+        // Both icons are still reached by their names.
+        await line(agentId, 300);
+        const now = await transcript(ctx);
+        const byName = {
+          open: await now.locator(`.conversation .subagent-open[data-arg="${agentId}"]`).and(now.getByRole('button', { name: 'Open run' })).count(),
+          stop: await now.locator(`.conversation .subagent-stop[data-arg="${agentId}"]`).and(now.getByRole('button', { name: `Stop ${name} "Count the stand-in notes"` })).count(),
+        };
+        assert(byName.open === 1 && byName.stop === 1, `${name}: Stop or Open run is not reachable by its name when narrow: ${JSON.stringify(byName)}`);
+        // Stop the subagent rather than wait out its minute, and let the turn end.
+        await confirmStop(ctx, () => click(ctx, `.conversation .msg.subagent .subagent-stop[data-arg="${agentId}"]`), `${name} "Count the stand-in notes"`, 'Stop Subagent');
+        await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 15_000);
       };
-      assert(byName.open === 1 && byName.stop === 1, `Stop or Open run is not reachable by its name when narrow: ${JSON.stringify(byName)}`);
-      // Stop the subagent rather than wait out its minute, and let the turn end.
-      await confirmStop(ctx, () => click(ctx, `.conversation .msg.subagent .subagent-stop[data-arg="${agentId}"]`), 'subagent "Count the stand-in notes"', 'Stop Subagent');
-      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 15_000);
+      // A subagent with no type: no "subagent" pill.
+      await measure(first.agentId, 'subagent', false);
+      // One with a type: the widest form of the line.
+      await send(await transcript(ctx), 'Start a long foreground subagent with a type to count the notes.');
+      const typed = await waitEvent(ctx.s, ctx.id, 'subagent-running', (e) => e.agentId !== first.agentId, 20_000);
+      await measure(typed.agentId, 'release-checker', true);
     },
   },
   {

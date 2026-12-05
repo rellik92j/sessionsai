@@ -1230,17 +1230,19 @@ async function nestedSubagent(dir, n, parentId, parentSidechain, parentMessage, 
  * and a replay with `isSynthetic` (noted as `handback`). The turn then goes on with a Bash call that runs
  * HANDBACK_TOOL_MS before its closing text, so a scenario can check the chat still shows it running.
  */
-async function subagentReply(started, n, handsBack = false, long = false, nested = false) {
+async function subagentReply(started, n, handsBack = false, long = false, nested = false, typed = false) {
   const toolUseId = `toolu_e2e_${n}`;
   const agentId = `ae2e${sessionId.replace(/[^a-f0-9]/g, '').slice(-8)}${String(n).padStart(4, '0')}`;
   const description = 'Count the stand-in notes';
   const prompt = 'Count the lines in the stand-in notes.';
+  // A typed subagent (SA-298) is a named agent, so its card shows the type's name and a "subagent" pill.
+  const agentType = typed ? 'release-checker' : 'general-purpose';
   const pointer = `This agent's report was delivered to you as a message from "${agentId}" (its SubagentHandback call). Read it there; it is not repeated here.`;
   const finish = toolCall(
     `msg_e2e_${n}a`,
     toolUseId,
     'Agent',
-    { subagent_type: 'general-purpose', description, prompt, ...(handsBack ? { run_in_background: false } : {}) },
+    { subagent_type: agentType, description, prompt, ...(handsBack ? { run_in_background: false } : {}) },
     {
       type: 'tool_result',
       tool_use_id: toolUseId,
@@ -1250,8 +1252,8 @@ async function subagentReply(started, n, handsBack = false, long = false, nested
       ],
     },
     {
-      log: { toolUseResult: { status: 'completed', agentId, agentType: 'general-purpose', ...(handsBack ? { handback: 'send', handbackReport: { text: SUBAGENT_REPLY } } : {}) } },
-      out: { tool_use_result: { status: 'completed', agentId, agentType: 'general-purpose', ...(handsBack ? { handback: 'send', handbackReport: { text: SUBAGENT_REPLY } } : {}) } },
+      log: { toolUseResult: { status: 'completed', agentId, agentType, ...(handsBack ? { handback: 'send', handbackReport: { text: SUBAGENT_REPLY } } : {}) } },
+      out: { tool_use_result: { status: 'completed', agentId, agentType, ...(handsBack ? { handback: 'send', handbackReport: { text: SUBAGENT_REPLY } } : {}) } },
     },
   );
   if (handsBack) {
@@ -1261,7 +1263,7 @@ async function subagentReply(started, n, handsBack = false, long = false, nested
   const dir = path.join(path.dirname(logFile), sessionId, 'subagents');
   mkdirSync(dir, { recursive: true });
   const runLog = path.join(dir, `agent-${agentId}.jsonl`);
-  writeFileSync(path.join(dir, `agent-${agentId}.meta.json`), JSON.stringify({ agentType: 'general-purpose', isBuiltIn: true, description, toolUseId, spawnDepth: 1 }));
+  writeFileSync(path.join(dir, `agent-${agentId}.meta.json`), JSON.stringify({ agentType, isBuiltIn: !typed, description, toolUseId, spawnDepth: 1 }));
   let parent = null;
   let k = 0;
   const sidechain = (rec) => {
@@ -1714,7 +1716,14 @@ async function runTurn(text, blocks, composed = false) {
   } else if (/\bhook\b/i.test(text)) {
     await hookReply(started, n, /slowly/i.test(text));
   } else if (/\bforeground subagent\b/i.test(text)) {
-    await subagentReply(started, n, /\bhands back\b/i.test(text), /\blong foreground subagent\b/i.test(text), /\bnested foreground subagent\b/i.test(text));
+    await subagentReply(
+      started,
+      n,
+      /\bhands back\b/i.test(text),
+      /\blong foreground subagent\b/i.test(text),
+      /\bnested foreground subagent\b/i.test(text),
+      /\bwith a type\b/i.test(text),
+    );
   } else if (/\bbackground agent\b/i.test(text)) {
     await backgroundAgentReply(started, n);
   } else if (/\bmessageable agent\b/i.test(text)) {
