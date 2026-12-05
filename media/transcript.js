@@ -410,6 +410,8 @@
     const CLAUDE_DEFAULT = '(Claude Code default)';
     /** What the effort picker adds to the level managed settings fix (SA-236). */
     const MANAGED = '(managed settings)';
+    /** What the pickers add to what the session last ran with, from its log (SA-312). */
+    const LAST_USED = '(last used)';
     /** An effort level as the picker names it: Low, Medium, High, Extra high (Claude Code's `xhigh`), Max. */
     const effortName = (v) => (v === 'xhigh' ? 'Extra high' : v ? v.charAt(0).toUpperCase() + v.slice(1) : v);
     /** What an effort level's tooltip in the list says besides its note. */
@@ -446,22 +448,27 @@
      */
     function renderMode(s) {
       if (!modePick) return;
-      if (pendingMode) s = { ...s, mode: pendingMode.value, modeDefault: false };
+      if (pendingMode) s = { ...s, mode: pendingMode.value, modeDefault: false, modeLastUsed: false, modeUnoffered: undefined };
       const value = s.mode || modePick.value;
       modePick.entries = modePick.entries.filter((e) => !e.unlisted || e.value === value);
       if (value && !modePick.entries.some((e) => e.value === value)) {
         modePick.entries.push({ value, label: value, unlisted: true, disabled: true, title: 'A mode Claude Code runs in by its own settings. It cannot be picked here.' });
       }
-      for (const e of modePick.entries) e.note = s.modeDefault && e.value === value ? CLAUDE_DEFAULT : '';
+      // SA-312: the mode the session last ran in, from its log, is marked as last used.
+      for (const e of modePick.entries) e.note = e.value !== value ? '' : s.modeLastUsed ? LAST_USED : s.modeDefault ? CLAUDE_DEFAULT : '';
       modePick.value = value;
+      const shownLabel = (modePick.entries.find((e) => e.value === value) || {}).label || value;
       // No settings file sets one (SA-266): the mode is Claude Code's built-in one, and no file is named.
-      modePick.lines = s.modeDefault
-        ? [
-            s.modeBuiltIn || !s.modeSource
-              ? "No mode picked, and none of Claude Code's settings files sets permissions.defaultMode, so Claude Code starts in its built-in default mode. Picking a mode applies to this chat from the next message."
-              : `No mode picked, so Claude Code's own settings decide it: ${s.modeSource}. Picking a mode applies to this chat from the next message.`,
-          ]
-        : [];
+      modePick.lines = [
+        s.modeLastUsed ? 'No mode picked, so a chat here starts in the mode this session last ran in. Picking a mode applies from the next message.' : '',
+        !s.modeDefault
+          ? ''
+          : s.modeBuiltIn || !s.modeSource
+            ? "No mode picked, and none of Claude Code's settings files sets permissions.defaultMode, so Claude Code starts in its built-in default mode. Picking a mode applies to this chat from the next message."
+            : `No mode picked, so Claude Code's own settings decide it: ${s.modeSource}. Picking a mode applies to this chat from the next message.`,
+        // A mode Chat here does not offer (bypassPermissions, dontAsk) is never started in from the log.
+        s.modeUnoffered ? `This session last ran in ${s.modeUnoffered}, which Chat here doesn't offer, so it starts in ${shownLabel}.` : '',
+      ].filter(Boolean);
       renderChip(modePick);
     }
 
@@ -482,7 +489,19 @@
         const label = value ? s.modelLabel || value : 'Default';
         modelPick.entries.unshift({ value, label, detail: modelDetail(value, label), disabled: !value });
       }
+      // SA-312: over the model the session last ran on, Default (no --model) can be picked until a chat starts.
+      if (s.modelLastUsed && s.modelDefaultPickable && !modelPick.entries.some((e) => e.value === '')) {
+        modelPick.entries.unshift({ value: '', label: 'Default' });
+      }
+      for (const e of modelPick.entries) {
+        if (e.value !== '') {
+          e.note = s.modelLastUsed && e.value === value ? LAST_USED : '';
+          if (e.baseTitle === undefined) e.baseTitle = e.title || '';
+          e.title = e.note ? 'The model this session last ran on' : e.baseTitle;
+        }
+      }
       const blank = modelPick.entries.find((e) => e.value === '');
+      if (blank) blank.disabled = !s.modelDefaultPickable;
       const own = !!s.defaultModelOwn;
       const ownWhy = !own
         ? ''
@@ -496,7 +515,11 @@
         blank.title = own ? ownWhy : s.defaultModel ? `The model Claude Code's settings give, ${s.defaultModelSource || ''}` : 'Whatever your Claude Code settings say';
       }
       modelPick.value = value;
-      modelPick.lines = [s.modelId ? `Claude Code in this chat runs on ${s.modelId} now.` : '', !value && own ? `${ownWhy}.` : ''];
+      modelPick.lines = [
+        s.modelId ? `Claude Code in this chat runs on ${s.modelId} now.` : '',
+        s.modelLastUsed ? 'No model picked, so a chat here starts on the model this session last ran on.' : '',
+        !value && own ? `${ownWhy}.` : '',
+      ];
       renderChip(modelPick);
     }
 
@@ -578,6 +601,8 @@
           : !managed && !effortPick.value && s.defaultEffort
             ? `No level picked, so Claude Code's settings decide it for this model: ${s.defaultEffortSource || ''}.`
             : '',
+        // SA-312: nothing picked, so the level the session last ran at.
+        s.effortLastUsed && !managed ? 'No level picked, so a chat here starts at the level this session last ran at.' : '',
         shown === 'xhigh' ? "Extra high is Claude Code's xhigh level." : '',
       ];
       renderChip(effortPick);
@@ -644,7 +669,8 @@
         vscode.postMessage({ command: 'chatMode', mode: value, seq: modeSeq });
         describe();
       } else if (p === modelPick) {
-        if (value) vscode.postMessage({ command: 'chatModel', model: value });
+        // '' is Default, over the model the session last ran on (SA-312).
+        vscode.postMessage({ command: 'chatModel', model: value });
       } else if (p === effortPick) {
         vscode.postMessage({ command: 'chatEffort', effort: value });
       }

@@ -105,6 +105,12 @@ export interface UsageSummary {
   unpriced: string[];
   /** How full the context window was at the last main-thread request. */
   context?: { tokens: number; limit: number };
+  /**
+   * The most prompt tokens any main-thread request on the last request's model sent. Above 200K the session ran that
+   * model with a 1M context window, which the log's model id does not say (SA-312). Requests on other models are left
+   * out, so a session that went past 200K on one model and then switched to another does not count as 1M on it.
+   */
+  peakContext?: number;
   /** Prompt tokens the last main-thread request read from the cache. */
   lastCacheRead?: number;
   /** The model of the last main-thread request: the one whose cache that request used. */
@@ -260,6 +266,7 @@ export class UsageCollector {
     const unpriced = new Set<string>();
     let last: Request | undefined;
     let ttlMs: number | undefined;
+    const peaks = new Map<string, number>();
 
     for (const req of this.requests.values()) {
       const u = req.usage;
@@ -308,6 +315,7 @@ export class UsageCollector {
         continue;
       }
       last = req;
+      peaks.set(req.model, Math.max(peaks.get(req.model) ?? 0, t.input + t.cacheWrite5m + t.cacheWrite1h + t.cacheRead));
       if (w5 + w1h > 0) {
         ttlMs = w1h > 0 ? TTL_1H : TTL_5M;
       }
@@ -323,6 +331,7 @@ export class UsageCollector {
       summary.context = { tokens: used, limit: used > limit ? M : limit };
       summary.lastCacheRead = num(u.cache_read_input_tokens);
       summary.lastModel = last.model;
+      summary.peakContext = peaks.get(last.model) ?? 0;
       if (last.time !== undefined && ttlMs !== undefined) {
         summary.cache = { lastRequest: last.time, ttlMs };
       }
