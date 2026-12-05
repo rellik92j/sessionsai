@@ -4,7 +4,7 @@
 
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { assert, chatHere, chatPicker, chatPickerEntries, chatPickerText, click, clickMenuItem, events, frameWith, logPath, logText, logged, MARKDOWN_PREVIEW, markdownPreviewOpen, modal, openChatPicker, openCommandPalette, openTranscript, pickChatOption, pickModeAndSendAtOnce, resetWorkbench, send, sidebar, sidebarMenu, tab, textDiffShows, tooltipDelay, tooltipState, transcript, waitEvent, waitFor, waitForKeyboard, waitInTranscript, withEditorAssociations } from '../harness.mjs';
+import { assert, chatHere, chatPicker, chatPickerEntries, chatPickerText, click, clickMenuItem, events, frameWith, isExtensionTrace, logPath, logText, logged, MARKDOWN_PREVIEW, markdownPreviewOpen, modal, openChatPicker, openCommandPalette, openTranscript, pickChatOption, pickModeAndSendAtOnce, resetWorkbench, send, sidebar, sidebarMenu, tab, textDiffShows, tooltipDelay, tooltipState, transcript, waitEvent, waitFor, waitForKeyboard, waitInTranscript, withEditorAssociations, withTerminalStayingUp } from '../harness.mjs';
 
 const FIRST_LINE = 'Line 2 of the stand-in reply.';
 const LAST_LINE = 'Line 12 of the stand-in reply. Done.';
@@ -264,6 +264,29 @@ async function withProjectSettings(ctx, fn, settings = { permissions: { defaultM
   }
 }
 /**
+ * A scenario's `log`: the harness's default seeded session (one prompt, one reply, no mode or effort recorded), but
+ * with the reply on `model`. A scenario about the settings' defaults seeds its session on the settings' model, so the
+ * pickers do not start on a different model the session last used (SA-312) and the settings' defaults still show.
+ */
+const seededOn = (model, prompt) => ({ id, cwd }) => {
+  const common = { isSidechain: false, userType: 'external', entrypoint: 'cli', cwd, sessionId: id, version: '2.1.332', gitBranch: 'main' };
+  const at = (ms) => new Date(Date.now() - 86_400_000 + ms).toISOString();
+  const u1 = `${id.slice(0, 8)}-0000-4000-8000-000000000001`;
+  const u2 = `${id.slice(0, 8)}-0000-4000-8000-000000000002`;
+  const records = [
+    { parentUuid: null, ...common, type: 'user', message: { role: 'user', content: prompt }, uuid: u1, timestamp: at(0) },
+    {
+      parentUuid: u1,
+      ...common,
+      type: 'assistant',
+      message: { model, id: `msg_seed_${id.slice(-4)}`, type: 'message', role: 'assistant', content: [{ type: 'text', text: 'Ready when you are.' }], stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 3, output_tokens: 5 } },
+      uuid: u2,
+      timestamp: at(2000),
+    },
+  ];
+  return records.map((r) => JSON.stringify(r)).join('\n') + '\n';
+};
+/**
  * Runs `fn` with user settings, `<CLAUDE_CONFIG_DIR>/settings.json`, that set Auto and nothing else, as a user's
  * `~/.claude/settings.json` does with no project settings in the folder (SA-207); then removes them.
  */
@@ -375,6 +398,35 @@ const planLine = async (ctx) =>
       strip: strip && !strip.hidden ? { text: strip.textContent.trim(), level: strip.className } : undefined,
     };
   });
+
+// ---------- a per-model weekly limit on the Plan usage line (SA-162) ----------
+
+/** While this file says `on` or `none`, the stand-in's plan get_usage replies carry one per-model weekly limit or none. */
+const modelScopedFile = (ctx) => path.join(ctx.s.claudeConfig, 'e2e-model-scoped');
+/** The stand-in's per-model limit's row, keyed by the name its reply gives the model. */
+const MODEL_ROW = 'model:Stand-in Opus';
+
+/** The Plan usage line's rows in order, its per-model row, and the top bar's item, as the page draws them. */
+const modelRow = async (ctx) =>
+  (await transcript(ctx)).evaluate((id) => {
+    const box = document.getElementById('limits');
+    const strip = document.getElementById('strip-limits');
+    const row = box ? [...box.querySelectorAll('.limit')].find((el) => el.dataset.window === id) : undefined;
+    return {
+      rows: box ? [...box.querySelectorAll('.limit')].map((el) => el.dataset.window) : [],
+      five: box?.querySelector('.limit[data-window="five_hour"] .limit-pct')?.textContent,
+      week: box?.querySelector('.limit[data-window="seven_day"] .limit-pct')?.textContent,
+      row: row && {
+        label: row.querySelector('.limit-label')?.textContent || '',
+        pct: row.querySelector('.limit-pct')?.textContent || '',
+        reset: row.querySelector('.limit-reset')?.textContent || '',
+        level: row.className,
+        bar: row.querySelector('.meter span')?.style.width,
+        tip: row.dataset.tip || '',
+      },
+      strip: strip && !strip.hidden ? { text: strip.textContent.trim(), level: strip.className } : undefined,
+    };
+  }, MODEL_ROW);
 
 /**
  * What a monthly row should say about its reset (SA-185): 00:00 UTC on the 1st of next month, in the page's own time
@@ -1205,9 +1257,14 @@ const LIVE_SCENARIOS = [
           withModel.modelTip === 'Model: claude-opus-5-5 · Effort: medium (its latest request)\nEarlier in this run: Claude Stand In',
           `the row's model tooltip reads ${JSON.stringify(withModel.modelTip)}`,
         );
-        // In a panel too narrow for both, the title gives way (cut with "…") and the chip stays whole on its line.
+        // In a panel too narrow for both, the title gives way (cut with "…") and the chip stays whole on its line. The
+        // width is set on the panel itself: the page keeps its own on <body>, the width it was dragged to (SA-292).
         const setSide = async (px) =>
-          (await transcript(ctx)).evaluate((w) => (w ? document.documentElement.style.setProperty('--side', `${w}px`) : document.documentElement.style.removeProperty('--side')), px);
+          (await transcript(ctx)).evaluate((w) => {
+            const side = document.getElementById('side');
+            if (w) side.style.setProperty('--side', `${w}px`);
+            else side.style.removeProperty('--side');
+          }, px);
         await setSide(170);
         let squeezed;
         try {
@@ -1505,6 +1562,201 @@ const copilotUsers = (ctx) =>
 const starts = (ctx) => events(ctx.s, ctx.id).filter((e) => e.event === 'start');
 const toastText = (ctx) => ctx.page.locator('.notifications-toasts .notification-toast').allTextContents().then((t) => t.join('\n'));
 
+// ---------- Continue in terminal and back (SA-218) ----------
+
+const OUT_NOTICE = /This session is open in a terminal\. Come back here to carry on chatting\./;
+const BACK_BUTTON = '#chat-live .tab-notice button[data-notice="backToChat"]';
+const SHOW_BUTTON = '#chat-live .tab-notice button[data-notice="showTerminal"]';
+const tabNoticeText = async (ctx) => (await transcript(ctx)).$eval('#chat-live', (el) => el.querySelector('.tab-notice')?.textContent || '');
+/** The terminal's editor tab, named after the session as Continue in terminal names it. */
+const terminalTab = (ctx) => ctx.page.locator('.tabs-container .tab', { hasText: `Claude Code · ${ctx.title.slice(0, 40)}` }).first();
+
+/**
+ * Continue in terminal from the ⌃ menu next to Send: returns the terminal stub's `terminal-up` event (the stub stays
+ * up, withTerminalStayingUp) once it is at its prompt, with the out notice and both its buttons on the page.
+ */
+async function goToTerminal(ctx) {
+  const since = (events(ctx.s).at(-1)?.i ?? -1) + 1;
+  const frame = await transcript(ctx);
+  if (await frame.$eval('#composer-menu', (m) => m.hidden)) await frame.click('#composer-more');
+  assert(
+    (await frame.$eval('#composer-menu [data-to-terminal]', (b) => b.textContent.trim())) === 'Continue in terminal',
+    'the ⌃ menu has no Continue in terminal',
+  );
+  await frame.click('#composer-menu [data-to-terminal]');
+  const up = await waitFor('the terminal to start Claude Code', () => events(ctx.s, ctx.id).find((e) => e.event === 'terminal-up' && e.i >= since), 20_000);
+  const resumed = events(ctx.s, ctx.id).find((e) => e.event === 'terminal-resume' && e.i >= since);
+  assert(resumed && resumed.argv.slice(-2).join(' ') === `--resume ${ctx.id}`, `the terminal ran ${JSON.stringify(resumed?.argv)}`);
+  await waitFor('the notice that the session is in a terminal', async () => OUT_NOTICE.test(await tabNoticeText(ctx)), 10_000);
+  const f = await transcript(ctx);
+  assert((await f.$eval(SHOW_BUTTON, (b) => b.textContent.trim())) === 'Show Terminal', 'the notice has no Show Terminal');
+  assert((await f.$eval(BACK_BUTTON, (b) => b.textContent.trim())) === 'Back to chat here', 'the notice has no Back to chat here');
+  return up;
+}
+
+/** Waits for the session to be back in Chat here: the notice gone, the chat bar showing, and the keyboard in the box. */
+async function backInChat(ctx) {
+  await waitFor('the notice to go', async () => !(await tabNoticeText(ctx)), 15_000);
+  await waitFor('Chat here to be picked', async () => (await transcript(ctx)).$eval('#chat-bar', (el) => !el.hidden), 5_000);
+  await waitFor('the box to have the keyboard', async () => (await transcript(ctx)).evaluate(() => document.activeElement?.id === 'composer-input'), 5_000).catch(async (err) => {
+    const page = await (await transcript(ctx)).evaluate(() => ({ active: document.activeElement?.id || document.activeElement?.tagName, hasFocus: document.hasFocus() }));
+    const workbench = await ctx.page.evaluate(() => document.activeElement?.className || document.activeElement?.tagName);
+    throw new Error(`${err.message}; page ${JSON.stringify(page)}, workbench "${workbench}"`);
+  });
+}
+
+/**
+ * Where the terminal's editor tab is beside the transcript's (SA-219): each one's editor group (its index among the
+ * editor area's groups, -1 when it has no tab there) and whether the terminal's group starts at or right of the
+ * transcript group's right edge.
+ */
+const terminalPlace = (ctx) =>
+  ctx.page.evaluate(
+    ({ transcriptTitle, terminalName }) => {
+      const groups = [...document.querySelectorAll('.part.editor .editor-group-container')];
+      const groupOf = (has) => groups.findIndex((g) => [...g.querySelectorAll('.tabs-container .tab')].some((t) => has(t.textContent || '')));
+      const transcript = groupOf((text) => text.includes(transcriptTitle) && !text.includes(terminalName));
+      const terminal = groupOf((text) => text.includes(terminalName));
+      const right = transcript >= 0 && terminal >= 0 && groups[terminal].getBoundingClientRect().left >= groups[transcript].getBoundingClientRect().right - 2;
+      return { groups: groups.length, transcript, terminal, right };
+    },
+    { transcriptTitle: ctx.title, terminalName: `Claude Code · ${ctx.title.slice(0, 40)}` },
+  );
+/** Whether the keyboard is in a terminal, and in which part of the window: 'editor' or 'panel' (or false). */
+const terminalKeyboard = (ctx) =>
+  ctx.page.evaluate(() => {
+    const el = document.activeElement;
+    if (!el?.closest('.terminal-wrapper, .xterm')) return false;
+    return el.closest('.part.panel') ? 'panel' : el.closest('.part.editor') ? 'editor' : 'elsewhere';
+  });
+
+/** Sets the status the stand-in terminal's registry file gives its process: 'busy' or 'idle'. */
+function terminalStatus(up, status) {
+  const entry = JSON.parse(readFileSync(up.entry, 'utf8'));
+  writeFileSync(up.entry, JSON.stringify({ ...entry, status, updatedAt: Date.now() }));
+}
+
+const TERMINAL_ROUND_TRIP_SCENARIOS = [
+  {
+    name: 'terminal-round-trip',
+    prompt: 'E2E Continue in terminal and back to Chat here',
+    async run(ctx) {
+      await withTerminalStayingUp(ctx, async () => {
+        const kept = 'Typed before going to the terminal.';
+        const frame = await openTranscript(ctx);
+        await chatHere(frame);
+        await send(frame, 'Hello before the terminal.');
+        await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 20_000);
+        await (await transcript(ctx)).fill('#composer-input', kept);
+        // Out: the idle chat ends without a question, and Claude Code starts in the terminal only after it has exited.
+        await goToTerminal(ctx);
+        const exit = events(ctx.s, ctx.id).filter((e) => e.event === 'exit').at(-1);
+        const resumed = events(ctx.s, ctx.id).filter((e) => e.event === 'terminal-resume').at(-1);
+        assert(exit && exit.i < resumed.i, 'the terminal started before the chat process exited');
+        assert(!(await ctx.page.locator('.monaco-dialog-box').count()), 'a modal asked before ending an idle chat');
+        assert((await composerText(ctx)) === kept, `the box holds "${await composerText(ctx)}"`);
+        assert((await terminalTab(ctx).count()) === 1, 'no terminal tab');
+        // The terminal is an editor tab in the group beside the transcript's, and has the keyboard (SA-219).
+        const place = await terminalPlace(ctx);
+        assert(place.transcript >= 0 && place.terminal === place.transcript + 1 && place.right, `the terminal is not beside the transcript: ${JSON.stringify(place)}`);
+        await waitFor('the terminal to have the keyboard', async () => (await terminalKeyboard(ctx)) === 'editor', 5_000).catch(async (err) => {
+          const where = await ctx.page.evaluate(() => ({ active: document.activeElement?.className || document.activeElement?.tagName, hasFocus: document.hasFocus() }));
+          throw new Error(`${err.message}; workbench ${JSON.stringify(where)}`);
+        });
+        // While out, Enter keeps the text in the box, unsent, and starts nothing.
+        const started = starts(ctx).length;
+        await (await transcript(ctx)).press('#composer-input', 'Enter');
+        await new Promise((r) => setTimeout(r, 1_000));
+        assert((await composerText(ctx)) === kept, `the box holds "${await composerText(ctx)}" after Enter while out`);
+        assert(starts(ctx).length === started, 'a chat process started while the session was in the terminal');
+        assert(OUT_NOTICE.test(await tabNoticeText(ctx)), 'the notice went');
+        // Back: /exit reaches the terminal's Claude Code, it exits, and Chat here is ready with the text still there.
+        await click(ctx, BACK_BUTTON);
+        await waitEvent(ctx.s, ctx.id, 'terminal-input', (e) => e.text === '/exit', 10_000);
+        await waitEvent(ctx.s, ctx.id, 'terminal-exit', undefined, 10_000);
+        await backInChat(ctx);
+        assert((await composerText(ctx)) === kept, `the box holds "${await composerText(ctx)}" after coming back`);
+        await waitFor('the terminal tab to close once its process exited', async () => (await terminalTab(ctx).count()) === 0, 5_000);
+        // The next message resumes the session in a new chat process.
+        await (await transcript(ctx)).press('#composer-input', 'Enter');
+        await waitFor('a new chat to start', () => starts(ctx).length === started + 1, 20_000);
+        assert(argAfter(starts(ctx).at(-1).args, '--resume') === ctx.id, `the chat started with ${JSON.stringify(starts(ctx).at(-1).args)}`);
+        await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text === kept, 20_000);
+        await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 20_000);
+        // Out again, and the terminal moved into the panel: Show Terminal and Back to chat here still find it (SA-219).
+        // The chat idle first, so going out asks nothing.
+        await waitFor('the chat to be ready again', async () => /^Ready/.test(await chatState(ctx)), 20_000);
+        await goToTerminal(ctx);
+        await waitFor('the terminal to have the keyboard', async () => (await terminalKeyboard(ctx)) === 'editor', 5_000);
+        await openCommandPalette(ctx.page);
+        await ctx.page.keyboard.type('Terminal: Move Terminal into Panel');
+        await ctx.page.locator('.quick-input-list .monaco-list-row', { hasText: 'Move Terminal into Panel' }).first().waitFor({ state: 'visible', timeout: 10_000 });
+        await ctx.page.keyboard.press('Enter');
+        await waitFor('the terminal to leave the editor area', async () => (await terminalTab(ctx).count()) === 0, 10_000);
+        // The keyboard back in the transcript first, so Show Terminal is what moves it.
+        await click(ctx, '#composer-input');
+        await waitFor('the keyboard to leave the terminal', async () => !(await terminalKeyboard(ctx)), 5_000);
+        await click(ctx, SHOW_BUTTON);
+        await waitFor('Show Terminal to give the terminal in the panel the keyboard', async () => (await terminalKeyboard(ctx)) === 'panel', 5_000);
+        assert(OUT_NOTICE.test(await tabNoticeText(ctx)), 'Show Terminal took the notice away');
+        const exits = events(ctx.s, ctx.id).filter((e) => e.event === 'terminal-exit').length;
+        await click(ctx, BACK_BUTTON);
+        await waitFor('/exit typed into the terminal in the panel', () => events(ctx.s, ctx.id).filter((e) => e.event === 'terminal-input' && e.text === '/exit').length === 2, 10_000);
+        await waitFor('the terminal to exit', () => events(ctx.s, ctx.id).filter((e) => e.event === 'terminal-exit').length === exits + 1, 10_000);
+        await backInChat(ctx);
+      });
+    },
+  },
+  {
+    name: 'terminal-round-trip-busy-exit-when-done',
+    prompt: 'E2E Back to chat here while the terminal is busy',
+    async run(ctx) {
+      await withTerminalStayingUp(ctx, async () => {
+        const frame = await openTranscript(ctx);
+        await chatHere(frame);
+        const up = await goToTerminal(ctx);
+        terminalStatus(up, 'busy');
+        await click(ctx, BACK_BUTTON);
+        // Busy: asked first; Exit When Done waits, and /exit goes only once the process is idle.
+        const box = await modal(ctx, 'still working in the terminal');
+        await box.locator('.monaco-button', { hasText: 'Exit When Done' }).click();
+        await new Promise((r) => setTimeout(r, 2_000));
+        assert(!events(ctx.s, ctx.id).some((e) => e.event === 'terminal-input'), 'something was typed into the busy terminal');
+        assert(OUT_NOTICE.test(await tabNoticeText(ctx)) || /Waiting for Claude Code/.test(await tabNoticeText(ctx)), 'the notice went while it worked');
+        terminalStatus(up, 'idle');
+        await waitEvent(ctx.s, ctx.id, 'terminal-input', (e) => e.text === '/exit', 15_000);
+        await waitEvent(ctx.s, ctx.id, 'terminal-exit', undefined, 10_000);
+        await backInChat(ctx);
+      });
+    },
+  },
+  {
+    name: 'terminal-round-trip-closed-by-hand',
+    prompt: 'E2E close the Continue in terminal terminal by hand',
+    async run(ctx) {
+      await withTerminalStayingUp(ctx, async () => {
+        const frame = await openTranscript(ctx);
+        await chatHere(frame);
+        await goToTerminal(ctx);
+        // Show Terminal brings it forward; the notice stays.
+        await click(ctx, SHOW_BUTTON);
+        await waitFor('the terminal to have the keyboard', () => ctx.page.evaluate(() => !!document.activeElement?.closest('.terminal-wrapper, .xterm')), 5_000);
+        assert(OUT_NOTICE.test(await tabNoticeText(ctx)), 'Show Terminal took the notice away');
+        // Closed by hand with its tab's close button: the session comes back the same way, with no note.
+        const t = terminalTab(ctx);
+        await t.hover();
+        await t.locator('.tab-actions .action-label').first().click();
+        await waitFor('the terminal tab to close', async () => (await t.count()) === 0, 5_000);
+        await backInChat(ctx);
+        assert(!events(ctx.s, ctx.id).some((e) => e.event === 'terminal-input'), 'something was typed into the terminal');
+        // Chat here works again.
+        await send(await transcript(ctx), 'Hello after closing the terminal.');
+        await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 20_000);
+      });
+    },
+  },
+];
+
 const COPILOT_SCENARIOS = [
   {
     name: 'copilot-stream',
@@ -1534,7 +1786,7 @@ const COPILOT_SCENARIOS = [
       await giveImages(frame, [{ name: 'a.png', type: 'image/png', data: PNG }]);
       await waitFor('the note saying Copilot takes no images', async () => /only Claude Code sessions take them/.test(await composerNote(ctx)), 5_000);
       assert((await thumbnails(ctx)).length === 0, 'a thumbnail was added');
-      assert(!events(ctx.s, ctx.id).some((e) => e.event !== 'focus-on-load'), 'Copilot was started');
+      assert(!events(ctx.s, ctx.id).some((e) => !isExtensionTrace(e)), 'Copilot was started');
     },
   },
   {
@@ -1555,7 +1807,7 @@ const COPILOT_SCENARIOS = [
       await pastePlainTextFromMenu(ctx, () => frame.$eval('#composer-input', (el) => el.setSelectionRange(el.value.length, el.value.length)));
       await waitFor('the cells pasted a second time', async () => (await composerText(ctx)) === CELLS_IN_BOX + CELLS_IN_BOX, 5_000);
       assert(!(await composerNote(ctx)), `a note showed: "${await composerNote(ctx)}"`);
-      assert(!events(ctx.s, ctx.id).some((e) => e.event !== 'focus-on-load'), 'Copilot was started');
+      assert(!events(ctx.s, ctx.id).some((e) => !isExtensionTrace(e)), 'Copilot was started');
     },
   },
   {
@@ -1768,7 +2020,7 @@ const COPILOT_SCENARIOS = [
       const refused = /id, "e2e00000-shell&echo-e2e-injected", has characters a shell could run as a command/;
       const nothingRan = async (what) => {
         await new Promise((r) => setTimeout(r, 2_000));
-        const ran = events(ctx.s).filter((e) => e.event !== 'focus-on-load' && String(e.session ?? e.args ?? '').includes(SHELL_ID.split('&')[0]));
+        const ran = events(ctx.s).filter((e) => !isExtensionTrace(e) && String(e.session ?? e.args ?? '').includes(SHELL_ID.split('&')[0]));
         assert(!ran.length, `${what} started something: ${JSON.stringify(ran)}`);
       };
       const refusedToast = async (what) => {
@@ -3461,6 +3713,63 @@ const SCENARIOS = [
     },
   },
   {
+    name: 'plan-model-limit',
+    prompt: 'E2E plan per-model weekly limit',
+    async run(ctx) {
+      await openTranscript(ctx);
+      // As plan-extra-usage: this needs a plan's line, with Check now.
+      await waitFor('the usage line to show', async () => !!(await usageLine(ctx)).title, 10_000);
+      if (!(await usageLine(ctx)).checkNow) await backToPlan(ctx);
+      writeFileSync(modelScopedFile(ctx), 'on');
+      let passed = false;
+      try {
+        const from = events(ctx.s).length;
+        await waitFor('the Plan usage line to offer Check now', async () => (await usageLine(ctx)).checkNow, 10_000);
+        // Check now on a plan whose reply has one per-model weekly limit: a row for it after the weekly window, named
+        // as the reply names it. Its limits[] repeats the 5-hour and weekly windows, which show once each.
+        await click(ctx, '#limits-check');
+        await waitFor('the per-model limit to show', async () => (await modelRow(ctx)).row?.pct === '37%', 15_000);
+        assert(events(ctx.s).some((e) => e.i >= from && e.event === 'usage-check-asked' && e.billing === 'plan'), 'the check was not answered as a plan');
+        const s = await modelRow(ctx);
+        assert(JSON.stringify(s.rows) === `["five_hour","seven_day","${MODEL_ROW}"]`, `the rows in order: ${JSON.stringify(s.rows)}`);
+        assert(s.five === '23%' && s.week === '64%', `the windows: ${JSON.stringify(s)}`);
+        assert(
+          s.row.label === 'Weekly Stand-in Opus' && /\bok\b/.test(s.row.level) && s.row.bar === '37%' && /^resets /.test(s.row.reset),
+          `the per-model row: ${JSON.stringify(s.row)}`,
+        );
+        assert(/Weekly Stand-in Opus limit: 37% used, resets .*A weekly limit for Stand-in Opus only/.test(s.row.tip), `the tooltip reads "${s.row.tip}"`);
+        // The top bar stays on the first window.
+        assert(s.strip?.text === '5h 23%', `the top bar item: ${JSON.stringify(s.strip)}`);
+        // In a narrow editor the row wraps between its parts and a long name is cut: nothing sticks out of the line.
+        const narrow = await (await transcript(ctx)).evaluate((id) => {
+          const box = document.getElementById('limits');
+          box.style.maxWidth = '200px';
+          const right = box.getBoundingClientRect().right;
+          const row = [...box.querySelectorAll('.limit')].find((el) => el.dataset.window === id);
+          const out = [row, ...row.children].filter((el) => el.getBoundingClientRect().right > right + 0.5).map((el) => el.className);
+          box.style.maxWidth = '';
+          return out;
+        }, MODEL_ROW);
+        assert(!narrow.length, `at 200 px these stick out of the line: ${JSON.stringify(narrow)}`);
+        passed = true;
+      } finally {
+        // Leave none behind, even when the scenario failed midway: a reply whose model_scoped is empty takes the stored
+        // row off the line, so later scenarios in a full run never see it.
+        writeFileSync(modelScopedFile(ctx), 'none');
+        const clear = async () => {
+          await waitFor('Check now to be free', async () => !(await planLine(ctx)).checking, 10_000);
+          await click(ctx, '#limits-check');
+          await waitFor('the per-model limit to go', async () => !(await modelRow(ctx)).row, 15_000);
+        };
+        try {
+          await (passed ? clear() : clear().catch(() => {}));
+        } finally {
+          rmSync(modelScopedFile(ctx), { force: true });
+        }
+      }
+    },
+  },
+  {
     name: 'end-chat-mid-reply',
     prompt: 'E2E end the chat mid-reply',
     async run(ctx) {
@@ -3937,18 +4246,17 @@ const SCENARIOS = [
       const all = events(ctx.s, ctx.id);
       assert(all.filter((e) => e.event === 'permission-asked').length === 1, 'asked again after Allow for this session');
       assert(all.filter((e) => e.event === 'start').length === 1, 'the process was restarted, which drops the session grants');
-      // The grant's mode ends with the process: after End chat the picker is back on the mode Claude Code's settings give
-      // (none in the sandbox, so Ask me), and the next chat in this tab starts with no --permission-mode, not in Accept
-      // edits (SA-86).
+      // The grant ends with the process, but the session last ran in Accept edits (its log says so), so after End chat
+      // the picker stays on Accept edits, marked as last used, and the next chat in this tab starts in it (SA-312).
       await click(ctx, '#chat-end');
       await waitEvent(ctx.s, ctx.id, 'exit', undefined, 10_000);
-      await waitFor('the picker to go back to Ask me', async () => (await pickerMode(ctx)) === 'ask', 5_000);
+      await waitFor('the picker to show Accept edits as last used', async () => (await pickerMode(ctx)) === 'acceptEdits' && /\(last used\)/.test(await chatPickerText(await transcript(ctx), 'mode')), 10_000);
       await send(await transcript(ctx), 'Say hello in the next chat.');
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed' && events(ctx.s, ctx.id).filter((x) => x.event === 'turn-end').length >= 3, 15_000);
       const starts = events(ctx.s, ctx.id).filter((e) => e.event === 'start');
       assert(starts.length === 2, `expected a second process, got ${starts.length} starts`);
       const args = starts[1].args;
-      assert(!args.includes('--permission-mode'), `the next chat started in "${argAfter(args, '--permission-mode')}", not in the settings' mode (no flag)`);
+      assert(argAfter(args, '--permission-mode') === 'acceptEdits', `the next chat started in "${argAfter(args, '--permission-mode')}", not in the session's last mode, acceptEdits`);
     },
   },
   {
@@ -4009,6 +4317,70 @@ const SCENARIOS = [
       } finally {
         await setSetting(ctx, 'claudeSessions.chatPermissionMode', undefined);
       }
+    },
+  },
+  {
+    // SA-312: the pickers start on the mode, model and effort the session last ran with, from its log, and a chat
+    // resumes with them; a pick before sending wins.
+    name: 'chat-starts-on-last-used',
+    prompt: 'E2E start the pickers on what the session last used',
+    log: ({ id, cwd }) => {
+      const common = { isSidechain: false, userType: 'external', entrypoint: 'cli', cwd, sessionId: id, version: '2.1.337', gitBranch: 'main' };
+      const at = (ms) => new Date(Date.now() - 86_400_000 + ms).toISOString();
+      const u1 = `${id.slice(0, 8)}-0000-4000-8000-000000003121`;
+      const a1 = `${id.slice(0, 8)}-0000-4000-8000-000000003122`;
+      const records = [
+        { parentUuid: null, ...common, type: 'user', message: { role: 'user', content: 'E2E start the pickers on what the session last used' }, uuid: u1, timestamp: at(0), permissionMode: 'default' },
+        { type: 'permission-mode', permissionMode: 'auto', sessionId: id },
+        {
+          parentUuid: u1,
+          ...common,
+          type: 'assistant',
+          message: { model: 'claude-haiku-5-5', id: `msg_seed_${id.slice(-4)}`, type: 'message', role: 'assistant', content: [{ type: 'text', text: 'Ready when you are.' }], stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 3, output_tokens: 5 } },
+          effort: 'high',
+          uuid: a1,
+          timestamp: at(2000),
+        },
+      ];
+      return records.map((r) => JSON.stringify(r)).join('\n') + '\n';
+    },
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      // SA-313: the top bar names the mode the session last ran in, beside the model, as the picker names it.
+      const stripMode = async () =>
+        (await transcript(ctx)).$eval('.strip-stats', (strip) => {
+          const el = strip.querySelector(':scope > .mode');
+          return el && { text: el.textContent.trim(), tip: el.getAttribute('data-tip') || el.title, afterModel: !!el.previousElementSibling?.classList.contains('model') };
+        });
+      const logged = await stripMode();
+      assert(logged && logged.text === 'Auto' && logged.afterModel, `the top bar's mode is ${JSON.stringify(logged)}, not Auto after the model`);
+      assert(logged.tip === 'Permission mode this session last ran in: Auto', `the top bar's mode tooltip says "${logged.tip}"`);
+      await chatHere(frame);
+      // Auto, Haiku and High, each marked as last used. The model and level show once Claude Code has said what a chat
+      // with no flag would run on, which they differ from.
+      await waitFor('the mode picker to start on Auto', async () => (await pickerMode(ctx)) === 'auto', 10_000);
+      assert(/\(last used\)/.test(await chatPickerText(await transcript(ctx), 'mode')), `the mode picker reads ${await chatPickerText(await transcript(ctx), 'mode')}`);
+      await waitFor('the model picker to start on Haiku', async () => (await pickerModel(ctx)) === 'claude-haiku-5-5', 15_000);
+      assert(/\(last used\)/.test(await chatPickerText(await transcript(ctx), 'model')), `the model picker reads ${await chatPickerText(await transcript(ctx), 'model')}`);
+      await waitFor('the effort picker to start on High', async () => (await pickerEffort(ctx)) === 'high', 15_000);
+      // Default can be picked over the session's model until a chat starts.
+      const models = await chatPickerEntries(await transcript(ctx), 'model');
+      assert(models.some((m) => m.value === '' && !m.disabled), `the model list has no pickable Default: ${JSON.stringify(models)}`);
+      // A pick before sending wins over the session's level; the rest resume as shown.
+      await pickChatOption(await transcript(ctx), 'effort', 'low');
+      await waitFor('the effort picker to say Low', async () => (await pickerEffort(ctx)) === 'low', 5_000);
+      await send(await transcript(ctx), 'Say hello as before.');
+      const start = await waitEvent(ctx.s, ctx.id, 'start', undefined, 10_000);
+      assert(argAfter(start.args, '--permission-mode') === 'auto', `started in ${argAfter(start.args, '--permission-mode')}, not auto`);
+      assert(argAfter(start.args, '--model') === 'claude-haiku-5-5', `started on ${argAfter(start.args, '--model')}, not claude-haiku-5-5`);
+      assert(argAfter(start.args, '--effort') === 'low', `started at ${argAfter(start.args, '--effort')}, not the picked low`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
+      // While the chat runs, the top bar shows the chat's own mode.
+      await waitFor(
+        "the top bar to show the running chat's mode",
+        async () => (await stripMode())?.tip === 'Permission mode of the chat running here: Auto',
+        10_000,
+      );
     },
   },
   {
@@ -5204,15 +5576,17 @@ const SCENARIOS = [
       await row.waitFor({ state: 'visible', timeout: 10_000 });
       await row.click();
       const frame = await newSessionTab(ctx);
-      // No model picked yet: Default, which cannot be picked back, named by the model Claude Code says it starts on
-      // (SA-266, the stand-in's own).
+      // No model picked yet: Default, named by the model Claude Code says it starts on (SA-266, the stand-in's own).
       assert((await chatPicker(frame, 'model')).value === '', 'a new session shows a model before any is known');
       const blank = await waitFor('the Default entry to name the model', async () => {
         const b = (await chatPickerEntries(frame, 'model')).find((o) => o.value === '');
         return b?.text === 'Claude Stand In (Claude Code default)' ? b : false;
       }, 15_000).catch(async () => assert(false, `the Default entry: ${JSON.stringify((await chatPickerEntries(frame, 'model')).find((o) => o.value === ''))}`));
-      assert(blank && blank.disabled, `no disabled Default entry: ${JSON.stringify(blank)}`);
+      assert(blank && blank.selected && !blank.disabled, `the Default entry: ${JSON.stringify(blank)}`);
       await pickChatOption(frame, 'model', 'haiku');
+      // Until the first message, Default can still be picked back over Haiku (SA-312).
+      const after = (await chatPickerEntries(frame, 'model')).find((o) => o.value === '');
+      assert(after && !after.selected && !after.disabled, `the Default entry once Haiku is picked: ${JSON.stringify(after)}`);
       const text = 'Start a new session on Haiku.';
       await send(frame, text);
       const start = await waitFor('a claude process with no --resume', () => events(ctx.s).find((e) => e.i >= since && e.event === 'start'), 15_000);
@@ -5256,6 +5630,8 @@ const SCENARIOS = [
   {
     name: 'claude-settings-continue',
     prompt: "E2E continue a session in Claude Code's settings' mode, model and effort",
+    // Seeded on the settings' model, so the pickers show the settings' defaults, not a last-used model (SA-312).
+    log: seededOn('claude-haiku-5-5', "E2E continue a session in Claude Code's settings' mode, model and effort"),
     async run(ctx) {
       await withProjectSettings(ctx, async () => {
         const frame = await openTranscript(ctx);
@@ -5277,6 +5653,8 @@ const SCENARIOS = [
   {
     name: 'claude-settings-per-model-effort',
     prompt: "E2E the effort picker's default follows the model through modelSettings",
+    // Seeded on the settings' model, so the pickers show the settings' defaults, not a last-used model (SA-312).
+    log: seededOn('claude-opus-5-5', "E2E the effort picker's default follows the model through modelSettings"),
     async run(ctx) {
       // The case from SA-234: a top-level effort, and another for one model under modelSettings, keyed by its full name.
       const settings = { model: 'opus', effortLevel: 'low', modelSettings: { 'claude-opus-5-5': { effortLevel: 'high' } } };
@@ -5316,6 +5694,8 @@ const SCENARIOS = [
   {
     name: 'claude-user-effort-older-models-only',
     prompt: "E2E the user's top-level effort is the default for an older model, not a newer one",
+    // Seeded on the settings' model, so the pickers show the settings' defaults, not a last-used model (SA-312).
+    log: seededOn('claude-opus-4-6', "E2E the user's top-level effort is the default for an older model, not a newer one"),
     async run(ctx) {
       // SA-235: Claude Code gives the user's own top-level effortLevel only to older models; newer ones start at theirs.
       const userFile = path.join(ctx.s.claudeConfig, 'settings.json');
@@ -5389,6 +5769,8 @@ const SCENARIOS = [
   {
     name: 'claude-effort-default-unknown',
     prompt: "E2E the effort chip says whose default it is when Claude Code cannot say the level",
+    // Seeded on the settings' model, so the pickers show the settings' defaults, not a last-used model (SA-312).
+    log: seededOn('claude-nodefault-stand-in', "E2E the effort chip says whose default it is when Claude Code cannot say the level"),
     async run(ctx) {
       // SA-266: the probe fails (as a Claude Code that cannot start does), for a model no other scenario asks about, so
       // no earlier answer stands in: the chip names no level, and says whose default it is and why the user's does not count.
@@ -5442,7 +5824,16 @@ const SCENARIOS = [
       }, 15_000).catch(async () => assert(false, `the model picker shows ${JSON.stringify(await chatPickerShown(frame, 'model'))}`));
       assert(/None of Claude Code's settings files names a model, so it starts on your account's default, which Claude Code reports as claude-stand-in/.test(shown.title), `the model tooltip reads: ${shown.title}`);
       const blank = (await chatPickerEntries(frame, 'model')).find((o) => o.value === '');
-      assert(blank && blank.selected && blank.disabled && blank.text === 'Claude Stand In (Claude Code default)' && blank.detail === 'claude-stand-in', `the Default entry: ${JSON.stringify(blank)}`);
+      assert(blank && blank.selected && !blank.disabled && blank.text === 'Claude Stand In (Claude Code default)' && blank.detail === 'claude-stand-in', `the Default entry: ${JSON.stringify(blank)}`);
+      // Another model picked, then Default picked back (SA-312): Default is shown again, still naming the model.
+      await pickChatOption(frame, 'model', 'haiku');
+      await waitFor('the model chip to show Haiku', async () => (await chatPicker(frame, 'model')).value === 'haiku', 5_000);
+      await pickChatOption(frame, 'model', '');
+      const back = await waitFor('the Default entry to be picked again', async () => {
+        const b = (await chatPickerEntries(frame, 'model')).find((o) => o.value === '');
+        return b?.selected && b.text === 'Claude Stand In (Claude Code default)' ? b : false;
+      }, 5_000).catch(async () => assert(false, `the Default entry: ${JSON.stringify((await chatPickerEntries(frame, 'model')).find((o) => o.value === ''))}`));
+      assert(!back.disabled, `the Default entry picked back: ${JSON.stringify(back)}`);
       // The chat starts with no --model, so on that model.
       const text = 'Start a new session on the model Claude Code picks.';
       await send(frame, text);
@@ -5456,6 +5847,8 @@ const SCENARIOS = [
   {
     name: 'claude-managed-effort-wins',
     prompt: 'E2E a managed effort for the model wins over the level picked on the effort chip',
+    // Seeded on the settings' model, so the pickers show the settings' defaults, not a last-used model (SA-312).
+    log: seededOn('claude-opus-5-5', 'E2E a managed effort for the model wins over the level picked on the effort chip'),
     async run(ctx) {
       // SA-236: managed settings apply above every other level, so the chip shows their level and offers no other.
       // Synthetic managed settings in the sandbox's stand-in folder; never the system's.
@@ -5515,6 +5908,8 @@ const SCENARIOS = [
   {
     name: 'claude-max-effort-cap',
     prompt: 'E2E a maxEffortLevel for the model caps the levels on the effort chip, a picked one included',
+    // Seeded on the settings' model, so the pickers show the settings' defaults, not a last-used model (SA-312).
+    log: seededOn('claude-opus-5-5', 'E2E a maxEffortLevel for the model caps the levels on the effort chip, a picked one included'),
     async run(ctx) {
       // SA-241: Claude Code runs any level above maxEffortLevel at it, so the chip says so and offers none above it.
       // SA-255: an organization's per-model cap, which Claude Code caches in its state file, caps a model too, on
@@ -6375,6 +6770,7 @@ const SCENARIOS = [
       await chatHere(frame);
     },
   },
+  ...TERMINAL_ROUND_TRIP_SCENARIOS,
   ...LIVE_SCENARIOS,
   ...COPILOT_SCENARIOS,
 ];

@@ -47,7 +47,9 @@ test('a get_usage reply gives the same windows: used % as sent, reset from the I
     windows: [
       { id: 'five_hour', usedPct: 61, resetsAt: Date.parse('2027-01-01T00:00:00Z') },
       { id: 'seven_day', usedPct: 9, resetsAt: Date.parse('2027-01-07T00:00:00Z') },
+      // Its model_scoped entry is at 0%, so it is no row (SA-162); the reply still says which per-model windows there are.
     ],
+    modelScoped: true,
   });
   assert.equal(limitsFromUsageReply(lines[5].response.response, NOW), undefined, 'rate_limits_available: false');
   assert.equal(limitsFromUsageReply(undefined, NOW), undefined);
@@ -68,6 +70,7 @@ test('merging: the newer figures win, windows the newer ones leave out are kept 
     [['five_hour', 61], ['seven_day', 9], ['seven_day_sonnet', 50]],
     'shown in order: 5-hour, weekly, then the rest',
   );
+  assert.equal('modelScoped' in merged, false, 'never kept on the merged figures');
   // An older read never replaces a newer one.
   assert.equal(mergeLimits(merged, full, NOW + 2000), merged);
   // After the 5-hour reset, the kept 5-hour figure no longer holds.
@@ -121,6 +124,102 @@ test("a plan's extra usage goes with the windows, starting again at 00:00 UTC on
   // No windows known: the extra usage alone, with its own read time.
   const alone = limitsView(undefined, NOW, extra);
   assert.deepEqual([alone.windows, alone.at, alone.extra.used], [[], readAt, 12.5]);
+});
+
+test('per-model weekly limits come from model_scoped, after the weekly window, named as the reply names them (SA-162)', () => {
+  const l = limitsFromUsageReply(lines[11].response.response, NOW);
+  // limits[] holds the 5-hour (session), weekly (weekly_all) and an unknown kind too: none of it is read, so nothing
+  // shows twice. weekly_scoped_shares and seven_day_breakdown add nothing either.
+  assert.deepEqual(l, {
+    at: NOW,
+    windows: [
+      { id: 'five_hour', usedPct: 20, resetsAt: Date.parse('2027-01-01T00:00:00Z') },
+      { id: 'seven_day', usedPct: 40, resetsAt: Date.parse('2027-01-07T00:00:00Z') },
+      { id: 'model:Opus', usedPct: 85, resetsAt: Date.parse('2027-01-06T00:00:00Z') },
+    ],
+    modelScoped: true,
+  });
+  const v = limitsView(l, NOW);
+  assert.deepEqual(v.windows.map((w) => [w.label, w.usedPct, w.reset]), [['5-hour', 20, false], ['Weekly', 40, false], ['Weekly Opus', 85, false]]);
+  assert.equal(windowLabel('model:Opus 4.5'), 'Weekly Opus 4.5');
+  // Stored and read back as it was, less the flag that is never stored.
+  const { modelScoped, ...stored } = l;
+  assert.deepEqual(JSON.parse(JSON.stringify(normalizeLimits(JSON.parse(JSON.stringify(l))))), JSON.parse(JSON.stringify(stored)));
+  assert.equal(modelScoped, true);
+});
+
+test('model_scoped absent, empty or null adds nothing: the line is exactly as before (SA-162)', () => {
+  const twoWindows = [['five_hour', 20], ['seven_day', 40]];
+  // Absent (Claude Code answered from cached data): limits[] has a weekly_scoped entry, but it is not read.
+  const absent = limitsFromUsageReply(lines[12].response.response, NOW);
+  assert.deepEqual(absent.windows.map((w) => [w.id, w.usedPct]), twoWindows);
+  assert.equal('modelScoped' in absent, false);
+  // Empty: no per-model window, and the reply says so.
+  const empty = limitsFromUsageReply(lines[14].response.response, NOW);
+  assert.deepEqual([empty.windows.map((w) => [w.id, w.usedPct]), empty.modelScoped], [twoWindows, true]);
+  for (const junk of [null, {}, 'Opus', 7]) {
+    const r = { rate_limits: { five_hour: { utilization: 20 }, model_scoped: junk } };
+    assert.deepEqual(limitsFromUsageReply(r, NOW), { at: NOW, windows: [{ id: 'five_hour', usedPct: 20, resetsAt: undefined }] }, JSON.stringify(junk));
+  }
+  // Per-model windows alone are no plan figures: the reply still counts as having none.
+  assert.equal(limitsFromUsageReply({ rate_limits: { five_hour: null, model_scoped: [{ display_name: 'Opus', utilization: 5 }] } }, NOW), undefined);
+});
+
+test('model_scoped entries with no name or no figure, repeats and unknown fields are skipped, not a crash (SA-162)', () => {
+  const l = limitsFromUsageReply(lines[13].response.response, NOW);
+  // Sonnet's utilization is null and Fable's not a number; the second Haiku repeats the first, whose name is trimmed.
+  assert.deepEqual(
+    l.windows.map((w) => [w.id, w.usedPct, w.resetsAt]),
+    [['five_hour', 20, Date.parse('2027-01-01T00:00:00Z')], ['seven_day', 40, Date.parse('2027-01-07T00:00:00Z')], ['seven_day_opus', 70, Date.parse('2027-01-06T00:00:00Z')], ['model:Haiku', 12, undefined], ['model:Opus', 71, Date.parse('2027-01-06T00:00:00Z')]],
+  );
+  // The page gets Opus once: the named seven_day_opus window, which rate_limit_events also update.
+  assert.deepEqual(limitsView(l, NOW).windows.map((w) => w.label), ['5-hour', 'Weekly', 'Weekly Opus', 'Weekly Haiku']);
+  // A name that only starts with the model's is still that model; another model's is not.
+  const view = limitsView({ at: NOW, windows: [{ id: 'seven_day_opus', usedPct: 1 }, { id: 'model:Opus 4.5', usedPct: 2 }, { id: 'model:Opusculum', usedPct: 3 }] }, NOW);
+  assert.deepEqual(view.windows.map((w) => w.id), ['seven_day_opus', 'model:Opusculum']);
+  // A long name is cut; stored ids with no name, or one past the cut, are not read back.
+  const long = limitsFromUsageReply({ rate_limits: { five_hour: { utilization: 1 }, model_scoped: [{ display_name: 'M'.repeat(60), utilization: 1 }] } }, NOW);
+  assert.equal(long.windows[1].id, `model:${'M'.repeat(40)}`);
+  assert.deepEqual(normalizeLimits({ at: NOW, windows: [{ id: 'model:', usedPct: 1 }, { id: `model:${'M'.repeat(41)}`, usedPct: 1 }, { id: 'five_hour', usedPct: 2 }] }).windows.map((w) => w.id), ['five_hour']);
+  // Percentages are clamped; utilization_precise stands in when utilization is missing.
+  const precise = limitsFromUsageReply({ rate_limits: { five_hour: { utilization: 1 }, model_scoped: [{ display_name: 'A', utilization: 140 }, { display_name: 'B', utilization_precise: 12.5 }] } }, NOW);
+  assert.deepEqual(precise.windows.slice(1).map((w) => [w.id, w.usedPct]), [['model:A', 100], ['model:B', 12.5]]);
+});
+
+test('a per-model limit the line would show as 0% is no row; one above it is (user, 2026-12-05, SA-162)', () => {
+  const reply = (scoped) => limitsFromUsageReply({ rate_limits: { five_hour: { utilization: 1 }, model_scoped: scoped } }, NOW);
+  const l = reply([
+    { display_name: 'Fable', utilization: 0, resets_at: '2027-01-07T00:00:00Z' },
+    { display_name: 'Opus', utilization: 3, resets_at: '2027-01-06T00:00:00Z' },
+    { display_name: 'Haiku', utilization: 0.4 },
+    { display_name: 'Sonnet', utilization: 0.5 },
+    { display_name: 'Mini', utilization: -2 },
+    { display_name: 'Micro', utilization_precise: 0.2 },
+  ]);
+  // Under 0.5 rounds to 0% on the page, so Haiku, Micro and the clamped Mini are hidden with Fable.
+  assert.deepEqual(l.windows.map((w) => [w.id, w.usedPct]), [['five_hour', 1], ['model:Opus', 3], ['model:Sonnet', 0.5]]);
+  assert.equal(l.modelScoped, true);
+  // A row shows once its limit has some use, and goes again when a later reply has it back at 0%.
+  const zero = reply([{ display_name: 'Opus', utilization: 0 }]);
+  assert.deepEqual(zero.windows.map((w) => w.id), ['five_hour']);
+  const used = mergeLimits(zero, reply([{ display_name: 'Opus', utilization: 2 }]), NOW);
+  assert.deepEqual(used.windows.map((w) => [w.id, w.usedPct]), [['five_hour', 1], ['model:Opus', 2]]);
+  const back = mergeLimits(used, limitsFromUsageReply({ rate_limits: { five_hour: { utilization: 1 }, model_scoped: [{ display_name: 'Opus', utilization: 0 }] } }, NOW + 1000), NOW + 1000);
+  assert.deepEqual(back.windows.map((w) => w.id), ['five_hour']);
+});
+
+test('merging: a reply with model_scoped replaces the per-model windows; an event or a reply without it keeps them (SA-162)', () => {
+  const withOpus = limitsFromUsageReply(lines[11].response.response, NOW);
+  const event = limitsFromRateLimitEvent(lines[0], NOW + 1000);
+  const afterEvent = mergeLimits(withOpus, event, NOW + 1000);
+  assert.deepEqual(afterEvent.windows.map((w) => [w.id, w.usedPct]), [['five_hour', 42], ['seven_day', 7], ['model:Opus', 85]]);
+  const afterAbsent = mergeLimits(afterEvent, limitsFromUsageReply(lines[12].response.response, NOW + 2000), NOW + 2000);
+  assert.deepEqual(afterAbsent.windows.map((w) => w.id), ['five_hour', 'seven_day', 'model:Opus']);
+  const afterEmpty = mergeLimits(afterAbsent, limitsFromUsageReply(lines[14].response.response, NOW + 3000), NOW + 3000);
+  assert.deepEqual(afterEmpty.windows.map((w) => w.id), ['five_hour', 'seven_day']);
+  // Past its reset, a kept per-model window goes as any other does.
+  const later = Date.parse('2027-01-06T01:00:00Z');
+  assert.deepEqual(mergeLimits(withOpus, { at: later, windows: [{ id: 'seven_day', usedPct: 50 }] }, later).windows.map((w) => w.id), ['seven_day']);
 });
 
 /**

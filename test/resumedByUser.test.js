@@ -8,6 +8,8 @@ const fs = require('fs');
 const path = require('path');
 const live = require('../out/liveSessions');
 const { subagentProgress } = require('../out/subagentProgress');
+/** Who has the session open, for renderLiveNotice: the other processes, else this window's chat, and every holder. */
+const heldBy = (elsewhere, own) => ({ elsewhere, own, holders: own ? [...elsewhere, own] : elsewhere });
 
 const fixtures = path.join(__dirname, 'fixtures', 'claude-code');
 const read = (name) => fs.readFileSync(path.join(fixtures, name), 'utf8');
@@ -154,10 +156,10 @@ test('an orphaned agent that the user resumes loses the mark and runs from the r
 test('the Live notice lists the resumed agent under a process that started after its launch but before the resume', () => {
   const tasks = track(afterHandback.slice(0, at(afterHandback, '2026-12-05T13:10:00.000Z') + 1)).tasks;
   const terminal = { pid: 1, sessionId: 's', entrypoint: 'cli', status: 'idle', startedAt: Date.parse('2026-12-05T13:05:00.000Z') };
-  const html = live.renderLiveNotice([terminal], undefined, tasks, undefined, RESUMED_AT + 30_000);
+  const html = live.renderLiveNotice(heldBy([terminal]), tasks, undefined, RESUMED_AT + 30_000);
   assert.match(html, /Check the release notes/);
   assert.match(html, /<li class="live-task">/);
-  assert.equal(live.renderLiveNotice([terminal], undefined, track(afterHandback).tasks, undefined, RESUMED_AT + 30_000).includes('live-task'), false, 'gone once it ends');
+  assert.equal(live.renderLiveNotice(heldBy([terminal]), track(afterHandback).tasks, undefined, RESUMED_AT + 30_000).includes('live-task'), false, 'gone once it ends');
 });
 
 test("the run's own log reads as working from the user's message until the resumed turn ends", () => {

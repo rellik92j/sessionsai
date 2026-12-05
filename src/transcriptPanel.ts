@@ -13,6 +13,7 @@ import {
   ChatMessage,
   CHAT_MODELS,
   ClaudeChat,
+  cliModeName,
   DEFAULT_PERMISSION_MODE,
   EFFORTS,
   FOLLOW_CLAUDE_CODE,
@@ -44,6 +45,7 @@ import { COPILOT_EXECUTABLE, CopilotChat, DEFAULT_COPILOT_MODE, isCopilotMode } 
 import { killTurnTree, turnSpawnOptions } from './copilotProcess';
 import { CommandsProber } from './commandProbe';
 import { AppliedDefaults, DefaultsProber } from './defaultsProbe';
+import { lastUsedEffort, lastUsedMode, lastUsedModel } from './lastUsed';
 import { e2eEnv, e2eRecord } from './e2eEnv';
 import { listMentionFiles } from './fileMentions';
 import { escapeHtml, formatDateTime, formatTokens, formatUsd } from './format';
@@ -86,7 +88,7 @@ import {
   toDurationId,
   usd,
 } from './keepWarmView';
-import { LiveProcess, LiveSessions, LiveTaskProgress, liveWarning, readRunningTasks, renderLiveNotice, RunningTask, settleWaitingFromDisk, tasksOf, trackTasks, unorphaned } from './liveSessions';
+import { LiveProcess, liveProc, LiveSessions, LiveTaskProgress, liveTasks, liveWarning, readRunningTasks, renderLiveNotice, RunningTask, SessionLive, settleWaitingFromDisk, tasksOf, trackTasks, unorphaned, whereLive } from './liveSessions';
 import { launchFolder } from './launchFolder';
 import { changeCounts, editChange, renderChange } from './lineDiff';
 import { canOpenEditDiff, changesByFile, editDiffCalls, editDiffTitle, readEditSides, readWholeChange, readWholeChanges, wholeChangeTitle } from './loggedEdits';
@@ -205,14 +207,22 @@ interface TranscriptTab {
    */
   chatBeforePlan?: PermissionMode;
   /**
+   * Claude Code only (SA-312): chatMode is the mode the session last ran in, from its log, not the setting's or Claude
+   * Code's settings'. Set while no mode is picked and no chat runs (resetMode).
+   */
+  chatModeLastUsed?: boolean;
+  /** Claude Code only (SA-312): the mode the session last ran in when Chat here does not offer it, so it starts in another. */
+  chatModeUnoffered?: string;
+  /**
    * The model picked in this tab's model picker (Claude Code only): every chat the tab starts passes it as `--model`,
-   * and a running one switches to it from its next turn. None: Claude Code's own choice, and the picker shows the
-   * session's model.
+   * and a running one switches to it from its next turn. '' is Default picked: no --model. None: nothing picked, so
+   * the model the session last ran on (seedModel, SA-312), else Claude Code's own choice.
    */
   chatModel?: string;
   /**
    * The effort level picked in this tab's effort picker (Claude Code only): every chat the tab starts passes it as
-   * `--effort`, and a running one is set to it from its next turn. None: Default, Claude Code's own level.
+   * `--effort`, and a running one is set to it from its next turn. '' is Default picked: Claude Code's own level. None:
+   * nothing picked, so the level the session last ran at (seedEffort, SA-312), else Default.
    */
   chatEffort?: string;
   /** Streamed text arrives many times a second; the page is redrawn at most this often. */
@@ -351,6 +361,8 @@ const SESSION_ACTIONS = new Set([
   'chatRemote',
   'chatPermission',
   'showTerminal',
+  'chatToTerminal',
+  'backToChat',
 ]);
 
 /** What a new session's tab ignores until its session has started (TranscriptTab.draft). */
@@ -368,6 +380,8 @@ const DRAFT_IGNORED = new Set([
   'openPr',
   'openSubagent',
   'showTerminal',
+  'chatToTerminal',
+  'backToChat',
 ]);
 
 /** `/rc` while messages wait for an ended chat: Remote Control is per process, and the new one has not started yet. */
@@ -432,6 +446,60 @@ export function draftSession(cwd: string, id = `new-${randomBytes(6).toString('h
 const noticeButton =(notice: string | undefined): NoticeButton | undefined =>
   notice === REMOTE_TERMINAL_NOTICE ? SHOW_TERMINAL_BUTTON : notice === CLEAR_NOTICE ? CONTINUE_NEW_BUTTON : undefined;
 
+/** Continue in terminal (SA-218): the session is open in the terminal it went to, and comes back here from it. */
+export const TERMINAL_OUT_NOTICE = 'This session is open in a terminal. Come back here to carry on chatting.';
+/** Back to chat here was pressed: the terminal's Claude Code was asked to exit, and the tab waits for that. */
+export const TERMINAL_EXITING_NOTICE = 'Waiting for Claude Code in the terminal to exit. Chat here is back once it has.';
+/** The terminal's Claude Code was asked to exit and has not, a while later. */
+export const TERMINAL_STUCK_NOTICE = "Claude Code in the terminal hasn't exited. Close the terminal, or type /exit there.";
+/** The terminal's Claude Code exited at once (or failed): the session is back here, and says so. */
+export const terminalExitedNotice = (code: number | undefined): string =>
+  `Claude Code in the terminal exited at once${code ? ` (exit code ${code})` : ''}. The session is back in Chat here.`;
+/** The second button on TERMINAL_OUT_NOTICE: ends the terminal's Claude Code and brings the session back here. */
+const BACK_TO_CHAT_BUTTON: NoticeButton = {
+  command: 'backToChat',
+  label: 'Back to chat here',
+  icon: 'comment-discussion',
+  title: 'Exit Claude Code in the terminal and carry on chatting in this tab',
+};
+/** A tab's own notices that say a terminal has (or had) the session: none holds once the session is back here. */
+const TERMINAL_HELD_NOTICES = new Set([REMOTE_TERMINAL_NOTICE, REMOTE_TERMINAL_CLOSED_NOTICE]);
+/** vscode.TerminalExitReason.User: the user closed the terminal (a literal, as the enum is missing from older APIs). */
+const TERMINAL_EXIT_BY_USER = 3;
+/** How soon after it started an exit of the terminal's Claude Code counts as at once. */
+const TERMINAL_EARLY_EXIT_MS = 5000;
+/** How long Back to chat here waits for the terminal's Claude Code to exit after /exit before saying it hasn't. */
+const TERMINAL_EXIT_WAIT_MS = 10_000;
+/** How often the terminals sessions went out to are looked at for an exit VS Code reports no event for. */
+const TERMINAL_OUT_POLL_MS = 1000;
+/**
+ * How long after typing /exit into the terminal its Enter follows. Sent in one go, Claude Code's prompt can take the
+ * two as a paste and put a new line in the box rather than submit it.
+ */
+const TERMINAL_EXIT_ENTER_MS = 150;
+/** At most how long a session waits, once its terminal has ended, for that terminal's process to leave the live scan. */
+const TERMINAL_GONE_WAIT_MS = 5000;
+/** How often it looks meanwhile. */
+const TERMINAL_GONE_POLL_MS = 250;
+
+/**
+ * A session sent to a terminal from a tab (Continue in terminal, SA-218): the terminal, when it started, the tab it was
+ * sent from, and how the way back is going. `exiting`: /exit was sent ('exit'), or will be once the busy process is idle
+ * ('whenDone'). `stuck`: /exit was sent a while ago and the process is still up.
+ */
+interface TerminalOut {
+  key: string;
+  session: SessionInfo;
+  terminal: vscode.Terminal;
+  since: number;
+  tab: TranscriptTab;
+  exiting?: 'exit' | 'whenDone';
+  stuck?: boolean;
+  timer?: NodeJS.Timeout;
+  /** The terminal has ended, and the tab waits for its process to leave the live scan (settleTerminalEnd). */
+  ended?: { early: boolean; code?: number };
+}
+
 /** Where the message box can send: a tool, or "Chat here" in the transcript tab itself (Claude Code and Copilot CLI). */
 export type ComposerTarget = ContinueTarget | 'here';
 
@@ -450,19 +518,72 @@ function notePlanPick(tab: { chatBeforePlan?: PermissionMode }, picked: string, 
   }
 }
 
-/**
- * What the model picker shows (Claude Code only): what the tab's chat runs on or was switched to, else the model picked
- * in the tab, else the session's own from its log. None when nothing says (a new session before its first reply).
- */
-const shownModel = (tab: TranscriptTab): string | undefined =>
-  isClaude(tab.session) ? (tab.chat?.status.model ?? tab.chatModel ?? (tab.chatDefaults?.model ? undefined : tab.session.model)) : undefined;
+/** What Claude Code reported it applies for a model (DefaultsProber.answer), undefined for the model with no --model. */
+type Probed = (model: string | undefined) => AppliedDefaults | undefined;
 
 /**
- * What the effort picker shows (Claude Code only): the level picked in the tab (none is Default), and the level the
- * session's last request ran at, from its log, which the picker marks as last used.
+ * The model the session last ran on, which the model picker starts on and a chat passes as `--model` while none is
+ * picked (SA-312, lastUsedModel): nothing when it is the one a chat with no --model starts on (Claude Code's settings,
+ * else what `probed` says Claude Code picks itself), or that is not known yet. A new session's tab, and a subagent
+ * run's, have none.
  */
-const shownEffort = (tab: TranscriptTab): { picked?: string; used?: string } | undefined =>
-  isClaude(tab.session) ? { picked: tab.chatEffort, used: tab.session.usage?.effort } : undefined;
+function seedModel(tab: TranscriptTab, probed?: Probed): string | undefined {
+  if (!isClaude(tab.session) || tab.draft || tab.run) {
+    return undefined;
+  }
+  // Until it is known what a chat with no --model starts on, the session's model may well be it: nothing is seeded.
+  const fallback = tab.chatDefaults?.model?.value ?? probed?.(undefined)?.model;
+  return fallback ? lastUsedModel(tab.session, fallback) : undefined;
+}
+
+/** The model a chat the tab starts passes as `--model`: the one picked ('' is Default: none), else the session's last. */
+const chatModelFlag = (tab: TranscriptTab, probed?: Probed): string | undefined =>
+  tab.chatModel !== undefined ? tab.chatModel || undefined : seedModel(tab, probed);
+
+/**
+ * What the model picker shows (Claude Code only): what the tab's chat runs on or was switched to, else the model picked
+ * in the tab ('' is Default), else the one the session last ran on (seedModel), else the session's own from its log
+ * when Claude Code's settings name none. None when nothing says (a new session before its first reply).
+ */
+function shownModel(tab: TranscriptTab, probed?: Probed): string | undefined {
+  if (!isClaude(tab.session)) {
+    return undefined;
+  }
+  if (tab.chat?.status.model) {
+    return tab.chat.status.model;
+  }
+  if (tab.chatModel !== undefined) {
+    return tab.chatModel || undefined;
+  }
+  return seedModel(tab, probed) ?? (tab.chatDefaults?.model ? undefined : tab.session.model);
+}
+
+/**
+ * The level the session's last request ran at, which the effort picker starts on and a chat passes as `--effort` while
+ * none is picked (SA-312, lastUsedEffort): nothing when it is the level a chat with no --effort runs at (`defaults`, as
+ * shownDefaults gives them), or managed settings fix the level.
+ */
+function seedEffort(tab: TranscriptTab, defaults: ReturnType<typeof shownDefaults>): string | undefined {
+  if (!isClaude(tab.session) || tab.draft || tab.run) {
+    return undefined;
+  }
+  // Until the level a chat with no --effort runs at is known (null: Claude Code reports none for the model), the
+  // session's level may well be it: nothing is seeded.
+  const fallback = defaults?.effort?.value ?? defaults?.effortOwn?.level;
+  return fallback !== undefined ? lastUsedEffort(tab.session, fallback, !!defaults?.effortManaged) : undefined;
+}
+
+/** The level a chat the tab starts passes as `--effort`: the one picked ('' is Default: none), else `seed`. */
+const chatEffortFlag = (tab: TranscriptTab, seed: string | undefined): string | undefined =>
+  tab.chatEffort !== undefined ? tab.chatEffort || undefined : seed;
+
+/**
+ * What the effort picker shows (Claude Code only): the level picked in the tab, else `seed`, the level the session last
+ * ran at (none is Default), and the level the session's last request ran at, from its log, which the picker marks as
+ * last used.
+ */
+const shownEffort = (tab: TranscriptTab, seed?: string): { picked?: string; used?: string } | undefined =>
+  isClaude(tab.session) ? { picked: chatEffortFlag(tab, seed), used: tab.session.usage?.effort } : undefined;
 
 /**
  * What Claude Code's settings give the tab's pickers (SA-86): whether the mode is theirs (no mode picked), and the model
@@ -477,7 +598,7 @@ const shownEffort = (tab: TranscriptTab): { picked?: string; used?: string } | u
  * model (`effortUserSkipped`, SA-235); for the model, the one a chat with no --model starts on (`modelOwn`). Asked with
  * undefined for no model. Without `probed`, or before it has an answer, they name no level or model.
  */
-function shownDefaults(tab: TranscriptTab, probed?: (model: string | undefined) => AppliedDefaults | undefined) {
+function shownDefaults(tab: TranscriptTab, probed?: Probed) {
   if (!isClaude(tab.session)) {
     return undefined;
   }
@@ -485,7 +606,7 @@ function shownDefaults(tab: TranscriptTab, probed?: (model: string | undefined) 
   const d = tab.chatDefaults;
   const follows = status ? !!status.modeFromSettings : !!tab.chatFollows;
   const reported = !!status?.modeFromSettings && status.mode !== settingsShownMode(d);
-  const { model, report } = effortModel(tab);
+  const { model, report } = effortModel(tab, probed);
   const { effort, effortOwn, effortUserSkipped, modelOwn } = ownDefaults(d, model, process.env, report, probed);
   return {
     mode: follows,
@@ -509,11 +630,11 @@ function shownDefaults(tab: TranscriptTab, probed?: (model: string | undefined) 
  * the model a chat with no --model starts on): the effort's model when no settings file sets a level for it, and none
  * when no settings file names a model. Only a Claude Code session's own tab has the chips.
  */
-function defaultsWanted(tab: TranscriptTab): Set<string | undefined> {
+function defaultsWanted(tab: TranscriptTab, probed?: Probed): Set<string | undefined> {
   if (tab.run || !isClaude(tab.session)) {
     return new Set();
   }
-  const { model, report } = effortModel(tab);
+  const { model, report } = effortModel(tab, probed);
   return ownDefaultsWanted(tab.chatDefaults, model, process.env, report);
 }
 
@@ -523,8 +644,8 @@ function defaultsWanted(tab: TranscriptTab): Set<string | undefined> {
  * `report` is set when the model is the one the chat reported (SA-237), so an alias key in `modelSettings` can match it
  * by family, with the alias it was started on or switched to.
  */
-function effortModel(tab: TranscriptTab): { model?: string; report?: ModelReport } {
-  const model = shownModel(tab) ?? tab.chatDefaults?.model?.value;
+function effortModel(tab: TranscriptTab, probed?: Probed): { model?: string; report?: ModelReport } {
+  const model = shownModel(tab, probed) ?? tab.chatDefaults?.model?.value;
   const id = (tab.chat ?? tab.ending)?.status.modelId;
   if (!model || !id) {
     return { model };
@@ -553,14 +674,40 @@ const settingsShownMode = (d: ClaudeDefaults | undefined): string => {
 /**
  * Sets a tab's starting mode from the `claudeSessions.chatPermissionMode` setting, and reads Claude Code's settings for
  * the session: as the tab opens, and as it switches to a session with no mode picked. A Plan picked earlier in the tab
- * no longer stands, so a chat that starts in Plan from the setting approves its plan into Ask me (SA-189).
+ * no longer stands, so a chat that starts in Plan from the setting approves its plan into Ask me (SA-189). The mode the
+ * session last ran in wins over the setting (resetMode, SA-312).
  */
-function applyStartMode(tab: Pick<TranscriptTab, 'chatMode' | 'chatFollows' | 'chatDefaults' | 'chatBeforePlan'>, session: SessionInfo): void {
-  tab.chatBeforePlan = undefined;
+function applyStartMode(tab: ModeFields, session: SessionInfo): void {
   tab.chatDefaults = readDefaults(session);
+  resetMode(tab, session);
+}
+
+type ModeFields = Pick<TranscriptTab, 'chatMode' | 'chatFollows' | 'chatDefaults' | 'chatBeforePlan' | 'chatModeLastUsed' | 'chatModeUnoffered' | 'draft' | 'run'>;
+
+/**
+ * Sets a tab's mode as no pick has it, from the Claude Code settings it last read: the mode the session last ran in,
+ * from its log (SA-312), which wins over the `claudeSessions.chatPermissionMode` setting; else the setting's mode, or
+ * Claude Code's settings' when the setting follows them. A mode the session ran in that Chat here does not offer is
+ * never started in (lastUsedMode), and is kept for the picker's tooltip.
+ */
+function resetMode(tab: ModeFields, session: SessionInfo): void {
+  tab.chatBeforePlan = undefined;
+  tab.chatModeLastUsed = undefined;
+  tab.chatModeUnoffered = undefined;
   const start = defaultChatMode(session);
   tab.chatFollows = start === FOLLOW_CLAUDE_CODE;
   tab.chatMode = tab.chatFollows ? settingsShownMode(tab.chatDefaults) : start;
+  if (!isClaude(session) || tab.draft || tab.run) {
+    return;
+  }
+  const last = lastUsedMode(session, tab.chatMode);
+  tab.chatModeUnoffered = last.unoffered;
+  if (last.mode) {
+    tab.chatMode = last.mode;
+    tab.chatFollows = false;
+    tab.chatModeLastUsed = true;
+    tab.chatBeforePlan = last.beforePlan;
+  }
 }
 
 /**
@@ -596,6 +743,17 @@ export interface ChatHooks {
   rememberTarget?: (source: SessionSource, target: ComposerTarget) => void;
   /** The terminal this extension resumed the session in, if one is still open. */
   terminalFor?: (session: SessionInfo) => vscode.Terminal | undefined;
+  /**
+   * Continue in terminal (SA-218, Claude Code only): ends the tab's chat (asking only while a reply runs) and resumes the
+   * session in a terminal whose own process is Claude Code, with the tab's picked model and effort. Resolves to that
+   * terminal; to 'shown' when a terminal already had the session and was brought forward instead; or to undefined when
+   * refused or cancelled. `transcript` gives the tab's panel while it is open, so the terminal opens beside it (SA-219).
+   */
+  continueInTerminal?: (
+    session: SessionInfo,
+    overrides: { model?: string; effort?: string },
+    transcript?: () => vscode.WebviewPanel | undefined,
+  ) => Promise<vscode.Terminal | 'shown' | undefined>;
   /** Claude Code's processes with a session open, from its registry of live sessions. */
   live?: LiveSessions;
   /** Where the plan's usage limits last read are kept, so another window and the next start show them too. */
@@ -797,6 +955,10 @@ export class TranscriptPanels {
   private focusMoves = 0;
   /** The diff editors permission cards opened (View diff, Edit, then allow; SA-123), by tab. */
   private readonly diffs: PermissionDiffs<TranscriptTab>;
+  /** Sessions sent to a terminal by Continue in terminal (SA-218), by session key, until that terminal's process ends. */
+  private readonly terminalOut = new Map<string, TerminalOut>();
+  /** Looks at those terminals for an exit while any is out: a process can exit and leave its terminal open. */
+  private terminalOutPoll?: NodeJS.Timeout;
 
   constructor(
     private readonly extensionUri: vscode.Uri,
@@ -1095,14 +1257,21 @@ export class TranscriptPanels {
     return isClaude(session) ? this.hooks.live?.forSession(session.id) ?? [] : [];
   }
 
+  /**
+   * Who has the session open, as the Live notice and the Agents row both see it (SA-308): the other processes, this
+   * window's chat, and every holder. Nobody for a session not Claude Code's.
+   */
+  private sessionLive(session: SessionInfo): SessionLive {
+    return (isClaude(session) && this.hooks.live?.sessionLive(session.id, this.chatPids())) || { elsewhere: [], holders: [] };
+  }
+
   /** The notice for the tab: where else the session is live and what it still runs, or what this tab's chat runs. */
   private liveHtml(tab: TranscriptTab): string {
     if (tab.run || !isClaude(tab.session) || !this.hooks.live) {
       return '';
     }
-    const elsewhere = this.liveElsewhere(tab.session);
-    const own = elsewhere.length ? undefined : this.hooks.live.ownFor(tab.session.id, this.chatPids());
-    return renderLiveNotice(elsewhere, own, tab.tasks ?? [], this.withShellStops(tab));
+    // Out in a terminal from its tab (SA-218), whose own notice says so: that terminal's process needs no head of its own.
+    return renderLiveNotice(this.sessionLive(tab.session), tab.tasks ?? [], this.withShellStops(tab), undefined, this.terminalOut.has(sessionKey(tab.session)));
   }
 
   /**
@@ -1175,14 +1344,13 @@ export class TranscriptPanels {
       return undefined;
     }
     tab.progress ??= new SubagentProgressReader();
-    const elsewhere = this.liveElsewhere(session);
-    const proc = elsewhere[0] ?? this.hooks.live?.ownFor(session.id, this.chatPids());
+    const held = this.sessionLive(session);
     // A run's tab has no chat: the session's tab in this window may have one.
     const chatTab = tab.run ? this.tabs().find((t) => !t.run && !t.disposed && sessionKey(t.session) === sessionKey(session) && (t.chat ?? t.ending)) : tab;
-    const live = !!proc || !!(chatTab?.chat ?? chatTab?.ending);
-    // A task a resuming process called unfinished runs only while a process from before its launch holds the session.
-    const holders = this.holders(session);
-    const tasks = proc ? tasksOf(tab.tasks ?? [], proc, holders) : unorphaned(tab.tasks ?? [], holders);
+    const live = !!liveProc(held) || !!(chatTab?.chat ?? chatTab?.ending);
+    // The tasks the Live notice lists too (SA-308): one a resuming process called unfinished runs only while a process
+    // from before its launch holds the session.
+    const tasks = liveTasks(held, tab.tasks ?? []);
     const dir = path.join(path.dirname(session.filePath), session.id, 'subagents');
     // A running subagent can be stopped from here only through this window's chat with the session (SA-280).
     const stopper = this.canStopSubagents(session);
@@ -1595,6 +1763,14 @@ export class TranscriptPanels {
     }
   }
 
+  /** Applies a changed transcriptDetailsWidth setting to the open tabs without rebuilding them. */
+  applySideWidth(): void {
+    const value = sideWidthSetting();
+    for (const tab of this.tabs()) {
+      tab.panel.webview.postMessage({ type: 'sideWidth', value });
+    }
+  }
+
   /** Applies a changed transcriptLineWidth setting to the open tabs without rebuilding them. */
   applyLineWidth(): void {
     const value = lineWidthSetting();
@@ -1728,7 +1904,10 @@ export class TranscriptPanels {
         tab.chatMode = kept;
         // What Claude Code's settings give may have changed since the tab read them.
         tab.chatDefaults = readDefaults(session);
-        if (tab.chatFollows && !tab.chat) {
+        if (!tab.chatModePicked && !tab.chat && isClaude(session)) {
+          // No mode picked: the one the session last ran in may have moved on too (SA-312).
+          resetMode(tab, session);
+        } else if (tab.chatFollows && !tab.chat) {
           tab.chatMode = settingsShownMode(tab.chatDefaults);
         }
       }
@@ -2018,6 +2197,9 @@ export class TranscriptPanels {
           break;
         }
         case 'chatSend': {
+          // An e2e scenario whose first message never starts the stand-in can tell from these where the send stopped
+          // (SA-293): here, waiting for an ended chat (chat-send-closed), in the checks (may-start-chat), or after.
+          e2eRecord({ event: 'chat-send', session: tab.session.id, chars: typeof msg.text === 'string' ? msg.text.length : null, chat: !!tab.chat, active: !!tab.chat?.active });
           // `/clear` would move the chat to a new session this tab does not show (doc section 13): it stays in the box,
           // and the tab says why and offers Continue in new session.
           if (isClaude(tab.session) && typeof msg.text === 'string' && isClearCommand(msg.text)) {
@@ -2069,6 +2251,7 @@ export class TranscriptPanels {
             typeof images !== 'string' &&
             (!!text.trim() || images.length > 0) &&
             (await this.chatSend(tab, images.length ? { text, images } : { text }, stale ? undefined : msg.permissionMode, accepted));
+          e2eRecord({ event: 'chat-send-done', session: tab.session.id, ok: !!ok, answered });
           if (ok) {
             accepted();
           } else if (!answered) {
@@ -2119,14 +2302,19 @@ export class TranscriptPanels {
           if (isClaude(tab.session) && isChatModel(msg.model)) {
             tab.chatModel = msg.model;
             tab.chat?.setModel?.(msg.model);
+          } else if (isClaude(tab.session) && msg.model === '' && !tab.chat) {
+            // Default, over the model the session last ran on (SA-312): the next chat starts with no --model. The tab's
+            // chat has no way back to that, so while it has one it is not taken.
+            tab.chatModel = '';
           }
           this.postChat(tab);
           break;
         case 'chatEffort':
-          // The effort picker (Claude Code only): '' is Default. The next turn runs at it, here and in later chats.
+          // The effort picker (Claude Code only): '' is Default, kept as a pick so it wins over the level the session
+          // last ran at (SA-312). The next turn runs at it, here and in later chats.
           if (isClaude(tab.session) && (msg.effort === '' || isChatEffort(msg.effort))) {
-            tab.chatEffort = msg.effort || undefined;
-            tab.chat?.setEffort?.(tab.chatEffort);
+            tab.chatEffort = msg.effort;
+            tab.chat?.setEffort?.(tab.chatEffort || undefined);
           }
           this.postChat(tab);
           break;
@@ -2139,7 +2327,13 @@ export class TranscriptPanels {
         case 'showTerminal': {
           // Show Terminal on the notice that a terminal has the session. Closed since: the notice says so instead.
           const terminal = this.hooks.terminalFor?.(tab.session);
-          if (terminal) {
+          const out = this.terminalOut.get(sessionKey(tab.session));
+          if (out && out.terminal.exitStatus !== undefined) {
+            // The terminal Continue in terminal opened has ended, and nothing said so yet: the session is back here.
+            this.terminalEnded(out.terminal);
+          } else if (out) {
+            out.terminal.show();
+          } else if (terminal) {
             terminal.show();
           } else if (tab.notice === REMOTE_TERMINAL_NOTICE) {
             tab.notice = REMOTE_TERMINAL_CLOSED_NOTICE;
@@ -2147,6 +2341,14 @@ export class TranscriptPanels {
           }
           break;
         }
+        case 'chatToTerminal':
+          // The ⌃ menu's Continue in terminal (SA-218). The box keeps what it holds: nothing is sent.
+          await this.continueInTerminal(tab);
+          break;
+        case 'backToChat':
+          // The notice's Back to chat here (SA-218).
+          await this.backToChat(tab);
+          break;
         case 'checkLimits':
           if (!tab.run && isClaude(tab.session)) {
             await this.checkLimits();
@@ -2258,6 +2460,13 @@ export class TranscriptPanels {
           // Every tab follows the setting (applyPinHeader); this one has already changed itself.
           await vscode.workspace.getConfiguration('claudeSessions').update('pinTranscriptHeader', msg.on === true, vscode.ConfigurationTarget.Global);
           break;
+        case 'sideWidth':
+          // Session details dragged wider or narrower, once the drag ends. Every tab follows the setting
+          // (applySideWidth); this one is at that width already.
+          if (typeof msg.value === 'number') {
+            await writeSideWidth(clampSideWidth(msg.value));
+          }
+          break;
         case 'keepOpen':
           if (tab.preview) {
             this.promote(tab);
@@ -2327,7 +2536,9 @@ export class TranscriptPanels {
         accepted();
         this.postChat(tab);
       }
+      const closing = Date.now();
       await this.closed(key);
+      e2eRecord({ event: 'chat-send-closed', session: session.id, waited: waits, ms: Date.now() - closing });
       // A waiting message can be taken back meanwhile (the session was let go of elsewhere): it is in the box again.
       const ok = (!waits || tab.waiting === texts) && !tab.disposed && (await this.mayStartChat(tab));
       if (waits && tab.waiting === texts) {
@@ -2373,7 +2584,7 @@ export class TranscriptPanels {
         sessionId: session.id,
         onChange: () => {
           // A model Claude Code refused is put back in the chat: the tab's next chat must not start on it either.
-          if (tab.chat instanceof ClaudeChat && tab.chatModel !== undefined) {
+          if (tab.chat instanceof ClaudeChat && tab.chatModel) {
             tab.chatModel = tab.chat.chosenModel;
           }
           const changed = made ?? tab.chat;
@@ -2402,6 +2613,9 @@ export class TranscriptPanels {
         tab.chatMode = settingsShownMode(tab.chatDefaults);
       }
       const mode = tab.chatMode;
+      // With nothing picked, the model and level the session last ran on (SA-312), as the pickers show them.
+      const probed: Probed = (m) => this.defaultsProber.answer(m);
+      const effortSeed = seedEffort(tab, shownDefaults(tab, probed));
       tab.chat =
         sourceOf(session) === 'copilot-cli'
           ? new CopilotChat({ ...common, mode: isCopilotMode(mode) ? mode : DEFAULT_COPILOT_MODE, launch: () => copilotLaunch(tab.session), spawn: spawnCopilot })
@@ -2421,8 +2635,8 @@ export class TranscriptPanels {
               settingsMode: tab.chatFollows && isClaude(session) ? (tab.chatDefaults?.mode?.value ?? 'default') : undefined,
               beforePlan: tab.chatBeforePlan,
               // A new session's tab included: the model picked before the first message applies from the first turn.
-              model: tab.chatModel,
-              effort: tab.chatEffort,
+              model: chatModelFlag(tab, probed),
+              effort: chatEffortFlag(tab, effortSeed),
               // The agent a new session starts as; a resumed one keeps the agent it started as.
               agent: tab.draft?.agent,
               launch: () => chatLaunch(tab.session, !!tab.draft),
@@ -2460,6 +2674,12 @@ export class TranscriptPanels {
       // No session yet: a process started for Remote Control alone would have none to name (doc section 15). The button
       // shows once the tab has its session; `/rc` typed before that stays in the box, and the tab says why.
       tab.notice = DRAFT_REMOTE_NOTICE;
+      this.postChat(tab);
+      return false;
+    }
+    if (on && this.terminalOut.has(sessionKey(tab.session))) {
+      // Out in a terminal Continue in terminal opened (SA-218): the tab's notice already says so and offers the way back,
+      // so no notice of its own is set, which would outlast the terminal. `/rc` typed stays in the box.
       this.postChat(tab);
       return false;
     }
@@ -2511,7 +2731,7 @@ export class TranscriptPanels {
       tab.remoteStarting = undefined;
       if (!ok) {
         if (!tab.disposed) {
-          if (this.hooks.terminalFor?.(tab.session)) {
+          if (this.hooks.terminalFor?.(tab.session) && !this.terminalOut.has(key)) {
             tab.notice = REMOTE_TERMINAL_NOTICE;
           }
           this.postChat(tab);
@@ -2543,17 +2763,41 @@ export class TranscriptPanels {
    * the session is open in a terminal (Remote Control's tab notice), so the user is not told twice.
    */
   private async mayStartChat(tab: TranscriptTab, terminalToast = true): Promise<boolean> {
+    // In an e2e run each step that can wait is recorded as it starts, so a send that never comes back shows the step it
+    // stopped in, and the end gives the answer and the check that gave it (SA-293).
+    const started = Date.now();
+    const step = (phase: string, extra: Record<string, unknown> = {}) =>
+      e2eRecord({ event: 'may-start-chat', session: tab.session.id, phase, ms: Date.now() - started, ...extra });
+    step('start');
+    const result = await this.startChecks(tab, terminalToast, step);
+    step('end', { ok: result.ok, why: result.why });
+    return result.ok;
+  }
+
+  /** mayStartChat's checks, with the one that decided (`why`). `step` records a step that can wait, as it starts. */
+  private async startChecks(
+    tab: TranscriptTab,
+    terminalToast: boolean,
+    step: (phase: string, extra?: Record<string, unknown>) => void,
+  ): Promise<{ ok: boolean; why: string }> {
     if (tab.draft) {
       // A new session has no log, terminal or other process yet: nothing else can be writing it.
-      return true;
+      return { ok: true, why: 'draft' };
     }
     const session = tab.session;
     const tool = SOURCES[sourceOf(session)].label;
+    const out = this.terminalOut.get(sessionKey(session));
+    if (out && out.terminal.exitStatus !== undefined) {
+      // That terminal has ended since it was last looked at: the session is back here.
+      this.terminalEnded(out.terminal);
+    }
     const terminal = this.hooks.terminalFor?.(session);
-    if (terminal && !terminalToast) {
-      return false;
+    // Sent to a terminal from a tab (SA-218): the tab's notice says so and offers the way back, so no toast does.
+    if ((terminal && !terminalToast) || this.terminalOut.has(sessionKey(session))) {
+      return { ok: false, why: 'terminal-out' };
     }
     if (terminal) {
+      step('terminal-toast');
       const choice = await vscode.window.showWarningMessage(
         `This session is open in a terminal. Chatting here as well would put two ${tool} processes on one session, and they fork its log. Send your message in that terminal, or close it first.`,
         'Show Terminal',
@@ -2561,33 +2805,37 @@ export class TranscriptPanels {
       if (choice === 'Show Terminal') {
         terminal.show();
       }
-      return false;
+      return { ok: false, why: 'terminal' };
     }
     // Another Claude Code process has the session open, even one idle at its prompt that has not written for minutes.
     if (this.hooks.live) {
+      step('live-refresh');
       await this.hooks.live.refresh();
       const elsewhere = this.liveElsewhere(session);
+      step('live-refreshed', { elsewhere: elsewhere.map((p) => p.pid) });
       if (elsewhere.length) {
         const log = await fs.readFile(session.filePath, 'utf8').catch(() => '');
+        step('live-dialog');
         const choice = await vscode.window.showWarningMessage(
           liveWarning(session.title, elsewhere[0], tasksOf(await readRunningTasks(log, session.filePath, session.id), elsewhere[0], this.holders(session)), 'Chatting here as well'),
           { modal: true },
           'Chat Anyway',
         );
-        return choice === 'Chat Anyway';
+        return { ok: choice === 'Chat Anyway', why: 'live-elsewhere' };
       }
     }
     const mtime = statSync(session.filePath, { throwIfNoEntry: false })?.mtimeMs ?? 0;
     const ownWrite = Math.max(tab.chat?.lastActivity ?? 0, this.ownActivity.get(sessionKey(session)) ?? 0) + 3000;
     if (Date.now() - mtime < RECENT_WRITE_MS && mtime > ownWrite) {
+      step('recent-write-dialog', { writtenMsAgo: Date.now() - mtime });
       const choice = await vscode.window.showWarningMessage(
         `This session's log was written ${Math.max(1, Math.round((Date.now() - mtime) / 1000))}s ago, so it may be open somewhere else (${isClaude(session) ? 'a terminal or the Claude Code chat' : 'a terminal'}). Two ${tool} processes on one session fork its log.`,
         { modal: true },
         'Chat Anyway',
       );
-      return choice === 'Chat Anyway';
+      return { ok: choice === 'Chat Anyway', why: 'recent-write' };
     }
-    return true;
+    return { ok: true, why: 'clear' };
   }
 
   /** Redraws the pending part of the chat soon, coalescing the many changes a streamed reply makes. */
@@ -2653,9 +2901,10 @@ export class TranscriptPanels {
     const chat = tab.chat ?? tab.ending;
     const status = chat?.status;
     const waiting = tab.waiting ?? [];
+    const notice = this.tabNotice(tab);
     panelPost(tab, {
       type: 'chatLive',
-      html: chat || waiting.length || tab.notice ? renderLive(chat?.live.pieces ?? [], !!status?.busy, waiting, chatSpeaker(sourceOf(tab.session)), tab.notice, noticeButton(tab.notice), !!status?.sendNow, (rid) => this.diffs.state(tab, rid)) : '',
+      html: chat || waiting.length || notice.text ? renderLive(chat?.live.pieces ?? [], !!status?.busy, waiting, chatSpeaker(sourceOf(tab.session)), notice.text, notice.buttons, !!status?.sendNow, (rid) => this.diffs.state(tab, rid)) : '',
       todos: chatTodos(tab),
     });
     // A card answered any way (or gone with its chat) takes its diff editors with it (SA-123).
@@ -2669,7 +2918,46 @@ export class TranscriptPanels {
       return;
     }
     const status = (tab.chat ?? tab.ending)?.status;
-    panelPost(tab, chatStateMessage(status, tab.chatMode, tab.waiting?.length ?? 0, !!tab.remoteStarting, shownModel(tab), shownEffort(tab), this.chatDefaults(tab), tab.chatModeSeq));
+    panelPost(tab, this.chatState(tab, status));
+  }
+
+  /** The chat bar's state message: the pickers, the state line, Remote Control, and whether the session is out (SA-218). */
+  private chatState(tab: TranscriptTab, status: SessionChat['status'] | undefined) {
+    const probed: Probed = (m) => this.defaultsProber.answer(m);
+    const defaults = this.chatDefaults(tab);
+    const effortSeed = seedEffort(tab, defaults);
+    // What the pickers show from the session's log (SA-312), marked as last used while no chat runs and nothing is picked.
+    const idle = !tab.chat && !tab.ending && isClaude(tab.session);
+    const lastUsed = idle
+      ? {
+          mode: !!tab.chatModeLastUsed && !tab.chatModePicked,
+          modeUnoffered: tab.chatModePicked ? undefined : tab.chatModeUnoffered,
+          model: tab.chatModel === undefined && !!seedModel(tab, probed),
+          effort: tab.chatEffort === undefined && !!effortSeed,
+          modelDefaultPickable: true,
+        }
+      : undefined;
+    return {
+      ...chatStateMessage(status, tab.chatMode, tab.waiting?.length ?? 0, !!tab.remoteStarting, shownModel(tab, probed), shownEffort(tab, effortSeed), defaults, tab.chatModeSeq, lastUsed),
+      terminalOut: this.terminalOut.has(sessionKey(tab.session)),
+    };
+  }
+
+  /**
+   * The tab's own notice and its buttons: while the session is out in a terminal Continue in terminal opened (SA-218),
+   * that, with Show Terminal and Back to chat here; otherwise tab.notice, with its button if it has one.
+   */
+  private tabNotice(tab: TranscriptTab): { text?: string; buttons?: NoticeButton[] } {
+    const out = this.terminalOut.get(sessionKey(tab.session));
+    if (out && !tab.run) {
+      if (out.ended) {
+        return { text: TERMINAL_EXITING_NOTICE };
+      }
+      const text = out.stuck ? TERMINAL_STUCK_NOTICE : out.exiting === 'exit' ? TERMINAL_EXITING_NOTICE : TERMINAL_OUT_NOTICE;
+      return { text, buttons: out.exiting === 'exit' && !out.stuck ? [SHOW_TERMINAL_BUTTON] : [SHOW_TERMINAL_BUTTON, BACK_TO_CHAT_BUTTON] };
+    }
+    const button = noticeButton(tab.notice);
+    return { text: tab.notice, buttons: button ? [button] : undefined };
   }
 
   /**
@@ -2679,7 +2967,7 @@ export class TranscriptPanels {
    * leaves the chips saying whose default it is, without the level or model.
    */
   private chatDefaults(tab: TranscriptTab): ReturnType<typeof shownDefaults> {
-    const wanted = defaultsWanted(tab);
+    const wanted = defaultsWanted(tab, (m) => this.defaultsProber.answer(m));
     if (wanted.size && !tab.disposed) {
       const stamp = this.defaultsStamp();
       for (const model of wanted) {
@@ -2783,6 +3071,11 @@ export class TranscriptPanels {
       for (const t of new Set([tab, ...this.tabs()])) {
         if (t.ending === chat) {
           t.ending = undefined;
+          // With no mode picked, the next chat starts in the mode the ended one left the session in (SA-312).
+          if (!t.disposed && !t.chat && !t.chatModePicked && !t.run && isClaude(t.session)) {
+            t.session = this.model.find(sessionKey(t.session)) ?? t.session;
+            resetMode(t, t.session);
+          }
           this.postChat(t);
         }
       }
@@ -3129,6 +3422,286 @@ export class TranscriptPanels {
   }
 
   /**
+   * Continue in terminal (SA-218): carries on with a Claude Code session in a terminal, from its tab's ⌃ menu. The
+   * extension ends the chat (asking only while a reply runs) and starts Claude Code as a terminal's own process; the
+   * session is then out until that process ends, and every tab of it says so and offers the way back. A terminal that
+   * already had the session is only brought forward: it was not opened from here, so nothing comes back from it.
+   */
+  private async continueInTerminal(tab: TranscriptTab): Promise<void> {
+    const session = tab.session;
+    if (tab.run || tab.draft || tab.disposed || !isClaude(session) || !this.hooks.continueInTerminal) {
+      return;
+    }
+    const key = sessionKey(session);
+    const out = this.terminalOut.get(key);
+    if (out && out.terminal.exitStatus === undefined && !out.ended) {
+      out.terminal.show();
+      return;
+    }
+    if (out) {
+      // Its terminal has ended (or is ending): the session is not in it any longer.
+      this.terminalEnded(out.terminal, true);
+    }
+    // The tab's own picks go with it; a mode does not, as the terminal may be where the user goes to change it.
+    // With nothing picked, the model and level the session last ran on, as the pickers show them (SA-312).
+    const probed: Probed = (m) => this.defaultsProber.answer(m);
+    const overrides = { model: chatModelFlag(tab, probed), effort: chatEffortFlag(tab, seedEffort(tab, shownDefaults(tab, probed))) };
+    // With terminalLocation `editor`, the terminal opens as an editor tab beside this one (SA-219), so going between the
+    // two is a tab click.
+    const started = await this.hooks.continueInTerminal(session, overrides, () => (tab.disposed ? undefined : tab.panel));
+    if (!started || started === 'shown') {
+      return;
+    }
+    this.terminalOut.set(key, { key, session, terminal: started, since: Date.now(), tab });
+    // What a tab's own notice said (a terminal that exited at once, say) no longer holds once the session is out again.
+    for (const t of this.tabs()) {
+      if (!t.run && sessionKey(t.session) === key) {
+        t.notice = undefined;
+      }
+    }
+    if (!this.terminalOutPoll) {
+      this.terminalOutPoll = setInterval(() => {
+        for (const o of [...this.terminalOut.values()]) {
+          if (o.terminal.exitStatus !== undefined) {
+            this.terminalEnded(o.terminal);
+          }
+        }
+      }, TERMINAL_OUT_POLL_MS);
+      this.terminalOutPoll.unref?.();
+    }
+    this.postSessionChat(key);
+  }
+
+  /**
+   * Back to chat here on the notice of a session out in a terminal (SA-218). An idle Claude Code there is sent /exit; a
+   * busy one is asked about first: exit once its turn is done, or close the terminal now. Either way the session comes
+   * back only once that process has ended (terminalEnded), so two processes never hold it. A terminal already gone just
+   * brings the session back.
+   */
+  private async backToChat(tab: TranscriptTab): Promise<void> {
+    const session = tab.session;
+    const key = sessionKey(session);
+    const out = this.terminalOut.get(key);
+    if (!out) {
+      this.postChat(tab);
+      return;
+    }
+    if (out.terminal.exitStatus !== undefined || !this.hooks.terminalFor?.(session)) {
+      this.terminalEnded(out.terminal, true);
+      return;
+    }
+    if (out.ended || out.exiting === 'whenDone' || (out.exiting === 'exit' && !out.stuck)) {
+      // Already on its way back.
+      return;
+    }
+    await this.hooks.live?.refresh();
+    const busy = () => this.liveElsewhere(session).some((p) => p.status === 'busy');
+    if (this.terminalOut.get(key) !== out) {
+      return;
+    }
+    if (!busy()) {
+      this.exitTerminal(out);
+      return;
+    }
+    const WHEN_DONE = 'Exit When Done';
+    const NOW = 'Close Terminal Now';
+    const choice = await vscode.window.showWarningMessage(
+      `Claude Code is still working in the terminal on "${session.title}". Exit it once this turn is done, or close the terminal now (the turn stops where it is).`,
+      { modal: true },
+      WHEN_DONE,
+      NOW,
+    );
+    if (this.terminalOut.get(key) !== out) {
+      // It ended meanwhile, and the session is back already.
+      return;
+    }
+    if (choice === NOW) {
+      out.exiting = 'exit';
+      this.postSessionChat(key);
+      out.terminal.dispose();
+      return;
+    }
+    if (choice !== WHEN_DONE) {
+      return;
+    }
+    out.exiting = 'whenDone';
+    this.postSessionChat(key);
+    const idle = await vscode.window.withProgress(
+      { location: vscode.ProgressLocation.Notification, title: `Waiting for Claude Code in the terminal to finish its turn on "${session.title}"…`, cancellable: true },
+      (_progress, token) =>
+        new Promise<boolean>((resolve) => {
+          const subs: { dispose(): void }[] = [];
+          let done = false;
+          const timer = setInterval(() => {
+            check();
+            void this.hooks.live?.refresh();
+          }, TERMINAL_OUT_POLL_MS);
+          const finish = (value: boolean) => {
+            if (done) {
+              return;
+            }
+            done = true;
+            clearInterval(timer);
+            subs.forEach((s) => s.dispose());
+            resolve(value);
+          };
+          const check = () => {
+            if (this.terminalOut.get(key) !== out || out.ended || out.terminal.exitStatus !== undefined) {
+              // The terminal ended while its turn ran (closed, or its process exited): nothing is left to type /exit into.
+              finish(false);
+            } else if (!busy()) {
+              finish(true);
+            }
+          };
+          subs.push(token.onCancellationRequested(() => finish(false)));
+          if (this.hooks.live) {
+            subs.push(this.hooks.live.onDidChange(check));
+          }
+          check();
+        }),
+    );
+    if (this.terminalOut.get(key) !== out || out.ended) {
+      return;
+    }
+    if (out.terminal.exitStatus !== undefined) {
+      // Ended during the wait, and nothing has said so yet: the session comes back the usual way.
+      this.terminalEnded(out.terminal);
+      return;
+    }
+    if (!idle) {
+      // Cancelled: the session stays in the terminal.
+      out.exiting = undefined;
+      this.postSessionChat(key);
+      return;
+    }
+    this.exitTerminal(out);
+  }
+
+  /** Types /exit into the terminal the session is out in, then its Enter, and says so if it has not exited a while later. */
+  private exitTerminal(out: TerminalOut): void {
+    if (out.ended || out.terminal.exitStatus !== undefined || this.terminalOut.get(out.key) !== out) {
+      // Ended already: typing into it could throw, and terminalEnded brings the session back.
+      return;
+    }
+    out.exiting = 'exit';
+    out.stuck = false;
+    out.terminal.sendText('/exit', false);
+    setTimeout(() => {
+      if (this.terminalOut.get(out.key) === out && !out.ended && out.terminal.exitStatus === undefined) {
+        out.terminal.sendText('\r', false);
+      }
+    }, TERMINAL_EXIT_ENTER_MS);
+    clearTimeout(out.timer);
+    out.timer = setTimeout(() => {
+      if (this.terminalOut.get(out.key) === out) {
+        out.stuck = true;
+        this.postSessionChat(out.key);
+      }
+    }, TERMINAL_EXIT_WAIT_MS);
+    out.timer.unref?.();
+    this.postSessionChat(out.key);
+  }
+
+  /**
+   * A terminal closed or its process ended (SA-218). If a session was out in it, the session comes back to Chat here:
+   * every tab of it reads Claude Code's settings again, so the pickers' defaults show what the terminal changed (a
+   * value picked in the tab stays picked), and the tab it went out from comes forward with Chat here picked. `quiet`:
+   * Back to chat here found it gone, so its ending is not news. A process that ended at once by itself, or failed, is.
+   */
+  terminalEnded(terminal: vscode.Terminal, quiet = false): void {
+    for (const out of [...this.terminalOut.values()]) {
+      if (out.terminal !== terminal || out.ended) {
+        continue;
+      }
+      clearTimeout(out.timer);
+      const code = terminal.exitStatus?.code;
+      // News unless Back to chat here asked for it or the user closed it: an end within moments of the start, with or
+      // without a code (VS Code gives none when the launch itself fails), or a failing code at any time.
+      const byHand = terminal.exitStatus?.reason === TERMINAL_EXIT_BY_USER;
+      const early =
+        !quiet &&
+        !out.exiting &&
+        !byHand &&
+        ((code !== undefined && code !== 0) || Date.now() - out.since < TERMINAL_EARLY_EXIT_MS);
+      out.ended = { early, code };
+      if (!early && terminal.exitStatus !== undefined) {
+        // Its process has ended, so its tab goes too (SA-219); VS Code closes it itself after a clean exit, and this
+        // makes sure. One that failed stays, so what it printed can still be read beside the tab's note.
+        terminal.dispose();
+      }
+      this.postSessionChat(out.key);
+      void this.settleTerminalEnd(out);
+    }
+  }
+
+  /**
+   * The second half of terminalEnded: a terminal closed by hand (or by Close Terminal Now) kills its Claude Code, which
+   * can take a moment to go, and a process killed leaves its registry entry behind until the scan finds its pid gone.
+   * Until the scan shows no terminal process with the session, for up to TERMINAL_GONE_WAIT_MS, the tab still says it is
+   * waiting, so a message sent the moment it comes back is not asked about as a second writer.
+   */
+  private async settleTerminalEnd(out: TerminalOut): Promise<void> {
+    const until = Date.now() + TERMINAL_GONE_WAIT_MS;
+    for (;;) {
+      await this.hooks.live?.refresh();
+      const held = this.liveElsewhere(out.session).some((p) => whereLive(p) === 'in a terminal');
+      if (!held || Date.now() >= until || this.terminalOut.get(out.key) !== out) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, TERMINAL_GONE_POLL_MS));
+    }
+    if (this.terminalOut.get(out.key) !== out) {
+      // Gone out again meanwhile (Continue in terminal on a new terminal): that one has the session now.
+      return;
+    }
+    const key = out.key;
+    this.terminalOut.delete(key);
+    const { early, code } = out.ended ?? { early: false };
+    for (const t of this.tabs()) {
+      if (t.run || t.disposed || sessionKey(t.session) !== key) {
+        continue;
+      }
+      // What the terminal changed in Claude Code's settings shows on the pickers' defaults; picks made here stay.
+      t.chatDefaults = readDefaults(t.session);
+      if (!t.chatModePicked && !t.chat && isClaude(t.session)) {
+        // The mode the session last ran in may be the terminal's now (SA-312).
+        resetMode(t, t.session);
+      } else if (t.chatFollows && !t.chat) {
+        t.chatMode = settingsShownMode(t.chatDefaults);
+      }
+      if (early && t === out.tab) {
+        t.notice = terminalExitedNotice(code);
+      } else if (t.notice && TERMINAL_HELD_NOTICES.has(t.notice)) {
+        // Set while the session was in the terminal and hidden behind its notice: it no longer holds (Done when: the
+        // notice is gone once the session is back).
+        t.notice = undefined;
+      }
+      this.postChat(t);
+      this.postLive(t);
+    }
+    const tab = out.tab;
+    if (!tab.disposed && sessionKey(tab.session) === key) {
+      // The tab takes the keyboard, and its page puts it in the box once it has it.
+      tab.panel.reveal(tab.panel.viewColumn, false);
+      panelPost(tab, { type: 'backHere' });
+    }
+    if (!this.terminalOut.size && this.terminalOutPoll) {
+      clearInterval(this.terminalOutPoll);
+      this.terminalOutPoll = undefined;
+    }
+  }
+
+  /** Draws the chat part and the Live notice of every tab of the session again. */
+  private postSessionChat(key: string): void {
+    for (const t of this.tabs()) {
+      if (!t.run && !t.disposed && sessionKey(t.session) === key) {
+        this.postChat(t);
+        this.postLive(t);
+      }
+    }
+  }
+
+  /**
    * Ends every chat with the session, so it can be resumed elsewhere; resolves once every process has exited. `stop`
    * interrupts a running reply (also one already finishing); otherwise the reply finishes first.
    */
@@ -3179,6 +3752,10 @@ export class TranscriptPanels {
       void this.writeZoom();
     }
     clearInterval(this.usageLookTimer);
+    clearInterval(this.terminalOutPoll);
+    for (const out of this.terminalOut.values()) {
+      clearTimeout(out.timer);
+    }
     this.usageChecker.dispose();
     this.commandsProber.dispose();
     this.defaultsProber.dispose();
@@ -3260,6 +3837,10 @@ export class TranscriptPanels {
       // The session's stats come from the model, which has re-read the log by the time it fires.
       if (!run) {
         tab.session = this.model.find(sessionKey(tab.session)) ?? tab.session;
+        // With no mode picked and no chat, the mode follows the one the session last ran in, wherever it ran (SA-312).
+        if (!tab.chatModePicked && !tab.chat && !tab.ending && isClaude(tab.session)) {
+          resetMode(tab, tab.session);
+        }
       }
     }
     const session = tab.session;
@@ -3336,6 +3917,7 @@ export class TranscriptPanels {
       lineWidth: lineWidthSetting(),
       pinHeader: pinHeaderSetting(),
       zoom: this.zoom,
+      sideWidth: sideWidthSetting(),
       composerTarget: this.composerTarget(sourceOf(session)),
       // A rebuilt page starts with the chat as it stands, since a message posted while it loads can be lost.
       chat:
@@ -3343,10 +3925,10 @@ export class TranscriptPanels {
           ? {
               mode: tab.chatMode,
               live:
-                shownChat || tab.waiting?.length || tab.notice
-                  ? renderLive(shownChat?.live.pieces ?? [], !!shownChat?.status.busy, tab.waiting, chatSpeaker(sourceOf(session)), tab.notice, noticeButton(tab.notice), !!shownChat?.status.sendNow, (rid) => this.diffs.state(tab, rid))
+                shownChat || tab.waiting?.length || this.tabNotice(tab).text
+                  ? renderLive(shownChat?.live.pieces ?? [], !!shownChat?.status.busy, tab.waiting, chatSpeaker(sourceOf(session)), this.tabNotice(tab).text, this.tabNotice(tab).buttons, !!shownChat?.status.sendNow, (rid) => this.diffs.state(tab, rid))
                   : '',
-              state: chatStateMessage(shownChat?.status, tab.chatMode, tab.waiting?.length, !!tab.remoteStarting, shownModel(tab), shownEffort(tab), this.chatDefaults(tab), tab.chatModeSeq),
+              state: this.chatState(tab, shownChat?.status),
               todos: chatTodos(tab),
               commands: menu?.commands,
               commandsProvisional: menu?.provisional,
@@ -3608,7 +4190,14 @@ function spawnChat(exe: string, args: string[], cwd: string | undefined) {
   cwd = cwd && launchFolder(cwd);
   const standIn = e2eEnv(STAND_IN_ENV);
   if (standIn && exe === standIn) {
-    return spawn(process.execPath, [standIn, ...args], { cwd, shell: false, windowsHide: true, stdio: 'pipe', env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } });
+    const child = spawn(process.execPath, [standIn, ...args], { cwd, shell: false, windowsHide: true, stdio: 'pipe', env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } });
+    // The stand-in notes `start` once it runs; these say whether it was started at all, and how it ended (SA-293).
+    const resume = args.indexOf('--resume');
+    const session = resume >= 0 ? args[resume + 1] : null;
+    e2eRecord({ event: 'chat-spawned', session, pid: child.pid ?? null });
+    child.on('error', (err) => e2eRecord({ event: 'chat-spawn-error', session, error: err.message }));
+    child.on('exit', (code, signal) => e2eRecord({ event: 'chat-exited', session, pid: child.pid ?? null, code, signal }));
+    return child;
   }
   return spawn(exe, args, { cwd, shell: false, windowsHide: true, stdio: 'pipe' });
 }
@@ -4261,6 +4850,40 @@ export function zoomSetting(): number {
   return clampZoom(vscode.workspace.getConfiguration('claudeSessions').get<number>('transcriptZoom', 100));
 }
 
+/**
+ * Session details' width, in the page's pixels: its default and narrowest, and the most the setting holds. The page
+ * draws it narrower when the tab has no room for it (transcript.js, sideWidthMax).
+ */
+export const SIDE_WIDTH_MIN = 300;
+export const SIDE_WIDTH_MAX = 2000;
+
+/** A Session details width kept within SIDE_WIDTH_MIN..SIDE_WIDTH_MAX; the default for anything that is not a number. */
+export function clampSideWidth(value: unknown): number {
+  const n = typeof value === 'number' && Number.isFinite(value) ? Math.round(value) : SIDE_WIDTH_MIN;
+  return Math.min(SIDE_WIDTH_MAX, Math.max(SIDE_WIDTH_MIN, n));
+}
+
+/** The claudeSessions.transcriptDetailsWidth setting, in the page's pixels. */
+export function sideWidthSetting(): number {
+  return clampSideWidth(vscode.workspace.getConfiguration('claudeSessions').get<number>('transcriptDetailsWidth', SIDE_WIDTH_MIN));
+}
+
+/**
+ * Writes a Session details width dragged in a transcript tab to the transcriptDetailsWidth setting, which every tab
+ * follows (applySideWidth). Where it is set already: a workspace's own width stays the workspace's. The default width
+ * removes the user setting rather than writing 300 into settings.json.
+ */
+async function writeSideWidth(width: number): Promise<void> {
+  try {
+    const config = vscode.workspace.getConfiguration('claudeSessions');
+    const workspace = config.inspect?.<number>('transcriptDetailsWidth')?.workspaceValue !== undefined;
+    const value = width === SIDE_WIDTH_MIN && !workspace ? undefined : width;
+    await config.update('transcriptDetailsWidth', value, workspace ? vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global);
+  } catch (err) {
+    logChat(`Could not save the Session details width: ${(err as Error).message}`);
+  }
+}
+
 interface HtmlOptions {
   showThinking: boolean;
   /** The details panel's subagent rows' counts and steps, by agent id, from each run's own log. */
@@ -4271,6 +4894,8 @@ interface HtmlOptions {
   pinHeader?: boolean;
   /** The transcript's zoom level in percent; 100 when omitted. */
   zoom?: number;
+  /** Session details' chosen width in the page's pixels (transcriptDetailsWidth); SIDE_WIDTH_MIN when omitted. */
+  sideWidth?: number;
   /** The tool last chosen in a message box for this kind of session; the session's own tool when omitted. */
   composerTarget?: ComposerTarget;
   /**
@@ -4818,6 +5443,8 @@ function composerData(session: SessionInfo, o: HtmlOptions) {
       commandsProvisional: o.chat.commandsProvisional,
       // The `@` menu of the folder's files (SA-124): Claude Code only, which reads a mentioned file in itself.
       mentions: own === 'claude' || undefined,
+      // The ⌃ menu's Continue in terminal (SA-218): a Claude Code session that has started.
+      terminal: (own === 'claude' && !o.draft) || undefined,
       // Who works in the background, and who replies, for the message box's and the chat bar's wording.
       tool: SOURCES[own].label,
       assistant: chatSpeaker(own).name,
@@ -4988,8 +5615,11 @@ function renderStatsStrip(items: string, toolCount: number, limits: boolean): st
   return `<div class="topbar-stats"><button class="strip-stats" id="to-top" title="Back to the top">${items}</button>${limitsItem}${toggle}</div>`;
 }
 
+/** The top bar's permission mode tooltip, before the mode, for the mode the log last records (SA-313). */
+const STRIP_MODE_LOGGED = 'Permission mode this session last ran in';
+
 /**
- * The compact stats themselves: model, context, cache, cost, tokens. `keepWarm`: the timer opens the keep-warm menu.
+ * The compact stats themselves: model, permission mode, context, cache, cost, tokens. `keepWarm`: the timer opens the keep-warm menu.
  * Each is an icon and its text in a span of its own, which the page shortens to an ellipsis when the bar is too narrow
  * (fitStrip in transcript.js), so each title holds the whole value. The cache's text and title are the page's.
  */
@@ -4999,7 +5629,16 @@ function stripItems(session: SessionInfo, keepWarm = false): string[] {
   const figure = (icon: string, label: string, value: string, cls = '') =>
     `<span${cls ? ` class="${cls}"` : ''} title="${label}: ${value}"><i class="codicon codicon-${icon}"></i><span>${value}</span></span>`;
   if (session.model) {
-    items.push(figure('sparkle', 'Model', `${escapeHtml(session.model)}${u?.effort ? ` · ${escapeHtml(u.effort)}` : ''}`));
+    items.push(figure('sparkle', 'Model', `${escapeHtml(session.model)}${u?.effort ? ` · ${escapeHtml(u.effort)}` : ''}`, 'model'));
+  }
+  // The permission mode the session last ran in, from its log (SA-313), named as the Chat here picker names it. While a
+  // chat runs, the page shows the chat's mode here instead (renderStripMode in transcript.js), and data-mode-log keeps
+  // this one for when it stops.
+  if (session.permissionMode) {
+    const name = escapeHtml(cliModeName(session.permissionMode));
+    items.push(
+      `<span class="mode" data-mode-log="${name}" title="${STRIP_MODE_LOGGED}: ${name}"><i class="codicon codicon-shield"></i><span>${name}</span></span>`,
+    );
   }
   if (u?.context) {
     const fill = u.context.tokens / u.context.limit;
@@ -5308,9 +5947,13 @@ export function renderSideSections(ins: SessionInsights, cwd: string, progress?:
   return sections.join('') || '<p class="side-empty">Nothing recorded yet: no files, commits, skills or tools.</p>';
 }
 
-/** The side panel around its sections, which a live update replaces on their own. */
-function renderSide(sections: string): string {
+/**
+ * The side panel around its sections, which a live update replaces on their own. The handle before it drags its left
+ * edge, docked (transcript.js keeps its aria values and the panel's width).
+ */
+function renderSide(sections: string, width: number): string {
   return `
+<div class="side-sash" id="side-sash" role="separator" aria-orientation="vertical" aria-controls="side" aria-label="Resize Session details" aria-valuemin="${SIDE_WIDTH_MIN}" aria-valuenow="${width}" tabindex="0"></div>
 <aside class="side" id="side" aria-label="Session details">
   <div class="side-head"><span>Session details</span><button class="icon-btn" id="side-close" title="Close" aria-label="Close session details"><i class="codicon codicon-close"></i></button></div>
   <div class="side-body" id="side-body">${sections}</div>
@@ -5419,7 +6062,7 @@ export function pageParts(session: SessionInfo, entries: TranscriptEntry[], o: H
   // The parent's usage covers the whole session; a run shows only its per-prompt cost, beside each prompt.
   const usage = sub ? undefined : session.usage;
   const keepWarm = !sub && !!o.keepWarm;
-  const strip = stripItems(sub ? { ...session, usage: undefined, model: undefined } : session, keepWarm).join('');
+  const strip = stripItems(sub ? { ...session, usage: undefined, model: undefined, permissionMode: undefined } : session, keepWarm).join('');
   const composer = sub ? undefined : composerData(session, o);
   return {
     title: sub ? `${sub.name}: ${sub.description ?? 'subagent run'}` : session.title,
@@ -5447,6 +6090,9 @@ function buildPage(session: SessionInfo, o: HtmlOptions, parts: PageParts): stri
   // Set by a script at the top of <body>, before anything is drawn: the page's CSP allows no style attribute, and a
   // number from clampZoom is all that can go in it.
   const zoom = clampZoom(o.zoom ?? 100) / 100;
+  // Session details' chosen width, set by the same script, and a number from clampSideWidth too; transcript.js draws
+  // the panel narrower when the tab has no room for it.
+  const sideWidth = clampSideWidth(o.sideWidth ?? SIDE_WIDTH_MIN);
   const { title, toolCount } = parts;
   const blocks = parts.blocks.map((b, i) => `<div class="block" data-block="${i}">${b}</div>`).join('\n');
   const keepOpen = o.preview
@@ -5493,7 +6139,7 @@ function buildPage(session: SessionInfo, o: HtmlOptions, parts: PageParts): stri
 ${o.tooltipCss ? `<link rel="stylesheet" href="${o.tooltipCss}">\n` : ''}<title>${escapeHtml(title)}</title>
 </head>
 <body class="line-${o.lineWidth ?? 'full'}${o.pinHeader ? ' header-pinned' : ''}${sub ? ' subagent-run' : ''}" data-session="${escapeHtml((session.key || session.id || '') + (sub ? `#${sub.agentId}` : ''))}"${o.adoptedFrom && !sub ? ` data-adopted-from="${escapeHtml(o.adoptedFrom)}"` : ''}${o.highlight?.length ? ` data-highlight="${escapeHtml(JSON.stringify(o.highlight))}"` : ''}${o.keepWarm?.view && !sub ? ` data-keep-warm-view="${escapeHtml(JSON.stringify(o.keepWarm.view))}"` : ''}${hoverDelayAttr(o.hoverDelay)}>
-<script nonce="${nonce}">document.body.style.zoom = '${zoom}'; document.body.style.setProperty('--zoom', '${zoom}');</script>
+<script nonce="${nonce}">document.body.style.zoom = '${zoom}'; document.body.style.setProperty('--zoom', '${zoom}'); document.body.dataset.sideWidth = '${sideWidth}';</script>
 <nav class="topbar">
   <div class="topbar-title">${mark}<span>${escapeHtml(title)}</span></div>
   <div class="topbar-actions">${actions}
@@ -5518,7 +6164,7 @@ ${blocks}${placeholder}
 </main>
 ${o.chat && !sub ? '<section class="chat-live" id="chat-live" aria-label="Chat in progress" aria-live="polite"></section>' : ''}
 ${sub ? renderRunMessage(sub.name, sub.blocked, sub.unsent, { blocked: sub.stop?.blocked ?? STOP_FINISHED_REASON, stopping: sub.stop?.stopping, agentId: sub.agentId }) : renderComposer(session, o)}
-${renderSide(parts.side)}
+${renderSide(parts.side, sideWidth)}
 <button class="fab" id="jump" title="Jump to latest"><i class="codicon codicon-arrow-down"></i></button>
 ${o.tooltipJs ? `<script nonce="${nonce}" src="${o.tooltipJs}"></script>\n` : ''}${o.resetTextJs ? `<script nonce="${nonce}" src="${o.resetTextJs}"></script>\n` : ''}${o.mentionsJs ? `<script nonce="${nonce}" src="${o.mentionsJs}"></script>\n` : ''}<script nonce="${nonce}" src="${o.js}"></script>
 </body>

@@ -451,7 +451,8 @@ export function renderLive(
   waiting: readonly (string | ChatMessage)[] = [],
   speaker: ChatSpeaker = CLAUDE_SPEAKER,
   notice?: string,
-  noticeButton?: NoticeButton,
+  /** One button, or several in a row (Show Terminal and Back to chat here, SA-218). */
+  noticeButton?: NoticeButton | readonly NoticeButton[],
   /** Queued bubbles offer Send now (status.sendNow: Claude Code, while a turn runs; SA-136). */
   sendNow = false,
   /** What the tab knows of each card's diff editors, by request id (SA-123). */
@@ -503,8 +504,14 @@ export function renderLive(
     );
   }
   if (notice) {
-    const button = noticeButton
-      ? `<div class="notice-actions"><button class="btn" data-notice="${escapeHtml(noticeButton.command)}" title="${escapeHtml(noticeButton.title)}"><i class="codicon codicon-${noticeButton.icon}"></i><span>${escapeHtml(noticeButton.label)}</span></button></div>`
+    const buttons: readonly NoticeButton[] = !noticeButton ? [] : 'command' in noticeButton ? [noticeButton] : noticeButton;
+    const button = buttons.length
+      ? `<div class="notice-actions">${buttons
+          .map(
+            (b) =>
+              `<button class="btn" data-notice="${escapeHtml(b.command)}" title="${escapeHtml(b.title)}"><i class="codicon codicon-${b.icon}"></i><span>${escapeHtml(b.label)}</span></button>`,
+          )
+          .join('')}</div>`
       : '';
     out.push(`<div class="chat-notice info tab-notice" role="status"><i class="codicon codicon-info"></i><div class="notice-body"><span>${escapeHtml(notice)}</span>${button}</div></div>`);
   }
@@ -608,6 +615,7 @@ export const REPORTED_MODE_SOURCE = 'Claude Code reports this mode, not the one 
  * for the model; unset: not known). `defaults.effortUserSkipped`: the user's own top-level `effortLevel`, which Claude
  * Code does not apply to that model (SA-235). `defaults.modelOwn`: no settings file names a model, so a chat with no
  * --model starts on the one Claude Code picks itself, `model` when it has said which.
+ * `lastUsed` (SA-312): which pickers show what the session last ran with, from its log, rather than a default.
  */
 export function chatStateMessage(
   status: ChatStatus | undefined,
@@ -629,6 +637,7 @@ export function chatStateMessage(
     modelOwn?: { model?: string };
   },
   modeSeq = 0,
+  lastUsed?: { mode?: boolean; modeUnoffered?: string; model?: boolean; effort?: boolean; modelDefaultPickable?: boolean },
 ) {
   // SA-266: with no settings level for the model, the level Claude Code reported as the model's own default.
   const own = !defaults?.effort ? defaults?.effortOwn : undefined;
@@ -696,6 +705,14 @@ export function chatStateMessage(
     // Claude Code only: the effort picker's value ('' for Default), and the level to mark as the session's last.
     effort: effort?.picked ?? '',
     usedEffort: effort?.used,
+    // SA-312: with nothing picked and no chat, the pickers start on what the session last ran with, from its log: each
+    // flag says the picker shows that, and the page marks it as last used. `modeUnoffered`: the mode it last ran in when
+    // Chat here does not offer it. `modelDefaultPickable`: Default can be picked over the session's model (no chat yet).
+    modeLastUsed: !status && !!lastUsed?.mode,
+    modeUnoffered: !status ? lastUsed?.modeUnoffered : undefined,
+    modelLastUsed: !status && !!lastUsed?.model,
+    effortLastUsed: !status && !!lastUsed?.effort,
+    modelDefaultPickable: !status && !!lastUsed?.modelDefaultPickable,
     last,
     // Remote Control (Claude Code only): off, turning on, or on with the link to show.
     remote:

@@ -20,6 +20,8 @@ const {
 const { parseSession } = require('../out/sessionParser');
 const { formatTokens } = require('../out/format');
 const { renderLiveNotice } = require('../out/liveSessions');
+/** Who has the session open, for renderLiveNotice: the other processes, else this window's chat, and every holder. */
+const at = (elsewhere, own) => ({ elsewhere, own, holders: own ? [...elsewhere, own] : elsewhere });
 
 const log = fs.readFileSync(path.join(__dirname, 'fixtures', 'claude-code', 'subagent-progress.jsonl'), 'utf8');
 const lines = log.split('\n').filter(Boolean);
@@ -134,14 +136,14 @@ test("the still-running notice shows a running subagent's current step and token
     ['a1', { step: 'Bash: npm <test>', tokens: 160_700 }],
     ['a2', { step: 'Read x', tokens: 900 }],
   ]);
-  const html = renderLiveNotice([proc], undefined, tasks, progress, 10 + 599_000);
+  const html = renderLiveNotice(at([proc]), tasks, progress, 10 + 599_000);
   const rows = [...html.matchAll(/<li class="live-task">([\s\S]*?)<\/li>/g)].map((m) => m[1]);
   assert.match(rows[0], /reviewer &quot;Review it&quot;<\/span><span class="live-step" title="Bash: npm &lt;test&gt;">· Bash: npm &lt;test&gt;<\/span>/);
   assert.match(rows[0], />9m 59s<\/time> · <span class="live-tokens"[^>]*>↓ 160.7k<\/span>/);
   assert.doesNotMatch(rows[1], /Read x/, 'one waiting on its own background work shows that instead');
   assert.match(rows[1], /waiting on its own background work/);
   assert.match(rows[1], /↓ 900/, 'its tokens still show');
-  assert.doesNotMatch(renderLiveNotice([proc], undefined, tasks), /live-tokens|· Bash/, 'nothing read from its log yet: no step, no tokens');
+  assert.doesNotMatch(renderLiveNotice(at([proc]), tasks), /live-tokens|· Bash/, 'nothing read from its log yet: no step, no tokens');
 });
 
 test('the refresh debounce waits for a pause, but fires at least every maxWait while calls keep coming', (t) => {
@@ -310,7 +312,7 @@ test("the still-running notice shows a subagent's model and effort before its ti
     ['a2', { step: 'Read y', tokens: 900 }],
     ['b1', { model: 'claude-opus-5-5', effort: 'medium' }],
   ]);
-  const rows = [...renderLiveNotice([proc], undefined, tasks, progress, 10 + 5_000).matchAll(/<li class="live-task">([\s\S]*?)<\/li>/g)].map((m) => m[1]);
+  const rows = [...renderLiveNotice(at([proc]), tasks, progress, 10 + 5_000).matchAll(/<li class="live-task">([\s\S]*?)<\/li>/g)].map((m) => m[1]);
   assert.match(
     rows[0],
     /<\/span><span class="subagent-model live-model" role="img" aria-label="Model claude-opus-5-5, effort medium" title="Model: claude-opus-5-5 · Effort: medium \(its latest request\)\nEarlier in this run: Sonnet 5\.5 · high">Opus · med<\/span><span class="live-meta"><time/,

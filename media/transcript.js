@@ -15,6 +15,24 @@
     return Number(document.body.style.zoom) || 1;
   }
 
+  // The conversation scrolls in <body>, not the window (transcript.css). <body> stops at the docked Session details
+  // panel, so its scrollbar stands between the conversation and the panel rather than beyond the panel, beside the
+  // panel's own (SA-291). These read and move that scroll in the window's pixels, as the window's own scroll was read:
+  // <body> carries the zoom, so its scrollTop and scrollHeight are in its unzoomed pixels.
+  const scroller = document.body;
+  /** How far the conversation is scrolled. */
+  const pageTop = () => scroller.scrollTop * zoomFactor();
+  /** How tall the scrolled content is. */
+  const pageHeight = () => scroller.scrollHeight * zoomFactor();
+  /** How much of it shows at once. */
+  const pageView = () => scroller.clientHeight * zoomFactor();
+  function scrollPageTo(top, behavior = 'auto') {
+    scroller.scrollTo({ top: top / zoomFactor(), behavior });
+  }
+  function scrollPageBy(dy, behavior = 'auto') {
+    scroller.scrollBy({ top: dy / zoomFactor(), behavior });
+  }
+
   /** Where the header ends when the pin button has pinned it, in the window's pixels; 0 when it isn't pinned. */
   function pinnedBottom() {
     if (!document.body.classList.contains('header-pinned')) return 0;
@@ -31,7 +49,7 @@
 
   /**
    * Brings `el` into view the way `el.scrollIntoView({ block, behavior })` would, but scrolls only this page's own
-   * scrollers: the scrolling boxes around it (a tool's output, a wide code block), then the page. `scrollIntoView`
+   * scrollers: the scrolling boxes around it (a tool's output, a wide code block), then <body>. `scrollIntoView`
    * scrolls every scrollable box up through the frames as well, VS Code's own box around this webview among them, and
    * that box left scrolled by a pixel makes clicks into the tab now and then miss the page (SA-69).
    */
@@ -55,8 +73,8 @@
     // that clears the top bar alone.
     const top = pinnedBottom();
     const margin = block !== 'start' ? 0 : top ? 12 : (parseFloat(getComputedStyle(el).scrollMarginTop) || 0) * zoomFactor();
-    const dy = alignBy(r.top - margin, r.bottom, top, window.innerHeight, block);
-    if (Math.abs(dy) >= 1) window.scrollBy({ top: dy, behavior });
+    const dy = alignBy(r.top - margin, r.bottom, top, pageView(), block);
+    if (Math.abs(dy) >= 1) scrollPageBy(dy, behavior);
   }
 
   document.addEventListener('click', (e) => {
@@ -231,6 +249,9 @@
    */
   const cacheExpiresWith = (logExpires) => Math.max(Number(logExpires) || 0, (keepWarm && keepWarm.expiresAt) || 0);
 
+  /** Puts the running chat's permission mode on the top bar (SA-313); set by the message box, which knows the chat. */
+  let renderStripMode = () => {};
+
   // ---------- message box ----------
 
   // Type the next message at the bottom of the transcript; it goes to this session or, when that isn't wise or
@@ -345,6 +366,7 @@
       renderMode(s);
       renderModel(s);
       renderEffort(s);
+      renderStripMode();
       const yours = s.waiting > 1 ? `Your ${s.waiting} messages start` : 'Your message starts';
       const who = chat.assistant || 'Claude';
       chatState.textContent = s.finishing
@@ -359,7 +381,9 @@
         ? `${who} is working…${s.queued ? ` ${s.queued} queued.` : ''}`
         : s.running
           ? `Ready${s.last ? ` · ${s.last}` : ''}`
-          : s.last || '';
+          : s.terminalOut
+            ? 'Open in a terminal'
+            : s.last || '';
       // The row is one line: a long state ends in an ellipsis, and its tooltip has all of it.
       chatState.title = chatState.textContent;
       chatState.classList.toggle('busy', !!s.busy || !!s.waiting);
@@ -390,6 +414,8 @@
     const CLAUDE_DEFAULT = '(Claude Code default)';
     /** What the effort picker adds to the level managed settings fix (SA-236). */
     const MANAGED = '(managed settings)';
+    /** What the pickers add to what the session last ran with, from its log (SA-312). */
+    const LAST_USED = '(last used)';
     /** An effort level as the picker names it: Low, Medium, High, Extra high (Claude Code's `xhigh`), Max. */
     const effortName = (v) => (v === 'xhigh' ? 'Extra high' : v ? v.charAt(0).toUpperCase() + v.slice(1) : v);
     /** What an effort level's tooltip in the list says besides its note. */
@@ -426,24 +452,63 @@
      */
     function renderMode(s) {
       if (!modePick) return;
-      if (pendingMode) s = { ...s, mode: pendingMode.value, modeDefault: false };
+      if (pendingMode) s = { ...s, mode: pendingMode.value, modeDefault: false, modeLastUsed: false, modeUnoffered: undefined };
       const value = s.mode || modePick.value;
       modePick.entries = modePick.entries.filter((e) => !e.unlisted || e.value === value);
       if (value && !modePick.entries.some((e) => e.value === value)) {
         modePick.entries.push({ value, label: value, unlisted: true, disabled: true, title: 'A mode Claude Code runs in by its own settings. It cannot be picked here.' });
       }
-      for (const e of modePick.entries) e.note = s.modeDefault && e.value === value ? CLAUDE_DEFAULT : '';
+      // SA-312: the mode the session last ran in, from its log, is marked as last used.
+      for (const e of modePick.entries) e.note = e.value !== value ? '' : s.modeLastUsed ? LAST_USED : s.modeDefault ? CLAUDE_DEFAULT : '';
       modePick.value = value;
+      const shownLabel = (modePick.entries.find((e) => e.value === value) || {}).label || value;
       // No settings file sets one (SA-266): the mode is Claude Code's built-in one, and no file is named.
-      modePick.lines = s.modeDefault
-        ? [
-            s.modeBuiltIn || !s.modeSource
-              ? "No mode picked, and none of Claude Code's settings files sets permissions.defaultMode, so Claude Code starts in its built-in default mode. Picking a mode applies to this chat from the next message."
-              : `No mode picked, so Claude Code's own settings decide it: ${s.modeSource}. Picking a mode applies to this chat from the next message.`,
-          ]
-        : [];
+      modePick.lines = [
+        s.modeLastUsed ? 'No mode picked, so a chat here starts in the mode this session last ran in. Picking a mode applies from the next message.' : '',
+        !s.modeDefault
+          ? ''
+          : s.modeBuiltIn || !s.modeSource
+            ? "No mode picked, and none of Claude Code's settings files sets permissions.defaultMode, so Claude Code starts in its built-in default mode. Picking a mode applies to this chat from the next message."
+            : `No mode picked, so Claude Code's own settings decide it: ${s.modeSource}. Picking a mode applies to this chat from the next message.`,
+        // A mode Chat here does not offer (bypassPermissions, dontAsk) is never started in from the log.
+        s.modeUnoffered ? `This session last ran in ${s.modeUnoffered}, which Chat here doesn't offer, so it starts in ${shownLabel}.` : '',
+      ].filter(Boolean);
       renderChip(modePick);
     }
+
+    /**
+     * The top bar's permission mode (SA-313). The page is drawn with the mode the session's log last records; while a
+     * chat runs here it shows the chat's own mode instead, named as the picker names it, and goes back to the log's
+     * when the chat stops (a mode only the chat had is taken off again).
+     */
+    renderStripMode = () => {
+      const strip = document.querySelector('.strip-stats');
+      // Claude Code only (the effort picker is), as only its log records a mode for the bar to start from.
+      if (!strip || !modePick || !chat.efforts) return;
+      const s = chatStatus || {};
+      let el = strip.querySelector(':scope > .mode');
+      const set = (name, title) => {
+        const text = el.lastElementChild;
+        if (text.textContent !== name) text.textContent = name;
+        // tooltip.js moves a title to data-tip, so either may hold the one shown now.
+        if (el.title !== title && el.getAttribute('data-tip') !== title) el.title = title;
+      };
+      if (!(s.running || s.busy) || !s.mode) {
+        if (el && el.dataset.modeLog === undefined) el.remove();
+        else if (el) set(el.dataset.modeLog, `Permission mode this session last ran in: ${el.dataset.modeLog}`);
+        return;
+      }
+      const name = (modePick.entries.find((e) => e.value === s.mode) || {}).label || s.mode;
+      if (!el) {
+        el = document.createElement('span');
+        el.className = 'mode';
+        el.innerHTML = '<i class="codicon codicon-shield"></i><span></span>';
+        const model = strip.querySelector(':scope > .model');
+        if (model) model.after(el);
+        else strip.prepend(el);
+      }
+      set(name, `Permission mode of the chat running here: ${name}`);
+    };
 
     /** A model's full name, for the list and the tooltip, when its short name is not simply an alias's. */
     const modelDetail = (v, label) => (v && label !== v && !chat.models.some((m) => m.id === v) ? v : '');
@@ -451,7 +516,8 @@
     /**
      * The model picker (Claude Code only): the aliases, and the model the session runs on when it is none of them (a
      * full name, from init or the log), added as it first shows under its short name ("Opus 5.5"). With no model known
-     * yet (a new session before its first reply), "Default", which cannot be picked back once another is; when Claude
+     * yet (a new session before its first reply), "Default". Default (no --model) can be picked, and picked back after
+     * another model, while no chat runs in the tab (SA-312, modelDefaultPickable); once one does, it cannot. When Claude
      * Code's settings name a model, that entry names it as Claude Code's default. When none does (SA-266), it names the
      * model Claude Code said it starts on, or says it is the account's default until Claude Code has said which.
      */
@@ -462,7 +528,19 @@
         const label = value ? s.modelLabel || value : 'Default';
         modelPick.entries.unshift({ value, label, detail: modelDetail(value, label), disabled: !value });
       }
+      // SA-312: over the model the session last ran on, Default (no --model) can be picked until a chat starts.
+      if (s.modelLastUsed && s.modelDefaultPickable && !modelPick.entries.some((e) => e.value === '')) {
+        modelPick.entries.unshift({ value: '', label: 'Default' });
+      }
+      for (const e of modelPick.entries) {
+        if (e.value !== '') {
+          e.note = s.modelLastUsed && e.value === value ? LAST_USED : '';
+          if (e.baseTitle === undefined) e.baseTitle = e.title || '';
+          e.title = e.note ? 'The model this session last ran on' : e.baseTitle;
+        }
+      }
       const blank = modelPick.entries.find((e) => e.value === '');
+      if (blank) blank.disabled = !s.modelDefaultPickable;
       const own = !!s.defaultModelOwn;
       const ownWhy = !own
         ? ''
@@ -476,7 +554,11 @@
         blank.title = own ? ownWhy : s.defaultModel ? `The model Claude Code's settings give, ${s.defaultModelSource || ''}` : 'Whatever your Claude Code settings say';
       }
       modelPick.value = value;
-      modelPick.lines = [s.modelId ? `Claude Code in this chat runs on ${s.modelId} now.` : '', !value && own ? `${ownWhy}.` : ''];
+      modelPick.lines = [
+        s.modelId ? `Claude Code in this chat runs on ${s.modelId} now.` : '',
+        s.modelLastUsed ? 'No model picked, so a chat here starts on the model this session last ran on.' : '',
+        !value && own ? `${ownWhy}.` : '',
+      ];
       renderChip(modelPick);
     }
 
@@ -558,6 +640,8 @@
           : !managed && !effortPick.value && s.defaultEffort
             ? `No level picked, so Claude Code's settings decide it for this model: ${s.defaultEffortSource || ''}.`
             : '',
+        // SA-312: nothing picked, so the level the session last ran at.
+        s.effortLastUsed && !managed ? 'No level picked, so a chat here starts at the level this session last ran at.' : '',
         shown === 'xhigh' ? "Extra high is Claude Code's xhigh level." : '',
       ];
       renderChip(effortPick);
@@ -624,7 +708,8 @@
         vscode.postMessage({ command: 'chatMode', mode: value, seq: modeSeq });
         describe();
       } else if (p === modelPick) {
-        if (value) vscode.postMessage({ command: 'chatModel', model: value });
+        // '' is Default, over the model the session last ran on (SA-312).
+        vscode.postMessage({ command: 'chatModel', model: value });
       } else if (p === effortPick) {
         vscode.postMessage({ command: 'chatEffort', effort: value });
       }
@@ -690,7 +775,8 @@
       if (!chatRemote) return;
       const r = s.remote || { state: 'off' };
       const on = r.state !== 'off';
-      chatRemote.hidden = !!s.finishing || !!s.waiting;
+      // Hidden while the session is out in a terminal (SA-218): a chat here can't start until it is back.
+      chatRemote.hidden = !!s.finishing || !!s.waiting || !!s.terminalOut;
       // An icon-only toggle (SA-213): its name stays "Remote Control" and aria-pressed says whether it is on; the icon
       // spins while it turns on, and the tooltip says what a press does.
       chatRemote.setAttribute('aria-pressed', String(on));
@@ -721,7 +807,7 @@
     /** The chat's pending messages, below the logged conversation; following along keeps the newest in view. */
     function renderLive(html) {
       if (!chatLive) return;
-      const following = document.documentElement.scrollHeight - (window.scrollY + window.innerHeight) <= 80;
+      const following = pageHeight() - (pageTop() + pageView()) <= 80;
       // A question card being answered is drawn again whenever the chat changes: what was picked and typed stays.
       const kept = askKeep();
       const noted = noteKeep();
@@ -729,7 +815,7 @@
       askRestore(kept);
       noteRestore(noted);
       syncAskCards();
-      if (following) window.scrollTo(0, document.documentElement.scrollHeight);
+      if (following) scrollPageTo(pageHeight());
     }
 
     /** The to-do panel: hidden when the extension sends no list, folded to its head line when the user folded it. */
@@ -1206,7 +1292,16 @@
         item('data-mode="handoff"', 'blank', 'A new session, with a handoff', m === 'handoff', t.id === 'here', t.id === 'here' ? 'Chat here continues this session. Pick a tool below for a handoff.' : '') +
         `<div class="menu-label">In</div>` +
         cfg.targets.map((x) => item(`data-target="${x.id}"`, x.icon, x.label, x.id === target, false)).join('') +
-        (t.cli ? `<div class="menu-sep"></div><button role="menuitem" data-pick-model${input.value.trim() ? '' : ' disabled'}><i class="codicon codicon-settings"></i><span>Send with a model and effort…</span></button>` : '');
+        (t.cli ? `<div class="menu-sep"></div><button role="menuitem" data-pick-model${input.value.trim() ? '' : ' disabled'}><i class="codicon codicon-settings"></i><span>Send with a model and effort…</span></button>` : '') +
+        // Continue in terminal (SA-218, Claude Code): the session carries on in a terminal and comes back here from it.
+        // It sends nothing, so what the box holds stays there. While the session is out, it brings that terminal forward.
+        (chat && chat.terminal
+          ? `${t.cli ? '' : '<div class="menu-sep"></div>'}<button role="menuitem" data-to-terminal title="${esc(
+              chatStatus && chatStatus.terminalOut
+                ? 'Bring forward the terminal this session is open in'
+                : 'End the chat here and resume this session in a terminal. Back to chat here, on the notice, brings it back.',
+            )}"><i class="codicon codicon-terminal"></i><span>${chatStatus && chatStatus.terminalOut ? 'Show terminal' : 'Continue in terminal'}</span></button>`
+          : '');
     }
 
     function setMenu(open) {
@@ -1223,6 +1318,11 @@
       if (!b || b.disabled) return;
       if ('pickModel' in b.dataset) {
         send(true);
+        return;
+      }
+      if ('toTerminal' in b.dataset) {
+        setMenu(false);
+        vscode.postMessage({ command: 'chatToTerminal' });
         return;
       }
       if (b.dataset.mode) chosenMode = b.dataset.mode;
@@ -1698,6 +1798,20 @@
         // Paste as Plain Text from the box's right-click menu (SA-226): the clipboard's text at the cursor, replacing a
         // selection, tabs and line breaks as they are, never an image.
         pastePlain(e.data.text);
+      } else if (e.data?.type === 'backHere') {
+        // The session came back from the terminal Continue in terminal opened (SA-218): Chat here, ready to type in.
+        if (cfg.targets.some((x) => x.id === 'here')) {
+          target = 'here';
+          chosenMode = null;
+          describe();
+          if (!menu.hidden) renderMenu();
+        }
+        const toBox = () => input.focus();
+        toBox();
+        // The tab is brought forward as this comes, and the workbench can hand the page the keyboard a moment later,
+        // to whatever had it before: the box takes it then.
+        window.addEventListener('focus', toBox, { once: true });
+        setTimeout(() => window.removeEventListener('focus', toBox), 2000);
       } else if (e.data?.type === 'promoted') {
         // Chatting keeps this tab, so it is no longer the shared preview tab.
         document.querySelector('[data-cmd="keepOpen"]')?.remove();
@@ -1945,7 +2059,7 @@
       });
     };
     document.addEventListener('selectionchange', later);
-    window.addEventListener('scroll', later, { passive: true });
+    scroller.addEventListener('scroll', later, { passive: true });
     window.addEventListener('resize', later);
     // Pressed without taking the selection away; the click then quotes what is still selected.
     quoteBtn.addEventListener('mousedown', (e) => e.preventDefault());
@@ -1968,6 +2082,124 @@
    */
   const SIDE_DOCK_WIDTH = 900;
   const docked = () => window.innerWidth / zoomFactor() >= SIDE_DOCK_WIDTH;
+  // ---------- Session details' width ----------
+
+  // The docked panel's left edge drags wider or narrower, and the arrow keys move it once the handle is focused. The
+  // width chosen is the transcriptDetailsWidth setting, the same in every tab: the extension sends it here and writes
+  // what a drag chose. The panel is drawn at it as far as the tab has room: a narrower tab draws it narrower and a wider
+  // one gives the chosen width back, while docking still starts at SIDE_DOCK_WIDTH. Undocked, it covers the
+  // conversation at the default width. Widths are in the page's zoomed pixels, as SIDE_DOCK_WIDTH is.
+
+  const SIDE_MIN = 300;
+  /** The room the conversation keeps beside the docked panel: what SIDE_DOCK_WIDTH leaves it beside the default width. */
+  const SIDE_LEAVES = SIDE_DOCK_WIDTH - SIDE_MIN;
+  /** How long after the last arrow key the width is written to the setting, as for a zoom: one write per run of keys. */
+  const SIDE_WRITE_DELAY = 400;
+  /** The width chosen, which the tab may have no room for. */
+  let sideChosen = Number(document.body.dataset.sideWidth) || SIDE_MIN;
+  const sash = document.getElementById('side-sash');
+
+  /**
+   * The widest the docked panel is drawn in this tab: the conversation keeps its room, and the panel never takes more
+   * than half the tab (user, SA-292).
+   */
+  function sideWidthMax() {
+    const page = window.innerWidth / zoomFactor();
+    return Math.max(SIDE_MIN, Math.floor(Math.min(page - SIDE_LEAVES, page / 2)));
+  }
+  const clampSide = (w) => Math.round(Math.min(sideWidthMax(), Math.max(SIDE_MIN, w)));
+
+  /** Draws the panel at the chosen width, or as much of it as the tab has room for; returns the width drawn. */
+  function applySideWidth() {
+    const w = docked() ? clampSide(sideChosen) : SIDE_MIN;
+    document.body.style.setProperty('--side', `${w}px`);
+    if (sash) {
+      sash.setAttribute('aria-valuenow', String(w));
+      sash.setAttribute('aria-valuemax', String(sideWidthMax()));
+    }
+    return w;
+  }
+
+  let sideWriteTimer;
+  function saveSideWidth() {
+    clearTimeout(sideWriteTimer);
+    sideWriteTimer = undefined;
+    vscode.postMessage({ command: 'sideWidth', value: Math.round(sideChosen) });
+  }
+
+  let sideDrag = null;
+
+  function wireSash() {
+    if (!sash) return;
+    let frame = 0;
+    let lastX = 0;
+    /** Follows the pointer: the edge moves with it, in the page's pixels, from where it was grabbed. */
+    const follow = () => {
+      frame = 0;
+      if (!sideDrag || lastX === sideDrag.x) return;
+      sideDrag.moved = true;
+      sideChosen = clampSide(sideDrag.width + (sideDrag.x - lastX) / zoomFactor());
+      applySideWidth();
+    };
+    sash.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      sash.setPointerCapture(e.pointerId);
+      sideDrag = { x: e.clientX, width: applySideWidth(), moved: false };
+      lastX = e.clientX;
+      document.body.classList.add('side-resizing');
+    });
+    // One width a frame however fast the pointer moves, so the conversation re-flows at most once a frame.
+    sash.addEventListener('pointermove', (e) => {
+      if (!sideDrag) return;
+      lastX = e.clientX;
+      if (!frame) frame = requestAnimationFrame(follow);
+    });
+    const endDrag = (e) => {
+      if (!sideDrag) return;
+      if (frame) cancelAnimationFrame(frame);
+      if (e.type === 'pointerup') lastX = e.clientX;
+      follow();
+      const moved = sideDrag.moved;
+      sideDrag = null;
+      document.body.classList.remove('side-resizing');
+      // A click that didn't move it (the first of a double-click, say) leaves the setting alone.
+      if (moved) saveSideWidth();
+    };
+    sash.addEventListener('pointerup', endDrag);
+    sash.addEventListener('pointercancel', endDrag);
+    sash.addEventListener('lostpointercapture', endDrag);
+    sash.addEventListener('dblclick', () => {
+      sideChosen = SIDE_MIN;
+      applySideWidth();
+      saveSideWidth();
+    });
+    // The window splitter's keys: Left widens the panel and Right narrows it, by 10 (50 with Shift); Home is the
+    // narrowest, End the widest the tab has room for, and Enter goes back to the default.
+    sash.addEventListener('keydown', (e) => {
+      if (e.altKey || e.ctrlKey || e.metaKey) return;
+      const drawn = applySideWidth();
+      const step = e.shiftKey ? 50 : 10;
+      const to = { ArrowLeft: drawn + step, ArrowRight: drawn - step, Home: SIDE_MIN, End: sideWidthMax(), Enter: SIDE_MIN }[e.key];
+      if (to === undefined) return;
+      e.preventDefault();
+      sideChosen = clampSide(to);
+      applySideWidth();
+      clearTimeout(sideWriteTimer);
+      sideWriteTimer = setTimeout(saveSideWidth, SIDE_WRITE_DELAY);
+    });
+  }
+
+  // The setting, changed in another tab, by hand, or by this tab's own write coming back. A drag or a run of keys
+  // under way here wins: theirs is the newer width, and its write follows.
+  window.addEventListener('message', (e) => {
+    if (e.data?.type !== 'sideWidth' || sideDrag || sideWriteTimer) return;
+    const w = Number(e.data.value);
+    if (!Number.isFinite(w)) return;
+    sideChosen = w;
+    applySideWidth();
+  });
+
   /** Called after the page's zoom changed, as after a resize; set below when the page has a side panel. */
   let relayoutSide = () => {};
   const side = document.getElementById('side');
@@ -1983,6 +2215,7 @@
   }
   if (side && sideToggle) {
     document.body.classList.toggle('side-docked', docked());
+    applySideWidth();
     setSide(docked() && saved.sideOpen !== false);
     sideToggle.addEventListener('click', () => setSide(!document.body.classList.contains('side-open'), true));
     document.getElementById('side-close').addEventListener('click', () => setSide(false, true));
@@ -1992,11 +2225,13 @@
     relayoutSide = () => {
       const now = docked();
       document.body.classList.toggle('side-docked', now);
+      applySideWidth();
       if (now !== wasDocked) setSide(now && saved.sideOpen !== false);
       wasDocked = now;
     };
     window.addEventListener('resize', relayoutSide);
     wireSections();
+    wireSash();
   }
 
   /** Which sections are expanded survives reloads of the tab, and live updates that redraw them. */
@@ -2034,27 +2269,88 @@
   const jump = document.getElementById('jump');
   /** Within this many pixels of the bottom, the reader is following along and new messages scroll into view. */
   const AT_BOTTOM = 80;
-  const fromBottom = () => document.documentElement.scrollHeight - (window.scrollY + window.innerHeight);
+  const fromBottom = () => pageHeight() - (pageTop() + pageView());
+  let barWidth = -1;
   const onScroll = () => {
-    document.body.classList.toggle('scrolled', window.scrollY > 8);
+    document.body.classList.toggle('scrolled', pageTop() > 8);
     const gap = fromBottom();
     if (gap <= AT_BOTTOM) setNewBelow(false);
     jump.classList.toggle('visible', gap > 600 || jump.classList.contains('has-new'));
+    // The buttons and the find bar float clear of <body>'s scrollbar, which shows only while the conversation is
+    // longer than the tab (transcript.css, --page-bar).
+    const w = scroller.offsetWidth - scroller.clientWidth;
+    if (w !== barWidth) {
+      barWidth = w;
+      scroller.style.setProperty('--page-bar', `${w}px`);
+    }
   };
   function setNewBelow(on) {
     jump.classList.toggle('has-new', on);
     jump.title = on ? 'New messages below' : 'Jump to latest';
   }
-  window.addEventListener('scroll', onScroll, { passive: true });
-  jump.addEventListener('click', () => window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'smooth' }));
+  scroller.addEventListener('scroll', onScroll, { passive: true });
+  window.addEventListener('resize', onScroll);
+  jump.addEventListener('click', () => scrollPageTo(pageHeight(), 'smooth'));
+
+  // A small box that floats over the conversation (the jump button, the find bar) passes the mouse wheel on to it, as
+  // it did when the window scrolled. A fixed element's wheel goes to the window, not to <body>, and the window no
+  // longer scrolls. Session details keeps its wheel to itself, like VS Code's own side panels (user, SA-291).
+  function passWheelOn(el) {
+    el.addEventListener(
+      'wheel',
+      (e) => {
+        // Ctrl+wheel zooms (below); a sideways wheel has nothing to scroll here.
+        if (e.ctrlKey || e.metaKey || !e.deltaY) return;
+        e.preventDefault();
+        scrollPageBy(e.deltaMode === 1 ? e.deltaY * 33 : e.deltaMode === 2 ? e.deltaY * pageView() : e.deltaY);
+      },
+      { passive: false },
+    );
+  }
+  passWheelOn(jump);
+
+  // Page Up and Down, Home and End, Space and the arrow keys scroll the conversation with nothing focused, as they did
+  // when the window scrolled. The browser starts a key's scroll from the focused element, or from where the reader last
+  // clicked; on a page nobody has clicked yet it would scroll the window, which no longer moves. A focused button or
+  // link, the message box, and a click into a box that scrolls itself (Session details, a tool's output) keep the
+  // browser's own handling, so the keyboard stays where it is.
+  let pressedIn = null;
+  document.addEventListener('pointerdown', (e) => (pressedIn = e.target instanceof Element ? e.target : null), true);
+  const scrollsItself = (el) => {
+    for (let box = el; box && box !== scroller; box = box.parentElement) {
+      if (/auto|scroll/.test(getComputedStyle(box).overflowY) && box.scrollHeight > box.clientHeight) return true;
+    }
+    return false;
+  };
+  document.addEventListener('keydown', (e) => {
+    if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey) return;
+    if (e.target !== document.body && e.target !== document.documentElement) return;
+    if (pressedIn?.isConnected && scrollsItself(pressedIn)) return;
+    // With Shift, the keys scroll as they do without it, unless there is a selection for them to extend.
+    if (e.shiftKey && e.key !== ' ' && document.getSelection()?.isCollapsed === false) return;
+    const view = pageView();
+    const page = Math.max(view * 0.875, view - 40);
+    const by = {
+      PageDown: page,
+      PageUp: -page,
+      ' ': e.shiftKey ? -page : page,
+      ArrowDown: 40,
+      ArrowUp: -40,
+    }[e.key];
+    if (by !== undefined) scrollPageBy(by, 'smooth');
+    else if (e.key === 'Home') scrollPageTo(0, 'smooth');
+    else if (e.key === 'End') scrollPageTo(pageHeight(), 'smooth');
+    else return;
+    e.preventDefault();
+  });
 
   // ---------- zoom ----------
 
   // Ctrl+wheel (Cmd+wheel on macOS; a trackpad pinch arrives as a ctrl+wheel too) zooms this tab's content, not VS
   // Code's. The extension owns the level: it sends it to every transcript tab and keeps it in the transcriptZoom
   // setting. The level is CSS zoom on <body>, set first thing by a script in the page, so the parts drawn at fixed
-  // pixel sizes (code, cards, pills, the message box) grow with the text. On <body> rather than <html>, the page's own
-  // scrolling (scrollY, scrollHeight, the viewport) stays in plain pixels.
+  // pixel sizes (code, cards, pills, the message box) grow with the text. <body> is also what scrolls, so its scrollTop
+  // is in the zoomed page's pixels; pageTop and the rest above turn it into the window's.
 
   /** How far the wheel has to turn for one step: a mouse notch is about 100, a pinch sends many small deltas. */
   const WHEEL_STEP = 40;
@@ -2127,20 +2423,20 @@
       const r = anchor?.getBoundingClientRect();
       const through = r && r.height ? (readingTop() - r.top) / r.height : 0;
       // The browser's own scroll anchoring would move the page as well, on top of the move made here.
-      document.documentElement.style.overflowAnchor = 'none';
+      scroller.style.overflowAnchor = 'none';
       document.body.style.zoom = String(z);
       document.body.style.setProperty('--zoom', String(z));
       if (following) {
-        window.scrollTo(0, document.documentElement.scrollHeight);
+        scrollPageTo(pageHeight());
       } else if (anchor) {
         for (let i = 0; i < 3; i++) {
           const now = anchor.getBoundingClientRect();
           const off = now.top + through * now.height - readingTop();
           if (Math.abs(off) < 1) break;
-          window.scrollBy(0, off);
+          scrollPageBy(off);
         }
       }
-      requestAnimationFrame(() => (document.documentElement.style.overflowAnchor = ''));
+      requestAnimationFrame(() => (scroller.style.overflowAnchor = ''));
       relayoutSide();
       afterZoom.forEach((f) => f());
       onScroll();
@@ -2509,18 +2805,23 @@
     const fresh = !(age >= LIMITS_FRESH_MS);
     limitsBox.classList.toggle('stale', age >= LIMITS_STALE_MS);
     const pct = (w) => Math.round(w.usedPct);
+    // A per-model weekly limit Claude Code reports by the model's name (SA-162): its row may wrap and cut a long name,
+    // and its tooltip says what it is.
+    const modelRow = (w) => typeof w.id === 'string' && w.id.startsWith('model:');
+    const perModel = (w) => (modelRow(w) ? ` A weekly limit for ${w.id.slice('model:'.length)} only, as Claude Code's /usage reports it, beside the weekly limit for all models.` : '');
     const rows = windows.map((w) => {
+      const kind = modelRow(w) ? ' model' : '';
       if (isReset(w)) {
-        const title = `${w.label} limit: reset${typeof w.resetsAt === 'number' ? ` at ${new Date(w.resetsAt).toLocaleString()}` : ''}. The figure read before that no longer holds.`;
-        return `<span class="limit reset" data-window="${escText(w.id)}" title="${escText(title)}">
+        const title = `${w.label} limit: reset${typeof w.resetsAt === 'number' ? ` at ${new Date(w.resetsAt).toLocaleString()}` : ''}. The figure read before that no longer holds.${perModel(w)}`;
+        return `<span class="limit reset${kind}" data-window="${escText(w.id)}" title="${escText(title)}">
         <span class="limit-label">${escText(w.label)}</span>
         <span class="meter"><span data-fill="0"></span></span>
         <span class="limit-pct">reset</span>
       </span>`;
       }
       const reset = typeof w.resetsAt === 'number' ? resetText(w.resetsAt) : '';
-      const title = `${w.label} limit: ${pct(w)}% used${typeof w.resetsAt === 'number' ? `, resets ${new Date(w.resetsAt).toLocaleString()}` : ''}${w.status === 'rejected' ? '. Limit reached.' : ''}`;
-      return `<span class="limit ${limitLevel(w.usedPct)}" data-window="${escText(w.id)}" title="${escText(title)}">
+      const title = `${w.label} limit: ${pct(w)}% used${typeof w.resetsAt === 'number' ? `, resets ${new Date(w.resetsAt).toLocaleString()}` : ''}${w.status === 'rejected' ? '. Limit reached.' : ''}${perModel(w) ? `.${perModel(w)}` : ''}`;
+      return `<span class="limit ${limitLevel(w.usedPct)}${kind}" data-window="${escText(w.id)}" title="${escText(title)}">
         <span class="limit-label">${escText(w.label)}</span>
         <span class="meter"><span data-fill="${Math.min(1, w.usedPct / 100).toFixed(4)}"></span></span>
         <span class="limit-pct">${pct(w)}%</span>${reset ? `<span class="limit-reset">${escText(reset)}</span>` : ''}
@@ -2579,7 +2880,7 @@
     const bar = document.querySelector('.topbar');
     const placeStats = () =>
       document.body.classList.toggle('hero-hidden', hero.getBoundingClientRect().bottom <= bar.getBoundingClientRect().bottom);
-    window.addEventListener('scroll', placeStats, { passive: true });
+    scroller.addEventListener('scroll', placeStats, { passive: true });
     window.addEventListener('resize', placeStats);
     // A live update can change the hero's height (new chips, a wrapped title), or the bar's, without a scroll. Showing
     // the bar's stats doesn't change its height (.topbar-stats is placed absolutely), so this can't feed back on itself.
@@ -2591,7 +2892,7 @@
     document.getElementById('to-top').addEventListener('click', (e) => {
       // The cache timer in it opens the keep-warm menu instead (the page's click listener sends that).
       if (e.target instanceof Element && e.target.closest('[data-cmd]')) return;
-      window.scrollTo({ top: 0, behavior: 'smooth' });
+      scrollPageTo(0, 'smooth');
     });
   }
 
@@ -2707,6 +3008,7 @@
       if (b.dataset.find === 'close') clearHits();
       else go(b.dataset.find === 'next' ? 1 : -1);
     });
+    passWheelOn(bar);
     document.body.append(bar);
     return bar;
   }
@@ -2752,7 +3054,7 @@
     go(1);
   } else {
     // Open at the latest message, like a chat.
-    window.scrollTo(0, document.documentElement.scrollHeight);
+    scrollPageTo(pageHeight());
   }
   onScroll();
 
@@ -2773,7 +3075,8 @@
   let imageRequestTimer = 0;
   /** Thumbnails near the view now. */
   const imagesInView = new Set();
-  // The page's own document as the root: in a webview (a frame from another origin) the margin is ignored otherwise.
+  // <body>, what scrolls, as the root: in a webview (a frame from another origin) the margin is ignored without one,
+  // and with the document as the root, <body>'s edge would cut it off.
   const imageObserver =
     typeof IntersectionObserver === 'function'
       ? new IntersectionObserver(
@@ -2787,7 +3090,7 @@
               }
             }
           },
-          { root: document, rootMargin: '300px 0px' },
+          { root: scroller, rootMargin: '300px 0px' },
         )
       : null;
 
@@ -2967,6 +3270,7 @@
     setHtml('.hero .chips', u.chips);
     setText('[data-tool-label]', u.toolLabel);
     setHtml('.strip-stats', u.strip);
+    renderStripMode();
 
     const heroStats = document.getElementById('hero-stats');
     if (heroStats && changed('heroStats', u.heroStats)) {
@@ -2982,7 +3286,7 @@
 
     if (added) {
       if (following) {
-        window.scrollTo(0, document.documentElement.scrollHeight);
+        scrollPageTo(pageHeight());
       } else {
         setNewBelow(true);
       }

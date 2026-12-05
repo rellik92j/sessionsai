@@ -25,13 +25,13 @@ Every SessionsAI setting starts with `claudeSessions.`. Open them with **Setting
 | --- | --- | --- |
 | `claudeSessions.claudeCommand` | `claude` | Command used to launch Claude Code when resuming or continuing. Chat here needs the `claude` executable itself, not an npm `.cmd` shim. |
 | `claudeSessions.copilotCommand` | `copilot` | Command used to launch GitHub Copilot CLI, both when resuming or continuing in a terminal and for Chat here. |
-| `claudeSessions.terminalLocation` | `editor` | Open CLI terminals as an `editor` tab or in the bottom `panel`. |
+| `claudeSessions.terminalLocation` | `editor` | Open CLI terminals as an `editor` tab or in the bottom `panel`. With `editor`, **Continue in terminal** opens its tab in the group beside the transcript. |
 
 ## Chat here
 
 | Setting | Default | Description |
 | --- | --- | --- |
-| `claudeSessions.chatPermissionMode` | `claudeCode` | The permission mode Chat here starts a Claude Code chat in. `claudeCode`, the default, uses the mode your Claude Code settings give (`permissions.defaultMode`, or Ask me when none sets one), marked **(Claude Code default)** in the picker's list and tooltip; see [Permission modes and cards](chat-here.md#permission-modes-and-cards). The default used to be `ask`. Any other value starts every chat in that mode, whatever your Claude Code settings say: `ask` (Ask me), `acceptEdits`, `plan`, `auto` or `deny` (Decline prompts). It applies to chats started after you change it; the picker still changes the mode of a running chat. **Permission Mode for New Chats…** in the sidebar's `…` menu sets it too. |
+| `claudeSessions.chatPermissionMode` | `claudeCode` | The permission mode Chat here starts a Claude Code chat in. `claudeCode`, the default, uses the mode your Claude Code settings give (`permissions.defaultMode`, or Ask me when none sets one), marked **(Claude Code default)** in the picker's list and tooltip; see [Permission modes and cards](chat-here.md#permission-modes-and-cards). The default used to be `ask`. Any other value starts every chat in that mode, whatever your Claude Code settings say: `ask` (Ask me), `acceptEdits`, `plan`, `auto` or `deny` (Decline prompts). It applies to chats started after you change it; the picker still changes the mode of a running chat. A session that has run before starts in the mode it was last in instead (see [Where the pickers start](chat-here.md#where-the-pickers-start)), so this decides for new sessions and for sessions with no recorded mode. **Permission Mode for New Chats…** in the sidebar's `…` menu sets it too. |
 | `claudeSessions.chatNotifications` | `true` | Notify when a Chat here reply finishes or a permission, plan or question card is waiting, while its transcript tab isn't the active tab of a focused window. The notification's **Show** button brings the tab back. |
 
 ## Keep warm
@@ -50,5 +50,6 @@ Every SessionsAI setting starts with `claudeSessions.`. Open them with **Setting
 | `claudeSessions.apiSpendLimitUsd` | `0` | For a Claude Code login billed through the Claude API, or a plan billed by usage whose spend Claude Code doesn't report: the monthly limit, in US dollars, that the spend line under a transcript's stats measures this month's spend against. `0` means no limit. See [API billing](usage-and-cost.md#api-billing-api-spend). |
 | `claudeSessions.pinTranscriptHeader` | `false` | Keep a transcript's header (title, chips, stats and plan usage) in view while you scroll. The pin button in a transcript's top bar turns it on and off. |
 | `claudeSessions.transcriptZoom` | `100` | How big everything in a transcript tab is drawn, in percent, from 70 to 200. Ctrl+scroll in a transcript changes it. |
+| `claudeSessions.transcriptDetailsWidth` | `300` | How wide a transcript's Session details panel is, in pixels at 100% zoom. Dragging the panel's left edge changes it, and double-clicking the edge puts it back to 300. A narrower editor draws the panel narrower. See [Session details](transcripts.md#session-details). |
 | `claudeSessions.reuseTranscriptTab` | `true` | Reuse one preview tab for transcripts. When off, every transcript gets its own tab. |
 | `claudeSessions.closeTranscriptOnResume` | `true` | Close a transcript tab when you resume, continue or open its session from it. |

@@ -76,6 +76,10 @@ The **Session details** panel (the sidebar button at the top right) lists what t
 - tool calls, with failures;
 - every prompt, so you can jump between them.
 
+In a wide editor the panel sits beside the conversation, and the conversation's scrollbar runs down the panel's left edge while the panel's own is at the right. In a narrow one the panel opens over the conversation instead. Either way, the mouse wheel over the panel scrolls the panel only, and stops at its end rather than moving on to the conversation.
+
+Beside the conversation, the panel can be made wider so that long file paths and subagent descriptions fit. Drag its left edge, which lights up when you point at it. Or press Tab until the edge is selected, then use the Left and Right arrow keys (with Shift for bigger steps), or Home and End for the narrowest and widest. Double-click the edge, or press Enter on it, to put it back to its default width. The width you choose is the same in every transcript tab and is remembered (`claudeSessions.transcriptDetailsWidth`). The panel is never narrower than its default, and never wider than half the editor or than leaves the conversation room for a full line. In a narrower editor it gets narrower, and it goes back to the width you chose when there is room again. When the panel opens over the conversation, it is always the default width.
+
 Each subagent's row shows its description with the same model and effort label beside it (see [Subagents](#subagents)), and under them its type, how many tool calls it made and the tokens it used (counted the same way as the **Tokens** tile). While a subagent is running, its row also shows what it is doing now, such as `Bash: npm test` or `Thinking…`, and keeps up as it works; the same step appears beside it in the [notice above the message box](#sessions-that-are-still-running). When it finishes, the step goes and the totals stay.
 
 Subagents are listed in the order they started. Each list in Session details shows its first eight rows, with **Show N more** for the rest. While any subagent is running, the Subagents list splits in two: **Running** at the top lists every running subagent, however many, and **Done** lists the rest below it, still in the order they started. So a running subagent is never behind **Show N more**, even in a long session. When it finishes, it moves back to its place under **Done**. While the pointer or keyboard focus is in the list, rows stay where they are, so nothing moves while you go to click one. They move once you leave the list.
@@ -108,6 +112,8 @@ Besides **Resume**, **Continue in new session** and its ⌄ menu (see [Continuin
 - a button to open the raw session log;
 - the pin, to [keep the header in view](usage-and-cost.md#keep-the-header-in-view);
 - the **Session details** button.
+
+Once you scroll into the conversation, the bar also shows a [one-line version of the stats](usage-and-cost.md#the-compact-bar). For a Claude Code session it starts with the model and effort, then the permission mode the session last ran in, named as the [Chat here](chat-here.md) mode picker names it (for example **Auto** or **Accept edits**). A mode the picker doesn't offer, such as `bypassPermissions`, shows under Claude Code's own name for it. While a chat runs in the tab, it shows that chat's mode instead; hover it to see which of the two it is. Nothing shows when the log records no mode, as in older sessions.
 
 ## An open transcript keeps up with its session
 

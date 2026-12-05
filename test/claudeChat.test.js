@@ -27,6 +27,7 @@ const {
   planApproveModes,
   planModeGrants,
   pickerMode,
+  cliModeName,
   argPermissionMode,
   DEFAULT_PERMISSION_MODE,
   FOLLOW_CLAUDE_CODE,
@@ -1880,6 +1881,13 @@ test('the picker follows the mode Claude Code switches to: a session grant, an a
   assert.equal(pickerMode('default', 'deny'), 'deny');
   assert.equal(pickerMode('default', 'plan'), 'ask');
   assert.equal(pickerMode('bypassPermissions', 'ask'), undefined);
+
+  // A CLI mode named as the picker names it (SA-313): `default` is Ask me unless the picker is on Decline prompts.
+  assert.equal(cliModeName('auto'), 'Auto');
+  assert.equal(cliModeName('acceptEdits'), 'Accept edits');
+  assert.equal(cliModeName('default'), 'Ask me');
+  assert.equal(cliModeName('default', 'deny'), 'Decline prompts');
+  assert.equal(cliModeName('bypassPermissions'), 'bypassPermissions');
 });
 
 test('a mode Claude Code switched to ends with its process: the next one starts in the mode the user picked', async () => {

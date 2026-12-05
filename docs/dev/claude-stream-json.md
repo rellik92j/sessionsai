@@ -1042,8 +1042,9 @@ under a second, no session log was written, and closing stdin then let the proce
 
 - Here **`utilization` is a percentage, 0 to 100**, and `resets_at` is an ISO date. That differs from the event.
 - `rate_limits` has many more keys than the two windows, most of them `null` and named with internal code names.
-  `seven_day_opus` and `seven_day_sonnet` are the per-model weekly windows some plans have. `limits[]` is the same data
-  as `/usage` draws it.
+  `seven_day_opus` and `seven_day_sonnet` are the older per-model weekly windows. `limits[]` is the usage endpoint's
+  list of limits, and `model_scoped` the per-model weekly ones Claude Code picks out of it (see "Per-model weekly
+  limits (SA-162)" below).
 - `skip_behaviors: true` skips a scan of every local transcript from the last seven days, which the reply's
   `behaviors` section needs and a usage meter does not.
 - `rate_limits_available: false` (an API-key login, for one) means there is nothing to show. See "How the login is
@@ -1082,7 +1083,7 @@ to send `get_usage` (see above). The extension does the first on its own, and th
    (`limitsView` marks it `reset`, and the page marks one whose reset passes while it is open). Figures not read in
    the last minute say how old they are.
 4. Reads only the windows it knows (`five_hour`, `seven_day`, and `seven_day_<model>`), so the code-named keys are
-   skipped, and treats a value that is not a number as missing.
+   skipped, and treats a value that is not a number as missing. Since SA-162 it also reads `model_scoped` (below).
 
 ### Check now: `get_usage` with no chat running (SA-89)
 
@@ -1133,6 +1134,65 @@ check by itself that fails puts no reason on the line either. A click (`src/usag
 While a check runs, every Claude Code tab's button reads "Checking…" and is disabled, and a click that still gets
 through starts nothing. Closing the window kills a check's process that is still there, whether it has answered or
 not: the checker keeps hold of each process until its exit arrives, so one in the 3 s after its answer is killed too.
+
+### Per-model weekly limits (SA-162)
+
+Findings for SA-162, against `2.1.337`, from the CLI's bundled schema and code (the `get_usage` reply is built in the
+same function as before; `/usage` draws the same data), and the sanitized Pro reply recorded on SA-161 (values masked).
+No real Max reply was seen, so what a Max plan's per-model limit looks like comes from the code alone. Every value below
+is a placeholder.
+
+`get_usage`'s `rate_limits` has five fields about limits beyond the two windows:
+
+- **`limits[]`**: the claude.ai usage endpoint's list, passed through: `{kind, group, percent, percent_precise?,
+  severity, resets_at, scope, is_active}`. It **repeats the 5-hour and weekly windows** (`kind: "session"` and
+  `"weekly_all"`, `scope: null`), and holds a per-model weekly limit as `kind: "weekly_scoped"` with
+  `scope.model.display_name`. Other kinds may appear.
+- **`model_scoped`**: `[{display_name, utilization, utilization_precise?, resets_at}]`. Claude Code builds it from
+  `limits[]`: only entries with `kind === "weekly_scoped"` and a string `scope.model.display_name`, and only for models
+  in a server-controlled allowlist (`tengu_usage_overage_included_models`), with `percent` as `utilization` (a
+  percentage) and `resets_at` as an ISO date (Unix seconds are converted). The schema: "Per-model weekly windows from
+  the server limits[] array, filtered by the overage-included-models allowlist. Additive: absent when nothing is known
+  about them (an answer served from cached data, or rows the allowlist hides); an empty array means the endpoint itself
+  answered and listed no per-model weekly window at all". So it **never holds the 5-hour or weekly window**.
+- **`seven_day_opus`, `seven_day_sonnet`**: the older named windows, the same shape as `seven_day`. Null in the real Pro
+  reply. Nothing in the code derives them from `limits[]` or `model_scoped`, or the other way round, so whether the
+  server would fill both for one model is not known.
+- **`weekly_scoped_shares`** (`{limit_index, used_percent_of_weekly, allowance_percent_of_weekly}`) and
+  **`seven_day_breakdown`** (`{as_of, window_started_at, rows: [{key, display_name, percent, percent_of_limit}]}`): how
+  the weekly usage splits by model, not limits of their own. Not read.
+
+Claude Code's own `/usage` draws, in order: "Current session" (`five_hour`), "Current week (all models)" (`seven_day`),
+"Current week (Sonnet only)" (`seven_day_sonnet`, for Max, Team and an unknown plan only), then one "Current week
+(<display_name>)" per per-model limit. It builds those rows straight from `limits[]`, with the same filter as
+`model_scoped` (`kind === "weekly_scoped"` and the same `tengu_usage_overage_included_models` allowlist), so they come
+to the same rows as `model_scoped`. It skips a row whose utilization is null and draws one at 0 as "0% used". It never
+draws `seven_day_opus`. The allowlist's default is `["Fable", "Fable 5", "Fable 5.1"]` (empty in one code path), so the
+per-model row a Pro plan gets is most likely "Current week (Fable)".
+
+**One source of truth.** The extension reads `model_scoped` for per-model limits, and keeps reading the named
+`seven_day_<model>` windows as before (rate_limit_events can update those). It never reads `limits[]`, which would
+repeat the two windows.
+
+**What the extension does** (`limitsFromUsageReply` in `src/usageLimits.ts`):
+
+1. Each `model_scoped` entry with a non-empty `display_name` (whitespace collapsed, cut to 40 characters) and a number
+   in `utilization` (or else `utilization_precise`) becomes a window `model:<display_name>`, clamped to 0-100, with its
+   reset. A second entry with the same name, a null or non-number figure, and anything that is not an object are
+   skipped. So is an entry the line would show as 0% (under 0.5 after clamping, as the page rounds): unlike `/usage`,
+   which draws a 0% row, SessionsAI shows a per-model limit only once it has some use (user, 2026-12-05), and a later
+   reply with it back at 0% takes the row off (step 2). They are added only to a reply that has a named window:
+   per-model windows alone are not plan figures and do not change how the login is taken to be billed.
+2. A reply that carries `model_scoped` as an array (even empty) says which per-model windows there are, so merging it
+   drops stored ones it leaves out (`modelScoped`, never stored). A reply without it, and a rate_limit_event, keep them
+   until their reset passes.
+3. `limitsView` leaves out a `model_scoped` window for a model that also has a named window (`seven_day_opus` beside
+   "Opus" or "Opus 4.5", compared by the name's first word), so a limit never shows twice.
+4. The page draws it after the weekly window (and after any named per-model window) as "Weekly <display_name>", with
+   the % in the windows' colours, a bar and when it resets, and a tooltip saying it is for that model only. The row may
+   wrap between its parts and a long name is cut with an ellipsis. The top bar's item stays on the first window.
+5. With `model_scoped` absent, null, empty or only at 0%, the line is as before. A real Pro reply's `model_scoped` had
+   one entry, so a Pro line gains that row once that model has been used that week; `/usage` shows it at 0% as well.
 
 ### How the login is billed (SA-160)
 

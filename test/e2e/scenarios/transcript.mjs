@@ -139,16 +139,27 @@ const LARGE_PNG_DATA = () => (largePng ??= Buffer.concat([Buffer.from(PROMPT_PNG
 const page = (ctx) => transcript(ctx);
 const text = async (ctx, selector) => (await page(ctx)).$$eval(selector, (els) => els.map((e) => (e.textContent || '').replace(/\s+/g, ' ').trim()));
 const count = async (ctx, selector) => (await page(ctx)).$$eval(selector, (els) => els.length);
-/** Distance from the bottom of the page, and whether the element is in the window. */
-const fromBottom = async (ctx) => (await page(ctx)).evaluate(() => document.documentElement.scrollHeight - (window.scrollY + window.innerHeight));
+// The conversation scrolls in <body>, not the window (SA-291). <body> carries the tab's zoom, so its scrollTop is in
+// the zoomed page's pixels; these read and set it in the window's.
+/** How far the conversation is scrolled, in the window's pixels. */
+const scrolledBy = async (ctx) => (await page(ctx)).evaluate(() => document.body.scrollTop * (Number(document.body.style.zoom) || 1));
+/** Scrolls the conversation alone (not VS Code's box around it) to `y` in the window's pixels, or to its end with 'end'. */
+const scrollPage = async (ctx, y) =>
+  (await page(ctx)).evaluate((y) => {
+    const b = document.body;
+    b.scrollTop = y === 'end' ? b.scrollHeight : y / (Number(b.style.zoom) || 1);
+  }, y);
+/** Distance from the bottom of the conversation, and whether the element is in the window. */
+const fromBottom = async (ctx) => (await page(ctx)).evaluate(() => (document.body.scrollHeight - document.body.scrollTop - document.body.clientHeight) * (Number(document.body.style.zoom) || 1));
 /** The thumbnails with their image drawn, by their index on the page. */
 const loadedThumbs = async (ctx) =>
   (await page(ctx)).$$eval('.prompt-image[data-image]', (els) => els.flatMap((el, i) => (el.classList.contains('loaded') ? [i] : [])));
-/** Scrolls the page alone (not VS Code's box around it) so the nth thumbnail is in the middle of the window. */
+/** Scrolls the conversation alone so the nth thumbnail is in the middle of the window. */
 const scrollToThumb = async (ctx, nth) =>
   (await page(ctx)).$$eval('.prompt-image[data-image]', (els, i) => {
     const r = els[i].getBoundingClientRect();
-    window.scrollTo(0, window.scrollY + r.top - window.innerHeight / 2);
+    const b = document.body;
+    b.scrollTop += (r.top - window.innerHeight / 2) / (Number(b.style.zoom) || 1);
   }, nth);
 const inView = async (ctx, selector, nth = 0) =>
   (await page(ctx)).$$eval(selector, (els, i) => {
@@ -581,6 +592,37 @@ function detailsLog(log) {
   log.text(95, `Written up.\n\n${filler(20)}`);
 }
 
+// ---------- the scrollbars beside Session details ----------
+
+const SCROLLBARS_PROMPT = 'E2E transcript scrollbars beside the details panel';
+/** A word only the scrollbar session has, in its first reply: a search for it opens the transcript with the find bar. */
+const SCROLLBARS_NEEDLE = 'quillmarrow';
+
+/** Twenty-four prompts, each with a file read and a reply of a few paragraphs: a long conversation and a long Prompts list. */
+function scrollbarsLog(log) {
+  for (let i = 0; i < 24; i++) {
+    log.user(i * 30, i ? `Prompt ${i + 1} of the scrollbar session.` : SCROLLBARS_PROMPT);
+    const read = log.tool(i * 30 + 5, 'Read', { file_path: path.join(log.cwd, 'src', `part${i}.ts`) });
+    log.result(i * 30 + 6, read, `export const part${i} = ${i};`);
+    log.text(i * 30 + 10, `Reply ${i + 1}${i ? '' : `, about the ${SCROLLBARS_NEEDLE}`}.\n\n${filler(6)}`);
+  }
+}
+
+// ---------- dragging Session details wider ----------
+
+const RESIZE_PROMPT = 'E2E transcript drag the details panel wider';
+
+/** Twelve prompts, each editing a file deep in the tree: a conversation to scroll and rows cut short at 300 px. */
+function resizeLog(log) {
+  for (let i = 0; i < 12; i++) {
+    log.user(i * 30, i ? `Prompt ${i + 1} of the resize session.` : RESIZE_PROMPT);
+    const file = path.join(log.cwd, 'packages', 'workspace-settings', 'src', 'components', 'preferences', `the-panel-section-number-${i + 1}-with-a-long-name.tsx`);
+    const edit = log.tool(i * 30 + 5, 'Edit', { file_path: file, old_string: 'a', new_string: 'b' });
+    log.result(i * 30 + 6, edit, 'Edited.');
+    log.text(i * 30 + 10, `Reply ${i + 1}.\n\n${filler(6)}`);
+  }
+}
+
 // ---------- an in-progress to-do past the eighth row ----------
 
 const TODOS_PROMPT = 'E2E transcript in-progress to-do past row 8';
@@ -987,6 +1029,8 @@ const NARROW_PROMPT = 'E2E transcript top bar figures in a narrow editor';
 function narrowLog(log) {
   log.start = Date.now() - 2 * 60_000;
   log.user(0, NARROW_PROMPT);
+  // The mode the session last ran in, which the top bar shows after the model (SA-313).
+  log.lines.push(JSON.stringify({ type: 'permission-mode', permissionMode: 'acceptEdits', sessionId: log.id }));
   const id = log.tool(1, 'Bash', { command: 'npm test', description: 'Run the tests' });
   log.result(2, id, 'All tests passed.');
   log.text(3, filler(), {
@@ -1572,7 +1616,7 @@ export default {
         // A transcript opens at the latest message, like a chat.
         await waitFor('the page to open at its bottom', async () => (await fromBottom(ctx)) <= 80);
         assert(!(await (await page(ctx)).$eval('#jump', (b) => b.classList.contains('visible'))), 'no jump button while at the bottom');
-        await (await page(ctx)).evaluate(() => window.scrollTo(0, 0));
+        await scrollPage(ctx, 0);
         await waitFor('the jump button to show once scrolled up', async () => (await page(ctx)).$eval('#jump', (b) => b.classList.contains('visible')));
         await (await page(ctx)).click('#jump');
         await waitFor('the page to be back at its bottom', async () => (await fromBottom(ctx)) <= 80);
@@ -1604,7 +1648,7 @@ export default {
         assert(JSON.stringify((await shown())[0]) === JSON.stringify(['']), `the first prompt's image loaded before it was in view: ${JSON.stringify(await shown())}`);
         assert(!(await text(ctx, '.msg.user .bubble')).some((t) => t.includes('[image]') && t.includes('E2E transcript prompt images')), 'the placeholder showed beside the thumbnail');
         // Scrolled up to it, it loads.
-        await (await page(ctx)).evaluate(() => window.scrollTo(0, 0));
+        await scrollPage(ctx, 0);
         await waitFor('the first prompt\'s image once in view', async () => JSON.stringify((await shown())[0]) === JSON.stringify([src]), 10_000);
         // A click opens it full size; Escape closes it.
         await (await page(ctx)).click('.msg.user .prompt-image.loaded');
@@ -1642,7 +1686,7 @@ export default {
         const range = (from, to) => Array.from({ length: to - from }, (_, i) => from + i);
         await waitFor('the four shown first to be let go', async () => JSON.stringify(await loadedThumbs(ctx)) === JSON.stringify(range(0, 60)), 5_000);
         // Back at the bottom, the last one is asked for again and loads; the least recently shown left (59) goes.
-        await (await page(ctx)).evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+        await scrollPage(ctx, 'end');
         await waitFor('the last thumbnail to load again', async () => (await loadedThumbs(ctx)).includes(IMAGE_CACHE_PROMPTS - 1), 10_000);
         await waitFor('the least recently shown to go', async () => JSON.stringify(await loadedThumbs(ctx)) === JSON.stringify([...range(0, 59), IMAGE_CACHE_PROMPTS - 1]), 5_000);
         assert((await count(ctx, '.prompt-image-missing')) === 0, 'an image let go is not the placeholder');
@@ -1675,7 +1719,7 @@ export default {
         }, 5_000);
         const gone = kept[1] === 1 ? 2 : 1;
         // Back down: the one let go is asked for again and loads; now the small one, out of view, is the one let go.
-        await (await page(ctx)).evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+        await scrollPage(ctx, 'end');
         await waitFor(`large image ${gone} to load again`, async () => JSON.stringify(await loadedThumbs(ctx)) === JSON.stringify([1, 2]), 60_000);
         assert((await count(ctx, '.prompt-image-missing')) === 0, 'an image let go is not the placeholder');
         assert((await scrolledWebviews(ctx.page)).length === 0, `a box around a webview was left scrolled: ${JSON.stringify(await scrolledWebviews(ctx.page))}`);
@@ -1830,6 +1874,389 @@ export default {
         // and before the page kept the click to itself, VS Code's own handling of it scrolled the box by 4 px.
         const boxes = await scrolledWebviews(ctx.page);
         assert(!boxes.length, `the jump left the workbench's box around a webview scrolled: ${JSON.stringify(boxes)}`);
+      },
+    },
+    {
+      // The conversation scrolls in <body>, which stops at a docked Session details panel, so its scrollbar runs down
+      // the panel's left edge and the panel's own stays at the window's right: never the two side by side (SA-291).
+      // The keys, a jump to a prompt and the jump button work as they did when the window scrolled.
+      name: 'transcript-details-scrollbars',
+      prompt: SCROLLBARS_PROMPT,
+      log: (info) => logOf(info, scrollbarsLog),
+      async run(ctx) {
+        /** Where the scrollbars and their content are, in the window's pixels. */
+        const bars = async () =>
+          (await page(ctx)).evaluate(() => {
+            const b = document.body;
+            const z = Number(b.style.zoom) || 1;
+            const side = document.getElementById('side');
+            const br = b.getBoundingClientRect();
+            const sr = side.getBoundingClientRect();
+            const sideBar = (side.offsetWidth - side.clientWidth - side.clientLeft) * z;
+            // What is drawn just inside the window's right edge, halfway down: the panel, or the conversation's bar.
+            const atEdge = document.elementFromPoint(window.innerWidth - 3, window.innerHeight / 2);
+            return {
+              width: window.innerWidth,
+              docked: b.classList.contains('side-docked'),
+              open: b.classList.contains('side-open'),
+              rootBar: window.innerWidth - document.documentElement.clientWidth,
+              bodyRight: br.right,
+              pageBar: (b.offsetWidth - b.clientWidth) * z,
+              pageScrolls: b.scrollHeight > b.clientHeight,
+              conversationRight: document.querySelector('.conversation').getBoundingClientRect().right,
+              fabRight: document.getElementById('jump').getBoundingClientRect().right,
+              sideLeft: sr.left,
+              sideRight: sr.right,
+              sideBar,
+              sideScrolls: side.scrollHeight > side.clientHeight,
+              edgeInSide: !!atEdge?.closest('#side'),
+            };
+          });
+        let b;
+        const near = (a, c) => Math.abs(a - c) <= 1;
+        try {
+          await openTranscript(ctx);
+          await waitFor('the page to open at its bottom', async () => (await fromBottom(ctx)) <= 80);
+          // Docked needs 900 of the page's zoomed pixels: zoom out as far as that takes in a narrower tab.
+          const width = await (await page(ctx)).evaluate(() => window.innerWidth);
+          const dockZoom = Math.min(100, Math.floor((width / 900) * 100));
+          assert(dockZoom >= 70, `the transcript tab is ${width}px wide, too narrow to dock Session details even at 70%`);
+          if (dockZoom < 100) {
+            editZoomSetting(ctx, dockZoom);
+            await waitZoom(ctx, dockZoom / 100);
+          }
+          if (!(await (await page(ctx)).$eval('body', (b) => b.classList.contains('side-open')))) await (await page(ctx)).click('#side-toggle');
+          await waitFor('the details panel to open', async () => (await page(ctx)).isVisible('#side-body'));
+          // Every section open and every list in full, so the panel is long enough to scroll as well.
+          await (await page(ctx)).evaluate(() => {
+            document.querySelectorAll('#side details').forEach((d) => (d.open = true));
+            document.querySelectorAll('#side [data-more]').forEach((m) => m.click());
+          });
+          await waitFor('the panel to scroll', async () => (b = await bars()).sideScrolls);
+
+          // Docked and open: the conversation's bar between the conversation and the panel, the panel's at the right.
+          assert(b.docked && b.open && b.pageScrolls, `docked and open, with a conversation that scrolls: ${JSON.stringify(b)}`);
+          assert(b.rootBar === 0, `the window itself shows no scrollbar: ${JSON.stringify(b)}`);
+          assert(b.pageBar > 0 && near(b.bodyRight, b.sideLeft), `the conversation's scrollbar ends at the panel's left edge: ${JSON.stringify(b)}`);
+          assert(b.conversationRight <= b.bodyRight - b.pageBar + 1, `the conversation stays left of its scrollbar: ${JSON.stringify(b)}`);
+          assert(b.sideBar > 0 && near(b.sideRight, b.width), `the panel's own scrollbar is at the window's right edge: ${JSON.stringify(b)}`);
+          assert(b.sideRight - b.sideLeft - b.sideBar > 100, `the panel's content stands between the two scrollbars: ${JSON.stringify(b)}`);
+
+          // The jump button floats clear of the conversation's scrollbar, and takes the reader back to the bottom.
+          await scrollPage(ctx, 0);
+          await waitFor('the jump button to show once scrolled up', async () => (await page(ctx)).$eval('#jump', (j) => j.classList.contains('visible')));
+          b = await bars();
+          assert(b.fabRight <= b.bodyRight - b.pageBar, `the jump button sits left of the conversation's scrollbar: ${JSON.stringify(b)}`);
+          await (await page(ctx)).click('#jump');
+          await waitFor('the jump button to reach the bottom', async () => (await fromBottom(ctx)) <= 80);
+
+          // The keys scroll the conversation from a click into it, with nothing focused. The title is clicked while in
+          // view, so the click scrolls nothing.
+          await scrollPage(ctx, 0);
+          const clicked = Date.now();
+          await (await page(ctx)).click('.hero h1');
+          await waitForKeyboard(ctx, () => page(ctx), 'the transcript to have the keyboard', clicked);
+          const press = (key) => ctx.page.keyboard.press(key);
+          await press('PageDown');
+          await waitFor('Page Down to scroll the conversation down', async () => (await scrolledBy(ctx)) > 100, 5_000);
+          await press('End');
+          await waitFor('End to reach the bottom', async () => (await fromBottom(ctx)) <= 80, 5_000);
+          const end = await scrolledBy(ctx);
+          await press('PageUp');
+          await waitFor('Page Up to scroll the conversation up', async () => (await scrolledBy(ctx)) < end - 100, 5_000);
+          await press('Home');
+          await waitFor('Home to reach the top', async () => (await scrolledBy(ctx)) < 5, 5_000);
+          await press('End');
+          await waitFor('End to reach the bottom again', async () => (await fromBottom(ctx)) <= 80, 5_000);
+          // From a click into the panel, the keys scroll the panel, as before.
+          const sideTop = () => page(ctx).then((f) => f.evaluate(() => document.getElementById('side').scrollTop));
+          await (await page(ctx)).evaluate(() => (document.getElementById('side').scrollTop = 0));
+          await (await page(ctx)).click('#side .side-head');
+          const pageAt = await scrolledBy(ctx);
+          await press('PageDown');
+          await waitFor('Page Down to scroll the panel', async () => (await sideTop()) > 50, 5_000);
+          assert(Math.abs((await scrolledBy(ctx)) - pageAt) < 2, 'Page Down in the panel left the conversation where it was');
+          // With the message box focused, the keys leave the keyboard there.
+          await (await page(ctx)).focus('#composer-input');
+          await press('PageUp');
+          await press('Home');
+          await new Promise((r) => setTimeout(r, 300));
+          assert(await (await page(ctx)).evaluate(() => document.activeElement?.id === 'composer-input'), 'Page Up and Home kept the keyboard in the message box');
+
+          // VS Code's own find (Ctrl+F) is not checked here: in the test window it takes the words but does not move the
+          // page, whether the window scrolls (as before SA-291) or <body> does. It is checked by hand.
+          await scrollPage(ctx, 'end');
+
+          // A prompt in the panel scrolls the conversation to it, and the panel stays docked and open.
+          assert(!(await inView(ctx, '#msg-0')), 'the first prompt is out of view while the page sits at its end');
+          await (await page(ctx)).click('#side details[data-section="prompts"] .side-row.prompt >> nth=0');
+          await waitFor('the conversation to scroll to the first prompt', async () => inView(ctx, '#msg-0'));
+          b = await bars();
+          assert(b.docked && b.open, `the jump left the docked panel open: ${JSON.stringify(b)}`);
+          const boxes = await scrolledWebviews(ctx.page);
+          assert(!boxes.length, `the jump left the workbench's box around a webview scrolled: ${JSON.stringify(boxes)}`);
+
+          // The mouse wheel. Over Session details it scrolls the panel alone: at the panel's end it goes no further, and
+          // the conversation stays put, like VS Code's own side panels. Over the small boxes floating on the
+          // conversation (the jump button, the find bar) it scrolls the conversation, as it did when the window
+          // scrolled (user, SA-291).
+          const wheelOver = async (selector) => {
+            const box = await (await page(ctx)).locator(selector).boundingBox();
+            await ctx.page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+            await ctx.page.mouse.wheel(0, 400);
+          };
+          const movesFrom = (from, what) =>
+            waitFor(what, async () => (await scrolledBy(ctx)) > from + 100, 5_000).then(
+              () => true,
+              () => false,
+            );
+          await scrollPage(ctx, 300);
+          await (await page(ctx)).evaluate(() => {
+            const s = document.getElementById('side');
+            s.scrollTop = s.scrollHeight;
+          });
+          const sideEnd = await sideTop();
+          let from = await scrolledBy(ctx);
+          await wheelOver('#side');
+          await new Promise((r) => setTimeout(r, 600));
+          assert(Math.abs((await scrolledBy(ctx)) - from) < 2, 'a wheel over the panel at its end left the conversation where it was');
+          assert(Math.abs((await sideTop()) - sideEnd) < 2, 'the panel stayed at its end');
+
+          await scrollPage(ctx, 0);
+          await waitFor('the jump button to show again', async () => (await page(ctx)).$eval('#jump', (j) => j.classList.contains('visible')));
+          from = await scrolledBy(ctx);
+          await wheelOver('#jump');
+          const jumpWheel = await movesFrom(from, 'a wheel over the jump button to scroll the conversation');
+
+          // A search for a word in the session opens it again with the find bar.
+          try {
+            await (await sidebar(ctx)).fill('#q', SCROLLBARS_NEEDLE);
+            await waitFor('the search to narrow the sessions to this one', async () => {
+              const ids = await (await sidebar(ctx)).$$eval('.card', (cs) => cs.map((c) => c.dataset.id));
+              return ids.length === 1 && ids[0].endsWith(`:${ctx.id}`);
+            });
+            await (await sidebar(ctx)).click(`.card[data-id$=":${ctx.id}"]`);
+            await frameWith(ctx.page, `body[data-session*="${ctx.id}"][data-highlight]`, 'the transcript opened from the search');
+            await waitFor('the find bar to show', async () => (await page(ctx)).isVisible('.findbar'));
+          } finally {
+            await (await sidebar(ctx)).fill('#q', '').catch(() => undefined);
+          }
+          await scrollPage(ctx, 0);
+          from = await scrolledBy(ctx);
+          await wheelOver('.findbar');
+          const findWheel = await movesFrom(from, 'a wheel over the find bar to scroll the conversation');
+          assert(jumpWheel && findWheel, `a wheel scrolls the conversation over the jump button: ${jumpWheel}, over the find bar: ${findWheel}`);
+
+          // Closed, the conversation's scrollbar is back at the window's right edge.
+          if (!(await (await page(ctx)).$eval('body', (b) => b.classList.contains('side-open')))) {
+            await (await page(ctx)).click('#side-toggle');
+            await waitFor('the details panel to open again', async () => (await page(ctx)).isVisible('#side-body'));
+          }
+          await (await page(ctx)).click('#side-close');
+          await waitFor('the panel to close', async () => !(b = await bars()).open);
+          assert(near(b.bodyRight, b.width) && b.pageBar > 0 && b.rootBar === 0, `closed, the conversation's scrollbar is at the window's edge: ${JSON.stringify(b)}`);
+
+          // Undocked (zoomed so the tab is under 900 of the page's pixels), the open panel covers the conversation and
+          // its scrollbar: only the panel's own shows at the right.
+          const undockZoom = Math.min(200, Math.ceil((width / 900) * 100) + 10);
+          assert(width / (undockZoom / 100) < 900, `the transcript tab is ${width}px wide, too wide to undock Session details even at 200%`);
+          editZoomSetting(ctx, undockZoom);
+          await waitZoom(ctx, undockZoom / 100);
+          await (await page(ctx)).click('#side-toggle');
+          await waitFor('the panel to open over the conversation', async () => {
+            b = await bars();
+            return b.open && !b.docked;
+          });
+          await waitFor('the panel to finish sliding in', async () => near((b = await bars()).sideRight, b.width));
+          assert(near(b.bodyRight, b.width) && b.edgeInSide, `undocked, the panel covers the conversation's scrollbar: ${JSON.stringify(b)}`);
+        } finally {
+          await putZoomBack(ctx);
+        }
+      },
+    },
+    {
+      // The docked Session details panel drags wider by its left edge, and the arrow keys move that edge too. It stays
+      // between 300 and what leaves the conversation 600 and the panel half the tab; a narrower tab draws it narrower
+      // until it widens again. The width is kept in transcriptDetailsWidth, which a transcript opened later starts at,
+      // and a double-click puts it back to 300 (SA-292).
+      name: 'transcript-details-resize',
+      prompt: RESIZE_PROMPT,
+      log: (info) => logOf(info, resizeLog),
+      async run(ctx) {
+        /** The panel, its handle and the conversation beside it. Widths in the page's pixels, edges in the window's. */
+        const state = async () =>
+          (await page(ctx)).evaluate(() => {
+            const b = document.body;
+            const z = Number(b.style.zoom) || 1;
+            const side = document.getElementById('side');
+            const sash = document.getElementById('side-sash');
+            const changed = side.querySelectorAll('details[data-section="changed"] .side-main, details[data-section="changed"] .side-sub');
+            return {
+              page: window.innerWidth / z,
+              docked: b.classList.contains('side-docked'),
+              open: b.classList.contains('side-open'),
+              width: parseFloat(getComputedStyle(side).width),
+              sashShown: getComputedStyle(sash).display !== 'none',
+              sashLeft: sash.getBoundingClientRect().left,
+              sashRight: sash.getBoundingClientRect().right,
+              sideLeft: side.getBoundingClientRect().left,
+              bodyRight: b.getBoundingClientRect().right,
+              now: Number(sash.getAttribute('aria-valuenow')),
+              max: Number(sash.getAttribute('aria-valuemax')),
+              cut: [...changed].filter((e) => e.scrollWidth > e.clientWidth + 1).length,
+            };
+          });
+        const near = (a, c, by = 2) => Math.abs(a - c) <= by;
+        /** The widest the panel may be drawn in a page this wide. */
+        const maxFor = (w) => Math.max(300, Math.floor(Math.min(w - 600, w / 2)));
+        const widthInSettings = () => JSON.parse(readFileSync(settingsFile(ctx), 'utf8'))['claudeSessions.transcriptDetailsWidth'];
+        /** Zooms the tab so the page is about `w` of its own pixels wide. */
+        const zoomTo = async (w) => {
+          const width = await (await page(ctx)).evaluate(() => window.innerWidth);
+          const level = Math.round((width / w) * 100);
+          assert(level >= 70 && level <= 200, `the transcript tab is ${width}px wide: a ${w}px page needs a zoom of ${level}%`);
+          editZoomSetting(ctx, level);
+          await waitZoom(ctx, level / 100);
+        };
+        /** Drags the handle `by` of the page's pixels to the left (wider), or to the right when negative. */
+        const dragBy = async (by) => {
+          const box = await (await page(ctx)).locator('#side-sash').boundingBox();
+          const z = await zoomOf(ctx);
+          const x = box.x + box.width / 2;
+          const y = box.y + box.height / 2;
+          await ctx.page.mouse.move(x, y);
+          await ctx.page.mouse.down();
+          for (let i = 1; i <= 6; i++) {
+            await ctx.page.mouse.move(x - (by * z * i) / 6, y);
+            await new Promise((r) => setTimeout(r, 30));
+          }
+          await ctx.page.mouse.up();
+        };
+        /** Drags the handle to `x` in the window, as far as the pointer goes in the transcript's own page. */
+        const dragTo = async (where) => {
+          const box = await (await page(ctx)).locator('#side-sash').boundingBox();
+          const pageBox = await (await page(ctx)).locator('html').boundingBox();
+          const x = box.x + box.width / 2;
+          const y = box.y + box.height / 2;
+          const to = where === 'left' ? pageBox.x + 10 : pageBox.x + pageBox.width - 4;
+          await ctx.page.mouse.move(x, y);
+          await ctx.page.mouse.down();
+          for (let i = 1; i <= 6; i++) {
+            await ctx.page.mouse.move(x + ((to - x) * i) / 6, y);
+            await new Promise((r) => setTimeout(r, 30));
+          }
+          await ctx.page.mouse.up();
+        };
+        const widthIs = (w, what) => waitFor(what, async () => near((await state()).width, w), 5_000);
+        let s;
+        try {
+          await openTranscript(ctx);
+          // A page about 1120 of its own pixels wide (70% in the test window): the panel can grow to about 520.
+          await zoomTo(1120);
+          if (!(await (await page(ctx)).$eval('body', (b) => b.classList.contains('side-open')))) await (await page(ctx)).click('#side-toggle');
+          await waitFor('the details panel to open', async () => (s = await state()).open && s.docked);
+          await waitFor('the panel to finish sliding in', async () => near((s = await state()).sideLeft, s.bodyRight, 0.5));
+          const max = maxFor(s.page);
+          assert(max >= 490, `the page is wide enough to drag the panel to 490: ${JSON.stringify(s)}`);
+
+          // The default: 300, with its handle inside its left edge, clear of the conversation's scrollbar.
+          assert(near(s.width, 300, 0.5) && s.now === 300 && s.max === max, `the panel starts at 300, up to ${max}: ${JSON.stringify(s)}`);
+          assert(s.sashShown && s.sashLeft >= s.bodyRight - 0.5 && near(s.sashLeft, s.sideLeft, 1), `the handle is inside the panel's left edge, not over the conversation's scrollbar: ${JSON.stringify(s)}`);
+          const cutAt300 = s.cut;
+          assert(cutAt300 > 0, `some changed files are cut short at 300: ${JSON.stringify(s)}`);
+
+          // Dragged 180 to the left: 480. The conversation ends where the panel starts, and its rows have room.
+          // Mid-conversation, the reader keeps their place.
+          const reading = '.conversation .msg >> nth=10';
+          await (await page(ctx)).locator(reading).evaluate((m) => {
+            const b = document.body;
+            b.scrollTop += (m.getBoundingClientRect().top - window.innerHeight / 3) / (Number(b.style.zoom) || 1);
+          });
+          await dragBy(180);
+          await widthIs(480, 'a drag 180 to the left to widen the panel to 480');
+          s = await state();
+          assert(near(s.bodyRight, s.sideLeft, 1) && s.now === 480, `the conversation ends at the panel's new edge: ${JSON.stringify(s)}`);
+          assert(s.cut < cutAt300, `fewer changed files are cut short at 480 (${s.cut}) than at 300 (${cutAt300})`);
+          assert(await inView(ctx, '.conversation .msg', 10), 'the message being read is still in view after the drag');
+          await waitFor('the width to be saved in transcriptDetailsWidth', async () => widthInSettings() === 480, 5_000);
+
+          // As far left as the pointer goes: the most the tab has room for. As far right: 300.
+          await dragTo('left');
+          await widthIs(max, `a drag far to the left to stop at ${max}`);
+          s = await state();
+          assert(s.page - s.width >= 600 - 1 && s.width <= s.page / 2 + 1, `the conversation keeps 600 and the panel half the tab at most: ${JSON.stringify(s)}`);
+          await dragTo('right');
+          await widthIs(300, 'a drag far to the right to stop at 300');
+          await waitFor('the default width to clear the setting', async () => widthInSettings() === undefined, 5_000);
+
+          // The keys, on the focused handle: Left widens by 10, Shift+Right narrows by 50, End and Home go to the ends.
+          // The conversation doesn't scroll meanwhile.
+          await scrollPage(ctx, 0);
+          const clicked = Date.now();
+          await (await page(ctx)).click('.hero h1');
+          await waitForKeyboard(ctx, () => page(ctx), 'the transcript to have the keyboard', clicked);
+          await scrollPage(ctx, 600);
+          const at = await scrolledBy(ctx);
+          const key = async (k) => (await page(ctx)).press('#side-sash', k);
+          for (let i = 0; i < 3; i++) await key('ArrowLeft');
+          await widthIs(330, 'Left three times to widen the panel to 330');
+          await key('End');
+          await widthIs(max, `End to widen the panel to ${max}`);
+          await key('Shift+ArrowRight');
+          await widthIs(max - 50, `Shift+Right to narrow the panel by 50`);
+          assert((await state()).now === max - 50, 'the handle says how wide the panel is');
+          await waitFor('the keys to be saved in transcriptDetailsWidth', async () => widthInSettings() === max - 50, 5_000);
+          await key('Home');
+          await widthIs(300, 'Home to narrow the panel to 300');
+          assert(Math.abs((await scrolledBy(ctx)) - at) < 2, 'the keys on the handle left the conversation where it was');
+
+          // A double-click puts it back to 300.
+          await dragBy(150);
+          await widthIs(450, 'a drag to 450');
+          await waitFor('450 to be saved', async () => widthInSettings() === 450, 5_000);
+          await (await page(ctx)).dblclick('#side-sash');
+          await widthIs(300, 'a double-click to reset the panel to 300');
+          await waitFor('the reset to clear the setting', async () => widthInSettings() === undefined, 5_000);
+
+          // Kept: a transcript opened again starts at the width chosen.
+          await dragBy(150);
+          await waitFor('450 to be saved again', async () => widthInSettings() === 450, 5_000);
+          await resetWorkbench(ctx.page);
+          await openTranscript(ctx);
+          if (!(await (await page(ctx)).$eval('body', (b) => b.classList.contains('side-open')))) await (await page(ctx)).click('#side-toggle');
+          await widthIs(450, 'the transcript opened again to start at 450');
+
+          // A narrower tab draws the panel narrower, a wider one gives it back, and under 900 it covers the conversation
+          // at 300, with no handle.
+          await zoomTo(1000);
+          s = await state();
+          assert(s.docked && near(s.width, maxFor(s.page)) && s.width < 450, `in a 1000 page the panel gives way to ${maxFor(s.page)}: ${JSON.stringify(s)}`);
+          // Dragged at this zoom, the edge follows the pointer.
+          await dragBy(-60);
+          await widthIs(maxFor(s.page) - 60, 'at another zoom, a drag 60 to the right to narrow the panel by 60');
+          await dragBy(30);
+          await widthIs(maxFor(s.page) - 30, 'and 30 back to the left');
+          const chosen = maxFor(s.page) - 30;
+          await zoomTo(1120);
+          await widthIs(chosen, 'a wider tab to keep the width dragged in the narrower one');
+          await dragBy(450 - chosen);
+          await widthIs(450, 'a drag back to 450');
+          await waitFor('450 to be saved once more', async () => widthInSettings() === 450, 5_000);
+          await zoomTo(1000);
+          await zoomTo(1120);
+          await widthIs(450, 'the panel to grow back to 450 when the tab widens again');
+          await zoomTo(820);
+          await (await page(ctx)).click('#side-toggle');
+          await waitFor('the panel to open over the conversation', async () => (s = await state()).open && !s.docked);
+          assert(near(s.width, 300, 0.5) && !s.sashShown, `undocked, the panel is 300 with no handle: ${JSON.stringify(s)}`);
+        } finally {
+          await putZoomBack(ctx);
+          if (widthInSettings() !== undefined) {
+            const settings = JSON.parse(readFileSync(settingsFile(ctx), 'utf8'));
+            delete settings['claudeSessions.transcriptDetailsWidth'];
+            writeFileSync(settingsFile(ctx), JSON.stringify(settings, null, 2));
+          }
+        }
       },
     },
     {
@@ -2168,10 +2595,10 @@ export default {
         await waitFor('the page to open at its bottom', async () => (await fromBottom(ctx)) <= 80);
         // Read from the top, with something on the page that a rebuild would lose.
         await (await page(ctx)).evaluate(() => {
-          window.scrollTo(0, 0);
+          document.body.scrollTop = 0;
           window.__e2eKept = true;
         });
-        await waitFor('the page to scroll to its top', async () => (await (await page(ctx)).evaluate(() => window.scrollY)) < 5);
+        await waitFor('the page to scroll to its top', async () => (await scrolledBy(ctx)) < 5);
         // The log grows while the reader is up there.
         const from = log.lines.length;
         log.user(100, 'A follow-up question.');
@@ -2180,7 +2607,7 @@ export default {
         await waitFor('the new messages to appear in the open tab', async () => (await text(ctx, '.conversation')).join(' ').includes('The follow-up answer arrives.'), 20_000);
         const frame = await page(ctx);
         assert(await frame.evaluate(() => window.__e2eKept === true), 'the tab was updated in place, not rebuilt');
-        assert((await frame.evaluate(() => window.scrollY)) < 5, 'the reader stays where they were');
+        assert((await frame.evaluate(() => document.body.scrollTop)) < 5, 'the reader stays where they were');
         await waitFor('the new-messages dot', async () => (await page(ctx)).$eval('#jump', (b) => b.classList.contains('has-new') && b.classList.contains('visible')));
         assert((await (await page(ctx)).$eval('#jump', (b) => b.dataset.tip)) === 'New messages below', 'the jump button says there are new messages');
         // Going to the latest message clears it.
@@ -2260,7 +2687,7 @@ export default {
           await (await page(ctx)).evaluate(() => {
             const m = document.querySelectorAll('.conversation .msg')[8];
             const top = document.querySelector('.topbar').getBoundingClientRect().bottom;
-            window.scrollTo(0, window.scrollY + m.getBoundingClientRect().top - top - 30);
+            document.body.scrollTop += (m.getBoundingClientRect().top - top - 30) / (Number(document.body.style.zoom) || 1);
           });
           const before = await anchor();
           await ctrlWheel(ctx, 100);
@@ -2354,7 +2781,7 @@ export default {
           (await page(ctx)).evaluate((gap) => {
             const bar = document.querySelector('.topbar').getBoundingClientRect().bottom;
             const hero = document.querySelector('.hero').getBoundingClientRect().bottom;
-            window.scrollBy(0, hero - (bar + gap));
+            document.body.scrollTop += (hero - (bar + gap)) / (Number(document.body.style.zoom) || 1);
           }, gap);
         const statsInBar = async () => (await page(ctx)).evaluate(() => document.body.classList.contains('hero-hidden'));
         /** The stats move into the top bar just as the hero goes under it, not sooner or later. */
@@ -2407,12 +2834,13 @@ export default {
             10_000,
           );
           const figure = (view, label) => view.figures.find((f) => f.title.startsWith(label));
-          const order = ['Model', 'Context window at the last request', 'Cache', 'Cost at Claude API prices', 'Tokens in and out'];
+          const order = ['Model', 'Permission mode this session last ran in', 'Context window at the last request', 'Cache', 'Cost at Claude API prices', 'Tokens in and out'];
 
           // Room to spare: every figure whole, as before.
           await setRoom(ctx, (need) => need + 40);
           let view = await stripView(ctx);
-          assert(view.figures.length === 5 && order.every((label, i) => view.figures[i].title.startsWith(label)), `the top bar's figures are ${view.figures.map((f) => f.title).join(' | ')}`);
+          assert(figure(view, 'Permission mode')?.text === 'Accept edits', `the top bar's mode says "${figure(view, 'Permission mode')?.text}", not Accept edits`);
+          assert(view.figures.length === order.length && order.every((label, i) => view.figures[i].title.startsWith(label)), `the top bar's figures are ${view.figures.map((f) => f.title).join(' | ')}`);
           assertNoneClipped(view, 'with room to spare');
           assert(view.figures.every((f) => !f.cut), `with room to spare, a figure is cut short: ${view.figures.filter((f) => f.cut).map((f) => f.text).join(', ')}`);
           const tokens = figure(view, 'Tokens in and out').text;
@@ -2428,14 +2856,17 @@ export default {
           assert(cut.length === 1, `60 px short, more than the tokens figure is cut short: ${cut.join(', ')}`);
 
           // 150 px short, more than the tokens and the cache can give together (each keeps its icon and a character
-          // or two; the cost is too short to give any): the context is cut short too, the model, first, stays whole,
-          // and none is clipped.
+          // or two; the cost is too short to give any): the context is cut short too, the model and the mode before it
+          // stay whole, and none is clipped.
           await setRoom(ctx, (need) => need - 150);
           await waitFor('a third figure to be cut short', async () => (await stripView(ctx)).figures.filter((f) => f.cut).length > 2, 5_000);
           view = await stripView(ctx);
           assertNoneClipped(view, '150 px short');
           const states = view.figures.map((f) => (f.cut ? 'cut' : 'whole'));
-          assert(states[0] === 'whole' && states[1] === 'cut' && states[2] === 'cut' && states[4] === 'cut', `150 px short, the figures are ${states.join(', ')}`);
+          assert(
+            states[0] === 'whole' && states[1] === 'whole' && states[2] === 'cut' && states[3] === 'cut' && states[5] === 'cut',
+            `150 px short, the figures are ${states.join(', ')}`,
+          );
 
           // 320 px short, more than every figure cut short can give: the last ones are left out, never clipped.
           await setRoom(ctx, (need) => need - 320);
@@ -2471,7 +2902,7 @@ export default {
             statsInBar: document.body.classList.contains('hero-hidden'),
             pressed: document.getElementById('pin-header').getAttribute('aria-pressed'),
           }));
-        const toEnd = async () => (await page(ctx)).evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+        const toEnd = async () => scrollPage(ctx, 'end');
         try {
           await openTranscript(ctx);
           let l = await layout();
@@ -2551,7 +2982,7 @@ export default {
       async run(ctx) {
         await openTranscript(ctx);
         // Scrolled down, the top bar has the compact stats; its cache timer opens the menu, and does not scroll to the top.
-        await (await page(ctx)).evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+        await scrollPage(ctx, 'end');
         await waitFor('the stats to move into the top bar', async () => (await page(ctx)).evaluate(() => document.body.classList.contains('hero-hidden')));
         await waitFor('the timer to offer keep-warm', async () => (await cacheView(ctx)).timerOffer);
         await (await page(ctx)).click('.topbar-stats .cache');
@@ -2559,7 +2990,7 @@ export default {
         assert(JSON.stringify((await pickerRows(ctx)).map((r) => r.label)) === JSON.stringify(KEEP_WARM_DURATIONS), 'the timer opens the same menu');
         await ctx.page.keyboard.press('Escape');
         await waitFor('the picker to close', async () => !(await quickInput(ctx).isVisible()), 10_000);
-        assert((await (await page(ctx)).evaluate(() => window.scrollY)) > 100, 'the timer did not scroll the page to the top');
+        assert((await scrolledBy(ctx)) > 100, 'the timer did not scroll the page to the top');
         assert(!(await cacheView(ctx)).stop, 'Escape started nothing');
         // The top bar's ⌄ ends with a keep-warm entry, which opens the same menu.
         await (await page(ctx)).click('.topbar [data-cmd="continueInNewSessionWithModel"]');
