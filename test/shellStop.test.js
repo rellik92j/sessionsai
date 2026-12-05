@@ -1,5 +1,6 @@
 // Stopping a running background shell from the Live notice (SA-294): what the main log records for a stopped shell,
 // when the notice offers Stop, its markup and its confirm. The stop_task line with a shell id is in claudeChat.test.js.
+// The same queue enqueue also ends a background agent that finishes mid-turn (SA-300).
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
@@ -56,17 +57,74 @@ test('a shell keeps its command for the confirm; the name is still its descripti
   );
 });
 
-test('the existing fixtures read the same: what still runs in each is unchanged by the enqueue', () => {
-  // Each fixture as it ends, and with its queue-operation records left out: the enqueue only ever says sooner what a
-  // later record of the same log says too.
-  for (const name of fs.readdirSync(fixtures).filter((n) => n.endsWith('.jsonl') && n !== 'background-shell-stopped.jsonl')) {
-    const text = fs.readFileSync(path.join(fixtures, name), 'utf8');
-    const without = text
-      .split('\n')
-      .filter((l) => !l.includes('"type":"queue-operation"'))
-      .join('\n');
-    assert.deepEqual(ids(live.runningTasks(text)), ids(live.runningTasks(without)), name);
+/** The tracker's whole output after reading `records`: the tasks with every field, and how many it saw end. */
+const track = (records) => {
+  const tracker = live.trackTasks();
+  for (const r of records) tracker.add(r);
+  return { tasks: tracker.tasks(), ended: tracker.ended() };
+};
+const parse = (text) =>
+  text
+    .split('\n')
+    .filter(Boolean)
+    .map((l) => {
+      try {
+        return JSON.parse(l);
+      } catch {
+        return undefined;
+      }
+    });
+
+const agentLog = fs.readFileSync(path.join(fixtures, 'background-agent-finished-mid-turn.jsonl'), 'utf8');
+const agentRecords = parse(agentLog);
+const STILL_RUNNING = {
+  kind: 'agent',
+  id: 'a6000000000000006',
+  name: 'writer',
+  description: 'Draft the changelog',
+  since: Date.parse('2026-12-05T09:00:01.300Z'),
+};
+
+test('a background agent finishing mid-turn ends at the enqueue, once, and its queued_command and remove do not list or end it again', () => {
+  const at = (pred) => agentRecords.findIndex(pred) + 1;
+  const enqueued = at((r) => r.type === 'queue-operation' && r.operation === 'enqueue' && String(r.content).includes('a5000000000000005'));
+  const launched = at((r) => r.toolUseResult?.agentId === 'a6000000000000006');
+  // Both launched and running while the foreground call runs.
+  assert.deepEqual(track(agentRecords.slice(0, launched)), {
+    tasks: [
+      {
+        kind: 'agent',
+        id: 'a5000000000000005',
+        name: undefined,
+        description: 'Survey the parsers',
+        since: Date.parse('2026-12-05T09:00:01.100Z'),
+      },
+      STILL_RUNNING,
+    ],
+    ended: 0,
+  });
+  // From its enqueue on, through the tool result, the queued_command, the remove and the reply: the finished agent
+  // is never listed again, it ends exactly once, and the other one stays, not waiting.
+  for (let n = enqueued; n <= agentRecords.length; n++) {
+    assert.deepEqual(track(agentRecords.slice(0, n)), { tasks: [STILL_RUNNING], ended: 1 }, `after record ${n}`);
   }
+  // Before its enqueue it still ran.
+  assert.deepEqual(
+    ids(track(agentRecords.slice(0, enqueued - 1)).tasks),
+    ['a5000000000000005', 'a6000000000000006'],
+  );
+});
+
+test('the existing fixtures read the same: the whole tracker output in each is unchanged by the enqueue', () => {
+  // Each fixture as it ends, and with its queue-operation records left out: the enqueue only ever says sooner what a
+  // later record of the same log says too, so the tasks (with every field, waiting ones included) and the count of
+  // those ended are the same either way.
+  for (const name of fs.readdirSync(fixtures).filter((n) => n.endsWith('.jsonl') && n !== 'background-shell-stopped.jsonl')) {
+    const records = parse(fs.readFileSync(path.join(fixtures, name), 'utf8'));
+    const without = records.filter((r) => r?.type !== 'queue-operation');
+    assert.deepEqual(track(records), track(without), name);
+  }
+  assert.deepEqual(track(agentRecords), { tasks: [STILL_RUNNING], ended: 1 }, 'the agent fixture is among them');
   const bt = live.runningTasks(fs.readFileSync(path.join(fixtures, 'background-tasks.jsonl'), 'utf8'));
   assert.deepEqual(ids(bt), ['a1000000000000001', 'a3000000000000003', 'b1shell01']);
 });
