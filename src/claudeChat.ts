@@ -77,6 +77,15 @@ export const MODE_NAMES: Record<PermissionMode, string> = {
 };
 
 /**
+ * A Claude Code --permission-mode (as a log or a process reports it) named as the picker names it, `current` telling
+ * Ask me from Decline prompts (both run as `default`). One the picker has no entry for keeps its CLI name.
+ */
+export function cliModeName(cli: string, current: PermissionMode = DEFAULT_PERMISSION_MODE): string {
+  const m = pickerMode(cli, current);
+  return m ? MODE_NAMES[m] : cli;
+}
+
+/**
  * What the chat says when a process's first `init` reports another mode than the one it was started with: Claude Code
  * did not take the mode (`auto` where this version or the account does not offer it, say) and runs in `reported`.
  * Both are --permission-mode values, named as the picker names them (`current` is the picker's mode, which tells

@@ -1029,6 +1029,8 @@ const NARROW_PROMPT = 'E2E transcript top bar figures in a narrow editor';
 function narrowLog(log) {
   log.start = Date.now() - 2 * 60_000;
   log.user(0, NARROW_PROMPT);
+  // The mode the session last ran in, which the top bar shows after the model (SA-313).
+  log.lines.push(JSON.stringify({ type: 'permission-mode', permissionMode: 'acceptEdits', sessionId: log.id }));
   const id = log.tool(1, 'Bash', { command: 'npm test', description: 'Run the tests' });
   log.result(2, id, 'All tests passed.');
   log.text(3, filler(), {
@@ -2832,12 +2834,13 @@ export default {
             10_000,
           );
           const figure = (view, label) => view.figures.find((f) => f.title.startsWith(label));
-          const order = ['Model', 'Context window at the last request', 'Cache', 'Cost at Claude API prices', 'Tokens in and out'];
+          const order = ['Model', 'Permission mode this session last ran in', 'Context window at the last request', 'Cache', 'Cost at Claude API prices', 'Tokens in and out'];
 
           // Room to spare: every figure whole, as before.
           await setRoom(ctx, (need) => need + 40);
           let view = await stripView(ctx);
-          assert(view.figures.length === 5 && order.every((label, i) => view.figures[i].title.startsWith(label)), `the top bar's figures are ${view.figures.map((f) => f.title).join(' | ')}`);
+          assert(figure(view, 'Permission mode')?.text === 'Accept edits', `the top bar's mode says "${figure(view, 'Permission mode')?.text}", not Accept edits`);
+          assert(view.figures.length === order.length && order.every((label, i) => view.figures[i].title.startsWith(label)), `the top bar's figures are ${view.figures.map((f) => f.title).join(' | ')}`);
           assertNoneClipped(view, 'with room to spare');
           assert(view.figures.every((f) => !f.cut), `with room to spare, a figure is cut short: ${view.figures.filter((f) => f.cut).map((f) => f.text).join(', ')}`);
           const tokens = figure(view, 'Tokens in and out').text;
@@ -2853,14 +2856,17 @@ export default {
           assert(cut.length === 1, `60 px short, more than the tokens figure is cut short: ${cut.join(', ')}`);
 
           // 150 px short, more than the tokens and the cache can give together (each keeps its icon and a character
-          // or two; the cost is too short to give any): the context is cut short too, the model, first, stays whole,
-          // and none is clipped.
+          // or two; the cost is too short to give any): the context is cut short too, the model and the mode before it
+          // stay whole, and none is clipped.
           await setRoom(ctx, (need) => need - 150);
           await waitFor('a third figure to be cut short', async () => (await stripView(ctx)).figures.filter((f) => f.cut).length > 2, 5_000);
           view = await stripView(ctx);
           assertNoneClipped(view, '150 px short');
           const states = view.figures.map((f) => (f.cut ? 'cut' : 'whole'));
-          assert(states[0] === 'whole' && states[1] === 'cut' && states[2] === 'cut' && states[4] === 'cut', `150 px short, the figures are ${states.join(', ')}`);
+          assert(
+            states[0] === 'whole' && states[1] === 'whole' && states[2] === 'cut' && states[3] === 'cut' && states[5] === 'cut',
+            `150 px short, the figures are ${states.join(', ')}`,
+          );
 
           // 320 px short, more than every figure cut short can give: the last ones are left out, never clipped.
           await setRoom(ctx, (need) => need - 320);
