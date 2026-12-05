@@ -219,6 +219,32 @@ test('the transcript notice: live elsewhere with what runs, only what this chat 
   assert.doesNotMatch(renderLiveNotice(at([p]), []), /live-tasks/);
 });
 
+test('the transcript notice while the session is out in a terminal from its tab: no head line for that terminal (SA-218)', () => {
+  const tasks = live.runningTasks(log);
+  const p = { pid: 1, sessionId: SESSION, kind: 'interactive', entrypoint: 'cli', status: 'busy' };
+  const now = Date.parse('2026-11-20T10:00:00.000Z');
+  // The terminal alone, running nothing: the tab's own notice says all there is, so this one says nothing.
+  assert.equal(renderLiveNotice(at([p]), [], undefined, now, true), '');
+  // Running tasks: only those, under a head that names the terminal; no "Another Claude Code process" line.
+  const quiet = renderLiveNotice(at([p]), tasks, undefined, now, true);
+  assert.match(quiet, /Still running in the terminal/);
+  assert.match(quiet, /reviewer &quot;Review the pull request&quot;/);
+  assert.doesNotMatch(quiet, /Another Claude Code process|Live in a terminal/);
+  assert.deepEqual(
+    [...quiet.matchAll(/<li class="live-task">/g)].length,
+    [...renderLiveNotice(at([p]), tasks, undefined, now).matchAll(/<li class="live-task">/g)].length,
+    'the same rows as the full notice',
+  );
+  // A second process, or one that is not a terminal (the Claude Code chat, claude --bg), still gets the full notice.
+  assert.match(renderLiveNotice(at([p, { ...p, pid: 2 }]), [], undefined, now, true), /Another Claude Code process has this session open/);
+  assert.match(renderLiveNotice(at([{ ...p, entrypoint: 'claude-vscode' }]), [], undefined, now, true), /Live in the Claude Code chat/);
+  assert.match(renderLiveNotice(at([{ ...p, kind: 'bg' }]), [], undefined, now, true), /Live in the background/);
+  // Not out: unchanged.
+  assert.match(renderLiveNotice(at([p]), [], undefined, now), /Another Claude Code process has this session open/);
+  // This window's own chat is not a terminal: its notice is unchanged too.
+  assert.match(renderLiveNotice(at([], p), tasks, undefined, now, true), /Still running in this chat/);
+});
+
 test('the transcript notice: each running subagent opens its run, a background shell has no button', () => {
   const tasks = [
     { kind: 'agent', id: 'a1111111111111111', name: 'reviewer', description: 'Review it' },

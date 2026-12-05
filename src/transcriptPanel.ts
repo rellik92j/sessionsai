@@ -86,7 +86,7 @@ import {
   toDurationId,
   usd,
 } from './keepWarmView';
-import { LiveProcess, liveProc, LiveSessions, LiveTaskProgress, liveTasks, liveWarning, readRunningTasks, renderLiveNotice, RunningTask, SessionLive, settleWaitingFromDisk, tasksOf, trackTasks, unorphaned } from './liveSessions';
+import { LiveProcess, liveProc, LiveSessions, LiveTaskProgress, liveTasks, liveWarning, readRunningTasks, renderLiveNotice, RunningTask, SessionLive, settleWaitingFromDisk, tasksOf, trackTasks, unorphaned, whereLive } from './liveSessions';
 import { launchFolder } from './launchFolder';
 import { changeCounts, editChange, renderChange } from './lineDiff';
 import { canOpenEditDiff, changesByFile, editDiffCalls, editDiffTitle, readEditSides, readWholeChange, readWholeChanges, wholeChangeTitle } from './loggedEdits';
@@ -351,6 +351,8 @@ const SESSION_ACTIONS = new Set([
   'chatRemote',
   'chatPermission',
   'showTerminal',
+  'chatToTerminal',
+  'backToChat',
 ]);
 
 /** What a new session's tab ignores until its session has started (TranscriptTab.draft). */
@@ -368,6 +370,8 @@ const DRAFT_IGNORED = new Set([
   'openPr',
   'openSubagent',
   'showTerminal',
+  'chatToTerminal',
+  'backToChat',
 ]);
 
 /** `/rc` while messages wait for an ended chat: Remote Control is per process, and the new one has not started yet. */
@@ -431,6 +435,60 @@ export function draftSession(cwd: string, id = `new-${randomBytes(6).toString('h
 /** The button the tab's notice carries, if any. */
 const noticeButton =(notice: string | undefined): NoticeButton | undefined =>
   notice === REMOTE_TERMINAL_NOTICE ? SHOW_TERMINAL_BUTTON : notice === CLEAR_NOTICE ? CONTINUE_NEW_BUTTON : undefined;
+
+/** Continue in terminal (SA-218): the session is open in the terminal it went to, and comes back here from it. */
+export const TERMINAL_OUT_NOTICE = 'This session is open in a terminal. Come back here to carry on chatting.';
+/** Back to chat here was pressed: the terminal's Claude Code was asked to exit, and the tab waits for that. */
+export const TERMINAL_EXITING_NOTICE = 'Waiting for Claude Code in the terminal to exit. Chat here is back once it has.';
+/** The terminal's Claude Code was asked to exit and has not, a while later. */
+export const TERMINAL_STUCK_NOTICE = "Claude Code in the terminal hasn't exited. Close the terminal, or type /exit there.";
+/** The terminal's Claude Code exited at once (or failed): the session is back here, and says so. */
+export const terminalExitedNotice = (code: number | undefined): string =>
+  `Claude Code in the terminal exited at once${code ? ` (exit code ${code})` : ''}. The session is back in Chat here.`;
+/** The second button on TERMINAL_OUT_NOTICE: ends the terminal's Claude Code and brings the session back here. */
+const BACK_TO_CHAT_BUTTON: NoticeButton = {
+  command: 'backToChat',
+  label: 'Back to chat here',
+  icon: 'comment-discussion',
+  title: 'Exit Claude Code in the terminal and carry on chatting in this tab',
+};
+/** A tab's own notices that say a terminal has (or had) the session: none holds once the session is back here. */
+const TERMINAL_HELD_NOTICES = new Set([REMOTE_TERMINAL_NOTICE, REMOTE_TERMINAL_CLOSED_NOTICE]);
+/** vscode.TerminalExitReason.User: the user closed the terminal (a literal, as the enum is missing from older APIs). */
+const TERMINAL_EXIT_BY_USER = 3;
+/** How soon after it started an exit of the terminal's Claude Code counts as at once. */
+const TERMINAL_EARLY_EXIT_MS = 5000;
+/** How long Back to chat here waits for the terminal's Claude Code to exit after /exit before saying it hasn't. */
+const TERMINAL_EXIT_WAIT_MS = 10_000;
+/** How often the terminals sessions went out to are looked at for an exit VS Code reports no event for. */
+const TERMINAL_OUT_POLL_MS = 1000;
+/**
+ * How long after typing /exit into the terminal its Enter follows. Sent in one go, Claude Code's prompt can take the
+ * two as a paste and put a new line in the box rather than submit it.
+ */
+const TERMINAL_EXIT_ENTER_MS = 150;
+/** At most how long a session waits, once its terminal has ended, for that terminal's process to leave the live scan. */
+const TERMINAL_GONE_WAIT_MS = 5000;
+/** How often it looks meanwhile. */
+const TERMINAL_GONE_POLL_MS = 250;
+
+/**
+ * A session sent to a terminal from a tab (Continue in terminal, SA-218): the terminal, when it started, the tab it was
+ * sent from, and how the way back is going. `exiting`: /exit was sent ('exit'), or will be once the busy process is idle
+ * ('whenDone'). `stuck`: /exit was sent a while ago and the process is still up.
+ */
+interface TerminalOut {
+  key: string;
+  session: SessionInfo;
+  terminal: vscode.Terminal;
+  since: number;
+  tab: TranscriptTab;
+  exiting?: 'exit' | 'whenDone';
+  stuck?: boolean;
+  timer?: NodeJS.Timeout;
+  /** The terminal has ended, and the tab waits for its process to leave the live scan (settleTerminalEnd). */
+  ended?: { early: boolean; code?: number };
+}
 
 /** Where the message box can send: a tool, or "Chat here" in the transcript tab itself (Claude Code and Copilot CLI). */
 export type ComposerTarget = ContinueTarget | 'here';
@@ -596,6 +654,13 @@ export interface ChatHooks {
   rememberTarget?: (source: SessionSource, target: ComposerTarget) => void;
   /** The terminal this extension resumed the session in, if one is still open. */
   terminalFor?: (session: SessionInfo) => vscode.Terminal | undefined;
+  /**
+   * Continue in terminal (SA-218, Claude Code only): ends the tab's chat (asking only while a reply runs) and resumes the
+   * session in a terminal whose own process is Claude Code, with the tab's picked model and effort. Resolves to that
+   * terminal; to 'shown' when a terminal already had the session and was brought forward instead; or to undefined when
+   * refused or cancelled.
+   */
+  continueInTerminal?: (session: SessionInfo, overrides: { model?: string; effort?: string }) => Promise<vscode.Terminal | 'shown' | undefined>;
   /** Claude Code's processes with a session open, from its registry of live sessions. */
   live?: LiveSessions;
   /** Where the plan's usage limits last read are kept, so another window and the next start show them too. */
@@ -797,6 +862,10 @@ export class TranscriptPanels {
   private focusMoves = 0;
   /** The diff editors permission cards opened (View diff, Edit, then allow; SA-123), by tab. */
   private readonly diffs: PermissionDiffs<TranscriptTab>;
+  /** Sessions sent to a terminal by Continue in terminal (SA-218), by session key, until that terminal's process ends. */
+  private readonly terminalOut = new Map<string, TerminalOut>();
+  /** Looks at those terminals for an exit while any is out: a process can exit and leave its terminal open. */
+  private terminalOutPoll?: NodeJS.Timeout;
 
   constructor(
     private readonly extensionUri: vscode.Uri,
@@ -1108,7 +1177,8 @@ export class TranscriptPanels {
     if (tab.run || !isClaude(tab.session) || !this.hooks.live) {
       return '';
     }
-    return renderLiveNotice(this.sessionLive(tab.session), tab.tasks ?? [], this.withShellStops(tab));
+    // Out in a terminal from its tab (SA-218), whose own notice says so: that terminal's process needs no head of its own.
+    return renderLiveNotice(this.sessionLive(tab.session), tab.tasks ?? [], this.withShellStops(tab), undefined, this.terminalOut.has(sessionKey(tab.session)));
   }
 
   /**
@@ -2144,7 +2214,13 @@ export class TranscriptPanels {
         case 'showTerminal': {
           // Show Terminal on the notice that a terminal has the session. Closed since: the notice says so instead.
           const terminal = this.hooks.terminalFor?.(tab.session);
-          if (terminal) {
+          const out = this.terminalOut.get(sessionKey(tab.session));
+          if (out && out.terminal.exitStatus !== undefined) {
+            // The terminal Continue in terminal opened has ended, and nothing said so yet: the session is back here.
+            this.terminalEnded(out.terminal);
+          } else if (out) {
+            out.terminal.show();
+          } else if (terminal) {
             terminal.show();
           } else if (tab.notice === REMOTE_TERMINAL_NOTICE) {
             tab.notice = REMOTE_TERMINAL_CLOSED_NOTICE;
@@ -2152,6 +2228,14 @@ export class TranscriptPanels {
           }
           break;
         }
+        case 'chatToTerminal':
+          // The ⌃ menu's Continue in terminal (SA-218). The box keeps what it holds: nothing is sent.
+          await this.continueInTerminal(tab);
+          break;
+        case 'backToChat':
+          // The notice's Back to chat here (SA-218).
+          await this.backToChat(tab);
+          break;
         case 'checkLimits':
           if (!tab.run && isClaude(tab.session)) {
             await this.checkLimits();
@@ -2468,6 +2552,12 @@ export class TranscriptPanels {
       this.postChat(tab);
       return false;
     }
+    if (on && this.terminalOut.has(sessionKey(tab.session))) {
+      // Out in a terminal Continue in terminal opened (SA-218): the tab's notice already says so and offers the way back,
+      // so no notice of its own is set, which would outlast the terminal. `/rc` typed stays in the box.
+      this.postChat(tab);
+      return false;
+    }
     this.clearNotice(tab);
     if (!on) {
       // Off while it is still turning on: the start goes ahead without it.
@@ -2516,7 +2606,7 @@ export class TranscriptPanels {
       tab.remoteStarting = undefined;
       if (!ok) {
         if (!tab.disposed) {
-          if (this.hooks.terminalFor?.(tab.session)) {
+          if (this.hooks.terminalFor?.(tab.session) && !this.terminalOut.has(key)) {
             tab.notice = REMOTE_TERMINAL_NOTICE;
           }
           this.postChat(tab);
@@ -2554,8 +2644,14 @@ export class TranscriptPanels {
     }
     const session = tab.session;
     const tool = SOURCES[sourceOf(session)].label;
+    const out = this.terminalOut.get(sessionKey(session));
+    if (out && out.terminal.exitStatus !== undefined) {
+      // That terminal has ended since it was last looked at: the session is back here.
+      this.terminalEnded(out.terminal);
+    }
     const terminal = this.hooks.terminalFor?.(session);
-    if (terminal && !terminalToast) {
+    // Sent to a terminal from a tab (SA-218): the tab's notice says so and offers the way back, so no toast does.
+    if ((terminal && !terminalToast) || this.terminalOut.has(sessionKey(session))) {
       return false;
     }
     if (terminal) {
@@ -2658,9 +2754,10 @@ export class TranscriptPanels {
     const chat = tab.chat ?? tab.ending;
     const status = chat?.status;
     const waiting = tab.waiting ?? [];
+    const notice = this.tabNotice(tab);
     panelPost(tab, {
       type: 'chatLive',
-      html: chat || waiting.length || tab.notice ? renderLive(chat?.live.pieces ?? [], !!status?.busy, waiting, chatSpeaker(sourceOf(tab.session)), tab.notice, noticeButton(tab.notice), !!status?.sendNow, (rid) => this.diffs.state(tab, rid)) : '',
+      html: chat || waiting.length || notice.text ? renderLive(chat?.live.pieces ?? [], !!status?.busy, waiting, chatSpeaker(sourceOf(tab.session)), notice.text, notice.buttons, !!status?.sendNow, (rid) => this.diffs.state(tab, rid)) : '',
       todos: chatTodos(tab),
     });
     // A card answered any way (or gone with its chat) takes its diff editors with it (SA-123).
@@ -2674,7 +2771,32 @@ export class TranscriptPanels {
       return;
     }
     const status = (tab.chat ?? tab.ending)?.status;
-    panelPost(tab, chatStateMessage(status, tab.chatMode, tab.waiting?.length ?? 0, !!tab.remoteStarting, shownModel(tab), shownEffort(tab), this.chatDefaults(tab), tab.chatModeSeq));
+    panelPost(tab, this.chatState(tab, status));
+  }
+
+  /** The chat bar's state message: the pickers, the state line, Remote Control, and whether the session is out (SA-218). */
+  private chatState(tab: TranscriptTab, status: SessionChat['status'] | undefined) {
+    return {
+      ...chatStateMessage(status, tab.chatMode, tab.waiting?.length ?? 0, !!tab.remoteStarting, shownModel(tab), shownEffort(tab), this.chatDefaults(tab), tab.chatModeSeq),
+      terminalOut: this.terminalOut.has(sessionKey(tab.session)),
+    };
+  }
+
+  /**
+   * The tab's own notice and its buttons: while the session is out in a terminal Continue in terminal opened (SA-218),
+   * that, with Show Terminal and Back to chat here; otherwise tab.notice, with its button if it has one.
+   */
+  private tabNotice(tab: TranscriptTab): { text?: string; buttons?: NoticeButton[] } {
+    const out = this.terminalOut.get(sessionKey(tab.session));
+    if (out && !tab.run) {
+      if (out.ended) {
+        return { text: TERMINAL_EXITING_NOTICE };
+      }
+      const text = out.stuck ? TERMINAL_STUCK_NOTICE : out.exiting === 'exit' ? TERMINAL_EXITING_NOTICE : TERMINAL_OUT_NOTICE;
+      return { text, buttons: out.exiting === 'exit' && !out.stuck ? [SHOW_TERMINAL_BUTTON] : [SHOW_TERMINAL_BUTTON, BACK_TO_CHAT_BUTTON] };
+    }
+    const button = noticeButton(tab.notice);
+    return { text: tab.notice, buttons: button ? [button] : undefined };
   }
 
   /**
@@ -3134,6 +3256,273 @@ export class TranscriptPanels {
   }
 
   /**
+   * Continue in terminal (SA-218): carries on with a Claude Code session in a terminal, from its tab's ⌃ menu. The
+   * extension ends the chat (asking only while a reply runs) and starts Claude Code as a terminal's own process; the
+   * session is then out until that process ends, and every tab of it says so and offers the way back. A terminal that
+   * already had the session is only brought forward: it was not opened from here, so nothing comes back from it.
+   */
+  private async continueInTerminal(tab: TranscriptTab): Promise<void> {
+    const session = tab.session;
+    if (tab.run || tab.draft || tab.disposed || !isClaude(session) || !this.hooks.continueInTerminal) {
+      return;
+    }
+    const key = sessionKey(session);
+    const out = this.terminalOut.get(key);
+    if (out && out.terminal.exitStatus === undefined && !out.ended) {
+      out.terminal.show();
+      return;
+    }
+    if (out) {
+      // Its terminal has ended (or is ending): the session is not in it any longer.
+      this.terminalEnded(out.terminal, true);
+    }
+    // The tab's own picks go with it; a mode does not, as the terminal may be where the user goes to change it.
+    const started = await this.hooks.continueInTerminal(session, { model: tab.chatModel, effort: tab.chatEffort });
+    if (!started || started === 'shown') {
+      return;
+    }
+    this.terminalOut.set(key, { key, session, terminal: started, since: Date.now(), tab });
+    // What a tab's own notice said (a terminal that exited at once, say) no longer holds once the session is out again.
+    for (const t of this.tabs()) {
+      if (!t.run && sessionKey(t.session) === key) {
+        t.notice = undefined;
+      }
+    }
+    if (!this.terminalOutPoll) {
+      this.terminalOutPoll = setInterval(() => {
+        for (const o of [...this.terminalOut.values()]) {
+          if (o.terminal.exitStatus !== undefined) {
+            this.terminalEnded(o.terminal);
+          }
+        }
+      }, TERMINAL_OUT_POLL_MS);
+      this.terminalOutPoll.unref?.();
+    }
+    this.postSessionChat(key);
+  }
+
+  /**
+   * Back to chat here on the notice of a session out in a terminal (SA-218). An idle Claude Code there is sent /exit; a
+   * busy one is asked about first: exit once its turn is done, or close the terminal now. Either way the session comes
+   * back only once that process has ended (terminalEnded), so two processes never hold it. A terminal already gone just
+   * brings the session back.
+   */
+  private async backToChat(tab: TranscriptTab): Promise<void> {
+    const session = tab.session;
+    const key = sessionKey(session);
+    const out = this.terminalOut.get(key);
+    if (!out) {
+      this.postChat(tab);
+      return;
+    }
+    if (out.terminal.exitStatus !== undefined || !this.hooks.terminalFor?.(session)) {
+      this.terminalEnded(out.terminal, true);
+      return;
+    }
+    if (out.ended || out.exiting === 'whenDone' || (out.exiting === 'exit' && !out.stuck)) {
+      // Already on its way back.
+      return;
+    }
+    await this.hooks.live?.refresh();
+    const busy = () => this.liveElsewhere(session).some((p) => p.status === 'busy');
+    if (this.terminalOut.get(key) !== out) {
+      return;
+    }
+    if (!busy()) {
+      this.exitTerminal(out);
+      return;
+    }
+    const WHEN_DONE = 'Exit When Done';
+    const NOW = 'Close Terminal Now';
+    const choice = await vscode.window.showWarningMessage(
+      `Claude Code is still working in the terminal on "${session.title}". Exit it once this turn is done, or close the terminal now (the turn stops where it is).`,
+      { modal: true },
+      WHEN_DONE,
+      NOW,
+    );
+    if (this.terminalOut.get(key) !== out) {
+      // It ended meanwhile, and the session is back already.
+      return;
+    }
+    if (choice === NOW) {
+      out.exiting = 'exit';
+      this.postSessionChat(key);
+      out.terminal.dispose();
+      return;
+    }
+    if (choice !== WHEN_DONE) {
+      return;
+    }
+    out.exiting = 'whenDone';
+    this.postSessionChat(key);
+    const idle = await vscode.window.withProgress(
+      { location: vscode.ProgressLocation.Notification, title: `Waiting for Claude Code in the terminal to finish its turn on "${session.title}"…`, cancellable: true },
+      (_progress, token) =>
+        new Promise<boolean>((resolve) => {
+          const subs: { dispose(): void }[] = [];
+          let done = false;
+          const timer = setInterval(() => {
+            check();
+            void this.hooks.live?.refresh();
+          }, TERMINAL_OUT_POLL_MS);
+          const finish = (value: boolean) => {
+            if (done) {
+              return;
+            }
+            done = true;
+            clearInterval(timer);
+            subs.forEach((s) => s.dispose());
+            resolve(value);
+          };
+          const check = () => {
+            if (this.terminalOut.get(key) !== out || out.ended || out.terminal.exitStatus !== undefined) {
+              // The terminal ended while its turn ran (closed, or its process exited): nothing is left to type /exit into.
+              finish(false);
+            } else if (!busy()) {
+              finish(true);
+            }
+          };
+          subs.push(token.onCancellationRequested(() => finish(false)));
+          if (this.hooks.live) {
+            subs.push(this.hooks.live.onDidChange(check));
+          }
+          check();
+        }),
+    );
+    if (this.terminalOut.get(key) !== out || out.ended) {
+      return;
+    }
+    if (out.terminal.exitStatus !== undefined) {
+      // Ended during the wait, and nothing has said so yet: the session comes back the usual way.
+      this.terminalEnded(out.terminal);
+      return;
+    }
+    if (!idle) {
+      // Cancelled: the session stays in the terminal.
+      out.exiting = undefined;
+      this.postSessionChat(key);
+      return;
+    }
+    this.exitTerminal(out);
+  }
+
+  /** Types /exit into the terminal the session is out in, then its Enter, and says so if it has not exited a while later. */
+  private exitTerminal(out: TerminalOut): void {
+    if (out.ended || out.terminal.exitStatus !== undefined || this.terminalOut.get(out.key) !== out) {
+      // Ended already: typing into it could throw, and terminalEnded brings the session back.
+      return;
+    }
+    out.exiting = 'exit';
+    out.stuck = false;
+    out.terminal.sendText('/exit', false);
+    setTimeout(() => {
+      if (this.terminalOut.get(out.key) === out && !out.ended && out.terminal.exitStatus === undefined) {
+        out.terminal.sendText('\r', false);
+      }
+    }, TERMINAL_EXIT_ENTER_MS);
+    clearTimeout(out.timer);
+    out.timer = setTimeout(() => {
+      if (this.terminalOut.get(out.key) === out) {
+        out.stuck = true;
+        this.postSessionChat(out.key);
+      }
+    }, TERMINAL_EXIT_WAIT_MS);
+    out.timer.unref?.();
+    this.postSessionChat(out.key);
+  }
+
+  /**
+   * A terminal closed or its process ended (SA-218). If a session was out in it, the session comes back to Chat here:
+   * every tab of it reads Claude Code's settings again, so the pickers' defaults show what the terminal changed (a
+   * value picked in the tab stays picked), and the tab it went out from comes forward with Chat here picked. `quiet`:
+   * Back to chat here found it gone, so its ending is not news. A process that ended at once by itself, or failed, is.
+   */
+  terminalEnded(terminal: vscode.Terminal, quiet = false): void {
+    for (const out of [...this.terminalOut.values()]) {
+      if (out.terminal !== terminal || out.ended) {
+        continue;
+      }
+      clearTimeout(out.timer);
+      const code = terminal.exitStatus?.code;
+      // News unless Back to chat here asked for it or the user closed it: an end within moments of the start, with or
+      // without a code (VS Code gives none when the launch itself fails), or a failing code at any time.
+      const byHand = terminal.exitStatus?.reason === TERMINAL_EXIT_BY_USER;
+      const early =
+        !quiet &&
+        !out.exiting &&
+        !byHand &&
+        ((code !== undefined && code !== 0) || Date.now() - out.since < TERMINAL_EARLY_EXIT_MS);
+      out.ended = { early, code };
+      this.postSessionChat(out.key);
+      void this.settleTerminalEnd(out);
+    }
+  }
+
+  /**
+   * The second half of terminalEnded: a terminal closed by hand (or by Close Terminal Now) kills its Claude Code, which
+   * can take a moment to go, and a process killed leaves its registry entry behind until the scan finds its pid gone.
+   * Until the scan shows no terminal process with the session, for up to TERMINAL_GONE_WAIT_MS, the tab still says it is
+   * waiting, so a message sent the moment it comes back is not asked about as a second writer.
+   */
+  private async settleTerminalEnd(out: TerminalOut): Promise<void> {
+    const until = Date.now() + TERMINAL_GONE_WAIT_MS;
+    for (;;) {
+      await this.hooks.live?.refresh();
+      const held = this.liveElsewhere(out.session).some((p) => whereLive(p) === 'in a terminal');
+      if (!held || Date.now() >= until || this.terminalOut.get(out.key) !== out) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, TERMINAL_GONE_POLL_MS));
+    }
+    if (this.terminalOut.get(out.key) !== out) {
+      // Gone out again meanwhile (Continue in terminal on a new terminal): that one has the session now.
+      return;
+    }
+    const key = out.key;
+    this.terminalOut.delete(key);
+    const { early, code } = out.ended ?? { early: false };
+    for (const t of this.tabs()) {
+      if (t.run || t.disposed || sessionKey(t.session) !== key) {
+        continue;
+      }
+      // What the terminal changed in Claude Code's settings shows on the pickers' defaults; picks made here stay.
+      t.chatDefaults = readDefaults(t.session);
+      if (t.chatFollows && !t.chat) {
+        t.chatMode = settingsShownMode(t.chatDefaults);
+      }
+      if (early && t === out.tab) {
+        t.notice = terminalExitedNotice(code);
+      } else if (t.notice && TERMINAL_HELD_NOTICES.has(t.notice)) {
+        // Set while the session was in the terminal and hidden behind its notice: it no longer holds (Done when: the
+        // notice is gone once the session is back).
+        t.notice = undefined;
+      }
+      this.postChat(t);
+      this.postLive(t);
+    }
+    const tab = out.tab;
+    if (!tab.disposed && sessionKey(tab.session) === key) {
+      // The tab takes the keyboard, and its page puts it in the box once it has it.
+      tab.panel.reveal(tab.panel.viewColumn, false);
+      panelPost(tab, { type: 'backHere' });
+    }
+    if (!this.terminalOut.size && this.terminalOutPoll) {
+      clearInterval(this.terminalOutPoll);
+      this.terminalOutPoll = undefined;
+    }
+  }
+
+  /** Draws the chat part and the Live notice of every tab of the session again. */
+  private postSessionChat(key: string): void {
+    for (const t of this.tabs()) {
+      if (!t.run && !t.disposed && sessionKey(t.session) === key) {
+        this.postChat(t);
+        this.postLive(t);
+      }
+    }
+  }
+
+  /**
    * Ends every chat with the session, so it can be resumed elsewhere; resolves once every process has exited. `stop`
    * interrupts a running reply (also one already finishing); otherwise the reply finishes first.
    */
@@ -3184,6 +3573,10 @@ export class TranscriptPanels {
       void this.writeZoom();
     }
     clearInterval(this.usageLookTimer);
+    clearInterval(this.terminalOutPoll);
+    for (const out of this.terminalOut.values()) {
+      clearTimeout(out.timer);
+    }
     this.usageChecker.dispose();
     this.commandsProber.dispose();
     this.defaultsProber.dispose();
@@ -3348,10 +3741,10 @@ export class TranscriptPanels {
           ? {
               mode: tab.chatMode,
               live:
-                shownChat || tab.waiting?.length || tab.notice
-                  ? renderLive(shownChat?.live.pieces ?? [], !!shownChat?.status.busy, tab.waiting, chatSpeaker(sourceOf(session)), tab.notice, noticeButton(tab.notice), !!shownChat?.status.sendNow, (rid) => this.diffs.state(tab, rid))
+                shownChat || tab.waiting?.length || this.tabNotice(tab).text
+                  ? renderLive(shownChat?.live.pieces ?? [], !!shownChat?.status.busy, tab.waiting, chatSpeaker(sourceOf(session)), this.tabNotice(tab).text, this.tabNotice(tab).buttons, !!shownChat?.status.sendNow, (rid) => this.diffs.state(tab, rid))
                   : '',
-              state: chatStateMessage(shownChat?.status, tab.chatMode, tab.waiting?.length, !!tab.remoteStarting, shownModel(tab), shownEffort(tab), this.chatDefaults(tab), tab.chatModeSeq),
+              state: this.chatState(tab, shownChat?.status),
               todos: chatTodos(tab),
               commands: menu?.commands,
               commandsProvisional: menu?.provisional,
@@ -4823,6 +5216,8 @@ function composerData(session: SessionInfo, o: HtmlOptions) {
       commandsProvisional: o.chat.commandsProvisional,
       // The `@` menu of the folder's files (SA-124): Claude Code only, which reads a mentioned file in itself.
       mentions: own === 'claude' || undefined,
+      // The ⌃ menu's Continue in terminal (SA-218): a Claude Code session that has started.
+      terminal: (own === 'claude' && !o.draft) || undefined,
       // Who works in the background, and who replies, for the message box's and the chat bar's wording.
       tool: SOURCES[own].label,
       assistant: chatSpeaker(own).name,

@@ -451,7 +451,8 @@ export function renderLive(
   waiting: readonly (string | ChatMessage)[] = [],
   speaker: ChatSpeaker = CLAUDE_SPEAKER,
   notice?: string,
-  noticeButton?: NoticeButton,
+  /** One button, or several in a row (Show Terminal and Back to chat here, SA-218). */
+  noticeButton?: NoticeButton | readonly NoticeButton[],
   /** Queued bubbles offer Send now (status.sendNow: Claude Code, while a turn runs; SA-136). */
   sendNow = false,
   /** What the tab knows of each card's diff editors, by request id (SA-123). */
@@ -503,8 +504,14 @@ export function renderLive(
     );
   }
   if (notice) {
-    const button = noticeButton
-      ? `<div class="notice-actions"><button class="btn" data-notice="${escapeHtml(noticeButton.command)}" title="${escapeHtml(noticeButton.title)}"><i class="codicon codicon-${noticeButton.icon}"></i><span>${escapeHtml(noticeButton.label)}</span></button></div>`
+    const buttons: readonly NoticeButton[] = !noticeButton ? [] : 'command' in noticeButton ? [noticeButton] : noticeButton;
+    const button = buttons.length
+      ? `<div class="notice-actions">${buttons
+          .map(
+            (b) =>
+              `<button class="btn" data-notice="${escapeHtml(b.command)}" title="${escapeHtml(b.title)}"><i class="codicon codicon-${b.icon}"></i><span>${escapeHtml(b.label)}</span></button>`,
+          )
+          .join('')}</div>`
       : '';
     out.push(`<div class="chat-notice info tab-notice" role="status"><i class="codicon codicon-info"></i><div class="notice-body"><span>${escapeHtml(notice)}</span>${button}</div></div>`);
   }

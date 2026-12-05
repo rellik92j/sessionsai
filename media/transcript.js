@@ -377,7 +377,9 @@
         ? `${who} is working…${s.queued ? ` ${s.queued} queued.` : ''}`
         : s.running
           ? `Ready${s.last ? ` · ${s.last}` : ''}`
-          : s.last || '';
+          : s.terminalOut
+            ? 'Open in a terminal'
+            : s.last || '';
       // The row is one line: a long state ends in an ellipsis, and its tooltip has all of it.
       chatState.title = chatState.textContent;
       chatState.classList.toggle('busy', !!s.busy || !!s.waiting);
@@ -708,7 +710,8 @@
       if (!chatRemote) return;
       const r = s.remote || { state: 'off' };
       const on = r.state !== 'off';
-      chatRemote.hidden = !!s.finishing || !!s.waiting;
+      // Hidden while the session is out in a terminal (SA-218): a chat here can't start until it is back.
+      chatRemote.hidden = !!s.finishing || !!s.waiting || !!s.terminalOut;
       // An icon-only toggle (SA-213): its name stays "Remote Control" and aria-pressed says whether it is on; the icon
       // spins while it turns on, and the tooltip says what a press does.
       chatRemote.setAttribute('aria-pressed', String(on));
@@ -1224,7 +1227,16 @@
         item('data-mode="handoff"', 'blank', 'A new session, with a handoff', m === 'handoff', t.id === 'here', t.id === 'here' ? 'Chat here continues this session. Pick a tool below for a handoff.' : '') +
         `<div class="menu-label">In</div>` +
         cfg.targets.map((x) => item(`data-target="${x.id}"`, x.icon, x.label, x.id === target, false)).join('') +
-        (t.cli ? `<div class="menu-sep"></div><button role="menuitem" data-pick-model${input.value.trim() ? '' : ' disabled'}><i class="codicon codicon-settings"></i><span>Send with a model and effort…</span></button>` : '');
+        (t.cli ? `<div class="menu-sep"></div><button role="menuitem" data-pick-model${input.value.trim() ? '' : ' disabled'}><i class="codicon codicon-settings"></i><span>Send with a model and effort…</span></button>` : '') +
+        // Continue in terminal (SA-218, Claude Code): the session carries on in a terminal and comes back here from it.
+        // It sends nothing, so what the box holds stays there. While the session is out, it brings that terminal forward.
+        (chat && chat.terminal
+          ? `${t.cli ? '' : '<div class="menu-sep"></div>'}<button role="menuitem" data-to-terminal title="${esc(
+              chatStatus && chatStatus.terminalOut
+                ? 'Bring forward the terminal this session is open in'
+                : 'End the chat here and resume this session in a terminal. Back to chat here, on the notice, brings it back.',
+            )}"><i class="codicon codicon-terminal"></i><span>${chatStatus && chatStatus.terminalOut ? 'Show terminal' : 'Continue in terminal'}</span></button>`
+          : '');
     }
 
     function setMenu(open) {
@@ -1241,6 +1253,11 @@
       if (!b || b.disabled) return;
       if ('pickModel' in b.dataset) {
         send(true);
+        return;
+      }
+      if ('toTerminal' in b.dataset) {
+        setMenu(false);
+        vscode.postMessage({ command: 'chatToTerminal' });
         return;
       }
       if (b.dataset.mode) chosenMode = b.dataset.mode;
@@ -1716,6 +1733,20 @@
         // Paste as Plain Text from the box's right-click menu (SA-226): the clipboard's text at the cursor, replacing a
         // selection, tabs and line breaks as they are, never an image.
         pastePlain(e.data.text);
+      } else if (e.data?.type === 'backHere') {
+        // The session came back from the terminal Continue in terminal opened (SA-218): Chat here, ready to type in.
+        if (cfg.targets.some((x) => x.id === 'here')) {
+          target = 'here';
+          chosenMode = null;
+          describe();
+          if (!menu.hidden) renderMenu();
+        }
+        const toBox = () => input.focus();
+        toBox();
+        // The tab is brought forward as this comes, and the workbench can hand the page the keyboard a moment later,
+        // to whatever had it before: the box takes it then.
+        window.addEventListener('focus', toBox, { once: true });
+        setTimeout(() => window.removeEventListener('focus', toBox), 2000);
       } else if (e.data?.type === 'promoted') {
         // Chatting keeps this tab, so it is no longer the shared preview tab.
         document.querySelector('[data-cmd="keepOpen"]')?.remove();

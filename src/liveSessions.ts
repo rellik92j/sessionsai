@@ -830,12 +830,17 @@ function taskRow(t: RunningTask, progress: LiveTaskProgress | undefined, now: nu
  * chat process and only what it still runs is listed. The tasks are those the Agents row counts (liveTasks, SA-308).
  * `progress` gives a running subagent's current step and tokens, by agent id; `now` is the clock the elapsed times
  * start from. Empty when neither has anything to say.
+ *
+ * `outInTerminal`: the session went to a terminal from its tab (Continue in terminal, SA-218), and the tab's own notice
+ * says so. Then a lone terminal process gets no head line of its own, only what it still runs, so the tab does not say
+ * twice where the session is.
  */
 export function renderLiveNotice(
   live: SessionLive,
   tasks: RunningTask[],
   progress?: ReadonlyMap<string, LiveTaskProgress>,
   now = Date.now(),
+  outInTerminal = false,
 ): string {
   const { elsewhere } = live;
   const proc = liveProc(live);
@@ -846,6 +851,10 @@ export function renderLiveNotice(
   if (!elsewhere.length && !running.length) {
     return '';
   }
+  const quiet = outInTerminal && elsewhere.length === 1 && whereLive(elsewhere[0]) === 'in a terminal';
+  if (quiet && !running.length) {
+    return '';
+  }
   // Only this window's own chat can stop what it runs: the notice for another process never offers a Stop.
   const progressOf = (t: RunningTask): LiveTaskProgress | undefined => {
     const p = progress?.get(t.id);
@@ -854,7 +863,9 @@ export function renderLiveNotice(
   const items = running.map((t) => taskRow(t, progressOf(t), now)).join('');
   const others = elsewhere.length - 1;
   const more = others > 0 ? ` <span class="since">(and ${others} more process${others > 1 ? 'es' : ''})</span>` : '';
-  const head = elsewhere.length
+  const head = quiet
+    ? '<div class="live-head"><i class="codicon codicon-broadcast"></i><strong>Still running in the terminal</strong></div>'
+    : elsewhere.length
     ? `<div class="live-head${proc.status === 'busy' ? ' busy' : ''}"><i class="codicon codicon-broadcast"></i><strong>${escapeHtml(liveLabel(proc))}</strong>${more}</div>` +
       `<p>Another Claude Code process has this session open${running.length ? ', and these are still running in it' : ''}. ` +
       'Resume, Open in chat, Chat here and Send ask before adding a second one, which would fork its log.</p>'
