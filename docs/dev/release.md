@@ -4,6 +4,10 @@ A release is built locally, and its `.vsix` is attached to a GitHub release as `
 tag `v<version>`. `.github/workflows/publish-marketplace.yml` then publishes that exact file to the VS Code
 Marketplace. It does not rebuild it.
 
+A release is the merge of its `release-X.Y.Z` pull request into `main`, and its tag goes on that merge commit. How
+that branch is cut from `dev`, and the hotfix path, are in
+[CONTRIBUTING.md](../../CONTRIBUTING.md#branches-and-pull-requests).
+
 There are two kinds of release. A **stable** release goes to everyone. A **preview** goes to the Marketplace's
 pre-release channel, which only users who chose **Switch to Pre-Release Version** get. The version number says which
 one a release is (see [Version numbers](#version-numbers)), and the workflow refuses a release whose number, GitHub
