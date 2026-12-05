@@ -658,9 +658,13 @@ export interface ChatHooks {
    * Continue in terminal (SA-218, Claude Code only): ends the tab's chat (asking only while a reply runs) and resumes the
    * session in a terminal whose own process is Claude Code, with the tab's picked model and effort. Resolves to that
    * terminal; to 'shown' when a terminal already had the session and was brought forward instead; or to undefined when
-   * refused or cancelled.
+   * refused or cancelled. `transcript` gives the tab's panel while it is open, so the terminal opens beside it (SA-219).
    */
-  continueInTerminal?: (session: SessionInfo, overrides: { model?: string; effort?: string }) => Promise<vscode.Terminal | 'shown' | undefined>;
+  continueInTerminal?: (
+    session: SessionInfo,
+    overrides: { model?: string; effort?: string },
+    transcript?: () => vscode.WebviewPanel | undefined,
+  ) => Promise<vscode.Terminal | 'shown' | undefined>;
   /** Claude Code's processes with a session open, from its registry of live sessions. */
   live?: LiveSessions;
   /** Where the plan's usage limits last read are kept, so another window and the next start show them too. */
@@ -3277,7 +3281,10 @@ export class TranscriptPanels {
       this.terminalEnded(out.terminal, true);
     }
     // The tab's own picks go with it; a mode does not, as the terminal may be where the user goes to change it.
-    const started = await this.hooks.continueInTerminal(session, { model: tab.chatModel, effort: tab.chatEffort });
+    // The terminal opens as an editor tab beside this one (SA-219), so going between the two is a tab click.
+    const started = await this.hooks.continueInTerminal(session, { model: tab.chatModel, effort: tab.chatEffort }, () =>
+      tab.disposed ? undefined : tab.panel,
+    );
     if (!started || started === 'shown') {
       return;
     }
@@ -3453,6 +3460,11 @@ export class TranscriptPanels {
         !byHand &&
         ((code !== undefined && code !== 0) || Date.now() - out.since < TERMINAL_EARLY_EXIT_MS);
       out.ended = { early, code };
+      if (!early && terminal.exitStatus !== undefined) {
+        // Its process has ended, so its tab goes too (SA-219); VS Code closes it itself after a clean exit, and this
+        // makes sure. One that failed stays, so what it printed can still be read beside the tab's note.
+        terminal.dispose();
+      }
       this.postSessionChat(out.key);
       void this.settleTerminalEnd(out);
     }

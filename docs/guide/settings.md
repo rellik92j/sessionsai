@@ -25,7 +25,7 @@ Every SessionsAI setting starts with `claudeSessions.`. Open them with **Setting
 | --- | --- | --- |
 | `claudeSessions.claudeCommand` | `claude` | Command used to launch Claude Code when resuming or continuing. Chat here needs the `claude` executable itself, not an npm `.cmd` shim. |
 | `claudeSessions.copilotCommand` | `copilot` | Command used to launch GitHub Copilot CLI, both when resuming or continuing in a terminal and for Chat here. |
-| `claudeSessions.terminalLocation` | `editor` | Open CLI terminals as an `editor` tab or in the bottom `panel`. |
+| `claudeSessions.terminalLocation` | `editor` | Open CLI terminals as an `editor` tab or in the bottom `panel`. **Continue in terminal** always opens its terminal as a tab beside the transcript. |
 
 ## Chat here
 

@@ -4674,7 +4674,7 @@ setInterval(() => {}, 1000);
   }
 });
 
-test('Continue in terminal: the chat ends, the session goes to a terminal and comes back to Chat here, idle, busy, closed by hand or exited at once (SA-218)', async () => {
+test('Continue in terminal: the chat ends, the session goes to a terminal and comes back to Chat here, idle, busy, closed by hand or exited at once (SA-218); the terminal is an editor tab beside the transcript (SA-219)', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-out-'));
   const projectsDir = path.join(root, 'claude');
   const registry = path.join(root, 'sessions');
@@ -4746,6 +4746,10 @@ setInterval(() => {}, 1000);
     vscode.window.showWarningMessage = async (m, ...items) => (warnings.push(m), typeof answer === 'function' ? answer(m, items) : answer);
     await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ID}` });
     const panel = state.panels[0];
+    // The transcript is the active editor, in the first group; the user keeps CLI terminals in the panel (SA-219).
+    panel.active = true;
+    panel.viewColumn = 1;
+    state.config.terminalLocation = 'panel';
     let disposed = false;
     const ownDispose = panel.dispose;
     panel.dispose = () => ((disposed = true), ownDispose?.());
@@ -4790,6 +4794,8 @@ setInterval(() => {}, 1000);
     assert.deepEqual(t.shellArgs, ['--resume', ID, '--model', 'opus', '--effort', 'high']);
     assert.equal(t.sent, undefined, 'argv, never typed into a shell');
     assert.equal(t.shown, 1);
+    // An editor tab beside the transcript, taking the keyboard, though terminalLocation says panel (SA-219).
+    assert.deepEqual(t.location, { viewColumn: -2 }, 'ViewColumn.Beside, beside the active transcript');
     assert.equal(disposed, false, 'the tab stays open');
     assert.deepEqual(posted('sendFailed').concat(posted('sent'), posted('chatRestore')), [], 'the box is left as it is');
     // The tab says where the session is, with Show Terminal and Back to chat here.
@@ -4829,6 +4835,7 @@ setInterval(() => {}, 1000);
     state.panelPosts.length = 0;
     state.closeTerminal(t.terminal, { code: 0, reason: 2 });
     await cameBack();
+    assert.equal(t.disposed, true, 'its process ended, so its tab is closed');
     assert.doesNotMatch(lastLive(), /tab-notice/, 'the notice is gone');
     assert.equal(lastState().defaultModel, 'sonnet', "the pickers' defaults are read again");
     assert.equal(lastState().model, 'opus', 'a model picked in the tab stays picked');
@@ -4838,6 +4845,23 @@ setInterval(() => {}, 1000);
     await turnDone();
     assert.equal(spawned.length, 2);
     assert.deepEqual(spawned[1].args.slice(spawned[1].args.indexOf('--resume'), spawned[1].args.indexOf('--resume') + 2), ['--resume', ID]);
+
+    // Another editor made active meanwhile: the column after the transcript's, or its own when it is in the last one.
+    panel.active = false;
+    panel.viewColumn = 2;
+    t = await goOut();
+    assert.deepEqual(t.location, { viewColumn: 3 });
+    t.terminal.exitStatus = { code: 0, reason: 2 };
+    await panel.onMessage({ command: 'backToChat' });
+    await cameBack();
+    panel.viewColumn = 9;
+    t = await goOut();
+    assert.deepEqual(t.location, { viewColumn: 9 });
+    t.terminal.exitStatus = { code: 0, reason: 2 };
+    await panel.onMessage({ command: 'backToChat' });
+    await cameBack();
+    panel.active = true;
+    panel.viewColumn = 1;
 
     // Back while busy, Exit When Done: asked first; /exit goes once the process is idle.
     t = await goOut();
@@ -4901,6 +4925,7 @@ setInterval(() => {}, 1000);
     await cameBack();
     assert.match(lastLive(), /tab-notice.*Claude Code in the terminal exited at once \(exit code 1\)\. The session is back in Chat here\./);
     assert.doesNotMatch(lastLive(), /data-notice/);
+    assert.equal(t.disposed, undefined, 'a failed start stays open, so what it printed can be read');
 
     // Back to chat here on a terminal already gone just clears the notice.
     t = await goOut();
@@ -4959,6 +4984,7 @@ setInterval(() => {}, 1000);
     assert.equal(await state.commands['claudeSessions.resume']({ sessionKey: `claude:${ID}` }), true);
     const held = state.terminals.at(-1);
     assert.equal(held.sent, `${process.execPath} --resume ${ID}`, 'typed into a shell');
+    assert.equal(held.location, 1, 'Resume still goes where terminalLocation says: the panel');
     state.panelPosts.length = 0;
     await panel.onMessage({ command: 'chatToTerminal' });
     assert.equal(state.terminals.at(-1), held, 'no second terminal');
