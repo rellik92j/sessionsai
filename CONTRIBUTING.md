@@ -14,6 +14,23 @@ npm run package   # build releases/sessionsai-<version>.vsix
 
 Press F5 with this folder open to run the extension in a development host.
 
+## Branches and pull requests
+
+Work happens on `dev`. `main` holds what has been released, and it stays the repository's default branch, so name `dev` whenever you branch or open a pull request:
+
+```sh
+git fetch origin
+git switch --no-track -c <what-becomes-true> origin/dev
+# work and commit, then:
+git push -u origin HEAD
+gh pr create --base dev
+```
+
+Without `--base dev`, `gh pr create` and the GitHub website open the pull request against `main`. Change a wrong base with `gh pr edit <N> --base dev` before it is merged. Pull requests are merged with a merge commit (`gh pr merge <N> --merge`), never squashed or rebased, so `git log --first-parent` shows one line per change and each change reverts with `git revert -m 1`.
+
+- **A release** is one pull request into `main`. Its branch, `release-X.Y.Z`, is cut from `origin/dev` and adds only the version bump and the CHANGELOG entry, so it carries everything merged into `dev` since the last release. It is merged with a merge commit, and the tag `vX.Y.Z` goes on that merge commit. Tags and Marketplace publishes come only from `main` (see [`release.md`](docs/dev/release.md)). Afterwards `dev` catches up with `main`. If nothing was merged into `dev` while the release was open, `dev` is fast-forwarded to the merge commit. Otherwise a branch cut from `origin/main` is merged into `dev` through a pull request.
+- **A hotfix**, for a released bug that can't wait for the next release, branches from `origin/main` and opens its pull request with `--base main`. It ships as a release from `main`, with the release branch cut from `origin/main`, and `main` is then merged back into `dev` as above.
+
 ## How the code is laid out
 
 Everything the extension runs is bundled into `dist/extension.js` by esbuild. The webviews' scripts and styles are in `media/`.
@@ -136,7 +153,7 @@ Both hooks share the 5-minute cache, so a subagent started within 5 minutes of t
 
 ## CI and package checks
 
-Every pull request to `main`, and every push to it, runs `.github/workflows/test.yml` (the `test` check):
+Every pull request to `dev` or `main`, and every push to either, runs `.github/workflows/test.yml` (the `test` check):
 
 - On Windows: `npm ci`, `npm run coverage` (the `npm test` suite, run once, with [coverage](#coverage) on), then the file list `vsce` would package (`node scripts/check-package.mjs --list`), then a throwaway `.vsix` to validate the manifest.
   - The run's summary page (the workflow run's **Summary** in the Actions tab) shows the overall line, branch and function coverage, then a table per file with its uncovered lines. It is shown even when a test failed, with a note that the figures are partial.
@@ -146,7 +163,7 @@ Every pull request to `main`, and every push to it, runs `.github/workflows/test
 
 Two more workflows run outside pull requests:
 
-- `sync-prices.yml` runs weekly, refreshes `src/prices.json` and opens a pull request when prices changed.
+- `sync-prices.yml` runs weekly, refreshes `src/prices.json` and opens a pull request into `dev` when prices changed.
 - `publish-marketplace.yml` publishes a GitHub release's `.vsix` to the Marketplace once a maintainer approves the run, a GitHub pre-release to the Marketplace's pre-release channel. See [`docs/dev/release.md`](docs/dev/release.md).
 
 The file-list check is `scripts/check-package.mjs`, and it also runs on every local `vsce package` or `npm run package` (through `vscode:prepublish`). Packaging stops if a required file is missing (`README.md`, the bundle, the codicon font and stylesheet, or any file in `media/` that git tracks), or if sources, tests, scripts, docs, source maps, `.claude/`, `.tmp/` or any other gitignored local-only file would ship. CI's clean checkout never has those local-only folders, so there it only catches a `.vscodeignore` rule going missing. Files actually sitting in them are caught only by the local run, on the machine where releases are packaged.

@@ -1,4 +1,5 @@
-# Weekly: refresh src/prices.json from LiteLLM's price map and open (or update) a pull request when it changed.
+# Weekly: refresh src/prices.json from LiteLLM's price map and open (or update) a pull request into dev when it changed.
+# A scheduled run checks out the default branch (main), so dev is named for the checkout and the PR.
 # Needs Settings > Actions > General > "Allow GitHub Actions to create and approve pull requests".
 name: Sync model prices
 
@@ -27,6 +28,8 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: dev
       - uses: actions/setup-node@v4
         with:
           # npm runs scripts with cmd on Windows, so `node --test test/*.test.js` needs Node 22+ to expand the glob.
@@ -78,7 +81,7 @@ jobs:
           git push -f origin "$BRANCH"
 
           if gh pr view "$BRANCH" --json state -q .state 2>/dev/null | grep -q OPEN; then
-            gh pr edit "$BRANCH" --body-file "$RUNNER_TEMP/body.md"
+            gh pr edit "$BRANCH" --base dev --body-file "$RUNNER_TEMP/body.md"
           else
-            gh pr create --head "$BRANCH" --title 'Sync model prices from LiteLLM' --body-file "$RUNNER_TEMP/body.md"
+            gh pr create --base dev --head "$BRANCH" --title 'Sync model prices from LiteLLM' --body-file "$RUNNER_TEMP/body.md"
           fi
