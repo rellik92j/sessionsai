@@ -7,6 +7,7 @@ import { parseQuery } from './query';
 import { SessionInfo } from './sessionParser';
 import { sortTime } from './sessionStore';
 import { sessionKey, SessionSource, SOURCE_IDS, SOURCES, sourceOf, toSources } from './sources';
+import { hoverDelayAttr } from './tooltips';
 import type { KeepWarmCard } from './transcriptPanel';
 
 /** What a session card needs; kept small because the whole list is posted to the webview on every change. */
@@ -281,9 +282,11 @@ export class SidebarView implements vscode.WebviewViewProvider {
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <link rel="stylesheet" href="${uri(codicons, 'codicon.css')}">
 <link rel="stylesheet" href="${uri(media, 'sidebar.css')}">
+<link rel="stylesheet" href="${uri(media, 'tooltip.css')}">
 </head>
-<body>
+<body${hoverDelayAttr()}>
 <div id="app"></div>
+<script nonce="${nonce}" src="${uri(media, 'tooltip.js')}"></script>
 <script nonce="${nonce}" src="${uri(media, 'sidebar.js')}"></script>
 </body>
 </html>`;

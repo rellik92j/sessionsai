@@ -1,0 +1,36 @@
+/* The tooltip media/tooltip.js shows for every element that has one, in all three webviews: VS Code's own compact
+   hover, in its colours. It sits outside <body> (which a page may zoom), so it sets its own font. */
+.sessions-tip {
+  position: fixed;
+  z-index: 2147483647;
+  box-sizing: border-box;
+  max-width: min(700px, calc(100vw - 16px));
+  max-height: 50vh;
+  overflow-y: auto;
+  padding: 2px 8px;
+  border: 1px solid var(--vscode-editorHoverWidget-border, var(--vscode-widget-border, transparent));
+  border-radius: 5px;
+  background: var(--vscode-editorHoverWidget-background, var(--vscode-editor-background));
+  color: var(--vscode-editorHoverWidget-foreground, var(--vscode-foreground));
+  box-shadow: 0 2px 8px var(--vscode-widget-shadow, rgba(0, 0, 0, 0.36));
+  font-family: var(--vscode-font-family, system-ui, sans-serif);
+  font-size: 12px;
+  font-weight: normal;
+  font-style: normal;
+  line-height: 19px;
+  text-align: left;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  cursor: default;
+  user-select: text;
+  animation: sessions-tip-fadein 0.1s linear;
+}
+.sessions-tip[hidden] { display: none; }
+.sessions-tip.instant { animation: none; }
+@keyframes sessions-tip-fadein {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .sessions-tip { animation: none; }
+}

@@ -10,7 +10,7 @@
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { assert, copied, events, frameWith, logPath, MARKDOWN_PREVIEW, markdownPreviewOpen, openCommandPalette, openTranscript, resetWorkbench, scrolledWebviews, sidebar, tab, textDiffOriginal, textDiffShows, transcript, waitFor, waitForKeyboard, withEditorAssociations } from '../harness.mjs';
+import { assert, checkTooltipAccessibility, checkTooltipFocus, checkTooltipHover, copied, events, frameWith, tooltipDelay, tooltipState, logPath, MARKDOWN_PREVIEW, markdownPreviewOpen, openCommandPalette, openTranscript, resetWorkbench, scrolledWebviews, sidebar, tab, textDiffOriginal, textDiffShows, transcript, waitFor, waitForKeyboard, withEditorAssociations } from '../harness.mjs';
 
 // ---------- building logs ----------
 
@@ -1035,7 +1035,7 @@ const stripView = async (ctx) =>
       figures: [...strip.children].map((f) => {
         const text = f.lastElementChild;
         return {
-          title: f.title,
+          title: f.dataset.tip || '',
           text: text.textContent,
           shown: f.getClientRects().length > 0,
           inside: f.getBoundingClientRect().right <= end + 0.5,
@@ -1070,6 +1070,85 @@ export default {
   // A second tab for the zoom to reach.
   sessions: [{ key: 'zoomOther', prompt: ZOOM_OTHER_PROMPT }],
   scenarios: [
+    // ---- tooltips (SA-289): media/tooltip.js, not Chromium's own ----
+    {
+      name: 'transcript-tooltip-hover-stays',
+      prompt: 'E2E transcript tooltip hover',
+      async run(ctx) {
+        await openTranscript(ctx);
+        const frame = await page(ctx);
+        await checkTooltipHover(ctx, frame, frame.locator('.topbar-actions [data-cmd="refresh"]'), frame.locator('.hero h1'), 'Reload');
+      },
+    },
+    {
+      name: 'transcript-tooltip-keyboard-focus',
+      prompt: 'E2E transcript tooltip keyboard',
+      async run(ctx) {
+        await openTranscript(ctx);
+        const frame = await page(ctx);
+        // From the title, Tab goes to the first button in the top bar, Resume.
+        const tip = await checkTooltipFocus(ctx, frame, frame.locator('.topbar-title'), ['Tab']);
+        assert(/^Resume/.test(tip), `Tab from the title focused "${tip}", not Resume`);
+      },
+    },
+    {
+      name: 'transcript-tooltip-flips-above',
+      prompt: 'E2E transcript tooltip flips above',
+      async run(ctx) {
+        await openTranscript(ctx);
+        const frame = await page(ctx);
+        const delay = await tooltipDelay(frame);
+        const hover = async (button, what) => {
+          const want = await button.getAttribute('data-tip');
+          assert(want, `${what} has no tooltip`);
+          // From the title, which has no tooltip.
+          const h1 = await frame.locator('.hero h1').boundingBox();
+          await ctx.page.mouse.move(h1.x + 20, h1.y + h1.height / 2, { steps: 3 });
+          await waitFor('no tooltip', async () => !(await tooltipState(frame)).open, 3_000);
+          const el = await button.boundingBox();
+          await ctx.page.mouse.move(el.x + el.width / 2, el.y + el.height / 2, { steps: 5 });
+          const shown = await waitFor(`the tooltip of ${what}`, async () => {
+            const s = await tooltipState(frame);
+            return s.open && s.text === want ? s : undefined;
+          }, delay + 5_000, 50);
+          return { el, shown };
+        };
+        // Send is disabled while the box is empty, and still shows its tooltip, as a native one did.
+        const send = frame.locator('#composer-send');
+        assert(await send.isDisabled(), 'Send is not disabled with the box empty');
+        const s = await hover(send, 'the disabled Send');
+        const clear = s.shown.side === 'above' ? s.shown.box.y + s.shown.box.height <= s.el.y + 0.5 : s.shown.box.y >= s.el.y + s.el.height - 0.5;
+        assert(clear, `the tooltip covers Send: ${JSON.stringify(s)}`);
+        // A button on the panel's bottom edge, with no room below: its tooltip opens above it. Added by the test, since the
+        // composer leaves room below in a window this tall; the page takes its title over as it does any other.
+        await frame.evaluate(() => {
+          const b = document.createElement('button');
+          b.id = 'e2e-bottom';
+          b.textContent = 'Bottom';
+          b.title = 'At the bottom of the panel, where there is no room for a tooltip below';
+          Object.assign(b.style, { position: 'fixed', left: '40%', bottom: '0px', zIndex: '5' });
+          document.body.appendChild(b);
+        });
+        try {
+          const bottom = frame.locator('#e2e-bottom');
+          await waitFor('the page to take the added title over', async () => (await bottom.getAttribute('title')) === null && !!(await bottom.getAttribute('data-tip')), 3_000);
+          const b = await hover(bottom, 'the button at the bottom');
+          assert(b.shown.side === 'above' && b.shown.box.y + b.shown.box.height <= b.el.y + 0.5, `the tooltip is not above the button: ${JSON.stringify(b)}`);
+        } finally {
+          await ctx.page.mouse.move(0, 0);
+          await frame.evaluate(() => document.getElementById('e2e-bottom')?.remove()).catch(() => undefined);
+        }
+      },
+    },
+    {
+      name: 'transcript-tooltip-a11y-unchanged',
+      prompt: 'E2E transcript tooltip accessibility',
+      async run(ctx) {
+        await openTranscript(ctx);
+        // Every title the page wrote: the same names and descriptions in Chromium's accessibility tree as before.
+        await checkTooltipAccessibility(ctx, await page(ctx), 'the transcript');
+      },
+    },
     {
       name: 'transcript-tool-rows',
       prompt: TOOLS_PROMPT,
@@ -1141,7 +1220,7 @@ export default {
         // The closed row already says the user changed it.
         const flag = row.locator('summary .tool-edited');
         assert((await flag.count()) === 1, 'the row is marked as edited by you');
-        const title = await flag.getAttribute('title');
+        const title = await flag.getAttribute('data-tip');
         assert(/You changed Claude's proposal before allowing it/.test(title ?? ''), `the mark's tooltip should explain it; it says "${title}"`);
         await row.locator('summary').click();
         await waitFor('the edited row to open', async () => row.evaluate((el) => el.open));
@@ -1614,7 +1693,7 @@ export default {
         assert(card && /Check the release/.test(card), `the subagent's block should show in the session: "${card}"`);
         assert((await text(ctx, '.msg.subagent .subagent-open'))[0] === 'Open run', 'the block has an Open run button');
         // A finished run in a session read from its log: the model and effort its own log records (SA-278).
-        const model = await (await page(ctx)).$eval('.msg.subagent .msg-meta .subagent-model', (m) => ({ text: m.textContent, tip: m.getAttribute('title') })).catch(() => null);
+        const model = await (await page(ctx)).$eval('.msg.subagent .msg-meta .subagent-model', (m) => ({ text: m.textContent, tip: m.getAttribute('data-tip') })).catch(() => null);
         assert(
           model?.text === 'Sonnet · high' && model.tip === 'Model: claude-sonnet-5-5 · Effort: high (its latest request)',
           `the card's model and effort: ${JSON.stringify(model)}`,
@@ -2009,7 +2088,7 @@ export default {
         assert(await frame.evaluate(() => window.__e2eKept === true), 'the tab was updated in place, not rebuilt');
         assert((await frame.evaluate(() => window.scrollY)) < 5, 'the reader stays where they were');
         await waitFor('the new-messages dot', async () => (await page(ctx)).$eval('#jump', (b) => b.classList.contains('has-new') && b.classList.contains('visible')));
-        assert((await (await page(ctx)).$eval('#jump', (b) => b.title)) === 'New messages below', 'the jump button says there are new messages');
+        assert((await (await page(ctx)).$eval('#jump', (b) => b.dataset.tip)) === 'New messages below', 'the jump button says there are new messages');
         // Going to the latest message clears it.
         await (await page(ctx)).click('#jump');
         await waitFor('the page to reach its bottom', async () => (await fromBottom(ctx)) <= 80);

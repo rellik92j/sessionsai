@@ -4,6 +4,7 @@ import { isInside } from './format';
 import { projectPath, SessionModel, workspaceFolderPaths } from './model';
 import { buildOverview, OVERVIEW_RANGES, OverviewRange, projectKey } from './overview';
 import { SessionSource, SOURCE_IDS, SOURCES, toSources } from './sources';
+import { hoverDelayAttr } from './tooltips';
 
 /** Which projects the overview covers: those in the open workspace folders, all, or a pick. */
 type Scope = 'workspace' | 'all' | 'pick';
@@ -141,9 +142,11 @@ export class OverviewPanel {
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <link rel="stylesheet" href="${uri(codicons, 'codicon.css')}">
 <link rel="stylesheet" href="${uri(media, 'overview.css')}">
+<link rel="stylesheet" href="${uri(media, 'tooltip.css')}">
 </head>
-<body>
+<body${hoverDelayAttr()}>
 <div id="app"></div>
+<script nonce="${nonce}" src="${uri(media, 'tooltip.js')}"></script>
 <script nonce="${nonce}" src="${uri(media, 'overview.js')}"></script>
 </body>
 </html>`;

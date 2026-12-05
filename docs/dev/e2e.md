@@ -571,6 +571,10 @@ Area `transcript`, `test/e2e/scenarios/transcript.mjs`, reading a session as a c
 | Name | What it checks |
 |---|---|
 | `transcript-tool-rows` | The tool group says "3 tool calls · 1 failed"; rows start closed, show a check or the failure mark; opening an edit with no logged `structuredPatch` shows a line diff of its own text (a removed line, then an added one, the changed word marked on each, no line numbers), a command its input and output, a failed one its error; a click closes a row again. |
+| `transcript-tooltip-hover-stays` | As `sidebar-tooltip-hover-stays`, on the top bar's Reload button, moving away to the title. |
+| `transcript-tooltip-keyboard-focus` | Tab from the top bar's title focuses Resume, whose tooltip opens clear of it; Escape closes it and leaves the focus there. |
+| `transcript-tooltip-flips-above` | The disabled Send button still shows its tooltip, clear of it. A button the scenario adds on the panel's bottom edge, with a `title` the page takes over at once, gets its tooltip above it. |
+| `transcript-tooltip-a11y-unchanged` | As `sidebar-tooltip-a11y-unchanged`, for the transcript page. |
 | `transcript-hide-tool-calls` | The Tool calls switch hides every tool row, keeps the replies, and turns both the hero and the top bar switch off; it is put back at the end. |
 | `transcript-user-modified-edit` | An Edit whose logged result says the user changed it (`toolUseResult.userModified`): the closed row is marked "edited by you" with a tooltip; opened, it shows the note "You changed Claude's proposal before allowing it. This is what ran." and the applied text from the result, not Claude's proposal. |
 | `transcript-plan-cards` | Two logged ExitPlanMode calls (SA-228): one rejected at the terminal with a note, then one approved, followed by a `permission-mode` record saying `auto`. Both are plan cards, not tool rows (the tool group counts only the Bash call after them). The first says Plan not approved with "You said: …" and nothing reads as failed; the second shows the plan as markdown (a heading, bold text) and says "Plan approved: Claude went on in Auto". Hiding tool calls leaves the plan in view. |
@@ -620,6 +624,9 @@ not count it.
 | `sidebar-workspace-filter` | Workspace leaves only the sessions started in the open folder, and turns off again. |
 | `sidebar-source-chips` | A chip per tool with its count, and All; on Claude Code alone only its chip is lit; adding Copilot CLI shows it, with a tag naming each card's tool; with everything on, a click shows just that tool. |
 | `sidebar-card-details` | A card shows its title, latest prompt, agent, tool, branch, prompt count, pull request and cost; a plain session shows none of the optional ones; hovering shows the quick actions. |
+| `sidebar-tooltip-hover-stays` | The scenario's card's prompt count has no `title` left, only `data-tip`. Its tooltip does not open at once; after the hover delay it opens below the tag (and so below the pointer) with the tag's text. It stays where it opened while the pointer moves about the tag and then, across the gap, onto the tooltip for longer than the 200 ms grace, and closes once the pointer goes to the card's title. |
+| `sidebar-tooltip-keyboard-focus` | Tab from the search box lands on a toolbar button, whose tooltip opens without the mouse, clear of the button; Escape closes it and leaves the focus on the button. |
+| `sidebar-tooltip-a11y-unchanged` | Chromium's accessibility tree of the sidebar (over CDP) is the same with the tooltips taken over and with every `title` put back, except icon-only buttons, which are now named by their tooltip instead of their icon's glyph (see [tooltips.md](tooltips.md)). |
 | `sidebar-search-words` | Words in any case, an exact phrase (with the matching passage and its highlight), `-` exclusion, `OR`, file paths searched and tool output not, the no-matches message, the summary. |
 | `sidebar-search-filters` | `source:`, `file:`, `skill:`, `has:commits`, `has:pr`, `has:edits` and their `-` forms, and a filter with a word. |
 | `sidebar-search-help` | The ? button lists the filters, clicking one adds it to the box; Escape, the clear button and `/` behave. |
@@ -682,6 +689,7 @@ second group to the right of an empty one that VS Code had locked for an earlier
 | Name | What it checks |
 |---|---|
 | `overview-opens` | The dashboard button at the top of the sidebar opens the tab on the current workspace, with the six ranges; Open Overview from the command palette shows that tab instead of opening a second; the Projects menu offers the workspace and all projects. |
+| `overview-tooltips` | The Refresh button's tooltip behaves as in `sidebar-tooltip-hover-stays`, and the overview's accessibility tree is the same as in `sidebar-tooltip-a11y-unchanged`. |
 | `overview-projects` | All projects, then picking projects in the menu (search box, no-match message), pills that remove a project, clicking a project's name in the table to show just it and again to go back. |
 | `overview-totals-and-tables` | The five totals and their notes, the Projects table (sessions, prompts, cost, most expensive first) and the Models table (cost and share, no unpriced model). |
 | `overview-cost-chart` | One bar a day, each worded with its day, cost, sessions and cost by model; the legend by model and by project, plain bars under Total; hovering a bar shows that day's breakdown. |
@@ -755,6 +763,9 @@ Throw to fail; `assert(ok, message)` is there for that. Things to know:
   `plan-extra-usage` does before Check now.
 - **The workbench is `page`.** Tabs, modals (`.monaco-dialog-box`), context menus (`.monaco-menu`) and the activity
   bar are in the main page.
+- **Tooltips are `data-tip`, not `title`.** Every page hands its `title`s to the shared tooltip module, which moves
+  them to `data-tip` (see [tooltips.md](tooltips.md)). Read what an element says on hover with
+  `getAttribute('data-tip')`, `el.dataset.tip` or a `[data-tip^="…"]` selector.
 - **Wait, do not sleep.** `waitFor(what, check, timeout)` polls; `waitEvent(s, id, name, match)` waits for the
   stand-in to record something. Events carry `i`, their position in the file, to order events from different
   processes (the chat and the terminal stub).

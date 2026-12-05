@@ -1,0 +1,58 @@
+# Tooltips in the webviews
+
+The sidebar, the transcript tabs and the overview show their tooltips with one shared module, `media/tooltip.js` and
+`media/tooltip.css`, not with Chromium's native `title` tooltip.
+
+## The rule for new UI
+
+Write `title`; the shared tooltip module shows it, so never style or position tooltips per element.
+
+- In page markup (`media/*.js`) and in HTML the extension renders (`src/*.ts`), give an element a `title` as you
+  always would. Setting `el.title = …` later works too.
+- Don't build a tooltip of your own for one element, and don't add CSS that styles or places one. The one exception
+  is the overview chart's breakdown (`#tip` in `media/overview.js`), which is a table, not text.
+- Text with `\n` in it shows as separate lines.
+- A new webview page loads `tooltip.css` and, before its own script, `tooltip.js`, and puts
+  `data-hover-delay` on `<body>` (`hoverDelayAttr()` in `src/tooltips.ts`).
+
+## What the module does
+
+It takes over every `title` as it appears: at load, and whenever a script or a live update adds or changes one (a
+`MutationObserver` on `title`). It moves the text to `data-tip` and removes `title`, so Chromium never shows a native
+tooltip. A native tooltip is placed a fixed few pixels from the pointer's hotspot, so a large pointer (a bigger cursor
+size, or display scaling) hides its first lines, and it closes as soon as the pointer moves.
+
+Like VS Code's own hover, the tooltip then:
+
+- opens after VS Code's `workbench.hover.delay` (500 ms by default), and at once when another one closed less than
+  200 ms ago;
+- opens below its element, and above it only when there is no room below. It lines up with the element's left edge,
+  or, for an element wider than 240 px (a row), with the pointer;
+- stays where it opened while the pointer is on the element or on the tooltip, so the pointer can move away from the
+  text to read it, or onto it to select it, and closes 200 ms after the pointer leaves both;
+- opens for keyboard focus too (Tab, not a click), and closes on any key (Escape included, which still does what it
+  does on the page), a click, a scroll that moves its element, or the window losing focus;
+- opens only after the pointer has moved, not on a page that loads or redraws under a pointer resting where it was.
+
+A webview's tooltip can't leave its frame, unlike VS Code's, so in a narrow sidebar a long tooltip wraps narrower.
+
+## Screen readers
+
+`title` gave an element its accessible name when nothing else named it, and a description otherwise. The module
+keeps that: `ariaKind` sets `aria-label` where the title was the name and `aria-description` where it was a
+description, and adds nothing where the author's own `aria-description` or `aria-describedby` already wins. It
+records what it set in `data-tip-aria`, so it never removes an `aria-label` a page set itself.
+
+One difference is deliberate. Chromium named an icon-only button (a codicon and nothing else) by its icon font's glyph,
+a private-use character, and read its title as a description. Now the title is that button's name.
+
+## Tests
+
+- `test/tooltip.test.js`: `ariaKind` and `place`, and the renderers' titles mapped to a name or a description.
+- e2e, with every page's own markup: `sidebar-tooltip-*`, `transcript-tooltip-*` and `overview-tooltips`. The
+  `*-a11y-unchanged` scenarios and `overview-tooltips` compare Chromium's accessibility tree with the tooltips taken
+  over and with every `title` put back (`window.__sessionsTooltip.pause()`), and allow only the icon-only buttons
+  above to differ.
+- In an e2e scenario, read what an element says on hover from `data-tip` (`el.dataset.tip`,
+  `getAttribute('data-tip')`, or a `[data-tip^="…"]` selector), never from `title`, which the page no longer has.
+  `tooltipState`, `checkTooltipHover` and `checkTooltipFocus` in `test/e2e/harness.mjs` check the tooltip itself.

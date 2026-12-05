@@ -2174,7 +2174,8 @@
    */
   function offerKeepWarm(el, on) {
     if (!el.hasAttribute('data-keep-warm')) return;
-    if (el.dataset.baseTitle === undefined) el.dataset.baseTitle = el.title;
+    // media/tooltip.js has moved a title drawn with the page to data-tip.
+    if (el.dataset.baseTitle === undefined) el.dataset.baseTitle = el.title || el.dataset.tip || '';
     el.classList.toggle('keep-warm-offer', on);
     if (on) {
       el.dataset.cmd = 'keepWarmMenu';
