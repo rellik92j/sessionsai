@@ -11,7 +11,7 @@
 import { mkdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { assert, clickCardAction, clickMenuItem, copied, events, frameWith, logPath, selectText, waitFor, sidebar } from '../harness.mjs';
+import { assert, clickCardAction, clickMenuItem, copied, events, frameWith, isExtensionTrace, logPath, selectText, waitFor, sidebar } from '../harness.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const DAY = 24 * 3600 * 1000;
@@ -468,7 +468,7 @@ const scenarios = [
           await ctx.page.locator('.notification-toast .monaco-button', { hasText: 'Read Transcript' }).first().click();
           // No terminal was started for it: a chat has no command line.
           await sleep(1_000);
-          assert(!events(ctx.s, VSCHAT).some((e) => e.event !== 'focus-on-load'), 'a terminal was started for a VS Code chat');
+          assert(!events(ctx.s, VSCHAT).some((e) => !isExtensionTrace(e)), 'a terminal was started for a VS Code chat');
         } finally {
           await closeTab(ctx.page, VSCHAT_TITLE);
         }
