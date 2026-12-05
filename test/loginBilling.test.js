@@ -95,8 +95,7 @@ test('a plan with figures is a plan, named by the account', () => {
   assert.deepEqual(billingFrom(pro, account('pro')), { billing: 'plan', kind: 'Claude Pro' });
   assert.equal(spendFromUsageReply(pro), undefined, 'extra usage off is no spend figure');
   assert.equal(extraUsageFromUsageReply(pro), undefined);
-  // With its model_scoped entry as a per-model window (SA-162).
-  assert.deepEqual(limitsFromUsageReply(pro).windows.map((w) => [w.id, w.usedPct]), [['five_hour', 30], ['seven_day', 10], ['model:Model', 0]]);
+  assert.deepEqual(limitsFromUsageReply(pro).windows.map((w) => [w.id, w.usedPct]), [['five_hour', 30], ['seven_day', 10]]);
   // Pro and Max always have windows: one with none keeps the plan line, whatever extra usage it reports.
   assert.equal(billingFrom(reply('usage-pro-no-windows'), account('pro')), undefined);
 });
@@ -110,7 +109,7 @@ test("a Pro or Max plan's extra usage while it is on: Claude Code's figure besid
     reported: { used: 12.5, currency: 'USD', limit: 50, pct: 25, note: 'Synthetic disclaimer about extra usage.' },
   });
   assert.equal(billingFrom(on, undefined).kind, 'Claude Max', 'named from subscription_type with no account');
-  assert.deepEqual(limitsFromUsageReply(on).windows.map((w) => [w.id, w.usedPct]), [['five_hour', 30], ['seven_day', 10], ['model:Model', 0]]);
+  assert.deepEqual(limitsFromUsageReply(on).windows.map((w) => [w.id, w.usedPct]), [['five_hour', 30], ['seven_day', 10]]);
   // The monthly limit reached: marked so, whatever severity says.
   assert.deepEqual(extraUsageFromUsageReply(reply('usage-max-extra-reached')), { used: 50, currency: 'USD', limit: 50, pct: 100, note: 'Synthetic disclaimer about extra usage.', reached: true });
   // Reached while extra usage is off, as Claude Code's /usage shows it: a reached row only with a monthly limit known.

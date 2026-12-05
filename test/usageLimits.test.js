@@ -47,8 +47,7 @@ test('a get_usage reply gives the same windows: used % as sent, reset from the I
     windows: [
       { id: 'five_hour', usedPct: 61, resetsAt: Date.parse('2027-01-01T00:00:00Z') },
       { id: 'seven_day', usedPct: 9, resetsAt: Date.parse('2027-01-07T00:00:00Z') },
-      // Its model_scoped entry, at 0%, is a per-model window too, as Claude Code's /usage shows it (SA-162).
-      { id: 'model:Model', usedPct: 0, resetsAt: Date.parse('2027-01-07T00:00:00Z') },
+      // Its model_scoped entry is at 0%, so it is no row (SA-162); the reply still says which per-model windows there are.
     ],
     modelScoped: true,
   });
@@ -68,8 +67,8 @@ test('merging: the newer figures win, windows the newer ones leave out are kept 
   assert.equal(merged.at, NOW + 1000);
   assert.deepEqual(
     merged.windows.map((w) => [w.id, w.usedPct]),
-    [['five_hour', 61], ['seven_day', 9], ['seven_day_sonnet', 50], ['model:Model', 0]],
-    'shown in order: 5-hour, weekly, then the rest, model_scoped last',
+    [['five_hour', 61], ['seven_day', 9], ['seven_day_sonnet', 50]],
+    'shown in order: 5-hour, weekly, then the rest',
   );
   assert.equal('modelScoped' in merged, false, 'never kept on the merged figures');
   // An older read never replaces a newer one.
@@ -77,7 +76,7 @@ test('merging: the newer figures win, windows the newer ones leave out are kept 
   // After the 5-hour reset, the kept 5-hour figure no longer holds.
   const later = Date.parse('2027-01-01T01:00:00Z');
   const after = mergeLimits(full, { at: later, windows: [{ id: 'seven_day_sonnet', usedPct: 1 }] }, later);
-  assert.deepEqual(after.windows.map((w) => w.id), ['seven_day', 'seven_day_sonnet', 'model:Model']);
+  assert.deepEqual(after.windows.map((w) => w.id), ['seven_day', 'seven_day_sonnet']);
 });
 
 test('stored figures are read back field by field; anything unusable is dropped', () => {
@@ -187,6 +186,28 @@ test('model_scoped entries with no name or no figure, repeats and unknown fields
   assert.deepEqual(precise.windows.slice(1).map((w) => [w.id, w.usedPct]), [['model:A', 100], ['model:B', 12.5]]);
 });
 
+test('a per-model limit the line would show as 0% is no row; one above it is (user, 2026-12-05, SA-162)', () => {
+  const reply = (scoped) => limitsFromUsageReply({ rate_limits: { five_hour: { utilization: 1 }, model_scoped: scoped } }, NOW);
+  const l = reply([
+    { display_name: 'Fable', utilization: 0, resets_at: '2027-01-07T00:00:00Z' },
+    { display_name: 'Opus', utilization: 3, resets_at: '2027-01-06T00:00:00Z' },
+    { display_name: 'Haiku', utilization: 0.4 },
+    { display_name: 'Sonnet', utilization: 0.5 },
+    { display_name: 'Mini', utilization: -2 },
+    { display_name: 'Micro', utilization_precise: 0.2 },
+  ]);
+  // Under 0.5 rounds to 0% on the page, so Haiku, Micro and the clamped Mini are hidden with Fable.
+  assert.deepEqual(l.windows.map((w) => [w.id, w.usedPct]), [['five_hour', 1], ['model:Opus', 3], ['model:Sonnet', 0.5]]);
+  assert.equal(l.modelScoped, true);
+  // A row shows once its limit has some use, and goes again when a later reply has it back at 0%.
+  const zero = reply([{ display_name: 'Opus', utilization: 0 }]);
+  assert.deepEqual(zero.windows.map((w) => w.id), ['five_hour']);
+  const used = mergeLimits(zero, reply([{ display_name: 'Opus', utilization: 2 }]), NOW);
+  assert.deepEqual(used.windows.map((w) => [w.id, w.usedPct]), [['five_hour', 1], ['model:Opus', 2]]);
+  const back = mergeLimits(used, limitsFromUsageReply({ rate_limits: { five_hour: { utilization: 1 }, model_scoped: [{ display_name: 'Opus', utilization: 0 }] } }, NOW + 1000), NOW + 1000);
+  assert.deepEqual(back.windows.map((w) => w.id), ['five_hour']);
+});
+
 test('merging: a reply with model_scoped replaces the per-model windows; an event or a reply without it keeps them (SA-162)', () => {
   const withOpus = limitsFromUsageReply(lines[11].response.response, NOW);
   const event = limitsFromRateLimitEvent(lines[0], NOW + 1000);
@@ -255,7 +276,7 @@ test("a rate_limit_event's overageResetsAt is kept, and the extra usage resets t
   assert.equal('overageResetsAt' in mergeLimits(withWindows, later, JAN_1 + 1), false, 'passed');
   // A windows-only figure merged with an overage-only event keeps the windows.
   const merged = mergeLimits(limitsFromUsageReply(lines[4].response.response, NOW), limitsFromRateLimitEvent(lines[9], NOW + 1000), NOW + 1000);
-  assert.deepEqual([merged.windows.map((w) => w.id), merged.overageResetsAt], [['five_hour', 'seven_day', 'model:Model'], JAN_1]);
+  assert.deepEqual([merged.windows.map((w) => w.id), merged.overageResetsAt], [['five_hour', 'seven_day'], JAN_1]);
   // An overage reset alone is no window to show.
   assert.equal(limitsView({ at: NOW, windows: [], overageResetsAt: JAN_1 }, NOW), undefined);
   // The extra usage takes the reported reset when it falls after the read and ends the cycle the read falls in.

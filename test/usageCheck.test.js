@@ -110,7 +110,7 @@ test('a check starts claude with no session in a new folder of its own, asks get
   child.answer(REPLY);
   const r = await done;
   assert.equal(r.ok, true);
-  assert.deepEqual(r.limits.windows.map((w) => [w.id, w.usedPct]), [['five_hour', 61], ['seven_day', 9], ['model:Model', 0]]);
+  assert.deepEqual(r.limits.windows.map((w) => [w.id, w.usedPct]), [['five_hour', 61], ['seven_day', 9]]);
   assert.ok(r.limits.at > Date.now() - 5000, 'read now');
   // Then stdin closes and the process exits by itself, so the next click starts a new check.
   assert.equal(child.ended, true);
@@ -205,7 +205,7 @@ test('an API-key login is an answer, not a failure: initialize says a key is in 
   spawns[2].child.answer(REPLY);
   const r = await plan;
   assert.deepEqual(r.ok && r.billing, { billing: 'plan', kind: 'Claude Plan-test' });
-  assert.equal(r.limits.windows.length, 3, 'the 5-hour, weekly and per-model windows');
+  assert.equal(r.limits.windows.length, 2);
 });
 
 test('a setup-token subscription, which gets the same get_usage reply as an API key, has no plan limits to show (SA-160)', async () => {

@@ -1164,8 +1164,11 @@ is a placeholder.
 
 Claude Code's own `/usage` draws, in order: "Current session" (`five_hour`), "Current week (all models)" (`seven_day`),
 "Current week (Sonnet only)" (`seven_day_sonnet`, for Max, Team and an unknown plan only), then one "Current week
-(<display_name>)" per `model_scoped` entry. It skips one whose `utilization` is null. It never draws `seven_day_opus` or
-`limits[]` directly.
+(<display_name>)" per per-model limit. It builds those rows straight from `limits[]`, with the same filter as
+`model_scoped` (`kind === "weekly_scoped"` and the same `tengu_usage_overage_included_models` allowlist), so they come
+to the same rows as `model_scoped`. It skips a row whose utilization is null and draws one at 0 as "0% used". It never
+draws `seven_day_opus`. The allowlist's default is `["Fable", "Fable 5", "Fable 5.1"]` (empty in one code path), so the
+per-model row a Pro plan gets is most likely "Current week (Fable)".
 
 **One source of truth.** The extension reads `model_scoped` for per-model limits, and keeps reading the named
 `seven_day_<model>` windows as before (rate_limit_events can update those). It never reads `limits[]`, which would
@@ -1176,8 +1179,10 @@ repeat the two windows.
 1. Each `model_scoped` entry with a non-empty `display_name` (whitespace collapsed, cut to 40 characters) and a number
    in `utilization` (or else `utilization_precise`) becomes a window `model:<display_name>`, clamped to 0-100, with its
    reset. A second entry with the same name, a null or non-number figure, and anything that is not an object are
-   skipped. They are added only to a reply that has a named window: per-model windows alone are not plan figures and
-   do not change how the login is taken to be billed.
+   skipped. So is an entry the line would show as 0% (under 0.5 after clamping, as the page rounds): unlike `/usage`,
+   which draws a 0% row, SessionsAI shows a per-model limit only once it has some use (user, 2026-12-05), and a later
+   reply with it back at 0% takes the row off (step 2). They are added only to a reply that has a named window:
+   per-model windows alone are not plan figures and do not change how the login is taken to be billed.
 2. A reply that carries `model_scoped` as an array (even empty) says which per-model windows there are, so merging it
    drops stored ones it leaves out (`modelScoped`, never stored). A reply without it, and a rate_limit_event, keep them
    until their reset passes.
@@ -1186,8 +1191,8 @@ repeat the two windows.
 4. The page draws it after the weekly window (and after any named per-model window) as "Weekly <display_name>", with
    the % in the windows' colours, a bar and when it resets, and a tooltip saying it is for that model only. The row may
    wrap between its parts and a long name is cut with an ellipsis. The top bar's item stays on the first window.
-5. With `model_scoped` absent, null or empty, the line is as before. A real Pro reply's `model_scoped` had one entry,
-   so a Pro line gains that row too, as Claude Code's `/usage` shows it.
+5. With `model_scoped` absent, null, empty or only at 0%, the line is as before. A real Pro reply's `model_scoped` had
+   one entry, so a Pro line gains that row once that model has been used that week; `/usage` shows it at 0% as well.
 
 ### How the login is billed (SA-160)
 

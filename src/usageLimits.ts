@@ -206,8 +206,9 @@ export function limitsFromRateLimitEvent(ev: unknown, now = Date.now()): UsageLi
  * utilization, utilization_precise?, resets_at}]`, `utilization` a percentage and `resets_at` an ISO date or null.
  * Claude Code builds it from the usage endpoint's `limits[]`, keeping only `weekly_scoped` limits scoped to a model
  * (doc section 11), so it never repeats the 5-hour or weekly window. An entry with no name or no figure is skipped,
- * as Claude Code's /usage skips one whose utilization is null; so is a second entry with the same name. Undefined
- * when there is no array: nothing is known about them.
+ * as Claude Code's /usage skips one whose utilization is null; so is a second entry with the same name. So is one
+ * that the line would show as 0% (user, 2026-12-05): unlike /usage, a per-model limit shows only once it has some use,
+ * so a Pro line does not carry a row at 0% all week. Undefined when there is no array: nothing is known about them.
  */
 function modelScopedWindows(raw: unknown): LimitWindow[] | undefined {
   if (!Array.isArray(raw)) {
@@ -217,12 +218,14 @@ function modelScopedWindows(raw: unknown): LimitWindow[] | undefined {
   for (const entry of raw) {
     const m = obj(entry);
     const name = typeof m?.display_name === 'string' ? m.display_name.replace(/\s+/g, ' ').trim().slice(0, MODEL_NAME_MAX).trim() : '';
-    const used = finite(m?.utilization) ?? finite(m?.utilization_precise);
+    const figure = finite(m?.utilization) ?? finite(m?.utilization_precise);
+    const used = figure === undefined ? undefined : clampPct(figure);
     const id = MODEL_PREFIX + name;
-    if (!m || !name || used === undefined || windows.some((w) => w.id === id)) {
+    // Math.round is how the page shows a percentage, so "shows as 0%" is under 0.5.
+    if (!m || !name || used === undefined || Math.round(used) === 0 || windows.some((w) => w.id === id)) {
       continue;
     }
-    windows.push({ id, usedPct: clampPct(used), resetsAt: resetMs(m.resets_at) });
+    windows.push({ id, usedPct: used, resetsAt: resetMs(m.resets_at) });
   }
   return windows;
 }

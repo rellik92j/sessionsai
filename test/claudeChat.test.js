@@ -2801,7 +2801,7 @@ test('usage limits: a rate_limit_event reaches onLimits; each turn asks get_usag
   assert.equal(asked.length, 1, 'asked once the turn ended');
   assert.equal(asked[0].request.skip_behaviors, true);
   child.say(withRequestId(rlFixture[4], asked[0].request_id));
-  assert.deepEqual(got.at(-1).windows.map((w) => [w.id, w.usedPct]), [['five_hour', 61], ['seven_day', 9], ['model:Model', 0]]);
+  assert.deepEqual(got.at(-1).windows.map((w) => [w.id, w.usedPct]), [['five_hour', 61], ['seven_day', 9]]);
   // A reply to a request it did not send, or one that says there are no limits, is not the chat's figure.
   child.say(withRequestId(rlFixture[4], 'someone-else'), withRequestId(rlFixture[5], asked[0].request_id));
   assert.equal(got.length, 2);
