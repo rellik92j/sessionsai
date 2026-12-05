@@ -9,7 +9,10 @@ import { utcMonthStart } from './usage';
 
 /** One usage window. */
 export interface LimitWindow {
-  /** The CLI's key: `five_hour`, `seven_day`, `seven_day_<model>`. */
+  /**
+   * The CLI's key: `five_hour`, `seven_day`, `seven_day_<model>`; or `model:<display_name>` for a per-model weekly
+   * window from get_usage's `model_scoped` (SA-162), named as the reply names it.
+   */
   id: string;
   /** How much of the window is used, 0–100. */
   usedPct: number;
@@ -30,12 +33,25 @@ export interface UsageLimits {
    * (doc section 11); monthReset checks it before using it.
    */
   overageResetsAt?: number;
+  /**
+   * Set on a get_usage reply that carried `model_scoped` (an array, even an empty one): it says which per-model windows
+   * there are, so mergeLimits drops the older ones it leaves out. A reply without it (Claude Code answered from cached
+   * data) and a rate_limit_event say nothing about them, and the older ones are kept. Never stored.
+   */
+  modelScoped?: true;
 }
 
 /** A window id worth showing: the 5-hour window, the weekly one, and a weekly one per model. Code-named keys are not. */
-const KNOWN_WINDOW = /^(five_hour|seven_day(_(opus|sonnet|haiku|fable))?)$/;
+const NAMED_WINDOW = /^(five_hour|seven_day(_(opus|sonnet|haiku|fable))?)$/;
+/** A per-model weekly window from `model_scoped`, keyed by the reply's own name for it (SA-162). */
+const MODEL_PREFIX = 'model:';
+/** Longer names than this are cut: the name is the server's, and the line has little room. */
+const MODEL_NAME_MAX = 40;
 
-/** Shown first, in this order; any other known window after them. */
+const isKnownWindow = (id: string): boolean => NAMED_WINDOW.test(id) || (id.startsWith(MODEL_PREFIX) && id.length > MODEL_PREFIX.length && id.length <= MODEL_PREFIX.length + MODEL_NAME_MAX);
+const isModelWindow = (id: string): boolean => id.startsWith(MODEL_PREFIX);
+
+/** Shown first, in this order; then the named per-model windows, then the `model_scoped` ones. */
 const ORDER = ['five_hour', 'seven_day'];
 
 function obj(v: unknown): Record<string, unknown> | undefined {
@@ -59,17 +75,20 @@ function resetMs(v: unknown): number | undefined {
 }
 
 function sorted(windows: LimitWindow[]): LimitWindow[] {
-  const rank = (id: string) => (ORDER.includes(id) ? ORDER.indexOf(id) : ORDER.length);
+  const rank = (id: string) => (ORDER.includes(id) ? ORDER.indexOf(id) : isModelWindow(id) ? ORDER.length + 1 : ORDER.length);
   return windows.sort((a, b) => rank(a.id) - rank(b.id) || a.id.localeCompare(b.id));
 }
 
-/** Short names for the page: "5-hour", "Weekly", "Weekly Opus". */
+/** Short names for the page: "5-hour", "Weekly", "Weekly Opus"; a `model_scoped` window as "Weekly <display_name>". */
 export function windowLabel(id: string): string {
   if (id === 'five_hour') {
     return '5-hour';
   }
   if (id === 'seven_day') {
     return 'Weekly';
+  }
+  if (isModelWindow(id)) {
+    return `Weekly ${id.slice(MODEL_PREFIX.length)}`;
   }
   const model = /^seven_day_(\w+)$/.exec(id)?.[1];
   return model ? `Weekly ${model[0].toUpperCase()}${model.slice(1)}` : id;
@@ -119,6 +138,19 @@ export function isReset(w: LimitWindow, now = Date.now()): boolean {
   return w.resetsAt !== undefined && w.resetsAt <= now;
 }
 
+/** The model a name is about, for comparing: "Opus" and "Opus 4.5" are both `opus`. */
+const modelKey = (name: string): string => name.trim().toLowerCase().split(/[^a-z0-9]+/)[0] ?? '';
+
+/**
+ * The windows with no limit shown twice (SA-162): a `model_scoped` window for a model that also has its own named
+ * window (`seven_day_opus` beside "Opus") is left out, as the named one is also kept up to date by rate_limit_events.
+ * The 5-hour and weekly windows never come from `model_scoped`, which holds only per-model limits.
+ */
+function withoutRepeats(windows: LimitWindow[]): LimitWindow[] {
+  const named = new Set(windows.map((w) => /^seven_day_(\w+)$/.exec(w.id)?.[1]).filter((m): m is string => !!m));
+  return named.size ? windows.filter((w) => !isModelWindow(w.id) || !named.has(modelKey(w.id.slice(MODEL_PREFIX.length)))) : windows;
+}
+
 /**
  * `extra` is the plan's extra usage as last read, with when it was read; with no windows known it still shows, so the
  * view is undefined only when there is neither. Its reset is the overage reset in `limits`, when that fits (monthReset).
@@ -128,7 +160,7 @@ export function limitsView(limits: UsageLimits | undefined, now = Date.now(), ex
   if (!limits?.windows.length && !extra) {
     return undefined;
   }
-  const windows = (limits?.windows ?? []).map((w) => ({ ...w, label: windowLabel(w.id), reset: isReset(w, now) }));
+  const windows = withoutRepeats(limits?.windows ?? []).map((w) => ({ ...w, label: windowLabel(w.id), reset: isReset(w, now) }));
   // The month's end after the figure was read: one read last month no longer holds, and the page shows it as reset.
   return { at: limits?.at ?? extra?.at ?? now, windows, ...(extra ? { extra: { ...extra, resetsAt: monthReset(extra.at, limits?.overageResetsAt) } } : {}) };
 }
@@ -149,7 +181,7 @@ export function limitsFromRateLimitEvent(ev: unknown, now = Date.now()): UsageLi
     for (const [id, raw] of Object.entries(unified)) {
       const w = obj(raw);
       const used = finite(w?.utilization);
-      if (!w || used === undefined || !KNOWN_WINDOW.test(id)) {
+      if (!w || used === undefined || !NAMED_WINDOW.test(id)) {
         continue;
       }
       windows.push({ id, usedPct: clampPct(Math.round(used * 1000) / 10), resetsAt: resetMs(w.resetsAt), status: typeof w.status === 'string' ? w.status : undefined });
@@ -157,7 +189,7 @@ export function limitsFromRateLimitEvent(ev: unknown, now = Date.now()): UsageLi
   } else {
     const id = typeof info.rateLimitType === 'string' ? info.rateLimitType : undefined;
     const used = finite(info.utilization);
-    if (id && used !== undefined && KNOWN_WINDOW.test(id)) {
+    if (id && used !== undefined && NAMED_WINDOW.test(id)) {
       windows.push({ id, usedPct: clampPct(Math.round(used * 1000) / 10), resetsAt: resetMs(info.resetsAt), status: typeof info.status === 'string' ? info.status : undefined });
     }
   }
@@ -170,8 +202,39 @@ export function limitsFromRateLimitEvent(ev: unknown, now = Date.now()): UsageLi
 }
 
 /**
+ * The per-model weekly windows in a get_usage reply's `rate_limits.model_scoped` (SA-162): `[{display_name,
+ * utilization, utilization_precise?, resets_at}]`, `utilization` a percentage and `resets_at` an ISO date or null.
+ * Claude Code builds it from the usage endpoint's `limits[]`, keeping only `weekly_scoped` limits scoped to a model
+ * (doc section 11), so it never repeats the 5-hour or weekly window. An entry with no name or no figure is skipped,
+ * as Claude Code's /usage skips one whose utilization is null; so is a second entry with the same name. So is one
+ * that the line would show as 0% (user, 2026-12-05): unlike /usage, a per-model limit shows only once it has some use,
+ * so a Pro line does not carry a row at 0% all week. Undefined when there is no array: nothing is known about them.
+ */
+function modelScopedWindows(raw: unknown): LimitWindow[] | undefined {
+  if (!Array.isArray(raw)) {
+    return undefined;
+  }
+  const windows: LimitWindow[] = [];
+  for (const entry of raw) {
+    const m = obj(entry);
+    const name = typeof m?.display_name === 'string' ? m.display_name.replace(/\s+/g, ' ').trim().slice(0, MODEL_NAME_MAX).trim() : '';
+    const figure = finite(m?.utilization) ?? finite(m?.utilization_precise);
+    const used = figure === undefined ? undefined : clampPct(figure);
+    const id = MODEL_PREFIX + name;
+    // Math.round is how the page shows a percentage, so "shows as 0%" is under 0.5.
+    if (!m || !name || used === undefined || Math.round(used) === 0 || windows.some((w) => w.id === id)) {
+      continue;
+    }
+    windows.push({ id, usedPct: used, resetsAt: resetMs(m.resets_at) });
+  }
+  return windows;
+}
+
+/**
  * The reply to `get_usage` (the `response` of its `control_response`): `rate_limits.<window>`, whose `utilization`
- * is a percentage and `resets_at` an ISO date. Undefined when the account has no rate limits to show.
+ * is a percentage and `resets_at` an ISO date, and the per-model windows in `model_scoped` (modelScopedWindows).
+ * Undefined when the account has no rate limits to show: per-model windows alone are not plan figures, so they do not
+ * change how the login is taken to be billed (loginBilling).
  */
 export function limitsFromUsageReply(response: unknown, now = Date.now()): UsageLimits | undefined {
   const r = obj(response);
@@ -183,25 +246,30 @@ export function limitsFromUsageReply(response: unknown, now = Date.now()): Usage
   for (const [id, raw] of Object.entries(limits)) {
     const w = obj(raw);
     const used = finite(w?.utilization);
-    if (!w || used === undefined || !KNOWN_WINDOW.test(id)) {
+    if (!w || used === undefined || !NAMED_WINDOW.test(id)) {
       continue;
     }
     windows.push({ id, usedPct: clampPct(used), resetsAt: resetMs(w.resets_at) });
   }
-  return windows.length ? { at: now, windows: sorted(windows) } : undefined;
+  if (!windows.length) {
+    return undefined;
+  }
+  const perModel = modelScopedWindows(limits.model_scoped);
+  return { at: now, windows: sorted([...windows, ...(perModel ?? [])]), ...(perModel ? { modelScoped: true as const } : {}) };
 }
 
 /**
  * The newest figures: `next`'s windows, and `prev`'s for any window `next` does not mention (an event carries only
- * some), unless `prev` is newer. A window whose reset has passed by `now` is dropped either way. So is the overage
- * reset: `next`'s, or else `prev`'s while it is still to come (get_usage carries none).
+ * some), unless `prev` is newer. A window whose reset has passed by `now` is dropped either way. So is a per-model
+ * window `next` leaves out when `next` says which there are (`modelScoped`). So is the overage reset: `next`'s, or
+ * else `prev`'s while it is still to come (get_usage carries none).
  */
 export function mergeLimits(prev: UsageLimits | undefined, next: UsageLimits, now = Date.now()): UsageLimits {
   if (prev && prev.at > next.at) {
     return prev;
   }
   const ids = new Set(next.windows.map((w) => w.id));
-  const kept = (prev?.windows ?? []).filter((w) => !ids.has(w.id) && !isReset(w, now));
+  const kept = (prev?.windows ?? []).filter((w) => !ids.has(w.id) && !isReset(w, now) && !(next.modelScoped && isModelWindow(w.id)));
   const overage = [next.overageResetsAt, prev?.overageResetsAt].find((t) => t !== undefined && t > now);
   return { at: next.at, windows: sorted([...next.windows, ...kept]), ...(overage !== undefined ? { overageResetsAt: overage } : {}) };
 }
@@ -217,7 +285,7 @@ export function normalizeLimits(v: unknown): UsageLimits | undefined {
   for (const raw of o.windows) {
     const w = obj(raw);
     const used = finite(w?.usedPct);
-    if (!w || typeof w.id !== 'string' || !KNOWN_WINDOW.test(w.id) || used === undefined) {
+    if (!w || typeof w.id !== 'string' || !isKnownWindow(w.id) || used === undefined) {
       continue;
     }
     windows.push({ id: w.id, usedPct: clampPct(used), resetsAt: finite(w.resetsAt), status: typeof w.status === 'string' ? w.status : undefined });

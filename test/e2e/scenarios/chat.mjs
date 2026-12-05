@@ -376,6 +376,35 @@ const planLine = async (ctx) =>
     };
   });
 
+// ---------- a per-model weekly limit on the Plan usage line (SA-162) ----------
+
+/** While this file says `on` or `none`, the stand-in's plan get_usage replies carry one per-model weekly limit or none. */
+const modelScopedFile = (ctx) => path.join(ctx.s.claudeConfig, 'e2e-model-scoped');
+/** The stand-in's per-model limit's row, keyed by the name its reply gives the model. */
+const MODEL_ROW = 'model:Stand-in Opus';
+
+/** The Plan usage line's rows in order, its per-model row, and the top bar's item, as the page draws them. */
+const modelRow = async (ctx) =>
+  (await transcript(ctx)).evaluate((id) => {
+    const box = document.getElementById('limits');
+    const strip = document.getElementById('strip-limits');
+    const row = box ? [...box.querySelectorAll('.limit')].find((el) => el.dataset.window === id) : undefined;
+    return {
+      rows: box ? [...box.querySelectorAll('.limit')].map((el) => el.dataset.window) : [],
+      five: box?.querySelector('.limit[data-window="five_hour"] .limit-pct')?.textContent,
+      week: box?.querySelector('.limit[data-window="seven_day"] .limit-pct')?.textContent,
+      row: row && {
+        label: row.querySelector('.limit-label')?.textContent || '',
+        pct: row.querySelector('.limit-pct')?.textContent || '',
+        reset: row.querySelector('.limit-reset')?.textContent || '',
+        level: row.className,
+        bar: row.querySelector('.meter span')?.style.width,
+        tip: row.dataset.tip || '',
+      },
+      strip: strip && !strip.hidden ? { text: strip.textContent.trim(), level: strip.className } : undefined,
+    };
+  }, MODEL_ROW);
+
 /**
  * What a monthly row should say about its reset (SA-185): 00:00 UTC on the 1st of next month, in the page's own time
  * and locale with the day and the time, as "resets Dec 31, 5:00 PM". Worked out here from the date, not from
@@ -3458,6 +3487,63 @@ const SCENARIOS = [
         rmSync(extraUsageFile(ctx), { force: true });
       }
       await waitFor('the chat to be ready again', async () => /^Ready/.test(await chatState(ctx)), 30_000);
+    },
+  },
+  {
+    name: 'plan-model-limit',
+    prompt: 'E2E plan per-model weekly limit',
+    async run(ctx) {
+      await openTranscript(ctx);
+      // As plan-extra-usage: this needs a plan's line, with Check now.
+      await waitFor('the usage line to show', async () => !!(await usageLine(ctx)).title, 10_000);
+      if (!(await usageLine(ctx)).checkNow) await backToPlan(ctx);
+      writeFileSync(modelScopedFile(ctx), 'on');
+      let passed = false;
+      try {
+        const from = events(ctx.s).length;
+        await waitFor('the Plan usage line to offer Check now', async () => (await usageLine(ctx)).checkNow, 10_000);
+        // Check now on a plan whose reply has one per-model weekly limit: a row for it after the weekly window, named
+        // as the reply names it. Its limits[] repeats the 5-hour and weekly windows, which show once each.
+        await click(ctx, '#limits-check');
+        await waitFor('the per-model limit to show', async () => (await modelRow(ctx)).row?.pct === '37%', 15_000);
+        assert(events(ctx.s).some((e) => e.i >= from && e.event === 'usage-check-asked' && e.billing === 'plan'), 'the check was not answered as a plan');
+        const s = await modelRow(ctx);
+        assert(JSON.stringify(s.rows) === `["five_hour","seven_day","${MODEL_ROW}"]`, `the rows in order: ${JSON.stringify(s.rows)}`);
+        assert(s.five === '23%' && s.week === '64%', `the windows: ${JSON.stringify(s)}`);
+        assert(
+          s.row.label === 'Weekly Stand-in Opus' && /\bok\b/.test(s.row.level) && s.row.bar === '37%' && /^resets /.test(s.row.reset),
+          `the per-model row: ${JSON.stringify(s.row)}`,
+        );
+        assert(/Weekly Stand-in Opus limit: 37% used, resets .*A weekly limit for Stand-in Opus only/.test(s.row.tip), `the tooltip reads "${s.row.tip}"`);
+        // The top bar stays on the first window.
+        assert(s.strip?.text === '5h 23%', `the top bar item: ${JSON.stringify(s.strip)}`);
+        // In a narrow editor the row wraps between its parts and a long name is cut: nothing sticks out of the line.
+        const narrow = await (await transcript(ctx)).evaluate((id) => {
+          const box = document.getElementById('limits');
+          box.style.maxWidth = '200px';
+          const right = box.getBoundingClientRect().right;
+          const row = [...box.querySelectorAll('.limit')].find((el) => el.dataset.window === id);
+          const out = [row, ...row.children].filter((el) => el.getBoundingClientRect().right > right + 0.5).map((el) => el.className);
+          box.style.maxWidth = '';
+          return out;
+        }, MODEL_ROW);
+        assert(!narrow.length, `at 200 px these stick out of the line: ${JSON.stringify(narrow)}`);
+        passed = true;
+      } finally {
+        // Leave none behind, even when the scenario failed midway: a reply whose model_scoped is empty takes the stored
+        // row off the line, so later scenarios in a full run never see it.
+        writeFileSync(modelScopedFile(ctx), 'none');
+        const clear = async () => {
+          await waitFor('Check now to be free', async () => !(await planLine(ctx)).checking, 10_000);
+          await click(ctx, '#limits-check');
+          await waitFor('the per-model limit to go', async () => !(await modelRow(ctx)).row, 15_000);
+        };
+        try {
+          await (passed ? clear() : clear().catch(() => {}));
+        } finally {
+          rmSync(modelScopedFile(ctx), { force: true });
+        }
+      }
     },
   },
   {

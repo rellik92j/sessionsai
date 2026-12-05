@@ -288,6 +288,9 @@ body.header-pinned .topbar { box-shadow: none; background: var(--vscode-editor-b
 .limit-amount { color: var(--vscode-foreground); }
 /* A plan's extra usage is the widest row (amount and limit): in a narrow editor it wraps between its parts too. */
 .limit.extra { flex-wrap: wrap; row-gap: 2px; }
+/* A per-model weekly limit (SA-162): named by the server, so a long name is cut, and the row wraps as Extra usage's. */
+.limit.model { flex-wrap: wrap; row-gap: 2px; max-width: 100%; }
+.limit.model .limit-label { max-width: 24ch; overflow: hidden; text-overflow: ellipsis; }
 .limits-age, .limits-kind, .limit-source { font-size: 11.5px; }
 .limits.stale .limit { opacity: 0.6; }
 .limits-check {

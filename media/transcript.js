@@ -2509,18 +2509,23 @@
     const fresh = !(age >= LIMITS_FRESH_MS);
     limitsBox.classList.toggle('stale', age >= LIMITS_STALE_MS);
     const pct = (w) => Math.round(w.usedPct);
+    // A per-model weekly limit Claude Code reports by the model's name (SA-162): its row may wrap and cut a long name,
+    // and its tooltip says what it is.
+    const modelRow = (w) => typeof w.id === 'string' && w.id.startsWith('model:');
+    const perModel = (w) => (modelRow(w) ? ` A weekly limit for ${w.id.slice('model:'.length)} only, as Claude Code's /usage reports it, beside the weekly limit for all models.` : '');
     const rows = windows.map((w) => {
+      const kind = modelRow(w) ? ' model' : '';
       if (isReset(w)) {
-        const title = `${w.label} limit: reset${typeof w.resetsAt === 'number' ? ` at ${new Date(w.resetsAt).toLocaleString()}` : ''}. The figure read before that no longer holds.`;
-        return `<span class="limit reset" data-window="${escText(w.id)}" title="${escText(title)}">
+        const title = `${w.label} limit: reset${typeof w.resetsAt === 'number' ? ` at ${new Date(w.resetsAt).toLocaleString()}` : ''}. The figure read before that no longer holds.${perModel(w)}`;
+        return `<span class="limit reset${kind}" data-window="${escText(w.id)}" title="${escText(title)}">
         <span class="limit-label">${escText(w.label)}</span>
         <span class="meter"><span data-fill="0"></span></span>
         <span class="limit-pct">reset</span>
       </span>`;
       }
       const reset = typeof w.resetsAt === 'number' ? resetText(w.resetsAt) : '';
-      const title = `${w.label} limit: ${pct(w)}% used${typeof w.resetsAt === 'number' ? `, resets ${new Date(w.resetsAt).toLocaleString()}` : ''}${w.status === 'rejected' ? '. Limit reached.' : ''}`;
-      return `<span class="limit ${limitLevel(w.usedPct)}" data-window="${escText(w.id)}" title="${escText(title)}">
+      const title = `${w.label} limit: ${pct(w)}% used${typeof w.resetsAt === 'number' ? `, resets ${new Date(w.resetsAt).toLocaleString()}` : ''}${w.status === 'rejected' ? '. Limit reached.' : ''}${perModel(w) ? `.${perModel(w)}` : ''}`;
+      return `<span class="limit ${limitLevel(w.usedPct)}${kind}" data-window="${escText(w.id)}" title="${escText(title)}">
         <span class="limit-label">${escText(w.label)}</span>
         <span class="meter"><span data-fill="${Math.min(1, w.usedPct / 100).toFixed(4)}"></span></span>
         <span class="limit-pct">${pct(w)}%</span>${reset ? `<span class="limit-reset">${escText(reset)}</span>` : ''}

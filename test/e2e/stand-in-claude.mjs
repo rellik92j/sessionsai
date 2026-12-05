@@ -52,7 +52,8 @@
 // A get_usage control request is answered with the figures the last rate_limit_event gave (none before one), as a
 // subscription's; while <CLAUDE_CONFIG_DIR>/e2e-api-billing exists, as an API-key login's (apiBilled, SA-160), and
 // then the `initialize` reply carries that login's `account` and each init its `apiKeySource` (API_ACCOUNT). While
-// <CLAUDE_CONFIG_DIR>/e2e-extra-usage says `on` or `off`, a plan's reply also has the extra usage blocks (SA-161).
+// <CLAUDE_CONFIG_DIR>/e2e-extra-usage says `on` or `off`, a plan's reply also has the extra usage blocks (SA-161), and
+// while <CLAUDE_CONFIG_DIR>/e2e-model-scoped says `on` or `none`, one per-model weekly limit or none (SA-162).
 // Started with no --resume and --no-session-persistence ("Check now"), it only answers initialize (with the login's
 // account) and get_usage; see below. Started so without --setting-sources (the `/` menu's probe, SA-187), it only
 // answers initialize with the commands below. Started so with `--setting-sources user` (the chat bar's defaults probe,
@@ -201,6 +202,28 @@ function extraUsageBlocks() {
   return {
     extra_usage: { is_enabled: on, monthly_limit: 5000, used_credits: 1250, utilization: 25, currency: 'USD', decimal_places: 2, disabled_reason: reason, user_disabled: false, spend_limit_reached: false, credits_can_pay: 'synthetic', credits_ever_enabled: true, daily: null, weekly: null },
     spend: { used: money(1250), limit: money(5000), percent: 25, severity: 'normal', enabled: on, disabled_reason: reason, cap: { money: null, credits: { amount_minor: 0, exponent: 2 } }, balance: null, auto_reload: null, disclaimer: 'A synthetic disclaimer for the e2e run.', can_purchase_credits: false, can_toggle: on },
+  };
+}
+
+/**
+ * While <CLAUDE_CONFIG_DIR>/e2e-model-scoped holds `on`, a plan's get_usage reply also carries one per-model weekly
+ * limit (SA-162), as Claude Code 2.1.337 builds it: `model_scoped` with "Stand-in Opus" at 37%, resetting in 3 days, and
+ * the usage endpoint's `limits[]` it comes from, which also repeats the 5-hour and weekly windows. `none` sends an empty
+ * `model_scoped` (the endpoint listed none), which takes a stored one off the line. With no file, neither field is sent.
+ */
+function modelScopedBlocks(fivePct, weekPct) {
+  const file = path.join(process.env.CLAUDE_CONFIG_DIR ?? '', 'e2e-model-scoped');
+  const mode = existsSync(file) ? readFileSync(file, 'utf8').trim() : '';
+  if (mode === 'none') return { limits: [], model_scoped: [] };
+  if (mode !== 'on') return {};
+  const resets = new Date(Date.now() + 3 * 86_400_000).toISOString();
+  return {
+    limits: [
+      { kind: 'session', group: 'session', percent: fivePct, severity: 'normal', resets_at: null, scope: null, is_active: true },
+      { kind: 'weekly_all', group: 'weekly', percent: weekPct, severity: 'normal', resets_at: null, scope: null, is_active: true },
+      { kind: 'weekly_scoped', group: 'weekly', percent: 37, severity: 'normal', resets_at: resets, scope: { model: { display_name: 'Stand-in Opus' } }, is_active: true },
+    ],
+    model_scoped: [{ display_name: 'Stand-in Opus', utilization: 37, resets_at: resets }],
   };
 }
 
@@ -375,7 +398,7 @@ if (!args.includes('--resume') && args.includes('--no-session-persistence') && a
               request_id: msg.request_id,
               response: api
                 ? API_USAGE
-                : { session: { total_cost_usd: 0 }, subscription_type: 'stand-in', rate_limits_available: true, rate_limits: { five_hour: window(23, reset(2)), seven_day: window(64, reset(50)), seven_day_opus: null, ...extraUsageBlocks() }, behaviors: null },
+                : { session: { total_cost_usd: 0 }, subscription_type: 'stand-in', rate_limits_available: true, rate_limits: { five_hour: window(23, reset(2)), seven_day: window(64, reset(50)), seven_day_opus: null, ...extraUsageBlocks(), ...modelScopedBlocks(23, 64) }, behaviors: null },
             },
           }) + '\n',
         );
@@ -557,7 +580,9 @@ function usageReply(requestId) {
             session: { total_cost_usd: 0 },
             subscription_type: 'stand-in',
             rate_limits_available: !!usage,
-            rate_limits: usage ? { five_hour: window(usage.five, usage.fiveReset), seven_day: window(usage.week, usage.weekReset), seven_day_opus: null, ...extraUsageBlocks() } : null,
+            rate_limits: usage
+              ? { five_hour: window(usage.five, usage.fiveReset), seven_day: window(usage.week, usage.weekReset), seven_day_opus: null, ...extraUsageBlocks(), ...modelScopedBlocks(Math.round(usage.five * 100), Math.round(usage.week * 100)) }
+              : null,
             behaviors: null,
           },
     },
