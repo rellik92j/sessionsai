@@ -78,7 +78,7 @@ Hover a changed file for three actions:
 
 Both diffs open in VS Code's text diff editor, even for a file type you have set to open in another editor, such as Markdown files in the preview, and show inline or side by side as your **Diff Editor: Render Side By Side** setting says.
 
-Some logs do not record the file as it was before the session's edits: those from older versions of Claude Code, edits to files of 10,000 characters or more, and GitHub Copilot CLI sessions. For those, **Show this session's edits** opens a document listing each edit's replaced and replacement text instead, with a line at the top saying why.
+Some logs do not record the file as it was before the session's edits: those from older versions of Claude Code, edits to files of 10,000 characters or more, and GitHub Copilot CLI sessions. For those, **Show this session's edits** opens a read-only document listing each edit's replaced and replacement text instead, with a line at the top saying why. It closes without asking to save.
 
 To look over everything at once, click **Review all changes** in the **Files changed** heading. It opens VS Code's multi-file changes editor, titled with the session's name, with one diff per changed file: the same diff **Show this session's edits** opens for that file, so a file the session created is shown as new. Files whose log does not record them before the session's edits are left out, and a message names them once the editor opens. The button shows when the log records at least one changed file before the session's edits. Markdown files show as text diffs here too.
 
