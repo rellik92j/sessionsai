@@ -74,6 +74,24 @@ test('usage-now: a good line is cached for 5 minutes, then checked again', async
   assert.equal(await lineWithCache({ file, now: 5000 + CACHE_MS, check }), 'Plan usage: 5-hour 2%');
 });
 
+test('usage-now: a cached line is dropped once its window has reset, and kept while it has not', async () => {
+  const { lineWithCache, earliestReset, CACHE_MS } = await load();
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'usage-now-test-')), 'cache.json');
+  let calls = 0;
+  const resetsAt = 5000 + 60_000;
+  const check = async () => ({ line: `Plan usage: 5-hour ${++calls}%`, resetsAt });
+  assert.equal(await lineWithCache({ file, now: 5000, check }), 'Plan usage: 5-hour 1%');
+  assert.equal(await lineWithCache({ file, now: resetsAt - 1, check }), 'Plan usage: 5-hour 1%');
+  assert.equal(calls, 1);
+  // Inside the 5 minutes, but the reset has passed: fetched afresh.
+  assert.ok(resetsAt < 5000 + CACHE_MS);
+  assert.equal(await lineWithCache({ file, now: resetsAt, check }), 'Plan usage: 5-hour 2%');
+  // The earliest future reset of the windows shown; none when all are past or absent.
+  assert.equal(earliestReset(reply(), NOW), Date.parse('2026-12-04T07:20:00Z'));
+  assert.equal(earliestReset(reply(), Date.parse('2026-12-05T00:00:00Z')), Date.parse('2026-12-07T18:00:00Z'));
+  assert.equal(earliestReset({}, NOW), undefined);
+});
+
 test('usage-now: a missing, garbled or future-dated cache file is no cache', async () => {
   const { readCache } = await load();
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-now-test-'));
@@ -111,7 +129,7 @@ test('usage-now: runCheck against a stand-in process answers, errors, and cleans
     return runCheck({ exe: process.execPath, args: [stub, mode, where], now: () => NOW, timeoutMs: 10_000 }).then((r) => ({ r, where }));
   };
   const ok = await run('ok');
-  assert.match(ok.r, /^Plan usage: 5-hour 10% \(resets 07:00 UTC/);
+  assert.match(ok.r.line, /^Plan usage: 5-hour 10% \(resets 07:00 UTC/);
   assert.deepEqual((await run('error')).r, { error: 'nope' });
   assert.match((await run('none')).r.error, /no plan usage limits/);
   // The check's folder is empty, in the temp folder, and gone once the process has exited.

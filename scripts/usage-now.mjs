@@ -79,42 +79,64 @@ export function usageLine(response, now = Date.now(), timeZone) {
   return parts.length ? `Plan usage: ${parts.join(', ')}` : undefined;
 }
 
+/** The earliest future `resets_at` among the windows `usageLine` shows (ms since epoch), or undefined when none has one. */
+export function earliestReset(response, now = Date.now()) {
+  const limits = obj(obj(response)?.rate_limits);
+  let first;
+  for (const [id, w] of Object.entries(limits ?? {})) {
+    const at = typeof obj(w)?.resets_at === 'string' ? Date.parse(w.resets_at) : NaN;
+    if (!KNOWN_WINDOW.test(id) || Number.isNaN(at) || at <= now) continue;
+    if (first === undefined || at < first) first = at;
+  }
+  return first;
+}
+
 export const unavailableLine = (reason) => `Plan usage: unavailable (${String(reason).replace(/\s+/g, ' ').trim().slice(0, 120)})`;
 
-/** The cached line, when it is younger than its lifetime; undefined for none, an old one, or a file that is not ours. */
+/**
+ * The cached line, when it is younger than its lifetime and no window it shows has reset since (`resetsAt`, ms); undefined
+ * for none, an old one, a passed reset, or a file that is not ours.
+ */
 export function readCache(file, now = Date.now()) {
   try {
     const c = JSON.parse(readFileSync(file, 'utf8'));
-    if (typeof c?.line === 'string' && typeof c.at === 'number' && typeof c.ttl === 'number' && now >= c.at && now - c.at < c.ttl) return c.line;
+    if (typeof c?.line === 'string' && typeof c.at === 'number' && typeof c.ttl === 'number' && now >= c.at && now - c.at < c.ttl) {
+      if (typeof c.resetsAt === 'number' && now >= c.resetsAt) return undefined;
+      return c.line;
+    }
   } catch {
     // No file, or not JSON: no cache.
   }
   return undefined;
 }
 
-export function writeCache(file, line, ttl, now = Date.now()) {
+export function writeCache(file, line, ttl, now = Date.now(), resetsAt) {
   try {
-    writeFileSync(file, JSON.stringify({ at: now, ttl, line }));
+    writeFileSync(file, JSON.stringify({ at: now, ttl, line, ...(resetsAt === undefined ? {} : { resetsAt }) }));
   } catch {
     // An unwritable temp folder only means no cache.
   }
 }
 
-/** The cached line, or a new check's (`check` resolves to a line, or `{ error }`), cached for its lifetime. */
+/**
+ * The cached line, or a new check's, cached for its lifetime or until its earliest reset. `check` resolves to a line, to
+ * `{ line, resetsAt }`, or to `{ error }`.
+ */
 export async function lineWithCache({ file = CACHE_FILE, now = Date.now(), check }) {
   const cached = readCache(file, now);
   if (cached) return cached;
   const result = await check();
-  if (typeof result === 'string') {
-    writeCache(file, result, CACHE_MS, now);
-    return result;
+  if (typeof result === 'string' || typeof result.line === 'string') {
+    const line = typeof result === 'string' ? result : result.line;
+    writeCache(file, line, CACHE_MS, now, typeof result === 'string' ? undefined : result.resetsAt);
+    return line;
   }
   const line = unavailableLine(result.error);
   writeCache(file, line, FAILURE_CACHE_MS, now);
   return line;
 }
 
-/** Runs the check: resolves to the line, or `{ error }`. Never rejects, and removes its folder. */
+/** Runs the check: resolves to `{ line, resetsAt }`, or `{ error }`. Never rejects, and removes its folder. */
 export function runCheck({ exe = process.env.CLAUDE_BIN || 'claude', timeoutMs = TIMEOUT_MS, args = CHECK_ARGS, now = Date.now } = {}) {
   return new Promise((resolve) => {
     let dir;
@@ -186,7 +208,9 @@ export function runCheck({ exe = process.env.CLAUDE_BIN || 'claude', timeoutMs =
         if (r.subtype === 'error') {
           finish({ error: typeof r.error === 'string' && r.error.trim() ? r.error : 'claude refused the request' });
         } else {
-          finish(usageLine(r.response, now()) ?? { error: 'this login has no plan usage limits to show' });
+          const at = now();
+          const line = usageLine(r.response, at);
+          finish(line === undefined ? { error: 'this login has no plan usage limits to show' } : { line, resetsAt: earliestReset(r.response, at) });
         }
       }
     });
