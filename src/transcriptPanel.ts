@@ -86,7 +86,7 @@ import {
   toDurationId,
   usd,
 } from './keepWarmView';
-import { LiveProcess, LiveSessions, LiveTaskProgress, liveWarning, readRunningTasks, renderLiveNotice, RunningTask, settleWaitingFromDisk, tasksOf, trackTasks } from './liveSessions';
+import { LiveProcess, LiveSessions, LiveTaskProgress, liveWarning, readRunningTasks, renderLiveNotice, RunningTask, settleWaitingFromDisk, tasksOf, trackTasks, unorphaned } from './liveSessions';
 import { launchFolder } from './launchFolder';
 import { changeCounts, editChange, renderChange } from './lineDiff';
 import { canOpenEditDiff, changesByFile, editDiffCalls, editDiffTitle, readEditSides, readWholeChange, readWholeChanges, wholeChangeTitle } from './loggedEdits';
@@ -1087,6 +1087,14 @@ export class TranscriptPanels {
     return isClaude(session) ? this.hooks.live?.forSession(session.id, this.chatPids()) ?? [] : [];
   }
 
+  /**
+   * Every live process that has the session open, this window's chats included: what a task a resuming process called
+   * unfinished is checked against (unorphaned, SA-306).
+   */
+  private holders(session: SessionInfo): LiveProcess[] {
+    return isClaude(session) ? this.hooks.live?.forSession(session.id) ?? [] : [];
+  }
+
   /** The notice for the tab: where else the session is live and what it still runs, or what this tab's chat runs. */
   private liveHtml(tab: TranscriptTab): string {
     if (tab.run || !isClaude(tab.session) || !this.hooks.live) {
@@ -1105,7 +1113,7 @@ export class TranscriptPanels {
    */
   private shellStopBlock(tab: TranscriptTab, taskId: string): string {
     const session = tab.session;
-    if (!tab.tasks?.some((t) => t.kind === 'shell' && t.id === taskId)) {
+    if (!unorphaned(tab.tasks ?? [], this.holders(session)).some((t) => t.kind === 'shell' && t.id === taskId)) {
       return SHELL_STOP_FINISHED_REASON;
     }
     const ownChat = !this.liveElsewhere(session).length && !!this.hooks.live?.ownFor(session.id, this.chatPids());
@@ -1135,7 +1143,7 @@ export class TranscriptPanels {
    */
   private withShellStops(tab: TranscriptTab): ReadonlyMap<string, LiveTaskProgress> | undefined {
     const key = sessionKey(tab.session);
-    const shells = (tab.tasks ?? []).filter((t) => t.kind === 'shell');
+    const shells = unorphaned(tab.tasks ?? [], this.holders(tab.session)).filter((t) => t.kind === 'shell');
     // Only a tab that has read the main log can say a shell left it.
     for (const k of tab.tasks ? [...this.shellStopping] : []) {
       if (k.startsWith(`${key}#`) && !shells.some((t) => k === `${key}#${t.id}`)) {
@@ -1172,7 +1180,9 @@ export class TranscriptPanels {
     // A run's tab has no chat: the session's tab in this window may have one.
     const chatTab = tab.run ? this.tabs().find((t) => !t.run && !t.disposed && sessionKey(t.session) === sessionKey(session) && (t.chat ?? t.ending)) : tab;
     const live = !!proc || !!(chatTab?.chat ?? chatTab?.ending);
-    const tasks = proc ? tasksOf(tab.tasks ?? [], proc) : tab.tasks ?? [];
+    // A task a resuming process called unfinished runs only while a process from before its launch holds the session.
+    const holders = this.holders(session);
+    const tasks = proc ? tasksOf(tab.tasks ?? [], proc, holders) : unorphaned(tab.tasks ?? [], holders);
     const dir = path.join(path.dirname(session.filePath), session.id, 'subagents');
     // A running subagent can be stopped from here only through this window's chat with the session (SA-280).
     const stopper = this.canStopSubagents(session);
@@ -2560,7 +2570,7 @@ export class TranscriptPanels {
       if (elsewhere.length) {
         const log = await fs.readFile(session.filePath, 'utf8').catch(() => '');
         const choice = await vscode.window.showWarningMessage(
-          liveWarning(session.title, elsewhere[0], tasksOf(await readRunningTasks(log, session.filePath, session.id), elsewhere[0]), 'Chatting here as well'),
+          liveWarning(session.title, elsewhere[0], tasksOf(await readRunningTasks(log, session.filePath, session.id), elsewhere[0], this.holders(session)), 'Chatting here as well'),
           { modal: true },
           'Chat Anyway',
         );
@@ -2859,7 +2869,12 @@ export class TranscriptPanels {
     const known = parent?.insights?.subagents.find((a) => a.agentId === run.agentId);
     const background = known ? !!known.background : run.background;
     // A background run the main session no longer lists has been reported on or stopped, whatever its own log says.
-    const dropped = !!known?.background && !!parent?.tasks && !parent.tasks.some((t) => t.kind === 'agent' && t.id === run.agentId);
+    // One a resuming process called unfinished is still listed while a process from before its launch holds the
+    // session, which may be running it (SA-306).
+    const dropped =
+      !!known?.background &&
+      !!parent?.tasks &&
+      !unorphaned(parent.tasks, this.holders(tab.session)).some((t) => t.kind === 'agent' && t.id === run.agentId);
     // A foreground run whose call has its result in the main log has ended too.
     const returned = !!known && !known.background && !known.pending;
     const finished = !!own?.finished || dropped;

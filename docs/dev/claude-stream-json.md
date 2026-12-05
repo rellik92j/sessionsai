@@ -425,6 +425,27 @@ watching the same file it already reads.
 
 `--fork-session` exists for the opposite case (a new id and file). It was not tested.
 
+### The notices a resume writes (SA-306)
+
+A process that resumes a session whose log lists background subagents with no word of ending (seen with 2.1.337) says
+at start-up that they "didn't finish". It does so even when the process that launched them is still alive and running
+them, as after Chat here's "Chat Anyway" while a terminal has the session open. The terminal's copy runs on and later
+writes its normal `completed` notice. On stdout the event is a `task_notification` with `status: "stopped"` and
+`reason: "unfinished_at_resume"`. The log keeps no `reason`, only:
+
+- a `queue-operation` `enqueue` whose `<task-notification>` has `<status>stopped</status>`, **no `<tool-use-id>`**, and
+  a summary such as `Background agent "Sleep a while" didn't finish before the previous session ended`;
+- the same text again as a user record with `origin: {"kind": "task-notification"}` (no `producer` or `runId`).
+
+With several such agents it is one notice with one `<task-id>` per agent and a summary such as `9 background agents
+didn't finish before the previous session ended: …`.
+
+Every real stop carries a `<tool-use-id>` (`killed` and `stopped` alike), so `stopped` with none is the resume's
+notice. `trackTasks` (src/liveSessions.ts) marks each task it names `orphaned` rather than ending it, and `tasksOf` and
+`unorphaned` count an orphaned task as running only while some process holding the session now (this window's chats
+included) started before its launch. When none did, the notice was right, and the task is dropped as before. The
+shapes are in `test/fixtures/claude-code/resume-unfinished-notice*.jsonl`.
+
 ## 4. Interrupting a turn
 
 | Method | What happened | Process afterwards | Log afterwards |

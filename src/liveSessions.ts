@@ -277,6 +277,12 @@ export interface RunningTask {
   waiting?: boolean;
   /** When the main log was told it waits (ms since epoch). */
   waitingSince?: number;
+  /**
+   * A process that resumed the session said it "didn't finish before the previous session ended" (SA-306). That is
+   * that process's view: the one that launched it may still be alive and running it, so whether it still runs depends
+   * on the processes holding the session now (`tasksOf`, `unorphaned`).
+   */
+  orphaned?: boolean;
 }
 
 const AGENT_ID = /\bagentId: ([\w-]+)/;
@@ -349,6 +355,18 @@ export function trackTasks(options: { sidechain?: boolean } = {}): TaskTracker {
     if (note) {
       const id = tag(note, 'task-id');
       const toolUseId = tag(note, 'tool-use-id');
+      // A process resuming the session says what the log has no end for "didn't finish before the previous session
+      // ended": stopped, with no tool-use-id (every real stop carries one), and one task-id per task, several in one
+      // notice for a batch. The process that launched them may still run them (SA-306), so they stay listed, marked.
+      if (!toolUseId && tag(note, 'status') === 'stopped') {
+        for (const m of note.matchAll(/<task-id>([\s\S]*?)<\/task-id>/g)) {
+          const task = tasks.get(m[1].trim());
+          if (task) {
+            task.orphaned = true;
+          }
+        }
+        return;
+      }
       const task = (id && tasks.get(id)) || [...tasks.values()].find((t) => toolUseId && t.toolUseId === toolUseId);
       if (task) {
         // "Agent "x" is waiting on its own background work": it stopped, but what it started still runs.
@@ -515,11 +533,34 @@ export function readRunningTasks(log: string, sessionFile: string, sessionId: st
 
 /**
  * What still runs for a live process: the unfinished tasks launched since it started. Background work dies with the
- * process that started it, so a task from before a restart (the session resumed since) is not running.
+ * process that started it, so a task from before a restart (the session resumed since) is not running. A task a
+ * resuming process called unfinished (`orphaned`) runs only while one of `holders` (every live process with the session
+ * open; `proc` alone by default) was up before its launch (SA-306).
  */
-export function tasksOf(tasks: RunningTask[], proc: LiveProcess): RunningTask[] {
+export function tasksOf(tasks: RunningTask[], proc: LiveProcess, holders: readonly LiveProcess[] = [proc]): RunningTask[] {
   const start = proc.startedAt;
-  return start === undefined ? tasks : tasks.filter((t) => t.since === undefined || t.since >= start - 2000);
+  return tasks.filter((t) =>
+    t.orphaned ? launchedUnder(t, holders) : start === undefined || t.since === undefined || t.since >= start - 2000,
+  );
+}
+
+/**
+ * Whether a process holding the session now (`holders`, every live process with it open, this extension's chats
+ * included) was already up when the task was launched, so may be the one that launched it and runs it still. No slack
+ * here, unlike `tasksOf`'s: the process that wrote the "didn't finish" notice started seconds after the launch, and
+ * must not count. With no start time known, it does not count either: the notice wins.
+ */
+function launchedUnder(t: RunningTask, holders: readonly LiveProcess[]): boolean {
+  const since = t.since;
+  return since !== undefined && holders.some((p) => p.startedAt !== undefined && since >= p.startedAt);
+}
+
+/**
+ * `tasks` less those a resuming process said did not finish (`orphaned`) that no process in `holders` can be running;
+ * the rest as they are. For a caller that asks whether the log still lists a task rather than what a process runs.
+ */
+export function unorphaned(tasks: RunningTask[], holders: readonly LiveProcess[]): RunningTask[] {
+  return tasks.filter((t) => !t.orphaned || launchedUnder(t, holders));
 }
 
 // ---------- words ----------
@@ -692,7 +733,7 @@ export function renderLiveNotice(
   if (!proc) {
     return '';
   }
-  const running = tasksOf(tasks, proc);
+  const running = tasksOf(tasks, proc, own ? [...elsewhere, own] : elsewhere);
   if (!elsewhere.length && !running.length) {
     return '';
   }
