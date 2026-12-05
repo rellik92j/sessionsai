@@ -692,7 +692,8 @@
       if (!chatRemote) return;
       const r = s.remote || { state: 'off' };
       const on = r.state !== 'off';
-      chatRemote.hidden = !!s.finishing || !!s.waiting;
+      // Hidden while the session is out in a terminal (SA-218): a chat here can't start until it is back.
+      chatRemote.hidden = !!s.finishing || !!s.waiting || !!s.terminalOut;
       // An icon-only toggle (SA-213): its name stays "Remote Control" and aria-pressed says whether it is on; the icon
       // spins while it turns on, and the tooltip says what a press does.
       chatRemote.setAttribute('aria-pressed', String(on));

@@ -99,7 +99,7 @@ Closing the tab sends nothing. Closing the window gives a running reply a moment
 
 Some things are easier in Claude Code's own terminal, such as a slash command Chat here doesn't run. To carry on there, open the ⌃ menu next to **Send** and pick **Continue in terminal** (Claude Code sessions only). The chat ends and the session resumes in a terminal, with the model and effort you picked in the tab. If Claude is still replying, you're asked whether to wait for the reply or stop it first. The transcript tab stays open, and anything in the message box stays there, unsent.
 
-While the session is in the terminal, the tab says so and offers **Show Terminal** and **Back to chat here**. You can still type and change the pickers, but a message you send stays in the box until the session is back, so two Claude Code processes never write to it at once.
+While the session is in the terminal, the tab says so and offers **Show Terminal** and **Back to chat here**. You can still type and change the pickers, but a message you send stays in the box until the session is back, so two Claude Code processes never write to it at once. Remote Control is hidden meanwhile; turn it on in the terminal with `/remote-control`, or here once the session is back.
 
 **Back to chat here** ends Claude Code in the terminal and brings the session back to the tab:
 

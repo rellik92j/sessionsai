@@ -452,6 +452,10 @@ const BACK_TO_CHAT_BUTTON: NoticeButton = {
   icon: 'comment-discussion',
   title: 'Exit Claude Code in the terminal and carry on chatting in this tab',
 };
+/** A tab's own notices that say a terminal has (or had) the session: none holds once the session is back here. */
+const TERMINAL_HELD_NOTICES = new Set([REMOTE_TERMINAL_NOTICE, REMOTE_TERMINAL_CLOSED_NOTICE]);
+/** vscode.TerminalExitReason.User: the user closed the terminal (a literal, as the enum is missing from older APIs). */
+const TERMINAL_EXIT_BY_USER = 3;
 /** How soon after it started an exit of the terminal's Claude Code counts as at once. */
 const TERMINAL_EARLY_EXIT_MS = 5000;
 /** How long Back to chat here waits for the terminal's Claude Code to exit after /exit before saying it hasn't. */
@@ -2548,6 +2552,12 @@ export class TranscriptPanels {
       this.postChat(tab);
       return false;
     }
+    if (on && this.terminalOut.has(sessionKey(tab.session))) {
+      // Out in a terminal Continue in terminal opened (SA-218): the tab's notice already says so and offers the way back,
+      // so no notice of its own is set, which would outlast the terminal. `/rc` typed stays in the box.
+      this.postChat(tab);
+      return false;
+    }
     this.clearNotice(tab);
     if (!on) {
       // Off while it is still turning on: the start goes ahead without it.
@@ -2596,7 +2606,7 @@ export class TranscriptPanels {
       tab.remoteStarting = undefined;
       if (!ok) {
         if (!tab.disposed) {
-          if (this.hooks.terminalFor?.(tab.session)) {
+          if (this.hooks.terminalFor?.(tab.session) && !this.terminalOut.has(key)) {
             tab.notice = REMOTE_TERMINAL_NOTICE;
           }
           this.postChat(tab);
@@ -3350,14 +3360,23 @@ export class TranscriptPanels {
       (_progress, token) =>
         new Promise<boolean>((resolve) => {
           const subs: { dispose(): void }[] = [];
-          const timer = setInterval(() => void this.hooks.live?.refresh(), TERMINAL_OUT_POLL_MS);
+          let done = false;
+          const timer = setInterval(() => {
+            check();
+            void this.hooks.live?.refresh();
+          }, TERMINAL_OUT_POLL_MS);
           const finish = (value: boolean) => {
+            if (done) {
+              return;
+            }
+            done = true;
             clearInterval(timer);
             subs.forEach((s) => s.dispose());
             resolve(value);
           };
           const check = () => {
-            if (this.terminalOut.get(key) !== out) {
+            if (this.terminalOut.get(key) !== out || out.ended || out.terminal.exitStatus !== undefined) {
+              // The terminal ended while its turn ran (closed, or its process exited): nothing is left to type /exit into.
               finish(false);
             } else if (!busy()) {
               finish(true);
@@ -3370,7 +3389,12 @@ export class TranscriptPanels {
           check();
         }),
     );
-    if (this.terminalOut.get(key) !== out) {
+    if (this.terminalOut.get(key) !== out || out.ended) {
+      return;
+    }
+    if (out.terminal.exitStatus !== undefined) {
+      // Ended during the wait, and nothing has said so yet: the session comes back the usual way.
+      this.terminalEnded(out.terminal);
       return;
     }
     if (!idle) {
@@ -3384,11 +3408,15 @@ export class TranscriptPanels {
 
   /** Types /exit into the terminal the session is out in, then its Enter, and says so if it has not exited a while later. */
   private exitTerminal(out: TerminalOut): void {
+    if (out.ended || out.terminal.exitStatus !== undefined || this.terminalOut.get(out.key) !== out) {
+      // Ended already: typing into it could throw, and terminalEnded brings the session back.
+      return;
+    }
     out.exiting = 'exit';
     out.stuck = false;
     out.terminal.sendText('/exit', false);
     setTimeout(() => {
-      if (this.terminalOut.get(out.key) === out) {
+      if (this.terminalOut.get(out.key) === out && !out.ended && out.terminal.exitStatus === undefined) {
         out.terminal.sendText('\r', false);
       }
     }, TERMINAL_EXIT_ENTER_MS);
@@ -3416,8 +3444,14 @@ export class TranscriptPanels {
       }
       clearTimeout(out.timer);
       const code = terminal.exitStatus?.code;
-      // No code: closed by hand. A code: its process ended, which was news unless Back to chat here asked for it.
-      const early = !quiet && !out.exiting && code !== undefined && (code !== 0 || Date.now() - out.since < TERMINAL_EARLY_EXIT_MS);
+      // News unless Back to chat here asked for it or the user closed it: an end within moments of the start, with or
+      // without a code (VS Code gives none when the launch itself fails), or a failing code at any time.
+      const byHand = terminal.exitStatus?.reason === TERMINAL_EXIT_BY_USER;
+      const early =
+        !quiet &&
+        !out.exiting &&
+        !byHand &&
+        ((code !== undefined && code !== 0) || Date.now() - out.since < TERMINAL_EARLY_EXIT_MS);
       out.ended = { early, code };
       this.postSessionChat(out.key);
       void this.settleTerminalEnd(out);
@@ -3458,6 +3492,10 @@ export class TranscriptPanels {
       }
       if (early && t === out.tab) {
         t.notice = terminalExitedNotice(code);
+      } else if (t.notice && TERMINAL_HELD_NOTICES.has(t.notice)) {
+        // Set while the session was in the terminal and hidden behind its notice: it no longer holds (Done when: the
+        // notice is gone once the session is back).
+        t.notice = undefined;
       }
       this.postChat(t);
       this.postLive(t);

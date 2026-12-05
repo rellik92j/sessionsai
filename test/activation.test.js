@@ -4911,6 +4911,50 @@ setInterval(() => {}, 1000);
     assert.doesNotMatch(lastLive(), /tab-notice/, 'no note: it was asked for');
     assert.equal(t.typed, undefined);
 
+    // A launch that fails with no exit code from VS Code (shellPath not found, say): still news, with no code to give.
+    t = await goOut();
+    state.panelPosts.length = 0;
+    t.terminal.exitStatus = { code: undefined, reason: 2 };
+    await cameBack();
+    assert.match(lastLive(), /tab-notice.*Claude Code in the terminal exited at once\. The session is back in Chat here\./);
+    assert.doesNotMatch(lastLive(), /exit code/);
+
+    // Remote Control while out: refused, with no notice of its own (the out notice says it all) and `/rc` left in the
+    // box, so nothing stale is left once the session is back.
+    t = await goOut();
+    register('idle');
+    state.panelPosts.length = 0;
+    await panel.onMessage({ command: 'chatRemote', on: true });
+    assert.equal(await chatSend('/rc'), 'sendFailed');
+    assert.ok(posted('chatLive').every((m) => !/Remote Control needs/.test(m.html)), 'no Remote Control notice while out');
+    assert.match(lastLive(), /This session is open in a terminal/);
+    assert.notEqual(lastState().remote?.state, 'starting');
+    assert.equal(spawned.length, 2, 'no chat process for it');
+    state.panelPosts.length = 0;
+    await panel.onMessage({ command: 'backToChat' });
+    await waitFor(() => t.typed?.length === 2, 'the Enter after /exit');
+    unregister();
+    state.closeTerminal(t.terminal, { code: 0, reason: 2 });
+    await cameBack();
+    assert.doesNotMatch(lastLive(), /tab-notice/, 'no stale Remote Control notice once back');
+
+    // Exit When Done, and the terminal is closed during the wait: the wait stops and nothing is typed into it.
+    t = await goOut();
+    register('busy');
+    answer = (_m, items) => items.find((i) => i === 'Exit When Done');
+    const progressBefore = (state.progress ?? []).length;
+    state.panelPosts.length = 0;
+    const waiting = panel.onMessage({ command: 'backToChat' });
+    await waitFor(() => (state.progress ?? []).length > progressBefore, 'the progress notification');
+    warnings.pop();
+    state.closeTerminal(t.terminal, { code: undefined, reason: 3 });
+    unregister();
+    await waiting;
+    await cameBack();
+    assert.equal(t.typed, undefined, 'no /exit typed into an ended terminal');
+    assert.doesNotMatch(lastLive(), /tab-notice/);
+    answer = undefined;
+
     // A terminal that already has the session (the sidebar's Resume): Continue in terminal only brings it forward.
     assert.equal(await state.commands['claudeSessions.resume']({ sessionKey: `claude:${ID}` }), true);
     const held = state.terminals.at(-1);
