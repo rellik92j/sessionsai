@@ -131,6 +131,8 @@ Each subagent or shell is one line, like Claude Code's own agent list:
 
 Click **Open run** beside a subagent in the notice to open its run, even after the place where Claude started it has scrolled far up.
 
+In a chat you run with **Chat here**, a background shell's line ends with a **Stop** button that stops that shell only (see [Stopping a background shell](chat-here.md#stopping-a-background-shell)). A shell running in another process, such as a terminal, has no Stop.
+
 ## Tabs
 
 Transcripts open in a single preview tab that the next one replaces, so tabs don't pile up. Double-click a session, click **Keep open**, or choose **Open Transcript in New Tab** from its right-click menu to give it a tab of its own. To give every transcript its own tab, turn off `claudeSessions.reuseTranscriptTab`.

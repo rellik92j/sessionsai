@@ -54,6 +54,10 @@ import {
   RUN_NO_CHAT_REASON,
   runMessageBlock,
   RunUnsent,
+  SHELL_STOP_FINISHED_REASON,
+  SHELL_STOP_NO_CHAT_REASON,
+  shellNotRunningNote,
+  shellStopConfirm,
   STOP_FINISHED_REASON,
   STOP_NO_CHAT_REASON,
   stopBlock,
@@ -720,6 +724,8 @@ export class TranscriptPanels {
   private runUnsentSeq = Date.now();
   /** Subagents a Stop was confirmed for and Claude Code has not yet said stopped, as `<session key>#<agent id>` (SA-280). */
   private readonly stopping = new Set<string>();
+  /** Background shells a Stop was confirmed for and the main log still lists, as `<session key>#<task id>` (SA-294). */
+  private readonly shellStopping = new Set<string>();
   /** When a session's own ended chats last heard from their process, by session key: their log writes are not another writer's. */
   private readonly ownActivity = new Map<string, number>();
   /**
@@ -1082,7 +1088,31 @@ export class TranscriptPanels {
     }
     const elsewhere = this.liveElsewhere(tab.session);
     const own = elsewhere.length ? undefined : this.hooks.live.ownFor(tab.session.id, this.chatPids());
-    return renderLiveNotice(elsewhere, own, tab.tasks ?? [], tab.runProgress);
+    return renderLiveNotice(elsewhere, own, tab.tasks ?? [], this.withShellStops(tab, !elsewhere.length && !!own));
+  }
+
+  /**
+   * The notice's per-task progress (tab.runProgress, the subagents') with each running background shell's Stop added
+   * (SA-294): `can`, or `stopping` while a stop is on its way, when this window's chat with the session can stop it
+   * (`ownChat`, and its process up). A stop on its way is forgotten once the main log no longer lists the shell.
+   */
+  private withShellStops(tab: TranscriptTab, ownChat: boolean): ReadonlyMap<string, LiveTaskProgress> | undefined {
+    const key = sessionKey(tab.session);
+    const shells = (tab.tasks ?? []).filter((t) => t.kind === 'shell');
+    // Only a tab that has read the main log can say a shell left it.
+    for (const k of tab.tasks ? [...this.shellStopping] : []) {
+      if (k.startsWith(`${key}#`) && !shells.some((t) => k === `${key}#${t.id}`)) {
+        this.shellStopping.delete(k);
+      }
+    }
+    if (!ownChat || !shells.length || !this.relayTab(tab.session)) {
+      return tab.runProgress;
+    }
+    const out = new Map(tab.runProgress ?? []);
+    for (const t of shells) {
+      out.set(t.id, { ...out.get(t.id), stop: this.shellStopping.has(`${key}#${t.id}`) ? 'stopping' : 'can' });
+    }
+    return out;
   }
 
   /**
@@ -1858,6 +1888,13 @@ export class TranscriptPanels {
         // A running subagent's Stop: on its card, its Session details row, its Live notice row, or its own run's view.
         if (typeof msg.arg === 'string') {
           await this.stopSubagent(tab, msg.arg);
+        }
+        return;
+      }
+      if (msg?.command === 'stopShell') {
+        // A running background shell's Stop, on its Live notice row (SA-294).
+        if (typeof msg.arg === 'string') {
+          await this.stopShell(tab, msg.arg);
         }
         return;
       }
@@ -2931,7 +2968,60 @@ export class TranscriptPanels {
     this.refreshStops(session);
   }
 
-  /** Every open tab of the session draws its subagents' Stops again: one was pressed, or settled (SA-280). */
+  /**
+   * A background shell's Stop was pressed on its Live notice row (SA-294). Checked first, as a subagent's is: the main
+   * log must still list it and this window's chat with the session must be up. A modal names it and its command, and
+   * only its Stop Shell button goes on. The chat sends stop_task with the shell's task id (stopTask); the row says
+   * "Stopping…" until the main log has the stop, and if the shell had ended first, a message says so.
+   */
+  private async stopShell(tab: TranscriptTab, taskId: string): Promise<void> {
+    const session = tab.session;
+    if (tab.run || !/^[\w-]+$/.test(taskId) || !isClaude(session) || tab.disposed) {
+      return;
+    }
+    const key = `${sessionKey(session)}#${taskId}`;
+    if (this.shellStopping.has(key)) {
+      return;
+    }
+    const shell = tab.tasks?.find((t) => t.kind === 'shell' && t.id === taskId);
+    const name = shell?.description ?? 'background shell';
+    const blocked = !shell ? SHELL_STOP_FINISHED_REASON : this.liveElsewhere(session).length || !this.relayTab(session) ? SHELL_STOP_NO_CHAT_REASON : '';
+    if (blocked) {
+      this.refreshStops(session);
+      void vscode.window.showInformationMessage(blocked);
+      return;
+    }
+    const ask = shellStopConfirm(name, shell?.command);
+    const pick = await vscode.window.showWarningMessage(ask.message, { modal: true, detail: ask.detail }, ask.button);
+    e2eRecord({ event: 'shell-stop-confirm', session: session.id, taskId, stop: pick === ask.button });
+    if (pick !== ask.button || this.shellStopping.has(key)) {
+      return;
+    }
+    // The chat may have gone while the modal was open.
+    const chat = this.relayTab(session)?.chat;
+    if (!(chat instanceof ClaudeChat)) {
+      this.refreshStops(session);
+      void vscode.window.showInformationMessage(SHELL_STOP_NO_CHAT_REASON);
+      return;
+    }
+    this.shellStopping.add(key);
+    this.refreshStops(session);
+    const result = await chat.stopTask(taskId);
+    if (result === 'not-running') {
+      this.shellStopping.delete(key);
+      void vscode.window.showInformationMessage(shellNotRunningNote(name));
+    } else {
+      // Stopped: "Stopping…" stays until the main log's next read drops the row, or for a few seconds at most.
+      setTimeout(() => {
+        if (this.shellStopping.delete(key)) {
+          this.refreshStops(session);
+        }
+      }, STOPPING_HOLD_MS).unref?.();
+    }
+    this.refreshStops(session);
+  }
+
+  /** Every open tab of the session draws its subagents' and shells' Stops again: one was pressed, or settled (SA-280). */
   private refreshStops(session: SessionInfo): void {
     const key = sessionKey(session);
     for (const t of this.tabs()) {
@@ -2941,6 +3031,8 @@ export class TranscriptPanels {
       if (t.run) {
         this.refreshRunBox(t);
       } else {
+        // A shell's Stop is in the notice alone (SA-294); refreshSubagents redraws the notice too, once it has read.
+        this.postLive(t);
         this.refreshSubagents(t);
       }
     }

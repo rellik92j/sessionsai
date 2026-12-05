@@ -72,11 +72,21 @@ The button says **Stopping…** until Claude Code confirms the stop. The card th
 
 A subagent can be stopped only from the window where the session runs in Chat here. For a session open in a terminal, in the Claude Code chat or in another window, the card, row and notice have no Stop. The run's tab shows its Stop turned off, and hovering it says why. Once a subagent has finished, there's nothing to stop.
 
+### Stopping a background shell
+
+A command Claude started in the background, such as a watcher or a dev server, is listed in the notice above the message box while it runs. Its line ends with a **Stop** button that stops that command only. Claude's turn, other shells and subagents keep running.
+
+SessionsAI asks first, naming the shell and the command it runs, and stops nothing unless you click **Stop Shell**. The button says **Stopping…** until Claude Code confirms the stop, and then the line leaves the notice. If the command finished on its own first, a message says there was nothing to stop. Stopping can't be undone.
+
+Claude isn't interrupted to hear about it. If Claude is working, it learns the shell was stopped at its next step. If the chat is idle, it learns with your next message, so no reply comes right away.
+
+As with a subagent, a shell can be stopped only from the window where the session runs in Chat here. The notice for a session open in a terminal or in another window has no Stop.
+
 ## Stop and End chat
 
 A line above the message box says what the chat is doing, such as **Claude is working…** or **Ready** with what the last turn cost and how long it took. When the tab is too narrow for all of it, the line ends in an ellipsis; hover it to read the rest. Its buttons are on the right: **Stop** while a turn runs, then **Remote Control** (see [Remote Control](#remote-control)) and **End chat** (the ×), which show as icons. Hover one to see what it does.
 
-**Stop** interrupts the running turn without ending the chat. To stop one subagent instead, see [Stopping one subagent](#stopping-one-subagent). **End chat** closes the Claude Code process, as closing the tab does.
+**Stop** interrupts the running turn without ending the chat. To stop one subagent instead, see [Stopping one subagent](#stopping-one-subagent), and for one command running in the background, [Stopping a background shell](#stopping-a-background-shell). **End chat** closes the Claude Code process, as closing the tab does.
 
 If Claude is still replying when you end the chat or close the tab, the reply is not cut off: it finishes and is saved to the session, and then the process exits. Messages still queued come back to the message box instead of being sent. Until then the tab shows the reply finishing, and **Stop** still interrupts it. If you closed the tab, opening the session's transcript again shows the same finishing reply, with **Stop**.
 
