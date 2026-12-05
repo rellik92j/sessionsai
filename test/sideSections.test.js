@@ -159,7 +159,7 @@ test('To-dos: with none in progress, the section is drawn exactly as before', ()
     const html = todosOf(renderSideSections(insights({ todos: list }), ''));
     const before = `<details class="side-section" data-section="todos" open>
       <summary><i class="codicon codicon-checklist"></i><span>To-dos <span class="side-progress">${list.filter((t) => t.status === 'done').length} of ${list.length} done</span></span><span class="side-count">${list.length}</span></summary>
-      <ul class="side-list">${list.map((t, i) => `<li${i < 8 ? '' : ' hidden data-extra'}><div class="side-row static todo ${t.status}"><i class="codicon codicon-${icons[t.status]}" title="${labels[t.status]}"></i><span class="side-main">${t.text}</span></div></li>`).join('')}</ul>
+      <ul class="side-list">${list.map((t, i) => `<li${i < 8 ? '' : ' hidden data-extra'} data-hold="1:${t.text}"><div class="side-row static todo ${t.status}"><i class="codicon codicon-${icons[t.status]}" title="${labels[t.status]}"></i><span class="side-main">${t.text}</span></div></li>`).join('')}</ul>
       ${list.length > 8 ? `<button class="side-more" data-more>Show ${list.length - 8} more</button>` : ''}
     </details>`;
     assert.equal(html, before);
@@ -176,4 +176,65 @@ test('To-dos: the other sections are drawn the same whether or not a to-do is in
   const busy = renderSideSections(insights({ ...base, todos: todos(12, 9, [10]) }), '', progress([]));
   assert.equal(others(busy), others(idle));
   assert.doesNotMatch(others(busy), /side-group/);
+});
+
+// Holding a section still under the pointer (SA-299): transcript.js finds each held row in the redraw by its
+// `data-hold` key, so a row's key must be the same in both draws whatever changed about it in between.
+/**
+ * What the webview's hold does with two draws of a section: each row held in `before` is swapped for the row with the
+ * same key in `after`, and a row of `after` no held row matched is added at the end. Returns the rows' text in the
+ * held order, so a row found twice or not at all shows.
+ */
+const holdRows = (before, after) => {
+  const keyed = (html) => [...html.matchAll(/<li[^>]*? data-hold="([^"]*)"[^>]*>[\s\S]*?<span class="side-main">([^<]*)<\/span>/g)].map((m) => [m[1], m[2]]);
+  const fresh = new Map(keyed(after));
+  const out = [];
+  for (const [key] of keyed(before)) {
+    if (fresh.has(key)) out.push(fresh.get(key));
+    fresh.delete(key);
+  }
+  return [...out, ...fresh.values()];
+};
+
+test('Subagents: a row keeps its hold key when its run id arrives, so a held section shows it once', () => {
+  // The 11th has started, but its run log has not been read: no id, so a static row in a flat list.
+  const list = subagents(11);
+  const before = agentsOf(renderSideSections(insights({ subagents: [...list.slice(0, 10), { type: 'Explore', description: 'Task 11' }] }), '', progress([])));
+  assert.match(before, /<li hidden data-extra data-hold="10"><div class="side-row subagent-row static">/);
+  // Its log is read: it has an id, is running, and goes first under Running.
+  const after = agentsOf(renderSideSections(insights({ subagents: list }), '', progress([11])));
+  assert.equal(group(after, 'running').rows[0][0], 'Task 11');
+  assert.match(after, /<li data-hold="10"><button class="side-row subagent-row running" data-cmd="openSubagent" data-arg="a0000000000000011"/);
+  const held = holdRows(before, after);
+  assert.deepEqual(held, list.map((a) => a.description), 'each subagent once, in the place it was');
+});
+
+test('To-dos: two with the same text keep their keys in the order written, whichever group each is in', () => {
+  const list = (active) => [
+    { text: 'Run the tests', status: 'done' },
+    { text: 'Fix the parser', status: 'done' },
+    { text: 'Run the tests', status: active ? 'active' : 'pending' },
+  ];
+  const idle = todosOf(renderSideSections(insights({ todos: list(false) }), ''));
+  const busy = todosOf(renderSideSections(insights({ todos: list(true) }), ''));
+  // The second "Run the tests" is drawn first, under In progress, and is still the second.
+  assert.match(busy, /aria-labelledby="side-todos-active">[\s\S]*?<li data-hold="2:Run the tests"><div class="side-row static todo active">/);
+  assert.match(busy, /aria-labelledby="side-todos-others">[\s\S]*?<li data-hold="1:Run the tests"><div class="side-row static todo done">/);
+  // Held while it starts (or once it is back in one list): each key names the same to-do in both draws, so a held
+  // row is swapped for itself, the done one stays done, and the two never trade places.
+  const statuses = (html) => [...html.matchAll(/data-hold="([^"]*)"><div class="side-row static todo (\w+)"/g)].map((m) => [m[1], m[2]]);
+  assert.deepEqual(statuses(idle), [['1:Run the tests', 'done'], ['1:Fix the parser', 'done'], ['2:Run the tests', 'pending']]);
+  assert.deepEqual(statuses(busy), [['2:Run the tests', 'active'], ['1:Run the tests', 'done'], ['1:Fix the parser', 'done']]);
+});
+
+test('Held sections: every row of Subagents and To-dos has a hold key, unique in its section', () => {
+  const ins = insights({ subagents: subagents(12), todos: [...todos(12, 9, [10]), { text: 'Step 1', status: 'pending' }] });
+  const html = renderSideSections(ins, '', progress([5]));
+  for (const [section, n] of [[agentsOf(html), 12], [todosOf(html), 13]]) {
+    const lis = [...section.matchAll(/<li[^>]*>/g)].map((m) => m[0]);
+    assert.equal(lis.length, n);
+    const keys = lis.map((li) => /data-hold="([^"]*)"/.exec(li)?.[1]);
+    assert.ok(keys.every((k) => k !== undefined), `a row with no key: ${lis.find((li) => !li.includes('data-hold'))}`);
+    assert.equal(new Set(keys).size, n, 'keys repeat');
+  }
 });

@@ -5039,7 +5039,12 @@ export function renderSideSections(ins: SessionInsights, cwd: string, progress?:
     const text = escapeHtml(p.text.replace(/\s+/g, ' ').slice(0, 140));
     return `<li><a class="side-row prompt" href="#msg-${p.index}" data-jump="msg-${p.index}"><span class="side-num">${i + 1}</span><span class="side-main">${text}</span>${stats}${bar}</a></li>`;
   };
-  const subagentRow = (a: SessionInsights['subagents'][number], p: RowProgress | undefined) => {
+  /**
+   * `data-hold` on a row of a section held still under the pointer (transcript.js holdSection): what finds the same
+   * row in the next draw, whichever group either draw puts it in.
+   */
+  const holdKey = (key: string) => ` data-hold="${escapeHtml(key)}"`;
+  const subagentRow = (a: SessionInsights['subagents'][number], p: RowProgress | undefined, order: number) => {
     // The model and effort it ran at as a chip on the title line, so the second line keeps room for its type and
     // what it did.
     const model = modelEffortHtml(p, escapeHtml);
@@ -5058,9 +5063,12 @@ export function renderSideSections(ins: SessionInsights, cwd: string, progress?:
     const cls = `side-row subagent-row${p?.running ? ' running' : ''}`;
     // Its Stop sits beside the row's button, over the end of its title line, while it can be stopped from here.
     const stop = p?.stop && a.agentId ? stopButtonHtml(a.agentId, stopName(a.type, a.description), 'row', p.stop === 'stopping') : '';
+    // Held by its place in the order the subagents started, not by its run id: a row has no id until its run's log
+    // has been read, and one that gets it while held must still be found (SA-299).
+    const hold = holdKey(String(order));
     return a.agentId
-      ? `<li${stop ? ' class="has-stop"' : ''}><button class="${cls}" data-cmd="openSubagent" data-arg="${escapeHtml(a.agentId)}" data-agent="${escapeHtml(a.agentId)}" title="Open this run's full log.${escapeHtml(tip)}">${body}</button>${stop}</li>`
-      : `<li><div class="${cls} static">${body}</div></li>`;
+      ? `<li${stop ? ' class="has-stop"' : ''}${hold}><button class="${cls}" data-cmd="openSubagent" data-arg="${escapeHtml(a.agentId)}" data-agent="${escapeHtml(a.agentId)}" title="Open this run's full log.${escapeHtml(tip)}">${body}</button>${stop}</li>`
+      : `<li${hold}><div class="${cls} static">${body}</div></li>`;
   };
   /**
    * The subagents in the order they started. While any runs (SA-286), the running ones go first under a Running
@@ -5069,9 +5077,9 @@ export function renderSideSections(ins: SessionInsights, cwd: string, progress?:
    * pointer or keyboard is in the section keeps its rows where they are (transcript.js).
    */
   const subagentsSection = () => {
-    const rows = ins.subagents.map((a) => {
+    const rows = ins.subagents.map((a, i) => {
       const p = a.agentId ? progress?.get(a.agentId) : undefined;
-      return { html: subagentRow(a, p), running: !!p?.running };
+      return { html: subagentRow(a, p, i), running: !!p?.running };
     });
     const running = rows.filter((r) => r.running).map((r) => r.html);
     const done = rows.filter((r) => !r.running).map((r) => r.html);
@@ -5089,10 +5097,17 @@ export function renderSideSections(ins: SessionInsights, cwd: string, progress?:
    * behind Show more however long the list, grouped and held as the Subagents section is (subagentsSection).
    */
   const todosSection = () => {
-    const rows = ins.todos.map((t) => ({
-      html: `<li><div class="side-row static todo ${t.status}"><i class="codicon codicon-${TODO_ICONS[t.status]}" title="${TODO_LABELS[t.status]}"></i><span class="side-main">${escapeHtml(t.text)}</span></div></li>`,
-      active: t.status === 'active',
-    }));
+    // A to-do has no id: it is held by its text and, for a text written twice, which one it is, counted in the order
+    // Claude wrote them, so the count is the same whichever group each is drawn in (SA-299).
+    const seen = new Map<string, number>();
+    const rows = ins.todos.map((t) => {
+      const nth = (seen.get(t.text) ?? 0) + 1;
+      seen.set(t.text, nth);
+      return {
+        html: `<li${holdKey(`${nth}:${t.text}`)}><div class="side-row static todo ${t.status}"><i class="codicon codicon-${TODO_ICONS[t.status]}" title="${TODO_LABELS[t.status]}"></i><span class="side-main">${escapeHtml(t.text)}</span></div></li>`,
+        active: t.status === 'active',
+      };
+    });
     const active = rows.filter((r) => r.active).map((r) => r.html);
     const others = rows.filter((r) => !r.active).map((r) => r.html);
     const groups: SideGroup[] | undefined = active.length
