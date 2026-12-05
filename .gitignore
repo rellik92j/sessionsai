@@ -10,3 +10,4 @@ dist/
 coverage/
 # A failed screenshot shot (scripts/screenshots.mjs) writes these under .e2e-out; this keeps one out of docs/images too.
 docs/images/*.failed.png
+.vscode/extensions.json
