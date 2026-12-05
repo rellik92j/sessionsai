@@ -2125,6 +2125,15 @@ test("Show this session's edits opens a file's whole change in the text diff edi
     assert.equal(app.after, app.before.replace('const b = 2;', 'const b = 20;').replace('const d = 4;', 'const d = 40;').replace('const f = 6;', 'const f = 60;'));
     // A text diff beside the transcript whatever the file type's editor association (SA-172).
     assert.deepEqual(app.options, { preview: true, viewColumn: -2, override: true });
+    // Compare with before the session on a file outside any git repository falls back to the same whole-change diff (SA-221).
+    await panel.onMessage({ command: 'compareFile', arg: path.join(repo, 'app.ts') });
+    await waitFor(() => diffs.length > 0, 'the fallback whole change of app.ts to open');
+    const compared = diffs.pop();
+    assert.equal(compared.title, app.title);
+    assert.deepEqual([compared.left.scheme, compared.left.path, compared.right.scheme, compared.right.path], [app.left.scheme, app.left.path, app.right.scheme, app.right.path]);
+    assert.equal(await provider.provideTextDocumentContent(compared.left), app.before);
+    assert.equal(await provider.provideTextDocumentContent(compared.right), app.after);
+    assert.deepEqual(compared.options, app.options);
     // A file it created: empty before.
     const notes = await open('notes.md');
     assert.equal(notes.title, 'notes.md (new in the session) ↔ after its change');

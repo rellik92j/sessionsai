@@ -220,6 +220,19 @@ test('a file changed from outside the session between its changes: the last chan
   assert.equal(wholeChangeTitle('/w/a.txt', change), 'a.txt (before the session) ↔ after its 2 changes, with changes from outside the session between them');
 });
 
+test("a whole change over edits the user modified: the after side is the user's version, none flagged as from outside (SA-221)", async () => {
+  const changes = changesByFile(parseTranscript(fs.readFileSync(EDITED, 'utf8')));
+  // An Edit the user changed: the file before is the logged one, the after is what ran, not Claude's proposal.
+  const greet = await readWholeChange(EDITED, changes.get('C:\\repo\\greet.txt'));
+  assert.deepEqual(greet, { before: 'helo world\nsecond line\n', after: 'farewell world\nsecond line\n', created: false, changes: 1, outside: false });
+  assert.equal(wholeChangeTitle('C:\\repo\\greet.txt', greet), 'greet.txt (before the session) ↔ after its change');
+  // A Write the user changed, then a plain Edit of it: the user's content is what the Edit started from.
+  const notes = await readWholeChange(EDITED, changes.get('C:\\repo\\notes.md'));
+  assert.deepEqual(notes, { before: '', after: '# Project notes\n\nThe version the user kept.\n', created: true, changes: 2, outside: false });
+  assert.equal(wholeChangeTitle('C:\\repo\\notes.md', notes), 'notes.md (new in the session) ↔ after its 2 changes');
+  assert.doesNotMatch(notes.after, /A first draft/);
+});
+
 test('a later change with no file before that does not apply to what the earlier ones left: none to build', async (t) => {
   const file = tempLog(t, [
     ...editRecords(1, 'Edit', { file_path: '/w/a.txt', old_string: 'one', new_string: 'ONE' }, { oldString: 'one', newString: 'ONE', originalFile: 'one\n', structuredPatch: [], replaceAll: false }),
