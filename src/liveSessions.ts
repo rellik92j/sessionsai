@@ -325,7 +325,7 @@ export interface TaskTracker {
 /** `sidechain`: the log is a subagent's own, whose records are all sidechain records; otherwise those are skipped. */
 export function trackTasks(options: { sidechain?: boolean } = {}): TaskTracker {
   const calls = new Map<string, { name: unknown; input: any }>();
-  const tasks = new Map<string, RunningTask & { toolUseId?: string }>();
+  const tasks = new Map<string, RunningTask & { toolUseId?: string; waitingNote?: string }>();
   let ended = 0;
   const end = (id: unknown) => {
     if (typeof id === 'string' && tasks.delete(id)) {
@@ -353,8 +353,14 @@ export function trackTasks(options: { sidechain?: boolean } = {}): TaskTracker {
       if (task) {
         // "Agent "x" is waiting on its own background work": it stopped, but what it started still runs.
         if (/\bis waiting on\b/i.test(tag(note, 'summary') ?? '')) {
+          // The same notice comes again when it is delivered (a queued_command or user record after its enqueue):
+          // the agent has waited since the first. A notice with other text is a new wait, after it resumed.
+          const again = task.waiting && task.waitingNote === note;
           task.waiting = true;
-          task.waitingSince = time(r.timestamp);
+          if (!again) {
+            task.waitingSince = time(r.timestamp);
+          }
+          task.waitingNote = note;
         } else {
           end(task.id);
         }
@@ -417,7 +423,7 @@ export function trackTasks(options: { sidechain?: boolean } = {}): TaskTracker {
         // A record of a shape this does not know is skipped.
       }
     },
-    tasks: () => [...tasks.values()].map(({ toolUseId: _, ...t }) => t),
+    tasks: () => [...tasks.values()].map(({ toolUseId: _, waitingNote: _n, ...t }) => t),
     ended: () => ended,
   };
 }
