@@ -1234,9 +1234,14 @@ const LIVE_SCENARIOS = [
           withModel.modelTip === 'Model: claude-opus-5-5 · Effort: medium (its latest request)\nEarlier in this run: Claude Stand In',
           `the row's model tooltip reads ${JSON.stringify(withModel.modelTip)}`,
         );
-        // In a panel too narrow for both, the title gives way (cut with "…") and the chip stays whole on its line.
+        // In a panel too narrow for both, the title gives way (cut with "…") and the chip stays whole on its line. The
+        // width is set on the panel itself: the page keeps its own on <body>, the width it was dragged to (SA-292).
         const setSide = async (px) =>
-          (await transcript(ctx)).evaluate((w) => (w ? document.documentElement.style.setProperty('--side', `${w}px`) : document.documentElement.style.removeProperty('--side')), px);
+          (await transcript(ctx)).evaluate((w) => {
+            const side = document.getElementById('side');
+            if (w) side.style.setProperty('--side', `${w}px`);
+            else side.style.removeProperty('--side');
+          }, px);
         await setSide(170);
         let squeezed;
         try {
