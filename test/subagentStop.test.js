@@ -9,6 +9,8 @@ const { readSubagentRuns } = require('../out/sessionStore');
 const { subagentProgress } = require('../out/subagentProgress');
 const { collectInsights } = require('../out/insights');
 const { renderLiveNotice } = require('../out/liveSessions');
+/** Who has the session open, for renderLiveNotice: the other processes, else this window's chat, and every holder. */
+const at = (elsewhere, own) => ({ elsewhere, own, holders: own ? [...elsewhere, own] : elsewhere });
 const {
   stopBlock,
   stopButtonHtml,
@@ -169,13 +171,13 @@ test("a run's own view has a Stop beside Send: off with the reason, or on", () =
 test("the Live notice's Stop sits after the chip and before Open run, only when it can be stopped from here", () => {
   const own = { pid: 1, sessionId: SESSION };
   const tasks = [{ kind: 'agent', id: BG, description: 'Sleep in the background', since: 0 }, { kind: 'shell', id: 'b1', description: 'npm run watch', since: 0 }];
-  const can = renderLiveNotice([], own, tasks, new Map([[BG, { step: 'Bash: sleep 10', model: 'claude-haiku-4-5', stop: 'can', name: 'sleeper "Sleep in the background"' }]]), 1000);
+  const can = renderLiveNotice(at([], own), tasks, new Map([[BG, { step: 'Bash: sleep 10', model: 'claude-haiku-4-5', stop: 'can', name: 'sleeper "Sleep in the background"' }]]), 1000);
   const row = [...can.matchAll(/<li class="live-task">[\s\S]*?<\/li>/g)].map((m) => m[0]).find((r) => r.includes('codicon-hubot'));
   assert.ok(row.indexOf('subagent-model') < row.indexOf('live-stop') && row.indexOf('live-stop') < row.indexOf('live-open'), row);
   assert.match(row, /aria-label="Stop sleeper &quot;Sleep in the background&quot;"/);
   assert.equal((can.match(/live-stop/g) || []).length, 1, 'a background shell has none');
-  assert.doesNotMatch(renderLiveNotice([], own, tasks, new Map([[BG, { step: 'x' }]]), 1000), /live-stop/);
-  assert.match(renderLiveNotice([], own, tasks, new Map([[BG, { stop: 'stopping' }]]), 1000), /live-stop stopping"[^>]* disabled/);
+  assert.doesNotMatch(renderLiveNotice(at([], own), tasks, new Map([[BG, { step: 'x' }]]), 1000), /live-stop/);
+  assert.match(renderLiveNotice(at([], own), tasks, new Map([[BG, { stop: 'stopping' }]]), 1000), /live-stop stopping"[^>]* disabled/);
 });
 
 test("a run's view finds the runs it started itself, by the parentAgentId in their meta files, as cards (SA-295)", async () => {

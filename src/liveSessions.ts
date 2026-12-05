@@ -636,6 +636,41 @@ export function unorphaned(tasks: RunningTask[], holders: readonly LiveProcess[]
   return tasks.filter((t) => !t.orphaned || launchedUnder(t, holders));
 }
 
+/**
+ * Who has a session open, as this window sees it: the one choice of process and holders that the transcript's Live
+ * notice and its Agents row both draw from (SA-308), so that they cannot check a task against different processes.
+ */
+export interface SessionLive {
+  /** The other Claude Code processes with the session open, not this extension's chats. */
+  elsewhere: LiveProcess[];
+  /** This extension's chat with the session, when no other process has it open. */
+  own?: LiveProcess;
+  /** Every live process with the session open, this extension's chats included: what an orphaned task is checked against. */
+  holders: LiveProcess[];
+}
+
+/** The session's SessionLive among the live processes `procs`, `chatPids` being this extension's chats. */
+export function sessionLive(procs: readonly LiveProcess[], sessionId: string, chatPids: readonly number[]): SessionLive {
+  const holders = procs.filter((p) => p.sessionId === sessionId);
+  const elsewhere = holders.filter((p) => !chatPids.includes(p.pid));
+  const own = elsewhere.length ? undefined : holders.find((p) => chatPids.includes(p.pid));
+  return { elsewhere, own, holders };
+}
+
+/** The process whose notice the session shows: the first other process, or else this extension's chat. */
+export function liveProc(live: SessionLive): LiveProcess | undefined {
+  return live.elsewhere[0] ?? live.own;
+}
+
+/**
+ * The tasks of the session's log (`tasks`) that run now, as the Live notice and the Agents row both count them: those of
+ * the notice's process (tasksOf), each orphaned one checked against every holder; with no process, those not orphaned.
+ */
+export function liveTasks(live: SessionLive, tasks: RunningTask[]): RunningTask[] {
+  const proc = liveProc(live);
+  return proc ? tasksOf(tasks, proc, live.holders) : unorphaned(tasks, live.holders);
+}
+
 // ---------- words ----------
 
 /** Where the process runs, as in "Live in a terminal". */
@@ -790,26 +825,24 @@ function taskRow(t: RunningTask, progress: LiveTaskProgress | undefined, now: nu
 }
 
 /**
- * The transcript's notice above the message box. With `elsewhere`, the session is live in another Claude Code
- * process: where, idle or working, and the subagents and shells it still runs. Without, `own` is the tab's own chat
- * process and only what it still runs is listed. `progress` gives a running subagent's current step and tokens, by
- * agent id; `now` is the clock the elapsed times start from. `holders` is every live process with the session open,
- * this window's chats included, which a task a resuming process called unfinished is checked against, as the Agents
- * row and the run view check it (SA-308); by default `elsewhere` and `own`. Empty when neither has anything to say.
+ * The transcript's notice above the message box. With `live.elsewhere`, the session is live in another Claude Code
+ * process: where, idle or working, and the subagents and shells it still runs. Without, `live.own` is the tab's own
+ * chat process and only what it still runs is listed. The tasks are those the Agents row counts (liveTasks, SA-308).
+ * `progress` gives a running subagent's current step and tokens, by agent id; `now` is the clock the elapsed times
+ * start from. Empty when neither has anything to say.
  */
 export function renderLiveNotice(
-  elsewhere: LiveProcess[],
-  own: LiveProcess | undefined,
+  live: SessionLive,
   tasks: RunningTask[],
   progress?: ReadonlyMap<string, LiveTaskProgress>,
   now = Date.now(),
-  holders: readonly LiveProcess[] = own ? [...elsewhere, own] : elsewhere,
 ): string {
-  const proc = elsewhere[0] ?? own;
+  const { elsewhere } = live;
+  const proc = liveProc(live);
   if (!proc) {
     return '';
   }
-  const running = tasksOf(tasks, proc, holders);
+  const running = liveTasks(live, tasks);
   if (!elsewhere.length && !running.length) {
     return '';
   }
@@ -887,5 +920,10 @@ export class LiveSessions {
   /** The live process among `own` that has the session open (this extension's chat), if any. */
   ownFor(sessionId: string, own: readonly number[]): LiveProcess | undefined {
     return this.procs.find((p) => p.sessionId === sessionId && own.includes(p.pid));
+  }
+
+  /** Who has the session open (sessionLive), `chatPids` being this extension's chats. */
+  sessionLive(sessionId: string, chatPids: readonly number[]): SessionLive {
+    return sessionLive(this.procs, sessionId, chatPids);
   }
 }

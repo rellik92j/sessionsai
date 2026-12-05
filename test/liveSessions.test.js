@@ -8,6 +8,8 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 const live = require('../out/liveSessions');
 const { renderLiveNotice } = live;
+/** Who has the session open, for renderLiveNotice: the other processes, else this window's chat, and every holder. */
+const at = (elsewhere, own) => ({ elsewhere, own, holders: own ? [...elsewhere, own] : elsewhere });
 
 const registry = path.join(__dirname, 'fixtures', 'claude-live', 'sessions');
 const log = fs.readFileSync(path.join(__dirname, 'fixtures', 'claude-code', 'background-tasks.jsonl'), 'utf8');
@@ -204,17 +206,17 @@ test('the warning names where the session is live and what still runs there', ()
 test('the transcript notice: live elsewhere with what runs, only what this chat runs, or nothing', () => {
   const tasks = live.runningTasks(log);
   const p = { pid: 1, sessionId: SESSION, kind: 'interactive', entrypoint: 'cli', status: 'busy' };
-  const html = renderLiveNotice([p, { ...p, pid: 2 }], undefined, tasks);
+  const html = renderLiveNotice(at([p, { ...p, pid: 2 }]), tasks);
   assert.match(html, /Live in a terminal · working/);
   assert.match(html, /class="live-head busy"/);
   assert.match(html, /and 1 more process/);
   assert.match(html, /reviewer &quot;Review the pull request&quot;/);
   assert.match(html, /waiting on its own background work/);
   assert.match(html, /codicon-terminal/);
-  assert.equal(renderLiveNotice([], undefined, tasks), '', 'no live process: nothing runs');
-  assert.match(renderLiveNotice([], p, tasks), /Still running in this chat/);
-  assert.equal(renderLiveNotice([], p, []), '', "this tab's own chat with nothing in the background says nothing");
-  assert.doesNotMatch(renderLiveNotice([p], undefined, []), /live-tasks/);
+  assert.equal(renderLiveNotice(at([]), tasks), '', 'no live process: nothing runs');
+  assert.match(renderLiveNotice(at([], p), tasks), /Still running in this chat/);
+  assert.equal(renderLiveNotice(at([], p), []), '', "this tab's own chat with nothing in the background says nothing");
+  assert.doesNotMatch(renderLiveNotice(at([p]), []), /live-tasks/);
 });
 
 test('the transcript notice: each running subagent opens its run, a background shell has no button', () => {
@@ -225,7 +227,7 @@ test('the transcript notice: each running subagent opens its run, a background s
   ];
   const p = { pid: 1, sessionId: SESSION, kind: 'interactive', entrypoint: 'cli', status: 'idle' };
   // Both forms of the notice: live in another process, and what this tab's own chat still runs.
-  for (const html of [renderLiveNotice([p], undefined, tasks), renderLiveNotice([], p, tasks)]) {
+  for (const html of [renderLiveNotice(at([p]), tasks), renderLiveNotice(at([], p), tasks)]) {
     const rows = [...html.matchAll(/<li class="live-task">([\s\S]*?)<\/li>/g)].map((m) => m[1]);
     assert.equal(rows.length, 3);
     const open = (row) => [...row.matchAll(/<button class="subagent-open live-open" data-cmd="openSubagent" data-arg="([^"]+)"[^>]*>[\s\S]*?Open run<\/button>/g)].map((m) => m[1]);
@@ -235,7 +237,7 @@ test('the transcript notice: each running subagent opens its run, a background s
     assert.doesNotMatch(rows[2], /<button/);
   }
   // An id is markup-escaped like any other text from the log.
-  assert.match(renderLiveNotice([], p, [{ kind: 'agent', id: 'x"><b>' }]), /data-arg="x&quot;&gt;&lt;b&gt;"/);
+  assert.match(renderLiveNotice(at([], p), [{ kind: 'agent', id: 'x"><b>' }]), /data-arg="x&quot;&gt;&lt;b&gt;"/);
 });
 
 test('elapsed time and tokens as Claude Code\'s agent list writes them', () => {
@@ -268,7 +270,7 @@ test('the transcript notice: each task is one row of name, step, elapsed, tokens
     ['b3333', { step: 'nope', tokens: 5 }],
   ]);
   const p = { pid: 1, sessionId: SESSION, kind: 'interactive', entrypoint: 'cli', status: 'busy', startedAt: start - 1000 };
-  for (const html of [renderLiveNotice([p], undefined, tasks, progress, now), renderLiveNotice([], p, tasks, progress, now)]) {
+  for (const html of [renderLiveNotice(at([p]), tasks, progress, now), renderLiveNotice(at([], p), tasks, progress, now)]) {
     const rows = [...html.matchAll(/<li class="live-task">([\s\S]*?)<\/li>/g)].map((m) => m[1]);
     assert.equal(rows.length, 3);
     const [agent, shell, fresh] = rows;
@@ -329,7 +331,7 @@ test('a subagent waiting on its own background work drops off once its own log s
       ['aw00000000000004', true],
     ],
   );
-  const html = renderLiveNotice([], { pid: 1, sessionId: WAIT_SESSION }, settled);
+  const html = renderLiveNotice(at([], { pid: 1, sessionId: WAIT_SESSION }), settled);
   assert.equal((html.match(/>· waiting on its own background work</g) ?? []).length, 2);
 
   // A subagent log that cannot be read leaves the task as the main log has it; garbage is not a crash, and with no

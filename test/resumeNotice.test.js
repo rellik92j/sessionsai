@@ -6,6 +6,8 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
 const live = require('../out/liveSessions');
+/** Who has the session open, for renderLiveNotice: the other processes, else this window's chat, and every holder. */
+const at = (elsewhere, own) => ({ elsewhere, own, holders: own ? [...elsewhere, own] : elsewhere });
 
 const fixtures = path.join(__dirname, 'fixtures', 'claude-code');
 const parse = (name) =>
@@ -120,8 +122,8 @@ test('the Live notice lists an orphaned agent under the terminal that launched i
   const tasks = track(single).tasks;
   const terminal = { ...proc('2026-12-05T10:00:00.000Z'), entrypoint: 'cli', status: 'idle' };
   const chat = proc('2026-12-05T11:00:03.000Z');
-  assert.match(live.renderLiveNotice([terminal], undefined, tasks), /sleeper &quot;Sleep a while&quot;/);
-  assert.equal(live.renderLiveNotice([], chat, tasks), '', 'only the chat that resumed it: nothing runs');
+  assert.match(live.renderLiveNotice(at([terminal]), tasks), /sleeper &quot;Sleep a while&quot;/);
+  assert.equal(live.renderLiveNotice(at([], chat), tasks), '', 'only the chat that resumed it: nothing runs');
   const warning = live.liveWarning('T', terminal, live.tasksOf(tasks, terminal, [terminal, chat]), 'Chatting here as well');
   assert.match(warning, /with 1 subagent still running: sleeper "Sleep a while"/);
 });
@@ -129,18 +131,32 @@ test('the Live notice lists an orphaned agent under the terminal that launched i
 test("the Live notice and the Agents row agree on an agent this window's chat launched and a terminal's resume orphaned", () => {
   // This window's chat launched it, then a terminal resumed the session and wrote the "didn't finish" notice. The notice
   // shows the terminal (elsewhere) and no own chat, but checks the agent against every holder, as the row does (SA-308).
+  // Both take who has the session open from sessionLive, and the row's tasks are liveTasks of it.
   const tasks = track(single).tasks;
   const chat = proc('2026-12-05T10:00:00.000Z');
   const terminal = { ...proc('2026-12-05T11:00:03.000Z'), pid: 2, entrypoint: 'cli', status: 'idle' };
-  const holders = [terminal, chat];
-  const row = live.tasksOf(tasks, terminal, holders);
+  const other = { ...proc('2026-12-05T09:00:00.000Z'), pid: 3, sessionId: 'another session' };
+  const held = live.sessionLive([chat, other, terminal], 's', [chat.pid]);
+  assert.deepEqual(held, { elsewhere: [terminal], own: undefined, holders: [chat, terminal] }, "this window's chat is a holder, not elsewhere");
+  assert.equal(live.liveProc(held), terminal);
+  const row = live.liveTasks(held, tasks);
   assert.deepEqual(row.map((t) => t.id), [SLEEPER.id], 'the row lists it as running');
-  const html = live.renderLiveNotice([terminal], undefined, tasks, undefined, Date.parse('2026-12-05T11:01:00.000Z'), holders);
+  const html = live.renderLiveNotice(held, tasks, undefined, Date.parse('2026-12-05T11:01:00.000Z'));
   assert.match(html, /sleeper &quot;Sleep a while&quot;/, 'and so does the notice');
   assert.equal([...html.matchAll(/class="live-task"/g)].length, row.length);
-  // Without the holders, only the terminal counts, and it started after the launch.
-  assert.doesNotMatch(live.renderLiveNotice([terminal], undefined, tasks), /live-task/);
+  // Only the terminal is not enough: it started after the launch.
+  assert.deepEqual(live.tasksOf(tasks, terminal), []);
   // Once this window's chat is gone, neither lists it.
-  assert.deepEqual(live.tasksOf(tasks, terminal, [terminal]), []);
-  assert.doesNotMatch(live.renderLiveNotice([terminal], undefined, tasks, undefined, undefined, [terminal]), /live-task/);
+  const gone = live.sessionLive([terminal], 's', [chat.pid]);
+  assert.deepEqual(live.liveTasks(gone, tasks), []);
+  assert.doesNotMatch(live.renderLiveNotice(gone, tasks), /live-task/);
+  // With only this window's chat, it is the notice's process and lists the agent it launched.
+  const alone = live.sessionLive([chat], 's', [chat.pid]);
+  assert.deepEqual(alone, { elsewhere: [], own: chat, holders: [chat] });
+  assert.deepEqual(live.liveTasks(alone, tasks).map((t) => t.id), [SLEEPER.id]);
+  assert.match(live.renderLiveNotice(alone, tasks), /Still running in this chat[\s\S]*sleeper &quot;Sleep a while&quot;/);
+  // No process at all: the row keeps what is not orphaned, and the notice says nothing.
+  const nobody = live.sessionLive([], 's', [chat.pid]);
+  assert.deepEqual(live.liveTasks(nobody, tasks), []);
+  assert.equal(live.renderLiveNotice(nobody, tasks), '');
 });

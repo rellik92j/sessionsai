@@ -8,6 +8,8 @@ const path = require('path');
 const live = require('../out/liveSessions');
 const { renderLiveNotice } = live;
 const { shellStopButtonHtml, shellStopConfirm, shellNotRunningNote, SHELL_STOP_TITLE, SHELL_STOPPING_TITLE } = require('../out/runMessage');
+/** Who has the session open, for renderLiveNotice: the other processes, else this window's chat, and every holder. */
+const at = (elsewhere, own) => ({ elsewhere, own, holders: own ? [...elsewhere, own] : elsewhere });
 
 const fixtures = path.join(__dirname, 'fixtures', 'claude-code');
 const log = fs.readFileSync(path.join(fixtures, 'background-shell-stopped.jsonl'), 'utf8');
@@ -178,7 +180,7 @@ const SHELLS = [
 const rows = (html) => [...html.matchAll(/<li class="live-task">([\s\S]*?)<\/li>/g)].map((m) => m[1]);
 
 test("a shell's Stop is at its row's end, only when this window's chat can stop it", () => {
-  const can = renderLiveNotice([], OWN, SHELLS, new Map([['b2stop0002', { stop: 'can' }]]), 1000);
+  const can = renderLiveNotice(at([], OWN), SHELLS, new Map([['b2stop0002', { stop: 'can' }]]), 1000);
   const [first, second] = rows(can);
   assert.match(first, /<button class="icon-btn live-stop" data-cmd="stopShell" data-arg="b2stop0002"/);
   assert.ok(first.endsWith('</button>'), 'the last thing on the row');
@@ -188,16 +190,16 @@ test("a shell's Stop is at its row's end, only when this window's chat can stop 
   assert.doesNotMatch(second, /<button/, 'a shell with no stop state has none');
   assert.doesNotMatch(can, /stopSubagent/);
   // Stopping: disabled, and says so.
-  const stopping = rows(renderLiveNotice([], OWN, SHELLS, new Map([['b2stop0002', { stop: 'stopping' }]]), 1000))[0];
+  const stopping = rows(renderLiveNotice(at([], OWN), SHELLS, new Map([['b2stop0002', { stop: 'stopping' }]]), 1000))[0];
   assert.match(stopping, /class="icon-btn live-stop stopping"[^>]* disabled>/);
   assert.ok(stopping.includes(`title="${SHELL_STOPPING_TITLE}"`));
   assert.match(stopping, /codicon-loading/);
   // The notice for another process (a terminal) never has a Stop, whatever it is given.
-  const elsewhere = renderLiveNotice([{ ...OWN, pid: 2, entrypoint: 'cli' }], undefined, SHELLS, new Map([['b2stop0002', { stop: 'can' }]]), 1000);
+  const elsewhere = renderLiveNotice(at([{ ...OWN, pid: 2, entrypoint: 'cli' }]), SHELLS, new Map([['b2stop0002', { stop: 'can' }]]), 1000);
   assert.match(elsewhere, /Another Claude Code process has this session open/);
   assert.doesNotMatch(elsewhere, /live-stop/);
   // A step or tokens keyed by a shell's id are still not shown.
-  assert.doesNotMatch(renderLiveNotice([], OWN, SHELLS, new Map([['b2stop0002', { step: 'nope', tokens: 5, stop: 'can' }]]), 1000), /nope|↓/);
+  assert.doesNotMatch(renderLiveNotice(at([], OWN), SHELLS, new Map([['b2stop0002', { step: 'nope', tokens: 5, stop: 'can' }]]), 1000), /nope|↓/);
 });
 
 test('the shell Stop button escapes what comes from the log', () => {
