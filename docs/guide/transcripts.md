@@ -80,6 +80,8 @@ Each subagent's row shows its description with the same model and effort label b
 
 Subagents are listed in the order they started. Each list in Session details shows its first eight rows, with **Show N more** for the rest. While any subagent is running, the Subagents list splits in two: **Running** at the top lists every running subagent, however many, and **Done** lists the rest below it, still in the order they started. So a running subagent is never behind **Show N more**, even in a long session. When it finishes, it moves back to its place under **Done**. While the pointer or keyboard focus is in the list, rows stay where they are, so nothing moves while you go to click one. They move once you leave the list.
 
+The To-dos list works the same way. To-dos are listed in the order Claude wrote them, and while one is in progress the list splits in two: **In progress** at the top, and **Others** below it with the rest, done or not started, in their order. So the to-do Claude is on now is never behind **Show N more**, however long the list. Rows stay where they are while the pointer or keyboard focus is in the list, and move once you leave it.
+
 Hover a changed file for three actions:
 
 - **Compare with before the session** compares the file at the last commit before the session started with the file as it is now. It needs the file to be in a git repository, and anything changed since the session (by you, or by a later session) shows as well. Without a repository it shows the session's edits instead.

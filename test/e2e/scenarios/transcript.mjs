@@ -581,6 +581,25 @@ function detailsLog(log) {
   log.text(95, `Written up.\n\n${filler(20)}`);
 }
 
+// ---------- an in-progress to-do past the eighth row ----------
+
+const TODOS_PROMPT = 'E2E transcript in-progress to-do past row 8';
+
+/** Claude's to-do list of twelve steps as TodoWrite writes it, `done` of them completed and the next in progress. */
+const todoList = (done) =>
+  Array.from({ length: 12 }, (_, i) => ({
+    content: `Step ${i + 1}`,
+    status: i < done ? 'completed' : i === done ? 'in_progress' : 'pending',
+    activeForm: `Doing step ${i + 1}`,
+  }));
+
+function todosLog(log) {
+  log.user(0, TODOS_PROMPT);
+  const todos = log.tool(5, 'TodoWrite', { todos: todoList(9) });
+  log.result(6, todos, 'Todos updated.');
+  log.text(10, 'On step 10 now.');
+}
+
 // ---------- compare a markdown file with before the session ----------
 
 const COMPARE_PROMPT = 'E2E transcript compare a markdown file';
@@ -1811,6 +1830,75 @@ export default {
         // and before the page kept the click to itself, VS Code's own handling of it scrolled the box by 4 px.
         const boxes = await scrolledWebviews(ctx.page);
         assert(!boxes.length, `the jump left the workbench's box around a webview scrolled: ${JSON.stringify(boxes)}`);
+      },
+    },
+    {
+      // Session details shows 8 rows of a list before Show more. The to-do in progress goes first under its own
+      // sub-heading, so it shows even when it is the 10th of 12, and it holds still while the pointer is on the list
+      // (SA-290).
+      name: 'transcript-todo-in-progress-past-eight',
+      prompt: TODOS_PROMPT,
+      log: (info) => logOf(info, todosLog),
+      async run(ctx) {
+        await openTranscript(ctx);
+        const log = logs.get(ctx.id);
+        if (!(await (await page(ctx)).$eval('body', (b) => b.classList.contains('side-open')))) await (await page(ctx)).click('#side-toggle');
+        await waitFor('the details panel to open', async () => (await page(ctx)).isVisible('#side-body'));
+        /** Where the to-do `text` is: its group, its place among the section's rows, whether it shows, and its state. */
+        const where = async (text) =>
+          (await page(ctx)).evaluate((text) => {
+            const section = document.querySelector('#side-body details[data-section="todos"]');
+            const row = [...(section?.querySelectorAll('.side-row.todo') ?? [])].find((r) => r.querySelector('.side-main')?.textContent === text);
+            if (!row) return undefined;
+            const li = row.closest('li');
+            return {
+              group: row.closest('.side-group')?.querySelector('.side-group-head')?.textContent || '',
+              index: [...section.querySelectorAll('.side-list > li')].indexOf(li),
+              shown: !li.hidden && row.getBoundingClientRect().height > 0,
+              status: ['done', 'active', 'pending'].find((s) => row.classList.contains(s)),
+              heads: [...section.querySelectorAll('.side-group-head')].map((h) => h.textContent),
+              groupNames: [...section.querySelectorAll('[role="group"]')].map((g) => document.getElementById(g.getAttribute('aria-labelledby'))?.textContent || ''),
+              more: section.querySelector('[data-more]')?.textContent || '',
+              count: section.querySelector('.side-count')?.textContent || '',
+            };
+          }, text);
+        let w;
+        const until = (what, check, timeout = 15_000) =>
+          waitFor(what, async () => {
+            w = await check();
+            return !!w;
+          }, timeout).catch((e) => {
+            throw new Error(`${e.message}: ${JSON.stringify(w)}`);
+          });
+        // Step 10 is in progress: first, under In progress, shown; Others holds the other eleven, 7 of them shown.
+        await until('step 10 to show first under In progress', async () => {
+          const r = await where('Step 10');
+          return r?.status === 'active' && r.group === 'In progress1' && r.index === 0 && r.shown ? r : undefined;
+        });
+        assert(w.count === '12', `the section's count reads ${w.count}`);
+        assert(JSON.stringify(w.heads) === '["In progress1","Others11"]' && JSON.stringify(w.groupNames) === JSON.stringify(w.heads),`the groups: ${JSON.stringify(w)}`);
+        assert(w.more === 'Show 4 more', `Show more reads "${w.more}"`);
+        // Step 10 is done and step 11 starts while the pointer is on step 10: it keeps its place, and step 11 stays
+        // where it was, behind Show more.
+        await (await page(ctx)).hover('#side-body details[data-section="todos"] .side-row.todo.active');
+        const from = log.lines.length;
+        const next = log.tool(20, 'TodoWrite', { todos: todoList(10) });
+        log.result(21, next, 'Todos updated.');
+        log.flush(ctx.s, from);
+        await until('step 10 to stay put under the pointer once done', async () => {
+          const r = await where('Step 10');
+          return r?.status === 'done' && r.group === 'In progress1' && r.index === 0 && r.shown ? r : undefined;
+        }, 20_000);
+        const held = await where('Step 11');
+        assert(held.status === 'active' && held.group === 'Others11' && !held.shown, `step 11 while held: ${JSON.stringify(held)}`);
+        // The pointer leaves: step 11 goes first, and step 10 back to its place, behind Show more.
+        await (await page(ctx)).hover('.hero h1');
+        await until('step 11 to go first once the pointer has left', async () => {
+          const r = await where('Step 11');
+          return r?.group === 'In progress1' && r.index === 0 && r.shown ? r : undefined;
+        }, 10_000);
+        const back = await where('Step 10');
+        assert(back.group === 'Others11' && back.index === 10 && !back.shown && back.more === 'Show 4 more', `step 10 once released: ${JSON.stringify(back)}`);
       },
     },
     {

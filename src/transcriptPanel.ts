@@ -4962,6 +4962,27 @@ export function renderSideSections(ins: SessionInsights, cwd: string, progress?:
       : undefined;
     return sideSection('agents', 'hubot', 'Subagents', rows.map((r) => r.html), true, '', groups);
   };
+  /**
+   * Claude's to-dos in the order it wrote them. While one is in progress (SA-290), the ones in progress go first
+   * under an In progress sub-heading, all shown, and the rest under Others, so the to-do Claude is on now is never
+   * behind Show more however long the list, grouped and held as the Subagents section is (subagentsSection).
+   */
+  const todosSection = () => {
+    const rows = ins.todos.map((t) => ({
+      html: `<li><div class="side-row static todo ${t.status}"><i class="codicon codicon-${TODO_ICONS[t.status]}" title="${TODO_LABELS[t.status]}"></i><span class="side-main">${escapeHtml(t.text)}</span></div></li>`,
+      active: t.status === 'active',
+    }));
+    const active = rows.filter((r) => r.active).map((r) => r.html);
+    const others = rows.filter((r) => !r.active).map((r) => r.html);
+    const groups: SideGroup[] | undefined = active.length
+      ? [
+          { key: 'active', label: 'In progress', rows: active, shown: active.length },
+          { key: 'others', label: 'Others', rows: others, shown: Math.max(0, SIDE_ROWS - active.length) },
+        ]
+      : undefined;
+    const done = ins.todos.filter((t) => t.status === 'done').length;
+    return sideSection('todos', 'checklist', `To-dos <span class="side-progress">${done} of ${ins.todos.length} done</span>`, rows.map((r) => r.html), true, '', groups);
+  };
 
   const sections = [
     sideSection(
@@ -5000,15 +5021,7 @@ export function renderSideSections(ins: SessionInsights, cwd: string, progress?:
         return `<li><button class="side-row" data-cmd="openUrl" data-arg="${escapeHtml(url)}" title="${escapeHtml(url)}"><span class="side-main">${escapeHtml(m ? `${m[1]}#${m[2]}` : url)}</span></button></li>`;
       }),
     ),
-    sideSection(
-      'todos',
-      'checklist',
-      `To-dos <span class="side-progress">${ins.todos.filter((t) => t.status === 'done').length} of ${ins.todos.length} done</span>`,
-      ins.todos.map(
-        (t) =>
-          `<li><div class="side-row static todo ${t.status}"><i class="codicon codicon-${TODO_ICONS[t.status]}" title="${TODO_LABELS[t.status]}"></i><span class="side-main">${escapeHtml(t.text)}</span></div></li>`,
-      ),
-    ),
+    todosSection(),
     sideSection(
       'skills',
       'sparkle',

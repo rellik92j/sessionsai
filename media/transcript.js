@@ -2004,7 +2004,7 @@
     const sections = saved.sections || {};
     side?.querySelectorAll('details[data-section]').forEach((d) => {
       if (d.dataset.section in sections) d.open = sections[d.dataset.section];
-      // A section held through a redraw (holdAgents) is wired already.
+      // A section held through a redraw (holdSection) is wired already.
       if (d.dataset.wired) return;
       d.dataset.wired = '1';
       d.addEventListener('toggle', () => {
@@ -3000,10 +3000,11 @@
       .map((d) => d.dataset.section);
     // A running subagent redraws the panel every second or so; whatever had the keyboard keeps it.
     const focus = sideFocus(sideBody);
-    const agents = sideBody.querySelector('details[data-section="agents"]');
-    const held = agents && (agents.matches(':hover') || agents.matches(':focus-within')) ? agents : null;
+    const held = Object.keys(HELD_SECTIONS)
+      .map((id) => sideBody.querySelector(`details[data-section="${id}"]`))
+      .filter((d) => d && (d.matches(':hover') || d.matches(':focus-within')));
     sideBody.innerHTML = html;
-    if (held) holdAgents(held, sideBody);
+    for (const d of held) holdSection(d, sideBody);
     for (const id of expanded) {
       const d = sideBody.querySelector(`details[data-section="${id}"]`);
       d?.querySelectorAll('[data-extra]').forEach((li) => (li.hidden = false));
@@ -3015,20 +3016,48 @@
   }
 
   /**
-   * While the pointer or the keyboard is in the Subagents section, a redraw keeps its rows where they are (SA-286):
-   * the section drawn before stays, each row in it swapped for its redrawn self, so a subagent that finishes stays in
-   * the Running group and one that starts goes after the last row shown, and nothing moves under the pointer. Once
-   * the pointer and the keyboard have left, the section is drawn afresh and the rows take their groups.
+   * The Session details sections that group their rows while some are live, and so hold still under the pointer
+   * (holdSection), by section id: each with the selector for a row's element and the key that finds the same row in a
+   * redraw. A subagent is keyed by its run id (SA-286); a to-do has no id, so by its text and, for a text written
+   * twice, which one it is (SA-290).
    */
-  function holdAgents(held, root) {
-    const fresh = root.querySelector('details[data-section="agents"]');
-    if (!fresh) return;
+  const HELD_SECTIONS = {
+    agents: { row: '.subagent-row[data-agent]', keys: (els) => els.map((b) => b.dataset.agent) },
+    todos: {
+      row: '.side-row.todo',
+      keys: (els) => {
+        const seen = new Map();
+        return els.map((el) => {
+          const text = el.querySelector('.side-main')?.textContent ?? '';
+          const n = (seen.get(text) ?? 0) + 1;
+          seen.set(text, n);
+          return `${n}\u0000${text}`;
+        });
+      },
+    },
+  };
+
+  /**
+   * While the pointer or the keyboard is in a section of HELD_SECTIONS, a redraw keeps its rows where they are
+   * (SA-286, SA-290): the section drawn before stays, each row in it swapped for its redrawn self, so a subagent that
+   * finishes stays in the Running group, a to-do that is done stays under In progress, and a new row goes after the
+   * last row shown, and nothing moves under the pointer. Once the pointer and the keyboard have left, the section is
+   * drawn afresh and the rows take their groups.
+   */
+  function holdSection(held, root) {
+    const spec = HELD_SECTIONS[held.dataset.section];
+    const fresh = root.querySelector(`details[data-section="${held.dataset.section}"]`);
+    if (!spec || !fresh) return;
     const rowOf = (el) => el.closest('li');
-    const freshRows = new Map([...fresh.querySelectorAll('.subagent-row[data-agent]')].map((b) => [b.dataset.agent, rowOf(b)]));
-    for (const b of [...held.querySelectorAll('.subagent-row[data-agent]')]) {
-      const li = rowOf(b);
-      const next = freshRows.get(b.dataset.agent);
-      freshRows.delete(b.dataset.agent);
+    const keyed = (section) => {
+      const els = [...section.querySelectorAll(spec.row)];
+      const keys = spec.keys(els);
+      return els.map((el, i) => [keys[i], rowOf(el)]);
+    };
+    const freshRows = new Map(keyed(fresh));
+    for (const [key, li] of keyed(held)) {
+      const next = freshRows.get(key);
+      freshRows.delete(key);
       if (!next) {
         li.remove();
         continue;

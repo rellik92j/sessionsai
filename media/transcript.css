@@ -1056,7 +1056,7 @@ body.side-open:not(.side-docked) .side { box-shadow: -8px 0 24px -12px var(--vsc
   text-align: center;
 }
 .side-list { list-style: none; margin: 0 0 6px; padding: 0; }
-/* Sub-headings inside a section, such as the Subagents section's Running and Done. */
+/* Sub-headings inside a section, such as the Subagents section's Running and Done, or the To-dos section's In progress and Others. */
 .side-group-head {
   display: flex;
   gap: 6px;

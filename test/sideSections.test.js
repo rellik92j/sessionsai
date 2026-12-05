@@ -124,3 +124,56 @@ test('Session details: the other sections are drawn the same whether or not a su
   assert.match(others(busy), /Show 2 more/);
   assert.match(others(busy), /Show 1 more/);
 });
+
+// The To-dos section (SA-290): the to-do in progress goes first under its own sub-heading, as running subagents do.
+const todosOf = (html) => /<details class="side-section" data-section="todos"[\s\S]*?<\/details>/.exec(html)?.[0] ?? '';
+/** `n` to-dos in the order Claude wrote them, the first `done` done and the ones at `active` (1-based) in progress. */
+const todos = (n, done, active = []) =>
+  Array.from({ length: n }, (_, i) => ({ text: `Step ${i + 1}`, status: active.includes(i + 1) ? 'active' : i < done ? 'done' : 'pending' }));
+const todoGroup = (html, key) => {
+  const m = new RegExp(`<div class="side-group" role="group" aria-labelledby="side-todos-${key}"><div class="side-group-head" id="side-todos-${key}">([\\w ]+)<span>(\\d+)</span></div><ul class="side-list">([\\s\\S]*?)</ul></div>`).exec(html);
+  return m && { label: m[1], count: Number(m[2]), rows: rows(m[3]) };
+};
+
+test('To-dos: with 12 and the 10th in progress, it shows first under In progress, and Others shows the rest of 8', () => {
+  const html = todosOf(renderSideSections(insights({ todos: todos(12, 9, [10]) }), ''));
+  assert.match(html, /<span class="side-count">12<\/span>/, 'the heading counts all of them');
+  assert.match(html, /To-dos <span class="side-progress">9 of 12 done<\/span>/);
+  assert.deepEqual(todoGroup(html, 'active'), { label: 'In progress', count: 1, rows: [['Step 10', false]] });
+  assert.match(html, /<div class="side-row static todo active"><i class="codicon codicon-circle-large-filled" title="In progress"><\/i><span class="side-main">Step 10<\/span>/);
+  const others = todoGroup(html, 'others');
+  assert.equal(others.label, 'Others');
+  assert.equal(others.count, 11);
+  // Written order kept; 8 rows shown in all, so 7 of Others, then the 4 others behind Show more.
+  assert.deepEqual(
+    others.rows,
+    [1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12].map((n, i) => [`Step ${n}`, i >= 7]),
+  );
+  assert.match(html, /<button class="side-more" data-more>Show 4 more<\/button>/);
+});
+
+test('To-dos: with none in progress, the section is drawn exactly as before', () => {
+  const icons = { done: 'pass-filled', active: 'circle-large-filled', pending: 'circle-large-outline' };
+  const labels = { done: 'Done', active: 'In progress', pending: 'Not started' };
+  for (const list of [todos(12, 12), todos(12, 5), todos(3, 1)]) {
+    const html = todosOf(renderSideSections(insights({ todos: list }), ''));
+    const before = `<details class="side-section" data-section="todos" open>
+      <summary><i class="codicon codicon-checklist"></i><span>To-dos <span class="side-progress">${list.filter((t) => t.status === 'done').length} of ${list.length} done</span></span><span class="side-count">${list.length}</span></summary>
+      <ul class="side-list">${list.map((t, i) => `<li${i < 8 ? '' : ' hidden data-extra'}><div class="side-row static todo ${t.status}"><i class="codicon codicon-${icons[t.status]}" title="${labels[t.status]}"></i><span class="side-main">${t.text}</span></div></li>`).join('')}</ul>
+      ${list.length > 8 ? `<button class="side-more" data-more>Show ${list.length - 8} more</button>` : ''}
+    </details>`;
+    assert.equal(html, before);
+  }
+});
+
+test('To-dos: the other sections are drawn the same whether or not a to-do is in progress', () => {
+  const base = {
+    subagents: subagents(12),
+    commands: Array.from({ length: 10 }, (_, i) => ({ name: `/cmd${i}`, count: 1 })),
+  };
+  const others = (html) => html.replace(todosOf(html), '');
+  const idle = renderSideSections(insights({ ...base, todos: todos(12, 9) }), '', progress([]));
+  const busy = renderSideSections(insights({ ...base, todos: todos(12, 9, [10]) }), '', progress([]));
+  assert.equal(others(busy), others(idle));
+  assert.doesNotMatch(others(busy), /side-group/);
+});
