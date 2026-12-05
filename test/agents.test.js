@@ -106,6 +106,9 @@ test('Claude Code arguments with and without an agent', () => {
   // Resuming drops the agent: Claude Code ignores --agent with --resume.
   assert.deepEqual(claudeResumeArgs('id-1', {}, 'next'), ['--resume', 'id-1', 'next']);
   assert.deepEqual(claudeResumeArgs('id-1', { model: 'haiku', effort: 'low', agent: 'planner' }, 'next'), ['--resume', 'id-1', '--model', 'haiku', '--effort', 'low', 'next']);
+  // No message (Continue in terminal, SA-218): the CLI opens at its prompt. An empty message is still one.
+  assert.deepEqual(claudeResumeArgs('id-1', { model: 'haiku' }), ['--resume', 'id-1', '--model', 'haiku']);
+  assert.deepEqual(claudeResumeArgs('id-1', {}, ''), ['--resume', 'id-1', '']);
 });
 
 test('a blank Claude Code session: only the chosen overrides, in model, effort, agent order, no name or prompt', () => {

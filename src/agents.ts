@@ -150,10 +150,10 @@ export function claudeNewSessionArgs(overrides: Overrides, name: string, prompt:
 }
 
 /**
- * Arguments that resume Claude Code session `id` with `message` as its next prompt. No `--agent`: Claude Code 2.1.332
- * accepts it alongside `--resume` but ignores it (an unknown agent name isn't even rejected), so offering it would
- * promise something that doesn't happen.
+ * Arguments that resume Claude Code session `id` with `message` as its next prompt, or with none, so the CLI opens at
+ * its prompt (Continue in terminal, SA-218). No `--agent`: Claude Code 2.1.332 accepts it alongside `--resume` but
+ * ignores it (an unknown agent name isn't even rejected), so offering it would promise something that doesn't happen.
  */
-export function claudeResumeArgs(id: string, overrides: Overrides, message: string): string[] {
-  return ['--resume', id, ...claudeOverrideArgs({ ...overrides, agent: undefined }), message];
+export function claudeResumeArgs(id: string, overrides: Overrides, message?: string): string[] {
+  return ['--resume', id, ...claudeOverrideArgs({ ...overrides, agent: undefined }), ...(message === undefined ? [] : [message])];
 }

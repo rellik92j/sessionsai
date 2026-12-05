@@ -181,6 +181,31 @@ function claudeCommandParts(): string[] {
   return existsSync(command) ? [command] : command.split(/\s+/);
 }
 
+/**
+ * The folder a CLI session resumes in, or undefined when it is gone, after warning that resuming may then fail: each
+ * CLI looks its sessions up by folder.
+ */
+function resumeFolder(session: SessionInfo): string | undefined {
+  const cwd = projectPath(session);
+  if (cwd && existsSync(cwd)) {
+    return cwd;
+  }
+  vscode.window.showWarningMessage(
+    `The session's folder no longer exists (${cwd || 'unknown'}). ${SOURCES[sourceOf(session)].label} looks sessions up by folder, so resuming may fail.`,
+  );
+  return undefined;
+}
+
+/** A terminal whose own process is Claude Code, started with `args`, in `cwd`, named for the session. */
+function claudeResumeTerminal(session: SessionInfo, cwd: string | undefined, args: string[]): vscode.Terminal {
+  const [shellPath, ...shellArgs] = claudeCommandParts();
+  return vscode.window.createTerminal({
+    ...claudeTerminalOptions(`${SOURCES[sourceOf(session)].label} · ${session.title.slice(0, 40)}`, cwd),
+    shellPath,
+    shellArgs: [...shellArgs, ...args],
+  });
+}
+
 /** `git status --short --branch` in the folder, or undefined when it isn't a repository or git isn't available. */
 function gitStatus(cwd: string): Promise<string | undefined> {
   return new Promise((resolve) => {
@@ -209,6 +234,7 @@ export function activate(context: vscode.ExtensionContext): void {
   const transcripts = new TranscriptPanels(context.extensionUri, hasClaudeCode, model, composerTarget, {
     rememberTarget: (s, target) => void context.globalState?.update(composerKey(s), target),
     terminalFor: openTerminal,
+    continueInTerminal: (s, overrides) => continueInTerminal(s, overrides),
     live,
     limits: {
       load: () => context.globalState?.get(USAGE_LIMITS_KEY),
@@ -234,9 +260,10 @@ export function activate(context: vscode.ExtensionContext): void {
   /**
    * A session a transcript tab is chatting with has a writer already; resuming it elsewhere as well would fork its log
    * (doc section 8). Asks to end the chat first; while Claude is still replying there, offers to wait for the reply or
-   * to stop it now. True when the session is free to resume.
+   * to stop it now. True when the session is free to resume. `ask`: false when the tab's own action is what ends the
+   * chat (Continue in terminal, SA-218), so an idle chat ends without asking; a running reply is still asked about.
    */
-  const freeFromChat = async (session: SessionInfo): Promise<boolean> => {
+  const freeFromChat = async (session: SessionInfo, ask = true): Promise<boolean> => {
     if (!transcripts.chatHolds(session)) {
       return true;
     }
@@ -274,6 +301,10 @@ export function activate(context: vscode.ExtensionContext): void {
             });
           }),
       );
+    }
+    if (!ask) {
+      await transcripts.endChat(session);
+      return true;
     }
     const choice = await vscode.window.showWarningMessage(
       `"${session.title}" is being chatted with in its transcript tab. Resuming it somewhere else at the same time would put two ${tool} processes on one session, and they fork its log.`,
@@ -500,6 +531,8 @@ export function activate(context: vscode.ExtensionContext): void {
           sessionTerminals.delete(id);
         }
       }
+      // A session sent there from its tab (Continue in terminal, SA-218) comes back to Chat here.
+      transcripts.terminalEnded(t);
     }),
   );
 
@@ -567,17 +600,11 @@ export function activate(context: vscode.ExtensionContext): void {
       return false;
     }
     const tool = SOURCES[sourceOf(session)].label;
-    const cwd = projectPath(session);
-    const hasCwd = !!cwd && existsSync(cwd);
-    if (!hasCwd) {
-      vscode.window.showWarningMessage(
-        `The session's folder no longer exists (${cwd || 'unknown'}). ${tool} looks sessions up by folder, so resuming may fail.`,
-      );
-    }
+    const cwd = resumeFolder(session);
     const terminal = vscode.window.createTerminal(
       claudeTerminalOptions(
         `${tool} · ${session.title.slice(0, 40)}`,
-        hasCwd ? cwd : undefined,
+        cwd,
         isClaude(session) ? undefined : new vscode.ThemeIcon(SOURCES[sourceOf(session)].icon),
       ),
     );
@@ -608,22 +635,11 @@ export function activate(context: vscode.ExtensionContext): void {
       return false;
     }
     const tool = SOURCES[sourceOf(session)].label;
-    const cwd = projectPath(session);
-    const hasCwd = !!cwd && existsSync(cwd);
-    if (!hasCwd) {
-      vscode.window.showWarningMessage(
-        `The session's folder no longer exists (${cwd || 'unknown'}). ${tool} looks sessions up by folder, so resuming may fail.`,
-      );
-    }
+    const cwd = resumeFolder(session);
     const name = `${tool} · ${session.title.slice(0, 40)}`;
     let terminal: vscode.Terminal;
     if (isClaude(session)) {
-      const [shellPath, ...shellArgs] = claudeCommandParts();
-      terminal = vscode.window.createTerminal({
-        ...claudeTerminalOptions(name, hasCwd ? cwd : undefined),
-        shellPath,
-        shellArgs: [...shellArgs, ...claudeResumeArgs(session.id, overrides, message)],
-      });
+      terminal = claudeResumeTerminal(session, cwd, claudeResumeArgs(session.id, overrides, message));
     } else {
       const quote = (s: string) => `"${s}"`;
       let prompt = message;
@@ -652,13 +668,41 @@ export function activate(context: vscode.ExtensionContext): void {
         quote(prompt),
       ];
       terminal = vscode.window.createTerminal(
-        claudeTerminalOptions(name, hasCwd ? cwd : undefined, new vscode.ThemeIcon(SOURCES['copilot-cli'].icon)),
+        claudeTerminalOptions(name, cwd, new vscode.ThemeIcon(SOURCES['copilot-cli'].icon)),
       );
       terminal.sendText(`${command} ${args.join(' ')}`);
     }
     sessionTerminals.set(key, terminal);
     terminal.show();
     return true;
+  };
+
+  /**
+   * Continue in terminal, from a Claude Code transcript tab's ⌃ menu (SA-218). Unlike Resume, which types the command
+   * into a shell, Claude Code runs as the terminal's own process: /exit there, or a crash, ends the terminal, which is
+   * how the tab knows the session is free to come back to Chat here. The same checks as Resume, except that ending an
+   * idle chat is not asked about, since ending it is what the user just chose. Resolves to the terminal; to 'shown'
+   * when one already had the session (brought forward instead); or to undefined when refused or cancelled.
+   */
+  const continueInTerminal = async (session: SessionInfo, overrides: Overrides): Promise<vscode.Terminal | 'shown' | undefined> => {
+    if (!isClaude(session) || refusesUnsafeId(session)) {
+      return undefined;
+    }
+    const existing = openTerminal(session);
+    if (existing) {
+      existing.show();
+      return 'shown';
+    }
+    if (!(await freeFromChat(session, false))) {
+      return undefined;
+    }
+    if (!(await notLiveElsewhere(session, 'Resume', 'Resuming it in a terminal'))) {
+      return undefined;
+    }
+    const terminal = claudeResumeTerminal(session, resumeFolder(session), claudeResumeArgs(session.id, overrides));
+    sessionTerminals.set(sessionKey(session), terminal);
+    terminal.show();
+    return terminal;
   };
 
   /**

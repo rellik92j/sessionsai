@@ -4,7 +4,7 @@
 
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { assert, chatHere, chatPicker, chatPickerEntries, chatPickerText, click, clickMenuItem, events, frameWith, logPath, logText, logged, MARKDOWN_PREVIEW, markdownPreviewOpen, modal, openChatPicker, openCommandPalette, openTranscript, pickChatOption, pickModeAndSendAtOnce, resetWorkbench, send, sidebar, sidebarMenu, tab, textDiffShows, tooltipDelay, tooltipState, transcript, waitEvent, waitFor, waitForKeyboard, waitInTranscript, withEditorAssociations } from '../harness.mjs';
+import { assert, chatHere, chatPicker, chatPickerEntries, chatPickerText, click, clickMenuItem, events, frameWith, logPath, logText, logged, MARKDOWN_PREVIEW, markdownPreviewOpen, modal, openChatPicker, openCommandPalette, openTranscript, pickChatOption, pickModeAndSendAtOnce, resetWorkbench, send, sidebar, sidebarMenu, tab, textDiffShows, tooltipDelay, tooltipState, transcript, waitEvent, waitFor, waitForKeyboard, waitInTranscript, withEditorAssociations, withTerminalStayingUp } from '../harness.mjs';
 
 const FIRST_LINE = 'Line 2 of the stand-in reply.';
 const LAST_LINE = 'Line 12 of the stand-in reply. Done.';
@@ -1533,6 +1533,147 @@ const copilotUsers = (ctx) =>
     .map((l) => JSON.parse(l).data.content);
 const starts = (ctx) => events(ctx.s, ctx.id).filter((e) => e.event === 'start');
 const toastText = (ctx) => ctx.page.locator('.notifications-toasts .notification-toast').allTextContents().then((t) => t.join('\n'));
+
+// ---------- Continue in terminal and back (SA-218) ----------
+
+const OUT_NOTICE = /This session is open in a terminal\. Come back here to carry on chatting\./;
+const BACK_BUTTON = '#chat-live .tab-notice button[data-notice="backToChat"]';
+const SHOW_BUTTON = '#chat-live .tab-notice button[data-notice="showTerminal"]';
+const tabNoticeText = async (ctx) => (await transcript(ctx)).$eval('#chat-live', (el) => el.querySelector('.tab-notice')?.textContent || '');
+/** The terminal's editor tab, named after the session as Continue in terminal names it. */
+const terminalTab = (ctx) => ctx.page.locator('.tabs-container .tab', { hasText: `Claude Code · ${ctx.title.slice(0, 40)}` }).first();
+
+/**
+ * Continue in terminal from the ⌃ menu next to Send: returns the terminal stub's `terminal-up` event (the stub stays
+ * up, withTerminalStayingUp) once it is at its prompt, with the out notice and both its buttons on the page.
+ */
+async function goToTerminal(ctx) {
+  const since = (events(ctx.s).at(-1)?.i ?? -1) + 1;
+  const frame = await transcript(ctx);
+  if (await frame.$eval('#composer-menu', (m) => m.hidden)) await frame.click('#composer-more');
+  assert(
+    (await frame.$eval('#composer-menu [data-to-terminal]', (b) => b.textContent.trim())) === 'Continue in terminal',
+    'the ⌃ menu has no Continue in terminal',
+  );
+  await frame.click('#composer-menu [data-to-terminal]');
+  const up = await waitFor('the terminal to start Claude Code', () => events(ctx.s, ctx.id).find((e) => e.event === 'terminal-up' && e.i >= since), 20_000);
+  const resumed = events(ctx.s, ctx.id).find((e) => e.event === 'terminal-resume' && e.i >= since);
+  assert(resumed && resumed.argv.slice(-2).join(' ') === `--resume ${ctx.id}`, `the terminal ran ${JSON.stringify(resumed?.argv)}`);
+  await waitFor('the notice that the session is in a terminal', async () => OUT_NOTICE.test(await tabNoticeText(ctx)), 10_000);
+  const f = await transcript(ctx);
+  assert((await f.$eval(SHOW_BUTTON, (b) => b.textContent.trim())) === 'Show Terminal', 'the notice has no Show Terminal');
+  assert((await f.$eval(BACK_BUTTON, (b) => b.textContent.trim())) === 'Back to chat here', 'the notice has no Back to chat here');
+  return up;
+}
+
+/** Waits for the session to be back in Chat here: the notice gone, the chat bar showing, and the keyboard in the box. */
+async function backInChat(ctx) {
+  await waitFor('the notice to go', async () => !(await tabNoticeText(ctx)), 15_000);
+  await waitFor('Chat here to be picked', async () => (await transcript(ctx)).$eval('#chat-bar', (el) => !el.hidden), 5_000);
+  await waitFor('the box to have the keyboard', async () => (await transcript(ctx)).evaluate(() => document.activeElement?.id === 'composer-input'), 5_000).catch(async (err) => {
+    const page = await (await transcript(ctx)).evaluate(() => ({ active: document.activeElement?.id || document.activeElement?.tagName, hasFocus: document.hasFocus() }));
+    const workbench = await ctx.page.evaluate(() => document.activeElement?.className || document.activeElement?.tagName);
+    throw new Error(`${err.message}; page ${JSON.stringify(page)}, workbench "${workbench}"`);
+  });
+}
+
+/** Sets the status the stand-in terminal's registry file gives its process: 'busy' or 'idle'. */
+function terminalStatus(up, status) {
+  const entry = JSON.parse(readFileSync(up.entry, 'utf8'));
+  writeFileSync(up.entry, JSON.stringify({ ...entry, status, updatedAt: Date.now() }));
+}
+
+const TERMINAL_ROUND_TRIP_SCENARIOS = [
+  {
+    name: 'terminal-round-trip',
+    prompt: 'E2E Continue in terminal and back to Chat here',
+    async run(ctx) {
+      await withTerminalStayingUp(ctx, async () => {
+        const kept = 'Typed before going to the terminal.';
+        const frame = await openTranscript(ctx);
+        await chatHere(frame);
+        await send(frame, 'Hello before the terminal.');
+        await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 20_000);
+        await (await transcript(ctx)).fill('#composer-input', kept);
+        // Out: the idle chat ends without a question, and Claude Code starts in the terminal only after it has exited.
+        await goToTerminal(ctx);
+        const exit = events(ctx.s, ctx.id).filter((e) => e.event === 'exit').at(-1);
+        const resumed = events(ctx.s, ctx.id).filter((e) => e.event === 'terminal-resume').at(-1);
+        assert(exit && exit.i < resumed.i, 'the terminal started before the chat process exited');
+        assert(!(await ctx.page.locator('.monaco-dialog-box').count()), 'a modal asked before ending an idle chat');
+        assert((await composerText(ctx)) === kept, `the box holds "${await composerText(ctx)}"`);
+        assert((await terminalTab(ctx).count()) === 1, 'no terminal tab');
+        // While out, Enter keeps the text in the box, unsent, and starts nothing.
+        const started = starts(ctx).length;
+        await (await transcript(ctx)).press('#composer-input', 'Enter');
+        await new Promise((r) => setTimeout(r, 1_000));
+        assert((await composerText(ctx)) === kept, `the box holds "${await composerText(ctx)}" after Enter while out`);
+        assert(starts(ctx).length === started, 'a chat process started while the session was in the terminal');
+        assert(OUT_NOTICE.test(await tabNoticeText(ctx)), 'the notice went');
+        // Back: /exit reaches the terminal's Claude Code, it exits, and Chat here is ready with the text still there.
+        await click(ctx, BACK_BUTTON);
+        await waitEvent(ctx.s, ctx.id, 'terminal-input', (e) => e.text === '/exit', 10_000);
+        await waitEvent(ctx.s, ctx.id, 'terminal-exit', undefined, 10_000);
+        await backInChat(ctx);
+        assert((await composerText(ctx)) === kept, `the box holds "${await composerText(ctx)}" after coming back`);
+        // The next message resumes the session in a new chat process.
+        await (await transcript(ctx)).press('#composer-input', 'Enter');
+        await waitFor('a new chat to start', () => starts(ctx).length === started + 1, 20_000);
+        assert(argAfter(starts(ctx).at(-1).args, '--resume') === ctx.id, `the chat started with ${JSON.stringify(starts(ctx).at(-1).args)}`);
+        await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text === kept, 20_000);
+        await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 20_000);
+      });
+    },
+  },
+  {
+    name: 'terminal-round-trip-busy-exit-when-done',
+    prompt: 'E2E Back to chat here while the terminal is busy',
+    async run(ctx) {
+      await withTerminalStayingUp(ctx, async () => {
+        const frame = await openTranscript(ctx);
+        await chatHere(frame);
+        const up = await goToTerminal(ctx);
+        terminalStatus(up, 'busy');
+        await click(ctx, BACK_BUTTON);
+        // Busy: asked first; Exit When Done waits, and /exit goes only once the process is idle.
+        const box = await modal(ctx, 'still working in the terminal');
+        await box.locator('.monaco-button', { hasText: 'Exit When Done' }).click();
+        await new Promise((r) => setTimeout(r, 2_000));
+        assert(!events(ctx.s, ctx.id).some((e) => e.event === 'terminal-input'), 'something was typed into the busy terminal');
+        assert(OUT_NOTICE.test(await tabNoticeText(ctx)) || /Waiting for Claude Code/.test(await tabNoticeText(ctx)), 'the notice went while it worked');
+        terminalStatus(up, 'idle');
+        await waitEvent(ctx.s, ctx.id, 'terminal-input', (e) => e.text === '/exit', 15_000);
+        await waitEvent(ctx.s, ctx.id, 'terminal-exit', undefined, 10_000);
+        await backInChat(ctx);
+      });
+    },
+  },
+  {
+    name: 'terminal-round-trip-closed-by-hand',
+    prompt: 'E2E close the Continue in terminal terminal by hand',
+    async run(ctx) {
+      await withTerminalStayingUp(ctx, async () => {
+        const frame = await openTranscript(ctx);
+        await chatHere(frame);
+        await goToTerminal(ctx);
+        // Show Terminal brings it forward; the notice stays.
+        await click(ctx, SHOW_BUTTON);
+        await waitFor('the terminal to have the keyboard', () => ctx.page.evaluate(() => !!document.activeElement?.closest('.terminal-wrapper, .xterm')), 5_000);
+        assert(OUT_NOTICE.test(await tabNoticeText(ctx)), 'Show Terminal took the notice away');
+        // Closed by hand with its tab's close button: the session comes back the same way, with no note.
+        const t = terminalTab(ctx);
+        await t.hover();
+        await t.locator('.tab-actions .action-label').first().click();
+        await waitFor('the terminal tab to close', async () => (await t.count()) === 0, 5_000);
+        await backInChat(ctx);
+        assert(!events(ctx.s, ctx.id).some((e) => e.event === 'terminal-input'), 'something was typed into the terminal');
+        // Chat here works again.
+        await send(await transcript(ctx), 'Hello after closing the terminal.');
+        await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 20_000);
+      });
+    },
+  },
+];
 
 const COPILOT_SCENARIOS = [
   {
@@ -6461,6 +6602,7 @@ const SCENARIOS = [
       await chatHere(frame);
     },
   },
+  ...TERMINAL_ROUND_TRIP_SCENARIOS,
   ...LIVE_SCENARIOS,
   ...COPILOT_SCENARIOS,
 ];
