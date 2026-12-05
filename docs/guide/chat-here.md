@@ -70,7 +70,7 @@ It works for a subagent Claude waits on and for one started in the background. S
 
 The button says **Stopping…** until Claude Code confirms the stop. The card then says **stopped**. If the subagent finished on its own first, a message says there was nothing to stop.
 
-A subagent can be stopped only from the window where the session runs in Chat here. For a session open in a terminal, in the Claude Code chat or in another window, the card, row and notice have no Stop. The run's tab shows its Stop turned off, and hovering it says why. Once a subagent has finished, there's nothing to stop.
+A subagent can be stopped only from the window where the session runs in Chat here. For a session open in a terminal, in the Claude Code chat or in another window, the card, row and notice have no Stop, even if you also chat with it here. The run's tab shows its Stop turned off, and hovering it says why. Once a subagent has finished, there's nothing to stop.
 
 ### Stopping a background shell
 

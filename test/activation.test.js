@@ -7700,6 +7700,234 @@ test("a foreground subagent still running shows as running on its card and Agent
   }
 });
 
+test("a run's view offers no Stop, its own or its nested run's, without this window's chat or while another process has the session; its nested card follows its log (SA-302)", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-nested-stop-'));
+  const projectsDir = path.join(root, 'claude');
+  const registry = path.join(root, 'sessions');
+  const repo = path.join(root, 'repo');
+  const noSources = path.join(root, 'none');
+  const id = '3c3c3c3c-1111-4222-8333-944455556666';
+  const OUTER = 'a3020000000000001';
+  const INNER = 'a3020000000000002';
+  const FIXTURE_ID = '0e0e0e0e-1111-4222-8333-944455556666';
+  // The nested run's log: the shapes of subagent-progress.jsonl, under this run's ids.
+  const innerLines = fs
+    .readFileSync(path.join(__dirname, 'fixtures', 'claude-code', 'subagent-progress.jsonl'), 'utf8')
+    .split(FIXTURE_ID)
+    .join(id)
+    .split('a7777777777777777')
+    .join(INNER)
+    .split('\n')
+    .filter(Boolean);
+  // A stand-in for claude.exe that answers each message and stays up until its stdin closes.
+  const standIn = path.join(root, 'stand-in.js');
+  fs.writeFileSync(
+    standIn,
+    `let buf = '';
+const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+process.stdin.on('data', (d) => {
+  buf += d;
+  let i;
+  while ((i = buf.indexOf('\\n')) >= 0) {
+    const line = buf.slice(0, i);
+    buf = buf.slice(i + 1);
+    let msg;
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (msg.type === 'user') {
+      out({ type: 'result', subtype: 'success', is_error: false, result: 'ok', duration_ms: 5 });
+    }
+  }
+});
+process.stdin.on('end', () => process.exit(0));
+setInterval(() => {}, 1000);
+`,
+  );
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const spawned = [];
+  cp.spawn = (exe, args, opts) => {
+    if (exe !== process.execPath || !args.includes('--input-format')) {
+      return realSpawn(exe, args, opts);
+    }
+    const child = realSpawn(process.execPath, [standIn], opts);
+    spawned.push(child);
+    return child;
+  };
+  try {
+    const dir = path.join(projectsDir, 'C--repo');
+    const common = { sessionId: id, cwd: 'C:\\repo', version: '2.1.332' };
+    const agentCall = (agentId, callId, description, uuid) => ({
+      ...common,
+      ...(agentId ? { isSidechain: true, agentId } : { isSidechain: false }),
+      type: 'assistant',
+      message: {
+        id: `msg_${uuid}`,
+        role: 'assistant',
+        model: 'claude-opus-4-1',
+        content: [{ type: 'tool_use', id: callId, name: 'Agent', input: { subagent_type: 'general-purpose', description, prompt: `${description}, please.` } }],
+        stop_reason: 'tool_use',
+        usage: { input_tokens: 3, output_tokens: 5 },
+      },
+      uuid,
+      timestamp: '2026-10-05T09:59:59.000Z',
+    });
+    // The main session waits on the outer run, a foreground call, and the outer run on the nested one.
+    writeSession(dir, id, [
+      { ...common, isSidechain: false, type: 'user', message: { role: 'user', content: 'Plan the release.' }, uuid: 'm1', timestamp: '2026-10-05T09:59:50.000Z' },
+      agentCall(undefined, 'toolu_outer', 'Plan the release', 'm2'),
+    ]);
+    const sub = path.join(dir, id, 'subagents');
+    fs.mkdirSync(sub, { recursive: true });
+    fs.writeFileSync(
+      path.join(sub, `agent-${OUTER}.jsonl`),
+      [
+        { ...common, isSidechain: true, agentId: OUTER, type: 'user', message: { role: 'user', content: 'Plan the release, please.' }, uuid: 'o1', timestamp: '2026-10-05T09:59:55.000Z' },
+        agentCall(OUTER, 'toolu_nested', 'Find the token counting', 'o2'),
+      ]
+        .map((r) => JSON.stringify(r))
+        .join('\n') + '\n',
+    );
+    fs.writeFileSync(path.join(sub, `agent-${OUTER}.meta.json`), JSON.stringify({ agentType: 'general-purpose', isBuiltIn: true, description: 'Plan the release', toolUseId: 'toolu_outer', spawnDepth: 1 }));
+    const innerLog = path.join(sub, `agent-${INNER}.jsonl`);
+    fs.writeFileSync(innerLog, innerLines.slice(0, 6).join('\n') + '\n');
+    fs.writeFileSync(
+      path.join(sub, `agent-${INNER}.meta.json`),
+      JSON.stringify({ agentType: 'general-purpose', isBuiltIn: true, description: 'Find the token counting', toolUseId: 'toolu_nested', parentAgentId: OUTER, spawnDepth: 2 }),
+    );
+    relocate(dir, 'C:\\repo', repo);
+    // Old enough that Chat here does not take the log for one being written elsewhere.
+    const old = new Date(Date.now() - 600_000);
+    fs.utimesSync(path.join(dir, `${id}.jsonl`), old, old);
+    fs.mkdirSync(registry, { recursive: true });
+    const regFile = path.join(registry, `${process.pid}.json`);
+    const entry = { pid: process.pid, sessionId: id, cwd: repo, startedAt: Date.parse('2026-10-05T09:00:00.000Z'), kind: 'interactive', entrypoint: 'cli', status: 'busy' };
+    const state = {
+      projectsDir,
+      config: { copilotDir: noSources, vscodeUserDir: noSources, claudeCommand: process.execPath },
+      extensions: { 'anthropic.claude-code': { extensionUri: { fsPath: noSources } } },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    // Each panel's own posts, as the run's and the session's pages are told apart here.
+    const postsOf = new Map();
+    state.onPanel = (p) => {
+      const list = [];
+      postsOf.set(p, list);
+      const post = p.webview.postMessage;
+      p.webview.postMessage = async (m) => (list.push(m), post(m));
+    };
+    const { vscode } = await activateWithSidebar(state);
+    const warnings = [];
+    vscode.window.showWarningMessage = async (m, ...items) => (warnings.push(m), items.find((i) => i === 'Chat Anyway'));
+    const regWatcher = () => state.watchers.find((w) => !w.disposed && w.pattern.base.fsPath === registry);
+    const liveChanged = () => regWatcher().change.forEach((f) => f());
+
+    /** The nested run's card in `html`: from its message to the next one. */
+    const cardOf = (html) => {
+      const at = html.indexOf('<span class="subagent-desc">Find the token counting</span>');
+      if (at < 0) {
+        return '';
+      }
+      const start = html.lastIndexOf('<div class="msg subagent', at);
+      const end = html.indexOf('<div class="msg ', at);
+      return html.slice(start, end < 0 ? undefined : end);
+    };
+    /** The nested card and the run's own Stop as `panel` shows them now: its page, then what was posted to it since. */
+    const runView = (panel) => {
+      const posts = postsOf.get(panel);
+      const patched = posts.filter((m) => m.type === 'update' && m.patch).flatMap((m) => m.patch.blocks.map((b) => cardOf(b.html))).filter(Boolean);
+      const stopState = posts.filter((m) => m.type === 'runStopState').at(-1);
+      return {
+        card: patched.at(-1) ?? cardOf(panel.webview.html),
+        stop: stopState ? stopState.blocked : /id="run-stop"[^>]*data-blocked="([^"]*)"/.exec(panel.webview.html)?.[1],
+      };
+    };
+    const NO_CHAT = /not running in Chat here in this window/;
+    const STOP_ON_CARD = new RegExp(`class="[^"]*subagent-stop[^"]*"[^>]*data-arg="${INNER}"`);
+
+    // (a) No chat in this window and no process with the session: neither the nested card nor the run offers a Stop.
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${id}` });
+    const first = state.panels[0];
+    await first.onMessage({ command: 'openSubagent', arg: OUTER });
+    assert.match(first.webview.html, /id="run-stop"/, "the outer run's view is open");
+    let v = runView(first);
+    assert.ok(v.card, 'the nested run has its card in the run view');
+    assert.match(v.card, new RegExp(`data-arg="${INNER}"`), "the card carries the nested run's agent id");
+    assert.doesNotMatch(v.card, STOP_ON_CARD);
+    assert.match(v.stop, NO_CHAT);
+
+    // (b) The session open in another Claude Code process (a terminal's): the nested run runs, and still no Stop.
+    fs.writeFileSync(regFile, JSON.stringify(entry));
+    liveChanged();
+    await waitFor(() => /class="pill subagent-pill running"/.test(runView(first).card), 'the nested card to show it running');
+    v = runView(first);
+    assert.doesNotMatch(v.card, STOP_ON_CARD);
+    assert.match(v.stop, NO_CHAT);
+
+    // (c) A chat here as well, started anyway: this window's chat is up, but the process that runs the subagents is the
+    // other one, so the run's own Stop stays off as the card's does, and a press anyway asks nothing.
+    await first.onMessage({ command: 'openParent' });
+    const handled = first.onMessage({ command: 'chatSend', text: 'hello' });
+    await waitFor(() => postsOf.get(first).some((m) => m.type === 'sent' || m.type === 'sendFailed'), 'the message to be sent');
+    await handled;
+    assert.ok(postsOf.get(first).some((m) => m.type === 'sent'), 'the chat started');
+    assert.ok(warnings.some((w) => /Chatting here as well/.test(w)), 'it asked first');
+    assert.equal(spawned.length, 1);
+    await first.onMessage({ command: 'openSubagent', arg: OUTER });
+    const run = state.panels.at(-1);
+    assert.notEqual(run, first, "the chat's tab stays; the run opens beside it");
+    await waitFor(() => /class="pill subagent-pill running"/.test(runView(run).card), 'the nested card to show it running');
+    v = runView(run);
+    assert.doesNotMatch(v.card, STOP_ON_CARD);
+    assert.match(v.stop, NO_CHAT, "the run's own Stop follows the card's rule");
+    warnings.length = 0;
+    state.infos.length = 0;
+    await run.onMessage({ command: 'stopSubagent', arg: OUTER });
+    await run.onMessage({ command: 'stopSubagent', arg: INNER });
+    assert.deepEqual(warnings, [], 'no confirm opened');
+    assert.equal(state.infos.filter((m) => NO_CHAT.test(m)).length, 2, `each press says why: ${JSON.stringify(state.infos)}`);
+
+    // (d) The other process exits: this window's chat is the session's only one, so both Stops come on.
+    fs.rmSync(regFile);
+    liveChanged();
+    await waitFor(() => STOP_ON_CARD.test(runView(run).card), 'the Stop on the nested card');
+    await waitFor(() => runView(run).stop === '', "the run's own Stop to come on");
+
+    // Point 2: the outer run waits on the nested one, so its own log does not change; the nested log's growth alone
+    // moves its card's step on, through the run view's watch on the runs it started itself.
+    const subWatchers = state.watchers.filter((w) => !w.disposed && w.pattern.pattern === `${id}/subagents/*.jsonl`);
+    assert.equal(subWatchers.length, 2, "the session's tab and the run's tab each watch the subagent logs");
+    assert.match(runView(run).card, /Running · Bash: npm test/);
+    fs.appendFileSync(innerLog, innerLines.slice(6, 10).join('\n') + '\n');
+    subWatchers.at(-1).change.forEach((f) => f({ fsPath: innerLog }));
+    await waitFor(() => /Running · Grep formatTokens/.test(runView(run).card), "the nested card to show the new step");
+    // A run of the session that this one did not start leaves the run's view alone.
+    const otherLog = path.join(sub, 'agent-a3020000000000009.jsonl');
+    fs.writeFileSync(otherLog, innerLines.slice(0, 2).join('\n') + '\n');
+    fs.writeFileSync(path.join(sub, 'agent-a3020000000000009.meta.json'), JSON.stringify({ agentType: 'general-purpose', description: 'Elsewhere', toolUseId: 'toolu_other', spawnDepth: 1 }));
+    const html = run.webview.html;
+    const before = postsOf.get(run).length;
+    subWatchers.at(-1).create.forEach((f) => f({ fsPath: otherLog }));
+    subWatchers.at(-1).change.forEach((f) => f({ fsPath: otherLog }));
+    await new Promise((r) => setTimeout(r, 1_000));
+    assert.equal(run.webview.html, html, 'the run view was not drawn again');
+    assert.equal(postsOf.get(run).length, before, 'nothing was posted to the run view');
+    assert.deepEqual(state.errors, []);
+  } finally {
+    cp.spawn = realSpawn;
+    await stopStandInsAndRemove(root, spawned);
+  }
+});
+
 test("a subagent's card and Session details row show the model and effort its log records: nothing before its first request, then the latest pair", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-model-effort-'));
   const projectsDir = path.join(root, 'claude');
