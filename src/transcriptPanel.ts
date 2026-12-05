@@ -81,7 +81,7 @@ import {
   toDurationId,
   usd,
 } from './keepWarmView';
-import { LiveProcess, LiveSessions, LiveTaskProgress, liveWarning, readRunningTasks, renderLiveNotice, RunningTask, settleWaitingFromDisk, tasksOf } from './liveSessions';
+import { LiveProcess, LiveSessions, LiveTaskProgress, liveWarning, readRunningTasks, renderLiveNotice, RunningTask, settleWaitingFromDisk, tasksOf, trackTasks } from './liveSessions';
 import { launchFolder } from './launchFolder';
 import { changeCounts, editChange, renderChange } from './lineDiff';
 import { canOpenEditDiff, changesByFile, editDiffCalls, editDiffTitle, readEditSides, readWholeChange, readWholeChanges, wholeChangeTitle } from './loggedEdits';
@@ -93,7 +93,7 @@ import { projectName, projectPath, SessionModel } from './model';
 import { PermissionDiffs } from './permissionDiff';
 import { diffFile } from './proposedEdit';
 import { imagesLabel, LoggedImage, LOGGED_IMAGE_TYPES, parseTranscript, SessionInfo, SubagentRun, TranscriptEntry, TranscriptPart, TurnStats } from './sessionParser';
-import { findSubagentRun, readSubagentRuns } from './sessionStore';
+import { findSubagentRun, readNestedRuns, readSubagentRuns } from './sessionStore';
 import { commandsFromInitialize, fallbackReported, loadReported, ReportedCommands, sameReported, SlashCommand, slashMenu, storedKinds, storedNewest, storeReported, withMcpPrompts } from './slashCommands';
 import { debounceWithMaxWait, modelEffortHtml, modelEffortTitle, progressCounts, SubagentProgress, SubagentProgressReader, type ModelEffort } from './subagentProgress';
 import { parseTranscriptAndTasks } from './transcripts';
@@ -230,8 +230,9 @@ interface TranscriptTab {
    * What the conversation was last drawn from, kept only for a session with subagent logs: a running foreground
    * subagent's card and Agent row follow its own log (refreshSubagents), redrawn from these without reading the main
    * log again. `running`: the running calls and their steps as drawn (runningKey), to redraw only when they change.
+   * `subagent`: a run's tab, drawn with the run as its speaker (SA-295).
    */
-  drawn?: { entries: TranscriptEntry[]; showThinking: boolean; running: string };
+  drawn?: { entries: TranscriptEntry[]; showThinking: boolean; running: string; subagent?: HtmlOptions['subagent'] };
   /**
    * The prompts' images as last drawn, by the id their thumbnail carries, and the log they are in. The page asks for an
    * image by that id when its thumbnail comes into view, and only these are read (readLoggedImages).
@@ -1088,18 +1089,21 @@ export class TranscriptPanels {
    * Each of the session's subagents with a log on disk: its counts and step from its own log, and whether it runs
    * now. Running takes all three: its own log has no end for it, the main log has none either (a foreground call with
    * no result, or a background launch still listed), and a process has the session open, since a run whose process
-   * died leaves an unfinished log behind.
+   * died leaves an unfinished log behind. A run's tab does this for the runs it started itself (SA-295): its own log
+   * stands in for the main one, and the process is the session's.
    */
   private async subagentProgress(tab: TranscriptTab, insights: SessionInsights): Promise<Map<string, RowProgress> | undefined> {
     const session = tab.session;
-    if (tab.run || !isClaude(session) || !insights.subagents.some((a) => a.agentId)) {
+    if (!isClaude(session) || !insights.subagents.some((a) => a.agentId)) {
       tab.runProgress = undefined;
       return undefined;
     }
     tab.progress ??= new SubagentProgressReader();
     const elsewhere = this.liveElsewhere(session);
     const proc = elsewhere[0] ?? this.hooks.live?.ownFor(session.id, this.chatPids());
-    const live = !!proc || !!(tab.chat ?? tab.ending);
+    // A run's tab has no chat: the session's tab in this window may have one.
+    const chatTab = tab.run ? this.tabs().find((t) => !t.run && !t.disposed && sessionKey(t.session) === sessionKey(session) && (t.chat ?? t.ending)) : tab;
+    const live = !!proc || !!(chatTab?.chat ?? chatTab?.ending);
     const tasks = proc ? tasksOf(tab.tasks ?? [], proc) : tab.tasks ?? [];
     const dir = path.join(path.dirname(session.filePath), session.id, 'subagents');
     // A running subagent can be stopped from here only through this window's chat with the session (SA-280).
@@ -1127,7 +1131,8 @@ export class TranscriptPanels {
         runProgress.set(a.agentId, { step: p.step, tokens: p.latestTokens || undefined, model: p.model, effort: p.effort, earlier: p.earlier, stop, name: stopName(a.type, a.description) });
       }
     }
-    tab.runProgress = runProgress.size ? runProgress : undefined;
+    // The Live notice's steps are the session tab's; a run's tab has no notice.
+    tab.runProgress = runProgress.size && !tab.run ? runProgress : undefined;
     return out;
   }
 
@@ -1136,7 +1141,7 @@ export class TranscriptPanels {
    * reading the session's own log again: only what each subagent log gained is read.
    */
   private refreshSubagents(tab: TranscriptTab): void {
-    if (tab.progressQueued || tab.disposed || tab.run || !tab.insights?.subagents.some((a) => a.agentId)) {
+    if (tab.progressQueued || tab.disposed || !tab.insights?.subagents.some((a) => a.agentId)) {
       return;
     }
     tab.progressQueued = true;
@@ -1156,7 +1161,7 @@ export class TranscriptPanels {
         const drawn = tab.drawn;
         const running = drawn && runningKey(drawn.entries, progress);
         if (drawn && tab.shown && running !== drawn.running) {
-          const blocks = renderBlocks(tab.session, drawn.entries, { showThinking: drawn.showThinking, subagentProgress: progress });
+          const blocks = renderBlocks(tab.session, drawn.entries, { showThinking: drawn.showThinking, subagent: drawn.subagent, subagentProgress: progress });
           const patch = diffBlocks(tab.shown.blocks, blocks);
           drawn.running = running!;
           tab.shown.blocks = blocks;
@@ -2798,7 +2803,12 @@ export class TranscriptPanels {
 
   /** Brings a run's message box up to date: whether it can send, and why not. */
   private refreshRunBox(tab: TranscriptTab): void {
-    if (!tab.run || tab.disposed || tab.runBoxQueued || !tab.shown) {
+    if (!tab.run || tab.disposed || !tab.shown) {
+      return;
+    }
+    // The cards of the runs it started itself: their Stop follows the same chat and the same stops (SA-295).
+    this.refreshSubagents(tab);
+    if (tab.runBoxQueued) {
       return;
     }
     tab.runBoxQueued = true;
@@ -2876,13 +2886,11 @@ export class TranscriptPanels {
     }
     let name: string;
     let blocked: string;
-    if (tab.run) {
-      if (tab.run.agentId !== agentId) {
-        return;
-      }
+    if (tab.run?.agentId === agentId) {
       name = stopName(subagentName(tab.run) === 'Subagent' ? undefined : tab.run.agentType, tab.run.description);
       blocked = (await this.runState(tab)).stop;
     } else {
+      // One of the session's subagents, or in a run's tab one that run started itself (SA-295).
       const a = tab.insights?.subagents.find((s) => s.agentId === agentId);
       const p = tab.insights ? (await this.subagentProgress(tab, tab.insights))?.get(agentId) : undefined;
       name = stopName(a?.type, a?.description);
@@ -3120,11 +3128,15 @@ export class TranscriptPanels {
         entries = [];
         tab.tasks = undefined;
       } else if (run?.file) {
-        // The run's own log; its nested subagents, if any, show as the tool calls that started them.
+        // The run's own log, with the runs it started itself as their cards (SA-295), so a running one can be stopped
+        // from here as from the session's view; and what it launched in the background with no word of ending.
         // Read as bytes, so the prompts' images can be placed in them (fixImageRanges).
+        const nested = isClaude(session) && run.agentId ? await readNestedRuns(session.filePath, session.id, run.agentId) : [];
         const raw = await fs.readFile(run.file);
-        entries = parseTranscript(raw.toString('utf8'), { sidechain: true });
+        const tracker = trackTasks({ sidechain: true });
+        entries = parseTranscript(raw.toString('utf8'), { sidechain: true, sessionId: session.id, subagents: nested, onRecord: tracker.add });
         fixImageRanges(raw, entries);
+        tab.tasks = tracker.tasks();
       } else {
         const subagents = isClaude(session) ? await readSubagentRuns(session.filePath, session.id) : [];
         const raw = await fs.readFile(session.filePath);
@@ -3235,7 +3247,7 @@ export class TranscriptPanels {
     tab.liveHtml = options.liveNotice;
     tab.sideHtml = parts.side;
     tab.shown = { file, sig, blocks: parts.blocks, shape: parts.shape };
-    tab.drawn = subagentProgress?.size ? { entries, showThinking, running: runningKey(entries, subagentProgress) } : undefined;
+    tab.drawn = subagentProgress?.size ? { entries, showThinking, running: runningKey(entries, subagentProgress), subagent: options.subagent } : undefined;
     tab.images = { file, byId: promptImages(entries) };
     tab.edits = { file, calls: editDiffCalls(entries), changes: changesByFile(entries) };
     this.watchRun(tab);

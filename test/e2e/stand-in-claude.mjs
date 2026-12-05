@@ -29,7 +29,10 @@
 //   "foreground subagent" an Agent call that runs in the foreground: its own log (subagents/agent-<id>.jsonl, with
 //                 its meta file) gains a Read and then a Bash call, SUBAGENT_STEP_MS apart, then its reply; only then
 //                 does the main log get the call's result, and a one-line reply ends the turn (SA-232); "long
-//                 foreground subagent" adds LONG_SUBAGENT_STEPS more Bash steps, about a minute (SA-280)
+//                 foreground subagent" adds LONG_SUBAGENT_STEPS more Bash steps, about a minute (SA-280); "nested
+//                 foreground subagent" has that subagent first start one of its own in the foreground, which runs
+//                 those long Bash steps (spawn depth 2, its meta file naming its parent) before the outer one goes on
+//                 (SA-295)
 //   "messageable agent" a background Agent call whose agent keeps running (a Bash step every MESSAGEABLE_STEP_MS)
 //                 after the turn ends, takes in messages passed on to it, and ends by itself later ("quick": sooner)
 // A stop_task control request stops either kind of subagent where it is (SA-280): its task events at once, its log and
@@ -1131,6 +1134,82 @@ function writeStopped(sidechain, toolId, metaFile) {
   }
 }
 
+/** What the subagent a "nested foreground subagent" turn's subagent starts was asked to do (SA-295). */
+const NESTED_DESCRIPTION = 'Recount the stand-in notes';
+const NESTED_PROMPT = 'Count the lines in the stand-in notes again.';
+
+/**
+ * The subagent a "nested foreground subagent" turn's subagent starts in the foreground (SA-295), as Claude Code
+ * 2.1.337 leaves one (docs/dev/claude-stream-json.md section 1b): its log flat in the same `subagents/` folder, and a
+ * meta file with `parentAgentId` and `spawnDepth: 2`. Its first step is logged before its parent's Agent call, so the
+ * parent's view finds a log with a step when the call shows. It runs LONG_SUBAGENT_STEPS Bash steps, SUBAGENT_STEP_MS
+ * apart, then replies, and only then does the parent's log get the call's result. A stop_task stops it alone: its log
+ * and meta file as a stopped run's, and the parent's call gets Claude Code's stop text. Notes `subagent-running` with
+ * `nested: true` once its log has a step, and `subagent-stopped` when stopped.
+ */
+async function nestedSubagent(dir, n, parentId, parentSidechain, parentMessage, bash) {
+  const agentId = `${parentId}n`;
+  const toolUseId = `toolu_e2e_${n}_nest`;
+  const runLog = path.join(dir, `agent-${agentId}.jsonl`);
+  const metaFile = path.join(dir, `agent-${agentId}.meta.json`);
+  writeFileSync(
+    metaFile,
+    JSON.stringify({ agentType: 'general-purpose', isBuiltIn: true, description: NESTED_DESCRIPTION, toolUseId, parentAgentId: parentId, spawnDepth: 2, requestShape: 'foreground' }),
+  );
+  let parent = null;
+  let k = 0;
+  const sidechain = (rec) => {
+    const uuid = randomUUID();
+    appendFileSync(runLog, JSON.stringify({ parentUuid: parent, isSidechain: true, agentId, ...rec, uuid, timestamp: now(), userType: 'external', entrypoint: 'sdk-cli', cwd, sessionId, version: VERSION }) + '\n');
+    parent = uuid;
+  };
+  const message = (content, stopReason) => ({ ...assistantMessage(`msg_e2e_${n}n${++k}`, content, stopReason), model: SUBAGENT_MODEL });
+  let current;
+  const step = () => {
+    current = `toolu_e2e_${n}_n${k + 1}`;
+    sidechain({ type: 'assistant', message: message([{ type: 'tool_use', id: current, name: bash[0], input: bash[1] }], 'tool_use'), effort: SUBAGENT_EFFORT });
+  };
+  sidechain({ type: 'user', message: { role: 'user', content: NESTED_PROMPT } });
+  step();
+  parentSidechain({
+    type: 'assistant',
+    message: parentMessage([{ type: 'tool_use', id: toolUseId, name: 'Agent', input: { subagent_type: 'general-purpose', description: NESTED_DESCRIPTION, prompt: NESTED_PROMPT } }], 'tool_use'),
+    effort: SUBAGENT_EFFORT,
+  });
+  let stopped = false;
+  stoppable.set(agentId, () => (stopped = true));
+  note('subagent-running', { agentId, tool: bash[0], nested: true });
+  for (let i = 0; i < LONG_SUBAGENT_STEPS && !stopped && !turn.interrupted; i++) {
+    for (let waited = 0; waited < SUBAGENT_STEP_MS && !turn.interrupted && !stopped; waited += 100) {
+      await sleep(100);
+    }
+    if (stopped || turn.interrupted) {
+      break;
+    }
+    sidechain({ type: 'user', message: { role: 'user', content: [{ tool_use_id: current, type: 'tool_result', content: bash[2] }] } });
+    step();
+  }
+  stoppable.delete(agentId);
+  if (stopped) {
+    writeStopped(sidechain, current, metaFile);
+    parentSidechain({
+      type: 'user',
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: toolUseId, content: '[Request interrupted by user for tool use]', is_error: true }] },
+      toolUseResult: 'Error: [Request interrupted by user for tool use]',
+      toolDenialKind: 'interrupted',
+    });
+    note('subagent-stopped', { agentId });
+    return;
+  }
+  sidechain({ type: 'user', message: { role: 'user', content: [{ tool_use_id: current, type: 'tool_result', content: bash[2] }] } });
+  sidechain({ type: 'assistant', message: message([{ type: 'text', text: SUBAGENT_REPLY }], 'end_turn'), effort: SUBAGENT_EFFORT });
+  parentSidechain({
+    type: 'user',
+    message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: toolUseId, content: [{ type: 'text', text: SUBAGENT_REPLY }, { type: 'text', text: `agentId: ${agentId}` }] }] },
+    toolUseResult: { status: 'completed', agentId, agentType: 'general-purpose' },
+  });
+}
+
 /**
  * A "foreground subagent" turn (SA-232): an Agent call with no `run_in_background`, so the main log has no result for
  * it until the subagent is done. Meanwhile the subagent writes its own log under `<session>/subagents/`, in the
@@ -1146,7 +1225,7 @@ function writeStopped(sidechain, toolId, metaFile) {
  * and a replay with `isSynthetic` (noted as `handback`). The turn then goes on with a Bash call that runs
  * HANDBACK_TOOL_MS before its closing text, so a scenario can check the chat still shows it running.
  */
-async function subagentReply(started, n, handsBack = false, long = false) {
+async function subagentReply(started, n, handsBack = false, long = false, nested = false) {
   const toolUseId = `toolu_e2e_${n}`;
   const agentId = `ae2e${sessionId.replace(/[^a-f0-9]/g, '').slice(-8)}${String(n).padStart(4, '0')}`;
   const description = 'Count the stand-in notes';
@@ -1197,6 +1276,10 @@ async function subagentReply(started, n, handsBack = false, long = false) {
   };
   sidechain({ type: 'user', message: { role: 'user', content: prompt } });
   const bash = ['Bash', { command: 'wc -l stand-in-notes.txt', description: 'Count the lines' }, '3 stand-in-notes.txt'];
+  if (nested) {
+    note('subagent-running', { agentId, tool: 'Agent' });
+    await nestedSubagent(dir, n, agentId, sidechain, message, bash);
+  }
   const steps = [['Read', { file_path: path.join(cwd, 'stand-in-notes.txt') }, '1\tone\n2\ttwo\n3\tthree'], bash, ...(long ? Array(LONG_SUBAGENT_STEPS).fill(bash) : [])];
   // stop_task (SA-280) stops it where it is, and the turn goes on.
   let stopped = false;
@@ -1574,7 +1657,7 @@ async function runTurn(text, blocks, composed = false) {
   } else if (/\bhook\b/i.test(text)) {
     await hookReply(started, n, /slowly/i.test(text));
   } else if (/\bforeground subagent\b/i.test(text)) {
-    await subagentReply(started, n, /\bhands back\b/i.test(text), /\blong foreground subagent\b/i.test(text));
+    await subagentReply(started, n, /\bhands back\b/i.test(text), /\blong foreground subagent\b/i.test(text), /\bnested foreground subagent\b/i.test(text));
   } else if (/\bbackground agent\b/i.test(text)) {
     await backgroundAgentReply(started, n);
   } else if (/\bmessageable agent\b/i.test(text)) {

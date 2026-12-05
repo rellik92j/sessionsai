@@ -61,7 +61,7 @@ A message for an agent that's still waiting in the main session's queue can be t
 
 **Stop** in the chat's status line stops the whole turn, along with any agents running in the background. To stop only one subagent and let Claude carry on, use the subagent's own **Stop**. It shows while the subagent is running, in four places:
 
-- on its card in the transcript, after its model label;
+- on its card in the transcript, after its model label. A subagent that another subagent started has its card in that subagent's run tab, with the same **Stop**;
 - at the end of its row under Subagents in **Session details**;
 - on its line in the notice above the message box, before **Open run**;
 - beside **Send** in its own run's tab.

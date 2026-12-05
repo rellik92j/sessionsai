@@ -2707,6 +2707,57 @@ const SCENARIOS = [
     },
   },
   {
+    // SA-295: a subagent's own subagent, running in the foreground, has the same Stop on its card in its parent's run
+    // view as a card has in the session's view, with the same confirm; stopped, only it stops, and its card says so.
+    name: 'subagent-stop-nested-card',
+    prompt: 'E2E stop a nested subagent from its parent run view',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, 'Start a nested foreground subagent to count the notes.');
+      const { agentId: outer } = await waitEvent(ctx.s, ctx.id, 'subagent-running', (e) => !e.nested, 20_000);
+      const { agentId: inner } = await waitEvent(ctx.s, ctx.id, 'subagent-running', (e) => e.nested, 20_000);
+      await openRun(ctx, outer);
+      const stopSel = `.conversation .msg.subagent .subagent-stop[data-arg="${inner}"]`;
+      const card = async () =>
+        (await runFrame(ctx, outer)).evaluate((id) => {
+          const msg = [...document.querySelectorAll('.conversation .msg.subagent')].find((m) => m.querySelector(`[data-arg="${id}"]`));
+          const stop = msg?.querySelector('.msg-meta .subagent-stop');
+          return {
+            card: !!msg,
+            stop: !!stop,
+            label: stop?.getAttribute('aria-label') || '',
+            running: !!msg?.querySelector('.pill.subagent-pill.running'),
+            stoppedPill: msg?.querySelector('.pill.subagent-pill.stopped')?.textContent || '',
+            body: msg?.querySelector('.subagent-reply.stopped')?.textContent || '',
+          };
+        }, inner);
+      let c;
+      await waitFor("Stop on the nested run's card", async () => (c = await card()).stop, 15_000).catch((e) => {
+        throw new Error(`${e.message}: ${JSON.stringify(c)}`);
+      });
+      assert(c.running, `the nested card does not say it runs: ${JSON.stringify(c)}`);
+      assert(c.label === 'Stop subagent "Recount the stand-in notes"', `Stop's accessible name reads "${c.label}"`);
+      // The outer run's own Stop is its box's, not a card's: the only card Stop in its view is the nested run's.
+      const cardStops = await (await runFrame(ctx, outer)).$$eval('.conversation .subagent-stop', (els) => els.map((b) => b.dataset.arg));
+      assert(cardStops.length === 1 && cardStops[0] === inner, `card Stops in the run view: ${JSON.stringify(cardStops)}`);
+      await confirmStop(ctx, async () => (await runFrame(ctx, outer)).click(stopSel), 'subagent "Recount the stand-in notes"', 'Stop Subagent');
+      const stop = await waitEvent(ctx.s, ctx.id, 'stop-task', undefined, 5_000);
+      assert(stop.taskId === inner && stop.running, `stop_task was ${JSON.stringify(stop)}`);
+      await waitEvent(ctx.s, ctx.id, 'subagent-stopped', (e) => e.agentId === inner, 5_000);
+      await waitFor('the nested card to say it was stopped, with no Stop', async () => {
+        c = await card();
+        return c.stoppedPill === 'stopped' && c.body === 'Stopped before it replied.' && !c.stop && !c.running;
+      }, 15_000).catch((e) => {
+        throw new Error(`${e.message}: ${JSON.stringify(c)}`);
+      });
+      // Only the nested run stopped: its parent goes on to its reply, and the main turn to its end.
+      await waitEvent(ctx.s, ctx.id, 'subagent-done', (e) => e.agentId === outer, 20_000);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'stop-task' && e.taskId === outer), 'the outer run was stopped');
+    },
+  },
+  {
     // SA-280: a subagent running in a terminal's Claude Code cannot be stopped from here: no Stop on its card, row or
     // notice line, and its own view's Stop is off and says why.
     name: 'subagent-stop-unavailable',
