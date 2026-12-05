@@ -5576,15 +5576,17 @@ const SCENARIOS = [
       await row.waitFor({ state: 'visible', timeout: 10_000 });
       await row.click();
       const frame = await newSessionTab(ctx);
-      // No model picked yet: Default, which cannot be picked back, named by the model Claude Code says it starts on
-      // (SA-266, the stand-in's own).
+      // No model picked yet: Default, named by the model Claude Code says it starts on (SA-266, the stand-in's own).
       assert((await chatPicker(frame, 'model')).value === '', 'a new session shows a model before any is known');
       const blank = await waitFor('the Default entry to name the model', async () => {
         const b = (await chatPickerEntries(frame, 'model')).find((o) => o.value === '');
         return b?.text === 'Claude Stand In (Claude Code default)' ? b : false;
       }, 15_000).catch(async () => assert(false, `the Default entry: ${JSON.stringify((await chatPickerEntries(frame, 'model')).find((o) => o.value === ''))}`));
-      assert(blank && blank.disabled, `no disabled Default entry: ${JSON.stringify(blank)}`);
+      assert(blank && blank.selected && !blank.disabled, `the Default entry: ${JSON.stringify(blank)}`);
       await pickChatOption(frame, 'model', 'haiku');
+      // Until the first message, Default can still be picked back over Haiku (SA-312).
+      const after = (await chatPickerEntries(frame, 'model')).find((o) => o.value === '');
+      assert(after && !after.selected && !after.disabled, `the Default entry once Haiku is picked: ${JSON.stringify(after)}`);
       const text = 'Start a new session on Haiku.';
       await send(frame, text);
       const start = await waitFor('a claude process with no --resume', () => events(ctx.s).find((e) => e.i >= since && e.event === 'start'), 15_000);
@@ -5822,7 +5824,16 @@ const SCENARIOS = [
       }, 15_000).catch(async () => assert(false, `the model picker shows ${JSON.stringify(await chatPickerShown(frame, 'model'))}`));
       assert(/None of Claude Code's settings files names a model, so it starts on your account's default, which Claude Code reports as claude-stand-in/.test(shown.title), `the model tooltip reads: ${shown.title}`);
       const blank = (await chatPickerEntries(frame, 'model')).find((o) => o.value === '');
-      assert(blank && blank.selected && blank.disabled && blank.text === 'Claude Stand In (Claude Code default)' && blank.detail === 'claude-stand-in', `the Default entry: ${JSON.stringify(blank)}`);
+      assert(blank && blank.selected && !blank.disabled && blank.text === 'Claude Stand In (Claude Code default)' && blank.detail === 'claude-stand-in', `the Default entry: ${JSON.stringify(blank)}`);
+      // Another model picked, then Default picked back (SA-312): Default is shown again, still naming the model.
+      await pickChatOption(frame, 'model', 'haiku');
+      await waitFor('the model chip to show Haiku', async () => (await chatPicker(frame, 'model')).value === 'haiku', 5_000);
+      await pickChatOption(frame, 'model', '');
+      const back = await waitFor('the Default entry to be picked again', async () => {
+        const b = (await chatPickerEntries(frame, 'model')).find((o) => o.value === '');
+        return b?.selected && b.text === 'Claude Stand In (Claude Code default)' ? b : false;
+      }, 5_000).catch(async () => assert(false, `the Default entry: ${JSON.stringify((await chatPickerEntries(frame, 'model')).find((o) => o.value === ''))}`));
+      assert(!back.disabled, `the Default entry picked back: ${JSON.stringify(back)}`);
       // The chat starts with no --model, so on that model.
       const text = 'Start a new session on the model Claude Code picks.';
       await send(frame, text);

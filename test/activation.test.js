@@ -4231,10 +4231,20 @@ setInterval(() => {}, 1000);
     assert.equal(spawned.length, 0);
     assert.deepEqual(state.terminals, []);
 
-    // The first message starts claude in the folder with Chat here's flags and no --resume.
+    // Before the first message, Default can be picked back after another model (SA-312, SA-315).
+    state.panelPosts.length = 0;
+    await panel.onMessage({ command: 'chatModel', model: 'sonnet' });
+    assert.equal(state.panelPosts.filter((m) => m.type === 'chatState').at(-1).model, 'sonnet');
+    await panel.onMessage({ command: 'chatModel', model: '' });
+    const pickedBack = state.panelPosts.filter((m) => m.type === 'chatState').at(-1);
+    assert.equal(pickedBack.model, undefined, 'Default shown again');
+    assert.equal(pickedBack.modelDefaultPickable, true, 'Default can be picked in a new session tab');
+
+    // The first message starts claude in the folder with Chat here's flags, no --resume and no --model.
     assert.equal(await chatSend('Start something new'), 'sent');
     await waitFor(() => spawned.length === 1, 'the chat process to start');
     assert.ok(!spawned[0].args.includes('--resume'), spawned[0].args.join(' '));
+    assert.ok(!spawned[0].args.includes('--model'), `Default picked back passes no --model: ${spawned[0].args.join(' ')}`);
     assert.equal(spawned[0].args[spawned[0].args.indexOf('--permission-mode') + 1], 'acceptEdits');
     assert.ok(spawned[0].args.includes('--permission-prompt-tool') && spawned[0].args.includes('--replay-user-messages'));
     assert.equal(spawned[0].cwd, repo);
