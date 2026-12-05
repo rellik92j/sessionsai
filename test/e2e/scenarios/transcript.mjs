@@ -1702,6 +1702,12 @@ export default {
         // The run opens as a transcript of its own log, with no message box.
         const run = await frameWith(ctx.page, 'body.subagent-run', 'the subagent run');
         assert(/Checked every item on the release list/.test(await run.innerText('.conversation')), "the run shows the subagent's own log");
+        // Its header carries the same model and effort chip as its card, with the same tooltip (SA-281).
+        const header = await run.$eval('.hero .chips .subagent-model', (m) => ({ text: m.textContent, tip: m.getAttribute('data-tip'), after: m.previousElementSibling?.className })).catch(() => null);
+        assert(
+          header?.text === model.text && header.tip === model.tip && header.after === 'chip agent',
+          `the run's header shows its card's model and effort after the agent type: ${JSON.stringify(header)}`,
+        );
         assert(!(await run.$('#composer')), 'a run has no message box to send to');
         assert((await run.textContent('.topbar-actions [data-cmd="openParent"]')).includes('Back to session'), 'the run has a Back to session button');
         await run.click('.topbar [data-cmd="openParent"]');

@@ -1692,7 +1692,7 @@ test("a subagent's full run opens from the transcript as a read-only transcript 
     const run = panel.webview.html;
     assert.equal(panel.title, 'release-checker: Check release 1.2.0');
     assert.match(run, /<h1>release-checker: Check release 1\.2\.0<\/h1>/);
-    assert.match(run, /<span class="chip agent" title="Agent type"><i class="codicon codicon-hubot"><\/i>release-checker<\/span>/);
+    assert.match(run, /<span class="chip agent" title="Agent type"><i class="codicon codicon-hubot"><\/i>release-checker<\/span><span class="subagent-model" role="img" aria-label="Model claude-opus-5-5" title="Model: claude-opus-5-5 · Effort: not recorded \(its latest request\)">Opus<\/span>/, 'the model its log records, as on its card (SA-281)');
     const parentTitle = /<h1>(.*?)<\/h1>/.exec(parent)[1];
     assert.ok(run.includes(`<i class="codicon codicon-arrow-left"></i>${parentTitle}</button>`), 'a chip names the session that ran it');
     assert.match(run, /<span>Back to session<\/span>/);
@@ -7775,6 +7775,80 @@ test("a subagent's card and Session details row show the model and effort its lo
     await waitFor(() => sides().at(-1).includes('Sonnet · high'), 'the row to follow the change');
     assert.match(sides().at(-1), /title="Model: claude-sonnet-5-5 · Effort: high \(its latest request\)\nEarlier in this run: Opus 5\.5 · med">Sonnet · high</);
     await waitFor(() => latestCard().includes('Sonnet · high'), 'the card to follow the change');
+    assert.deepEqual(state.errors, []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a subagent's Open run tab shows its card's model and effort chip in the header: nothing before its first request, then the latest pair", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-run-model-'));
+  const projectsDir = path.join(root, 'claude');
+  const noSources = path.join(root, 'none');
+  const id = '2b2b2b2b-1111-4222-8333-944455556666'; // the fixture run log's session
+  const AGENT = 'a9999999999999999';
+  const runLines = fs.readFileSync(path.join(__dirname, 'fixtures', 'claude-code', 'subagent-model-effort.jsonl'), 'utf8').split('\n').filter(Boolean);
+  try {
+    const dir = path.join(projectsDir, 'C--repo');
+    const common = { sessionId: id, cwd: 'C:\\repo', version: '2.1.340', isSidechain: false };
+    writeSession(dir, id, [
+      { ...common, type: 'user', message: { role: 'user', content: 'Have someone review the prices.' }, uuid: 'm1', timestamp: '2026-10-09T08:59:58.000Z' },
+      {
+        ...common,
+        type: 'assistant',
+        message: {
+          id: 'msg_main_1',
+          role: 'assistant',
+          model: 'claude-opus-5-5',
+          content: [{ type: 'tool_use', id: 'toolu_me_agent', name: 'Agent', input: { subagent_type: 'general-purpose', description: 'Review the price table', prompt: 'Review the price table.' } }],
+          stop_reason: 'tool_use',
+          usage: { input_tokens: 3, output_tokens: 5 },
+        },
+        uuid: 'm2',
+        timestamp: '2026-10-09T08:59:59.000Z',
+      },
+    ]);
+    const sub = path.join(dir, id, 'subagents');
+    fs.mkdirSync(sub, { recursive: true });
+    const runLog = path.join(sub, `agent-${AGENT}.jsonl`);
+    // Only its prompt so far: nothing says which model it is on, and meta.json's requested model is never a guess.
+    fs.writeFileSync(runLog, runLines.slice(0, 1).join('\n') + '\n');
+    fs.writeFileSync(path.join(sub, `agent-${AGENT}.meta.json`), JSON.stringify({ agentType: 'general-purpose', model: 'sonnet', description: 'Review the price table', toolUseId: 'toolu_me_agent' }));
+    relocate(dir, 'C:\\repo', path.join(root, 'repo'));
+    const state = { projectsDir, config: { copilotDir: noSources, vscodeUserDir: noSources }, providers: {}, commands: {}, panels: [], panelPosts: [], errors: [], terminals: [], infos: [] };
+    await activateWithSidebar(state);
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${id}` });
+    const panel = state.panels[0];
+    await panel.onMessage({ command: 'openSubagent', arg: AGENT });
+    assert.deepEqual(state.infos, []);
+    const chipsOf = (html) => /<div class="chips">([\s\S]*?)<\/div>/.exec(html)?.[1] ?? '';
+    const page = panel.webview.html;
+    assert.match(page, /<body class="[^"]*subagent-run/);
+    assert.match(chipsOf(page), /<span class="chip agent" title="Agent type">/);
+    assert.doesNotMatch(chipsOf(page), /subagent-model|Sonnet/, 'nothing before its first request');
+
+    // Its first request: the header gains the chip its card has, right after the agent type.
+    const watcher = state.watchers.find((w) => !w.disposed && w.pattern.pattern === `agent-${AGENT}.jsonl`);
+    // A redraw either rebuilds the page (its first tool call adds the tool switch) or posts the header's chips.
+    const shownChips = (has) => [chipsOf(panel.webview.html), ...state.panelPosts.filter((m) => m.type === 'update' && typeof m.chips === 'string').map((m) => m.chips)].find((c) => c.includes(has));
+    fs.appendFileSync(runLog, runLines.slice(1, 4).join('\n') + '\n');
+    watcher.change.forEach((f) => f());
+    await waitFor(() => shownChips('Opus · med'), 'the header to show the model and effort');
+    assert.match(
+      shownChips('Opus · med'),
+      /general-purpose<\/span><span class="subagent-model" role="img" aria-label="Model claude-opus-5-5, effort medium" title="Model: claude-opus-5-5 · Effort: medium \(its latest request\)">Opus · med<\/span><button class="chip parent"/,
+    );
+
+    // A later request on another model and effort: the latest pair shows, the earlier one is in its tooltip.
+    fs.appendFileSync(runLog, runLines.slice(4).join('\n') + '\n');
+    watcher.change.forEach((f) => f());
+    await waitFor(() => shownChips('Sonnet · high'), 'the header to follow the change');
+    assert.match(shownChips('Sonnet · high'), /title="Model: claude-sonnet-5-5 · Effort: high \(its latest request\)\nEarlier in this run: Opus 5\.5 · med">Sonnet · high</);
+    assert.doesNotMatch(shownChips('Sonnet · high'), /Opus · med</);
+
+    // The session's own tab has no such chip in its header: it is the run's.
+    await panel.onMessage({ command: 'openParent' });
+    assert.doesNotMatch(chipsOf(panel.webview.html), /subagent-model/);
     assert.deepEqual(state.errors, []);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
