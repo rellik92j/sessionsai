@@ -551,6 +551,26 @@ body.header-pinned .topbar { box-shadow: none; background: var(--vscode-editor-b
 }
 .subagent-open:hover { background: color-mix(in srgb, var(--green) 14%, transparent); border-color: color-mix(in srgb, var(--green) 35%, transparent); }
 .subagent-open .codicon { font-size: 12px; }
+/*
+ * A subagent card's speaker line never squeezes a part: each pill, the chip, Stop, the time and Open run keep their
+ * width, and only the name gives way (cut with "…"). What still does not fit wraps whole onto a second line, Open
+ * run kept at its end.
+ */
+.msg.subagent .msg-main { container: subagent-main / inline-size; }
+.msg.subagent .msg-meta { flex-wrap: wrap; row-gap: 4px; }
+.msg.subagent .msg-meta > * { flex: none; white-space: nowrap; }
+.msg.subagent .msg-meta > strong { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/*
+ * In a narrow column (a split) Stop and Open run keep only their icons, as Open run does in the Live notice. Their
+ * labels are still there for a screen reader (font-size 0, not display: none) and their tooltips name them. 520px is
+ * about what the line needs with both labels shown.
+ */
+@container subagent-main (max-width: 520px) {
+  .msg.subagent .msg-meta .subagent-open,
+  .msg.subagent .msg-meta .subagent-stop { font-size: 0; gap: 0; padding-left: 6px; padding-right: 6px; }
+  .msg.subagent .msg-meta .subagent-open .codicon,
+  .msg.subagent .msg-meta .subagent-stop .codicon { font-size: 12px; }
+}
 /* A subagent run's own page: its mark in the top bar, and the chip back to the session that ran it. */
 .subagent-dot { display: inline-grid; place-items: center; color: var(--green); }
 .chip.parent { cursor: pointer; color: var(--vscode-foreground); }
