@@ -4,7 +4,7 @@
 // tree with and without the module.
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { ariaKind, place, GAP, MARGIN, WIDE } = require('../media/tooltip.js');
+const { ariaKind, place, opensOnFocus, moved, GAP, MARGIN, WIDE } = require('../media/tooltip.js');
 const { renderTodos } = require('../out/chatView');
 const { modelEffortHtml } = require('../out/subagentProgress');
 const { escapeHtml } = require('../out/format');
@@ -106,6 +106,19 @@ test('it flips above only when there is no room below', () => {
   const tall = place({ left: 20, top: 200, right: 60, bottom: 220, width: 40, height: 20 }, { width: 150, height: 500 }, view, 30);
   assert.equal(tall.side, 'below');
   assert.ok(tall.top >= MARGIN && tall.top + 500 <= 600 - MARGIN + 1);
+});
+
+test('focus opens a tooltip only when a key moved it to go there, not when a key closed a list (SA-303)', () => {
+  for (const key of ['Tab', 'ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown']) assert.ok(opensOnFocus(key), key);
+  // Escape closing a picker's list, and Enter or Space picking from it, put the focus back on its button.
+  for (const key of ['Escape', 'Enter', ' ', 'a', 'Shift', '']) assert.ok(!opensOnFocus(key), JSON.stringify(key));
+});
+
+test('an element counts as moved from under its tooltip past a pixel either way', () => {
+  const at = { left: 100, top: 200 };
+  assert.ok(!moved(at, { left: 100.5, top: 199.2 }));
+  assert.ok(moved(at, { left: 100, top: 222 }));
+  assert.ok(moved(at, { left: 98, top: 200 }));
 });
 
 // ---- the renderers: every title they write keeps its meaning ----
