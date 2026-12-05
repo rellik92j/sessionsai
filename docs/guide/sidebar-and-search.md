@@ -46,7 +46,7 @@ The sidebar's `…` menu has the same choices: **Group by Project**, **Group by 
 
 Hover a card for quick actions: resume, continue in a new session, open in Claude Code chat, read the transcript, or copy the session ID.
 
-Tooltips, here and in transcripts and the Overview, work like VS Code's own. One opens below what you point at, after the delay in VS Code's `workbench.hover.delay` setting, and stays where it is while the pointer is on that item or on the tooltip, so you can move the pointer off the text to read all of it. Moving to a button with Tab shows its tooltip too, and Escape closes it.
+Tooltips, here and in transcripts and the Overview, work like VS Code's own. One opens below what you point at, after the delay in VS Code's `workbench.hover.delay` setting, and stays where it is while the pointer is on that item or on the tooltip, so you can move the pointer off the text to read all of it. Moving to a button with Tab or the arrow keys shows its tooltip too, and Escape closes it. Closing a list with Escape, such as a Chat here picker's, puts you back on its button without opening its tooltip, and a tooltip closes when what it belongs to moves.
 
 Right-click a card for everything:
 

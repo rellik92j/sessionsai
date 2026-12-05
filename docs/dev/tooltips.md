@@ -30,8 +30,14 @@ Like VS Code's own hover, the tooltip then:
   or, for an element wider than 240 px (a row), with the pointer;
 - stays where it opened while the pointer is on the element or on the tooltip, so the pointer can move away from the
   text to read it, or onto it to select it, and closes 200 ms after the pointer leaves both;
-- opens for keyboard focus too (Tab, not a click), and closes on any key (Escape included, which still does what it
-  does on the page), a click, a scroll that moves its element, or the window losing focus;
+- opens for keyboard focus too, when a key moved the focus to go somewhere (Tab, the arrows, Home, End, Page Up and
+  Page Down), not for a click. Focus a page moves itself after another key does not open one: Escape closing a
+  picker's list, or Enter picking from it, puts the focus back on the chip, and its tooltip would open where the list
+  just was, over what the person reaches for next (SA-303). `opensOnFocus` has the list of keys;
+- closes on any key (Escape included, which still does what it does on the page), a click, the window losing focus,
+  or its element moving: a scroll, or the page redrawn around it with no scroll, such as a reply ending and the
+  message box moving down. An open tooltip checks its element's place every 150 ms, since a tooltip left where its
+  element was would cover whatever moved in under it, the element included, and a click there lands on the tooltip;
 - opens only after the pointer has moved, not on a page that loads or redraws under a pointer resting where it was.
 
 A webview's tooltip can't leave its frame, unlike VS Code's, so in a narrow sidebar a long tooltip wraps narrower.
@@ -51,8 +57,9 @@ a private-use character, and read its title as a description. Now the title is t
 
 ## Tests
 
-- `test/tooltip.test.js`: `ariaKind` and `place`, and the renderers' titles mapped to a name or a description.
-- e2e, with every page's own markup: `sidebar-tooltip-*`, `transcript-tooltip-*` and `overview-tooltips`. The
+- `test/tooltip.test.js`: `ariaKind`, `place`, `opensOnFocus` and `moved`, and the renderers' titles mapped to a name or a description.
+- e2e, with every page's own markup: `sidebar-tooltip-*`, `transcript-tooltip-*`, `overview-tooltips`, and
+  `picker-escape-opens-no-tooltip` in the chat area (Escape on a picker's list, then a tooltip whose chip moves). The
   `*-a11y-unchanged` scenarios and `overview-tooltips` compare Chromium's accessibility tree with the tooltips taken
   over and with every `title` put back (`window.__sessionsTooltip.pause()`), and allow only the icon-only buttons
   above to differ.

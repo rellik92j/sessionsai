@@ -4,14 +4,14 @@
 // from the pointer's hotspot, so a large pointer hides its first lines, and it closes as soon as the pointer moves.
 // This one behaves like VS Code's own hover instead: it opens below its element after `workbench.hover.delay` (above
 // only when there is no room below), stays put while the pointer is on the element or on the tooltip, closes 200 ms
-// after the pointer leaves both, and shows for keyboard focus too. Any key, a click, a scroll or the window losing
-// focus closes it.
+// after the pointer leaves both, and shows for focus moved with the keyboard (Tab, the arrows) too. Any key, a click,
+// the window losing focus, or its element moving (a scroll, or the page redrawn around it) closes it.
 //
 // What `title` gave screen readers is kept: the text becomes the element's `aria-label` where `title` was its name, and
 // its `aria-description` where it was a description (see `ariaKind`). docs/dev/tooltips.md has the rule for new UI.
 //
-// The pure parts (`ariaKind`, `place`) have no DOM, so test/tooltip.test.js requires this file as a module; the page
-// loads it before its own script, as `window.SessionsTooltip`, and calls `install()`.
+// The pure parts (`ariaKind`, `place`, `opensOnFocus`, `moved`) have no DOM, so test/tooltip.test.js requires this file
+// as a module; the page loads it before its own script, as `window.SessionsTooltip`, and calls `install()`.
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) module.exports = factory();
   else {
@@ -29,6 +29,21 @@
   const MARGIN = 8;
   /** Up to this width a tooltip lines up with its element's left edge; past it, with the pointer (a row, a long line). */
   const WIDE = 240;
+  /** How often an open tooltip checks that its element has not moved from under it (a reply finishing, a row added). */
+  const ANCHOR_CHECK = 150;
+  /**
+   * The keys that move the focus to go somewhere, as Tab does or the arrows do in a list: focus they bring shows the
+   * element's tooltip. Other keys can move the focus too, but as a side effect: Escape closing a list puts it back on
+   * the list's button, and Enter picking an entry does the same. The person did not go to that button to read about
+   * it, and the tooltip would open where the list just was, over what they reach for next (SA-303).
+   */
+  const NAV_KEYS = new Set(['Tab', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown']);
+
+  /** Whether focus that key `key` brought (KeyboardEvent.key) opens its element's tooltip. */
+  const opensOnFocus = (key) => NAV_KEYS.has(key);
+
+  /** Whether an element has moved since its tooltip opened, from `at` to `now` (each `{ left, top }`, in px). */
+  const moved = (at, now) => Math.abs(now.left - at.left) > 1 || Math.abs(now.top - at.top) > 1;
 
   // Roles whose accessible name comes from their content (ARIA 1.2), and the HTML elements that have one of them.
   const CONTENT_ROLES = new Set([
@@ -232,6 +247,8 @@
     // pointer resting where it was: Chromium tells the page what is under it, but nobody pointed at it.
     let quiet = true;
     let lastInput = 'pointer';
+    let lastKey = '';
+    let anchorTimer = 0;
     let paused = false;
 
     const anchorOf = (target) => {
@@ -251,6 +268,8 @@
 
     function hide() {
       cancelHide();
+      clearInterval(anchorTimer);
+      anchorTimer = 0;
       if (!current) return;
       current = null;
       byFocus = false;
@@ -283,6 +302,16 @@
       tip.style.left = `${at.left / zoom}px`;
       tip.style.top = `${at.top / zoom}px`;
       tip.dataset.side = at.side;
+      // Placed once, it stays put. If its element moves (the page redrawn around it, with no scroll), it would cover
+      // whatever moved in under it, the element itself included, and a click there would land on the tooltip.
+      clearInterval(anchorTimer);
+      anchorTimer = setInterval(anchorMoved, ANCHOR_CHECK);
+    }
+
+    /** Closes the tooltip if its element has gone or moved since it opened. */
+    function anchorMoved() {
+      if (!current || !anchorAt) return;
+      if (!current.isConnected || moved(anchorAt, current.getBoundingClientRect())) hide();
     }
 
     function schedule(el, focus) {
@@ -365,8 +394,9 @@
     // Any key closes it and still does what it does on the page (Escape still clears a search or closes a menu).
     win.addEventListener(
       'keydown',
-      () => {
+      (e) => {
         lastInput = 'key';
+        lastKey = e.key;
         cancelPending();
         hide();
         quiet = true;
@@ -377,7 +407,7 @@
       'focusin',
       (e) => {
         const el = e.target;
-        if (lastInput !== 'key' || !el || el.nodeType !== 1 || !el.hasAttribute('data-tip')) return;
+        if (lastInput !== 'key' || !opensOnFocus(lastKey) || !el || el.nodeType !== 1 || !el.hasAttribute('data-tip')) return;
         let visible = true;
         try {
           visible = el.matches(':focus-visible');
@@ -398,11 +428,7 @@
     // pointer rests on the top bar) does not.
     doc.addEventListener(
       'scroll',
-      () => {
-        if (!current || !anchorAt) return;
-        const r = current.getBoundingClientRect();
-        if (Math.abs(r.left - anchorAt.left) > 1 || Math.abs(r.top - anchorAt.top) > 1) hide();
-      },
+      anchorMoved,
       true,
     );
     win.addEventListener('blur', () => {
@@ -465,5 +491,5 @@
     return api;
   }
 
-  return { ariaKind, place, install, DEFAULT_DELAY, GRACE, GAP, MARGIN, WIDE };
+  return { ariaKind, place, opensOnFocus, moved, install, DEFAULT_DELAY, GRACE, GAP, MARGIN, WIDE };
 });

@@ -4,7 +4,7 @@
 
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { assert, chatHere, chatPicker, chatPickerEntries, chatPickerText, click, clickMenuItem, events, frameWith, logPath, logText, logged, MARKDOWN_PREVIEW, markdownPreviewOpen, modal, openChatPicker, openCommandPalette, openTranscript, pickChatOption, pickModeAndSendAtOnce, resetWorkbench, send, sidebar, sidebarMenu, tab, textDiffShows, transcript, waitEvent, waitFor, waitInTranscript, withEditorAssociations } from '../harness.mjs';
+import { assert, chatHere, chatPicker, chatPickerEntries, chatPickerText, click, clickMenuItem, events, frameWith, logPath, logText, logged, MARKDOWN_PREVIEW, markdownPreviewOpen, modal, openChatPicker, openCommandPalette, openTranscript, pickChatOption, pickModeAndSendAtOnce, resetWorkbench, send, sidebar, sidebarMenu, tab, textDiffShows, tooltipDelay, tooltipState, transcript, waitEvent, waitFor, waitForKeyboard, waitInTranscript, withEditorAssociations } from '../harness.mjs';
 
 const FIRST_LINE = 'Line 2 of the stand-in reply.';
 const LAST_LINE = 'Line 12 of the stand-in reply. Done.';
@@ -5663,6 +5663,49 @@ const SCENARIOS = [
       assert(restarted.args.includes('--resume') && !restarted.args.includes('--effort'), `Default, yet the next chat started with ${restarted.args.join(' ')}`);
       await waitFor('the fifth turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 5, 20_000);
       assert((await pickerEffort(ctx)) === '', `the picker says ${await pickerEffort(ctx)} after the turn at Default`);
+    },
+  },
+  {
+    name: 'picker-escape-opens-no-tooltip',
+    prompt: 'E2E close a picker with Escape and get no tooltip',
+    async run(ctx) {
+      // SA-303: Escape put the focus back on the chip, and that focus opened the chip's tooltip, which stayed until the
+      // next key or click. It sat where the list had been, and once the page moved the chip under it (a reply ending),
+      // over the chip itself, so a click on the chip landed on the tooltip.
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      const delay = await tooltipDelay(frame);
+      const keys = ctx.page.keyboard;
+      // Opened with a click, twice (Chromium marks the focus Escape puts back as keyboard focus from the second time
+      // on), then with Space from the keyboard.
+      for (const how of ['click', 'click again', 'Space']) {
+        const at = Date.now();
+        if (how === 'Space') await keys.press('Space');
+        else await openChatPicker(frame, 'effort');
+        await waitFor(`the effort list to open (${how})`, () => frame.$eval('#chat-pick-menu', (m) => !m.hidden), 5_000);
+        await waitForKeyboard(ctx, () => transcript(ctx), `the transcript to have the keyboard (${how})`, at);
+        await keys.press('Escape');
+        await waitFor(`the effort list to close on Escape (${how})`, () => frame.$eval('#chat-pick-menu', (m) => m.hidden), 5_000);
+        assert(await frame.evaluate(() => document.activeElement?.id === 'chat-effort'), `Escape did not put the focus back on the chip (${how})`);
+        await new Promise((r) => setTimeout(r, delay + 500));
+        const after = await tooltipState(frame);
+        assert(!after.open, `Escape left the focus on the chip with its tooltip open (${how}): ${JSON.stringify(after)}`);
+      }
+      // Moving the focus with the keyboard still opens one: Shift+Tab to the model chip.
+      await keys.press('Shift+Tab');
+      assert(await frame.evaluate(() => document.activeElement?.id === 'chat-model'), 'Shift+Tab did not go to the model chip');
+      const want = await frame.$eval('#chat-model', (b) => b.dataset.tip);
+      await waitFor('the model chip to show its tooltip for the focus', async () => {
+        const s = await tooltipState(frame);
+        return s.open && s.text === want;
+      }, delay + 5_000, 50);
+      // Its chip moving from under it closes it, with no scroll, as a redraw around it would.
+      await frame.evaluate(() => (document.getElementById('chat-model').style.marginLeft = '40px'));
+      try {
+        await waitFor('the tooltip to close once its chip moved', async () => !(await tooltipState(frame)).open, 2_000, 50);
+      } finally {
+        await frame.evaluate(() => (document.getElementById('chat-model').style.marginLeft = ''));
+      }
     },
   },
   {
