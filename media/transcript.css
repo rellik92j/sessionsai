@@ -1056,6 +1056,18 @@ body.side-open:not(.side-docked) .side { box-shadow: -8px 0 24px -12px var(--vsc
   text-align: center;
 }
 .side-list { list-style: none; margin: 0 0 6px; padding: 0; }
+/* Sub-headings inside a section, such as the Subagents section's Running and Done. */
+.side-group-head {
+  display: flex;
+  gap: 6px;
+  padding: 4px 14px 2px 33px;
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.side-group-head span { font-weight: 400; }
 .side-row {
   display: flex;
   flex-wrap: wrap;

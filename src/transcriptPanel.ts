@@ -4829,18 +4829,46 @@ function shortPath(file: string, cwd: string): string {
 }
 
 /**
- * A collapsible side panel section; rows past SIDE_ROWS hide behind a "Show more" toggle (transcript.js). `action`: a
- * button in its heading, before the count, whose click does not fold the section (transcript.js).
+ * Part of a side panel section's list under its own sub-heading, such as the Subagents section's Running and Done
+ * (SA-286). `shown`: how many of its rows show before "Show N more".
  */
-function sideSection(id: string, icon: string, title: string, rows: string[], open = true, action = ''): string {
+interface SideGroup {
+  key: string;
+  label: string;
+  rows: string[];
+  shown: number;
+}
+
+/** Rows past the first `shown` are hidden until "Show N more" is clicked (transcript.js). */
+const sideRows = (rows: string[], shown: number) => rows.map((r, i) => (i < shown ? r : r.replace('<li', '<li hidden data-extra'))).join('');
+
+/**
+ * A collapsible side panel section; rows past SIDE_ROWS hide behind a "Show more" toggle (transcript.js). `action`: a
+ * button in its heading, before the count, whose click does not fold the section (transcript.js). `groups`: the same
+ * rows split under sub-headings, each a labelled group for screen readers, with Show more counting the rows each
+ * group hides; the heading's count stays the total.
+ */
+function sideSection(id: string, icon: string, title: string, rows: string[], open = true, action = '', groups?: SideGroup[]): string {
   if (!rows.length) {
     return '';
   }
-  const more = rows.length > SIDE_ROWS ? `<button class="side-more" data-more>Show ${rows.length - SIDE_ROWS} more</button>` : '';
+  const parts = groups?.filter((g) => g.rows.length);
+  const hidden = parts
+    ? parts.reduce((n, g) => n + Math.max(0, g.rows.length - g.shown), 0)
+    : Math.max(0, rows.length - SIDE_ROWS);
+  const more = hidden ? `<button class="side-more" data-more>Show ${hidden} more</button>` : '';
+  const list = parts
+    ? parts
+        .map((g) => {
+          const head = `side-${id}-${g.key}`;
+          return `<div class="side-group" role="group" aria-labelledby="${head}"><div class="side-group-head" id="${head}">${g.label}<span>${g.rows.length}</span></div><ul class="side-list">${sideRows(g.rows, g.shown)}</ul></div>`;
+        })
+        .join('')
+    : `<ul class="side-list">${sideRows(rows, SIDE_ROWS)}</ul>`;
   return `
     <details class="side-section" data-section="${id}"${open ? ' open' : ''}>
       <summary><i class="codicon codicon-${icon}"></i><span>${title}</span>${action}<span class="side-count">${rows.length}</span></summary>
-      <ul class="side-list">${rows.map((r, i) => (i < SIDE_ROWS ? r : r.replace('<li', '<li hidden data-extra'))).join('')}</ul>
+      ${list}
       ${more}
     </details>`;
 }
@@ -4889,6 +4917,50 @@ export function renderSideSections(ins: SessionInsights, cwd: string, progress?:
     const bar = t && maxCost > 0 ? `<span class="side-bar"><span data-fill="${(t.cost / maxCost).toFixed(4)}"></span></span>` : '';
     const text = escapeHtml(p.text.replace(/\s+/g, ' ').slice(0, 140));
     return `<li><a class="side-row prompt" href="#msg-${p.index}" data-jump="msg-${p.index}"><span class="side-num">${i + 1}</span><span class="side-main">${text}</span>${stats}${bar}</a></li>`;
+  };
+  const subagentRow = (a: SessionInsights['subagents'][number], p: RowProgress | undefined) => {
+    // The model and effort it ran at as a chip on the title line, so the second line keeps room for its type and
+    // what it did.
+    const model = modelEffortHtml(p, escapeHtml);
+    const sub = escapeHtml(a.type) + (p ? ` · ${escapeHtml(progressCounts(p, formatTokens))}` : '');
+    const tip = p
+      ? ` Tokens are counted as in the Tokens tile: ${p.inputTokens.toLocaleString()} prompt tokens in, cache included, and ${p.outputTokens.toLocaleString()} out.`
+      : '';
+    const step =
+      p?.running && p.step
+        ? `<span class="side-step"><i class="codicon codicon-loading codicon-modifier-spin"></i><span>${escapeHtml(p.step)}</span></span>`
+        : '';
+    // Stopped before it handed back (SA-280): said in a tag on the title line.
+    const stoppedTag = p?.stopped && !p.running ? '<span class="side-tag stopped" title="Stopped before it handed back its reply">Stopped</span>' : '';
+    const gap = p?.stop ? '<span class="side-stop-gap" aria-hidden="true"></span>' : '';
+    const body = `<span class="side-main">${escapeHtml(a.description || a.type)}</span>${stoppedTag}${model}${gap}<span class="side-sub">${sub}</span>${step}`;
+    const cls = `side-row subagent-row${p?.running ? ' running' : ''}`;
+    // Its Stop sits beside the row's button, over the end of its title line, while it can be stopped from here.
+    const stop = p?.stop && a.agentId ? stopButtonHtml(a.agentId, stopName(a.type, a.description), 'row', p.stop === 'stopping') : '';
+    return a.agentId
+      ? `<li${stop ? ' class="has-stop"' : ''}><button class="${cls}" data-cmd="openSubagent" data-arg="${escapeHtml(a.agentId)}" data-agent="${escapeHtml(a.agentId)}" title="Open this run's full log.${escapeHtml(tip)}">${body}</button>${stop}</li>`
+      : `<li><div class="${cls} static">${body}</div></li>`;
+  };
+  /**
+   * The subagents in the order they started. While any runs (SA-286), the running ones go first under a Running
+   * sub-heading, all shown, and the rest under Done, so a running subagent is never behind Show more however long the
+   * session. The two together show SIDE_ROWS rows before Show more, as the other sections do. A redraw while the
+   * pointer or keyboard is in the section keeps its rows where they are (transcript.js).
+   */
+  const subagentsSection = () => {
+    const rows = ins.subagents.map((a) => {
+      const p = a.agentId ? progress?.get(a.agentId) : undefined;
+      return { html: subagentRow(a, p), running: !!p?.running };
+    });
+    const running = rows.filter((r) => r.running).map((r) => r.html);
+    const done = rows.filter((r) => !r.running).map((r) => r.html);
+    const groups: SideGroup[] | undefined = running.length
+      ? [
+          { key: 'running', label: 'Running', rows: running, shown: running.length },
+          { key: 'done', label: 'Done', rows: done, shown: Math.max(0, SIDE_ROWS - running.length) },
+        ]
+      : undefined;
+    return sideSection('agents', 'hubot', 'Subagents', rows.map((r) => r.html), true, '', groups);
   };
 
   const sections = [
@@ -4947,35 +5019,7 @@ export function renderSideSections(ins: SessionInsights, cwd: string, progress?:
       ),
     ),
     sideSection('commands', 'terminal', 'Slash commands', ins.commands.map(named)),
-    sideSection(
-      'agents',
-      'hubot',
-      'Subagents',
-      ins.subagents.map((a) => {
-        const p = a.agentId ? progress?.get(a.agentId) : undefined;
-        // The model and effort it ran at as a chip on the title line, so the second line keeps room for its type and
-        // what it did.
-        const model = modelEffortHtml(p, escapeHtml);
-        const sub = escapeHtml(a.type) + (p ? ` · ${escapeHtml(progressCounts(p, formatTokens))}` : '');
-        const tip = p
-          ? ` Tokens are counted as in the Tokens tile: ${p.inputTokens.toLocaleString()} prompt tokens in, cache included, and ${p.outputTokens.toLocaleString()} out.`
-          : '';
-        const step =
-          p?.running && p.step
-            ? `<span class="side-step"><i class="codicon codicon-loading codicon-modifier-spin"></i><span>${escapeHtml(p.step)}</span></span>`
-            : '';
-        // Stopped before it handed back (SA-280): said in a tag on the title line.
-        const stoppedTag = p?.stopped && !p.running ? '<span class="side-tag stopped" title="Stopped before it handed back its reply">Stopped</span>' : '';
-        const gap = p?.stop ? '<span class="side-stop-gap" aria-hidden="true"></span>' : '';
-        const body = `<span class="side-main">${escapeHtml(a.description || a.type)}</span>${stoppedTag}${model}${gap}<span class="side-sub">${sub}</span>${step}`;
-        const cls = `side-row subagent-row${p?.running ? ' running' : ''}`;
-        // Its Stop sits beside the row's button, over the end of its title line, while it can be stopped from here.
-        const stop = p?.stop && a.agentId ? stopButtonHtml(a.agentId, stopName(a.type, a.description), 'row', p.stop === 'stopping') : '';
-        return a.agentId
-          ? `<li${stop ? ' class="has-stop"' : ''}><button class="${cls}" data-cmd="openSubagent" data-arg="${escapeHtml(a.agentId)}" data-agent="${escapeHtml(a.agentId)}" title="Open this run's full log.${escapeHtml(tip)}">${body}</button>${stop}</li>`
-          : `<li><div class="${cls} static">${body}</div></li>`;
-      }),
-    ),
+    subagentsSection(),
     sideSection('mcp', 'plug', 'MCP servers', ins.mcpServers.map(named)),
     sideSection(
       'web',
