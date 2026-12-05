@@ -2144,6 +2144,66 @@ test("Show this session's edits opens a file's whole change in the text diff edi
   }
 });
 
+test("Open diff and Show this session's edits open beside the transcript's group even while another group is the active one (SA-268)", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-beside-transcript-'));
+  const projectsDir = path.join(root, 'claude');
+  const repo = path.join(root, 'repo');
+  const ID = '7c7c7c7c-5555-4333-8444-955566667777';
+  try {
+    fs.mkdirSync(path.join(projectsDir, 'C--repo'), { recursive: true });
+    fs.copyFileSync(path.join(__dirname, 'fixtures', 'claude-code', 'edit-patches.jsonl'), path.join(projectsDir, 'C--repo', `${ID}.jsonl`));
+    relocate(projectsDir, 'C:\\repo', repo);
+    // The group VS Code has as active, which a test sets: the transcript's, or the last diff's while VS Code has not yet
+    // seen the click in the transcript.
+    const active = { viewColumn: 1 };
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none') },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+      tabGroups: { all: [], activeTabGroup: active, close: async () => true, onDidChangeTabs: () => ({ dispose() {} }) },
+    };
+    await activateWithSidebar(state);
+    const diffs = [];
+    state.commands['vscode.diff'] = async (left, right, title, options) => diffs.push({ title, column: options.viewColumn });
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ID}` });
+    const panel = state.panels[0];
+    await waitFor(() => /data-cmd="showEdits"/.test(panel.webview.html), "the changed files with Show this session's edits");
+    const open = async (message) => {
+      await panel.onMessage(message);
+      await waitFor(() => diffs.length > 0, `the diff for ${JSON.stringify(message)} to open`);
+      return diffs.pop().column;
+    };
+    const editDiff = { command: 'openEditDiff', arg: 'toolu_01PatchEditFixture000001' };
+    const wholeChange = { command: 'showEdits', arg: path.join(repo, 'app.ts') };
+    // The transcript in the first column, and its group the active one: Beside, as before.
+    panel.viewColumn = 1;
+    assert.equal(await open(editDiff), -2);
+    assert.equal(await open(wholeChange), -2);
+    // The diff's group still the active one: the column after the transcript's, where that diff is, not beside it.
+    active.viewColumn = 2;
+    assert.equal(await open(editDiff), 2);
+    assert.equal(await open(wholeChange), 2);
+    // The transcript in the second column, with a group before it: still the column after its own.
+    panel.viewColumn = 2;
+    active.viewColumn = 3;
+    assert.equal(await open(editDiff), 3);
+    active.viewColumn = 1;
+    assert.equal(await open(wholeChange), 3);
+    // A panel VS Code reports no column for (not shown): Beside.
+    panel.viewColumn = undefined;
+    assert.equal(await open(editDiff), -2);
+    assert.deepEqual(state.errors, []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("Review all changes opens every changed file's whole change in the multi-file changes editor, naming the files it cannot show (SA-171)", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-review-all-'));
   const projectsDir = path.join(root, 'claude');

@@ -3392,7 +3392,23 @@ async function openEditDiff(tab: TranscriptTab, id: string): Promise<void> {
   // The query names the log, the call and what the side holds, so a reopened diff that now has the file before is not
   // the open span-only document VS Code would otherwise reuse.
   const [left, right] = editSidesUris(tab.session, file, { log: shown.file, id, span: sides.span }, sides);
-  await openTextDiff(left, right, editDiffTitle(shown.calls, call, sides.span), { preview: true, viewColumn: vscode.ViewColumn.Beside });
+  await openTextDiff(left, right, editDiffTitle(shown.calls, call, sides.span), { preview: true, viewColumn: besideTranscript(tab) });
+}
+
+/**
+ * The column a diff opened from the transcript goes to: the group beside the transcript's, where the last one opened,
+ * so its preview tab is reused (SA-268). ViewColumn.Beside is taken from the group VS Code has as active, and VS Code
+ * marks a clicked webview's group active only once a focus check it runs every 250 ms sees the click. A second Open
+ * diff clicked straight after the first, while the first diff's group is still the active one, would then open a third
+ * group beside that. So Beside only while the transcript's own group is the active one; otherwise the column after the
+ * transcript's, which is the group Beside would have used when groups sit side by side.
+ */
+function besideTranscript(tab: TranscriptTab): vscode.ViewColumn {
+  const own = tab.panel.viewColumn;
+  if (own === undefined || vscode.window.tabGroups.activeTabGroup.viewColumn === own) {
+    return vscode.ViewColumn.Beside;
+  }
+  return own + 1;
 }
 
 /**
@@ -3440,7 +3456,7 @@ async function showSessionEdits(tab: TranscriptTab, file: FileTouch): Promise<vo
   const change = shown && calls?.length ? await readWholeChange(shown.file, calls) : { missing: 'before' as const };
   if (shown && !('missing' in change)) {
     const [left, right] = editSidesUris(tab.session, file.path, { log: shown.file, whole: file.path, changes: change.changes }, change);
-    await openTextDiff(left, right, wholeChangeTitle(file.path, change), { preview: true, viewColumn: vscode.ViewColumn.Beside });
+    await openTextDiff(left, right, wholeChangeTitle(file.path, change), { preview: true, viewColumn: besideTranscript(tab) });
     return;
   }
   if (!file.edits?.length && !file.written) {

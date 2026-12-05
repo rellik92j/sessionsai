@@ -942,11 +942,9 @@ export async function withEditorAssociations(ctx, associations, fn) {
  * Monaco draws spaces as no-break spaces; they come back as spaces.
  *
  * With `title`, only the diff editor in the editor group whose tab in front has `title` in it is read. Without it, the
- * first and last `.view-lines` in the whole window are, which is right only while one diff editor is open. Open diff
- * opens beside the active editor group, and VS Code makes a clicked webview's group active only once a check it runs
- * every 250 ms sees the click. When the extension opens a second diff before that, it opens in a third group instead of
- * replacing the first diff, and the window's first `.view-lines` is still the first diff's left side (SA-263). So a
- * scenario that opens more than one diff passes the title of the one it just opened.
+ * first and last `.view-lines` in the whole window are, which is right only while one diff editor is open. A diff left
+ * open in another group (as a second Open diff once was, SA-263) would otherwise be read in place of the one just
+ * opened, so a scenario that opens more than one diff passes the title of the one it just opened.
  */
 const textDiffSides = (page, title) =>
   page.evaluate((t) => {
