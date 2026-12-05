@@ -1441,7 +1441,7 @@ const COPILOT_SCENARIOS = [
       await giveImages(frame, [{ name: 'a.png', type: 'image/png', data: PNG }]);
       await waitFor('the note saying Copilot takes no images', async () => /only Claude Code sessions take them/.test(await composerNote(ctx)), 5_000);
       assert((await thumbnails(ctx)).length === 0, 'a thumbnail was added');
-      assert(events(ctx.s, ctx.id).length === 0, 'Copilot was started');
+      assert(!events(ctx.s, ctx.id).some((e) => e.event !== 'focus-on-load'), 'Copilot was started');
     },
   },
   {
@@ -1462,7 +1462,7 @@ const COPILOT_SCENARIOS = [
       await pastePlainTextFromMenu(ctx, () => frame.$eval('#composer-input', (el) => el.setSelectionRange(el.value.length, el.value.length)));
       await waitFor('the cells pasted a second time', async () => (await composerText(ctx)) === CELLS_IN_BOX + CELLS_IN_BOX, 5_000);
       assert(!(await composerNote(ctx)), `a note showed: "${await composerNote(ctx)}"`);
-      assert(events(ctx.s, ctx.id).length === 0, 'Copilot was started');
+      assert(!events(ctx.s, ctx.id).some((e) => e.event !== 'focus-on-load'), 'Copilot was started');
     },
   },
   {
@@ -1675,7 +1675,7 @@ const COPILOT_SCENARIOS = [
       const refused = /id, "e2e00000-shell&echo-e2e-injected", has characters a shell could run as a command/;
       const nothingRan = async (what) => {
         await new Promise((r) => setTimeout(r, 2_000));
-        const ran = events(ctx.s).filter((e) => String(e.session ?? e.args ?? '').includes(SHELL_ID.split('&')[0]));
+        const ran = events(ctx.s).filter((e) => e.event !== 'focus-on-load' && String(e.session ?? e.args ?? '').includes(SHELL_ID.split('&')[0]));
         assert(!ran.length, `${what} started something: ${JSON.stringify(ran)}`);
       };
       const refusedToast = async (what) => {
