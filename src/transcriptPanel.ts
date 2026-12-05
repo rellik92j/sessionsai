@@ -1762,6 +1762,14 @@ export class TranscriptPanels {
     }
   }
 
+  /** Applies a changed transcriptDetailsWidth setting to the open tabs without rebuilding them. */
+  applySideWidth(): void {
+    const value = sideWidthSetting();
+    for (const tab of this.tabs()) {
+      tab.panel.webview.postMessage({ type: 'sideWidth', value });
+    }
+  }
+
   /** Applies a changed transcriptLineWidth setting to the open tabs without rebuilding them. */
   applyLineWidth(): void {
     const value = lineWidthSetting();
@@ -2450,6 +2458,13 @@ export class TranscriptPanels {
         case 'pinHeader':
           // Every tab follows the setting (applyPinHeader); this one has already changed itself.
           await vscode.workspace.getConfiguration('claudeSessions').update('pinTranscriptHeader', msg.on === true, vscode.ConfigurationTarget.Global);
+          break;
+        case 'sideWidth':
+          // Session details dragged wider or narrower, once the drag ends. Every tab follows the setting
+          // (applySideWidth); this one is at that width already.
+          if (typeof msg.value === 'number') {
+            await writeSideWidth(clampSideWidth(msg.value));
+          }
           break;
         case 'keepOpen':
           if (tab.preview) {
@@ -3901,6 +3916,7 @@ export class TranscriptPanels {
       lineWidth: lineWidthSetting(),
       pinHeader: pinHeaderSetting(),
       zoom: this.zoom,
+      sideWidth: sideWidthSetting(),
       composerTarget: this.composerTarget(sourceOf(session)),
       // A rebuilt page starts with the chat as it stands, since a message posted while it loads can be lost.
       chat:
@@ -4833,6 +4849,40 @@ export function zoomSetting(): number {
   return clampZoom(vscode.workspace.getConfiguration('claudeSessions').get<number>('transcriptZoom', 100));
 }
 
+/**
+ * Session details' width, in the page's pixels: its default and narrowest, and the most the setting holds. The page
+ * draws it narrower when the tab has no room for it (transcript.js, sideWidthMax).
+ */
+export const SIDE_WIDTH_MIN = 300;
+export const SIDE_WIDTH_MAX = 2000;
+
+/** A Session details width kept within SIDE_WIDTH_MIN..SIDE_WIDTH_MAX; the default for anything that is not a number. */
+export function clampSideWidth(value: unknown): number {
+  const n = typeof value === 'number' && Number.isFinite(value) ? Math.round(value) : SIDE_WIDTH_MIN;
+  return Math.min(SIDE_WIDTH_MAX, Math.max(SIDE_WIDTH_MIN, n));
+}
+
+/** The claudeSessions.transcriptDetailsWidth setting, in the page's pixels. */
+export function sideWidthSetting(): number {
+  return clampSideWidth(vscode.workspace.getConfiguration('claudeSessions').get<number>('transcriptDetailsWidth', SIDE_WIDTH_MIN));
+}
+
+/**
+ * Writes a Session details width dragged in a transcript tab to the transcriptDetailsWidth setting, which every tab
+ * follows (applySideWidth). Where it is set already: a workspace's own width stays the workspace's. The default width
+ * removes the user setting rather than writing 300 into settings.json.
+ */
+async function writeSideWidth(width: number): Promise<void> {
+  try {
+    const config = vscode.workspace.getConfiguration('claudeSessions');
+    const workspace = config.inspect?.<number>('transcriptDetailsWidth')?.workspaceValue !== undefined;
+    const value = width === SIDE_WIDTH_MIN && !workspace ? undefined : width;
+    await config.update('transcriptDetailsWidth', value, workspace ? vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global);
+  } catch (err) {
+    logChat(`Could not save the Session details width: ${(err as Error).message}`);
+  }
+}
+
 interface HtmlOptions {
   showThinking: boolean;
   /** The details panel's subagent rows' counts and steps, by agent id, from each run's own log. */
@@ -4843,6 +4893,8 @@ interface HtmlOptions {
   pinHeader?: boolean;
   /** The transcript's zoom level in percent; 100 when omitted. */
   zoom?: number;
+  /** Session details' chosen width in the page's pixels (transcriptDetailsWidth); SIDE_WIDTH_MIN when omitted. */
+  sideWidth?: number;
   /** The tool last chosen in a message box for this kind of session; the session's own tool when omitted. */
   composerTarget?: ComposerTarget;
   /**
@@ -5882,9 +5934,13 @@ export function renderSideSections(ins: SessionInsights, cwd: string, progress?:
   return sections.join('') || '<p class="side-empty">Nothing recorded yet: no files, commits, skills or tools.</p>';
 }
 
-/** The side panel around its sections, which a live update replaces on their own. */
-function renderSide(sections: string): string {
+/**
+ * The side panel around its sections, which a live update replaces on their own. The handle before it drags its left
+ * edge, docked (transcript.js keeps its aria values and the panel's width).
+ */
+function renderSide(sections: string, width: number): string {
   return `
+<div class="side-sash" id="side-sash" role="separator" aria-orientation="vertical" aria-controls="side" aria-label="Resize Session details" aria-valuemin="${SIDE_WIDTH_MIN}" aria-valuenow="${width}" tabindex="0"></div>
 <aside class="side" id="side" aria-label="Session details">
   <div class="side-head"><span>Session details</span><button class="icon-btn" id="side-close" title="Close" aria-label="Close session details"><i class="codicon codicon-close"></i></button></div>
   <div class="side-body" id="side-body">${sections}</div>
@@ -6021,6 +6077,9 @@ function buildPage(session: SessionInfo, o: HtmlOptions, parts: PageParts): stri
   // Set by a script at the top of <body>, before anything is drawn: the page's CSP allows no style attribute, and a
   // number from clampZoom is all that can go in it.
   const zoom = clampZoom(o.zoom ?? 100) / 100;
+  // Session details' chosen width, set by the same script, and a number from clampSideWidth too; transcript.js draws
+  // the panel narrower when the tab has no room for it.
+  const sideWidth = clampSideWidth(o.sideWidth ?? SIDE_WIDTH_MIN);
   const { title, toolCount } = parts;
   const blocks = parts.blocks.map((b, i) => `<div class="block" data-block="${i}">${b}</div>`).join('\n');
   const keepOpen = o.preview
@@ -6067,7 +6126,7 @@ function buildPage(session: SessionInfo, o: HtmlOptions, parts: PageParts): stri
 ${o.tooltipCss ? `<link rel="stylesheet" href="${o.tooltipCss}">\n` : ''}<title>${escapeHtml(title)}</title>
 </head>
 <body class="line-${o.lineWidth ?? 'full'}${o.pinHeader ? ' header-pinned' : ''}${sub ? ' subagent-run' : ''}" data-session="${escapeHtml((session.key || session.id || '') + (sub ? `#${sub.agentId}` : ''))}"${o.adoptedFrom && !sub ? ` data-adopted-from="${escapeHtml(o.adoptedFrom)}"` : ''}${o.highlight?.length ? ` data-highlight="${escapeHtml(JSON.stringify(o.highlight))}"` : ''}${o.keepWarm?.view && !sub ? ` data-keep-warm-view="${escapeHtml(JSON.stringify(o.keepWarm.view))}"` : ''}${hoverDelayAttr(o.hoverDelay)}>
-<script nonce="${nonce}">document.body.style.zoom = '${zoom}'; document.body.style.setProperty('--zoom', '${zoom}');</script>
+<script nonce="${nonce}">document.body.style.zoom = '${zoom}'; document.body.style.setProperty('--zoom', '${zoom}'); document.body.dataset.sideWidth = '${sideWidth}';</script>
 <nav class="topbar">
   <div class="topbar-title">${mark}<span>${escapeHtml(title)}</span></div>
   <div class="topbar-actions">${actions}
@@ -6092,7 +6151,7 @@ ${blocks}${placeholder}
 </main>
 ${o.chat && !sub ? '<section class="chat-live" id="chat-live" aria-label="Chat in progress" aria-live="polite"></section>' : ''}
 ${sub ? renderRunMessage(sub.name, sub.blocked, sub.unsent, { blocked: sub.stop?.blocked ?? STOP_FINISHED_REASON, stopping: sub.stop?.stopping, agentId: sub.agentId }) : renderComposer(session, o)}
-${renderSide(parts.side)}
+${renderSide(parts.side, sideWidth)}
 <button class="fab" id="jump" title="Jump to latest"><i class="codicon codicon-arrow-down"></i></button>
 ${o.tooltipJs ? `<script nonce="${nonce}" src="${o.tooltipJs}"></script>\n` : ''}${o.resetTextJs ? `<script nonce="${nonce}" src="${o.resetTextJs}"></script>\n` : ''}${o.mentionsJs ? `<script nonce="${nonce}" src="${o.mentionsJs}"></script>\n` : ''}<script nonce="${nonce}" src="${o.js}"></script>
 </body>

@@ -608,6 +608,21 @@ function scrollbarsLog(log) {
   }
 }
 
+// ---------- dragging Session details wider ----------
+
+const RESIZE_PROMPT = 'E2E transcript drag the details panel wider';
+
+/** Twelve prompts, each editing a file deep in the tree: a conversation to scroll and rows cut short at 300 px. */
+function resizeLog(log) {
+  for (let i = 0; i < 12; i++) {
+    log.user(i * 30, i ? `Prompt ${i + 1} of the resize session.` : RESIZE_PROMPT);
+    const file = path.join(log.cwd, 'packages', 'workspace-settings', 'src', 'components', 'preferences', `the-panel-section-number-${i + 1}-with-a-long-name.tsx`);
+    const edit = log.tool(i * 30 + 5, 'Edit', { file_path: file, old_string: 'a', new_string: 'b' });
+    log.result(i * 30 + 6, edit, 'Edited.');
+    log.text(i * 30 + 10, `Reply ${i + 1}.\n\n${filler(6)}`);
+  }
+}
+
 // ---------- an in-progress to-do past the eighth row ----------
 
 const TODOS_PROMPT = 'E2E transcript in-progress to-do past row 8';
@@ -2054,6 +2069,191 @@ export default {
           assert(near(b.bodyRight, b.width) && b.edgeInSide, `undocked, the panel covers the conversation's scrollbar: ${JSON.stringify(b)}`);
         } finally {
           await putZoomBack(ctx);
+        }
+      },
+    },
+    {
+      // The docked Session details panel drags wider by its left edge, and the arrow keys move that edge too. It stays
+      // between 300 and what leaves the conversation 600 and the panel half the tab; a narrower tab draws it narrower
+      // until it widens again. The width is kept in transcriptDetailsWidth, which a transcript opened later starts at,
+      // and a double-click puts it back to 300 (SA-292).
+      name: 'transcript-details-resize',
+      prompt: RESIZE_PROMPT,
+      log: (info) => logOf(info, resizeLog),
+      async run(ctx) {
+        /** The panel, its handle and the conversation beside it. Widths in the page's pixels, edges in the window's. */
+        const state = async () =>
+          (await page(ctx)).evaluate(() => {
+            const b = document.body;
+            const z = Number(b.style.zoom) || 1;
+            const side = document.getElementById('side');
+            const sash = document.getElementById('side-sash');
+            const changed = side.querySelectorAll('details[data-section="changed"] .side-main, details[data-section="changed"] .side-sub');
+            return {
+              page: window.innerWidth / z,
+              docked: b.classList.contains('side-docked'),
+              open: b.classList.contains('side-open'),
+              width: parseFloat(getComputedStyle(side).width),
+              sashShown: getComputedStyle(sash).display !== 'none',
+              sashLeft: sash.getBoundingClientRect().left,
+              sashRight: sash.getBoundingClientRect().right,
+              sideLeft: side.getBoundingClientRect().left,
+              bodyRight: b.getBoundingClientRect().right,
+              now: Number(sash.getAttribute('aria-valuenow')),
+              max: Number(sash.getAttribute('aria-valuemax')),
+              cut: [...changed].filter((e) => e.scrollWidth > e.clientWidth + 1).length,
+            };
+          });
+        const near = (a, c, by = 2) => Math.abs(a - c) <= by;
+        /** The widest the panel may be drawn in a page this wide. */
+        const maxFor = (w) => Math.max(300, Math.floor(Math.min(w - 600, w / 2)));
+        const widthInSettings = () => JSON.parse(readFileSync(settingsFile(ctx), 'utf8'))['claudeSessions.transcriptDetailsWidth'];
+        /** Zooms the tab so the page is about `w` of its own pixels wide. */
+        const zoomTo = async (w) => {
+          const width = await (await page(ctx)).evaluate(() => window.innerWidth);
+          const level = Math.round((width / w) * 100);
+          assert(level >= 70 && level <= 200, `the transcript tab is ${width}px wide: a ${w}px page needs a zoom of ${level}%`);
+          editZoomSetting(ctx, level);
+          await waitZoom(ctx, level / 100);
+        };
+        /** Drags the handle `by` of the page's pixels to the left (wider), or to the right when negative. */
+        const dragBy = async (by) => {
+          const box = await (await page(ctx)).locator('#side-sash').boundingBox();
+          const z = await zoomOf(ctx);
+          const x = box.x + box.width / 2;
+          const y = box.y + box.height / 2;
+          await ctx.page.mouse.move(x, y);
+          await ctx.page.mouse.down();
+          for (let i = 1; i <= 6; i++) {
+            await ctx.page.mouse.move(x - (by * z * i) / 6, y);
+            await new Promise((r) => setTimeout(r, 30));
+          }
+          await ctx.page.mouse.up();
+        };
+        /** Drags the handle to `x` in the window, as far as the pointer goes in the transcript's own page. */
+        const dragTo = async (where) => {
+          const box = await (await page(ctx)).locator('#side-sash').boundingBox();
+          const pageBox = await (await page(ctx)).locator('html').boundingBox();
+          const x = box.x + box.width / 2;
+          const y = box.y + box.height / 2;
+          const to = where === 'left' ? pageBox.x + 10 : pageBox.x + pageBox.width - 4;
+          await ctx.page.mouse.move(x, y);
+          await ctx.page.mouse.down();
+          for (let i = 1; i <= 6; i++) {
+            await ctx.page.mouse.move(x + ((to - x) * i) / 6, y);
+            await new Promise((r) => setTimeout(r, 30));
+          }
+          await ctx.page.mouse.up();
+        };
+        const widthIs = (w, what) => waitFor(what, async () => near((await state()).width, w), 5_000);
+        let s;
+        try {
+          await openTranscript(ctx);
+          // A page about 1120 of its own pixels wide (70% in the test window): the panel can grow to about 520.
+          await zoomTo(1120);
+          if (!(await (await page(ctx)).$eval('body', (b) => b.classList.contains('side-open')))) await (await page(ctx)).click('#side-toggle');
+          await waitFor('the details panel to open', async () => (s = await state()).open && s.docked);
+          await waitFor('the panel to finish sliding in', async () => near((s = await state()).sideLeft, s.bodyRight, 0.5));
+          const max = maxFor(s.page);
+          assert(max >= 490, `the page is wide enough to drag the panel to 490: ${JSON.stringify(s)}`);
+
+          // The default: 300, with its handle inside its left edge, clear of the conversation's scrollbar.
+          assert(near(s.width, 300, 0.5) && s.now === 300 && s.max === max, `the panel starts at 300, up to ${max}: ${JSON.stringify(s)}`);
+          assert(s.sashShown && s.sashLeft >= s.bodyRight - 0.5 && near(s.sashLeft, s.sideLeft, 1), `the handle is inside the panel's left edge, not over the conversation's scrollbar: ${JSON.stringify(s)}`);
+          const cutAt300 = s.cut;
+          assert(cutAt300 > 0, `some changed files are cut short at 300: ${JSON.stringify(s)}`);
+
+          // Dragged 180 to the left: 480. The conversation ends where the panel starts, and its rows have room.
+          // Mid-conversation, the reader keeps their place.
+          const reading = '.conversation .msg >> nth=10';
+          await (await page(ctx)).locator(reading).evaluate((m) => {
+            const b = document.body;
+            b.scrollTop += (m.getBoundingClientRect().top - window.innerHeight / 3) / (Number(b.style.zoom) || 1);
+          });
+          await dragBy(180);
+          await widthIs(480, 'a drag 180 to the left to widen the panel to 480');
+          s = await state();
+          assert(near(s.bodyRight, s.sideLeft, 1) && s.now === 480, `the conversation ends at the panel's new edge: ${JSON.stringify(s)}`);
+          assert(s.cut < cutAt300, `fewer changed files are cut short at 480 (${s.cut}) than at 300 (${cutAt300})`);
+          assert(await inView(ctx, '.conversation .msg', 10), 'the message being read is still in view after the drag');
+          await waitFor('the width to be saved in transcriptDetailsWidth', async () => widthInSettings() === 480, 5_000);
+
+          // As far left as the pointer goes: the most the tab has room for. As far right: 300.
+          await dragTo('left');
+          await widthIs(max, `a drag far to the left to stop at ${max}`);
+          s = await state();
+          assert(s.page - s.width >= 600 - 1 && s.width <= s.page / 2 + 1, `the conversation keeps 600 and the panel half the tab at most: ${JSON.stringify(s)}`);
+          await dragTo('right');
+          await widthIs(300, 'a drag far to the right to stop at 300');
+          await waitFor('the default width to clear the setting', async () => widthInSettings() === undefined, 5_000);
+
+          // The keys, on the focused handle: Left widens by 10, Shift+Right narrows by 50, End and Home go to the ends.
+          // The conversation doesn't scroll meanwhile.
+          await scrollPage(ctx, 0);
+          const clicked = Date.now();
+          await (await page(ctx)).click('.hero h1');
+          await waitForKeyboard(ctx, () => page(ctx), 'the transcript to have the keyboard', clicked);
+          await scrollPage(ctx, 600);
+          const at = await scrolledBy(ctx);
+          const key = async (k) => (await page(ctx)).press('#side-sash', k);
+          for (let i = 0; i < 3; i++) await key('ArrowLeft');
+          await widthIs(330, 'Left three times to widen the panel to 330');
+          await key('End');
+          await widthIs(max, `End to widen the panel to ${max}`);
+          await key('Shift+ArrowRight');
+          await widthIs(max - 50, `Shift+Right to narrow the panel by 50`);
+          assert((await state()).now === max - 50, 'the handle says how wide the panel is');
+          await waitFor('the keys to be saved in transcriptDetailsWidth', async () => widthInSettings() === max - 50, 5_000);
+          await key('Home');
+          await widthIs(300, 'Home to narrow the panel to 300');
+          assert(Math.abs((await scrolledBy(ctx)) - at) < 2, 'the keys on the handle left the conversation where it was');
+
+          // A double-click puts it back to 300.
+          await dragBy(150);
+          await widthIs(450, 'a drag to 450');
+          await waitFor('450 to be saved', async () => widthInSettings() === 450, 5_000);
+          await (await page(ctx)).dblclick('#side-sash');
+          await widthIs(300, 'a double-click to reset the panel to 300');
+          await waitFor('the reset to clear the setting', async () => widthInSettings() === undefined, 5_000);
+
+          // Kept: a transcript opened again starts at the width chosen.
+          await dragBy(150);
+          await waitFor('450 to be saved again', async () => widthInSettings() === 450, 5_000);
+          await resetWorkbench(ctx.page);
+          await openTranscript(ctx);
+          if (!(await (await page(ctx)).$eval('body', (b) => b.classList.contains('side-open')))) await (await page(ctx)).click('#side-toggle');
+          await widthIs(450, 'the transcript opened again to start at 450');
+
+          // A narrower tab draws the panel narrower, a wider one gives it back, and under 900 it covers the conversation
+          // at 300, with no handle.
+          await zoomTo(1000);
+          s = await state();
+          assert(s.docked && near(s.width, maxFor(s.page)) && s.width < 450, `in a 1000 page the panel gives way to ${maxFor(s.page)}: ${JSON.stringify(s)}`);
+          // Dragged at this zoom, the edge follows the pointer.
+          await dragBy(-60);
+          await widthIs(maxFor(s.page) - 60, 'at another zoom, a drag 60 to the right to narrow the panel by 60');
+          await dragBy(30);
+          await widthIs(maxFor(s.page) - 30, 'and 30 back to the left');
+          const chosen = maxFor(s.page) - 30;
+          await zoomTo(1120);
+          await widthIs(chosen, 'a wider tab to keep the width dragged in the narrower one');
+          await dragBy(450 - chosen);
+          await widthIs(450, 'a drag back to 450');
+          await waitFor('450 to be saved once more', async () => widthInSettings() === 450, 5_000);
+          await zoomTo(1000);
+          await zoomTo(1120);
+          await widthIs(450, 'the panel to grow back to 450 when the tab widens again');
+          await zoomTo(820);
+          await (await page(ctx)).click('#side-toggle');
+          await waitFor('the panel to open over the conversation', async () => (s = await state()).open && !s.docked);
+          assert(near(s.width, 300, 0.5) && !s.sashShown, `undocked, the panel is 300 with no handle: ${JSON.stringify(s)}`);
+        } finally {
+          await putZoomBack(ctx);
+          if (widthInSettings() !== undefined) {
+            const settings = JSON.parse(readFileSync(settingsFile(ctx), 'utf8'));
+            delete settings['claudeSessions.transcriptDetailsWidth'];
+            writeFileSync(settingsFile(ctx), JSON.stringify(settings, null, 2));
+          }
         }
       },
     },

@@ -157,7 +157,7 @@ function fakeVscode(state) {
     TerminalLocation: { Panel: 1 },
     ProgressLocation: { Notification: 15 },
     StatusBarAlignment: { Left: 1, Right: 2 },
-    ConfigurationTarget: { Global: 1 },
+    ConfigurationTarget: { Global: 1, Workspace: 2 },
     ExtensionMode: { Production: 1, Development: 2, Test: 3 },
     QuickPickItemKind: { Separator: -1, Default: 0 },
     InputBoxValidationSeverity: { Info: 1, Warning: 2, Error: 3 },
@@ -9163,7 +9163,7 @@ test('transcript zoom: Ctrl+wheel steps and the commands reach every open tab, a
     assert.equal(state.panels.length, 2, 'two tabs');
     // The saved level is set before the page draws anything.
     for (const p of state.panels) {
-      assert.match(p.webview.html, /<body[^>]*>\n<script nonce="[^"]+">document\.body\.style\.zoom = '1\.25'; document\.body\.style\.setProperty\('--zoom', '1\.25'\);<\/script>/);
+      assert.match(p.webview.html, /<body[^>]*>\n<script nonce="[^"]+">document\.body\.style\.zoom = '1\.25'; document\.body\.style\.setProperty\('--zoom', '1\.25'\);[^<]*<\/script>/);
     }
     const zooms = () => state.panelPosts.filter((m) => m.type === 'zoom');
 
@@ -9328,6 +9328,82 @@ test('pin button: it writes pinTranscriptHeader, which every transcript tab foll
     await b.onMessage({ command: 'pinHeader', on: 'yes' });
     assert.deepEqual(state.updates.at(-1), ['pinTranscriptHeader', false]);
     assert.deepEqual(pinPosts().slice(-2).map((m) => m.value), [false, false]);
+    assert.deepEqual(state.errors, []);
+  } finally {
+    fs.rmSync(projectsDir, { recursive: true, force: true });
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('Session details width: a drag writes transcriptDetailsWidth, which every tab follows and a page drawn later starts at', async () => {
+  const projectsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-side-width-'));
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-side-width-repo-'));
+  const ts = new Date().toISOString();
+  for (const id of ['side-a', 'side-b']) {
+    writeSession(path.join(projectsDir, 'C--repo'), id, [{ type: 'user', message: { content: `Question ${id}` }, cwd: repo, timestamp: ts }]);
+  }
+  const none = path.join(projectsDir, 'none');
+  const state = {
+    projectsDir,
+    config: { copilotDir: none, vscodeUserDir: none, reuseTranscriptTab: false },
+    providers: {},
+    commands: {},
+    panels: [],
+    panelPosts: [],
+    errors: [],
+    terminals: [],
+    infos: [],
+    reportUpdates: true,
+  };
+  try {
+    await activateWithSidebar(state);
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: 'claude:side-a' });
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: 'claude:side-b' });
+    const [a, b] = state.panels;
+    // The default: 300, and a handle before the panel that a keyboard and a screen reader can reach.
+    assert.match(a.webview.html, /document\.body\.dataset\.sideWidth = '300';/);
+    assert.match(a.webview.html, /<div class="side-sash" id="side-sash" role="separator" aria-orientation="vertical" aria-controls="side" aria-label="Resize Session details" aria-valuemin="300" aria-valuenow="300" tabindex="0"><\/div>\s*<aside class="side" id="side"/);
+
+    // A drag that ends at 480 writes the setting, to the user settings, and both tabs hear it.
+    await a.onMessage({ command: 'sideWidth', value: 480.4 });
+    assert.deepEqual(state.updates, [['transcriptDetailsWidth', 480]]);
+    assert.deepEqual(state.updateTargets, [1], 'written to the user settings (ConfigurationTarget.Global)');
+    const widthPosts = () => state.panelPosts.filter((m) => m.type === 'sideWidth').map((m) => m.value);
+    assert.deepEqual(widthPosts(), [480, 480], 'both tabs follow');
+
+    // A page drawn from now on starts at it.
+    await b.onMessage({ command: 'refresh' });
+    await waitFor(() => /document\.body\.dataset\.sideWidth = '480';/.test(b.webview.html), 'the page to be drawn at 480');
+    assert.match(b.webview.html, /aria-valuenow="480"/);
+
+    // Out of range or not a number: kept within 300..2000, or nothing written.
+    await a.onMessage({ command: 'sideWidth', value: 5000 });
+    assert.deepEqual(state.updates.at(-1), ['transcriptDetailsWidth', 2000]);
+    const writes = state.updates.length;
+    await a.onMessage({ command: 'sideWidth', value: 'wide' });
+    assert.equal(state.updates.length, writes, 'a width that is not a number writes nothing');
+
+    // Back to the default (a double-click) removes the setting rather than writing 300.
+    await a.onMessage({ command: 'sideWidth', value: 300 });
+    assert.deepEqual(state.updates.at(-1), ['transcriptDetailsWidth', undefined]);
+    assert.deepEqual(widthPosts().slice(-2), [300, 300]);
+
+    // A width the workspace sets stays the workspace's.
+    state.inspect = { transcriptDetailsWidth: { workspaceValue: 400 } };
+    await a.onMessage({ command: 'sideWidth', value: 300 });
+    assert.deepEqual(state.updates.at(-1), ['transcriptDetailsWidth', 300]);
+    assert.equal(state.updateTargets.at(-1), 2, 'written to the workspace settings (ConfigurationTarget.Workspace)');
+
+    // An edit by hand reaches the open tabs, and one out of range or not a number is drawn within range.
+    state.config.transcriptDetailsWidth = 'huge';
+    state.changeConfig('transcriptDetailsWidth');
+    assert.deepEqual(widthPosts().slice(-2), [300, 300]);
+    state.config.transcriptDetailsWidth = 120;
+    state.changeConfig('transcriptDetailsWidth');
+    assert.deepEqual(widthPosts().slice(-2), [300, 300]);
+    state.config.transcriptDetailsWidth = 650;
+    state.changeConfig('transcriptDetailsWidth');
+    assert.deepEqual(widthPosts().slice(-2), [650, 650]);
     assert.deepEqual(state.errors, []);
   } finally {
     fs.rmSync(projectsDir, { recursive: true, force: true });

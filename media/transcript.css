@@ -1008,12 +1008,45 @@ mark.hit.current {
 body.side-open .side { transform: none; visibility: visible; }
 /* Wide enough: the conversation moves over instead of being covered. transcript.js sets side-docked from 900 of the
    page's zoomed pixels (SIDE_DOCK_WIDTH), which leaves the conversation about 550, enough for a full line of prose.
+   Docked, --side is the width the panel was dragged to, as much of it as the tab has room for (transcript.js).
    <body> ends where the panel starts, so its scrollbar runs down the panel's left edge. Narrower, the panel covers
    the conversation and <body>'s scrollbar with it, so only the panel's own shows at the right. */
 body.side-docked.side-open { margin-right: var(--side); }
 body.side-docked.side-open .findbar { right: calc(var(--side) + 24px + var(--page-bar, 0px)); }
 body.side-docked.side-open .fab { right: calc(var(--side) + 24px + var(--page-bar, 0px)); }
 body.side-open:not(.side-docked) .side { box-shadow: -8px 0 24px -12px var(--vscode-widget-shadow, rgba(0, 0, 0, 0.5)); }
+
+/* The handle that drags a docked panel's left edge (transcript.js sets --side). It lies inside the panel, over its
+   border, so it never covers <body>'s scrollbar just left of it. Like VS Code's own sash it is 4px wide and lights up
+   in the sash colour after a short hover, at once while dragged or focused. Undocked, the panel covers the
+   conversation at its default width and has no handle. */
+.side-sash { display: none; }
+body.side-docked.side-open .side-sash {
+  display: block;
+  position: fixed;
+  top: 0;
+  bottom: 0;
+  right: calc(var(--side) - 4px);
+  z-index: 31;
+  width: 4px;
+  cursor: ew-resize;
+  touch-action: none;
+  transition: background-color 0.1s ease-out;
+}
+body.side-docked.side-open .side-sash:hover {
+  background: var(--vscode-sash-hoverBorder, var(--vscode-focusBorder));
+  transition-delay: 0.3s;
+}
+body.side-docked.side-open .side-sash:focus-visible,
+body.side-resizing .side-sash {
+  outline: 1px solid var(--vscode-contrastActiveBorder, transparent);
+  background: var(--vscode-sash-hoverBorder, var(--vscode-focusBorder));
+  transition-delay: 0s;
+}
+/* While dragging, the pointer keeps the resize cursor wherever it goes, and selects no text on the way. */
+body.side-resizing,
+body.side-resizing * { cursor: ew-resize !important; user-select: none; }
+body.side-resizing .side { transition: none; }
 #side-toggle.active { background: var(--vscode-toolbar-activeBackground, var(--subtle-2)); }
 
 .side-head {

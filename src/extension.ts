@@ -528,6 +528,9 @@ export function activate(context: vscode.ExtensionContext): void {
       if (e.affectsConfiguration(`${CONFIG}.pinTranscriptHeader`)) {
         transcripts.applyPinHeader();
       }
+      if (e.affectsConfiguration(`${CONFIG}.transcriptDetailsWidth`)) {
+        transcripts.applySideWidth();
+      }
       if (e.affectsConfiguration(`${CONFIG}.apiSpendLimitUsd`)) {
         transcripts.refreshSpend();
       }

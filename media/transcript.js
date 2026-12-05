@@ -2043,6 +2043,124 @@
    */
   const SIDE_DOCK_WIDTH = 900;
   const docked = () => window.innerWidth / zoomFactor() >= SIDE_DOCK_WIDTH;
+  // ---------- Session details' width ----------
+
+  // The docked panel's left edge drags wider or narrower, and the arrow keys move it once the handle is focused. The
+  // width chosen is the transcriptDetailsWidth setting, the same in every tab: the extension sends it here and writes
+  // what a drag chose. The panel is drawn at it as far as the tab has room: a narrower tab draws it narrower and a wider
+  // one gives the chosen width back, while docking still starts at SIDE_DOCK_WIDTH. Undocked, it covers the
+  // conversation at the default width. Widths are in the page's zoomed pixels, as SIDE_DOCK_WIDTH is.
+
+  const SIDE_MIN = 300;
+  /** The room the conversation keeps beside the docked panel: what SIDE_DOCK_WIDTH leaves it beside the default width. */
+  const SIDE_LEAVES = SIDE_DOCK_WIDTH - SIDE_MIN;
+  /** How long after the last arrow key the width is written to the setting, as for a zoom: one write per run of keys. */
+  const SIDE_WRITE_DELAY = 400;
+  /** The width chosen, which the tab may have no room for. */
+  let sideChosen = Number(document.body.dataset.sideWidth) || SIDE_MIN;
+  const sash = document.getElementById('side-sash');
+
+  /**
+   * The widest the docked panel is drawn in this tab: the conversation keeps its room, and the panel never takes more
+   * than half the tab (user, SA-292).
+   */
+  function sideWidthMax() {
+    const page = window.innerWidth / zoomFactor();
+    return Math.max(SIDE_MIN, Math.floor(Math.min(page - SIDE_LEAVES, page / 2)));
+  }
+  const clampSide = (w) => Math.round(Math.min(sideWidthMax(), Math.max(SIDE_MIN, w)));
+
+  /** Draws the panel at the chosen width, or as much of it as the tab has room for; returns the width drawn. */
+  function applySideWidth() {
+    const w = docked() ? clampSide(sideChosen) : SIDE_MIN;
+    document.body.style.setProperty('--side', `${w}px`);
+    if (sash) {
+      sash.setAttribute('aria-valuenow', String(w));
+      sash.setAttribute('aria-valuemax', String(sideWidthMax()));
+    }
+    return w;
+  }
+
+  let sideWriteTimer;
+  function saveSideWidth() {
+    clearTimeout(sideWriteTimer);
+    sideWriteTimer = undefined;
+    vscode.postMessage({ command: 'sideWidth', value: Math.round(sideChosen) });
+  }
+
+  let sideDrag = null;
+
+  function wireSash() {
+    if (!sash) return;
+    let frame = 0;
+    let lastX = 0;
+    /** Follows the pointer: the edge moves with it, in the page's pixels, from where it was grabbed. */
+    const follow = () => {
+      frame = 0;
+      if (!sideDrag || lastX === sideDrag.x) return;
+      sideDrag.moved = true;
+      sideChosen = clampSide(sideDrag.width + (sideDrag.x - lastX) / zoomFactor());
+      applySideWidth();
+    };
+    sash.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      sash.setPointerCapture(e.pointerId);
+      sideDrag = { x: e.clientX, width: applySideWidth(), moved: false };
+      lastX = e.clientX;
+      document.body.classList.add('side-resizing');
+    });
+    // One width a frame however fast the pointer moves, so the conversation re-flows at most once a frame.
+    sash.addEventListener('pointermove', (e) => {
+      if (!sideDrag) return;
+      lastX = e.clientX;
+      if (!frame) frame = requestAnimationFrame(follow);
+    });
+    const endDrag = (e) => {
+      if (!sideDrag) return;
+      if (frame) cancelAnimationFrame(frame);
+      if (e.type === 'pointerup') lastX = e.clientX;
+      follow();
+      const moved = sideDrag.moved;
+      sideDrag = null;
+      document.body.classList.remove('side-resizing');
+      // A click that didn't move it (the first of a double-click, say) leaves the setting alone.
+      if (moved) saveSideWidth();
+    };
+    sash.addEventListener('pointerup', endDrag);
+    sash.addEventListener('pointercancel', endDrag);
+    sash.addEventListener('lostpointercapture', endDrag);
+    sash.addEventListener('dblclick', () => {
+      sideChosen = SIDE_MIN;
+      applySideWidth();
+      saveSideWidth();
+    });
+    // The window splitter's keys: Left widens the panel and Right narrows it, by 10 (50 with Shift); Home is the
+    // narrowest, End the widest the tab has room for, and Enter goes back to the default.
+    sash.addEventListener('keydown', (e) => {
+      if (e.altKey || e.ctrlKey || e.metaKey) return;
+      const drawn = applySideWidth();
+      const step = e.shiftKey ? 50 : 10;
+      const to = { ArrowLeft: drawn + step, ArrowRight: drawn - step, Home: SIDE_MIN, End: sideWidthMax(), Enter: SIDE_MIN }[e.key];
+      if (to === undefined) return;
+      e.preventDefault();
+      sideChosen = clampSide(to);
+      applySideWidth();
+      clearTimeout(sideWriteTimer);
+      sideWriteTimer = setTimeout(saveSideWidth, SIDE_WRITE_DELAY);
+    });
+  }
+
+  // The setting, changed in another tab, by hand, or by this tab's own write coming back. A drag or a run of keys
+  // under way here wins: theirs is the newer width, and its write follows.
+  window.addEventListener('message', (e) => {
+    if (e.data?.type !== 'sideWidth' || sideDrag || sideWriteTimer) return;
+    const w = Number(e.data.value);
+    if (!Number.isFinite(w)) return;
+    sideChosen = w;
+    applySideWidth();
+  });
+
   /** Called after the page's zoom changed, as after a resize; set below when the page has a side panel. */
   let relayoutSide = () => {};
   const side = document.getElementById('side');
@@ -2058,6 +2176,7 @@
   }
   if (side && sideToggle) {
     document.body.classList.toggle('side-docked', docked());
+    applySideWidth();
     setSide(docked() && saved.sideOpen !== false);
     sideToggle.addEventListener('click', () => setSide(!document.body.classList.contains('side-open'), true));
     document.getElementById('side-close').addEventListener('click', () => setSide(false, true));
@@ -2067,11 +2186,13 @@
     relayoutSide = () => {
       const now = docked();
       document.body.classList.toggle('side-docked', now);
+      applySideWidth();
       if (now !== wasDocked) setSide(now && saved.sideOpen !== false);
       wasDocked = now;
     };
     window.addEventListener('resize', relayoutSide);
     wireSections();
+    wireSash();
   }
 
   /** Which sections are expanded survives reloads of the tab, and live updates that redraw them. */

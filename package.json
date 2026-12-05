@@ -664,6 +664,13 @@
           "maximum": 200,
           "markdownDescription": "How big everything in a transcript tab is drawn, in percent (70 to 200). `Ctrl` + mouse wheel in a transcript changes it (`Cmd` on macOS), and `Ctrl+0` puts it back to 100. Every transcript tab uses the same level. VS Code's own size is not affected."
         },
+        "claudeSessions.transcriptDetailsWidth": {
+          "type": "number",
+          "default": 300,
+          "minimum": 300,
+          "maximum": 2000,
+          "markdownDescription": "How wide a transcript's **Session details** panel is, in pixels at 100% zoom. Dragging the panel's left edge changes it, and double-clicking the edge puts it back to 300. Every transcript tab uses the same width. In a narrower tab the panel is drawn narrower, so the conversation keeps at least 600 pixels and the panel never takes more than half the tab."
+        },
         "claudeSessions.reuseTranscriptTab": {
           "type": "boolean",
           "default": true,
