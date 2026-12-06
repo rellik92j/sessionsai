@@ -11,6 +11,12 @@ export interface CommandDetail {
   argumentHint?: string;
   /** `aliases`: other names Claude Code takes for it, without the slash. */
   aliases?: string[];
+  /**
+   * Whether it is one of Claude Code's own (SA-194): `true` when the reply marks it `builtin`, `false` when the reply
+   * lists it without the mark (a folder's, the user's or a plugin's own). Missing when nothing says, as in lists stored
+   * before SA-194, which therefore offer no command mid-message.
+   */
+  builtin?: boolean;
 }
 
 /** What one `init` says Claude Code takes after a `/`: names only, without the slash. */
@@ -44,6 +50,12 @@ export interface SlashCommand {
   argumentHint?: string;
   /** Other names Claude Code takes for it: typing one finds this row. */
   aliases?: string[];
+  /**
+   * Claude loads it when it is named later in a message, not only at the start (SA-188, SA-194; doc section 18): every
+   * skill, and a command Claude Code's `initialize` reply lists without `builtin` (a folder's, the user's or a plugin's
+   * own). Missing for built-in commands, MCP prompts and commands nothing says of.
+   */
+  midMessage?: true;
 }
 
 /**
@@ -92,8 +104,12 @@ function text(v: unknown, max: number): string | undefined {
   return t.length > max ? `${t.slice(0, max - 1).trimEnd()}…` : t;
 }
 
-/** One command's details, from the reply or from storage: only the fields that are there and of the right type. */
-function detail(v: unknown, name: string): CommandDetail | undefined {
+/**
+ * One command's details, from the reply (`fromReply`) or from storage: only the fields that are there and of the right
+ * type. From the reply, `builtin` is always set, `false` when the entry has no `builtin: true` (doc section 18); from
+ * storage, it is kept only when it is a boolean.
+ */
+function detail(v: unknown, name: string, fromReply = false): CommandDetail | undefined {
   if (!v || typeof v !== 'object' || Array.isArray(v)) {
     return undefined;
   }
@@ -101,10 +117,12 @@ function detail(v: unknown, name: string): CommandDetail | undefined {
   const description = text(o.description, MAX_DESCRIPTION);
   const argumentHint = text(o.argumentHint, MAX_HINT);
   const aliases = names(o.aliases, MAX_ALIASES)?.filter((a) => a.toLowerCase() !== name.toLowerCase());
+  const builtin = fromReply ? o.builtin === true : typeof o.builtin === 'boolean' ? o.builtin : undefined;
   const out: CommandDetail = {
     ...(description ? { description } : {}),
     ...(argumentHint ? { argumentHint } : {}),
     ...(aliases?.length ? { aliases } : {}),
+    ...(builtin !== undefined ? { builtin } : {}),
   };
   return Object.keys(out).length ? out : undefined;
 }
@@ -125,7 +143,8 @@ export function initializeLine(requestId: string): string {
 /**
  * Each command's details from an `initialize` control reply's `response` (`{commands: [{name, description,
  * argumentHint, aliases?, builtin?}, …], …}`), by name; undefined when it has no `commands` array (another shape, or
- * an older CLI). Entries without a valid name, and fields of another type, are skipped.
+ * an older CLI). Entries without a valid name, and fields of another type, are skipped. Every entry kept says whether
+ * it is built in (SA-194).
  */
 export function detailsFromInitialize(response: unknown): Record<string, CommandDetail> | undefined {
   const list = response && typeof response === 'object' ? (response as Record<string, unknown>).commands : undefined;
@@ -139,7 +158,7 @@ export function detailsFromInitialize(response: unknown): Record<string, Command
     if (typeof name !== 'string' || !NAME.test(name) || own(out, name)) {
       continue;
     }
-    const d = detail(c, name);
+    const d = detail(c, name, true);
     if (d) {
       out[name] = d;
       if (++count >= MAX_NAMES) {
@@ -304,9 +323,15 @@ export function slashMenu(source: string, reported?: ReportedCommands): SlashCom
     const d = own(reported?.details, name);
     // An alias Chat here handles itself (`/reset` for `/clear`) is its own row already.
     const aliases = d?.aliases?.filter((a) => !local.has(a.toLowerCase()));
+    const skill = skills.has(key);
+    // Claude loads a skill named later in a message, and a command that is not built in (a folder's, the user's or a
+    // plugin's own), through its Skill tool; it runs no built-in command there. An MCP prompt is not offered: not seen
+    // loaded that way (doc section 18).
+    const midMessage = skill || (d?.builtin === false && !MCP_PROMPT.test(name));
     rest.push({
       name,
-      kind: skills.has(key) ? 'skill' : 'command',
+      kind: skill ? 'skill' : 'command',
+      ...(midMessage ? { midMessage: true as const } : {}),
       ...(terminal.has(key) ? { terminal: true, note: 'Claude Code lists this as a terminal command: it may not work here' } : {}),
       ...(d?.description ? { description: d.description } : {}),
       ...(d?.argumentHint ? { argumentHint: d.argumentHint } : {}),

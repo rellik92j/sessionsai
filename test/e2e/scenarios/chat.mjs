@@ -5096,12 +5096,14 @@ const SCENARIOS = [
       const names = async () => JSON.stringify((await slashRows(ctx)).map((r) => r.name));
       const cursor = () => f.$eval('#composer-input', (el) => el.selectionStart);
       await f.click('#composer-input');
-      // A `/` after a word offers the skills only (SA-188): Claude Code runs a command only at the start of a message.
+      // A `/` after a word offers the skills and the folder's own command (SA-188, SA-194): Claude loads those itself,
+      // and runs a built-in command only at the start of a message.
       await ctx.page.keyboard.type('Please use /');
       await waitFor('the / menu to open mid-message', () => slashOpen(ctx), 5_000);
+      // The command joins once the initialize reply's details have come, which say it is not built in.
+      await waitFor('the mid-message rows', async () => (await names()) === JSON.stringify(['/e2e-skill-notes', '/e2e-skill', '/e2e-command']), 5_000);
       const rows = await slashRows(ctx);
-      assert(rows.length && rows.every((r) => r.kind === 'skill'), `the mid-message menu lists more than skills: ${JSON.stringify(rows)}`);
-      assert(JSON.stringify(rows.map((r) => r.name)) === JSON.stringify(['/e2e-skill-notes', '/e2e-skill']), `the mid-message rows: ${JSON.stringify(rows)}`);
+      assert(JSON.stringify(rows.map((r) => r.kind)) === JSON.stringify(['skill', 'skill', 'command']), `the mid-message rows: ${JSON.stringify(rows)}`);
       // Typing filters; Enter puts the name in place of the word, the text before it kept, nothing sent.
       await ctx.page.keyboard.type('e2e-sk');
       await waitFor('the list to filter', async () => (await names()) === JSON.stringify(['/e2e-skill-notes', '/e2e-skill']), 3_000);
@@ -5111,8 +5113,14 @@ const SCENARIOS = [
       await waitFor('Enter to pick mid-message', async () => (await composerText(ctx)) === 'Please use /e2e-skill ', 3_000);
       assert(!(await slashOpen(ctx)), 'the menu stayed open after Enter');
       assert((await cursor()) === 'Please use /e2e-skill '.length, `the cursor is at ${await cursor()}`);
-      // A built-in command does not show mid-message: nothing matches, so no menu.
+      // The built-in commands (/compact, /context, /color) do not show mid-message; the folder's own command does, and
+      // Enter picks it.
       await ctx.page.keyboard.type('then /co');
+      await waitFor('only the own command for /co', async () => (await names()) === JSON.stringify(['/e2e-command']), 3_000);
+      await ctx.page.keyboard.press('Enter');
+      await waitFor('Enter to pick the command mid-message', async () => (await composerText(ctx)) === 'Please use /e2e-skill then /e2e-command ', 3_000);
+      // A built-in command alone matches nothing mid-message, so no menu.
+      await ctx.page.keyboard.type('and /compa');
       await new Promise((r) => setTimeout(r, 300));
       assert(!(await slashOpen(ctx)), 'the menu opened for a built-in command mid-message');
       // At the end of a line with more lines below: the space goes in before the line break, and the cursor stays on

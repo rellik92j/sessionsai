@@ -1355,8 +1355,9 @@
 
     // A `/` at the start of the box opens a list of what can follow it: Chat here's own commands and the slash commands
     // and skills Claude Code last listed in this folder (slashCommands.ts). A `/` at the start of a later word opens it
-    // with the skills only (SA-188): Claude Code runs a command only at the start of a message, and a skill named later
-    // is one Claude loads itself (docs/dev/claude-stream-json.md section 18). Typing filters it; the arrow keys move,
+    // with the rows marked midMessage only (SA-188, SA-194): Claude Code runs a command only at the start of a message,
+    // and a skill, or a command that is not built in, named later is one Claude loads itself
+    // (docs/dev/claude-stream-json.md section 18). Typing filters it; the arrow keys move,
     // Enter or Tab puts the name in place of the word (nothing is sent), and Escape closes it. A name typed out in full
     // still goes with one Enter, as before the list. The box keeps the keyboard throughout, and the list is its listbox
     // (aria-activedescendant). The text handling is media/mentions.js.
@@ -1378,13 +1379,13 @@
 
     /**
      * The `/word` the cursor is at the end of (`{ start, query }`, the query lower case), when the box offers the menu
-     * for it; else null. A `/` anywhere but the start of the box offers it only when there are skills to list.
+     * for it; else null. A `/` anywhere but the start of the box offers it only when there are rows marked midMessage.
      */
     function slashTyped() {
       if (!slashBox || !slashText || target !== 'here' || !slashCommands.length) return null;
       if (input.selectionStart !== input.selectionEnd) return null;
       const m = slashText.slashAt(input.value, input.selectionStart);
-      if (!m || (m.start > 0 && !slashCommands.some((c) => c.kind === 'skill'))) return null;
+      if (!m || (m.start > 0 && !slashCommands.some((c) => c.midMessage))) return null;
       return { start: m.start, query: m.query.toLowerCase() };
     }
 
@@ -1408,14 +1409,14 @@
      * even when a longer name with the same start is listed ahead of it (a project skill `context-loader` before the
      * built-in `context`).
      */
-    function slashMatches(q, skillsOnly) {
+    function slashMatches(q, midMessage) {
       const exact = [];
       const exactAlias = [];
       const starts = [];
       const aliasStarts = [];
       const within = [];
       for (const c of slashCommands) {
-        if (skillsOnly && c.kind !== 'skill') continue;
+        if (midMessage && !c.midMessage) continue;
         const n = c.name.toLowerCase();
         const aliases = slashAliases(c);
         if (n === q) exact.push(c);

@@ -2361,6 +2361,21 @@ command is not run. A folder's or the user's own commands load the same way, but
 skills, and neither `init` nor `initialize` says which built-in skills Claude may load itself (`debug` and `dataviz`
 are both `builtin: true` and both in `skills`).
 
+**A plugin's command loads the same way (SA-194).** Checked on 2026-12-06 against `2.1.337`, the native `claude.exe` on
+Windows 11, `haiku`, `--setting-sources project`, `-p`, stream-json out, `--verbose`, `--no-session-persistence`,
+`--strict-mcp-config` and hooks off, in an empty throwaway folder, with a synthetic plugin loaded by `--plugin-dir`: a
+manifest named `probe-plugin` and one command, `commands/probe-pcmd.md`, whose text asks for a codeword. One run of
+one turn, and one run that sent only `initialize`; the folders were deleted afterwards.
+
+- `init` listed `probe-plugin:probe-pcmd` in `slash_commands` and not in `skills`.
+- The `initialize` reply's entry was `{"name":"probe-plugin:probe-pcmd","description":"(probe-plugin) A synthetic plugin
+  command for the probe","argumentHint":""}`: no `builtin`, like a folder's own command.
+- `Ok so /probe-plugin:probe-pcmd please` went to the model as typed; Claude called `Skill` with
+  `{"skill":"probe-plugin:probe-pcmd"}` and answered with the codeword.
+
+So every command the reply lists without `builtin` (a folder's, the user's, a plugin's) is one Claude loads when it is
+named later in the message. MCP prompts (`mcp__<server>__<prompt>`) were not tried.
+
 What the chat does with this (`slashAt` and `insertSlash` in `media/mentions.js`, `slashTyped` in
 `media/transcript.js`):
 
@@ -2368,9 +2383,14 @@ What the chat does with this (`slashAt` and `insertSlash` in `media/mentions.js`
    whitespace, then no whitespace and no second `/` up to the cursor, and whitespace or the end of the
    box after it. A `/` in a word, a path or a link (`src/a`, `http://`) opens nothing.
 2. **What.** At the start of the box, the whole list, as before. Later, the rows Claude Code's `init` marks as skills
-   only (none of Chat here's own, no commands), so built-in commands, which would not run, are not offered. A tab
-   whose list has no skills opens no menu mid-message. The few built-in skills Claude will not load itself are
-   offered too, since nothing in the lists tells them apart; the user guide says to start the message with those.
+   (built-in ones included), and, since SA-194, the commands the `initialize` reply lists without `builtin: true`
+   (a folder's, the user's and plugins' own, which Claude loads the same way; see below). None of Chat here's own,
+   no built-in commands, which would not run, and no MCP prompts (`mcp__…`, which carry no `builtin` either but were
+   not seen loaded this way). `detailsFromInitialize` stores `builtin` as `true` or `false` for every name the reply
+   lists, and `slashMenu` sets `midMessage` on the rows the page offers there. A list with no such details (an older
+   CLI, a refused request, stored before SA-194) offers its skills only, as before. A tab whose list has none of these
+   opens no menu mid-message. The few built-in skills Claude will not load itself are offered too, since nothing in
+   the lists tells them apart; the user guide says to start the message with those.
 3. **Picking** replaces only the `/word` with `/name` and a space (no second space when a space or tab follows; before a
    line break the space goes in, so the cursor stays on that line), keeps the rest of the message, and leaves the cursor after it. Escape closes the menu for that word; Enter on a name typed out in
    full, or with the menu closed, sends.
