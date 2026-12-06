@@ -2276,9 +2276,9 @@ What the chat does with this (`src/commandProbe.ts`, and `commandsFromInitialize
    `--settings '{"disableAllHooks":true}'`. It is sent `initialize` and nothing else; once the reply comes, its stdin
    closes, and it is killed if still there 3 s later. Opening a tab starts nothing.
 3. **The reply is the folder's list**, stored as an `init`'s would be, and sent to the folder's open tabs. A name is
-   marked a skill when any stored list said so, or when `.claude/skills/<name>` exists in the folder or `skills/<name>`
-   under `CLAUDE_CONFIG_DIR` (else `~/.claude`). The first turn's `init` replaces the list with its own, as before. A
-   list a turn's `init` brought while the probe ran wins over the probe's.
+   marked a skill when any stored list said so, or when `.claude/skills/<name>` exists in the folder, `skills/<name>`
+   under `CLAUDE_CONFIG_DIR` (else `~/.claude`), or a plugin's skill folder (SA-191, below). The first turn's `init`
+   replaces the list with its own, as before. A list a turn's `init` brought while the probe ran wins over the probe's.
 4. **One per folder at a time;** a second ask joins the running probe. One that fails (no executable, an exit before
    the reply, a refusal, 20 s without a reply) is logged to the SessionsAI Chat output channel, the menu keeps the
    provisional list and its mark, nothing shows in the chat, and that folder is not probed again for 10 minutes.
@@ -2296,6 +2296,42 @@ What the chat does with this (`src/commandProbe.ts`, and `commandsFromInitialize
    one in the folder's list that the reply lacks goes back after the name it followed there, with its description,
    and the "differs" check runs after that, so a folder whose list has not changed is sent nothing and stores the
    same list. A turn's `init` still replaces the whole list, so a prompt that is gone goes then.
+
+### Where the user's plugins' skills are (SA-191)
+
+Checked on 2026-12-06 against `2.1.337`, the native `claude.exe` on Windows 11, on a machine with five plugins installed
+from a marketplace and two synced from claude.ai: the folders under `~/.claude/plugins`, and one throwaway run in an
+empty temporary folder (`-p`, stream-json both ways, `--verbose`, `haiku`, `--no-session-persistence`,
+`--strict-mcp-config`, hooks off) that sent `initialize` and one short turn, to compare the reply and `init` with the
+folders. The folder was deleted afterwards.
+
+- **Installed plugins** are listed in `<config>/plugins/installed_plugins.json` (`<config>` is `CLAUDE_CONFIG_DIR`, else
+  `~/.claude`): `{"version": 2, "plugins": {"<plugin>@<marketplace>": [{"scope": "user", "installPath": "…", "version":
+  "…", "installedAt": "…", "lastUpdated": "…", "gitCommitSha": "…"}]}}`. A project or local install has `scope` `project`
+  or `local` and a `projectPath`. Claude Code's own strings mention converting a version 1 file, so the reader also takes a
+  single object in place of the array. `installPath` is a folder under `<config>/plugins/cache/<marketplace>/<plugin>/<version>`;
+  old versions stay in `cache` beside it, so the cache folder is not the list.
+- **Plugins synced from claude.ai** are not in that file. They are folders in `<config>/plugins/synced/<account>/`, one
+  per plugin, some named by an id (`2ca4e30e-…`), so the name comes from the folder's manifest only. `init`'s `plugins`
+  names their source `<plugin>@synced`.
+- **A plugin folder** has its manifest in `.claude-plugin/plugin.json` (`name`, `description`, `version`, `author`), its
+  skills in `skills/<name>/SKILL.md` and its commands in `commands/<name>.md`. The manifest's `name` is the prefix.
+- **What Claude Code lists:** a plugin's skill as `<plugin>:<skill>` in `slash_commands` and in `skills`; a plugin's
+  command as `<plugin>:<command>` in `slash_commands` only (here `claude-md-management:revise-claude-md` and
+  `feature-dev:feature-dev`). In the `initialize` reply both look alike: the description of an installed plugin's starts
+  with `(<plugin>) `, a synced plugin's has a `descriptionEnding` of ` (claude.ai sync)` (a field the parser skips), and
+  some skills have an alias without the prefix. So only the folders tell a plugin's skill from its command.
+- **Not every skill folder is listed:** a synced plugin had four skill folders and `init` listed two. A name the reply
+  does not have is never shown, so a folder too many does no harm.
+- **Also seen, not handled:** skills claude.ai syncs on their own, in `<config>/skills/synced/<account>/<skill>`, which
+  Claude Code lists as `anthropic-skills:<skill>`. Their prefix is in no file found there, so they stay commands until
+  the first turn's `init`. A manifest may also name other skill folders; none on this machine did, and only `skills/`
+  is read.
+
+What the chat does with this (`pluginSkills` and `skillFolders` in `src/skillFolders.ts`): when a probe's reply comes,
+every plugin folder that `installed_plugins.json` names (any scope, enabled or not) and every synced plugin folder with
+a manifest gives `<plugin>:<folder>` for each folder in its `skills`, and those names are marked skills, as the
+folder's and the user's own skill folders are. Plugin commands stay commands. The reply decides which names are shown.
 
 ### A `/name` later in the message (SA-188)
 
