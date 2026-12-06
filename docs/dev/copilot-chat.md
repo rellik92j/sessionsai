@@ -107,6 +107,45 @@ with `@notes.txt` and `@"my folder/secret file.txt"`, with `--deny-tool=view --d
 So Chat here offers the `@` menu in Claude Code tabs only (claude-stream-json.md section 19). A mention typed by hand
 still goes to Copilot as typed.
 
+### Follow-up check (SA-156)
+
+Checked against GitHub Copilot CLI 1.0.117 on 2026-12-05: four new throwaway sessions in a throwaway folder holding
+`notes.txt`, `docs/a.md` and `my folder/secret file.txt`, run the way the chat runs a turn (prompt on stdin,
+`--output-format json --stream on`), all deleted afterwards. The model was `auto`, which picked `mai-code-2-flash` each
+time.
+
+**The model reads a tagged file when `view` is allowed.** In the Read only mode (no allowances), "What is the secret word
+in @notes.txt?" was answered correctly twice out of two: the model called `view` on the attachment's path and answered
+from it. In one of the two, its first `view` call had a broken path and failed, and it retried with the right one. A
+third run, "Summarise @notes.txt … and say what @docs holds", viewed both and answered both. Three runs is not proof that
+it always does, but nothing in them suggests it skips a tag.
+
+**What stdin recognises.** One prompt carried nine mentions, with `view` and `shell` denied so only the attachments
+counted:
+
+| Typed | Attached |
+|---|---|
+| `@notes.txt` | yes, `file` |
+| `@docs` | yes, `directory`, `taggedFilesEntry` "(1 items)" |
+| `(@notes.txt:1)` | yes, with `lineRange` 1-1 and "(line 1 of N lines)"; the brackets were stripped |
+| `@./notes.txt` | yes |
+| `@my\ folder/secret\ file.txt` | no |
+| `@'my folder/secret file.txt'` | no |
+| `"@my folder/secret file.txt"` | no |
+| `@"my folder/secret file.txt"` | no |
+| `@my%20folder/secret%20file.txt` | no |
+
+**Why no form takes a space.** Copilot CLI's own source (`cli-main.js` in the 1.0.117 package) finds mentions in the text
+with `/(?<![a-zA-Z0-9])(@[^\s@]+)/g`, so a mention ends at the first whitespace and there is no quoting or escape. Trailing
+`.,;!?:` and closing brackets or quotes are trimmed, `~` is expanded, and an absolute path or a `:N` / `:N-M` line range
+is taken. Its interactive `@` picker inserts the picked path **unquoted** (`@${relativePath}` plus a space) and remembers
+the pick by its position in the box. That remembered pick is how a spaced path reaches the interactive CLI. Piped stdin
+carries text only, so the chat has no way to send it.
+
+So an `@` menu in Copilot CLI tabs could insert `@path ` for any path without whitespace, and Copilot would attach it as a
+reference the model then opens. A path with a space in it cannot be mentioned at all. Whether that is worth a menu is a
+product decision (SA-156).
+
 ## Permissions
 
 In this mode Copilot CLI cannot ask. A tool call no rule allows is declined at once: the log records
