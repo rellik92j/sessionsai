@@ -2080,8 +2080,8 @@ export class TranscriptPanels {
         return;
       }
       if (msg?.command === 'mentionFiles') {
-        // The `@` menu's list (SA-124): the session's folder, listed when the page asks, never per keystroke.
-        if (!tab.run && isClaude(tab.session)) {
+        // The `@` menu's list (SA-124, SA-318): the session's folder, listed when the page asks, never per keystroke.
+        if (!tab.run && canChatHere(tab.session)) {
           const list = await listMentionFiles(projectPath(tab.session));
           if (!tab.disposed) {
             panelPost(tab, { type: 'mentionFiles', ...list });
@@ -5441,8 +5441,10 @@ function composerData(session: SessionInfo, o: HtmlOptions) {
       commands: o.chat.commands ?? [],
       // The rows are another folder's, shown until this folder's own come (SA-187): the menu says so, and `/` asks.
       commandsProvisional: o.chat.commandsProvisional,
-      // The `@` menu of the folder's files (SA-124): Claude Code only, which reads a mentioned file in itself.
-      mentions: own === 'claude' || undefined,
+      // The `@` menu of the folder's files, named by the tool that reads the mentions: Claude Code reads a mentioned file
+      // in itself (SA-124); Copilot CLI attaches it for its model to open, and cannot take a path with a space (SA-318),
+      // so media/mentions.js leaves those out and never quotes.
+      mentions: own === 'claude' ? 'claude' : own === 'copilot-cli' ? 'copilot' : undefined,
       // The ⌃ menu's Continue in terminal (SA-218): a Claude Code session that has started.
       terminal: (own === 'claude' && !o.draft) || undefined,
       // Who works in the background, and who replies, for the message box's and the chat bar's wording.
@@ -5514,7 +5516,7 @@ function renderComposer(session: SessionInfo, o: HtmlOptions): string {
     </div>
     <div class="composer-menu" id="composer-menu" role="menu" hidden></div>${pickMenu}
     ${o.chat ? '<div class="composer-menu slash-menu" id="slash-menu" role="listbox" aria-label="Slash commands and skills" hidden></div>' : ''}
-    ${o.chat && !copilot ? '<div class="composer-menu slash-menu mention-menu" id="mention-menu" role="listbox" aria-label="Files and folders to mention" hidden></div>' : ''}
+    ${o.chat ? '<div class="composer-menu slash-menu mention-menu" id="mention-menu" role="listbox" aria-label="Files and folders to mention" hidden></div>' : ''}
   </div>
   <div class="composer-status" id="composer-status" aria-live="polite"></div>
 </footer>`;

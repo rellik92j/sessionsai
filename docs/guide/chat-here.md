@@ -328,7 +328,7 @@ Claude Code reads a mentioned file into your message itself, so Claude sees its 
 - It is read when you first type `@` in a tab, and read again when you type `@` more than half a minute later, so new files show up.
 - A new session's tab (Start a new session here) lists the folder the session will start in.
 - An `@` inside a word, as in an email address, opens nothing.
-- Copilot CLI sessions have no @ menu. Copilot CLI doesn't read a mentioned file into the message the way Claude Code does, so the list would offer less than it seems to.
+- Copilot CLI sessions have the @ menu too, without paths that have a space in them. Copilot CLI ends a mention at the first space and has no way to quote one, so such a path can't be mentioned at all; the others go in as `@path` and a space, never quoted. Copilot CLI doesn't read a mentioned file into the message the way Claude Code does: it tells the model about the file, and the model opens it when it needs it, which the Read only mode already allows.
 
 ## Chat with a Copilot CLI session
 

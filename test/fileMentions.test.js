@@ -7,7 +7,7 @@ const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
 const { listMentionFiles, MAX_MENTION_ENTRIES } = require('../out/fileMentions');
-const { insertMention, insertSlash, mentionAt, mentionText, rankMentions, slashAt, typedInFull, MAX_ROWS } = require('../media/mentions.js');
+const { insertMention, insertSlash, mentionAt, mentionable, mentionText, rankMentions, slashAt, typedInFull, MAX_ROWS } = require('../media/mentions.js');
 
 /** A new temp folder holding `files` (relative path => text), removed after the test. */
 function folder(t, files) {
@@ -171,6 +171,30 @@ test('picking puts the mention and a space at the cursor, replacing what was typ
   assert.deepEqual(insertMention('see @ap\r\nnext line', 4, 7, 'src/app.ts'), { text: 'see @src/app.ts \r\nnext line', cursor: 16 });
   // A space or tab after it already is not doubled.
   assert.deepEqual(insertMention('see @ap\tnext', 4, 7, 'src/app.ts'), { text: 'see @src/app.ts\tnext', cursor: 16 });
+});
+
+test('each tool gets the paths it can take: Claude Code every one, Copilot CLI none with a space or a second @ (SA-318)', () => {
+  const entries = ['docs/', 'notes.md', 'my folder/', 'my folder/secret file.txt', 'tab\there.txt', 'icon@2x.png', 'docs/a.md'];
+  // Claude Code, named or not (the default): the list as it came, spaced paths included.
+  assert.deepEqual(mentionable(entries, 'claude'), entries);
+  assert.deepEqual(mentionable(entries), entries);
+  // Copilot CLI ends a mention at whitespace or an @, with no quoting, so those paths are left out.
+  assert.deepEqual(mentionable(entries, 'copilot'), ['docs/', 'notes.md', 'docs/a.md']);
+});
+
+test('the inserted mention: quoted for Claude Code when spaced, always bare for Copilot CLI (SA-318)', () => {
+  assert.equal(mentionText('my folder/secret file.txt', 'claude'), '@"my folder/secret file.txt"');
+  assert.equal(mentionText('src/app.ts', 'copilot'), '@src/app.ts');
+  // Claude Code tabs are unchanged.
+  assert.deepEqual(insertMention('read @sec please', 5, 9, 'my folder/secret file.txt', 'claude'), {
+    text: 'read @"my folder/secret file.txt" please',
+    cursor: 34,
+  });
+  // Copilot CLI: `@path` and a space, unquoted; a folder by its name.
+  assert.deepEqual(insertMention('read @no', 5, 8, 'notes.md', 'copilot'), { text: 'read @notes.md ', cursor: 15 });
+  assert.deepEqual(insertMention('@do', 0, 3, 'docs/', 'copilot'), { text: '@docs ', cursor: 6 });
+  // An opening quote typed by habit is replaced by the bare mention, since Copilot CLI would not read it.
+  assert.deepEqual(insertMention('@"no', 0, 4, 'notes.md', 'copilot'), { text: '@notes.md ', cursor: 10 });
 });
 
 // ---------- the / menu's word (SA-188) ----------

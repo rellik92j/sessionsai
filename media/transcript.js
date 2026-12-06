@@ -1552,10 +1552,11 @@
       input.addEventListener('mouseup', renderSlash);
     }
 
-    // ---------- the @ menu (Chat here, Claude Code) ----------
+    // ---------- the @ menu (Chat here, Claude Code and Copilot CLI) ----------
 
     // An `@` at the start of the box or after a space opens a list of the files and folders in the session's folder,
-    // which Claude Code reads in when the message names one (SA-124). It works like the / menu: typing filters, the
+    // which Claude Code reads in when the message names one (SA-124), and Copilot CLI attaches as a reference its model
+    // opens (SA-318; paths with a space are left out there, as Copilot CLI cannot take them). It works like the / menu: typing filters, the
     // arrows move, Enter or Tab puts `@path ` in the box (nothing is sent), Escape closes it. The extension lists the
     // folder when the page asks, at most once in MENTION_FRESH_MS, so typing never waits on the disk. The text handling
     // is media/mentions.js.
@@ -1651,7 +1652,7 @@
       const p = mentionRows[i];
       const m = mentionTyped();
       if (!p || !m) return;
-      const done = mentions.insertMention(input.value, m.start, input.selectionStart, p);
+      const done = mentions.insertMention(input.value, m.start, input.selectionStart, p, chat.mentions);
       input.value = done.text;
       input.focus();
       input.setSelectionRange(done.cursor, done.cursor);
@@ -1773,7 +1774,9 @@
         renderSlash();
       } else if (e.data?.type === 'mentionFiles' && Array.isArray(e.data.entries)) {
         // The folder's list for the @ menu, asked for when an `@` was typed: an open (or waiting) list follows it.
-        mentionList = { entries: e.data.entries.filter((p) => typeof p === 'string'), truncated: !!e.data.truncated, at: Date.now() };
+        // `chat.mentions` names the tab's tool ('claude' or 'copilot'): Copilot CLI's tab leaves out paths it cannot take.
+        const entries = e.data.entries.filter((p) => typeof p === 'string');
+        mentionList = { entries: mentions ? mentions.mentionable(entries, chat && chat.mentions) : entries, truncated: !!e.data.truncated, at: Date.now() };
         renderMention();
       } else if (e.data?.type === 'chatRestore' && (e.data.text || e.data.images)) {
         // Messages that never reached Claude (Stop, or Claude Code would not start) come back to the box, with their

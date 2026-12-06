@@ -93,7 +93,16 @@ bubble and counts as no prompt, and `session.context_cleared` is skipped like an
 behind the turn keeps waiting with its "waits" pill and its Edit and Remove (SA-134). `/reset` and `/new` were not
 tried, nor whether Copilot CLI rolls over by itself when the context fills.
 
-## `@path` mentions: no menu (SA-124)
+## `@path` mentions: a menu without spaced paths (SA-124, SA-318)
+
+Chat here offers the `@` menu in Copilot CLI tabs (SA-318), the same list as in Claude Code tabs with every path that
+holds whitespace or an `@` left out, and the picked path goes in as `@path ` unquoted (`mentionable` and `mentionText`
+in `media/mentions.js`, chosen by the composer's `chat.mentions`, `'copilot'` here). The two checks below are why: the
+first (SA-124) left the menu out, as Copilot CLI only names a mentioned file to the model; the follow-up (SA-156) found
+the model opens a tagged file with `view`, which the Read only mode allows, and that a mention ends at whitespace or a
+second `@` with no quoting or escape, so a spaced path cannot be mentioned in any form.
+
+### First check (SA-124)
 
 Checked against GitHub Copilot CLI 1.0.117 on 2026-11-30, a new throwaway session in a throwaway folder holding
 `notes.txt` and `my folder/secret file.txt`, both deleted afterwards. The prompt on stdin asked for both files' content
@@ -104,8 +113,8 @@ with `@notes.txt` and `@"my folder/secret file.txt"`, with `--deny-tool=view --d
   the file, with `view` denied. With `view` allowed (the Read only mode) it could read it as it reads any file.
 - `@"my folder/secret file.txt"` was not recognised: no attachment, and the text went as typed.
 
-So Chat here offers the `@` menu in Claude Code tabs only (claude-stream-json.md section 19). A mention typed by hand
-still goes to Copilot as typed.
+So Chat here at first offered the `@` menu in Claude Code tabs only (claude-stream-json.md section 19). A mention typed
+by hand went to Copilot as typed, as it still does.
 
 ### Follow-up check (SA-156)
 
@@ -143,8 +152,8 @@ the pick by its position in the box. That remembered pick is how a spaced path r
 carries text only, so the chat has no way to send it.
 
 So an `@` menu in Copilot CLI tabs could insert `@path ` for any path without whitespace, and Copilot would attach it as a
-reference the model then opens. A path with a space in it cannot be mentioned at all. Whether that is worth a menu is a
-product decision (SA-156).
+reference the model then opens. A path with a space in it cannot be mentioned at all. The user chose to offer the menu
+without those paths (SA-318, top of this section).
 
 ## Permissions
 
