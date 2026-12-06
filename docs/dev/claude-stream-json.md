@@ -2389,7 +2389,8 @@ not the content), and the model, with its `view` tool denied, said it could not 
    3 s. A folder that is missing gives an empty list and no menu.
 3. **When.** The page asks (`mentionFiles`) when an `@` is typed and its list is missing or more than 30 s old;
    filtering is in the page, so no keystroke waits on the disk.
-4. **Copilot CLI tabs have no menu**, for the reasons above.
+4. **Copilot CLI tabs have the menu without spaced paths** (SA-318): Copilot CLI cannot quote a mention, so a path with
+   whitespace or an `@` is left out and the rest go in unquoted. See `copilot-chat.md`.
 
 ## 20. An edit's result in the log: `structuredPatch` and `originalFile`
 

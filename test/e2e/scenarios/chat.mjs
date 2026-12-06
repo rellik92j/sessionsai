@@ -1921,6 +1921,38 @@ const COPILOT_SCENARIOS = [
     },
   },
   {
+    // SA-318: the @ menu in a Copilot CLI tab, without the paths Copilot CLI cannot take (a space ends its mentions).
+    name: 'copilot-mention-menu',
+    source: COPILOT,
+    prompt: 'E2E Copilot the @ menu',
+    async run(ctx) {
+      writeMentionFiles(ctx);
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      const f = await transcript(ctx);
+      await f.click('#composer-input');
+      await ctx.page.keyboard.type('Read @ment');
+      await waitFor('the @ menu to open', () => mentionOpen(ctx), 10_000);
+      const rows = await mentionRows(ctx);
+      assert(rows.includes('mention-notes.md'), `the rows: ${JSON.stringify(rows)}`);
+      assert(!rows.some((p) => /\s/.test(p)), `a path with a space is offered: ${JSON.stringify(rows)}`);
+      assert(!rows.includes('mention docs/'), `the spaced folder is offered: ${JSON.stringify(rows)}`);
+      // Picking puts `@path ` in the box, unquoted; nothing is sent.
+      await ctx.page.keyboard.type('-no');
+      await waitFor('the list to filter', async () => (await mentionActive(ctx)) === 'mention-notes.md', 5_000);
+      await ctx.page.keyboard.press('Enter');
+      await waitFor('Enter to pick', async () => (await composerText(ctx)) === 'Read @mention-notes.md ', 3_000);
+      assert(!(await mentionOpen(ctx)), 'the menu stayed open after Enter');
+      assert(!events(ctx.s, ctx.id).some((e) => !isExtensionTrace(e)), 'picking from the menu started Copilot');
+      // Sent, the stand-in gets the mention as picked.
+      await ctx.page.keyboard.type('please');
+      await f.press('#composer-input', 'Enter');
+      const got = await waitEvent(ctx.s, ctx.id, 'turn-start', undefined, 15_000);
+      assert(got.text === 'Read @mention-notes.md please', `the stand-in got ${JSON.stringify(got.text)}`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+    },
+  },
+  {
     name: 'copilot-modes',
     source: COPILOT,
     prompt: 'E2E Copilot tool modes',

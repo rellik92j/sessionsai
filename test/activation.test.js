@@ -3056,7 +3056,15 @@ process.stdin.on('end', () => {
     const panel = state.panels[0];
     assert.match(panel.webview.html, /id="chat-bar"/);
     assert.doesNotMatch(panel.webview.html, /id="chat-remote/, 'Remote Control is Claude Code only');
-    assert.doesNotMatch(panel.webview.html, /id="mention-menu"/, 'the @ menu is Claude Code only');
+    // The @ menu (SA-318): offered, named for Copilot CLI so the page leaves out spaced paths and never quotes; the
+    // folder's list comes as for Claude Code (the page filters it).
+    assert.match(panel.webview.html, /id="mention-menu" role="listbox"[^>]*hidden/);
+    const composerData = JSON.parse(/data-composer="([^"]*)"/.exec(panel.webview.html)[1].replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&'));
+    assert.equal(composerData.chat.mentions, 'copilot');
+    fs.writeFileSync(path.join(repo, 'notes.md'), 'n\n');
+    await panel.onMessage({ command: 'mentionFiles' });
+    await waitFor(() => state.panelPosts.some((m) => m.type === 'mentionFiles'), 'the @ list');
+    assert.deepEqual(state.panelPosts.find((m) => m.type === 'mentionFiles').entries, ['notes.md']);
     const posted = (type) => state.panelPosts.filter((m) => m.type === type);
     const chatSend = async (text, permissionMode) => {
       state.panelPosts.length = 0;
@@ -3712,7 +3720,7 @@ test("Chat here: the @ menu's list is the session folder's files, sent when the 
     assert.match(panel.webview.html, /<script nonce="[^"]*" src="[^"]*tooltip\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*resetText\.js"/);
     assert.match(panel.webview.html, /<link rel="stylesheet" href="[^"]*tooltip\.css">/);
     assert.match(panel.webview.html, /<body [^>]*data-hover-delay="750"/);
-    assert.equal(composer(panel.webview.html).chat.mentions, true);
+    assert.equal(composer(panel.webview.html).chat.mentions, 'claude');
     const lists = () => state.panelPosts.filter((m) => m.type === 'mentionFiles');
     // The temp folder is in no git repository, so the folder is walked, node_modules skipped.
     await panel.onMessage({ command: 'mentionFiles' });
