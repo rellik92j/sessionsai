@@ -561,12 +561,35 @@ const unseenFolderLog =
     ];
     return records.map((r) => JSON.stringify(r)).join('\n') + '\n';
   };
+/** Whether `dir` is the sandbox's work folder, the one folder a new session starts in. */
+const isWork = (ctx, dir) => path.resolve(dir).toLowerCase() === path.resolve(ctx.s.work).toLowerCase();
+
+/**
+ * Developer: Restart Extension Host, then waits for the sidebar to be drawn again. The extension forgets what it
+ * keeps in memory, as a new window would, and keeps what it stored (globalState).
+ */
+async function restartExtensionHost(ctx) {
+  const before = await sidebar(ctx);
+  await openCommandPalette(ctx.page);
+  await ctx.page.keyboard.type('Developer: Restart Extension Host');
+  const row = ctx.page.locator('.quick-input-list .monaco-list-row', { hasText: 'Restart Extension Host' }).first();
+  await row.waitFor({ state: 'visible', timeout: 10_000 });
+  await row.click();
+  await waitFor('the old sidebar to go', () => before.isDetached(), 30_000);
+  await sidebar(ctx);
+}
+
 /**
  * New Session, Chat Here from the sidebar, then `/e2e` before the first message: the work folder's skills and
- * commands, with descriptions, from the list an earlier chat stored for it or, run alone, from a probe. Nothing starts
- * a chat or writes a session.
+ * commands, with descriptions, from exactly one probe in the work folder (SA-191). The probe runs at most once per folder
+ * in a window (SA-193), so when an earlier scenario's `/` already probed the work folder, the extension host is
+ * restarted first, as a new window would start. The probe's reply has a plugin's skill and command: the skill is
+ * tagged skill before any message, from the plugin's folders. Nothing starts a chat or writes a session.
  */
 async function newSessionSlashMenu(ctx) {
+  if (probeEvents(ctx, 0).some((e) => e.event === 'commands-probe-start' && isWork(ctx, e.cwd))) {
+    await restartExtensionHost(ctx);
+  }
   const from = eventMark(ctx);
   const sessionFiles = claudeLogs(ctx);
   await sidebar(ctx);
@@ -574,21 +597,45 @@ async function newSessionSlashMenu(ctx) {
   const frame = await newSessionTab(ctx);
   await frame.click('#composer-input');
   await ctx.page.keyboard.type('/e2e');
-  await waitFor("the skill in the new tab's menu", async () => (await slashRow(await newSessionTab(ctx), '/e2e-skill'))?.note === 'Synthetic skill for the e2e run. (project)', 10_000);
+  // The plugin's skill is in the probe's reply only: neither a chat's list nor one stored has it.
+  await waitFor("the plugin's skill in the new tab's menu", async () => !!(await slashRow(await newSessionTab(ctx), '/e2e-plugin:e2e-plugin-skill')), 10_000);
   const g = await newSessionTab(ctx);
-  assert((await slashRow(g, '/e2e-skill')).kind === 'skill', `the skill row: ${JSON.stringify(await slashRow(g, '/e2e-skill'))}`);
+  const pluginSkill = await slashRow(g, '/e2e-plugin:e2e-plugin-skill');
+  assert(pluginSkill.kind === 'skill' && pluginSkill.note === '(e2e-plugin) Synthetic plugin skill for the e2e run.', `the plugin skill row: ${JSON.stringify(pluginSkill)}`);
+  const pluginCmd = await slashRow(g, '/e2e-plugin:e2e-plugin-cmd');
+  assert(pluginCmd?.kind === 'command', `the plugin command row: ${JSON.stringify(pluginCmd)}`);
+  const skill = await slashRow(g, '/e2e-skill');
+  assert(skill?.kind === 'skill' && skill.note === 'Synthetic skill for the e2e run. (project)', `the skill row: ${JSON.stringify(skill)}`);
   assert((await slashRow(g, '/e2e-command'))?.kind === 'command', 'the command is missing');
   assert(!(await slashFoot(g)), 'the menu says it is not confirmed');
-  // A probe, if one ran, ran in the work folder, once, and has exited.
+  // Exactly one probe, in the work folder, and it has exited.
   const started = probeEvents(ctx, from).filter((e) => e.event === 'commands-probe-start');
-  assert(started.length <= 1, `${started.length} probes started`);
-  if (started.length) {
-    assert(path.resolve(started[0].cwd).toLowerCase() === path.resolve(ctx.s.work).toLowerCase(), `the probe ran in ${started[0].cwd}`);
-    await waitFor('the probe to exit', () => probeEvents(ctx, from).some((e) => e.event === 'commands-probe-exit'), 10_000);
-  }
+  assert(started.length === 1, `${started.length} probes started`);
+  assert(isWork(ctx, started[0].cwd), `the probe ran in ${started[0].cwd}`);
+  await waitFor('the probe to exit', () => probeEvents(ctx, from).some((e) => e.event === 'commands-probe-exit'), 10_000);
+  assert(!probeEvents(ctx, from).some((e) => e.event === 'commands-probe-unexpected'), 'the probe was sent something other than initialize');
   assert(!events(ctx.s).some((e) => e.i >= from && e.event === 'start'), 'the menu started Claude Code');
   assert(JSON.stringify(claudeLogs(ctx)) === JSON.stringify(sessionFiles), 'a session log was written');
   await g.fill('#composer-input', '');
+}
+
+/**
+ * A plugin installed for the user as Claude Code keeps one under CLAUDE_CONFIG_DIR (docs/dev/claude-stream-json.md
+ * section 18): `plugins/installed_plugins.json` naming its folder in `plugins/cache`, which has its manifest, one skill
+ * folder and one command file. Returns the `plugins` folder, for the scenario to remove.
+ */
+function installE2ePlugin(ctx) {
+  const plugins = path.join(ctx.s.claudeConfig, 'plugins');
+  const dir = path.join(plugins, 'cache', 'e2e-market', 'e2e-plugin', '1.0.0');
+  mkdirSync(path.join(dir, '.claude-plugin'), { recursive: true });
+  writeFileSync(path.join(dir, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'e2e-plugin', description: 'Synthetic plugin for the e2e run.', version: '1.0.0' }));
+  mkdirSync(path.join(dir, 'skills', 'e2e-plugin-skill'), { recursive: true });
+  writeFileSync(path.join(dir, 'skills', 'e2e-plugin-skill', 'SKILL.md'), '---\nname: e2e-plugin-skill\ndescription: Synthetic plugin skill for the e2e run.\n---\nSay hello.\n');
+  mkdirSync(path.join(dir, 'commands'), { recursive: true });
+  writeFileSync(path.join(dir, 'commands', 'e2e-plugin-cmd.md'), '---\ndescription: Synthetic plugin command for the e2e run.\n---\nSay hello.\n');
+  const installed = { version: 2, plugins: { 'e2e-plugin@e2e-market': [{ scope: 'user', installPath: dir, version: '1.0.0', installedAt: new Date().toISOString(), lastUpdated: new Date().toISOString() }] } };
+  writeFileSync(path.join(plugins, 'installed_plugins.json'), JSON.stringify(installed, null, 2));
+  return plugins;
 }
 
 /** While this file is there, the stand-in started as the `/` menu's probe exits with an error before answering. */
@@ -5273,14 +5320,16 @@ const SCENARIOS = [
     name: 'slash-menu-new-session',
     prompt: 'E2E the / menu in a new session tab',
     async run(ctx) {
-      // The user's own skill folder, as Claude Code keeps it under CLAUDE_CONFIG_DIR: it tells the skill from the
-      // commands when a probe gives the list.
+      // The user's own skill folder, as Claude Code keeps it under CLAUDE_CONFIG_DIR, and a plugin of theirs: they tell
+      // the skills from the commands when a probe gives the list.
       const userSkills = path.join(ctx.s.claudeConfig, 'skills');
       mkdirSync(path.join(userSkills, 'e2e-skill'), { recursive: true });
+      const plugins = installE2ePlugin(ctx);
       try {
         await newSessionSlashMenu(ctx);
       } finally {
         rmSync(userSkills, { recursive: true, force: true });
+        rmSync(plugins, { recursive: true, force: true });
       }
     },
   },

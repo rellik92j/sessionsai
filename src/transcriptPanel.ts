@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'child_process';
 import { createHash, randomBytes } from 'crypto';
-import { existsSync, readdirSync, statSync } from 'fs';
+import { existsSync, statSync } from 'fs';
 import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
@@ -102,6 +102,7 @@ import { diffFile } from './proposedEdit';
 import { imagesLabel, LoggedImage, LOGGED_IMAGE_TYPES, parseTranscript, SessionInfo, SubagentRun, TranscriptEntry, TranscriptPart, TurnStats } from './sessionParser';
 import { findSubagentRun, readNestedRuns, readSubagentRuns, runParent } from './sessionStore';
 import { commandsFromInitialize, fallbackReported, loadReported, ReportedCommands, sameReported, SlashCommand, slashMenu, storedKinds, storedNewest, storeReported, withMcpPrompts } from './slashCommands';
+import { skillFolders } from './skillFolders';
 import { debounceWithMaxWait, modelEffortHtml, modelEffortTitle, progressCounts, SubagentProgress, SubagentProgressReader, type ModelEffort } from './subagentProgress';
 import { parseTranscriptAndTasks } from './transcripts';
 import { diffBlocks, logSignature } from './transcriptUpdate';
@@ -1628,7 +1629,8 @@ export class TranscriptPanels {
       return;
     }
     const kinds = storedKinds(this.storedCommands());
-    const reported = commandsFromInitialize(r.response, [...kinds.skills, ...skillFolders(cwd)], kinds.terminal);
+    const configDir = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
+    const reported = commandsFromInitialize(r.response, [...kinds.skills, ...skillFolders(cwd, configDir)], kinds.terminal);
     if (!reported) {
       logChat(`Commands probe in ${cwd}: the initialize reply has no commands list`);
       return;
@@ -4213,23 +4215,6 @@ function commandsFolder(session: SessionInfo): string | undefined {
   }
   const n = path.normalize(folder).replace(/[\\/]+$/, '');
   return process.platform === 'win32' ? n.toLowerCase() : n;
-}
-
-/**
- * The names of the skills Claude Code finds in a folder by their folders: `.claude/skills/<name>` there, and `skills`
- * under CLAUDE_CONFIG_DIR (or ~/.claude). An `initialize` reply does not say which names are skills (SA-187), so these
- * help tell them from commands. A folder that cannot be read gives none.
- */
-function skillFolders(cwd: string): string[] {
-  const out: string[] = [];
-  for (const dir of [path.join(cwd, '.claude', 'skills'), path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'skills')]) {
-    try {
-      out.push(...readdirSync(dir, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name));
-    } catch {
-      // No such folder.
-    }
-  }
-  return out;
 }
 
 /** Where the chat process starts: claude.exe (never a shell shim) in the session's own folder, or why it cannot. */

@@ -255,6 +255,10 @@ function findLog() {
 // to stderr and exits with code 1 before answering, as a Claude Code that cannot start does.
 // A skill folder in the folder's `.claude/skills` that SLASH_COMMANDS does not name (one a scenario added, SA-193) is
 // listed too, first, with its SKILL.md description marked ` (project)`, as Claude Code lists a project's own skills.
+// The plugins in <CLAUDE_CONFIG_DIR>/plugins/installed_plugins.json (one a scenario installed, SA-191) are listed after
+// them: each skill folder as `<plugin>:<skill>` with the plugin's name in brackets ahead of its description and an alias
+// without the prefix, and each `commands/<name>.md` as `<plugin>:<name>`, as Claude Code 2.1.337 lists them. The probe
+// is the only mode that lists them.
 if (!args.includes('--resume') && args.includes('--no-session-persistence') && args.includes('-p') && !args.includes('--setting-sources')) {
   const record = (event, extra = {}) => {
     if (eventsFile) appendFileSync(eventsFile, JSON.stringify({ t: Date.now(), pid: process.pid, event, ...extra }) + '\n');
@@ -274,6 +278,23 @@ if (!args.includes('--resume') && args.includes('--no-session-persistence') && a
         const description = /^description:\s*(.+)$/m.exec(text)?.[1].trim() || 'Synthetic skill.';
         return { name, description: `${description} (project)`, argumentHint: '' };
       });
+  };
+  const pluginCommands = () => {
+    const installed = readSettings(path.join(process.env.CLAUDE_CONFIG_DIR ?? '', 'plugins', 'installed_plugins.json')).plugins ?? {};
+    const out = [];
+    for (const [key, installs] of Object.entries(installed)) {
+      for (const { installPath } of Array.isArray(installs) ? installs : []) {
+        const name = readSettings(path.join(installPath ?? '', '.claude-plugin', 'plugin.json')).name || key.split('@')[0];
+        const list = (dir) => (existsSync(path.join(installPath, dir)) ? readdirSync(path.join(installPath, dir)) : []);
+        for (const skill of list('skills')) {
+          out.push({ name: `${name}:${skill}`, description: `(${name}) Synthetic plugin skill for the e2e run.`, argumentHint: '', aliases: [skill] });
+        }
+        for (const cmd of list('commands').filter((f) => f.endsWith('.md'))) {
+          out.push({ name: `${name}:${cmd.slice(0, -3)}`, description: `(${name}) Synthetic plugin command for the e2e run.`, argumentHint: '' });
+        }
+      }
+    }
+    return out;
   };
   record('commands-probe-start', { args, cwd: process.cwd() });
   if (existsSync(path.join(process.env.CLAUDE_CONFIG_DIR ?? '', 'e2e-commands-probe-fail'))) {
@@ -297,7 +318,7 @@ if (!args.includes('--resume') && args.includes('--no-session-persistence') && a
       }
       if (msg.type === 'control_request' && msg.request?.subtype === 'initialize') {
         record('commands-probe-initialize');
-        const commands = [...folderSkills(), ...SLASH_COMMANDS.map((name) => ({ name, ...COMMAND_DETAILS[name] }))];
+        const commands = [...folderSkills(), ...pluginCommands(), ...SLASH_COMMANDS.map((name) => ({ name, ...COMMAND_DETAILS[name] }))];
         process.stdout.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { commands, agents: [], models: [], claude_code_version: VERSION } } }) + '\n');
       } else {
         // Anything else would be a turn, which the probe never sends.
