@@ -111,6 +111,7 @@ See [`docs/dev/e2e.md`](docs/dev/e2e.md) for how it stays isolated, the stand-in
 `docs/dev/` holds the findings behind the features and how releases are published:
 
 - [`claude-stream-json.md`](docs/dev/claude-stream-json.md): how Claude Code's stream-json mode behaves for a resumed chat, which Chat here is built on.
+- [`rewind-and-checkpoints.md`](docs/dev/rewind-and-checkpoints.md): what Chat here could offer of the terminal's `/rewind`, and file checkpoints over stream-json.
 - [`copilot-chat.md`](docs/dev/copilot-chat.md): Copilot CLI's JSON output, stdin prompts and tool allowances.
 - [`keep-alive.md`](docs/dev/keep-alive.md): keeping a session's prompt cache warm.
 - [`e2e.md`](docs/dev/e2e.md): the end-to-end tests.

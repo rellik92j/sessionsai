@@ -423,7 +423,8 @@ record types the transcript does not need (`queue-operation`, `api-request`, `ap
 current parser reads the resulting file without errors and shows the turns, so SA-22's live transcript can keep
 watching the same file it already reads.
 
-`--fork-session` exists for the opposite case (a new id and file). It was not tested.
+`--fork-session` exists for the opposite case (a new id and file). With `--resume-session-at` it forks at an earlier
+message; see [`rewind-and-checkpoints.md`](rewind-and-checkpoints.md) section 3.
 
 ### The notices a resume writes (SA-306)
 
@@ -2490,3 +2491,12 @@ readers use a line only while it is still that call's result record: the same uu
 `tool_result`'s `tool_use_id` is the call's id (or, for a record with no `tool_use_id` at all, `toolUseResult.filePath`
 is the call's file). Otherwise they fall back to what the transcript kept, never to another call's result or file
 before. The uuid alone is no guard for a record that has none.
+
+## 21. Rewind and file checkpoints
+
+Finding for SA-125, in its own note: [`rewind-and-checkpoints.md`](rewind-and-checkpoints.md). In short, on `2.1.337`:
+the `rewind_files` control request restores files only when the process was started with
+`CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=1` (no flag or setting does it in print mode), and edits made without it
+can never be rewound later. The `rewind_conversation` control request takes the conversation back to before a prompt
+in the running process, with no checkpointing needed, and leaves the cut turns in the log as a branch.
+`--resume-session-at`, with or without `--fork-session`, does the conversation half on the next start.
