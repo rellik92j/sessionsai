@@ -2014,7 +2014,37 @@ export interface ChatChild {
   pid?: number;
 }
 
-export type Spawner = (exe: string, args: string[], cwd: string | undefined) => ChatChild;
+/**
+ * Starts a claude process. `env`, when given, holds variables to add to the inherited environment (see chatEnv);
+ * without it the process inherits the environment unchanged.
+ */
+export type Spawner = (exe: string, args: string[], cwd: string | undefined, env?: Readonly<Record<string, string>>) => ChatChild;
+
+/**
+ * What turns on Claude Code's file checkpoints for a print/stream-json process (docs/dev/rewind-and-checkpoints.md):
+ * no flag or setting does. Without it, edits the process makes can never be rewound later, not by `rewind_files` and
+ * not by `/rewind` after Continue in terminal. The chat process gets it; one-shot runs and probes, which make no
+ * edits, do not.
+ */
+export const FILE_CHECKPOINT_ENV: Readonly<Record<string, string>> = { CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING: '1' };
+
+/**
+ * The environment for a spawn: `base` (the inherited one) with `extra` added. A variable the user already has set in
+ * `base` keeps their value, so an explicit `CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=0` stays 0. A user's
+ * `CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING` passes through untouched, and Claude Code lets it win. `base` is not changed.
+ */
+export function chatEnv(base: NodeJS.ProcessEnv, extra: Readonly<Record<string, string>>, platform: string = process.platform): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...base };
+  // Windows variable names ignore case, and a copy of process.env keeps whatever case the user set.
+  const fold = platform === 'win32';
+  const have = new Set(Object.keys(env).filter((k) => env[k] !== undefined).map((k) => (fold ? k.toUpperCase() : k)));
+  for (const [name, value] of Object.entries(extra)) {
+    if (!have.has(fold ? name.toUpperCase() : name)) {
+      env[name] = value;
+    }
+  }
+  return env;
+}
 
 export interface ChatOptions {
   /**
@@ -2046,6 +2076,11 @@ export interface ChatOptions {
   /** The Claude Code agent a new session starts as: `--agent` on its first process only (chatArgs). */
   agent?: string;
   spawn: Spawner;
+  /**
+   * Start each process with FILE_CHECKPOINT_ENV, so its edits can be rewound later. On unless false: the chat wants it,
+   * and a one-shot run (runOneShot), which makes no edits, turns it off.
+   */
+  fileCheckpoints?: boolean;
   /** The live pieces or the status changed. */
   onChange: () => void;
   /** Messages that were taken back unsent (Stop, or a process that would not start), for the message box. */
@@ -3157,7 +3192,9 @@ export class ClaudeChat implements SessionChat {
     this.opts.log(`Starting: ${where.exe} ${args.join(' ')}${where.cwd ? ` (in ${where.cwd})` : ''}`);
     let child: ChatChild;
     try {
-      child = this.opts.spawn(where.exe, args, where.cwd);
+      child = this.opts.fileCheckpoints === false
+        ? this.opts.spawn(where.exe, args, where.cwd)
+        : this.opts.spawn(where.exe, args, where.cwd, FILE_CHECKPOINT_ENV);
     } catch (err) {
       // Node throws EINVAL synchronously for a .cmd shim without a shell (doc section 8).
       this.failStart((err as Error).message);
@@ -3798,6 +3835,8 @@ export function runOneShot(o: OneShotOptions): Promise<OneShotResult> {
       // Overridden by the --permission-mode in extraArgs when it has one; declineAll answers any request either way.
       mode: 'deny',
       spawn: o.spawn,
+      // A one-shot run makes no edits, so it keeps nothing to rewind: no file-history copies or log records.
+      fileCheckpoints: false,
       log: o.log,
       extraArgs: [...(o.extraArgs ?? ONE_SHOT_ARGS)],
       declineAll: ONE_SHOT_DENY_MESSAGE,
