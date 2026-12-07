@@ -4,6 +4,21 @@ All notable changes to SessionsAI (published as Claude Sessions before 0.4.0) ar
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 Numbers in parentheses are the pull requests that made each change. Each version heading links to its GitHub release, which has the release notes and the `.vsix` for installing that version with **Install from VSIX…**.
 
+## [0.5.104](https://github.com/rellik92j/sessionsai/releases/tag/v0.5.104) - 2026-12-06 (preview)
+
+### Added
+- **Rewind Chat here to an earlier prompt, with its files.** Each prompt in a Claude Code transcript that can Chat here has a **Rewind** button at the left of its header, shown on hover or keyboard focus. It does what `/rewind` does in a terminal: a dialog lists the files Claude changed since that prompt and offers **Conversation and Code** or **Conversation Only**, then the conversation goes back to before the prompt and its text returns to the message box to edit and send again. Rewind is greyed out, with the reason in its tooltip, while a turn runs, a permission card waits or messages are queued. Chat here now starts Claude Code with file checkpoints on, so edits made in a chat from this version can be put back. (#343, #345)
+- **The @ menu in Copilot CLI tabs.** A Copilot CLI Chat here tab now offers the `@` file menu too. Files whose path has a space or an `@` are left out, since Copilot CLI cannot read them from a mention. (#336)
+- **Your own commands in the mid-message / menu.** A `/` later in a message now offers the folder's, your own and plugins' commands as well as skills. Claude Code's built-in commands and MCP prompts still run only at the start of a message. (#338)
+
+### Changed
+- **Rewound turns are left out of the transcript.** After a rewind (from Chat here, `/rewind` in a terminal, or a resume at an earlier point), the turns cut away no longer show above the new prompt. One line, such as "Rewound: 1 later prompt left out of the conversation", marks where they were. (#342)
+- **Plugin and claude.ai-synced skills show as skills before the first message.** The `/` menu marks an installed plugin's skills and the skills claude.ai syncs for your account as skills straight away, and offers them after a mid-message `/`, instead of listing them as commands until the first reply. (#337, #339)
+- **The transcript follows VS Code's Reduce Motion setting.** With `workbench.reduceMotion` on, spinners in the transcript and sidebar show a still filled circle instead of a frozen arc; with it off they keep turning whatever the system says; `auto` follows the system. (#344)
+
+### Fixed
+- **Running spinners keep turning.** The spinners on running subagents and tool calls in the transcript and Session details no longer look stuck part-way round when their row is redrawn. (#344)
+
 ## [0.5.103](https://github.com/rellik92j/sessionsai/releases/tag/v0.5.103) - 2026-12-05 (preview)
 
 ### Added
