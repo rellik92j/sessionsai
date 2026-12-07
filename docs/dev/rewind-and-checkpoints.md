@@ -1,0 +1,187 @@
+# Rewind and checkpoints in Chat here
+
+Finding for SA-125: whether Chat here can offer what `/rewind` does in a terminal (take the conversation back to an
+earlier prompt, restore the files Claude edited since, or both), and what it costs. Nothing here ships in the
+extension. The follow-up build work is SA-322, SA-323 and SA-324.
+
+**Tested against:** Claude Code `2.1.337`, the native `claude.exe` on Windows 11, on 2026-12-06. Every run used a new
+throwaway folder and session, the `haiku` model, `--setting-sources project`, `--strict-mcp-config`,
+`--settings '{"disableAllHooks":true}'` and `--permission-mode acceptEdits`, over the same stream-json command as
+[`claude-stream-json.md`](claude-stream-json.md) plus `--replay-user-messages`. The driver was a throwaway script that
+writes the turns and control requests below and logs every event. The shapes are real; text, ids and paths are
+placeholders.
+
+## 1. Files: `rewind_files`
+
+The control request, written to stdin like the others in `claude-stream-json.md`:
+
+```json
+{"type":"control_request","request_id":"r1","request":{"subtype":"rewind_files","user_message_id":"<user-uuid>","dry_run":true}}
+```
+
+`user_message_id` is a user prompt's `uuid`: the `--replay-user-messages` echo's `uuid`, which is also the log
+record's. The files go back to how they were **just before that prompt**, so the prompt's own edits are undone too.
+
+**Without checkpointing it is refused.** In a process started the usual way, after a Write and an Edit:
+
+```json
+{"subtype":"success","request_id":"r1","response":{"canRewind":false,"error":"File rewinding is not enabled."}}
+{"subtype":"error","request_id":"r2","error":"File rewinding is not enabled."}
+```
+
+(the first with `dry_run: true`, the second without). The file stayed as edited.
+
+**What turns it on: an environment variable, nothing else.** A print-mode process (`-p`, which stream-json is) keeps
+file checkpoints only when started with `CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=1`. That is what the Agent SDK's
+`enableFileCheckpointing` option sets. There is no CLI flag. The `fileCheckpointingEnabled` setting, which an
+interactive terminal session reads (default on), does not count in print mode: passed through `--settings`, the same
+request still said "File rewinding is not enabled." `CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING`, or a managed policy with
+`fileCheckpointingEnabled: false`, turns it off even with the variable set (from the `2.1.337` binary, not probed).
+
+**With checkpointing it works.** Same process, variable set: turn 1 wrote `notes.txt` (`one`), turn 2 changed it to
+`two` and created `extra.txt`, turn 3 changed nothing. Rewinding to turn 2's prompt:
+
+```json
+{"subtype":"success","request_id":"r1","response":{"canRewind":true,"filesChanged":["<folder>\\notes.txt","<folder>\\extra.txt"],"insertions":1,"deletions":2}}
+{"subtype":"success","request_id":"r2","response":{"canRewind":true,"skippedLinks":0}}
+```
+
+The dry run lists the files and line counts without touching them; the real one put `notes.txt` back to `one` and
+deleted `extra.txt`, which turn 2 had created. The conversation is not touched: Claude still remembers turns 2 and 3.
+Rewinding the same session to turn 1's prompt later deleted `notes.txt`.
+
+**Bash changes are not tracked.** With the variable set, two turns that wrote a file through Bash
+(`echo … > b.txt`) gave `canRewind: true, filesChanged: []`, and the file kept turn 2's content. A rewind restores what
+the file tools changed and nothing a command did.
+
+**What it leaves on disk and in the log.** Before a turn's first Edit or Write of a file, Claude Code copies the file
+whole to `~/.claude/file-history/<session-id>/<hash>@v<n>`, one copy per version. The log gets one
+`file-history-snapshot` record per prompt and one `file-history-delta` per file the turn touched:
+
+```json
+{"type":"file-history-snapshot","messageId":"<user-uuid>","snapshot":{"messageId":"<user-uuid>","trackedFileBackups":{"notes.txt":{"backupFileName":"<hash>@v2","version":2,"backupTime":"…","realParentDir":"<folder>"}},"timestamp":"…"},"isSnapshotUpdate":false}
+{"type":"file-history-delta","messageId":"<assistant-uuid>","snapshotMessageId":"<user-uuid>","trackingPath":"extra.txt","backup":{"backupFileName":null,"version":1,"backupTime":"…","realParentDir":"<folder>"},"timestamp":"…"}
+```
+
+(`backupFileName: null` is a file that did not exist yet.) The rewind itself writes nothing to the log. Neither
+record has a `uuid` or `message`, and the parser already skips both without effect.
+
+## 2. The same edits rewound later, from a terminal
+
+A rewind later needs the snapshots in the log and the copies on disk, so it depends on what the process that made the
+edits did. `claude --resume <id> --rewind-files <user-uuid>` restores files from a session and exits, with no turn:
+
+| Session made by | `--rewind-files` |
+|---|---|
+| stream-json, checkpointing off | `Error: Failed to rewind: No file checkpoint found for this message.` (exit 1) |
+| stream-json, checkpointing on | `Files rewound to state at message <user-uuid>`, from a new process after the first had exited |
+
+`--rewind-files` is itself a print-mode path, so it also needs `CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=1`;
+without it, both sessions got "File rewinding is not enabled."
+
+`/rewind` in an interactive terminal was not driven (it is a TUI menu). It reads the same snapshot records, so edits
+made by Chat here with checkpointing off will not be restorable there (it can still rewind the conversation), and
+edits made with it on should be. That second half is what SA-322 asks to check by hand before saying so in the guide.
+
+## 3. The conversation
+
+### `rewind_conversation`: in the running process
+
+```json
+{"type":"control_request","request_id":"r1","request":{"subtype":"rewind_conversation","target_message_uuid":"<user-uuid>"}}
+```
+
+It works in a local stream-json process, with or without file checkpointing, between turns. Turn 1 "Remember apple",
+turn 2 "Remember banana", rewind to turn 2's prompt, then turn 3 "Which words did I ask you to remember?": the answer
+was apple only. The reply:
+
+```json
+{"subtype":"success","request_id":"r1","response":{"rewound":true,"targetMessageUuid":"<user-uuid>","prefillText":"Remember the word banana. Reply ok.","precedingAssistantUuid":"<assistant-uuid>","removedUserMessageUuids":["<user-uuid>"],"firstRemovedUuids":["<user-uuid>","<assistant-uuid>"],"lastKeptUuids":["<user-uuid>","<assistant-uuid>"]}}
+```
+
+The target prompt and everything after it go; `prefillText` is the cut prompt's text, for the box, as the terminal puts
+it back to edit. The field is `target_message_uuid`; `user_message_id` is refused with
+`rewind_conversation: target_message_uuid must be a string`.
+
+**It has no dry run.** A `dry_run: true` field is ignored: the first request with it rewound, and the second one, meant
+to be the real one, came back `{"rewound":false,"error":"target not found","reason":"target_not_found"}`. A confirm step
+has to be built without asking the CLI first.
+
+**In the log it is a branch, not a deletion.** The cut records stay in the file. The rewind adds a `last-prompt`
+record that names the cut, and the next prompt is parented on the kept entry:
+
+```json
+{"type":"last-prompt","lastPrompt":"Remember the word banana. Reply ok.","leafUuid":"<kept-uuid>","explicit":true,"rewound":true,"cutUuid":"<user-uuid>","sessionId":"<session-id>"}
+{"parentUuid":"<kept-uuid>","type":"user","message":{"role":"user","content":"Without tools: which words did I ask you to remember?"},"uuid":"<uuid>",…}
+```
+
+**The transcript view shows the cut turns today.** `parseTranscript` reads records in file order, so on that log it
+shows apple, banana, and the new question, as if Claude still knew about banana. SA-323 fixes that.
+
+### Conversation and files together
+
+With checkpointing on, `rewind_conversation` then `rewind_files` on the same prompt both succeeded, so cutting the
+conversation first does not lose the file snapshots (the other order was not tried together): the file went back to `one`, and in the next turn Claude said the file held `one`.
+
+### `--resume-session-at`: on the next start
+
+`--resume <id> --resume-session-at <uuid>` (print mode only) loads the conversation up to and including that log entry.
+It must be a chain entry's `uuid`; the kept turn's last assistant record worked. A wrong id fails at once: `No message found with message.uuid of: <uuid>` and an `error_during_execution`
+result. Resumed at turn 1's reply, Claude knew only turn 1.
+
+- **Without `--fork-session`** it appends to the same file. Every earlier line stays byte for byte; the new prompt is
+  parented on the given entry, a branch as above but with no `rewound` `last-prompt` record. A later plain `--resume`
+  follows the new branch: Claude did not see the cut turns.
+- **With `--fork-session`** it writes a new session file with a new id. The kept records are copied in with their
+  `uuid`s but the new `sessionId`, and the file's `derived-from` record names the original with `"via":"fork"`. The
+  `file-history-*` records were not copied, so a file rewind in the fork is not expected to work (not tried). The
+  original file is untouched.
+
+`--resume-drops-turn <user-uuid>` exists alongside it, to refuse the resume if the cut holds anything not from that
+turn (queued messages, task notifications). Not tried.
+
+### `fork_conversation`
+
+The control request `{"subtype":"fork_conversation"}` answered `{"forked":false,"error":"unsupported"}` locally. It is
+for Remote Control sessions, so a fork from Chat here means `--fork-session` at the next start.
+
+## 4. Options and their cost
+
+| | Files only | Conversation only | Both (what the terminal's `/rewind` offers) |
+|---|---|---|---|
+| How | `rewind_files` | `rewind_conversation` (or `--resume-session-at` on a restart) | both requests, conversation first |
+| Needs checkpointing | yes, from when the edits were made | no | for the files half |
+| Disk | a copy of each edited file per turn that edits it, under `~/.claude/file-history/` | nothing new | as files only |
+| Speed | a file copy before an edit; nothing noticeable on these small files | none | as files only |
+| Parser | none | must follow the branch (SA-323), or the cut turns stay on screen | as conversation only |
+| `claudeChat.ts` | one control request and reply; refuse while busy | the same, plus the box gets `prefillText`, and the chat's own queue and pending bubbles must be cleared or kept | both |
+| Limits | Bash changes are not undone | none found | both |
+
+A fork (`--fork-session`) is a different feature, "branch from here into a new session", not a rewind. It needs a
+restart, makes a second session in the sidebar, and was left out of the recommendation.
+
+**Should Chat here start with checkpointing on? Yes.** It costs one environment variable at spawn (`spawnChat` in
+`src/transcriptPanel.ts`; only the chat process, not the one-shot probes or keep-warm, which edit nothing), and disk in
+proportion to the files Claude edits. Claude Code does the same for every terminal session by default, so a user
+already pays it there. Edits made without it can never be rewound later, by Chat here or by `/rewind` in a terminal,
+so every day it stays off is edits lost to rewind for good. It is worth doing before any rewind UI exists.
+
+## 5. Recommendation
+
+1. **Now:** start the chat process with `CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=1` (SA-322). Small, no UI, and it
+   makes "Continue in terminal" then `/rewind` able to restore Chat here's edits.
+2. **Then:** have the transcript follow a rewound log's live branch (SA-323), which is needed for any rewind, including
+   one done in a terminal on a session the sidebar shows.
+3. **Then the feature:** a Rewind action on each of the user's prompts in Chat here, offering conversation and code,
+   conversation only, or code only, like the terminal, with the dry run's file list in the confirm and the cut prompt
+   put back in the box (SA-324, plan first). It runs in the live process with the two control requests; no restart and
+   no fork.
+
+## 6. Not tested
+
+- `/rewind` in an interactive terminal on a session Chat here made (section 2).
+- Either request while a turn is running or messages are queued; the build should refuse both rather than find out.
+- A file rewind in a `--fork-session` fork, and `--resume-drops-turn`.
+- How long `~/.claude/file-history/` copies are kept, and whether Claude Code's session cleanup removes them.
+- Large files, binary files, and files outside the project folder.
+- Copilot CLI and VS Code Chat sessions: this note is about Claude Code only.
