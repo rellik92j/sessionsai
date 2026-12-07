@@ -518,6 +518,11 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
     vscode.workspace.onDidChangeWorkspaceFolders(() => model.refreshView()),
     vscode.workspace.onDidChangeConfiguration((e) => {
+      // VS Code's Reduce Motion, which the pages follow rather than the system's setting alone (SA-325).
+      if (e.affectsConfiguration('workbench.reduceMotion')) {
+        transcripts.applyReduceMotion();
+        sidebar.applyReduceMotion();
+      }
       if (!e.affectsConfiguration(CONFIG)) {
         return;
       }

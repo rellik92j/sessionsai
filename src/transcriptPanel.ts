@@ -39,6 +39,7 @@ import {
 } from './claudeChat';
 import { attentionMessage, chatAttention, ChatSeen } from './chatNotify';
 import { hoverDelay, hoverDelayAttr } from './tooltips';
+import { ReduceMotion, reduceMotionClass, reduceMotionSetting } from './motion';
 import { aliasResolvesTo, canonicalModel, claudeDefaults, ClaudeDefaults, effortCap, managedEffort, ModelReport, ownDefaults, ownDefaultsWanted, settingsFiles } from './claudeSettings';
 import { chatModes, chatSpeaker, chatStateMessage, liveTodos, NoticeButton, renderLive, renderTodos } from './chatView';
 import { COPILOT_EXECUTABLE, CopilotChat, DEFAULT_COPILOT_MODE, isCopilotMode } from './copilotChat';
@@ -1770,6 +1771,14 @@ export class TranscriptPanels {
     const value = sideWidthSetting();
     for (const tab of this.tabs()) {
       tab.panel.webview.postMessage({ type: 'sideWidth', value });
+    }
+  }
+
+  /** Applies a changed `workbench.reduceMotion` (VS Code's Reduce Motion) to the open tabs without rebuilding them. */
+  applyReduceMotion(): void {
+    const value = reduceMotionSetting();
+    for (const tab of this.tabs()) {
+      tab.panel.webview.postMessage({ type: 'reduceMotion', value });
     }
   }
 
@@ -3955,6 +3964,7 @@ export class TranscriptPanels {
       tooltipJs: webview.asWebviewUri(vscode.Uri.joinPath(this.mediaUri, 'tooltip.js')).toString(),
       tooltipCss: webview.asWebviewUri(vscode.Uri.joinPath(this.mediaUri, 'tooltip.css')).toString(),
       hoverDelay: hoverDelay(),
+      reduceMotion: reduceMotionSetting(),
     };
     const parts = pageParts(session, entries, options);
     const shown = tab.shown;
@@ -4947,6 +4957,8 @@ interface HtmlOptions {
   tooltipCss?: string;
   /** VS Code's `workbench.hover.delay`, for tooltip.js. */
   hoverDelay?: number;
+  /** VS Code's `workbench.reduceMotion`; 'auto' (the system's setting) when omitted. */
+  reduceMotion?: ReduceMotion;
 }
 
 const CLAUDE_MARK = `<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><g stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M12 3.5v17M3.5 12h17M6 6l12 12M18 6L6 18"/></g></svg>`;
@@ -5781,7 +5793,7 @@ export function renderSideSections(ins: SessionInsights, cwd: string, progress?:
       : '';
     const step =
       p?.running && p.step
-        ? `<span class="side-step"><i class="codicon codicon-loading codicon-modifier-spin"></i><span>${escapeHtml(p.step)}</span></span>`
+        ? `<span class="side-step"><i class="codicon codicon-loading codicon-modifier-spin" title="Running"></i><span>${escapeHtml(p.step)}</span></span>`
         : '';
     // Stopped before it handed back (SA-280): said in a tag on the title line.
     const stoppedTag = p?.stopped && !p.running ? '<span class="side-tag stopped" title="Stopped before it handed back its reply">Stopped</span>' : '';
@@ -6125,7 +6137,7 @@ function buildPage(session: SessionInfo, o: HtmlOptions, parts: PageParts): stri
 <link rel="stylesheet" href="${o.css}">
 ${o.tooltipCss ? `<link rel="stylesheet" href="${o.tooltipCss}">\n` : ''}<title>${escapeHtml(title)}</title>
 </head>
-<body class="line-${o.lineWidth ?? 'full'}${o.pinHeader ? ' header-pinned' : ''}${sub ? ' subagent-run' : ''}" data-session="${escapeHtml((session.key || session.id || '') + (sub ? `#${sub.agentId}` : ''))}"${o.adoptedFrom && !sub ? ` data-adopted-from="${escapeHtml(o.adoptedFrom)}"` : ''}${o.highlight?.length ? ` data-highlight="${escapeHtml(JSON.stringify(o.highlight))}"` : ''}${o.keepWarm?.view && !sub ? ` data-keep-warm-view="${escapeHtml(JSON.stringify(o.keepWarm.view))}"` : ''}${hoverDelayAttr(o.hoverDelay)}>
+<body class="line-${o.lineWidth ?? 'full'} ${reduceMotionClass(o.reduceMotion ?? 'auto')}${o.pinHeader ? ' header-pinned' : ''}${sub ? ' subagent-run' : ''}" data-session="${escapeHtml((session.key || session.id || '') + (sub ? `#${sub.agentId}` : ''))}"${o.adoptedFrom && !sub ? ` data-adopted-from="${escapeHtml(o.adoptedFrom)}"` : ''}${o.highlight?.length ? ` data-highlight="${escapeHtml(JSON.stringify(o.highlight))}"` : ''}${o.keepWarm?.view && !sub ? ` data-keep-warm-view="${escapeHtml(JSON.stringify(o.keepWarm.view))}"` : ''}${hoverDelayAttr(o.hoverDelay)}>
 <script nonce="${nonce}">document.body.style.zoom = '${zoom}'; document.body.style.setProperty('--zoom', '${zoom}'); document.body.dataset.sideWidth = '${sideWidth}';</script>
 <nav class="topbar">
   <div class="topbar-title">${mark}<span>${escapeHtml(title)}</span></div>

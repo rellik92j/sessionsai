@@ -640,6 +640,11 @@
     } else if (msg?.type === 'focusSearch') {
       $q.focus();
       $q.select();
+    } else if (msg?.type === 'reduceMotion') {
+      // VS Code's Reduce Motion changed (workbench.reduceMotion): sidebar.css keys its animations off this class.
+      const value = msg.value === 'on' || msg.value === 'off' ? msg.value : 'auto';
+      document.body.classList.remove('reduce-motion-on', 'reduce-motion-off', 'reduce-motion-auto');
+      document.body.classList.add(`reduce-motion-${value}`);
     }
   });
 
