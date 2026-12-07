@@ -412,6 +412,54 @@ test('an initialize reply alone gives the list: every valid name in order, with 
   assert.deepEqual(commandsFromInitialize(probeReply).skills, []);
 });
 
+// ---------- skills claude.ai syncs (SA-319) ----------
+
+const syncedReply = stream('synced-skills-probe.jsonl').find((e) => e.type === 'control_response').response.response;
+
+test('an initialize reply marks the skills claude.ai syncs: an anthropic-skills: name or alias, in any case', () => {
+  const r = commandsFromInitialize(syncedReply);
+  assert.deepEqual(r.commands, [
+    'team-notes',
+    'Shout-Skill',
+    'anthropic-skills:demo-writer',
+    'demo-writer:demo-writer',
+    'demo-plugin:fmt',
+    'synced-plugin:sync-cmd',
+    'odd-aliases',
+    'clear',
+  ]);
+  // The bare name with the prefixed alias, and the prefixed name a collision leaves, are both skills. The plugin's
+  // skill is not (only its folder says so), nor a plugin command, nor a synced plugin's command (same ending, no
+  // prefix), nor a command with other aliases.
+  assert.deepEqual(r.skills, ['team-notes', 'Shout-Skill', 'anthropic-skills:demo-writer']);
+  assert.deepEqual(r.terminal, []);
+  // In the menu, before any message.
+  const menu = slashMenu('claude', r);
+  assert.equal(menu.find((c) => c.name === 'team-notes').kind, 'skill');
+  assert.equal(menu.find((c) => c.name === 'anthropic-skills:demo-writer').kind, 'skill');
+  assert.equal(menu.find((c) => c.name === 'synced-plugin:sync-cmd').kind, 'command');
+  assert.equal(menu.find((c) => c.name === 'demo-plugin:fmt').kind, 'command');
+  // What else is known still counts, and a name is not marked twice.
+  const known = commandsFromInitialize(syncedReply, ['demo-writer:demo-writer', 'TEAM-NOTES']);
+  assert.deepEqual(known.skills, ['team-notes', 'Shout-Skill', 'anthropic-skills:demo-writer', 'demo-writer:demo-writer']);
+  // Stored and read back, it is the same list.
+  assert.ok(sameReported(normalizeReported(JSON.parse(JSON.stringify(r))), r));
+});
+
+test('an initialize reply with an odd synced-skill entry still lists the rest', () => {
+  const r = commandsFromInitialize({
+    commands: [
+      { name: 'ok-skill', aliases: ['anthropic-skills:ok-skill'] },
+      { name: 42, aliases: ['anthropic-skills:x'] },
+      { name: 'string-aliases', aliases: 'anthropic-skills:string-aliases' },
+      null,
+      { name: 'plain' },
+    ],
+  });
+  assert.deepEqual(r.commands, ['ok-skill', 'string-aliases', 'plain']);
+  assert.deepEqual(r.skills, ['ok-skill']);
+});
+
 test('an initialize reply without a commands list gives none', () => {
   assert.equal(commandsFromInitialize(undefined), undefined);
   assert.equal(commandsFromInitialize({ commands: 'x' }), undefined);

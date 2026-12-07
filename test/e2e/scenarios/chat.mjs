@@ -607,6 +607,9 @@ async function newSessionSlashMenu(ctx) {
   const skill = await slashRow(g, '/e2e-skill');
   assert(skill?.kind === 'skill' && skill.note === 'Synthetic skill for the e2e run. (project)', `the skill row: ${JSON.stringify(skill)}`);
   assert((await slashRow(g, '/e2e-command'))?.kind === 'command', 'the command is missing');
+  // A skill claude.ai syncs is in the probe's reply under its bare name, and its `anthropic-skills:` alias marks it.
+  const synced = await slashRow(g, '/e2e-synced-skill');
+  assert(synced?.kind === 'skill', `the synced skill row: ${JSON.stringify(synced)}`);
   assert(!(await slashFoot(g)), 'the menu says it is not confirmed');
   // Exactly one probe, in the work folder, and it has exited.
   const started = probeEvents(ctx, from).filter((e) => e.event === 'commands-probe-start');
@@ -5329,9 +5332,12 @@ const SCENARIOS = [
     prompt: 'E2E the / menu in a new session tab',
     async run(ctx) {
       // The user's own skill folder, as Claude Code keeps it under CLAUDE_CONFIG_DIR, and a plugin of theirs: they tell
-      // the skills from the commands when a probe gives the list.
+      // the skills from the commands when a probe gives the list. A skill claude.ai syncs for them sits beside it in
+      // `skills/synced/<account>/` (SA-319), with Claude Code's own dot folder next to it.
       const userSkills = path.join(ctx.s.claudeConfig, 'skills');
       mkdirSync(path.join(userSkills, 'e2e-skill'), { recursive: true });
+      mkdirSync(path.join(userSkills, 'synced', 'e2e-account', 'e2e-synced-skill'), { recursive: true });
+      mkdirSync(path.join(userSkills, 'synced', 'e2e-account', '.staging'), { recursive: true });
       const plugins = installE2ePlugin(ctx);
       try {
         await newSessionSlashMenu(ctx);

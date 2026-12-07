@@ -257,8 +257,9 @@ function findLog() {
 // listed too, first, with its SKILL.md description marked ` (project)`, as Claude Code lists a project's own skills.
 // The plugins in <CLAUDE_CONFIG_DIR>/plugins/installed_plugins.json (one a scenario installed, SA-191) are listed after
 // them: each skill folder as `<plugin>:<skill>` with the plugin's name in brackets ahead of its description and an alias
-// without the prefix, and each `commands/<name>.md` as `<plugin>:<name>`, as Claude Code 2.1.337 lists them. The probe
-// is the only mode that lists them.
+// without the prefix, and each `commands/<name>.md` as `<plugin>:<name>`, as Claude Code 2.1.337 lists them. Each
+// folder in <CLAUDE_CONFIG_DIR>/skills/synced/<account>/ (a skill claude.ai syncs, SA-319) comes before the plugins,
+// under its bare name with an `anthropic-skills:<name>` alias. The probe is the only mode that lists them.
 if (!args.includes('--resume') && args.includes('--no-session-persistence') && args.includes('-p') && !args.includes('--setting-sources')) {
   const record = (event, extra = {}) => {
     if (eventsFile) appendFileSync(eventsFile, JSON.stringify({ t: Date.now(), pid: process.pid, event, ...extra }) + '\n');
@@ -296,6 +297,21 @@ if (!args.includes('--resume') && args.includes('--no-session-persistence') && a
     }
     return out;
   };
+  // The skills claude.ai syncs (SA-319), in <CLAUDE_CONFIG_DIR>/skills/synced/<account>/<skill> (dot folders are
+  // Claude Code's own): each under its bare name with an `anthropic-skills:` alias, as Claude Code 2.1.337 lists them.
+  const syncedSkills = () => {
+    const root = path.join(process.env.CLAUDE_CONFIG_DIR ?? '', 'skills', 'synced');
+    const dirs = (dir) => (existsSync(dir) ? readdirSync(dir, { withFileTypes: true }).filter((d) => d.isDirectory() && !d.name.startsWith('.')).map((d) => d.name) : []);
+    return dirs(root).flatMap((account) =>
+      dirs(path.join(root, account)).map((skill) => ({
+        name: skill,
+        description: 'Synthetic synced skill for the e2e run.',
+        argumentHint: '',
+        aliases: [`anthropic-skills:${skill}`],
+        descriptionEnding: ' (claude.ai sync)',
+      })),
+    );
+  };
   record('commands-probe-start', { args, cwd: process.cwd() });
   if (existsSync(path.join(process.env.CLAUDE_CONFIG_DIR ?? '', 'e2e-commands-probe-fail'))) {
     process.stderr.write('Error: the stand-in cannot start in this folder (e2e-commands-probe-fail)\n');
@@ -318,7 +334,7 @@ if (!args.includes('--resume') && args.includes('--no-session-persistence') && a
       }
       if (msg.type === 'control_request' && msg.request?.subtype === 'initialize') {
         record('commands-probe-initialize');
-        const commands = [...folderSkills(), ...pluginCommands(), ...SLASH_COMMANDS.map((name) => ({ name, ...COMMAND_DETAILS[name] }))];
+        const commands = [...folderSkills(), ...syncedSkills(), ...pluginCommands(), ...SLASH_COMMANDS.map((name) => ({ name, ...COMMAND_DETAILS[name] }))];
         process.stdout.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { commands, agents: [], models: [], claude_code_version: VERSION } } }) + '\n');
       } else {
         // Anything else would be a turn, which the probe never sends.
