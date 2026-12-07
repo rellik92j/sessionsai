@@ -1797,6 +1797,219 @@ const terminalKeyboard = (ctx) =>
     return el.closest('.part.panel') ? 'panel' : el.closest('.part.editor') ? 'editor' : 'elsewhere';
   });
 
+// ---------- Rewind on a prompt (SA-324) ----------
+
+/** The Rewind button of the logged prompt whose text has `needle`. */
+const rewindButton = (needle) => `.conversation .msg.user:has-text(${JSON.stringify(needle)}) .msg-rewind`;
+/** The Rewind button of the logged prompt with `needle`, as the page has it: greyed out, and what its tooltip says. */
+const rewindShown = async (ctx, needle) =>
+  (await transcript(ctx)).evaluate((n) => {
+    const msg = [...document.querySelectorAll('.conversation .msg.user')].find((m) => (m.textContent || '').includes(n));
+    const b = msg?.querySelector('.msg-rewind');
+    return b ? { shown: getComputedStyle(b).display !== 'none', disabled: b.getAttribute('aria-disabled') === 'true', tip: b.getAttribute('data-tip') || b.title || '' } : null;
+  }, needle);
+/** The logged prompts' texts, top to bottom, and whether the "Rewound" line is drawn. */
+const loggedPrompts = async (ctx) =>
+  (await transcript(ctx)).evaluate(() => ({
+    prompts: [...document.querySelectorAll('.conversation .msg.user:not(.chat-pending) .bubble')].map((b) => (b.textContent || '').trim()),
+    rewound: [...document.querySelectorAll('.conversation .divider.system')].some((d) => /Rewound/.test(d.textContent || '')),
+  }));
+/** Presses Rewind on the logged prompt with `needle`, waits for the confirm, and returns its text and buttons. */
+async function rewindConfirmShown(ctx, needle) {
+  await waitInTranscript(ctx, rewindButton(needle), `the Rewind button on "${needle}"`, 15_000);
+  let shown;
+  await waitFor(`Rewind on "${needle}" to be offered`, async () => (shown = await rewindShown(ctx, needle))?.shown && !shown.disabled, 15_000).catch((e) => {
+    throw new Error(`${e.message}: ${JSON.stringify(shown)}`);
+  });
+  await click(ctx, rewindButton(needle));
+  const box = await modal(ctx, 'Rewind to before this prompt?');
+  const buttons = (await box.locator('.monaco-button').allTextContents()).map((t) => t.trim()).filter(Boolean);
+  return { box, text: (await box.textContent()) || '', buttons };
+}
+const rewindEvents = (ctx) => events(ctx.s, ctx.id).filter((e) => e.event === 'rewind-files' || e.event === 'rewind-conversation');
+
+const REWIND_SCENARIOS = [
+  {
+    // The latest prompt, conversation and code: the confirm lists the file Claude edited, the edit is undone, the
+    // prompt leaves the transcript for the "Rewound" line, and its text is back in the box. The stand-in gets the dry
+    // run, then the conversation, then the files.
+    name: 'rewind-latest-conversation-and-code',
+    prompt: 'E2E rewind the latest prompt with its code',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      const prompt = 'Edit file notes, please.';
+      await send(frame, prompt);
+      const asked = await waitEvent(ctx.s, ctx.id, 'edit-asked');
+      await click(ctx, '#chat-live .chat-permission.active button[data-perm="allow"]');
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
+      assert(readFileSync(asked.file, 'utf8') === 'alpha\nhello world\nomega\n', 'the edit did not change the file');
+      await waitFor('the prompt in the logged conversation', () => logged(ctx, prompt), 15_000);
+      const shown = await rewindShown(ctx, prompt);
+      assert(shown && shown.shown && !shown.disabled, `the Rewind button: ${JSON.stringify(shown)}`);
+      const { box, text, buttons } = await rewindConfirmShown(ctx, prompt);
+      assert(text.includes(path.basename(asked.file)), `the confirm does not list the file: ${text}`);
+      assert(text.includes('+1 −1 lines'), `the confirm does not give the line counts: ${text}`);
+      assert(text.includes('Changes made by shell commands are not undone.'), `the confirm does not say shell changes stay: ${text}`);
+      assert(buttons[0] === 'Conversation and Code' && buttons.includes('Conversation Only'), `the buttons: ${buttons.join(', ')}`);
+      await box.locator('.monaco-button', { hasText: 'Conversation and Code' }).first().click();
+      await waitEvent(ctx.s, ctx.id, 'rewind', (e) => e.phase === 'done', 10_000);
+      assert(readFileSync(asked.file, 'utf8') === 'alpha\nhelo world\nomega\n', `the file was not put back: ${JSON.stringify(readFileSync(asked.file, 'utf8'))}`);
+      const order = rewindEvents(ctx).map((e) => (e.event === 'rewind-files' ? `files${e.dryRun ? '-dry' : ''}` : 'conversation'));
+      assert(JSON.stringify(order) === JSON.stringify(['files-dry', 'conversation', 'files']), `the stand-in got: ${order.join(', ')}`);
+      await waitFor('the prompt to leave the transcript for the Rewound line', async () => {
+        const l = await loggedPrompts(ctx);
+        return l.rewound && !l.prompts.some((p) => p.includes(prompt));
+      }, 15_000);
+      await waitFor('the prompt back in the box', async () => (await composerText(ctx)) === prompt, 5_000);
+      assert(/restored the files/.test(await liveText(ctx)), `the chat says: ${await liveText(ctx)}`);
+      assert(events(ctx.s, ctx.id).filter((e) => e.event === 'start').length === 1, 'a second chat process started');
+      await (await transcript(ctx)).fill('#composer-input', '');
+    },
+  },
+  {
+    // An earlier prompt, conversation only, from a tab whose chat has ended: the rewind starts a process for itself,
+    // names the latest prompt the page shows (Claude Code refuses an earlier process's prompt without it), and leaves
+    // the files alone. The next message goes on the new branch.
+    name: 'rewind-earlier-conversation-only',
+    prompt: 'E2E rewind an earlier prompt, conversation only',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      const first = 'Remember the word apple.';
+      const second = 'Remember the word banana.';
+      const turnEnds = () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length;
+      for (const [k, text] of [first, second].entries()) {
+        await send(await transcript(ctx), text);
+        await waitFor(`turn ${k + 1} to end`, () => turnEnds() > k, 30_000);
+        await waitFor(`"${text}" in the logged conversation`, () => logged(ctx, text), 30_000);
+        await waitFor('the chat to be idle', async () => /^Ready/.test(await chatState(ctx)), 30_000);
+      }
+      await click(ctx, '#chat-end');
+      await waitEvent(ctx.s, ctx.id, 'exit', undefined, 15_000);
+      const prompts = events(ctx.s, ctx.id).filter((e) => e.event === 'turn-start').length;
+      assert(prompts === 2, `the stand-in ran ${prompts} turns`);
+      const { box, text, buttons } = await rewindConfirmShown(ctx, first);
+      assert(text.includes('Claude changed no files since this prompt.'), `the confirm says: ${text}`);
+      assert(JSON.stringify(buttons.filter((b) => b !== 'Cancel')) === JSON.stringify(['Conversation Only']), `the buttons: ${buttons.join(', ')}`);
+      await box.locator('.monaco-button', { hasText: 'Conversation Only' }).first().click();
+      await waitEvent(ctx.s, ctx.id, 'rewind', (e) => e.phase === 'done', 15_000);
+      const starts = events(ctx.s, ctx.id).filter((e) => e.event === 'start');
+      assert(starts.length === 2, `${starts.length} chat processes started, not a second one for the rewind`);
+      const conv = events(ctx.s, ctx.id).find((e) => e.event === 'rewind-conversation');
+      assert(conv?.rewound && typeof conv.lastSeen === 'string', `the conversation rewind: ${JSON.stringify(conv)}`);
+      assert(!rewindEvents(ctx).some((e) => e.event === 'rewind-files' && !e.dryRun), 'Conversation Only restored files');
+      await waitFor('only the first prompt left, with the Rewound line', async () => {
+        const l = await loggedPrompts(ctx);
+        return l.rewound && !l.prompts.some((p) => p.includes(first) || p.includes(second)) && l.prompts.some((p) => p.includes(ctx.title));
+      }, 15_000);
+      await waitFor('the cut prompt back in the box', async () => (await composerText(ctx)) === first, 5_000);
+      // Sent again, changed: it goes on the new branch, parented where the cut prompt was.
+      const cut = logText(ctx.s, ctx.id).split('\n').filter(Boolean).map((l) => JSON.parse(l)).find((r) => r.type === 'user' && r.message?.content === first);
+      const again = 'Remember the word cherry.';
+      await send(await transcript(ctx), again);
+      await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text === again, 15_000);
+      await waitFor('the new prompt in the log', () => logText(ctx.s, ctx.id).includes(again), 10_000);
+      const sent = logText(ctx.s, ctx.id).split('\n').filter(Boolean).map((l) => JSON.parse(l)).find((r) => r.type === 'user' && r.message?.content === again);
+      assert(sent.parentUuid === cut.parentUuid, `the new prompt is parented on ${sent.parentUuid}, not ${cut.parentUuid}`);
+      await waitFor('the new turn to end', () => turnEnds() === 3, 30_000);
+      await waitFor('the new prompt in the transcript, under the first', async () => (await loggedPrompts(ctx)).prompts.some((p) => p.includes(again)), 15_000);
+    },
+  },
+  {
+    // A prompt with no file checkpoint (made before checkpoints were on): the confirm says why the code can't go back
+    // and offers Conversation Only. Cancel changes nothing.
+    name: 'rewind-no-checkpoint',
+    prompt: 'E2E rewind a prompt made before file checkpoints',
+    async run(ctx) {
+      await openTranscript(ctx);
+      await chatHere(await transcript(ctx));
+      const { box, text, buttons } = await rewindConfirmShown(ctx, ctx.title);
+      assert(text.includes("Code can't be restored for this prompt: it was made before SessionsAI turned file checkpoints on"), `the confirm says: ${text}`);
+      assert(JSON.stringify(buttons.filter((b) => b !== 'Cancel')) === JSON.stringify(['Conversation Only']), `the buttons: ${buttons.join(', ')}`);
+      await box.locator('.monaco-button', { hasText: 'Cancel' }).first().click();
+      await waitFor('the confirm to close', async () => !(await box.isVisible()), 5_000);
+      await new Promise((r) => setTimeout(r, 1_000));
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'rewind-conversation'), 'Cancel rewound the conversation');
+      assert((await composerText(ctx)) === '', `the box holds "${await composerText(ctx)}"`);
+      assert((await loggedPrompts(ctx)).prompts.some((p) => p.includes(ctx.title)), 'the prompt left the transcript');
+      const shown = await rewindShown(ctx, ctx.title);
+      assert(shown && !shown.disabled, `the Rewind button after Cancel: ${JSON.stringify(shown)}`);
+    },
+  },
+  {
+    // Refused, never queued: greyed out with the reason while a turn runs, and while a message waits for the ended
+    // chat. The stand-in is never asked.
+    name: 'rewind-refused-while-busy',
+    prompt: 'E2E rewind while Claude is replying',
+    async run(ctx) {
+      await endMidReply(ctx, 'Tell me twelve lines.');
+      await waitFor('Rewind greyed out while the reply finishes', async () => {
+        const s = await rewindShown(ctx, ctx.title);
+        return s?.disabled && /Wait for/.test(s.tip);
+      }, 5_000);
+      await sendWhileFinishing(ctx, 'And then this.');
+      await waitFor('Rewind greyed out while a message waits', async () => {
+        const s = await rewindShown(ctx, ctx.title);
+        return s?.disabled && s.tip.includes('Send or remove the queued messages first');
+      }, 5_000);
+      // Forced: a greyed-out button is aria-disabled, which Playwright would wait on. The page ignores the press.
+      await (await transcript(ctx)).click(rewindButton(ctx.title), { force: true });
+      await new Promise((r) => setTimeout(r, 500));
+      assert(!(await ctx.page.locator('.monaco-dialog-box').isVisible()), 'a confirm opened while the chat was busy');
+      await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text === 'And then this.', 30_000);
+      await waitFor('Rewind greyed out during the next turn', async () => {
+        const s = await rewindShown(ctx, ctx.title);
+        return s?.disabled && s.tip.includes('Wait for Claude to finish, or press Stop');
+      }, 10_000);
+      await waitFor('the chat to be idle', async () => /^Ready/.test(await chatState(ctx)), 30_000);
+      await waitFor('Rewind to be offered once idle', async () => (await rewindShown(ctx, ctx.title))?.disabled === false, 10_000);
+      assert(!rewindEvents(ctx).length, 'the stand-in was asked to rewind');
+    },
+  },
+  {
+    // Background shells still running while the chat is idle: Rewind is offered, and the confirm says their results
+    // land after it.
+    name: 'rewind-background-tasks-warned',
+    prompt: 'E2E rewind with background shells still running',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      const prompt = 'Start two background shells to watch the notes.';
+      await send(frame, prompt);
+      await waitEvent(ctx.s, ctx.id, 'shells-running', undefined, 20_000);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 20_000);
+      await waitFor('the two shells in the Live notice', async () => (await (await transcript(ctx)).locator('#live-elsewhere:not([hidden]) .live-tasks li').count()) === 2, 15_000);
+      await waitFor('the chat to be idle', async () => /^Ready/.test(await chatState(ctx)), 15_000);
+      const { box, text } = await rewindConfirmShown(ctx, prompt);
+      assert(text.includes('2 background tasks of this session are still running: their results land after the rewind.'), `the confirm says: ${text}`);
+      await box.locator('.monaco-button', { hasText: 'Cancel' }).first().click();
+      await waitFor('the confirm to close', async () => !(await box.isVisible()), 5_000);
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'rewind-conversation'), 'Cancel rewound the conversation');
+    },
+  },
+  {
+    // The session open in a terminal: Rewind is greyed out and says to use /rewind there; pressing it starts nothing.
+    name: 'rewind-terminal-open',
+    prompt: 'E2E rewind while a terminal has the session',
+    async run(ctx) {
+      await sidebarMenu(ctx, 'Resume Session');
+      await waitEvent(ctx.s, ctx.id, 'terminal-resume', undefined, 20_000);
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await waitFor('Rewind greyed out with the terminal reason', async () => {
+        const s = await rewindShown(ctx, ctx.title);
+        return s?.shown && s.disabled && s.tip.includes('This session is open in a terminal: use /rewind there');
+      }, 10_000);
+      // Forced: a greyed-out button is aria-disabled, which Playwright would wait on. The page ignores the press.
+      await (await transcript(ctx)).click(rewindButton(ctx.title), { force: true });
+      await new Promise((r) => setTimeout(r, 1_000));
+      assert(!(await ctx.page.locator('.monaco-dialog-box').isVisible()), 'a confirm opened');
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'start'), 'a chat process started next to the terminal');
+    },
+  },
+];
+
 /** Sets the status the stand-in terminal's registry file gives its process: 'busy' or 'idle'. */
 function terminalStatus(up, status) {
   const entry = JSON.parse(readFileSync(up.entry, 'utf8'));
@@ -6983,6 +7196,7 @@ const SCENARIOS = [
     },
   },
   ...TERMINAL_ROUND_TRIP_SCENARIOS,
+  ...REWIND_SCENARIOS,
   ...LIVE_SCENARIOS,
   ...COPILOT_SCENARIOS,
 ];

@@ -75,6 +75,8 @@
 // "lingering" in a message (either script) makes the process wait LINGER_MS after its last turn ends and stdin has
 // closed, before it exits: a window in which the reply is over but the process is still there.
 // An interrupt control request stops either script where it is, as Claude Code does.
+// rewind_files and rewind_conversation are answered as Claude Code 2.1.337 answers them (SA-324; see "rewind" below):
+// with CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=1, each prompt is a checkpoint that an "edit file" turn's file goes back to.
 // A session whose log has "no auto mode" in it (its synthetic first prompt) refuses --permission-mode auto: it runs
 // in default and its init reports default.
 // Every init lists the same slash commands and skills (SLASH_COMMANDS), for the message box's `/` menu, and the
@@ -474,6 +476,8 @@ let lastUuid = (() => {
   for (let i = lines.length - 1; i >= 0; i--) {
     try {
       const r = JSON.parse(lines[i]);
+      // A rewind's marker after the last record: the conversation goes on from the entry it kept, as Claude Code's does.
+      if (r.type === 'last-prompt' && r.rewound === true) return typeof r.leafUuid === 'string' ? r.leafUuid : null;
       if (r.uuid) return r.uuid;
     } catch {
       // A torn line: keep looking.
@@ -516,6 +520,146 @@ function logRecord(rec) {
   appendFileSync(logFile, JSON.stringify(full) + '\n');
   lastUuid = uuid;
   return uuid;
+}
+
+// ---------- rewind (SA-324, docs/dev/rewind-and-checkpoints.md) ----------
+//
+// Started with CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=1 (as Chat here starts it), each prompt is a checkpoint: before
+// a turn's first change to a file, the file as it was is kept under <CLAUDE_CONFIG_DIR>/file-history/<session>/ (one
+// index file, not Claude Code's own layout), and the log gets the prompt's `file-history-snapshot` record. So a later
+// process can rewind it too. rewind_files puts back every file changed at or after a prompt as it was just before it
+// (a file the turns created is deleted); with dry_run it only lists them, with line counts. Without the variable it
+// answers "File rewinding is not enabled."; for a prompt with no checkpoint, "No file checkpoint found for this message."
+// rewind_conversation cuts the conversation at a prompt: the next records are parented on the prompt's parent, and the
+// log gets the `last-prompt` record with `rewound: true` and `cutUuid`. As Claude Code 2.1.337 does, it refuses while a
+// turn runs, and refuses a prompt this process did not send ("stale target") unless the request names the latest prompt
+// the client has seen (`last_seen_user_message_uuid`). Noted as `rewind-files` and `rewind-conversation`.
+
+const checkpoints = process.env.CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING === '1';
+const historyFile = path.join(process.env.CLAUDE_CONFIG_DIR ?? '', 'file-history', String(sessionId), 'stand-in-checkpoints.json');
+/** The prompt of the running turn, while checkpointing: its changes are kept under it. */
+let checkpointPrompt;
+/** Prompts this process sent, which rewind_conversation takes without `last_seen_user_message_uuid`. */
+const ownPrompts = new Set();
+
+/** The checkpoints, oldest prompt first: `{ prompt, files: { path: text before, or null when it did not exist } }`. */
+function readCheckpoints() {
+  try {
+    const list = JSON.parse(readFileSync(historyFile, 'utf8'));
+    return Array.isArray(list) ? list : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeCheckpoints(list) {
+  mkdirSync(path.dirname(historyFile), { recursive: true });
+  writeFileSync(historyFile, JSON.stringify(list));
+}
+
+/** A prompt was logged: with checkpointing on it gets a checkpoint, and its snapshot record. */
+function checkpointAt(promptUuid) {
+  ownPrompts.add(promptUuid);
+  if (!checkpoints) return;
+  checkpointPrompt = promptUuid;
+  writeCheckpoints([...readCheckpoints(), { prompt: promptUuid, files: {} }]);
+  appendFileSync(logFile, JSON.stringify({ type: 'file-history-snapshot', messageId: promptUuid, snapshot: { messageId: promptUuid, trackedFileBackups: {}, timestamp: now() }, isSnapshotUpdate: false }) + '\n');
+}
+
+/** The running turn is about to change `file`: kept as it is now, once per turn. */
+function keepBefore(file) {
+  if (!checkpoints || !checkpointPrompt) return;
+  const list = readCheckpoints();
+  const at = list.find((c) => c.prompt === checkpointPrompt);
+  if (!at || file in at.files) return;
+  at.files[file] = existsSync(file) ? readFileSync(file, 'utf8') : null;
+  writeCheckpoints(list);
+}
+
+/** How many lines `after` has that `before` lacks, and the other way round, by count of each line. */
+function lineCounts(before, after) {
+  const count = (text) => {
+    const m = new Map();
+    for (const l of (text ?? '').split('\n').filter((x) => x !== '')) m.set(l, (m.get(l) ?? 0) + 1);
+    return m;
+  };
+  const b = count(before);
+  const a = count(after);
+  let insertions = 0;
+  let deletions = 0;
+  for (const [l, n] of b) insertions += Math.max(0, n - (a.get(l) ?? 0));
+  for (const [l, n] of a) deletions += Math.max(0, n - (b.get(l) ?? 0));
+  return { insertions, deletions };
+}
+
+function rewindFiles(requestId, target, dryRun) {
+  const reply = (response) => out({ type: 'control_response', response: { subtype: 'success', request_id: requestId, response } });
+  const fail = (error) => {
+    note('rewind-files', { target, dryRun, canRewind: false, error });
+    if (dryRun) reply({ canRewind: false, error });
+    else out({ type: 'control_response', response: { subtype: 'error', request_id: requestId, error } });
+  };
+  if (!checkpoints) return fail('File rewinding is not enabled.');
+  const list = readCheckpoints();
+  const from = list.findIndex((c) => c.prompt === target);
+  if (from < 0) return fail('No file checkpoint found for this message.');
+  // Each file as it was before the earliest checkpoint at or after the target that kept it: unchanged until then.
+  const before = new Map();
+  for (const c of list.slice(from)) {
+    for (const [file, text] of Object.entries(c.files)) if (!before.has(file)) before.set(file, text);
+  }
+  const changed = [...before].filter(([file, text]) => (existsSync(file) ? readFileSync(file, 'utf8') : null) !== text);
+  let insertions = 0;
+  let deletions = 0;
+  for (const [file, text] of changed) {
+    const c = lineCounts(text, existsSync(file) ? readFileSync(file, 'utf8') : null);
+    insertions += c.insertions;
+    deletions += c.deletions;
+  }
+  note('rewind-files', { target, dryRun, canRewind: true, files: changed.map(([f]) => path.basename(f)) });
+  if (dryRun) return reply({ canRewind: true, filesChanged: changed.map(([f]) => f), insertions, deletions });
+  for (const [file, text] of changed) {
+    if (text === null) rmSync(file, { force: true });
+    else writeFileSync(file, text);
+  }
+  reply({ canRewind: true, skippedLinks: 0 });
+}
+
+/** A typed prompt's text, or undefined for any other record (a tool result, a meta record). */
+function promptOf(r) {
+  if (r?.type !== 'user' || r.isMeta || r.isSidechain) return undefined;
+  const c = r.message?.content;
+  if (typeof c === 'string') return c;
+  if (!Array.isArray(c) || c.some((b) => b?.type === 'tool_result')) return undefined;
+  return c.map((b) => (b?.type === 'text' ? b.text : '')).join('');
+}
+
+function rewindConversation(requestId, target, lastSeen) {
+  const reply = (response) => out({ type: 'control_response', response: { subtype: 'success', request_id: requestId, response } });
+  const refuse = (reason, error) => {
+    note('rewind-conversation', { target, lastSeen: lastSeen ?? null, rewound: false, reason });
+    reply({ rewound: false, prefillText: null, precedingAssistantUuid: null, error, reason });
+  };
+  if (busy || turn) return refuse('turn_running', 'turn running');
+  const records = readFileSync(logFile, 'utf8')
+    .split('\n')
+    .flatMap((l) => {
+      try {
+        return [JSON.parse(l)];
+      } catch {
+        return [];
+      }
+    });
+  const at = records.findIndex((r) => r.uuid === target && promptOf(r) !== undefined);
+  if (at < 0) return refuse('target_not_found', 'target not found');
+  if (!ownPrompts.has(target) && typeof lastSeen !== 'string') return refuse('stale_target', 'stale target');
+  const cut = records[at];
+  const removed = records.slice(at).filter((r) => promptOf(r) !== undefined && r.uuid).map((r) => r.uuid);
+  const prefillText = promptOf(cut);
+  lastUuid = cut.parentUuid ?? null;
+  appendFileSync(logFile, JSON.stringify({ type: 'last-prompt', lastPrompt: prefillText, leafUuid: lastUuid, explicit: true, rewound: true, cutUuid: target, sessionId }) + '\n');
+  note('rewind-conversation', { target, lastSeen: lastSeen ?? null, rewound: true, removed: removed.length });
+  reply({ rewound: true, targetMessageUuid: target, prefillText, precedingAssistantUuid: lastUuid, removedUserMessageUuids: removed, firstRemovedUuids: [target], lastKeptUuids: lastUuid ? [lastUuid] : [] });
 }
 
 function assistantMessage(id, content, stopReason) {
@@ -815,6 +959,8 @@ async function editReply(started, n, markdown) {
   const requestId = `req-e2e-${n}`;
   const file = path.join(cwd, `e2e-edit-${sessionId.slice(-12)}.${markdown ? 'md' : 'txt'}`);
   writeFileSync(file, EDIT_FILE_TEXT);
+  // The file as it stood before Claude's Edit is the prompt's checkpoint for it (rewind, SA-324).
+  keepBefore(file);
   const input = { file_path: file, ...EDIT_ASK, replace_all: false };
   stream({ type: 'message_start', message: { id: messageId, role: 'assistant', model, content: [] } }, messageId);
   stream({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: toolUseId, name: 'Edit', input: {} } }, messageId);
@@ -1750,6 +1896,7 @@ async function runTurn(text, blocks, composed = false) {
     await sleep(150);
   }
   const uuid = logRecord({ type: 'user', message: { role: 'user', content: said }, promptId: randomUUID(), permissionMode, origin: { kind: 'human' } });
+  checkpointAt(uuid);
   if (said !== content) {
     const skillText = `Base directory for this skill: ${path.join(cwd, '.claude', 'skills', skill[1])}\n\nSynthetic skill text for the e2e run.`;
     logRecord({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: skillText }] }, isMeta: true });
@@ -1887,6 +2034,10 @@ function onLine(line) {
       stop();
     }
     out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: {} } });
+  } else if (msg.type === 'control_request' && msg.request?.subtype === 'rewind_files') {
+    rewindFiles(msg.request_id, String(msg.request.user_message_id ?? ''), msg.request.dry_run === true);
+  } else if (msg.type === 'control_request' && msg.request?.subtype === 'rewind_conversation') {
+    rewindConversation(msg.request_id, String(msg.request.target_message_uuid ?? ''), msg.request.last_seen_user_message_uuid);
   } else if (msg.type === 'control_request' && msg.request?.subtype === 'get_usage') {
     usageReply(msg.request_id);
   } else if (msg.type === 'control_request' && msg.request?.subtype === 'remote_control') {

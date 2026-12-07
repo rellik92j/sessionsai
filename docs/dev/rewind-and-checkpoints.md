@@ -198,7 +198,8 @@ so every day it stays off is edits lost to rewind for good. It is worth doing be
 3. **Then the feature:** a Rewind action on each of the user's prompts in Chat here, offering conversation and code,
    conversation only, or code only, like the terminal, with the dry run's file list in the confirm and the cut prompt
    put back in the box (SA-324, plan first). It runs in the live process with the two control requests; no restart and
-   no fork.
+   no fork. **Done** for conversation and code, and conversation only (SA-324; section 7 has what the build found).
+   Code only, a typed `/rewind`, and the cut prompt's images back in the box are SA-330.
 
 ## 6. Not tested
 
@@ -208,3 +209,26 @@ so every day it stays off is edits lost to rewind for good. It is worth doing be
 - How long `~/.claude/file-history/` copies are kept, and whether Claude Code's session cleanup removes them.
 - Large files, binary files, and files outside the project folder.
 - Copilot CLI and VS Code Chat sessions: this note is about Claude Code only.
+
+## 7. What the build found (SA-324)
+
+Probed on `2.1.337` the same way as above (haiku, a throwaway folder, checkpointing on), before Rewind was built:
+
+1. **A prompt from an earlier process needs `last_seen_user_message_uuid`.** `rewind_conversation` in a process just
+   started with `--resume`, before any turn, to a prompt an earlier process sent:
+   `{"rewound":false,"prefillText":null,"precedingAssistantUuid":null,"error":"stale target","reason":"stale_target"}`.
+   A turn in the new process first made no difference. Only prompts the same process sent could be rewound. The binary
+   reads an optional `last_seen_user_message_uuid` on the request (with `unseen_later_turn` as the refusal when a later
+   prompt exists that the client has not seen). Naming the latest prompt shown there, the same request rewound in the
+   fresh process with no turn, and the next turn saw only the kept prompts. Chat here sends the last prompt its page
+   shows. The binary also reads `allow_target_behind_compaction`, `allow_summarized_target` and
+   `interrupt_if_running`; none is used.
+2. **`rewind_files` works across processes.** A dry run in a new process, for a prompt from an earlier one, listed both
+   files (`canRewind: true`), and the real one restored them.
+3. **A rewind holds without a turn after it.** Rewind, let the process exit with no further turn, then a plain
+   `--resume`: Claude saw only the kept prompts.
+4. **A prompt before a `/compact` boundary.** Compacted and rewound in the same process: `rewound: true`. A compact
+   made by an earlier process was not tried. The transcript after it still showed the compact and the prompt after it
+   (the parser's cut stops at the compact boundary, which starts a new chain); that is a parser follow-up, not
+   Rewind's.
+5. `/rewind` sent as a `-p` turn was not tried (SA-330).

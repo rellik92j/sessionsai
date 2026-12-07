@@ -2,6 +2,9 @@
 (function () {
   const vscode = acquireVsCodeApi();
   const saved = vscode.getState() || {};
+  /** Rewind on a prompt (SA-324), as the last chat state gave it: offered in this tab, and why it is greyed out now. */
+  let rewindState = { offered: false, why: '' };
+  const REWIND_TITLE = 'Rewind to before this prompt';
   // A new tab is focused by the workbench before its page exists, and that focus is lost; the extension gives it again.
   // Only once the page's `load` has fired: VS Code's webview host keeps a new page in a hidden pending frame until then
   // and only makes it the frame that takes focus on that event. A focus request that arrives sooner, while there is no
@@ -401,6 +404,7 @@
     function renderChat() {
       if (!chat || !chatBar) return;
       const s = chatStatus || {};
+      syncRewind({ offered: !!s.rewindOffered, why: s.rewindWhy });
       chatBar.hidden = !(target === 'here' || s.running || s.busy || s.waiting);
       if (chatPickers) chatPickers.hidden = chatBar.hidden;
       chatPickers?.parentElement.classList.toggle('has-pickers', !chatBar.hidden);
@@ -1114,7 +1118,11 @@
     function grow() {
       input.style.height = 'auto';
       input.style.height = `${input.scrollHeight}px`;
-      sendBtn.disabled = (sending && (!!queued || unchanged())) || (!input.value.trim() && !images.length);
+      sendBtn.disabled =
+        (sending && (!!queued || unchanged())) ||
+        (!input.value.trim() && !images.length) ||
+        // A rewind under way (SA-324): a message now would land on the branch it leaves. The box keeps the text.
+        (target === 'here' && !!(chatStatus && chatStatus.rewinding));
     }
 
     /** The box holds just what the pending send took from it: nothing typed or added since. */
@@ -1807,9 +1815,11 @@
         renderLive(e.data.html);
         if (typeof e.data.todos === 'string') renderTodos(e.data.todos);
       } else if (e.data?.type === 'chatState') {
+        const wasRewinding = !!(chatStatus && chatStatus.rewinding);
         chatStatus = e.data;
         if (pendingMode && e.data.modeSeq >= pendingMode.seq) pendingMode = null;
         renderChat();
+        if (wasRewinding !== !!e.data.rewinding) grow();
       } else if (e.data?.type === 'chatCommands' && Array.isArray(e.data.commands)) {
         // Claude Code listed its commands anew (a turn's init): the open list follows.
         slashCommands = e.data.commands;
@@ -1825,6 +1835,13 @@
         // Messages that never reached Claude (Stop, or Claude Code would not start) come back to the box, with their
         // images. A refused `/rc` (ifEmpty) comes back only if nothing has been typed since; the chat says why.
         if (e.data.ifEmpty && input.value.trim()) return;
+        if (e.data.here && target !== 'here' && cfg.targets.some((x) => x.id === 'here')) {
+          // A rewound prompt (SA-324) is sent again in Chat here, where it was cut.
+          target = 'here';
+          chosenMode = null;
+          describe();
+          if (!menu.hidden) renderMenu();
+        }
         if (e.data.text) {
           // A send still waiting to be taken leaves the box first (SA-275). The restored messages are older, so should
           // it fail, it comes back after them.
@@ -3286,6 +3303,36 @@
   // A page drawn anew comes with the chat's cards as they stand.
   syncAskCards();
 
+  // ---------- Rewind on a prompt (SA-324) ----------
+
+  // Each Claude Code prompt with a record of its own has a Rewind button in its header row, shown only in a tab that can
+  // Chat here (`body.rewind-on`), on hover or focus. While a rewind cannot go it is greyed out, and its tooltip says why.
+  // The chat state says which (`rewindOffered`, `rewindWhy`); the buttons drawn since take it too.
+  // (rewindState and REWIND_TITLE are declared at the top: the chat state can come before this part of the page runs.)
+  function syncRewind(state) {
+    if (state) rewindState = { offered: !!state.offered, why: typeof state.why === 'string' ? state.why : '' };
+    document.body.classList.toggle('rewind-on', rewindState.offered);
+    // aria-disabled rather than disabled: a greyed-out button still shows its tooltip, and the keyboard still reaches it.
+    document.querySelectorAll('.msg-rewind').forEach((b) => {
+      b.setAttribute('aria-disabled', String(!rewindState.offered || !!rewindState.why));
+      b.title = rewindState.why ? `${REWIND_TITLE}: not now. ${rewindState.why}.` : REWIND_TITLE;
+    });
+  }
+  syncRewind();
+
+  document.addEventListener('click', (e) => {
+    const b = e.target.closest('button.msg-rewind');
+    if (!b || !rewindState.offered || rewindState.why) return;
+    const msg = b.closest('.msg.user');
+    // The latest prompt the page shows: Claude Code wants it named (docs/dev/rewind-and-checkpoints.md).
+    const shown = document.querySelectorAll('.msg.user .msg-rewind[data-rewind]');
+    const seen = shown.length ? shown[shown.length - 1].dataset.rewind : '';
+    const prompt = msg?.querySelector('.bubble')?.innerText || '';
+    // Greyed out at once; the next chat state says whether it may be pressed again.
+    syncRewind({ offered: true, why: 'A rewind is already under way' });
+    vscode.postMessage({ command: 'chatRewind', uuid: b.dataset.rewind, seen, prompt });
+  });
+
   // ---------- live updates ----------
 
   // The session's log grew while the tab was open. Only what changed is redrawn, in place, so the scroll position,
@@ -3306,6 +3353,7 @@
     const following = fromBottom() <= AT_BOTTOM;
     const added = u.patch ? patchBlocks(u.patch) : 0;
     if (u.patch) {
+      syncRewind();
       watchImages();
       syncAskCards();
     }

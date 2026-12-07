@@ -628,6 +628,66 @@ export function remoteControlLine(requestId: string, enabled: boolean): string {
 }
 
 /**
+ * Takes the conversation back to before the prompt `uuid` (docs/dev/rewind-and-checkpoints.md section 3): that prompt
+ * and everything after it leave the conversation, and the log gets a `last-prompt` record naming the cut. It has no dry
+ * run. `lastSeen` is the latest prompt the user has been shown: Claude Code 2.1.337 refuses a prompt an earlier process
+ * sent ("stale target") unless the request names it, and refuses ("unseen later turn") when a later prompt exists that
+ * the user has not seen.
+ */
+export function rewindConversationLine(requestId: string, uuid: string, lastSeen?: string): string {
+  const request = { subtype: 'rewind_conversation', target_message_uuid: uuid, ...(lastSeen ? { last_seen_user_message_uuid: lastSeen } : {}) };
+  return JSON.stringify({ type: 'control_request', request_id: requestId, request }) + '\n';
+}
+
+/**
+ * Puts the files Claude's file tools changed back to how they were just before the prompt `uuid` (section 1). With
+ * `dryRun`, only says which files and how many lines, for the confirm. Needs the process started with file checkpoints
+ * on (FILE_CHECKPOINT_ENV); changes made by shell commands are never undone.
+ */
+export function rewindFilesLine(requestId: string, uuid: string, dryRun: boolean): string {
+  return JSON.stringify({ type: 'control_request', request_id: requestId, request: { subtype: 'rewind_files', user_message_id: uuid, ...(dryRun ? { dry_run: true } : {}) } }) + '\n';
+}
+
+/** A `rewind_files` reply: whether the files can go back, and (dry run) which files and how many lines would change. */
+export interface RewindFilesReply {
+  canRewind: boolean;
+  filesChanged: string[];
+  insertions: number;
+  deletions: number;
+  /** Why not: Claude Code's own text ("No file checkpoint found for this message."), or the chat's. */
+  error?: string;
+}
+
+/** A `rewind_conversation` reply: whether it went, the cut prompt's text for the box, and the prompts cut. */
+export interface RewindConversationReply {
+  rewound: boolean;
+  prefillText?: string;
+  removedUserMessageUuids: string[];
+  error?: string;
+}
+
+/** A `rewind_files` reply as the chat reads it; a refusal (`subtype: "error"`) is one that cannot rewind. */
+export function rewindFilesReply(c: ControlReply): RewindFilesReply {
+  const r = c.response;
+  const files = Array.isArray(r?.filesChanged) ? r.filesChanged.filter((f): f is string => typeof f === 'string') : [];
+  const count = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : 0);
+  if (!c.ok || r?.canRewind !== true) {
+    return { canRewind: false, filesChanged: files, insertions: 0, deletions: 0, error: (c.ok ? str(r?.error) : c.error) || 'Claude Code could not restore the files.' };
+  }
+  return { canRewind: true, filesChanged: files, insertions: count(r.insertions), deletions: count(r.deletions) };
+}
+
+/** A `rewind_conversation` reply as the chat reads it. */
+export function rewindConversationReply(c: ControlReply): RewindConversationReply {
+  const r = c.response;
+  const removed = Array.isArray(r?.removedUserMessageUuids) ? r.removedUserMessageUuids.filter((u): u is string => typeof u === 'string') : [];
+  if (!c.ok || r?.rewound !== true) {
+    return { rewound: false, removedUserMessageUuids: [], error: (c.ok ? str(r?.error) : c.error) || 'Claude Code could not rewind the conversation.' };
+  }
+  return { rewound: true, prefillText: str(r.prefillText) ?? undefined, removedUserMessageUuids: removed };
+}
+
+/**
  * What `/rc` or `/remote-control` typed in the message box asks for, or undefined for any other message. Sent as a turn
  * these are refused by Claude Code in `-p` mode (doc section 10), so the chat catches them. `off` (or `stop`,
  * `disable`) turns it off; anything else, a bare command included, turns it on.
@@ -2133,6 +2193,8 @@ export interface ChatOptions {
   earlyTurnWaitMs?: number;
   /** EFFORT_REPLY_WAIT_MS, shorter in tests. */
   effortReplyWaitMs?: number;
+  /** REWIND_REPLY_WAIT_MS, shorter in tests. */
+  rewindReplyWaitMs?: number;
 }
 
 /** One finished turn, for onTurnEnd. */
@@ -2276,6 +2338,21 @@ export const EARLY_TURN_WAIT_MS = 10_000;
 export const EFFORT_REPLY_WAIT_MS = 10_000;
 
 /**
+ * How long a rewind request may go unanswered before the chat gives up on it and says so. Claude Code answers both at
+ * once when idle; this is long enough for a process the rewind itself started, which is still starting up.
+ */
+export const REWIND_REPLY_WAIT_MS = 20_000;
+
+/** Why Rewind is not offered while a turn runs or a card waits: the CLI is never asked mid-turn. */
+export const REWIND_BUSY_REASON = 'Wait for Claude to finish, or press Stop';
+/** Why Rewind is not offered while messages wait to be sent: a rewind would put them on a branch they were not typed on. */
+export const REWIND_QUEUED_REASON = 'Send or remove the queued messages first';
+/** Why Rewind is not offered while another one is under way. */
+export const REWIND_IN_FLIGHT_REASON = 'A rewind is already under way';
+/** Why Rewind is not offered while the chat is ending or restarting. */
+export const REWIND_ENDING_REASON = 'Wait for the chat to finish ending';
+
+/**
  * One chat: a `claude` process kept between turns, the messages waiting for it, and what the tab shows meanwhile.
  * Messages go one turn at a time; one typed during a turn waits here (shown as queued) until the turn's `result`, so a
  * mode change can restart the process between turns. Send now (sendNow) writes one of them early, on the user's say. Stop sends the interrupt control request and never kills; the
@@ -2411,6 +2488,8 @@ export class ClaudeChat implements SessionChat {
   private effortRequests = new Map<string, { effort: string; timer: ReturnType<typeof setTimeout> }>();
   /** Effort requests the chat took as refused for want of a reply: a reply that still comes is only logged. */
   private effortGivenUp = new Set<string>();
+  /** The chat's own rewind requests waiting for their reply, by request id (rewindRequest). */
+  private rewindRequests = new Map<string, (c: ControlReply) => void>();
 
   /** The session the next process resumes; undefined until a new session's first `init` names it. */
   private sessionId: string | undefined;
@@ -2791,6 +2870,116 @@ export class ClaudeChat implements SessionChat {
   /** A task's notification: a stop waiting on it is settled, stopped or not (it ended by itself first). */
   private taskEnded(taskId: string, status: string): void {
     this.stops.get(taskId)?.settle(status === 'stopped' || status === 'killed' ? 'stopped' : 'not-running');
+  }
+
+  /**
+   * Why Rewind cannot go now, or undefined when it can (SA-324). It is refused, never queued, while a turn runs (one the
+   * chat sent, one Remote Control or a hand-back started, one finishing after End chat), a card waits, messages wait to
+   * be sent or a message sent with Send now has not been taken in, another rewind is under way, or the chat is ending
+   * or restarting. Checked again just before each request is written, since a turn can start meanwhile.
+   */
+  rewindRefusal(): string | undefined {
+    if (this.disposed || this.closing) {
+      return REWIND_ENDING_REASON;
+    }
+    if (this.busy || this.live.pendingPermissions().length) {
+      return REWIND_BUSY_REASON;
+    }
+    if (this.queue.length || this.earlyWait || this.pendingEarly().length) {
+      return REWIND_QUEUED_REASON;
+    }
+    if (this.rewindRequests.size) {
+      return REWIND_IN_FLIGHT_REASON;
+    }
+    return undefined;
+  }
+
+  /**
+   * Makes sure a process is up for a rewind, starting one (with no turn) when none is: the requests go to a running
+   * process (doc: rewind-and-checkpoints.md). Waits for a restart under way. False when none could be started.
+   */
+  async readyForRewind(): Promise<boolean> {
+    if (this.closing && !this.disposed) {
+      await this.closing;
+    }
+    if (this.disposed) {
+      return false;
+    }
+    if (this.child) {
+      return true;
+    }
+    const started = this.start();
+    this.opts.onChange();
+    return started;
+  }
+
+  /**
+   * `rewind_files` for the prompt `uuid` (SA-324): with `dryRun`, which files would go back and by how many lines; without,
+   * puts them back. Refused, with nothing written, when a rewind cannot go now (rewindRefusal) or no process is up.
+   */
+  async rewindFiles(uuid: string, dryRun: boolean): Promise<RewindFilesReply> {
+    const reply = await this.rewindRequest(`rewind-files-${++this.requestSeq}`, (id) => rewindFilesLine(id, uuid, dryRun), `files${dryRun ? ' (dry run)' : ''}`);
+    const r = rewindFilesReply(reply);
+    this.opts.log(`Rewind files${dryRun ? ' (dry run)' : ''}: ${r.canRewind ? `${r.filesChanged.length} files, +${r.insertions} -${r.deletions}` : `no: ${r.error}`}.`);
+    return r;
+  }
+
+  /**
+   * `rewind_conversation` to before the prompt `uuid` (SA-324), naming `lastSeen`, the latest prompt the user was shown.
+   * Once it has gone, the chat's own leftovers of the cut turns (notices, answered cards, bubbles waiting for the log)
+   * go with them: the transcript, read again from the log, shows the new branch.
+   */
+  async rewindConversation(uuid: string, lastSeen?: string): Promise<RewindConversationReply> {
+    const reply = await this.rewindRequest(`rewind-conversation-${++this.requestSeq}`, (id) => rewindConversationLine(id, uuid, lastSeen), 'conversation');
+    const r = rewindConversationReply(reply);
+    this.opts.log(`Rewind conversation: ${r.rewound ? `${r.removedUserMessageUuids.length} prompts cut` : `no: ${r.error}`}.`);
+    if (r.rewound) {
+      this.live.pieces = this.live.pieces.filter((p) => p.kind === 'permission' && p.state === 'pending');
+      this.lastTurn = undefined;
+      this.opts.onChange();
+    }
+    return r;
+  }
+
+  /** A line in the chat about a rewind, shown until the next message is sent, as any notice is. */
+  rewindNotice(text: string, tone: 'error' | 'info'): void {
+    this.live.notice(text, tone);
+    this.opts.onChange();
+  }
+
+  /** Writes one rewind request and waits for its reply; a refusal, no process, an exit or no reply in time answers an error. */
+  private rewindRequest(id: string, line: (id: string) => string, what: string): Promise<ControlReply> {
+    const refused = this.child ? this.rewindRefusal() : 'Claude Code is not running';
+    if (refused) {
+      this.opts.log(`Rewind ${what}: not sent (${refused}).`);
+      return Promise.resolve({ requestId: id, ok: false, error: `${refused}.` });
+    }
+    return new Promise<ControlReply>((resolve) => {
+      const timer = setTimeout(() => settle({ requestId: id, ok: false, error: 'Claude Code did not answer the rewind.' }), this.opts.rewindReplyWaitMs ?? REWIND_REPLY_WAIT_MS);
+      timer.unref?.();
+      const settle = (c: ControlReply) => {
+        clearTimeout(timer);
+        if (this.rewindRequests.delete(id)) {
+          resolve(c);
+        }
+      };
+      this.rewindRequests.set(id, settle);
+      this.write(line(id));
+    });
+  }
+
+  /** A reply to one of the chat's own rewind requests; true when it was one. */
+  private rewindReply(c: ControlReply): boolean {
+    const settle = this.rewindRequests.get(c.requestId);
+    settle?.(c);
+    return !!settle;
+  }
+
+  /** The process is gone: rewind requests still waiting get an error. */
+  private dropRewindRequests(why: string): void {
+    for (const [id, settle] of [...this.rewindRequests]) {
+      settle({ requestId: id, ok: false, error: why });
+    }
   }
 
   /**
@@ -3227,6 +3416,7 @@ export class ClaudeChat implements SessionChat {
       // ENOENT and the like arrive here, after spawn() returned.
       if (this.child === child) {
         this.child = undefined;
+        this.dropRewindRequests(`Claude Code did not start: ${err.message}`);
         this.failStart(err.message);
       }
     });
@@ -3321,6 +3511,8 @@ export class ClaudeChat implements SessionChat {
     for (const s of [...this.stops.values()]) {
       s.settle('not-running');
     }
+    // So did any rewind waiting for its reply.
+    this.dropRewindRequests('Claude Code exited before it answered the rewind.');
     // Messages sent with Send now that it never took in went with it: they come back to the box (SA-136).
     this.giveBack(this.takeBackEarly(), 'exit');
     if (this.earlyWait) {
@@ -3434,6 +3626,9 @@ export class ClaudeChat implements SessionChat {
       }
       if (r.control && this.effortReply(r.control)) {
         changed = true;
+      }
+      if (r.control) {
+        this.rewindReply(r.control);
       }
       if (r.control && this.usageRequests.delete(r.control.requestId)) {
         // A refusal, or an account without plan limits, leaves the figures as they were. How the login is billed is

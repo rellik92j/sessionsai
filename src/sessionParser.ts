@@ -151,6 +151,11 @@ export interface TranscriptEntry {
    */
   queued?: true;
   /**
+   * On a user prompt with a record of its own in the main log (Claude Code only): that record's `uuid`, which Chat
+   * here's Rewind names (SA-324). Not on a prompt folded in mid-turn, a command, a hand-back or a subagent's prompt.
+   */
+  uuid?: string;
+  /**
    * On a user prompt in a subagent's own log: a message the main session passed on to it while it ran (its SendMessage
    * call), which the subagent took in at its next tool round. Logged as a `queued_command` attachment whose origin is
    * the coordinator (Claude Code only).
@@ -2022,6 +2027,9 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
     const entry: TranscriptEntry = repeated ?? { role: 'user', timestamp: r.timestamp, parts };
     if (!repeated) {
       entries.push(entry);
+      if (c.kind === 'prompt' && typeof r.uuid === 'string' && r.uuid && !r.isSidechain && !r.isMeta) {
+        entry.uuid = r.uuid;
+      }
     }
     // Where the images are, so the transcript can draw them when they come into view.
     let at: { offset: number; length: number } | undefined;
