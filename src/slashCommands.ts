@@ -169,11 +169,38 @@ export function detailsFromInitialize(response: unknown): Record<string, Command
   return out;
 }
 
+/** Claude Code's namespace for the skills claude.ai syncs for the account (doc section 18). */
+const SYNCED_SKILL = /^anthropic-skills:/i;
+
+/**
+ * The names of the `initialize` reply entries that are skills claude.ai syncs (SA-319; doc section 18): Claude Code
+ * lists one under its bare name with an `anthropic-skills:<name>` alias, or, when the bare name collides with another
+ * command, under the prefixed name with the bare one as its alias. Either way the name or an alias carries the prefix.
+ */
+function syncedSkillNames(list: unknown[]): string[] {
+  const out: string[] = [];
+  for (const c of list) {
+    if (!c || typeof c !== 'object') {
+      continue;
+    }
+    const { name, aliases } = c as Record<string, unknown>;
+    if (typeof name !== 'string') {
+      continue;
+    }
+    const all = [name, ...(Array.isArray(aliases) ? aliases.filter((a): a is string => typeof a === 'string') : [])];
+    if (all.some((n) => SYNCED_SKILL.test(n))) {
+      out.push(name);
+    }
+  }
+  return out;
+}
+
 /**
  * The list an `initialize` reply alone gives, with no turn's `init` (SA-187; doc section 18): every name in its
  * `commands`, in its order, with their details. The reply does not say which names are skills or terminal commands,
  * so a name counts as one when `skills` or `terminal` (what earlier lists said, and the folder's skill folders) has
- * it. Undefined when the reply has no `commands` array.
+ * it. A skill claude.ai syncs is the exception: its `anthropic-skills:` name or alias marks it (SA-319). Undefined
+ * when the reply has no `commands` array.
  */
 export function commandsFromInitialize(response: unknown, skills: Iterable<string> = [], terminal: Iterable<string> = []): ReportedCommands | undefined {
   const list = response && typeof response === 'object' ? (response as Record<string, unknown>).commands : undefined;
@@ -182,7 +209,7 @@ export function commandsFromInitialize(response: unknown, skills: Iterable<strin
   }
   const commands = names(list.map((c) => (c && typeof c === 'object' ? (c as Record<string, unknown>).name : undefined))) ?? [];
   const lower = (it: Iterable<string>) => new Set([...it].filter((n) => typeof n === 'string').map((n) => n.toLowerCase()));
-  const isSkill = lower(skills);
+  const isSkill = lower([...skills, ...syncedSkillNames(list)]);
   const isTerminal = lower(terminal);
   return withDetails(
     {

@@ -2278,7 +2278,8 @@ What the chat does with this (`src/commandProbe.ts`, and `commandsFromInitialize
    closes, and it is killed if still there 3 s later. Opening a tab starts nothing.
 3. **The reply is the folder's list**, stored as an `init`'s would be, and sent to the folder's open tabs. A name is
    marked a skill when any stored list said so, or when `.claude/skills/<name>` exists in the folder, `skills/<name>`
-   under `CLAUDE_CONFIG_DIR` (else `~/.claude`), or a plugin's skill folder (SA-191, below). The first turn's `init`
+   under `CLAUDE_CONFIG_DIR` (else `~/.claude`), or a plugin's skill folder (SA-191, below), or when the reply gives it
+   an `anthropic-skills:` name or alias (a skill claude.ai syncs, SA-319, below). The first turn's `init`
    replaces the list with its own, as before. A list a turn's `init` brought while the probe ran wins over the probe's.
 4. **One per folder at a time;** a second ask joins the running probe. One that fails (no executable, an exit before
    the reply, a refusal, 20 s without a reply) is logged to the SessionsAI Chat output channel, the menu keeps the
@@ -2324,15 +2325,44 @@ folders. The folder was deleted afterwards.
   some skills have an alias without the prefix. So only the folders tell a plugin's skill from its command.
 - **Not every skill folder is listed:** a synced plugin had four skill folders and `init` listed two. A name the reply
   does not have is never shown, so a folder too many does no harm.
-- **Also seen, not handled:** skills claude.ai syncs on their own, in `<config>/skills/synced/<account>/<skill>`, which
-  Claude Code lists as `anthropic-skills:<skill>`. Their prefix is in no file found there, so they stay commands until
-  the first turn's `init`. A manifest may also name other skill folders; none on this machine did, and only `skills/`
-  is read.
+- **Skills claude.ai syncs on their own** are in `<config>/skills/synced/<account>/<skill>`, below.
+- A manifest may also name other skill folders; none on this machine did, and only `skills/` is read.
 
 What the chat does with this (`pluginSkills` and `skillFolders` in `src/skillFolders.ts`): when a probe's reply comes,
 every plugin folder that `installed_plugins.json` names (any scope, enabled or not) and every synced plugin folder with
 a manifest gives `<plugin>:<folder>` for each folder in its `skills`, and those names are marked skills, as the
 folder's and the user's own skill folders are. Plugin commands stay commands. The reply decides which names are shown.
+
+### Skills claude.ai syncs (SA-319)
+
+Checked on 2026-12-06 against `2.1.337`, the native `claude.exe` on Windows 11, on an account with 14 skills synced from
+claude.ai: their folder, the bundle, and two throwaway runs in an empty temporary folder (`-p`, stream-json both ways,
+`--verbose`, `--no-session-persistence`, `--strict-mcp-config`, hooks off), one that sent `initialize` alone and one
+that also sent one short `haiku` turn. The folder was deleted afterwards.
+
+- **The folder** `<config>/skills/synced/<account>/` has one folder per skill (`<name>/SKILL.md`), and Claude Code's
+  own `.staging/`, `.last-complete-round` and `manifest.json` (`{lastUpdated, skills: [{skillId, name, description,
+  source, updatedAt}]}`, `source` `anthropic` or `anthropic-example`). No file there names a prefix.
+- **The prefix is Claude Code's own.** `anthropic-skills` is a constant in its code, with helpers that add it to a
+  name and strip it, used for skills it loaded from the synced folder. Its log has a line saying that synced skills
+  "answer only to anthropic-skills:<name> this session because their bare names cannot be checked for collisions". So
+  a synced skill normally answers to both its bare name and the prefixed one.
+- **The `initialize` reply alone** listed 13 of the 14 under the **bare** name, with `aliases:
+  ["anthropic-skills:<name>"]`, a `descriptionEnding` of ` (claude.ai sync)` and no `builtin`. The 14th had the same
+  bare name as an installed plugin's skill (`<plugin>:<plugin>`, with the bare name as its alias). It was listed the
+  other way round: as `anthropic-skills:<name>`, with the bare name as its alias.
+- **The first turn's `init`** lists all 14 in `slash_commands` and `skills` as `anthropic-skills:<name>`, whichever
+  way the reply had them. The reply's details stay keyed by the reply's names, so after that turn a bare-named one has
+  no description in the menu (SA-321).
+- **Not seen:** the bundle has a second prefix, `claude-ai:`, in a function that normalises names. It was in no list
+  here, so it is not handled. A plugin that follows synced skill state may also carry `anthropic-skills:` names; the
+  bundle treats them as skills too, but none was seen.
+
+What the chat does with this (`commandsFromInitialize` in `src/slashCommands.ts`): an entry of the reply whose `name`
+or any of its `aliases` starts with `anthropic-skills:` (in any case) is marked a skill, under the name the reply gives.
+That covers both shapes above, needs no account folder, and does not depend on which form won a collision. The synced
+folder is not read: it would have to guess which form is the name. A `descriptionEnding` alone marks nothing, since a
+synced plugin's command has the same one.
 
 ### A `/name` later in the message (SA-188)
 
