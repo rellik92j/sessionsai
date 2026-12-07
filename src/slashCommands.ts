@@ -221,7 +221,10 @@ export function commandsFromInitialize(response: unknown, skills: Iterable<strin
   );
 }
 
-/** Claude Code names an MCP server's prompt `mcp__<server>__<prompt>` (doc section 18). */
+/**
+ * Claude Code names an MCP server's prompt `mcp__<server>__<prompt>` (doc section 18). Such a prompt runs only at the
+ * start of a message: named later, Claude cannot load it (its Skill tool answers "Unknown skill"; SA-320).
+ */
 const MCP_PROMPT = /^mcp__/i;
 
 /**
@@ -352,8 +355,8 @@ export function slashMenu(source: string, reported?: ReportedCommands): SlashCom
     const aliases = d?.aliases?.filter((a) => !local.has(a.toLowerCase()));
     const skill = skills.has(key);
     // Claude loads a skill named later in a message, and a command that is not built in (a folder's, the user's or a
-    // plugin's own), through its Skill tool; it runs no built-in command there. An MCP prompt is not offered: not seen
-    // loaded that way (doc section 18).
+    // plugin's own), through its Skill tool; it runs no built-in command there. An MCP prompt is not offered: it runs
+    // only at the start of a message, and the Skill tool refuses it ("Unknown skill", 2.1.337; doc section 18, SA-320).
     const midMessage = skill || (d?.builtin === false && !MCP_PROMPT.test(name));
     rest.push({
       name,

@@ -2293,8 +2293,8 @@ What the chat does with this (`src/commandProbe.ts`, and `commandsFromInitialize
    in this window while the probe ran wins. A probe that fails is logged, the stored list stays, and nothing shows in
    the chat. A tab whose chat has started asks nothing, since each turn's `init` brings the list.
 7. **The MCP prompts of the list the reply replaces stay** (`withMcpPrompts`). Claude Code names an MCP server's prompt
-   `mcp__<server>__<prompt>` in `slash_commands`, as its own code builds the command's name (read in the `2.1.33x`
-   bundle; not run against a server with prompts). The probe starts no MCP server, so its reply never has them. Each
+   `mcp__<server>__<prompt>` in `slash_commands` (seen with a server that has one, in SA-320's run below). The probe
+   starts no MCP server, so its reply never has them. Each
    one in the folder's list that the reply lacks goes back after the name it followed there, with its description,
    and the "differs" check runs after that, so a folder whose list has not changed is sent nothing and stores the
    same list. A turn's `init` still replaces the whole list, so a prompt that is gone goes then.
@@ -2405,7 +2405,32 @@ one turn, and one run that sent only `initialize`; the folders were deleted afte
   `{"skill":"probe-plugin:probe-pcmd"}` and answered with the codeword.
 
 So every command the reply lists without `builtin` (a folder's, the user's, a plugin's) is one Claude loads when it is
-named later in the message. MCP prompts (`mcp__<server>__<prompt>`) were not tried.
+named later in the message.
+
+**An MCP prompt does not (SA-320).** Checked on 2026-12-06 against `2.1.337`, the native `claude.exe` on Windows 11,
+`haiku`, with the chat's flags (`-p`, stream-json both ways, `--verbose`, `--replay-user-messages`,
+`--permission-mode default`) and `--setting-sources project`, `--no-session-persistence`, hooks off, and
+`--mcp-config <file> --strict-mcp-config`, so the one MCP server was a synthetic stdio one: a short Node script that
+offers no tools and one prompt, `codeword` (one optional argument), whose `prompts/get` returns a user message asking
+for a codeword, and that logs every method it is sent. Each run sent `initialize`, then one user line. Three runs of one
+turn; the folder was deleted afterwards.
+
+- **Where it is listed.** `init` listed `mcp__probe__codeword` in `slash_commands`, not in `skills`, with the server in
+  `mcp_servers` as `{"name":"probe","status":"connected","source":"dynamic"}`. The `initialize` reply, answered before
+  the server connected, did not list it, and neither did a `system`/`commands_changed` event (`commands`, the same
+  entry shape as the reply's) that came before `init`. The server was sent `initialize`, then `prompts/list`.
+- **At the start of the message** (`/mcp__probe__codeword` alone) it ran: the replay was
+  `<command-message>mcp__probe__codeword</command-message>\n<command-name>/mcp__probe__codeword</command-name>`, the
+  server was sent `prompts/get` for `codeword`, and the answer was the codeword, with no tool call.
+- **Later in the message** (`Ok so /mcp__probe__codeword please`) the text went to the model as typed. Claude called
+  `ToolSearch` (`No matching deferred tools found`) and `Glob` for an `.mcp.json`, then said it had no tool that runs an
+  MCP prompt and that typing the command at the prompt itself should run it. No `Skill` call, no `prompts/get`.
+- **Asked for the Skill tool by name** (`Use the Skill tool to run /mcp__probe__codeword now.`), Claude called `Skill`
+  with `{"skill":"mcp__probe__codeword"}` and got `<tool_use_error>Unknown skill: mcp__probe__codeword</tool_use_error>`.
+  No `prompts/get`.
+
+So an MCP prompt runs only at the start of a message: the Skill tool refuses it, and Claude has no other way to load it.
+The mid-message refusal comes from the tool, not from the model's judgement, though this was one run on `haiku`.
 
 What the chat does with this (`slashAt` and `insertSlash` in `media/mentions.js`, `slashTyped` in
 `media/transcript.js`):
@@ -2416,8 +2441,8 @@ What the chat does with this (`slashAt` and `insertSlash` in `media/mentions.js`
 2. **What.** At the start of the box, the whole list, as before. Later, the rows Claude Code's `init` marks as skills
    (built-in ones included), and, since SA-194, the commands the `initialize` reply lists without `builtin: true`
    (a folder's, the user's and plugins' own, which Claude loads the same way; see below). None of Chat here's own,
-   no built-in commands, which would not run, and no MCP prompts (`mcp__…`, which carry no `builtin` either but were
-   not seen loaded this way). `detailsFromInitialize` stores `builtin` as `true` or `false` for every name the reply
+   no built-in commands, which would not run, and no MCP prompts (`mcp__…`, which carry no `builtin: true` but which
+   the Skill tool refuses, SA-320 above). `detailsFromInitialize` stores `builtin` as `true` or `false` for every name the reply
    lists, and `slashMenu` sets `midMessage` on the rows the page offers there. A list with no such details (an older
    CLI, a refused request, stored before SA-194) offers its skills only, as before. A tab whose list has none of these
    opens no menu mid-message. The few built-in skills Claude will not load itself are offered too, since nothing in
