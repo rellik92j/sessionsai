@@ -40,7 +40,7 @@ These messages aren't counted as prompts. On the session's sidebar card, the mes
 
 Subagents show as their own green speaker with the prompt Claude gave them and their reply. One that ran in the background shows twice: where Claude started it, and where its reply reached Claude, so you can see what Claude was doing in between and what it did with the reply.
 
-While a subagent that Claude waits on is still working, its card says **Running** with what it is doing now, such as `Running · Bash: npm test`, and the tool call that started it shows a spinner. The reply takes its place when it arrives. **No reply recorded.** means the subagent stopped without one, for example because the Claude Code process that ran it has exited.
+While a subagent that Claude waits on is still working, its card says **Running** with what it is doing now, such as `Running · Bash: npm test`, and the tool call that started it shows a spinner. Spinners and other animations in transcripts and the sidebar follow VS Code's **Reduce Motion** setting (`workbench.reduceMotion`): with motion reduced they stand still and a spinner shows a filled circle instead, and with it set to `off` they move even when your system asks for reduced motion. The reply takes its place when it arrives. **No reply recorded.** means the subagent stopped without one, for example because the Claude Code process that ran it has exited.
 
 Beside its name, a subagent's card shows the model and effort it runs at in a small label, such as `Opus · med`, or `Haiku` alone for a model with no effort setting. The label gives the model family without its version; a model it does not know by family shows its short name instead. Hover over it for the full model name and effort level; a screen reader reads them too. They are the ones its latest request actually ran at, as its own log records them, not the ones Claude asked for. If they changed during the run, the tooltip also lists the earlier ones. Nothing is shown until the subagent has made its first request, or when its log does not record a model, for example in older sessions.
 
@@ -55,6 +55,8 @@ While the session runs in Chat here, a running subagent also has a **Stop** butt
 ### Two processes on one session
 
 If two Claude Code processes write to the same session at once, its log forks into two branches. Each reply stays under the prompt it answers, and a reply that was logged after the other branch went on is marked **other branch**. When the other branch's real answer arrives, the placeholder reply ("No response requested.") that closed that turn is hidden.
+
+If a Claude Code conversation was rewound (with `/rewind` in a terminal, or by resuming it at an earlier message), the turns after that point are no longer part of the conversation: Claude does not see them, and neither does the transcript. They are left out, and one line, such as "Rewound: 2 later prompts left out of the conversation", marks where they were. A prompt taken back before its reply arrived is left out the same way. What those turns cost still counts in the session's usage and cost.
 
 ## Search in a transcript
 

@@ -95,6 +95,32 @@ A message you send meanwhile isn't lost or refused. It shows below the transcrip
 
 Closing the tab sends nothing. Closing the window gives a running reply a moment to finish, then interrupts it.
 
+## Rewind to an earlier prompt
+
+To take the conversation back to before one of your prompts, as `/rewind` does in a terminal, hover the prompt and press the **Rewind** button (an undo arrow) at the left of its header row. It's on every prompt you typed in a Claude Code session that can chat here, also when no chat is running: pressing it then starts Claude Code for the rewind, after the same checks as a first message.
+
+A dialog asks first. It quotes the prompt and offers:
+
+- **Conversation and Code**: the conversation goes back to before the prompt, and the files Claude changed since then go back too. The dialog lists them, with how many lines change. A file Claude created since then is deleted. Changes made by shell commands (Bash) are not undone.
+- **Conversation Only**: the conversation goes back, and the files stay as they are.
+
+Either way the prompt leaves the transcript, which shows a **Rewound** line where the cut turns were, and its text goes back in the message box to edit and send again. Claude no longer knows about the cut turns. They stay in the session's log file, and the session's cost still counts them, since they were paid for.
+
+**Conversation and Code** is only offered when the files can go back:
+
+- If Claude changed no files since the prompt, the dialog says so.
+- A prompt sent before SessionsAI turned file checkpoints on for Chat here, or in a terminal session that had them off, has no copy of the files to go back to. The dialog says why, and only **Conversation Only** is offered.
+- With file checkpoints turned off for Claude Code itself (`CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING`, or a managed policy), the same.
+
+Rewind is greyed out, and its tooltip says why, while:
+
+- Claude is working, or a permission card waits for your answer. Press **Stop**, or wait for the turn to end.
+- messages are queued, or wait for an ended chat. Send or remove them first. A rewind never drops or reorders them.
+- the session is open in a terminal (use `/rewind` there) or in another Claude Code process.
+- another rewind is under way. Messages you send meanwhile stay in the box.
+
+Background subagents or shells that are still running don't stop a rewind. The dialog says they are still running: their results reach the conversation after the rewind. With Remote Control on, the claude.ai page may need a reload to show the rewind.
+
 ## Step out to a terminal and back
 
 Some things are easier in Claude Code's own terminal, such as a slash command Chat here doesn't run. To carry on there, open the ⌃ menu next to **Send** and pick **Continue in terminal** (Claude Code sessions only). The chat ends and the session resumes in a terminal, with the model and effort you picked in the tab. If Claude is still replying, you're asked whether to wait for the reply or stop it first. The transcript tab stays open, and anything in the message box stays there, unsent.
@@ -305,7 +331,7 @@ Hook lines need Claude Code 2.1.89 or later; with an older Claude Code the chat 
 
 Type `/` at the start of the message box to see what can follow it: first the commands Chat here handles itself (`/rc`, `/clear` and their other names), then the slash commands and skills Claude Code lists for this folder, your project's own included, each marked as a skill or a command.
 
-Later in a message, a `/` at the start of a word (after a space or a new line) opens the list with skills only, as in "tidy this up following /my-style". Claude Code runs a command only when the message starts with it, but Claude reads a skill named anywhere in the message and loads it itself. A few of Claude Code's built-in skills, such as `/debug`, are meant for you to run and are not loaded this way; start the message with those. A `/` inside a word, a path or a link (`src/app`, `http://`) opens nothing.
+Later in a message, a `/` at the start of a word (after a space or a new line) opens the list with skills and with your own commands (your project's, yours and your plugins'), as in "tidy this up following /my-style". Claude Code runs its built-in commands, such as `/compact`, and your MCP servers' prompts only when the message starts with them, so those are left out; but Claude reads a skill or one of your own commands named anywhere in the message and loads it itself. With an older Claude Code that does not say which commands are built in, the list there has skills only. A few of Claude Code's built-in skills, such as `/debug`, are meant for you to run and are not loaded this way; start the message with those. A `/` inside a word, a path or a link (`src/app`, `http://`) opens nothing.
 
 Each row shows Claude Code's short description of the command and what it takes after its name, such as `<name>`; hover a row for the full description and the command's other names. Keep typing to narrow the list. Typing one of a command's other names, such as `/review` for `/code-review`, finds it too.
 
@@ -314,6 +340,7 @@ Use the arrow keys and Enter or Tab, or click, to put a command in place of what
 - With an older Claude Code that does not report descriptions, the list shows names only.
 - In a folder where no chat has run yet, a new session's tab included, the list starts with what another folder listed: Claude Code's own commands and your own skills, without that folder's project ones. It is marked "Not yet confirmed for this folder". Opening it asks Claude Code for this folder's own list in the background, without starting a session or sending anything, and within a few seconds the list becomes this folder's, project skills included. If Claude Code cannot be asked, the list stays as it is, and the **SessionsAI Chat** output channel says why.
 - Once a folder's list is known, it is remembered, also in new windows, and each message a chat sends brings it up to date. Before the first message, the list shows the remembered one straight away, and the first time you open it for that folder in a window it is checked in the background, so a skill you have added since shows within a few seconds, without sending anything.
+- Before a folder's first message, the skills of your installed Claude Code plugins (`/plugin:skill`) are already marked as skills, as are your own, your project's and the skills claude.ai syncs for you, so a `/` later in the message offers them too.
 - Commands Claude Code marks as terminal commands are marked "terminal": some still work here, and the others say so in the reply.
 - Copilot CLI sessions have no list.
 
@@ -328,7 +355,7 @@ Claude Code reads a mentioned file into your message itself, so Claude sees its 
 - It is read when you first type `@` in a tab, and read again when you type `@` more than half a minute later, so new files show up.
 - A new session's tab (Start a new session here) lists the folder the session will start in.
 - An `@` inside a word, as in an email address, opens nothing.
-- Copilot CLI sessions have no @ menu. Copilot CLI doesn't read a mentioned file into the message the way Claude Code does, so the list would offer less than it seems to.
+- Copilot CLI sessions have the @ menu too, without paths that have a space in them. Copilot CLI ends a mention at the first space and has no way to quote one, so such a path can't be mentioned at all; the others go in as `@path` and a space, never quoted. Copilot CLI doesn't read a mentioned file into the message the way Claude Code does: it tells the model about the file, and the model opens it when it needs it, which the Read only mode already allows.
 
 ## Chat with a Copilot CLI session
 

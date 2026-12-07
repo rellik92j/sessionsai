@@ -459,8 +459,15 @@ mark {
 .spin { animation: spin 0.7s linear; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
+/* Reduced motion follows VS Code's Reduce Motion (workbench.reduceMotion), passed in as a class on <body>: on stops
+   animations, off keeps them whatever the system says, auto (and a page with no class) follows the system. */
+body.reduce-motion-on, body.reduce-motion-on *, body.reduce-motion-on *::before, body.reduce-motion-on *::after {
+  animation: none !important; transition: none !important;
+}
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { animation: none !important; transition: none !important; }
+  body:not(.reduce-motion-off), body:not(.reduce-motion-off) *, body:not(.reduce-motion-off) *::before, body:not(.reduce-motion-off) *::after {
+    animation: none !important; transition: none !important;
+  }
 }
 
 /* Narrow sidebars: icon-only segmented control. */

@@ -84,7 +84,9 @@ function fakeClock(start = T0) {
  */
 function fakeSpawner(plan = () => ({}), clock) {
   const spawns = [];
-  const spawn = (exe, args, cwd) => {
+  const spawn = (exe, args, cwd, ...rest) => {
+    // Only the chat process gets an env to add (file checkpoints, SA-322): this spawn inherits the environment unchanged.
+    assert.deepEqual(rest, [], 'spawned with no env argument');
     const how = plan(spawns.length) ?? {};
     const child = new EventEmitter();
     child.written = [];

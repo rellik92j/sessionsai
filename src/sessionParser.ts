@@ -151,6 +151,11 @@ export interface TranscriptEntry {
    */
   queued?: true;
   /**
+   * On a user prompt with a record of its own in the main log (Claude Code only): that record's `uuid`, which Chat
+   * here's Rewind names (SA-324). Not on a prompt folded in mid-turn, a command, a hand-back or a subagent's prompt.
+   */
+  uuid?: string;
+  /**
    * On a user prompt in a subagent's own log: a message the main session passed on to it while it ran (its SendMessage
    * call), which the subagent took in at its next tool round. Logged as a `queued_command` attachment whose origin is
    * the coordinator (Claude Code only).
@@ -1374,8 +1379,163 @@ export interface TranscriptOptions {
 /** A message the main session sent a running subagent; logged in the subagent's log as a meta user record. */
 const isCoordinatorMessage = (r: any) => r?.isMeta === true && r.origin?.kind === 'coordinator';
 
-/** Builds a readable transcript of the main conversation thread, with its subagents' prompts and replies. */
+/** What a main-thread record shows, as far as a rewind is concerned. */
+type ChainKind = 'prompt' | 'command' | 'reply' | 'other';
+const chainKind = (r: any): ChainKind => {
+  if (r.type === 'user' && !r.isMeta && !r.isCompactSummary) {
+    const c = classifyUserContent(r.message?.content);
+    return c.kind === 'noise' ? 'other' : c.kind;
+  }
+  if (r.type === 'assistant' && Array.isArray(r.message?.content)) {
+    const shows = r.message.content.some(
+      (p: any) => (p?.type === 'text' && typeof p.text === 'string' && p.text.trim()) || (p?.type === 'thinking' && typeof p.thinking === 'string' && p.thinking.trim()) || p?.type === 'tool_use',
+    );
+    return shows ? 'reply' : 'other';
+  }
+  return 'other';
+};
+
+/** One stretch of the conversation a rewind took away: how many prompts it held, and whether anything in it shows. */
+interface RewoundGroup {
+  prompts: number;
+  visible: boolean;
+  shown: boolean;
+}
+
+/**
+ * Finds the records a rewind took out of the conversation. A rewind never deletes from the log: the cut records stay,
+ * and the next prompt is parented (`parentUuid`) on the entry kept before them, so Claude Code follows the new branch
+ * and no longer sees the cut one. Two signs mark a cut:
+ * - a `last-prompt` record with `rewound: true`, whose `cutUuid` names the first cut record (a `rewind_conversation`
+ *   request; trusted as written);
+ * - a typed prompt parented on a record that already had a child earlier in the log, whose branch never goes on after
+ *   that prompt (`--resume-session-at`, the terminal's `/rewind`, a prompt taken back before its reply). A branch still
+ *   being written after it is a second writer on the same session, not a rewind, and is kept.
+ */
+class RewindIndex {
+  private readonly records = new Map<string, { parent?: string; at: number; kind: ChainKind }>();
+  private readonly children = new Map<string, string[]>();
+  private readonly marked: string[] = [];
+  private count = 0;
+
+  add(r: any): void {
+    const at = this.count++;
+    if (!r || typeof r !== 'object' || r.isSidechain) {
+      return;
+    }
+    if (r.type === 'last-prompt') {
+      if (r.rewound === true && typeof r.cutUuid === 'string' && r.cutUuid) {
+        this.marked.push(r.cutUuid);
+      }
+      return;
+    }
+    if (typeof r.uuid !== 'string' || !r.uuid || this.records.has(r.uuid)) {
+      return;
+    }
+    const parent = typeof r.parentUuid === 'string' && r.parentUuid ? r.parentUuid : undefined;
+    this.records.set(r.uuid, { parent, at, kind: chainKind(r) });
+    if (parent) {
+      const list = this.children.get(parent);
+      if (list) {
+        list.push(r.uuid);
+      } else {
+        this.children.set(parent, [r.uuid]);
+      }
+    }
+  }
+
+  /** The uuids under a record, itself included. */
+  private subtree(root: string): string[] {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const stack = [root];
+    while (stack.length) {
+      const id = stack.pop()!;
+      if (seen.has(id)) {
+        continue;
+      }
+      seen.add(id);
+      out.push(id);
+      stack.push(...(this.children.get(id) ?? []));
+    }
+    return out;
+  }
+
+  /** Each cut record's group, by uuid, or undefined when nothing was rewound (the usual case). */
+  cut(): Map<string, RewoundGroup> | undefined {
+    const roots = new Set(this.marked.filter((id) => this.records.has(id)));
+    for (const [id, rec] of this.records) {
+      if (rec.kind !== 'prompt' || !rec.parent) {
+        continue;
+      }
+      for (const sibling of this.children.get(rec.parent) ?? []) {
+        const s = this.records.get(sibling);
+        if (sibling === id || !s || s.at > rec.at || roots.has(sibling)) {
+          continue;
+        }
+        const sub = this.subtree(sibling).map((x) => this.records.get(x)!);
+        if (sub.every((x) => x.at < rec.at) && sub.some((x) => x.kind !== 'other')) {
+          roots.add(sibling);
+        }
+      }
+    }
+    if (!roots.size) {
+      return undefined;
+    }
+    const groups = new Map<string, RewoundGroup>();
+    for (const root of roots) {
+      // A root inside another root's cut is part of that one's group.
+      let up = this.records.get(root)?.parent;
+      const seen = new Set<string>([root]);
+      let nested = false;
+      while (up && !seen.has(up)) {
+        if (roots.has(up)) {
+          nested = true;
+          break;
+        }
+        seen.add(up);
+        up = this.records.get(up)?.parent;
+      }
+      if (nested) {
+        continue;
+      }
+      const group: RewoundGroup = { prompts: 0, visible: false, shown: false };
+      for (const id of this.subtree(root)) {
+        const kind = this.records.get(id)?.kind;
+        if (kind === 'prompt' || kind === 'command') {
+          group.prompts++;
+        }
+        group.visible ||= kind !== undefined && kind !== 'other';
+        groups.set(id, group);
+      }
+    }
+    return groups;
+  }
+}
+
+/** The line shown where a rewind took turns out of the conversation. */
+const rewoundText = (prompts: number) =>
+  prompts
+    ? `Rewound: ${prompts} later ${prompts === 1 ? 'prompt' : 'prompts'} left out of the conversation`
+    : 'Rewound: the rest of a reply left out of the conversation';
+
+/**
+ * Builds a readable transcript of the main conversation thread, with its subagents' prompts and replies. Turns a
+ * rewind took out of the conversation are left out, with one line where they were (see RewindIndex): Claude no
+ * longer sees them, so the transcript does not show them as if it did. Their cost still counts in the session's usage.
+ */
 export function parseTranscript(text: string, options: TranscriptOptions = {}): TranscriptEntry[] {
+  if (options.sidechain) {
+    return buildTranscript(text, options);
+  }
+  const index = new RewindIndex();
+  const entries = buildTranscript(text, options, index);
+  const cut = index.cut();
+  // Read again, leaving the cut out; the caller's hook has already seen every record once.
+  return cut ? buildTranscript(text, { ...options, onRecord: undefined }, undefined, cut) : entries;
+}
+
+function buildTranscript(text: string, options: TranscriptOptions, index?: RewindIndex, rewound?: Map<string, RewoundGroup>): TranscriptEntry[] {
   const entries: TranscriptEntry[] = [];
   // Only runs that answered this session; a run with no session id is still tied to it by its tool call below.
   const runs = (options.subagents ?? []).filter(
@@ -1479,6 +1639,8 @@ export function parseTranscript(text: string, options: TranscriptOptions = {}): 
    * the record it answers. Following the parent keeps that reply with its own prompt.
    */
   const owners = new Map<string, Turn | undefined>();
+  /** Rewound-away records at or after a cut prompt: their turn is not shown, so their cost goes to no shown prompt. */
+  const cutTurns = new Set<string>();
   /** Prompts queued mid-turn since the last typed prompt, so a user record repeating one shows once. */
   let queuedEntries: TranscriptEntry[] = [];
   /**
@@ -1584,7 +1746,29 @@ export function parseTranscript(text: string, options: TranscriptOptions = {}): 
     } catch {
       // A caller's hook that throws must not stop the transcript.
     }
+    index?.add(r);
     if (!r || typeof r !== 'object' || (r.isSidechain && !options.sidechain)) {
+      continue;
+    }
+    const group = rewound && typeof r.uuid === 'string' ? rewound.get(r.uuid) : undefined;
+    if (group) {
+      const parentOwner = (typeof r.parentUuid === 'string' ? owners.get(r.parentUuid) : undefined) ?? turn;
+      if (group.visible && !group.shown) {
+        group.shown = true;
+        place({ role: 'system', timestamp: r.timestamp, parts: [{ kind: 'text', text: rewoundText(group.prompts) }] }, parentOwner);
+      }
+      // A cut that starts inside a shown prompt's turn: its requests were made for that prompt, so they count there.
+      // From a cut prompt on, they belonged to a turn no longer shown.
+      const kind = chainKind(r);
+      if (kind === 'prompt' || kind === 'command' || (typeof r.parentUuid === 'string' && cutTurns.has(r.parentUuid))) {
+        cutTurns.add(r.uuid);
+      } else {
+        owners.set(r.uuid, parentOwner);
+        if (r.type === 'assistant' && parentOwner) {
+          parentOwner.usage.add(r, false);
+          parentOwner.last = parseTime(r.timestamp) ?? parentOwner.last;
+        }
+      }
       continue;
     }
     const owner = (typeof r.parentUuid === 'string' ? owners.get(r.parentUuid) : undefined) ?? turn;
@@ -1843,6 +2027,9 @@ export function parseTranscript(text: string, options: TranscriptOptions = {}): 
     const entry: TranscriptEntry = repeated ?? { role: 'user', timestamp: r.timestamp, parts };
     if (!repeated) {
       entries.push(entry);
+      if (c.kind === 'prompt' && typeof r.uuid === 'string' && r.uuid && !r.isSidechain && !r.isMeta) {
+        entry.uuid = r.uuid;
+      }
     }
     // Where the images are, so the transcript can draw them when they come into view.
     let at: { offset: number; length: number } | undefined;

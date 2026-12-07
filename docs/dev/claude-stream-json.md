@@ -423,7 +423,8 @@ record types the transcript does not need (`queue-operation`, `api-request`, `ap
 current parser reads the resulting file without errors and shows the turns, so SA-22's live transcript can keep
 watching the same file it already reads.
 
-`--fork-session` exists for the opposite case (a new id and file). It was not tested.
+`--fork-session` exists for the opposite case (a new id and file). With `--resume-session-at` it forks at an earlier
+message; see [`rewind-and-checkpoints.md`](rewind-and-checkpoints.md) section 3.
 
 ### The notices a resume writes (SA-306)
 
@@ -876,6 +877,11 @@ background sessions, but plain `-p --resume` did not use it.
    folder, and:
    `-p --resume <id> --input-format stream-json --output-format stream-json --include-partial-messages --verbose
    --permission-prompt-tool stdio --permission-mode <explicit>`.
+   The chat process alone also gets `CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=1` added to the inherited environment
+   (`FILE_CHECKPOINT_ENV` and `chatEnv` in `claudeChat.ts`), so its edits can be rewound later
+   ([rewind-and-checkpoints.md](rewind-and-checkpoints.md)). A value the user already set for that variable is kept,
+   even `0`, and `CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING` passes through, which Claude Code lets win. One-shot runs
+   (keep-warm) and the usage, commands and defaults probes edit nothing and inherit the environment unchanged.
 2. **Render live from stdout, keep the file as the record.** Stream `text_delta`s into a pending bubble, replace it
    with the `assistant` blocks as they land (grouped by `message.id`), and end the turn on `result`. Skip unknown
    event types. When the file watcher re-reads the `.jsonl`, de-duplicate by `uuid`.
@@ -2276,9 +2282,10 @@ What the chat does with this (`src/commandProbe.ts`, and `commandsFromInitialize
    `--settings '{"disableAllHooks":true}'`. It is sent `initialize` and nothing else; once the reply comes, its stdin
    closes, and it is killed if still there 3 s later. Opening a tab starts nothing.
 3. **The reply is the folder's list**, stored as an `init`'s would be, and sent to the folder's open tabs. A name is
-   marked a skill when any stored list said so, or when `.claude/skills/<name>` exists in the folder or `skills/<name>`
-   under `CLAUDE_CONFIG_DIR` (else `~/.claude`). The first turn's `init` replaces the list with its own, as before. A
-   list a turn's `init` brought while the probe ran wins over the probe's.
+   marked a skill when any stored list said so, or when `.claude/skills/<name>` exists in the folder, `skills/<name>`
+   under `CLAUDE_CONFIG_DIR` (else `~/.claude`), or a plugin's skill folder (SA-191, below), or when the reply gives it
+   an `anthropic-skills:` name or alias (a skill claude.ai syncs, SA-319, below). The first turn's `init`
+   replaces the list with its own, as before. A list a turn's `init` brought while the probe ran wins over the probe's.
 4. **One per folder at a time;** a second ask joins the running probe. One that fails (no executable, an exit before
    the reply, a refusal, 20 s without a reply) is logged to the SessionsAI Chat output channel, the menu keeps the
    provisional list and its mark, nothing shows in the chat, and that folder is not probed again for 10 minutes.
@@ -2291,11 +2298,76 @@ What the chat does with this (`src/commandProbe.ts`, and `commandsFromInitialize
    in this window while the probe ran wins. A probe that fails is logged, the stored list stays, and nothing shows in
    the chat. A tab whose chat has started asks nothing, since each turn's `init` brings the list.
 7. **The MCP prompts of the list the reply replaces stay** (`withMcpPrompts`). Claude Code names an MCP server's prompt
-   `mcp__<server>__<prompt>` in `slash_commands`, as its own code builds the command's name (read in the `2.1.33x`
-   bundle; not run against a server with prompts). The probe starts no MCP server, so its reply never has them. Each
+   `mcp__<server>__<prompt>` in `slash_commands` (seen with a server that has one, in SA-320's run below). The probe
+   starts no MCP server, so its reply never has them. Each
    one in the folder's list that the reply lacks goes back after the name it followed there, with its description,
    and the "differs" check runs after that, so a folder whose list has not changed is sent nothing and stores the
    same list. A turn's `init` still replaces the whole list, so a prompt that is gone goes then.
+
+### Where the user's plugins' skills are (SA-191)
+
+Checked on 2026-12-06 against `2.1.337`, the native `claude.exe` on Windows 11, on a machine with five plugins installed
+from a marketplace and two synced from claude.ai: the folders under `~/.claude/plugins`, and one throwaway run in an
+empty temporary folder (`-p`, stream-json both ways, `--verbose`, `haiku`, `--no-session-persistence`,
+`--strict-mcp-config`, hooks off) that sent `initialize` and one short turn, to compare the reply and `init` with the
+folders. The folder was deleted afterwards.
+
+- **Installed plugins** are listed in `<config>/plugins/installed_plugins.json` (`<config>` is `CLAUDE_CONFIG_DIR`, else
+  `~/.claude`): `{"version": 2, "plugins": {"<plugin>@<marketplace>": [{"scope": "user", "installPath": "…", "version":
+  "…", "installedAt": "…", "lastUpdated": "…", "gitCommitSha": "…"}]}}`. A project or local install has `scope` `project`
+  or `local` and a `projectPath`. Claude Code's own strings mention converting a version 1 file, so the reader also takes a
+  single object in place of the array. `installPath` is a folder under `<config>/plugins/cache/<marketplace>/<plugin>/<version>`;
+  old versions stay in `cache` beside it, so the cache folder is not the list.
+- **Plugins synced from claude.ai** are not in that file. They are folders in `<config>/plugins/synced/<account>/`, one
+  per plugin, some named by an id (`2ca4e30e-…`), so the name comes from the folder's manifest only. `init`'s `plugins`
+  names their source `<plugin>@synced`.
+- **A plugin folder** has its manifest in `.claude-plugin/plugin.json` (`name`, `description`, `version`, `author`), its
+  skills in `skills/<name>/SKILL.md` and its commands in `commands/<name>.md`. The manifest's `name` is the prefix.
+- **What Claude Code lists:** a plugin's skill as `<plugin>:<skill>` in `slash_commands` and in `skills`; a plugin's
+  command as `<plugin>:<command>` in `slash_commands` only (here `claude-md-management:revise-claude-md` and
+  `feature-dev:feature-dev`). In the `initialize` reply both look alike: the description of an installed plugin's starts
+  with `(<plugin>) `, a synced plugin's has a `descriptionEnding` of ` (claude.ai sync)` (a field the parser skips), and
+  some skills have an alias without the prefix. So only the folders tell a plugin's skill from its command.
+- **Not every skill folder is listed:** a synced plugin had four skill folders and `init` listed two. A name the reply
+  does not have is never shown, so a folder too many does no harm.
+- **Skills claude.ai syncs on their own** are in `<config>/skills/synced/<account>/<skill>`, below.
+- A manifest may also name other skill folders; none on this machine did, and only `skills/` is read.
+
+What the chat does with this (`pluginSkills` and `skillFolders` in `src/skillFolders.ts`): when a probe's reply comes,
+every plugin folder that `installed_plugins.json` names (any scope, enabled or not) and every synced plugin folder with
+a manifest gives `<plugin>:<folder>` for each folder in its `skills`, and those names are marked skills, as the
+folder's and the user's own skill folders are. Plugin commands stay commands. The reply decides which names are shown.
+
+### Skills claude.ai syncs (SA-319)
+
+Checked on 2026-12-06 against `2.1.337`, the native `claude.exe` on Windows 11, on an account with 14 skills synced from
+claude.ai: their folder, the bundle, and two throwaway runs in an empty temporary folder (`-p`, stream-json both ways,
+`--verbose`, `--no-session-persistence`, `--strict-mcp-config`, hooks off), one that sent `initialize` alone and one
+that also sent one short `haiku` turn. The folder was deleted afterwards.
+
+- **The folder** `<config>/skills/synced/<account>/` has one folder per skill (`<name>/SKILL.md`), and Claude Code's
+  own `.staging/`, `.last-complete-round` and `manifest.json` (`{lastUpdated, skills: [{skillId, name, description,
+  source, updatedAt}]}`, `source` `anthropic` or `anthropic-example`). No file there names a prefix.
+- **The prefix is Claude Code's own.** `anthropic-skills` is a constant in its code, with helpers that add it to a
+  name and strip it, used for skills it loaded from the synced folder. Its log has a line saying that synced skills
+  "answer only to anthropic-skills:<name> this session because their bare names cannot be checked for collisions". So
+  a synced skill normally answers to both its bare name and the prefixed one.
+- **The `initialize` reply alone** listed 13 of the 14 under the **bare** name, with `aliases:
+  ["anthropic-skills:<name>"]`, a `descriptionEnding` of ` (claude.ai sync)` and no `builtin`. The 14th had the same
+  bare name as an installed plugin's skill (`<plugin>:<plugin>`, with the bare name as its alias). It was listed the
+  other way round: as `anthropic-skills:<name>`, with the bare name as its alias.
+- **The first turn's `init`** lists all 14 in `slash_commands` and `skills` as `anthropic-skills:<name>`, whichever
+  way the reply had them. The reply's details stay keyed by the reply's names, so after that turn a bare-named one has
+  no description in the menu (SA-321).
+- **Not seen:** the bundle has a second prefix, `claude-ai:`, in a function that normalises names. It was in no list
+  here, so it is not handled. A plugin that follows synced skill state may also carry `anthropic-skills:` names; the
+  bundle treats them as skills too, but none was seen.
+
+What the chat does with this (`commandsFromInitialize` in `src/slashCommands.ts`): an entry of the reply whose `name`
+or any of its `aliases` starts with `anthropic-skills:` (in any case) is marked a skill, under the name the reply gives.
+That covers both shapes above, needs no account folder, and does not depend on which form won a collision. The synced
+folder is not read: it would have to guess which form is the name. A `descriptionEnding` alone marks nothing, since a
+synced plugin's command has the same one.
 
 ### A `/name` later in the message (SA-188)
 
@@ -2325,6 +2397,46 @@ command is not run. A folder's or the user's own commands load the same way, but
 skills, and neither `init` nor `initialize` says which built-in skills Claude may load itself (`debug` and `dataviz`
 are both `builtin: true` and both in `skills`).
 
+**A plugin's command loads the same way (SA-194).** Checked on 2026-12-06 against `2.1.337`, the native `claude.exe` on
+Windows 11, `haiku`, `--setting-sources project`, `-p`, stream-json out, `--verbose`, `--no-session-persistence`,
+`--strict-mcp-config` and hooks off, in an empty throwaway folder, with a synthetic plugin loaded by `--plugin-dir`: a
+manifest named `probe-plugin` and one command, `commands/probe-pcmd.md`, whose text asks for a codeword. One run of
+one turn, and one run that sent only `initialize`; the folders were deleted afterwards.
+
+- `init` listed `probe-plugin:probe-pcmd` in `slash_commands` and not in `skills`.
+- The `initialize` reply's entry was `{"name":"probe-plugin:probe-pcmd","description":"(probe-plugin) A synthetic plugin
+  command for the probe","argumentHint":""}`: no `builtin`, like a folder's own command.
+- `Ok so /probe-plugin:probe-pcmd please` went to the model as typed; Claude called `Skill` with
+  `{"skill":"probe-plugin:probe-pcmd"}` and answered with the codeword.
+
+So every command the reply lists without `builtin` (a folder's, the user's, a plugin's) is one Claude loads when it is
+named later in the message.
+
+**An MCP prompt does not (SA-320).** Checked on 2026-12-06 against `2.1.337`, the native `claude.exe` on Windows 11,
+`haiku`, with the chat's flags (`-p`, stream-json both ways, `--verbose`, `--replay-user-messages`,
+`--permission-mode default`) and `--setting-sources project`, `--no-session-persistence`, hooks off, and
+`--mcp-config <file> --strict-mcp-config`, so the one MCP server was a synthetic stdio one: a short Node script that
+offers no tools and one prompt, `codeword` (one optional argument), whose `prompts/get` returns a user message asking
+for a codeword, and that logs every method it is sent. Each run sent `initialize`, then one user line. Three runs of one
+turn; the folder was deleted afterwards.
+
+- **Where it is listed.** `init` listed `mcp__probe__codeword` in `slash_commands`, not in `skills`, with the server in
+  `mcp_servers` as `{"name":"probe","status":"connected","source":"dynamic"}`. The `initialize` reply, answered before
+  the server connected, did not list it, and neither did a `system`/`commands_changed` event (`commands`, the same
+  entry shape as the reply's) that came before `init`. The server was sent `initialize`, then `prompts/list`.
+- **At the start of the message** (`/mcp__probe__codeword` alone) it ran: the replay was
+  `<command-message>mcp__probe__codeword</command-message>\n<command-name>/mcp__probe__codeword</command-name>`, the
+  server was sent `prompts/get` for `codeword`, and the answer was the codeword, with no tool call.
+- **Later in the message** (`Ok so /mcp__probe__codeword please`) the text went to the model as typed. Claude called
+  `ToolSearch` (`No matching deferred tools found`) and `Glob` for an `.mcp.json`, then said it had no tool that runs an
+  MCP prompt and that typing the command at the prompt itself should run it. No `Skill` call, no `prompts/get`.
+- **Asked for the Skill tool by name** (`Use the Skill tool to run /mcp__probe__codeword now.`), Claude called `Skill`
+  with `{"skill":"mcp__probe__codeword"}` and got `<tool_use_error>Unknown skill: mcp__probe__codeword</tool_use_error>`.
+  No `prompts/get`.
+
+So an MCP prompt runs only at the start of a message: the Skill tool refuses it, and Claude has no other way to load it.
+The mid-message refusal comes from the tool, not from the model's judgement, though this was one run on `haiku`.
+
 What the chat does with this (`slashAt` and `insertSlash` in `media/mentions.js`, `slashTyped` in
 `media/transcript.js`):
 
@@ -2332,9 +2444,14 @@ What the chat does with this (`slashAt` and `insertSlash` in `media/mentions.js`
    whitespace, then no whitespace and no second `/` up to the cursor, and whitespace or the end of the
    box after it. A `/` in a word, a path or a link (`src/a`, `http://`) opens nothing.
 2. **What.** At the start of the box, the whole list, as before. Later, the rows Claude Code's `init` marks as skills
-   only (none of Chat here's own, no commands), so built-in commands, which would not run, are not offered. A tab
-   whose list has no skills opens no menu mid-message. The few built-in skills Claude will not load itself are
-   offered too, since nothing in the lists tells them apart; the user guide says to start the message with those.
+   (built-in ones included), and, since SA-194, the commands the `initialize` reply lists without `builtin: true`
+   (a folder's, the user's and plugins' own, which Claude loads the same way; see below). None of Chat here's own,
+   no built-in commands, which would not run, and no MCP prompts (`mcp__…`, which carry no `builtin: true` but which
+   the Skill tool refuses, SA-320 above). `detailsFromInitialize` stores `builtin` as `true` or `false` for every name the reply
+   lists, and `slashMenu` sets `midMessage` on the rows the page offers there. A list with no such details (an older
+   CLI, a refused request, stored before SA-194) offers its skills only, as before. A tab whose list has none of these
+   opens no menu mid-message. The few built-in skills Claude will not load itself are offered too, since nothing in
+   the lists tells them apart; the user guide says to start the message with those.
 3. **Picking** replaces only the `/word` with `/name` and a space (no second space when a space or tab follows; before a
    line break the space goes in, so the cursor stays on that line), keeps the rest of the message, and leaves the cursor after it. Escape closes the menu for that word; Enter on a name typed out in
    full, or with the menu closed, sends.
@@ -2389,7 +2506,8 @@ not the content), and the model, with its `view` tool denied, said it could not 
    3 s. A folder that is missing gives an empty list and no menu.
 3. **When.** The page asks (`mentionFiles`) when an `@` is typed and its list is missing or more than 30 s old;
    filtering is in the page, so no keystroke waits on the disk.
-4. **Copilot CLI tabs have no menu**, for the reasons above.
+4. **Copilot CLI tabs have the menu without spaced paths** (SA-318): Copilot CLI cannot quote a mention, so a path with
+   whitespace or an `@` is left out and the rest go in unquoted. See `copilot-chat.md`.
 
 ## 20. An edit's result in the log: `structuredPatch` and `originalFile`
 
@@ -2433,3 +2551,19 @@ readers use a line only while it is still that call's result record: the same uu
 `tool_result`'s `tool_use_id` is the call's id (or, for a record with no `tool_use_id` at all, `toolUseResult.filePath`
 is the call's file). Otherwise they fall back to what the transcript kept, never to another call's result or file
 before. The uuid alone is no guard for a record that has none.
+
+## 21. Rewind and file checkpoints
+
+Finding for SA-125, in its own note: [`rewind-and-checkpoints.md`](rewind-and-checkpoints.md). In short, on `2.1.337`:
+the `rewind_files` control request restores files only when the process was started with
+`CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=1` (no flag or setting does it in print mode), and edits made without it
+can never be rewound later. The `rewind_conversation` control request takes the conversation back to before a prompt
+in the running process, with no checkpointing needed, and leaves the cut turns in the log as a branch.
+`--resume-session-at`, with or without `--fork-session`, does the conversation half on the next start.
+
+Chat here's Rewind (SA-324) uses both requests in the chat's own process, only while it is idle: a `rewind_files` dry
+run for the confirm, then `rewind_conversation`, then `rewind_files` without `dry_run` when the code goes back too.
+`rewind_conversation` refuses a prompt that an earlier process sent (`{"rewound":false,"error":"stale target",
+"reason":"stale_target"}`) unless the request also names the latest prompt the client has shown, as
+`last_seen_user_message_uuid`. Chat here always sends it. With it, the request works in a process just started with
+`--resume` and no turn yet. Section 7 of the note has the probes.

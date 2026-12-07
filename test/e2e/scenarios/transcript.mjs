@@ -771,6 +771,22 @@ function branchLog(log) {
   log.text(25, 'The second answer.');
 }
 
+const REWIND_PROMPT = 'E2E transcript rewound turns';
+
+/**
+ * A conversation rewound in place, as Claude Code 2.1.337 logs a `rewind_conversation`: the cut turn stays in the log,
+ * a `last-prompt` record with `rewound: true` names it, and the next prompt is parented on the entry kept before it.
+ */
+function rewoundLog(log) {
+  log.user(0, REWIND_PROMPT);
+  const kept = log.text(5, 'Noted: apple.');
+  const cut = log.user(20, 'Remember the word banana too.');
+  log.text(25, 'Noted: banana.');
+  log.lines.push(JSON.stringify({ type: 'last-prompt', lastPrompt: 'Remember the word banana too.', leafUuid: kept.uuid, explicit: true, rewound: true, cutUuid: cut.uuid, sessionId: log.id }));
+  log.push({ ...log.base(60, kept.uuid), type: 'user', message: { role: 'user', content: 'Which words did I ask you to remember?' } });
+  log.text(65, 'Just apple.');
+}
+
 // ---------- zoom ----------
 
 const ZOOM_PROMPT = 'E2E transcript zoom with the wheel';
@@ -2647,6 +2663,20 @@ export default {
         const all = (await text(ctx, '.conversation')).join(' ');
         assert(all.indexOf('The first answer.') < all.indexOf('A late answer') && all.indexOf('A late answer') < all.indexOf('The second question.'), 'the late answer sits between the first answer and the second question');
         assert(await (await page(ctx)).evaluate(() => window.__e2eKept === true), 'the tab was updated in place');
+      },
+    },
+    {
+      name: 'transcript-rewound-turns',
+      prompt: REWIND_PROMPT,
+      log: (info) => logOf(info, rewoundLog),
+      async run(ctx) {
+        await openTranscript(ctx);
+        const dividers = await text(ctx, '.divider.system');
+        assert(dividers.includes('Rewound: 1 later prompt left out of the conversation'), `one line where the rewound turn was: ${JSON.stringify(dividers)}`);
+        const all = (await text(ctx, '.conversation')).join(' ');
+        assert(!all.includes('banana'), 'the rewound prompt and its reply are not shown');
+        assert(all.indexOf('Noted: apple.') < all.indexOf('Rewound:') && all.indexOf('Rewound:') < all.indexOf('Which words did I ask you to remember?'), 'the line sits between the kept turn and the new prompt');
+        assert(all.includes('Just apple.'), 'the reply on the live branch shows');
       },
     },
     {

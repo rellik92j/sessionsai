@@ -40,6 +40,8 @@ const {
   remoteControlLine,
   requestUsage,
   runOneShot,
+  chatEnv,
+  FILE_CHECKPOINT_ENV,
   localRuleGrants,
   LOCAL_SETTINGS_FILE,
   sessionGrants,
@@ -460,7 +462,7 @@ test('claude.exe is found on the PATH or in ~/.local/bin, and a .cmd shim is ref
 
 function fakeSpawner() {
   const spawns = [];
-  const spawn = (exe, args, cwd) => {
+  const spawn = (exe, args, cwd, env) => {
     const child = new EventEmitter();
     child.written = [];
     child.ended = false;
@@ -487,7 +489,7 @@ function fakeSpawner() {
     };
     child.users = () => child.written.map((l) => JSON.parse(l)).filter((m) => m.type === 'user').map((m) => m.message.content);
     child.controls = () => child.written.map((l) => JSON.parse(l)).filter((m) => m.type !== 'user');
-    spawns.push({ exe, args, cwd, child });
+    spawns.push({ exe, args, cwd, env, child });
     return child;
   };
   return { spawns, spawn };
@@ -2217,6 +2219,75 @@ test('a one-shot ping: chatArgs plus the no-persist arguments, one turn, then th
   assert.deepEqual(r.turn.requests, [pingUsage]);
   assert.equal(spawns.length, 1);
   assert.deepEqual(child.users(), ['Keep-alive ping. Reply with only: ok'], 'one turn only');
+});
+
+test('file checkpoints: every chat process, new or resumed, restarted or not, starts with the env; a one-shot run without', async () => {
+  assert.deepEqual(FILE_CHECKPOINT_ENV, { CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING: '1' });
+
+  // A new session, then a restart after a mode change (which resumes it).
+  const fresh = makeChat({ sessionId: undefined });
+  fresh.chat.send('one');
+  await tick();
+  assert.equal(fresh.spawns.length, 1);
+  assert.deepEqual(fresh.spawns[0].env, FILE_CHECKPOINT_ENV);
+  fresh.spawns[0].child.say(...newSessionStream);
+  await tick();
+  fresh.chat.setMode('plan');
+  await tick();
+  await tick();
+  fresh.chat.send('two');
+  await tick();
+  await tick();
+  assert.equal(fresh.spawns.length, 2);
+  assert.ok(fresh.spawns[1].args.includes('--resume'));
+  assert.deepEqual(fresh.spawns[1].env, FILE_CHECKPOINT_ENV, 'a restart gets it again');
+  fresh.spawns[1].child.say(result());
+  await tick();
+  await fresh.chat.end(50);
+
+  // A resumed session.
+  const resumed = makeChat();
+  resumed.chat.send('hi');
+  await tick();
+  assert.deepEqual(resumed.spawns[0].env, FILE_CHECKPOINT_ENV);
+  resumed.spawns[0].child.say(result());
+  await tick();
+  await resumed.chat.end(50);
+
+  // fileCheckpoints: false spawns with no env argument at all.
+  const off = makeChat({ fileCheckpoints: false });
+  off.chat.send('hi');
+  await tick();
+  assert.equal(off.spawns[0].env, undefined);
+  off.spawns[0].child.say(result());
+  await tick();
+  await off.chat.end(50);
+
+  // A one-shot run (keep-warm's path) makes no edits: no env.
+  const { spawns, done } = oneShot();
+  await tick();
+  assert.equal(spawns.length, 1);
+  assert.equal(spawns[0].env, undefined);
+  spawns[0].child.say(...pingFixture);
+  assert.equal((await done).ok, true);
+});
+
+test('chatEnv adds a variable to the inherited env, keeps a user\'s own value and every other variable, and changes nothing it was given', () => {
+  const base = { PATH: '/bin', CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING: '1' };
+  const env = chatEnv(base, FILE_CHECKPOINT_ENV, 'linux');
+  assert.deepEqual(env, { PATH: '/bin', CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING: '1', CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING: '1' });
+  assert.deepEqual(base, { PATH: '/bin', CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING: '1' }, 'base is not changed');
+
+  // The user's own value wins, even 0.
+  assert.equal(chatEnv({ CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING: '0' }, FILE_CHECKPOINT_ENV, 'linux').CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING, '0');
+  // An unset (undefined) entry is not a user's value.
+  assert.equal(chatEnv({ CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING: undefined }, FILE_CHECKPOINT_ENV, 'linux').CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING, '1');
+
+  // Names ignore case on Windows only.
+  const win = chatEnv({ Claude_Code_Enable_Sdk_File_Checkpointing: '0' }, FILE_CHECKPOINT_ENV, 'win32');
+  assert.deepEqual(win, { Claude_Code_Enable_Sdk_File_Checkpointing: '0' });
+  const posix = chatEnv({ Claude_Code_Enable_Sdk_File_Checkpointing: '0' }, FILE_CHECKPOINT_ENV, 'linux');
+  assert.equal(posix.CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING, '1');
 });
 
 test('a one-shot run that asks for a tool is denied at once and never waits on a card', async () => {

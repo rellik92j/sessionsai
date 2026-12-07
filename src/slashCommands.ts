@@ -11,6 +11,12 @@ export interface CommandDetail {
   argumentHint?: string;
   /** `aliases`: other names Claude Code takes for it, without the slash. */
   aliases?: string[];
+  /**
+   * Whether it is one of Claude Code's own (SA-194): `true` when the reply marks it `builtin`, `false` when the reply
+   * lists it without the mark (a folder's, the user's or a plugin's own). Missing when nothing says, as in lists stored
+   * before SA-194, which therefore offer no command mid-message.
+   */
+  builtin?: boolean;
 }
 
 /** What one `init` says Claude Code takes after a `/`: names only, without the slash. */
@@ -44,6 +50,12 @@ export interface SlashCommand {
   argumentHint?: string;
   /** Other names Claude Code takes for it: typing one finds this row. */
   aliases?: string[];
+  /**
+   * Claude loads it when it is named later in a message, not only at the start (SA-188, SA-194; doc section 18): every
+   * skill, and a command Claude Code's `initialize` reply lists without `builtin` (a folder's, the user's or a plugin's
+   * own). Missing for built-in commands, MCP prompts and commands nothing says of.
+   */
+  midMessage?: true;
 }
 
 /**
@@ -92,8 +104,12 @@ function text(v: unknown, max: number): string | undefined {
   return t.length > max ? `${t.slice(0, max - 1).trimEnd()}…` : t;
 }
 
-/** One command's details, from the reply or from storage: only the fields that are there and of the right type. */
-function detail(v: unknown, name: string): CommandDetail | undefined {
+/**
+ * One command's details, from the reply (`fromReply`) or from storage: only the fields that are there and of the right
+ * type. From the reply, `builtin` is always set, `false` when the entry has no `builtin: true` (doc section 18); from
+ * storage, it is kept only when it is a boolean.
+ */
+function detail(v: unknown, name: string, fromReply = false): CommandDetail | undefined {
   if (!v || typeof v !== 'object' || Array.isArray(v)) {
     return undefined;
   }
@@ -101,10 +117,12 @@ function detail(v: unknown, name: string): CommandDetail | undefined {
   const description = text(o.description, MAX_DESCRIPTION);
   const argumentHint = text(o.argumentHint, MAX_HINT);
   const aliases = names(o.aliases, MAX_ALIASES)?.filter((a) => a.toLowerCase() !== name.toLowerCase());
+  const builtin = fromReply ? o.builtin === true : typeof o.builtin === 'boolean' ? o.builtin : undefined;
   const out: CommandDetail = {
     ...(description ? { description } : {}),
     ...(argumentHint ? { argumentHint } : {}),
     ...(aliases?.length ? { aliases } : {}),
+    ...(builtin !== undefined ? { builtin } : {}),
   };
   return Object.keys(out).length ? out : undefined;
 }
@@ -125,7 +143,8 @@ export function initializeLine(requestId: string): string {
 /**
  * Each command's details from an `initialize` control reply's `response` (`{commands: [{name, description,
  * argumentHint, aliases?, builtin?}, …], …}`), by name; undefined when it has no `commands` array (another shape, or
- * an older CLI). Entries without a valid name, and fields of another type, are skipped.
+ * an older CLI). Entries without a valid name, and fields of another type, are skipped. Every entry kept says whether
+ * it is built in (SA-194).
  */
 export function detailsFromInitialize(response: unknown): Record<string, CommandDetail> | undefined {
   const list = response && typeof response === 'object' ? (response as Record<string, unknown>).commands : undefined;
@@ -139,7 +158,7 @@ export function detailsFromInitialize(response: unknown): Record<string, Command
     if (typeof name !== 'string' || !NAME.test(name) || own(out, name)) {
       continue;
     }
-    const d = detail(c, name);
+    const d = detail(c, name, true);
     if (d) {
       out[name] = d;
       if (++count >= MAX_NAMES) {
@@ -150,11 +169,38 @@ export function detailsFromInitialize(response: unknown): Record<string, Command
   return out;
 }
 
+/** Claude Code's namespace for the skills claude.ai syncs for the account (doc section 18). */
+const SYNCED_SKILL = /^anthropic-skills:/i;
+
+/**
+ * The names of the `initialize` reply entries that are skills claude.ai syncs (SA-319; doc section 18): Claude Code
+ * lists one under its bare name with an `anthropic-skills:<name>` alias, or, when the bare name collides with another
+ * command, under the prefixed name with the bare one as its alias. Either way the name or an alias carries the prefix.
+ */
+function syncedSkillNames(list: unknown[]): string[] {
+  const out: string[] = [];
+  for (const c of list) {
+    if (!c || typeof c !== 'object') {
+      continue;
+    }
+    const { name, aliases } = c as Record<string, unknown>;
+    if (typeof name !== 'string') {
+      continue;
+    }
+    const all = [name, ...(Array.isArray(aliases) ? aliases.filter((a): a is string => typeof a === 'string') : [])];
+    if (all.some((n) => SYNCED_SKILL.test(n))) {
+      out.push(name);
+    }
+  }
+  return out;
+}
+
 /**
  * The list an `initialize` reply alone gives, with no turn's `init` (SA-187; doc section 18): every name in its
  * `commands`, in its order, with their details. The reply does not say which names are skills or terminal commands,
  * so a name counts as one when `skills` or `terminal` (what earlier lists said, and the folder's skill folders) has
- * it. Undefined when the reply has no `commands` array.
+ * it. A skill claude.ai syncs is the exception: its `anthropic-skills:` name or alias marks it (SA-319). Undefined
+ * when the reply has no `commands` array.
  */
 export function commandsFromInitialize(response: unknown, skills: Iterable<string> = [], terminal: Iterable<string> = []): ReportedCommands | undefined {
   const list = response && typeof response === 'object' ? (response as Record<string, unknown>).commands : undefined;
@@ -163,7 +209,7 @@ export function commandsFromInitialize(response: unknown, skills: Iterable<strin
   }
   const commands = names(list.map((c) => (c && typeof c === 'object' ? (c as Record<string, unknown>).name : undefined))) ?? [];
   const lower = (it: Iterable<string>) => new Set([...it].filter((n) => typeof n === 'string').map((n) => n.toLowerCase()));
-  const isSkill = lower(skills);
+  const isSkill = lower([...skills, ...syncedSkillNames(list)]);
   const isTerminal = lower(terminal);
   return withDetails(
     {
@@ -175,7 +221,10 @@ export function commandsFromInitialize(response: unknown, skills: Iterable<strin
   );
 }
 
-/** Claude Code names an MCP server's prompt `mcp__<server>__<prompt>` (doc section 18). */
+/**
+ * Claude Code names an MCP server's prompt `mcp__<server>__<prompt>` (doc section 18). Such a prompt runs only at the
+ * start of a message: named later, Claude cannot load it (its Skill tool answers "Unknown skill"; SA-320).
+ */
 const MCP_PROMPT = /^mcp__/i;
 
 /**
@@ -304,9 +353,15 @@ export function slashMenu(source: string, reported?: ReportedCommands): SlashCom
     const d = own(reported?.details, name);
     // An alias Chat here handles itself (`/reset` for `/clear`) is its own row already.
     const aliases = d?.aliases?.filter((a) => !local.has(a.toLowerCase()));
+    const skill = skills.has(key);
+    // Claude loads a skill named later in a message, and a command that is not built in (a folder's, the user's or a
+    // plugin's own), through its Skill tool; it runs no built-in command there. An MCP prompt is not offered: it runs
+    // only at the start of a message, and the Skill tool refuses it ("Unknown skill", 2.1.337; doc section 18, SA-320).
+    const midMessage = skill || (d?.builtin === false && !MCP_PROMPT.test(name));
     rest.push({
       name,
-      kind: skills.has(key) ? 'skill' : 'command',
+      kind: skill ? 'skill' : 'command',
+      ...(midMessage ? { midMessage: true as const } : {}),
       ...(terminal.has(key) ? { terminal: true, note: 'Claude Code lists this as a terminal command: it may not work here' } : {}),
       ...(d?.description ? { description: d.description } : {}),
       ...(d?.argumentHint ? { argumentHint: d.argumentHint } : {}),

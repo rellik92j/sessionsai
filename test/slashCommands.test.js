@@ -150,21 +150,60 @@ const detailInit = detailEvents.find((e) => e.type === 'system' && e.subtype ===
 
 test('initialize: each command’s description, argument hint and aliases; empty and odd fields and entries skipped', () => {
   const d = detailsFromInitialize(initializeReply.response.response);
-  assert.deepEqual(d['hello-cmd'], { description: 'A synthetic command for the fixture. (project)', argumentHint: '<name>' });
-  assert.deepEqual(d['demo-skill'], { description: 'A synthetic skill for the fixture. (project)' }, 'an empty argument hint is none');
+  assert.deepEqual(d['hello-cmd'], { description: 'A synthetic command for the fixture. (project)', argumentHint: '<name>', builtin: false });
+  assert.deepEqual(d['demo-skill'], { description: 'A synthetic skill for the fixture. (project)', builtin: false }, 'an empty argument hint is none');
   assert.deepEqual(d.clear.aliases, ['reset', 'new']);
+  assert.equal(d.clear.builtin, true);
   assert.deepEqual(d['code-review'].aliases, ['review']);
   assert.ok(d['code-review'].description.length <= MAX_DESCRIPTION && d['code-review'].description.length > MAX_DESCRIPTION - 5, 'a long description is cut');
   assert.ok(d['code-review'].description.endsWith('…'));
   assert.equal(d.model.aliases, undefined, 'its own name, a number and a name with a space are not aliases');
   assert.equal(d['demo-plugin:lint'].description, 'A synthetic plugin skill, on two lines. (plugin)', 'one line, trimmed');
-  assert.equal(d['odd-fields'], undefined, 'fields of another type: nothing to keep');
+  // Fields of another type are dropped; what is left says only that it is not built in.
+  assert.deepEqual(d['odd-fields'], { builtin: false });
   assert.equal(d['bad name'], undefined);
-  assert.equal(Object.keys(d).length, 10);
+  assert.equal(Object.keys(d).length, 11);
   assert.equal(detailsFromInitialize(undefined), undefined);
   assert.equal(detailsFromInitialize({ commands: 'compact' }), undefined, 'another shape');
   assert.equal(detailsFromInitialize({ models: [] }), undefined, 'no command list');
-  assert.deepEqual(detailsFromInitialize({ commands: [{ name: 'constructor' }, { name: 'compact', description: 'x' }] }), { compact: { description: 'x' } });
+  assert.deepEqual(detailsFromInitialize({ commands: [{ name: 'constructor' }, { name: 'compact', description: 'x', builtin: true }] }), {
+    constructor: { builtin: false },
+    compact: { description: 'x', builtin: true },
+  });
+  // Only `builtin: true` marks a built-in: another value counts as not marked.
+  assert.deepEqual(detailsFromInitialize({ commands: [{ name: 'odd', builtin: 'yes' }] }), { odd: { builtin: false } });
+});
+
+test('mid-message (SA-194): skills, and commands the reply lists without builtin; not built-ins, MCP prompts, or unknowns', () => {
+  const details = {
+    ...detailsFromInitialize(initializeReply.response.response),
+    ...detailsFromInitialize({ commands: [{ name: 'user-cmd', description: 'A synthetic user command' }, { name: 'demo-plugin:greet', description: '(demo-plugin) Greets' }, { name: 'mcp__docs__summarize', description: 'Summarize (MCP)' }] }),
+  };
+  const reported = withDetails(
+    { commands: [...commandsFromInit(detailInit).commands, 'user-cmd', 'demo-plugin:greet', 'mcp__docs__summarize', 'no-detail'], skills: commandsFromInit(detailInit).skills, terminal: ['color', 'focus'] },
+    details,
+  );
+  const mid = slashMenu('claude', reported).filter((c) => c.midMessage).map((c) => c.name);
+  // code-review is a built-in skill: offered, as skills were before.
+  assert.deepEqual(mid, ['demo-skill', 'hello-cmd', 'code-review', 'demo-plugin:lint', 'user-cmd', 'demo-plugin:greet']);
+  const by = Object.fromEntries(slashMenu('claude', reported).map((c) => [c.name, c]));
+  assert.equal(by['hello-cmd'].kind, 'command', 'still tagged a command');
+  assert.equal(by.compact.midMessage, undefined);
+  assert.equal(by.clear.midMessage, undefined, "Chat here's own row");
+  // Through storage and back, builtin stays, and so does what the menu offers.
+  const back = loadReported(JSON.parse(JSON.stringify(storeReported(undefined, '/work/demo', reported))), '/work/demo');
+  assert.deepEqual(back, reported);
+  assert.equal(back.details['hello-cmd'].builtin, false);
+  assert.equal(back.details.compact.builtin, true);
+  assert.deepEqual(slashMenu('claude', back).filter((c) => c.midMessage).map((c) => c.name), mid);
+  // A list stored before SA-194: details without builtin. Skills only, as before.
+  const old = { commands: ['demo-skill', 'hello-cmd', 'compact'], skills: ['demo-skill'], terminal: [], details: { 'demo-skill': { description: 'x (project)' }, 'hello-cmd': { description: 'y (project)', argumentHint: '<name>' }, compact: { description: 'z' } } };
+  const oldMenu = slashMenu('claude', normalizeReported(old));
+  assert.deepEqual(oldMenu.filter((c) => c.midMessage).map((c) => c.name), ['demo-skill']);
+  assert.equal(normalizeReported(old).details['hello-cmd'].builtin, undefined);
+  // So is a list with no details at all (before SA-142, an older CLI), and a stored builtin of another type is dropped.
+  assert.deepEqual(slashMenu('claude', commandsFromInit(detailInit)).filter((c) => c.midMessage).map((c) => c.name), ['demo-skill', 'code-review', 'demo-plugin:lint']);
+  assert.equal(normalizeReported({ commands: ['x'], skills: [], terminal: [], details: { x: { description: 'd', builtin: 'no' } } }).details.x.builtin, undefined);
 });
 
 test('the menu rows carry the description, argument hint and aliases; aliases Chat here handles itself are left out', () => {
@@ -359,7 +398,7 @@ test('an initialize reply alone gives the list: every valid name in order, with 
   // The reply does not say which are skills: those named as skills elsewhere are, matched without case.
   assert.deepEqual(r.skills, ['user-skill', 'probe-skill', 'demo-plugin:lint']);
   assert.deepEqual(r.terminal, ['color']);
-  assert.deepEqual(r.details['probe-cmd'], { description: 'A synthetic command for the fixture. (project)', argumentHint: '<name>' });
+  assert.deepEqual(r.details['probe-cmd'], { description: 'A synthetic command for the fixture. (project)', argumentHint: '<name>', builtin: false });
   assert.deepEqual(r.details['demo-plugin:lint'].aliases, ['lint']);
   // Stored and read back, it is the same list.
   assert.ok(sameReported(normalizeReported(JSON.parse(JSON.stringify(r))), r));
@@ -371,6 +410,54 @@ test('an initialize reply alone gives the list: every valid name in order, with 
   assert.equal(menu.find((c) => c.name === 'probe-cmd').kind, 'command');
   // With nothing known, every name is a command.
   assert.deepEqual(commandsFromInitialize(probeReply).skills, []);
+});
+
+// ---------- skills claude.ai syncs (SA-319) ----------
+
+const syncedReply = stream('synced-skills-probe.jsonl').find((e) => e.type === 'control_response').response.response;
+
+test('an initialize reply marks the skills claude.ai syncs: an anthropic-skills: name or alias, in any case', () => {
+  const r = commandsFromInitialize(syncedReply);
+  assert.deepEqual(r.commands, [
+    'team-notes',
+    'Shout-Skill',
+    'anthropic-skills:demo-writer',
+    'demo-writer:demo-writer',
+    'demo-plugin:fmt',
+    'synced-plugin:sync-cmd',
+    'odd-aliases',
+    'clear',
+  ]);
+  // The bare name with the prefixed alias, and the prefixed name a collision leaves, are both skills. The plugin's
+  // skill is not (only its folder says so), nor a plugin command, nor a synced plugin's command (same ending, no
+  // prefix), nor a command with other aliases.
+  assert.deepEqual(r.skills, ['team-notes', 'Shout-Skill', 'anthropic-skills:demo-writer']);
+  assert.deepEqual(r.terminal, []);
+  // In the menu, before any message.
+  const menu = slashMenu('claude', r);
+  assert.equal(menu.find((c) => c.name === 'team-notes').kind, 'skill');
+  assert.equal(menu.find((c) => c.name === 'anthropic-skills:demo-writer').kind, 'skill');
+  assert.equal(menu.find((c) => c.name === 'synced-plugin:sync-cmd').kind, 'command');
+  assert.equal(menu.find((c) => c.name === 'demo-plugin:fmt').kind, 'command');
+  // What else is known still counts, and a name is not marked twice.
+  const known = commandsFromInitialize(syncedReply, ['demo-writer:demo-writer', 'TEAM-NOTES']);
+  assert.deepEqual(known.skills, ['team-notes', 'Shout-Skill', 'anthropic-skills:demo-writer', 'demo-writer:demo-writer']);
+  // Stored and read back, it is the same list.
+  assert.ok(sameReported(normalizeReported(JSON.parse(JSON.stringify(r))), r));
+});
+
+test('an initialize reply with an odd synced-skill entry still lists the rest', () => {
+  const r = commandsFromInitialize({
+    commands: [
+      { name: 'ok-skill', aliases: ['anthropic-skills:ok-skill'] },
+      { name: 42, aliases: ['anthropic-skills:x'] },
+      { name: 'string-aliases', aliases: 'anthropic-skills:string-aliases' },
+      null,
+      { name: 'plain' },
+    ],
+  });
+  assert.deepEqual(r.commands, ['ok-skill', 'string-aliases', 'plain']);
+  assert.deepEqual(r.skills, ['ok-skill']);
 });
 
 test('an initialize reply without a commands list gives none', () => {

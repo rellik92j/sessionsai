@@ -236,6 +236,35 @@ test('renderMarkdown escapes HTML, highlights code, renders tables and lists', (
   assert.equal(escapeHtml(`"'&`), '&quot;&#39;&amp;');
 });
 
+test('file checkpoints: file-history-snapshot and file-history-delta records are skipped, and the session reads the same', () => {
+  // Shaped like a log of a process started with file checkpointing on (docs/dev/rewind-and-checkpoints.md section 1):
+  // a snapshot per prompt, a snapshot update, and a delta per file a turn touched, the last one stamped after the reply.
+  const text = fs.readFileSync(path.join(__dirname, 'fixtures', 'claude-code', 'file-history.jsonl'), 'utf8');
+  const lines = text.split('\n');
+  assert.equal(lines.filter((l) => l.includes('"type":"file-history-snapshot"')).length, 3);
+  assert.equal(lines.filter((l) => l.includes('"type":"file-history-delta"')).length, 2);
+  // Each file-history line becomes an empty record, so the line numbers a transcript keeps for tool results stay put.
+  const without = lines.map((l) => (l.includes('"type":"file-history-') ? '{}' : l)).join('\n');
+  const s = parseSession(text, 'f', 'p', 'id');
+  assert.equal(s.promptCount, 2);
+  assert.equal(s.title, 'Write one to notes.txt');
+  assert.deepEqual(s, parseSession(without, 'f', 'p', 'id'), 'title, counts, times and usage alike');
+  assert.deepEqual(parseTranscript(text), parseTranscript(without));
+  assert.equal(parseTranscript(text).filter((e) => e.role === 'user').length, 2);
+
+  // A cut-off or odd file-history record is skipped too, never a crash.
+  const odd = [
+    '{"type":"file-history-delta","messageId":"x","trackingPath":',
+    '{"type":"file-history-snapshot"}',
+    '{"type":"file-history-snapshot","snapshot":null,"isSnapshotUpdate":"yes","timestamp":42}',
+    '{"type":"file-history-delta","backup":7,"timestamp":"not a time"}',
+  ];
+  const mixed = [...lines.slice(0, 1), ...odd, ...lines.slice(1)].join('\n');
+  const blanks = [...lines.slice(0, 1), ...odd.map(() => '{}'), ...lines.slice(1)].join('\n');
+  assert.deepEqual(parseSession(mixed, 'f', 'p', 'id'), parseSession(blanks, 'f', 'p', 'id'));
+  assert.deepEqual(parseTranscript(mixed), parseTranscript(blanks));
+});
+
 test('Remote Control: the bridge-session records a log gets are skipped, and the turns read the same', () => {
   // Shaped like a log Remote Control was turned on and off in (claude-stream-json.md section 10): the record on, then
   // the clearing one with an empty id. Neither has a uuid or a message.

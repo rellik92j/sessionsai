@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'child_process';
 import { createHash, randomBytes } from 'crypto';
-import { existsSync, readdirSync, statSync } from 'fs';
+import { existsSync, statSync } from 'fs';
 import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
@@ -10,6 +10,7 @@ import {
   CHAT_IMAGE_TYPES,
   ChatImage,
   chatImages,
+  chatEnv,
   ChatMessage,
   CHAT_MODELS,
   ClaudeChat,
@@ -31,6 +32,10 @@ import {
   RECENT_WRITE_MS,
   RelayUnsent,
   remoteCommand,
+  REWIND_BUSY_REASON,
+  REWIND_ENDING_REASON,
+  REWIND_IN_FLIGHT_REASON,
+  REWIND_QUEUED_REASON,
   resolveClaudeExecutable,
   resolveExecutable,
   SessionChat,
@@ -38,7 +43,9 @@ import {
   userSetValue,
 } from './claudeChat';
 import { attentionMessage, chatAttention, ChatSeen } from './chatNotify';
+import { REWIND_BOTH, REWIND_ELSEWHERE_REASON, REWIND_TERMINAL_REASON, REWIND_TITLE, rewindConfirm, rewindDoneNotice } from './chatRewind';
 import { hoverDelay, hoverDelayAttr } from './tooltips';
+import { ReduceMotion, reduceMotionClass, reduceMotionSetting } from './motion';
 import { aliasResolvesTo, canonicalModel, claudeDefaults, ClaudeDefaults, effortCap, managedEffort, ModelReport, ownDefaults, ownDefaultsWanted, settingsFiles } from './claudeSettings';
 import { chatModes, chatSpeaker, chatStateMessage, liveTodos, NoticeButton, renderLive, renderTodos } from './chatView';
 import { COPILOT_EXECUTABLE, CopilotChat, DEFAULT_COPILOT_MODE, isCopilotMode } from './copilotChat';
@@ -102,6 +109,7 @@ import { diffFile } from './proposedEdit';
 import { imagesLabel, LoggedImage, LOGGED_IMAGE_TYPES, parseTranscript, SessionInfo, SubagentRun, TranscriptEntry, TranscriptPart, TurnStats } from './sessionParser';
 import { findSubagentRun, readNestedRuns, readSubagentRuns, runParent } from './sessionStore';
 import { commandsFromInitialize, fallbackReported, loadReported, ReportedCommands, sameReported, SlashCommand, slashMenu, storedKinds, storedNewest, storeReported, withMcpPrompts } from './slashCommands';
+import { skillFolders } from './skillFolders';
 import { debounceWithMaxWait, modelEffortHtml, modelEffortTitle, progressCounts, SubagentProgress, SubagentProgressReader, type ModelEffort } from './subagentProgress';
 import { parseTranscriptAndTasks } from './transcripts';
 import { diffBlocks, logSignature } from './transcriptUpdate';
@@ -177,6 +185,8 @@ interface TranscriptTab {
    * the box if the request is dropped (none for the button).
    */
   remoteStarting?: { text?: string };
+  /** A rewind is under way from this tab (SA-324): from the press until its requests are answered or it is cancelled. */
+  rewinding?: boolean;
   /** The permission mode the chat runs (or will run) in: a PermissionMode for Claude Code, a CopilotMode for Copilot CLI. */
   chatMode: string;
   /**
@@ -363,6 +373,7 @@ const SESSION_ACTIONS = new Set([
   'showTerminal',
   'chatToTerminal',
   'backToChat',
+  'chatRewind',
 ]);
 
 /** What a new session's tab ignores until its session has started (TranscriptTab.draft). */
@@ -382,6 +393,7 @@ const DRAFT_IGNORED = new Set([
   'showTerminal',
   'chatToTerminal',
   'backToChat',
+  'chatRewind',
 ]);
 
 /** `/rc` while messages wait for an ended chat: Remote Control is per process, and the new one has not started yet. */
@@ -417,6 +429,9 @@ export const NEW_SESSION_TITLE = 'New session';
 
 /** `/rc` in a new session's tab before its first message: there is no session for Remote Control to reach yet. */
 export const DRAFT_REMOTE_NOTICE = 'Remote Control can be turned on once this session has started. Send your first message, then turn it on.';
+
+/** A message sent while a rewind is under way (SA-324): it stays in the box. */
+export const REWIND_SEND_NOTICE = 'Not sent: a rewind is under way. Send it once the rewind has finished.';
 
 /** `/clear` (or `/reset`, `/new`) in a new session's tab before its first message. */
 export const DRAFT_CLEAR_NOTICE = 'This is a new session already, so there is nothing for /clear to clear. Type your first message.';
@@ -1628,7 +1643,8 @@ export class TranscriptPanels {
       return;
     }
     const kinds = storedKinds(this.storedCommands());
-    const reported = commandsFromInitialize(r.response, [...kinds.skills, ...skillFolders(cwd)], kinds.terminal);
+    const configDir = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
+    const reported = commandsFromInitialize(r.response, [...kinds.skills, ...skillFolders(cwd, configDir)], kinds.terminal);
     if (!reported) {
       logChat(`Commands probe in ${cwd}: the initialize reply has no commands list`);
       return;
@@ -1768,6 +1784,14 @@ export class TranscriptPanels {
     const value = sideWidthSetting();
     for (const tab of this.tabs()) {
       tab.panel.webview.postMessage({ type: 'sideWidth', value });
+    }
+  }
+
+  /** Applies a changed `workbench.reduceMotion` (VS Code's Reduce Motion) to the open tabs without rebuilding them. */
+  applyReduceMotion(): void {
+    const value = reduceMotionSetting();
+    for (const tab of this.tabs()) {
+      tab.panel.webview.postMessage({ type: 'reduceMotion', value });
     }
   }
 
@@ -2080,8 +2104,8 @@ export class TranscriptPanels {
         return;
       }
       if (msg?.command === 'mentionFiles') {
-        // The `@` menu's list (SA-124): the session's folder, listed when the page asks, never per keystroke.
-        if (!tab.run && isClaude(tab.session)) {
+        // The `@` menu's list (SA-124, SA-318): the session's folder, listed when the page asks, never per keystroke.
+        if (!tab.run && canChatHere(tab.session)) {
           const list = await listMentionFiles(projectPath(tab.session));
           if (!tab.disposed) {
             panelPost(tab, { type: 'mentionFiles', ...list });
@@ -2349,6 +2373,12 @@ export class TranscriptPanels {
           // The notice's Back to chat here (SA-218).
           await this.backToChat(tab);
           break;
+        case 'chatRewind':
+          // Rewind on a prompt (SA-324): the prompt's uuid, the latest prompt the page shows, and the prompt's text.
+          if (typeof msg.uuid === 'string' && msg.uuid) {
+            await this.chatRewind(tab, msg.uuid, typeof msg.seen === 'string' && msg.seen ? msg.seen : undefined, typeof msg.prompt === 'string' ? msg.prompt : '');
+          }
+          break;
         case 'checkLimits':
           if (!tab.run && isClaude(tab.session)) {
             await this.checkLimits();
@@ -2502,6 +2532,12 @@ export class TranscriptPanels {
     const session = tab.session;
     // Images go only to Claude Code: the page refuses them for any other session, so this is a second check.
     if (tab.run || !canChatHere(session) || (message.images?.length && !isClaude(session))) {
+      return false;
+    }
+    if (tab.rewinding) {
+      // A message now would land on the branch the rewind is about to leave (SA-324): it stays in the box.
+      tab.notice = REWIND_SEND_NOTICE;
+      this.postChat(tab);
       return false;
     }
     this.clearNotice(tab);
@@ -2750,6 +2786,77 @@ export class TranscriptPanels {
     return true;
   }
 
+  /**
+   * Rewind on the prompt `uuid` (SA-324): back to before it, in the chat's own process, with the files Claude changed
+   * since if the user asks. With no process up, one is started first, after the same checks as a first message. The
+   * dry run of `rewind_files` lists the files for the confirm, a VS Code modal; then the conversation goes first and
+   * the files after, as tested (docs/dev/rewind-and-checkpoints.md). The cut prompt's text goes back in the box. Refused,
+   * with the reason in the chat, when it cannot go (rewindState), also when that changed between the confirm and the
+   * request (ClaudeChat checks again before writing).
+   */
+  private async chatRewind(tab: TranscriptTab, uuid: string, seen: string | undefined, prompt: string): Promise<void> {
+    const state = this.rewindState(tab);
+    if (!state.offered) {
+      return;
+    }
+    if (state.why) {
+      tab.notice = `Can't rewind now: ${state.why}.`;
+      this.postChat(tab);
+      return;
+    }
+    e2eRecord({ event: 'rewind', session: tab.session.id, phase: 'start' });
+    this.clearNotice(tab);
+    tab.rewinding = true;
+    this.postChatState(tab);
+    try {
+      if (!tab.chat?.active && !(await this.mayStartChat(tab))) {
+        return;
+      }
+      if (tab.disposed) {
+        return;
+      }
+      const chat = this.tabChat(tab);
+      if (!(chat instanceof ClaudeChat) || !(await chat.readyForRewind())) {
+        return;
+      }
+      const dry = await chat.rewindFiles(uuid, true);
+      if (tab.disposed) {
+        return;
+      }
+      const now = chat.rewindRefusal();
+      if (now) {
+        // A turn started meanwhile (Remote Control, a hand-back): nothing is asked.
+        chat.rewindNotice(`Can't rewind now: ${now}.`, 'error');
+        return;
+      }
+      const background = unorphaned(tab.tasks ?? [], this.holders(tab.session)).length;
+      const ask = rewindConfirm(prompt, dry, tab.session.cwd, background);
+      e2eRecord({ event: 'rewind', session: tab.session.id, phase: 'confirm', buttons: ask.buttons, files: dry.filesChanged.length, canRewind: dry.canRewind });
+      const pick = await vscode.window.showWarningMessage(ask.message, { modal: true, detail: ask.detail }, ...ask.buttons);
+      if (!pick || tab.disposed) {
+        return;
+      }
+      const conversation = await chat.rewindConversation(uuid, seen);
+      if (!conversation.rewound) {
+        chat.rewindNotice(`Could not rewind: ${(conversation.error ?? '').replace(/\.?\s*$/, '.')}`, 'error');
+        return;
+      }
+      const files = pick === REWIND_BOTH ? await chat.rewindFiles(uuid, false) : undefined;
+      const done = rewindDoneNotice(files);
+      chat.rewindNotice(done.text, done.tone);
+      e2eRecord({ event: 'rewind', session: tab.session.id, phase: 'done', pick, files: files?.canRewind });
+      if (conversation.prefillText && !tab.disposed) {
+        // The cut prompt, to edit and send again, ahead of anything already typed (as Edit on a queued message).
+        panelPost(tab, { type: 'chatRestore', text: conversation.prefillText, focus: true, here: true });
+      }
+    } finally {
+      tab.rewinding = false;
+      if (!tab.disposed) {
+        this.postChat(tab);
+      }
+    }
+  }
+
   /** Takes the tab's own notice away, redrawing the pending part if one was showing. */
   private clearNotice(tab: TranscriptTab): void {
     if (tab.notice) {
@@ -2937,10 +3044,47 @@ export class TranscriptPanels {
           modelDefaultPickable: true,
         }
       : undefined;
+    const rewind = this.rewindState(tab);
     return {
       ...chatStateMessage(status, tab.chatMode, tab.waiting?.length ?? 0, !!tab.remoteStarting, shownModel(tab, probed), shownEffort(tab, effortSeed), defaults, tab.chatModeSeq, lastUsed),
       terminalOut: this.terminalOut.has(sessionKey(tab.session)),
+      // Kept flat, as every other field of the state is.
+      rewindOffered: rewind.offered,
+      rewindWhy: rewind.why,
+      rewinding: !!tab.rewinding,
     };
+  }
+
+  /**
+   * Whether the tab offers Rewind on its prompts (SA-324), and why it is greyed out now, if it is: a Claude Code session
+   * the tab can chat with, past its first prompt. Refused, never queued, while the chat cannot take a rewind
+   * (ClaudeChat.rewindRefusal), messages wait for an ended chat, Remote Control is turning on, or the session is open in a
+   * terminal or another Claude Code process. With no chat process up it is offered: the press starts one.
+   */
+  private rewindState(tab: TranscriptTab): { offered: boolean; why?: string } {
+    const session = tab.session;
+    if (tab.run || tab.draft || !isClaude(session) || !canChatHere(session)) {
+      return { offered: false };
+    }
+    const why = (): string | undefined => {
+      if (tab.rewinding) {
+        return REWIND_IN_FLIGHT_REASON;
+      }
+      if (this.terminalOut.has(sessionKey(session)) || (!tab.chat?.active && this.hooks.terminalFor?.(session))) {
+        return REWIND_TERMINAL_REASON;
+      }
+      if (this.liveElsewhere(session).length) {
+        return REWIND_ELSEWHERE_REASON;
+      }
+      if (tab.waiting?.length) {
+        return REWIND_QUEUED_REASON;
+      }
+      if (tab.ending || tab.remoteStarting || [...this.closing.values()].some((c) => c.key === sessionKey(session))) {
+        return tab.remoteStarting ? REWIND_BUSY_REASON : REWIND_ENDING_REASON;
+      }
+      return tab.chat instanceof ClaudeChat ? tab.chat.rewindRefusal() : undefined;
+    };
+    return { offered: true, why: why() };
   }
 
   /**
@@ -3953,6 +4097,7 @@ export class TranscriptPanels {
       tooltipJs: webview.asWebviewUri(vscode.Uri.joinPath(this.mediaUri, 'tooltip.js')).toString(),
       tooltipCss: webview.asWebviewUri(vscode.Uri.joinPath(this.mediaUri, 'tooltip.css')).toString(),
       hoverDelay: hoverDelay(),
+      reduceMotion: reduceMotionSetting(),
     };
     const parts = pageParts(session, entries, options);
     const shown = tab.shown;
@@ -4183,14 +4328,17 @@ function restoreMessages(messages: readonly ChatMessage[]) {
 const STAND_IN_ENV = 'SESSIONSAI_E2E_CLAUDE';
 
 /**
- * Starts a claude process without a shell: the chat, its keep-warm pings and the usage check. The e2e stand-in script
- * runs on VS Code's own Node. The folder goes through launchFolder here, whatever launch function gave it.
+ * Starts a claude process without a shell: the chat, its keep-warm pings and the usage, commands and defaults probes.
+ * `extra` holds variables to add to the inherited environment (chatEnv): only the chat passes any (its file
+ * checkpoints); without it the process inherits the environment unchanged. The e2e stand-in script runs on VS Code's
+ * own Node. The folder goes through launchFolder here, whatever launch function gave it.
  */
-function spawnChat(exe: string, args: string[], cwd: string | undefined) {
+function spawnChat(exe: string, args: string[], cwd: string | undefined, extra?: Readonly<Record<string, string>>) {
   cwd = cwd && launchFolder(cwd);
   const standIn = e2eEnv(STAND_IN_ENV);
   if (standIn && exe === standIn) {
-    const child = spawn(process.execPath, [standIn, ...args], { cwd, shell: false, windowsHide: true, stdio: 'pipe', env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } });
+    const env = { ...(extra ? chatEnv(process.env, extra) : process.env), ELECTRON_RUN_AS_NODE: '1' };
+    const child = spawn(process.execPath, [standIn, ...args], { cwd, shell: false, windowsHide: true, stdio: 'pipe', env });
     // The stand-in notes `start` once it runs; these say whether it was started at all, and how it ended (SA-293).
     const resume = args.indexOf('--resume');
     const session = resume >= 0 ? args[resume + 1] : null;
@@ -4199,7 +4347,9 @@ function spawnChat(exe: string, args: string[], cwd: string | undefined) {
     child.on('exit', (code, signal) => e2eRecord({ event: 'chat-exited', session, pid: child.pid ?? null, code, signal }));
     return child;
   }
-  return spawn(exe, args, { cwd, shell: false, windowsHide: true, stdio: 'pipe' });
+  return extra
+    ? spawn(exe, args, { cwd, shell: false, windowsHide: true, stdio: 'pipe', env: chatEnv(process.env, extra) })
+    : spawn(exe, args, { cwd, shell: false, windowsHide: true, stdio: 'pipe' });
 }
 
 /**
@@ -4213,23 +4363,6 @@ function commandsFolder(session: SessionInfo): string | undefined {
   }
   const n = path.normalize(folder).replace(/[\\/]+$/, '');
   return process.platform === 'win32' ? n.toLowerCase() : n;
-}
-
-/**
- * The names of the skills Claude Code finds in a folder by their folders: `.claude/skills/<name>` there, and `skills`
- * under CLAUDE_CONFIG_DIR (or ~/.claude). An `initialize` reply does not say which names are skills (SA-187), so these
- * help tell them from commands. A folder that cannot be read gives none.
- */
-function skillFolders(cwd: string): string[] {
-  const out: string[] = [];
-  for (const dir of [path.join(cwd, '.claude', 'skills'), path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'skills')]) {
-    try {
-      out.push(...readdirSync(dir, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name));
-    } catch {
-      // No such folder.
-    }
-  }
-  return out;
 }
 
 /** Where the chat process starts: claude.exe (never a shell shim) in the session's own folder, or why it cannot. */
@@ -4962,6 +5095,8 @@ interface HtmlOptions {
   tooltipCss?: string;
   /** VS Code's `workbench.hover.delay`, for tooltip.js. */
   hoverDelay?: number;
+  /** VS Code's `workbench.reduceMotion`; 'auto' (the system's setting) when omitted. */
+  reduceMotion?: ReduceMotion;
 }
 
 const CLAUDE_MARK = `<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><g stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M12 3.5v17M3.5 12h17M6 6l12 12M18 6L6 18"/></g></svg>`;
@@ -5356,8 +5491,11 @@ function renderEntry(
       : e.queued
         ? '<span class="pill" title="Sent while Claude was still working on an earlier prompt. Claude read it during that turn."><i class="codicon codicon-history"></i>sent mid-turn</span>'
         : '';
+    // Rewind (SA-324): on a Claude Code prompt with a record of its own, outside a subagent's run. The page shows it only
+    // in a tab that can Chat here, and greys it out with the reason while a rewind cannot go (rewindState).
+    const rewind = e.uuid && !speakers ? `<button type="button" class="msg-rewind" data-rewind="${escapeHtml(e.uuid)}" title="${REWIND_TITLE}" aria-label="${REWIND_TITLE}"><i class="codicon codicon-discard"></i></button>` : '';
     return body
-      ? `<div class="msg user" id="msg-${index}"><div class="msg-meta">${turnChip(e.turn)}${queued}${escapeHtml(speakers?.user ?? 'You')} ${time(e.timestamp)}</div><div class="bubble">${body}</div></div>`
+      ? `<div class="msg user" id="msg-${index}"><div class="msg-meta">${rewind}${turnChip(e.turn)}${queued}${escapeHtml(speakers?.user ?? 'You')} ${time(e.timestamp)}</div><div class="bubble">${body}</div></div>`
       : '';
   }
   if (e.role === 'peer') {
@@ -5441,8 +5579,10 @@ function composerData(session: SessionInfo, o: HtmlOptions) {
       commands: o.chat.commands ?? [],
       // The rows are another folder's, shown until this folder's own come (SA-187): the menu says so, and `/` asks.
       commandsProvisional: o.chat.commandsProvisional,
-      // The `@` menu of the folder's files (SA-124): Claude Code only, which reads a mentioned file in itself.
-      mentions: own === 'claude' || undefined,
+      // The `@` menu of the folder's files, named by the tool that reads the mentions: Claude Code reads a mentioned file
+      // in itself (SA-124); Copilot CLI attaches it for its model to open, and cannot take a path with a space (SA-318),
+      // so media/mentions.js leaves those out and never quotes.
+      mentions: own === 'claude' ? 'claude' : own === 'copilot-cli' ? 'copilot' : undefined,
       // The ⌃ menu's Continue in terminal (SA-218): a Claude Code session that has started.
       terminal: (own === 'claude' && !o.draft) || undefined,
       // Who works in the background, and who replies, for the message box's and the chat bar's wording.
@@ -5514,7 +5654,7 @@ function renderComposer(session: SessionInfo, o: HtmlOptions): string {
     </div>
     <div class="composer-menu" id="composer-menu" role="menu" hidden></div>${pickMenu}
     ${o.chat ? '<div class="composer-menu slash-menu" id="slash-menu" role="listbox" aria-label="Slash commands and skills" hidden></div>' : ''}
-    ${o.chat && !copilot ? '<div class="composer-menu slash-menu mention-menu" id="mention-menu" role="listbox" aria-label="Files and folders to mention" hidden></div>' : ''}
+    ${o.chat ? '<div class="composer-menu slash-menu mention-menu" id="mention-menu" role="listbox" aria-label="Files and folders to mention" hidden></div>' : ''}
   </div>
   <div class="composer-status" id="composer-status" aria-live="polite"></div>
 </footer>`;
@@ -5794,7 +5934,7 @@ export function renderSideSections(ins: SessionInsights, cwd: string, progress?:
       : '';
     const step =
       p?.running && p.step
-        ? `<span class="side-step"><i class="codicon codicon-loading codicon-modifier-spin"></i><span>${escapeHtml(p.step)}</span></span>`
+        ? `<span class="side-step"><i class="codicon codicon-loading codicon-modifier-spin" title="Running"></i><span>${escapeHtml(p.step)}</span></span>`
         : '';
     // Stopped before it handed back (SA-280): said in a tag on the title line.
     const stoppedTag = p?.stopped && !p.running ? '<span class="side-tag stopped" title="Stopped before it handed back its reply">Stopped</span>' : '';
@@ -6138,7 +6278,7 @@ function buildPage(session: SessionInfo, o: HtmlOptions, parts: PageParts): stri
 <link rel="stylesheet" href="${o.css}">
 ${o.tooltipCss ? `<link rel="stylesheet" href="${o.tooltipCss}">\n` : ''}<title>${escapeHtml(title)}</title>
 </head>
-<body class="line-${o.lineWidth ?? 'full'}${o.pinHeader ? ' header-pinned' : ''}${sub ? ' subagent-run' : ''}" data-session="${escapeHtml((session.key || session.id || '') + (sub ? `#${sub.agentId}` : ''))}"${o.adoptedFrom && !sub ? ` data-adopted-from="${escapeHtml(o.adoptedFrom)}"` : ''}${o.highlight?.length ? ` data-highlight="${escapeHtml(JSON.stringify(o.highlight))}"` : ''}${o.keepWarm?.view && !sub ? ` data-keep-warm-view="${escapeHtml(JSON.stringify(o.keepWarm.view))}"` : ''}${hoverDelayAttr(o.hoverDelay)}>
+<body class="line-${o.lineWidth ?? 'full'} ${reduceMotionClass(o.reduceMotion ?? 'auto')}${o.pinHeader ? ' header-pinned' : ''}${sub ? ' subagent-run' : ''}" data-session="${escapeHtml((session.key || session.id || '') + (sub ? `#${sub.agentId}` : ''))}"${o.adoptedFrom && !sub ? ` data-adopted-from="${escapeHtml(o.adoptedFrom)}"` : ''}${o.highlight?.length ? ` data-highlight="${escapeHtml(JSON.stringify(o.highlight))}"` : ''}${o.keepWarm?.view && !sub ? ` data-keep-warm-view="${escapeHtml(JSON.stringify(o.keepWarm.view))}"` : ''}${hoverDelayAttr(o.hoverDelay)}>
 <script nonce="${nonce}">document.body.style.zoom = '${zoom}'; document.body.style.setProperty('--zoom', '${zoom}'); document.body.dataset.sideWidth = '${sideWidth}';</script>
 <nav class="topbar">
   <div class="topbar-title">${mark}<span>${escapeHtml(title)}</span></div>

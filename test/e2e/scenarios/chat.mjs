@@ -561,12 +561,35 @@ const unseenFolderLog =
     ];
     return records.map((r) => JSON.stringify(r)).join('\n') + '\n';
   };
+/** Whether `dir` is the sandbox's work folder, the one folder a new session starts in. */
+const isWork = (ctx, dir) => path.resolve(dir).toLowerCase() === path.resolve(ctx.s.work).toLowerCase();
+
+/**
+ * Developer: Restart Extension Host, then waits for the sidebar to be drawn again. The extension forgets what it
+ * keeps in memory, as a new window would, and keeps what it stored (globalState).
+ */
+async function restartExtensionHost(ctx) {
+  const before = await sidebar(ctx);
+  await openCommandPalette(ctx.page);
+  await ctx.page.keyboard.type('Developer: Restart Extension Host');
+  const row = ctx.page.locator('.quick-input-list .monaco-list-row', { hasText: 'Restart Extension Host' }).first();
+  await row.waitFor({ state: 'visible', timeout: 10_000 });
+  await row.click();
+  await waitFor('the old sidebar to go', () => before.isDetached(), 30_000);
+  await sidebar(ctx);
+}
+
 /**
  * New Session, Chat Here from the sidebar, then `/e2e` before the first message: the work folder's skills and
- * commands, with descriptions, from the list an earlier chat stored for it or, run alone, from a probe. Nothing starts
- * a chat or writes a session.
+ * commands, with descriptions, from exactly one probe in the work folder (SA-191). The probe runs at most once per folder
+ * in a window (SA-193), so when an earlier scenario's `/` already probed the work folder, the extension host is
+ * restarted first, as a new window would start. The probe's reply has a plugin's skill and command: the skill is
+ * tagged skill before any message, from the plugin's folders. Nothing starts a chat or writes a session.
  */
 async function newSessionSlashMenu(ctx) {
+  if (probeEvents(ctx, 0).some((e) => e.event === 'commands-probe-start' && isWork(ctx, e.cwd))) {
+    await restartExtensionHost(ctx);
+  }
   const from = eventMark(ctx);
   const sessionFiles = claudeLogs(ctx);
   await sidebar(ctx);
@@ -574,21 +597,48 @@ async function newSessionSlashMenu(ctx) {
   const frame = await newSessionTab(ctx);
   await frame.click('#composer-input');
   await ctx.page.keyboard.type('/e2e');
-  await waitFor("the skill in the new tab's menu", async () => (await slashRow(await newSessionTab(ctx), '/e2e-skill'))?.note === 'Synthetic skill for the e2e run. (project)', 10_000);
+  // The plugin's skill is in the probe's reply only: neither a chat's list nor one stored has it.
+  await waitFor("the plugin's skill in the new tab's menu", async () => !!(await slashRow(await newSessionTab(ctx), '/e2e-plugin:e2e-plugin-skill')), 10_000);
   const g = await newSessionTab(ctx);
-  assert((await slashRow(g, '/e2e-skill')).kind === 'skill', `the skill row: ${JSON.stringify(await slashRow(g, '/e2e-skill'))}`);
+  const pluginSkill = await slashRow(g, '/e2e-plugin:e2e-plugin-skill');
+  assert(pluginSkill.kind === 'skill' && pluginSkill.note === '(e2e-plugin) Synthetic plugin skill for the e2e run.', `the plugin skill row: ${JSON.stringify(pluginSkill)}`);
+  const pluginCmd = await slashRow(g, '/e2e-plugin:e2e-plugin-cmd');
+  assert(pluginCmd?.kind === 'command', `the plugin command row: ${JSON.stringify(pluginCmd)}`);
+  const skill = await slashRow(g, '/e2e-skill');
+  assert(skill?.kind === 'skill' && skill.note === 'Synthetic skill for the e2e run. (project)', `the skill row: ${JSON.stringify(skill)}`);
   assert((await slashRow(g, '/e2e-command'))?.kind === 'command', 'the command is missing');
+  // A skill claude.ai syncs is in the probe's reply under its bare name, and its `anthropic-skills:` alias marks it.
+  const synced = await slashRow(g, '/e2e-synced-skill');
+  assert(synced?.kind === 'skill', `the synced skill row: ${JSON.stringify(synced)}`);
   assert(!(await slashFoot(g)), 'the menu says it is not confirmed');
-  // A probe, if one ran, ran in the work folder, once, and has exited.
+  // Exactly one probe, in the work folder, and it has exited.
   const started = probeEvents(ctx, from).filter((e) => e.event === 'commands-probe-start');
-  assert(started.length <= 1, `${started.length} probes started`);
-  if (started.length) {
-    assert(path.resolve(started[0].cwd).toLowerCase() === path.resolve(ctx.s.work).toLowerCase(), `the probe ran in ${started[0].cwd}`);
-    await waitFor('the probe to exit', () => probeEvents(ctx, from).some((e) => e.event === 'commands-probe-exit'), 10_000);
-  }
+  assert(started.length === 1, `${started.length} probes started`);
+  assert(isWork(ctx, started[0].cwd), `the probe ran in ${started[0].cwd}`);
+  await waitFor('the probe to exit', () => probeEvents(ctx, from).some((e) => e.event === 'commands-probe-exit'), 10_000);
+  assert(!probeEvents(ctx, from).some((e) => e.event === 'commands-probe-unexpected'), 'the probe was sent something other than initialize');
   assert(!events(ctx.s).some((e) => e.i >= from && e.event === 'start'), 'the menu started Claude Code');
   assert(JSON.stringify(claudeLogs(ctx)) === JSON.stringify(sessionFiles), 'a session log was written');
   await g.fill('#composer-input', '');
+}
+
+/**
+ * A plugin installed for the user as Claude Code keeps one under CLAUDE_CONFIG_DIR (docs/dev/claude-stream-json.md
+ * section 18): `plugins/installed_plugins.json` naming its folder in `plugins/cache`, which has its manifest, one skill
+ * folder and one command file. Returns the `plugins` folder, for the scenario to remove.
+ */
+function installE2ePlugin(ctx) {
+  const plugins = path.join(ctx.s.claudeConfig, 'plugins');
+  const dir = path.join(plugins, 'cache', 'e2e-market', 'e2e-plugin', '1.0.0');
+  mkdirSync(path.join(dir, '.claude-plugin'), { recursive: true });
+  writeFileSync(path.join(dir, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'e2e-plugin', description: 'Synthetic plugin for the e2e run.', version: '1.0.0' }));
+  mkdirSync(path.join(dir, 'skills', 'e2e-plugin-skill'), { recursive: true });
+  writeFileSync(path.join(dir, 'skills', 'e2e-plugin-skill', 'SKILL.md'), '---\nname: e2e-plugin-skill\ndescription: Synthetic plugin skill for the e2e run.\n---\nSay hello.\n');
+  mkdirSync(path.join(dir, 'commands'), { recursive: true });
+  writeFileSync(path.join(dir, 'commands', 'e2e-plugin-cmd.md'), '---\ndescription: Synthetic plugin command for the e2e run.\n---\nSay hello.\n');
+  const installed = { version: 2, plugins: { 'e2e-plugin@e2e-market': [{ scope: 'user', installPath: dir, version: '1.0.0', installedAt: new Date().toISOString(), lastUpdated: new Date().toISOString() }] } };
+  writeFileSync(path.join(plugins, 'installed_plugins.json'), JSON.stringify(installed, null, 2));
+  return plugins;
 }
 
 /** While this file is there, the stand-in started as the `/` menu's probe exits with an error before answering. */
@@ -1323,6 +1373,123 @@ const LIVE_SCENARIOS = [
     },
   },
   {
+    // SA-325: a running subagent row's spinner keeps turning through the redraws its log causes, and follows VS Code's
+    // Reduce Motion (workbench.reduceMotion) rather than the system's setting alone.
+    name: 'live-subagent-spinner',
+    prompt: 'E2E live elsewhere, the subagent row spinner',
+    async run(ctx) {
+      const live = goLive(ctx);
+      const projectDir = path.dirname(logPath(ctx.s, ctx.id));
+      for (const [rel, text] of Object.entries(liveRunFiles({ id: ctx.id, cwd: ctx.s.work }))) {
+        mkdirSync(path.dirname(path.join(projectDir, rel)), { recursive: true });
+        writeFileSync(path.join(projectDir, rel), text);
+      }
+      const runLog = path.join(projectDir, `${ctx.id}/subagents/agent-${LIVE_AGENT}.jsonl`);
+      const appendRun = (n, command) =>
+        appendFileSync(
+          runLog,
+          JSON.stringify({
+            isSidechain: true,
+            agentId: LIVE_AGENT,
+            sessionId: ctx.id,
+            cwd: ctx.s.work,
+            uuid: `${LIVE_AGENT}-${n}`,
+            timestamp: new Date().toISOString(),
+            type: 'assistant',
+            message: { id: `msg_e2e_spin_${n}`, type: 'message', role: 'assistant', model: 'claude-stand-in', content: [{ type: 'tool_use', id: `toolu_e2e_spin_${n}`, name: 'Bash', input: { command } }], stop_reason: 'tool_use', usage: { input_tokens: 10, output_tokens: 2 } },
+          }) + '\n',
+        );
+      const sel = `#side-body details[data-section="agents"] [data-agent="${LIVE_AGENT}"] .side-step .codicon-modifier-spin`;
+      /**
+       * The row's spinner: its step, whether it is the element `mark` was put on (a redraw replaces it), its CSS
+       * animation (play state, start time, how far it is against the page's clock), the glyph it shows and its
+       * tooltip, and the page's Reduce Motion class. Marks the element it read with `mark`.
+       */
+      const spinner = async (mark) =>
+        (await transcript(ctx)).evaluate(
+          ({ sel, mark }) => {
+            const el = document.querySelector(sel);
+            if (!el) return undefined;
+            const was = el.dataset.e2eMark;
+            el.dataset.e2eMark = mark;
+            const a = el.getAnimations().find((x) => typeof x.animationName === 'string');
+            const now = document.timeline.currentTime;
+            return {
+              step: el.closest('.side-step')?.textContent || '',
+              was: was ?? null,
+              playState: a?.playState ?? null,
+              startTime: a ? a.startTime : null,
+              // How far the animation is behind the page's clock: 0 when it runs from the page's time 0.
+              lag: a ? Math.round(now - a.currentTime) : null,
+              currentTime: a ? Math.round(a.currentTime) : null,
+              glyph: getComputedStyle(el, '::before').content,
+              tip: el.getAttribute('title') || el.getAttribute('data-tip') || '',
+              motion: [...document.body.classList].filter((c) => c.startsWith('reduce-motion-')).join(' '),
+            };
+          },
+          { sel, mark },
+        );
+      const turning = (s) => !!s && s.playState === 'running' && s.startTime === 0 && Math.abs(s.lag) <= 50;
+      // codicon-loading is U+EB19, an open arc; with motion reduced the page shows codicon-circle-filled (U+EA71).
+      const STILL = '""';
+      const settingsFile = path.join(ctx.s.userData, 'User', 'settings.json');
+      const setReduceMotion = (value) => {
+        const settings = JSON.parse(readFileSync(settingsFile, 'utf8'));
+        if (value === undefined) delete settings['workbench.reduceMotion'];
+        else settings['workbench.reduceMotion'] = value;
+        writeFileSync(settingsFile, JSON.stringify(settings, null, 2));
+      };
+      const motionIs = (cls) => waitFor(`the page's class to be ${cls}`, async () => (await spinner('m'))?.motion === cls, 10_000);
+      try {
+        await openTranscript(ctx);
+        await waitFor('the transcript notice to list the subagent', async () => (await noticeText(ctx)).includes(SUBAGENT), 20_000);
+        const frame = await transcript(ctx);
+        if (!(await frame.$eval('body', (b) => b.classList.contains('side-open')))) await frame.click('#side-toggle');
+        await waitFor('the row to show its spinner', async () => (await spinner('0'))?.step === 'Writing…', 10_000);
+        let s = await spinner('0');
+        assert(s.motion === 'reduce-motion-auto', `the page's Reduce Motion class: ${JSON.stringify(s)}`);
+        assert(turning(s), `the spinner is not turning on the page's clock before any update: ${JSON.stringify(s)}`);
+        // Two updates to the run's log: each redraws the side panel, and the new spinner carries on where the old one was.
+        for (const [n, command] of [[3, 'npm test'], [4, 'npm run lint']]) {
+          appendRun(n, command);
+          await waitFor(`the row to show "Bash: ${command}"`, async () => (s = await spinner(String(n)))?.step === `Bash: ${command}`, 15_000);
+          assert(turning(s), `after update ${n - 2}, the spinner restarted or stopped: ${JSON.stringify(s)}`);
+          assert(s.glyph !== STILL && s.tip === 'Running', `after update ${n - 2}, the spinner's glyph or tooltip: ${JSON.stringify(s)}`);
+        }
+        // The system asks for reduced motion and VS Code's setting is auto (its default): a still circle, not an arc.
+        await ctx.page.emulateMedia({ reducedMotion: 'reduce' });
+        await waitFor('the spinner to stand still as a circle', async () => {
+          s = await spinner('r');
+          return s && s.playState === null && s.glyph === STILL;
+        }, 5_000).catch((e) => {
+          throw new Error(`${e.message}: ${JSON.stringify(s)}`);
+        });
+        assert(s.tip === 'Running', `reduced, the still icon's tooltip: ${JSON.stringify(s)}`);
+        // workbench.reduceMotion off: VS Code's setting wins over the system's, so it turns again, on the page's clock.
+        setReduceMotion('off');
+        await motionIs('reduce-motion-off');
+        await waitFor('the spinner to turn again with Reduce Motion off', async () => turning((s = await spinner('o'))) && s.glyph !== STILL, 5_000).catch((e) => {
+          throw new Error(`${e.message}: ${JSON.stringify(s)}`);
+        });
+        // workbench.reduceMotion on: still, whatever the system says.
+        await ctx.page.emulateMedia({ reducedMotion: 'no-preference' });
+        setReduceMotion('on');
+        await motionIs('reduce-motion-on');
+        await waitFor('the spinner to stand still with Reduce Motion on', async () => {
+          s = await spinner('n');
+          return s && s.playState === null && s.glyph === STILL;
+        }, 5_000).catch((e) => {
+          throw new Error(`${e.message}: ${JSON.stringify(s)}`);
+        });
+      } finally {
+        await ctx.page.emulateMedia({ reducedMotion: 'no-preference' }).catch(() => {});
+        setReduceMotion(undefined);
+        await motionIs('reduce-motion-auto').catch(() => {});
+        live.exit();
+      }
+    },
+  },
+  {
     // SA-286: a long session's running subagent is the 11th row, past the 8 Session details shows; it goes first
     // under Running, and goes back to its place in the order once it has finished and the pointer has left.
     name: 'live-subagents-running-past-eight',
@@ -1630,6 +1797,219 @@ const terminalKeyboard = (ctx) =>
     return el.closest('.part.panel') ? 'panel' : el.closest('.part.editor') ? 'editor' : 'elsewhere';
   });
 
+// ---------- Rewind on a prompt (SA-324) ----------
+
+/** The Rewind button of the logged prompt whose text has `needle`. */
+const rewindButton = (needle) => `.conversation .msg.user:has-text(${JSON.stringify(needle)}) .msg-rewind`;
+/** The Rewind button of the logged prompt with `needle`, as the page has it: greyed out, and what its tooltip says. */
+const rewindShown = async (ctx, needle) =>
+  (await transcript(ctx)).evaluate((n) => {
+    const msg = [...document.querySelectorAll('.conversation .msg.user')].find((m) => (m.textContent || '').includes(n));
+    const b = msg?.querySelector('.msg-rewind');
+    return b ? { shown: getComputedStyle(b).display !== 'none', disabled: b.getAttribute('aria-disabled') === 'true', tip: b.getAttribute('data-tip') || b.title || '' } : null;
+  }, needle);
+/** The logged prompts' texts, top to bottom, and whether the "Rewound" line is drawn. */
+const loggedPrompts = async (ctx) =>
+  (await transcript(ctx)).evaluate(() => ({
+    prompts: [...document.querySelectorAll('.conversation .msg.user:not(.chat-pending) .bubble')].map((b) => (b.textContent || '').trim()),
+    rewound: [...document.querySelectorAll('.conversation .divider.system')].some((d) => /Rewound/.test(d.textContent || '')),
+  }));
+/** Presses Rewind on the logged prompt with `needle`, waits for the confirm, and returns its text and buttons. */
+async function rewindConfirmShown(ctx, needle) {
+  await waitInTranscript(ctx, rewindButton(needle), `the Rewind button on "${needle}"`, 15_000);
+  let shown;
+  await waitFor(`Rewind on "${needle}" to be offered`, async () => (shown = await rewindShown(ctx, needle))?.shown && !shown.disabled, 15_000).catch((e) => {
+    throw new Error(`${e.message}: ${JSON.stringify(shown)}`);
+  });
+  await click(ctx, rewindButton(needle));
+  const box = await modal(ctx, 'Rewind to before this prompt?');
+  const buttons = (await box.locator('.monaco-button').allTextContents()).map((t) => t.trim()).filter(Boolean);
+  return { box, text: (await box.textContent()) || '', buttons };
+}
+const rewindEvents = (ctx) => events(ctx.s, ctx.id).filter((e) => e.event === 'rewind-files' || e.event === 'rewind-conversation');
+
+const REWIND_SCENARIOS = [
+  {
+    // The latest prompt, conversation and code: the confirm lists the file Claude edited, the edit is undone, the
+    // prompt leaves the transcript for the "Rewound" line, and its text is back in the box. The stand-in gets the dry
+    // run, then the conversation, then the files.
+    name: 'rewind-latest-conversation-and-code',
+    prompt: 'E2E rewind the latest prompt with its code',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      const prompt = 'Edit file notes, please.';
+      await send(frame, prompt);
+      const asked = await waitEvent(ctx.s, ctx.id, 'edit-asked');
+      await click(ctx, '#chat-live .chat-permission.active button[data-perm="allow"]');
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
+      assert(readFileSync(asked.file, 'utf8') === 'alpha\nhello world\nomega\n', 'the edit did not change the file');
+      await waitFor('the prompt in the logged conversation', () => logged(ctx, prompt), 15_000);
+      const shown = await rewindShown(ctx, prompt);
+      assert(shown && shown.shown && !shown.disabled, `the Rewind button: ${JSON.stringify(shown)}`);
+      const { box, text, buttons } = await rewindConfirmShown(ctx, prompt);
+      assert(text.includes(path.basename(asked.file)), `the confirm does not list the file: ${text}`);
+      assert(text.includes('+1 −1 lines'), `the confirm does not give the line counts: ${text}`);
+      assert(text.includes('Changes made by shell commands are not undone.'), `the confirm does not say shell changes stay: ${text}`);
+      assert(buttons[0] === 'Conversation and Code' && buttons.includes('Conversation Only'), `the buttons: ${buttons.join(', ')}`);
+      await box.locator('.monaco-button', { hasText: 'Conversation and Code' }).first().click();
+      await waitEvent(ctx.s, ctx.id, 'rewind', (e) => e.phase === 'done', 10_000);
+      assert(readFileSync(asked.file, 'utf8') === 'alpha\nhelo world\nomega\n', `the file was not put back: ${JSON.stringify(readFileSync(asked.file, 'utf8'))}`);
+      const order = rewindEvents(ctx).map((e) => (e.event === 'rewind-files' ? `files${e.dryRun ? '-dry' : ''}` : 'conversation'));
+      assert(JSON.stringify(order) === JSON.stringify(['files-dry', 'conversation', 'files']), `the stand-in got: ${order.join(', ')}`);
+      await waitFor('the prompt to leave the transcript for the Rewound line', async () => {
+        const l = await loggedPrompts(ctx);
+        return l.rewound && !l.prompts.some((p) => p.includes(prompt));
+      }, 15_000);
+      await waitFor('the prompt back in the box', async () => (await composerText(ctx)) === prompt, 5_000);
+      assert(/restored the files/.test(await liveText(ctx)), `the chat says: ${await liveText(ctx)}`);
+      assert(events(ctx.s, ctx.id).filter((e) => e.event === 'start').length === 1, 'a second chat process started');
+      await (await transcript(ctx)).fill('#composer-input', '');
+    },
+  },
+  {
+    // An earlier prompt, conversation only, from a tab whose chat has ended: the rewind starts a process for itself,
+    // names the latest prompt the page shows (Claude Code refuses an earlier process's prompt without it), and leaves
+    // the files alone. The next message goes on the new branch.
+    name: 'rewind-earlier-conversation-only',
+    prompt: 'E2E rewind an earlier prompt, conversation only',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      const first = 'Remember the word apple.';
+      const second = 'Remember the word banana.';
+      const turnEnds = () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length;
+      for (const [k, text] of [first, second].entries()) {
+        await send(await transcript(ctx), text);
+        await waitFor(`turn ${k + 1} to end`, () => turnEnds() > k, 30_000);
+        await waitFor(`"${text}" in the logged conversation`, () => logged(ctx, text), 30_000);
+        await waitFor('the chat to be idle', async () => /^Ready/.test(await chatState(ctx)), 30_000);
+      }
+      await click(ctx, '#chat-end');
+      await waitEvent(ctx.s, ctx.id, 'exit', undefined, 15_000);
+      const prompts = events(ctx.s, ctx.id).filter((e) => e.event === 'turn-start').length;
+      assert(prompts === 2, `the stand-in ran ${prompts} turns`);
+      const { box, text, buttons } = await rewindConfirmShown(ctx, first);
+      assert(text.includes('Claude changed no files since this prompt.'), `the confirm says: ${text}`);
+      assert(JSON.stringify(buttons.filter((b) => b !== 'Cancel')) === JSON.stringify(['Conversation Only']), `the buttons: ${buttons.join(', ')}`);
+      await box.locator('.monaco-button', { hasText: 'Conversation Only' }).first().click();
+      await waitEvent(ctx.s, ctx.id, 'rewind', (e) => e.phase === 'done', 15_000);
+      const starts = events(ctx.s, ctx.id).filter((e) => e.event === 'start');
+      assert(starts.length === 2, `${starts.length} chat processes started, not a second one for the rewind`);
+      const conv = events(ctx.s, ctx.id).find((e) => e.event === 'rewind-conversation');
+      assert(conv?.rewound && typeof conv.lastSeen === 'string', `the conversation rewind: ${JSON.stringify(conv)}`);
+      assert(!rewindEvents(ctx).some((e) => e.event === 'rewind-files' && !e.dryRun), 'Conversation Only restored files');
+      await waitFor('only the first prompt left, with the Rewound line', async () => {
+        const l = await loggedPrompts(ctx);
+        return l.rewound && !l.prompts.some((p) => p.includes(first) || p.includes(second)) && l.prompts.some((p) => p.includes(ctx.title));
+      }, 15_000);
+      await waitFor('the cut prompt back in the box', async () => (await composerText(ctx)) === first, 5_000);
+      // Sent again, changed: it goes on the new branch, parented where the cut prompt was.
+      const cut = logText(ctx.s, ctx.id).split('\n').filter(Boolean).map((l) => JSON.parse(l)).find((r) => r.type === 'user' && r.message?.content === first);
+      const again = 'Remember the word cherry.';
+      await send(await transcript(ctx), again);
+      await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text === again, 15_000);
+      await waitFor('the new prompt in the log', () => logText(ctx.s, ctx.id).includes(again), 10_000);
+      const sent = logText(ctx.s, ctx.id).split('\n').filter(Boolean).map((l) => JSON.parse(l)).find((r) => r.type === 'user' && r.message?.content === again);
+      assert(sent.parentUuid === cut.parentUuid, `the new prompt is parented on ${sent.parentUuid}, not ${cut.parentUuid}`);
+      await waitFor('the new turn to end', () => turnEnds() === 3, 30_000);
+      await waitFor('the new prompt in the transcript, under the first', async () => (await loggedPrompts(ctx)).prompts.some((p) => p.includes(again)), 15_000);
+    },
+  },
+  {
+    // A prompt with no file checkpoint (made before checkpoints were on): the confirm says why the code can't go back
+    // and offers Conversation Only. Cancel changes nothing.
+    name: 'rewind-no-checkpoint',
+    prompt: 'E2E rewind a prompt made before file checkpoints',
+    async run(ctx) {
+      await openTranscript(ctx);
+      await chatHere(await transcript(ctx));
+      const { box, text, buttons } = await rewindConfirmShown(ctx, ctx.title);
+      assert(text.includes("Code can't be restored for this prompt: it was made before SessionsAI turned file checkpoints on"), `the confirm says: ${text}`);
+      assert(JSON.stringify(buttons.filter((b) => b !== 'Cancel')) === JSON.stringify(['Conversation Only']), `the buttons: ${buttons.join(', ')}`);
+      await box.locator('.monaco-button', { hasText: 'Cancel' }).first().click();
+      await waitFor('the confirm to close', async () => !(await box.isVisible()), 5_000);
+      await new Promise((r) => setTimeout(r, 1_000));
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'rewind-conversation'), 'Cancel rewound the conversation');
+      assert((await composerText(ctx)) === '', `the box holds "${await composerText(ctx)}"`);
+      assert((await loggedPrompts(ctx)).prompts.some((p) => p.includes(ctx.title)), 'the prompt left the transcript');
+      const shown = await rewindShown(ctx, ctx.title);
+      assert(shown && !shown.disabled, `the Rewind button after Cancel: ${JSON.stringify(shown)}`);
+    },
+  },
+  {
+    // Refused, never queued: greyed out with the reason while a turn runs, and while a message waits for the ended
+    // chat. The stand-in is never asked.
+    name: 'rewind-refused-while-busy',
+    prompt: 'E2E rewind while Claude is replying',
+    async run(ctx) {
+      await endMidReply(ctx, 'Tell me twelve lines.');
+      await waitFor('Rewind greyed out while the reply finishes', async () => {
+        const s = await rewindShown(ctx, ctx.title);
+        return s?.disabled && /Wait for/.test(s.tip);
+      }, 5_000);
+      await sendWhileFinishing(ctx, 'And then this.');
+      await waitFor('Rewind greyed out while a message waits', async () => {
+        const s = await rewindShown(ctx, ctx.title);
+        return s?.disabled && s.tip.includes('Send or remove the queued messages first');
+      }, 5_000);
+      // Forced: a greyed-out button is aria-disabled, which Playwright would wait on. The page ignores the press.
+      await (await transcript(ctx)).click(rewindButton(ctx.title), { force: true });
+      await new Promise((r) => setTimeout(r, 500));
+      assert(!(await ctx.page.locator('.monaco-dialog-box').isVisible()), 'a confirm opened while the chat was busy');
+      await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text === 'And then this.', 30_000);
+      await waitFor('Rewind greyed out during the next turn', async () => {
+        const s = await rewindShown(ctx, ctx.title);
+        return s?.disabled && s.tip.includes('Wait for Claude to finish, or press Stop');
+      }, 10_000);
+      await waitFor('the chat to be idle', async () => /^Ready/.test(await chatState(ctx)), 30_000);
+      await waitFor('Rewind to be offered once idle', async () => (await rewindShown(ctx, ctx.title))?.disabled === false, 10_000);
+      assert(!rewindEvents(ctx).length, 'the stand-in was asked to rewind');
+    },
+  },
+  {
+    // Background shells still running while the chat is idle: Rewind is offered, and the confirm says their results
+    // land after it.
+    name: 'rewind-background-tasks-warned',
+    prompt: 'E2E rewind with background shells still running',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      const prompt = 'Start two background shells to watch the notes.';
+      await send(frame, prompt);
+      await waitEvent(ctx.s, ctx.id, 'shells-running', undefined, 20_000);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 20_000);
+      await waitFor('the two shells in the Live notice', async () => (await (await transcript(ctx)).locator('#live-elsewhere:not([hidden]) .live-tasks li').count()) === 2, 15_000);
+      await waitFor('the chat to be idle', async () => /^Ready/.test(await chatState(ctx)), 15_000);
+      const { box, text } = await rewindConfirmShown(ctx, prompt);
+      assert(text.includes('2 background tasks of this session are still running: their results land after the rewind.'), `the confirm says: ${text}`);
+      await box.locator('.monaco-button', { hasText: 'Cancel' }).first().click();
+      await waitFor('the confirm to close', async () => !(await box.isVisible()), 5_000);
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'rewind-conversation'), 'Cancel rewound the conversation');
+    },
+  },
+  {
+    // The session open in a terminal: Rewind is greyed out and says to use /rewind there; pressing it starts nothing.
+    name: 'rewind-terminal-open',
+    prompt: 'E2E rewind while a terminal has the session',
+    async run(ctx) {
+      await sidebarMenu(ctx, 'Resume Session');
+      await waitEvent(ctx.s, ctx.id, 'terminal-resume', undefined, 20_000);
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await waitFor('Rewind greyed out with the terminal reason', async () => {
+        const s = await rewindShown(ctx, ctx.title);
+        return s?.shown && s.disabled && s.tip.includes('This session is open in a terminal: use /rewind there');
+      }, 10_000);
+      // Forced: a greyed-out button is aria-disabled, which Playwright would wait on. The page ignores the press.
+      await (await transcript(ctx)).click(rewindButton(ctx.title), { force: true });
+      await new Promise((r) => setTimeout(r, 1_000));
+      assert(!(await ctx.page.locator('.monaco-dialog-box').isVisible()), 'a confirm opened');
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'start'), 'a chat process started next to the terminal');
+    },
+  },
+];
+
 /** Sets the status the stand-in terminal's registry file gives its process: 'busy' or 'idle'. */
 function terminalStatus(up, status) {
   const entry = JSON.parse(readFileSync(up.entry, 'utf8'));
@@ -1918,6 +2298,38 @@ const COPILOT_SCENARIOS = [
       await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
       assert(copilotUsers(ctx).at(-1) === text, `the log has ${JSON.stringify(copilotUsers(ctx).at(-1))}`);
       assert(!starts(ctx)[0].args.some((a) => a.includes('PATH') || a.includes('tick')), 'the message was on the command line');
+    },
+  },
+  {
+    // SA-318: the @ menu in a Copilot CLI tab, without the paths Copilot CLI cannot take (a space ends its mentions).
+    name: 'copilot-mention-menu',
+    source: COPILOT,
+    prompt: 'E2E Copilot the @ menu',
+    async run(ctx) {
+      writeMentionFiles(ctx);
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      const f = await transcript(ctx);
+      await f.click('#composer-input');
+      await ctx.page.keyboard.type('Read @ment');
+      await waitFor('the @ menu to open', () => mentionOpen(ctx), 10_000);
+      const rows = await mentionRows(ctx);
+      assert(rows.includes('mention-notes.md'), `the rows: ${JSON.stringify(rows)}`);
+      assert(!rows.some((p) => /\s/.test(p)), `a path with a space is offered: ${JSON.stringify(rows)}`);
+      assert(!rows.includes('mention docs/'), `the spaced folder is offered: ${JSON.stringify(rows)}`);
+      // Picking puts `@path ` in the box, unquoted; nothing is sent.
+      await ctx.page.keyboard.type('-no');
+      await waitFor('the list to filter', async () => (await mentionActive(ctx)) === 'mention-notes.md', 5_000);
+      await ctx.page.keyboard.press('Enter');
+      await waitFor('Enter to pick', async () => (await composerText(ctx)) === 'Read @mention-notes.md ', 3_000);
+      assert(!(await mentionOpen(ctx)), 'the menu stayed open after Enter');
+      assert(!events(ctx.s, ctx.id).some((e) => !isExtensionTrace(e)), 'picking from the menu started Copilot');
+      // Sent, the stand-in gets the mention as picked.
+      await ctx.page.keyboard.type('please');
+      await f.press('#composer-input', 'Enter');
+      const got = await waitEvent(ctx.s, ctx.id, 'turn-start', undefined, 15_000);
+      assert(got.text === 'Read @mention-notes.md please', `the stand-in got ${JSON.stringify(got.text)}`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
     },
   },
   {
@@ -5017,12 +5429,14 @@ const SCENARIOS = [
       const names = async () => JSON.stringify((await slashRows(ctx)).map((r) => r.name));
       const cursor = () => f.$eval('#composer-input', (el) => el.selectionStart);
       await f.click('#composer-input');
-      // A `/` after a word offers the skills only (SA-188): Claude Code runs a command only at the start of a message.
+      // A `/` after a word offers the skills and the folder's own command (SA-188, SA-194): Claude loads those itself,
+      // and runs a built-in command only at the start of a message.
       await ctx.page.keyboard.type('Please use /');
       await waitFor('the / menu to open mid-message', () => slashOpen(ctx), 5_000);
+      // The command joins once the initialize reply's details have come, which say it is not built in.
+      await waitFor('the mid-message rows', async () => (await names()) === JSON.stringify(['/e2e-skill-notes', '/e2e-skill', '/e2e-command']), 5_000);
       const rows = await slashRows(ctx);
-      assert(rows.length && rows.every((r) => r.kind === 'skill'), `the mid-message menu lists more than skills: ${JSON.stringify(rows)}`);
-      assert(JSON.stringify(rows.map((r) => r.name)) === JSON.stringify(['/e2e-skill-notes', '/e2e-skill']), `the mid-message rows: ${JSON.stringify(rows)}`);
+      assert(JSON.stringify(rows.map((r) => r.kind)) === JSON.stringify(['skill', 'skill', 'command']), `the mid-message rows: ${JSON.stringify(rows)}`);
       // Typing filters; Enter puts the name in place of the word, the text before it kept, nothing sent.
       await ctx.page.keyboard.type('e2e-sk');
       await waitFor('the list to filter', async () => (await names()) === JSON.stringify(['/e2e-skill-notes', '/e2e-skill']), 3_000);
@@ -5032,8 +5446,14 @@ const SCENARIOS = [
       await waitFor('Enter to pick mid-message', async () => (await composerText(ctx)) === 'Please use /e2e-skill ', 3_000);
       assert(!(await slashOpen(ctx)), 'the menu stayed open after Enter');
       assert((await cursor()) === 'Please use /e2e-skill '.length, `the cursor is at ${await cursor()}`);
-      // A built-in command does not show mid-message: nothing matches, so no menu.
+      // The built-in commands (/compact, /context, /color) do not show mid-message; the folder's own command does, and
+      // Enter picks it.
       await ctx.page.keyboard.type('then /co');
+      await waitFor('only the own command for /co', async () => (await names()) === JSON.stringify(['/e2e-command']), 3_000);
+      await ctx.page.keyboard.press('Enter');
+      await waitFor('Enter to pick the command mid-message', async () => (await composerText(ctx)) === 'Please use /e2e-skill then /e2e-command ', 3_000);
+      // A built-in command alone matches nothing mid-message, so no menu.
+      await ctx.page.keyboard.type('and /compa');
       await new Promise((r) => setTimeout(r, 300));
       assert(!(await slashOpen(ctx)), 'the menu opened for a built-in command mid-message');
       // At the end of a line with more lines below: the space goes in before the line break, and the cursor stays on
@@ -5241,14 +5661,19 @@ const SCENARIOS = [
     name: 'slash-menu-new-session',
     prompt: 'E2E the / menu in a new session tab',
     async run(ctx) {
-      // The user's own skill folder, as Claude Code keeps it under CLAUDE_CONFIG_DIR: it tells the skill from the
-      // commands when a probe gives the list.
+      // The user's own skill folder, as Claude Code keeps it under CLAUDE_CONFIG_DIR, and a plugin of theirs: they tell
+      // the skills from the commands when a probe gives the list. A skill claude.ai syncs for them sits beside it in
+      // `skills/synced/<account>/` (SA-319), with Claude Code's own dot folder next to it.
       const userSkills = path.join(ctx.s.claudeConfig, 'skills');
       mkdirSync(path.join(userSkills, 'e2e-skill'), { recursive: true });
+      mkdirSync(path.join(userSkills, 'synced', 'e2e-account', 'e2e-synced-skill'), { recursive: true });
+      mkdirSync(path.join(userSkills, 'synced', 'e2e-account', '.staging'), { recursive: true });
+      const plugins = installE2ePlugin(ctx);
       try {
         await newSessionSlashMenu(ctx);
       } finally {
         rmSync(userSkills, { recursive: true, force: true });
+        rmSync(plugins, { recursive: true, force: true });
       }
     },
   },
@@ -6771,6 +7196,7 @@ const SCENARIOS = [
     },
   },
   ...TERMINAL_ROUND_TRIP_SCENARIOS,
+  ...REWIND_SCENARIOS,
   ...LIVE_SCENARIOS,
   ...COPILOT_SCENARIOS,
 ];

@@ -1,4 +1,4 @@
-// The `@` menu's text handling in Chat here's message box (SA-124): where an `@` mention is being typed, how the menu
+// The `@` menu's text handling in Chat here's message box (SA-124; Copilot CLI tabs too, SA-318): where an `@` mention is being typed, how the menu
 // ranks the folder's files for it, and what picking one puts in the box; and the same for a `/word` of the `/` menu
 // (SA-188). No DOM here: the page loads it before
 // transcript.js (as `window.SessionsMentions`), and test/fileMentions.test.js requires it as a module.
@@ -21,21 +21,33 @@
     return { start: m.index + m[1].length, query: m[2].replace(/^"/, '') };
   }
 
-  /** `@path`, or `@"path"` when it has a space, as Claude Code reads it (docs/dev/claude-stream-json.md section 19). */
-  function mentionText(rel) {
-    return /\s/.test(rel) ? `@"${rel}"` : `@${rel}`;
+  /**
+   * `@path` as the tab's tool reads it. Claude Code (`'claude'`, the default) takes `@"path"` for a path with a space
+   * (docs/dev/claude-stream-json.md section 19); Copilot CLI (`'copilot'`) has no quoting, so its mention is always bare
+   * (docs/dev/copilot-chat.md, "`@path` mentions").
+   */
+  function mentionText(rel, tool) {
+    return tool !== 'copilot' && /\s/.test(rel) ? `@"${rel}"` : `@${rel}`;
+  }
+
+  /**
+   * The entries the tab's tool can take as a mention. Copilot CLI ends a mention at whitespace or a second `@`, with no
+   * way to quote or escape either, so a path holding one is left out; Claude Code takes every path.
+   */
+  function mentionable(entries, tool) {
+    return tool === 'copilot' ? entries.filter((p) => !/[\s@]/.test(p)) : entries;
   }
 
   /**
    * The text with the mention typed from `start` to `cursor` (and whatever of the same word runs on after the cursor)
-   * replaced by `rel`'s mention and a space: `{ text, cursor }`, the cursor just after the space. A folder's trailing
-   * `/` is dropped, as Claude Code takes the folder by its name.
+   * replaced by `rel`'s mention (`mentionText` for `tool`) and a space: `{ text, cursor }`, the cursor just after the
+   * space. A folder's trailing `/` is dropped, as Claude Code and Copilot CLI both take the folder by its name.
    */
-  function insertMention(text, start, cursor, rel) {
+  function insertMention(text, start, cursor, rel, tool) {
     const before = text.slice(0, start);
     const quoted = text[start + 1] === '"';
     const after = text.slice(cursor).replace(quoted ? /^[^"\n]*"?/ : /^[^\s]*/, '');
-    const mention = mentionText(String(rel).replace(/\/$/, ''));
+    const mention = mentionText(String(rel).replace(/\/$/, ''), tool);
     // No second space when a space or tab follows; before a line break one is added, so the cursor stays on the line.
     const gap = /^[ \t]/.test(after) ? '' : ' ';
     return { text: `${before}${mention}${gap}${after}`, cursor: before.length + mention.length + 1 };
@@ -102,5 +114,5 @@
     return { text: `${before}/${name}${gap}${after}`, cursor: before.length + name.length + 2 };
   }
 
-  return { MAX_ROWS, mentionAt, mentionText, insertMention, rankMentions, typedInFull, slashAt, insertSlash };
+  return { MAX_ROWS, mentionAt, mentionText, mentionable, insertMention, rankMentions, typedInFull, slashAt, insertSlash };
 });

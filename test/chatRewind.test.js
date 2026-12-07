@@ -1,0 +1,252 @@
+// Rewind in Chat here (SA-324): the two control requests and their replies, when the chat refuses them, the confirm's
+// text and buttons, and the prompt uuids the transcript gives the Rewind button. Reply shapes are Claude Code 2.1.337's
+// (docs/dev/rewind-and-checkpoints.md); text, ids and paths are made up.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { EventEmitter } = require('node:events');
+const {
+  ClaudeChat,
+  rewindConversationLine,
+  rewindFilesLine,
+  rewindFilesReply,
+  rewindConversationReply,
+  REWIND_BUSY_REASON,
+  REWIND_IN_FLIGHT_REASON,
+} = require('../out/claudeChat');
+const { rewindConfirm, noCodeReason, rewindDoneNotice, REWIND_BOTH, REWIND_CONVERSATION } = require('../out/chatRewind');
+const { parseTranscript } = require('../out/sessionParser');
+
+const SESSION = '7e0a0e0e-1111-4222-8333-944455556666';
+const PROMPT = '7e0a0001-0000-4000-8000-000000000001';
+const LATEST = '7e0a0001-0000-4000-8000-000000000009';
+
+function fakeSpawner() {
+  const spawns = [];
+  const spawn = (exe, args, cwd, env) => {
+    const child = new EventEmitter();
+    child.written = [];
+    child.stdin = Object.assign(new EventEmitter(), {
+      write: (s) => child.written.push(s),
+      end: () => setImmediate(() => child.emit('exit', 0, null)),
+    });
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.kill = () => setImmediate(() => child.emit('exit', null, 'SIGTERM'));
+    child.say = (...events) => child.stdout.emit('data', Buffer.from(events.map((e) => JSON.stringify(e)).join('\n') + '\n'));
+    child.requests = (subtype) => child.written.map((l) => JSON.parse(l)).filter((m) => m.type === 'control_request' && m.request.subtype === subtype);
+    spawns.push({ exe, args, cwd, env, child });
+    return child;
+  };
+  return { spawns, spawn };
+}
+
+function makeChat(overrides = {}) {
+  const { spawns, spawn } = fakeSpawner();
+  const logs = [];
+  const chat = new ClaudeChat({
+    sessionId: SESSION,
+    mode: 'ask',
+    launch: () => ({ exe: '/bin/claude', cwd: '/work/demo' }),
+    spawn,
+    onChange: () => {},
+    onUnsent: () => {},
+    log: (l) => logs.push(l),
+    ...overrides,
+  });
+  return { chat, spawns, logs };
+}
+
+const tick = () => new Promise((r) => setImmediate(r));
+const success = (request_id, response) => ({ type: 'control_response', response: { subtype: 'success', request_id, response } });
+
+test('the request lines: rewind_conversation names the target and the latest prompt seen, rewind_files the user message', () => {
+  assert.deepEqual(JSON.parse(rewindConversationLine('r1', PROMPT, LATEST)), {
+    type: 'control_request',
+    request_id: 'r1',
+    request: { subtype: 'rewind_conversation', target_message_uuid: PROMPT, last_seen_user_message_uuid: LATEST },
+  });
+  assert.deepEqual(JSON.parse(rewindConversationLine('r1', PROMPT)).request, { subtype: 'rewind_conversation', target_message_uuid: PROMPT });
+  assert.deepEqual(JSON.parse(rewindFilesLine('r2', PROMPT, true)).request, { subtype: 'rewind_files', user_message_id: PROMPT, dry_run: true });
+  assert.deepEqual(JSON.parse(rewindFilesLine('r3', PROMPT, false)).request, { subtype: 'rewind_files', user_message_id: PROMPT });
+  assert.ok(rewindFilesLine('r3', PROMPT, false).endsWith('\n'));
+});
+
+test('replies as Claude Code gives them: a dry run, a refusal with or without dry_run, a rewind and its refusal', () => {
+  assert.deepEqual(rewindFilesReply({ requestId: 'r', ok: true, response: { canRewind: true, filesChanged: ['C:\\w\\notes.txt', 'C:\\w\\extra.txt'], insertions: 1, deletions: 2 } }), {
+    canRewind: true,
+    filesChanged: ['C:\\w\\notes.txt', 'C:\\w\\extra.txt'],
+    insertions: 1,
+    deletions: 2,
+  });
+  assert.deepEqual(rewindFilesReply({ requestId: 'r', ok: true, response: { canRewind: true, skippedLinks: 0 } }), { canRewind: true, filesChanged: [], insertions: 0, deletions: 0 });
+  assert.equal(rewindFilesReply({ requestId: 'r', ok: true, response: { canRewind: false, error: 'File rewinding is not enabled.' } }).error, 'File rewinding is not enabled.');
+  assert.equal(rewindFilesReply({ requestId: 'r', ok: false, error: 'File rewinding is not enabled.' }).canRewind, false);
+  const cut = rewindConversationReply({
+    requestId: 'r',
+    ok: true,
+    response: { rewound: true, targetMessageUuid: PROMPT, prefillText: 'Remember banana.', removedUserMessageUuids: [PROMPT, LATEST], firstRemovedUuids: [PROMPT] },
+  });
+  assert.deepEqual(cut, { rewound: true, prefillText: 'Remember banana.', removedUserMessageUuids: [PROMPT, LATEST] });
+  assert.deepEqual(rewindConversationReply({ requestId: 'r', ok: true, response: { rewound: false, prefillText: null, error: 'stale target', reason: 'stale_target' } }), {
+    rewound: false,
+    removedUserMessageUuids: [],
+    error: 'stale target',
+  });
+  assert.equal(rewindConversationReply({ requestId: 'r', ok: false, error: 'rewind_conversation: target_message_uuid must be a string' }).rewound, false);
+});
+
+test('a rewind with no process up starts one, sends no message, and is answered by request id', async () => {
+  const { chat, spawns } = makeChat();
+  assert.equal(chat.rewindRefusal(), undefined);
+  assert.equal(await chat.readyForRewind(), true);
+  const child = spawns[0].child;
+  assert.ok(spawns[0].env && spawns[0].env.CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING === '1', 'started with file checkpoints on');
+  const dry = chat.rewindFiles(PROMPT, true);
+  await tick();
+  const [req] = child.requests('rewind_files');
+  assert.equal(req.request.dry_run, true);
+  // Another request's reply is not this one's.
+  child.say(success('other-1', { canRewind: false }));
+  child.say(success(req.request_id, { canRewind: true, filesChanged: ['/work/demo/notes.txt'], insertions: 1, deletions: 1 }));
+  assert.deepEqual(await dry, { canRewind: true, filesChanged: ['/work/demo/notes.txt'], insertions: 1, deletions: 1 });
+  assert.equal(child.written.filter((l) => JSON.parse(l).type === 'user').length, 0, 'no message was sent');
+  assert.equal(chat.status.busy, false);
+});
+
+test('rewinding the conversation clears what the chat still shows of the cut turns, and gives back the prompt text', async () => {
+  const { chat, spawns } = makeChat();
+  chat.send('Remember banana.');
+  await tick();
+  const child = spawns[0].child;
+  child.say({ type: 'system', subtype: 'init', session_id: SESSION, model: 'claude-haiku', permissionMode: 'default' });
+  child.say({ type: 'user', message: { role: 'user', content: 'Remember banana.' }, uuid: LATEST, isReplay: true });
+  child.say({ type: 'result', subtype: 'success', is_error: false, result: 'ok', duration_ms: 10 });
+  chat.rewindNotice('A note from before.', 'info');
+  assert.ok(chat.live.pieces.length > 0);
+  const done = chat.rewindConversation(LATEST, LATEST);
+  await tick();
+  const [req] = child.requests('rewind_conversation');
+  assert.equal(req.request.target_message_uuid, LATEST);
+  assert.equal(req.request.last_seen_user_message_uuid, LATEST);
+  child.say(success(req.request_id, { rewound: true, prefillText: 'Remember banana.', removedUserMessageUuids: [LATEST] }));
+  const r = await done;
+  assert.equal(r.rewound, true);
+  assert.equal(r.prefillText, 'Remember banana.');
+  assert.deepEqual(chat.live.pieces, []);
+  assert.equal(chat.status.lastTurn, undefined, 'the cut turn is no longer the last one');
+});
+
+test('refused, never queued, while a turn runs or a card waits; nothing is written', async () => {
+  const { chat, spawns } = makeChat();
+  chat.send('Tell me twelve lines.');
+  await tick();
+  const child = spawns[0].child;
+  assert.equal(chat.rewindRefusal(), REWIND_BUSY_REASON);
+  const r = await chat.rewindConversation(PROMPT, LATEST);
+  assert.equal(r.rewound, false);
+  assert.match(r.error, /Wait for Claude to finish, or press Stop/);
+  const f = await chat.rewindFiles(PROMPT, true);
+  assert.equal(f.canRewind, false);
+  assert.equal(child.requests('rewind_conversation').length + child.requests('rewind_files').length, 0);
+  // A card waiting with the turn: still refused.
+  child.say({ type: 'control_request', request_id: 'perm-1', request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'ls' }, tool_use_id: 'toolu_1' } });
+  assert.equal(chat.rewindRefusal(), REWIND_BUSY_REASON);
+});
+
+test('refused while a message waits behind the turn; the queue is kept as it was', async () => {
+  const { chat } = makeChat();
+  chat.send('First.');
+  await tick();
+  chat.send('Second.');
+  assert.equal(chat.status.queued, 1);
+  // A turn runs, which comes first; the queue alone is the next reason once the turn is done (tested with the live
+  // state below: busy wins over queued, as the page shows one reason).
+  assert.equal(chat.rewindRefusal(), REWIND_BUSY_REASON);
+  assert.equal(chat.status.queued, 1);
+});
+
+test('refused while another rewind waits for its reply; a reply that never comes is given up on', async () => {
+  const { chat, spawns } = makeChat({ rewindReplyWaitMs: 30 });
+  await chat.readyForRewind();
+  const child = spawns[0].child;
+  const first = chat.rewindFiles(PROMPT, true);
+  await tick();
+  assert.equal(chat.rewindRefusal(), REWIND_IN_FLIGHT_REASON);
+  const r = await first;
+  assert.equal(r.canRewind, false);
+  assert.match(r.error, /did not answer the rewind/);
+  assert.equal(chat.rewindRefusal(), undefined);
+  // A reply that comes after the chat gave up changes nothing.
+  child.say(success(child.requests('rewind_files')[0].request_id, { canRewind: true }));
+});
+
+test('a process that exits with a rewind waiting answers it with an error', async () => {
+  const { chat, spawns } = makeChat();
+  await chat.readyForRewind();
+  const child = spawns[0].child;
+  const waiting = chat.rewindConversation(PROMPT, LATEST);
+  await tick();
+  child.emit('exit', 1, null);
+  const r = await waiting;
+  assert.equal(r.rewound, false);
+  assert.match(r.error, /exited before it answered/);
+});
+
+test('the confirm offers Conversation and Code first when files changed, with the files, counts and the shell caveat', () => {
+  const ask = rewindConfirm('Write notes.\nMore lines.', { canRewind: true, filesChanged: ['/work/demo/notes.txt', '/elsewhere/x.txt'], insertions: 1, deletions: 2 }, '/work/demo');
+  assert.deepEqual(ask.buttons, [REWIND_BOTH, REWIND_CONVERSATION]);
+  assert.equal(ask.message, 'Rewind to before this prompt?');
+  assert.match(ask.detail, /^“Write notes\.”/);
+  assert.doesNotMatch(ask.detail, /More lines/);
+  assert.match(ask.detail, /puts back 2 files Claude changed since \(\+1 −2 lines\)/);
+  assert.match(ask.detail, new RegExp(`\\n  ${path.join('notes.txt').replace(/\\/g, '\\\\')}\\n`));
+  assert.match(ask.detail, /\/elsewhere\/x\.txt/);
+  assert.match(ask.detail, /Changes made by shell commands are not undone\./);
+});
+
+test('the confirm lists at most ten files, then says how many more', () => {
+  const files = Array.from({ length: 13 }, (_, i) => `/w/f${i}.txt`);
+  const ask = rewindConfirm('p', { canRewind: true, filesChanged: files, insertions: 13, deletions: 0 }, '/w');
+  assert.match(ask.detail, /f9\.txt\n  and 3 more/);
+  assert.doesNotMatch(ask.detail, /f10\.txt/);
+});
+
+test('with no files changed, or no checkpoint, only Conversation Only is offered, and the detail says why', () => {
+  const none = rewindConfirm('p', { canRewind: true, filesChanged: [], insertions: 0, deletions: 0 }, '/w');
+  assert.deepEqual(none.buttons, [REWIND_CONVERSATION]);
+  assert.match(none.detail, /Claude changed no files since this prompt\./);
+  const old = rewindConfirm('p', { canRewind: false, filesChanged: [], insertions: 0, deletions: 0, error: 'No file checkpoint found for this message.' }, '/w');
+  assert.deepEqual(old.buttons, [REWIND_CONVERSATION]);
+  assert.match(old.detail, /made before SessionsAI turned file checkpoints on/);
+  assert.match(noCodeReason('File rewinding is not enabled.'), /file checkpoints are off for this Claude Code/);
+  assert.equal(noCodeReason('Something new'), "Code can't be restored: Something new.");
+});
+
+test('background tasks still running are named in the confirm', () => {
+  const one = rewindConfirm('p', { canRewind: true, filesChanged: [], insertions: 0, deletions: 0 }, '/w', 1);
+  assert.match(one.detail, /1 background task of this session is still running: its result lands after the rewind\./);
+  const two = rewindConfirm('p', { canRewind: true, filesChanged: [], insertions: 0, deletions: 0 }, '/w', 2);
+  assert.match(two.detail, /2 background tasks of this session are still running: their results land after the rewind\./);
+});
+
+test('what the chat says after a rewind', () => {
+  assert.equal(rewindDoneNotice(undefined).tone, 'info');
+  assert.match(rewindDoneNotice({ canRewind: true, filesChanged: [], insertions: 0, deletions: 0 }).text, /restored the files/);
+  const failed = rewindDoneNotice({ canRewind: false, filesChanged: [], insertions: 0, deletions: 0, error: 'Disk full' });
+  assert.equal(failed.tone, 'error');
+  assert.match(failed.text, /files were not restored: Disk full\./);
+});
+
+test('the transcript gives each typed prompt its log uuid, and none to a prompt sent mid-turn', () => {
+  const read = (name) => fs.readFileSync(path.join(__dirname, 'fixtures', 'claude-code', name), 'utf8');
+  const rewound = parseTranscript(read('rewound-in-place.jsonl')).filter((e) => e.role === 'user');
+  assert.ok(rewound.length >= 2);
+  assert.ok(rewound.every((e) => /^7e000001-/.test(e.uuid)), JSON.stringify(rewound.map((e) => e.uuid)));
+  const queued = parseTranscript(read('queued-prompt.jsonl')).filter((e) => e.role === 'user');
+  assert.ok(queued.some((e) => e.queued && e.uuid === undefined), 'a prompt sent mid-turn has no uuid');
+  assert.ok(queued.some((e) => !e.queued && typeof e.uuid === 'string'));
+  // Assistant entries never carry one.
+  assert.ok(parseTranscript(read('rewound-in-place.jsonl')).filter((e) => e.role !== 'user').every((e) => e.uuid === undefined));
+});

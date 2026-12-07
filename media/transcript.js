@@ -2,6 +2,9 @@
 (function () {
   const vscode = acquireVsCodeApi();
   const saved = vscode.getState() || {};
+  /** Rewind on a prompt (SA-324), as the last chat state gave it: offered in this tab, and why it is greyed out now. */
+  let rewindState = { offered: false, why: '' };
+  const REWIND_TITLE = 'Rewind to before this prompt';
   // A new tab is focused by the workbench before its page exists, and that focus is lost; the extension gives it again.
   // Only once the page's `load` has fired: VS Code's webview host keeps a new page in a hidden pending frame until then
   // and only makes it the frame that takes focus on that event. A focus request that arrives sooner, while there is no
@@ -184,6 +187,48 @@
     }
   });
 
+  // VS Code's Reduce Motion (workbench.reduceMotion), changed while the tab is open: transcript.css keys its
+  // animations off this class rather than the system's media query alone, so "off" keeps the spinners turning (SA-325).
+  window.addEventListener('message', (e) => {
+    if (e.data?.type !== 'reduceMotion') return;
+    const value = e.data.value === 'on' || e.data.value === 'off' ? e.data.value : 'auto';
+    document.body.classList.remove('reduce-motion-on', 'reduce-motion-off', 'reduce-motion-auto');
+    document.body.classList.add(`reduce-motion-${value}`);
+  });
+
+  // Spinners (codicon-modifier-spin) keep turning through redraws (SA-325). A redraw replaces the spinner's element,
+  // and a new element's CSS animation starts again at 0deg, so a running row redrawn every half second or so never got
+  // past half a turn and looked stuck. Every spinner's animation is started at the document's time 0 instead, so a
+  // redrawn one carries on at the angle the one it replaced had reached. The observer runs before the page is painted,
+  // so the new spinner is never shown at 0deg first; `animationstart` catches one that starts later, as when a hidden
+  // section is shown.
+  const SPIN = 'codicon-modifier-spin';
+  function lockSpin(el) {
+    if (!el.getAnimations) return;
+    for (const a of el.getAnimations()) {
+      // CSS animations only (the spin), not a transition that happens to run on the same element.
+      if (typeof a.animationName === 'string' && a.startTime !== 0) a.startTime = 0;
+    }
+  }
+  function lockSpinsIn(node) {
+    if (node.nodeType !== 1) return;
+    if (node.classList.contains(SPIN)) lockSpin(node);
+    for (const el of node.getElementsByClassName(SPIN)) lockSpin(el);
+  }
+  new MutationObserver((records) => {
+    for (const r of records) {
+      if (r.type === 'attributes') {
+        if (r.target.classList?.contains(SPIN)) lockSpin(r.target);
+      } else {
+        for (const n of r.addedNodes) lockSpinsIn(n);
+      }
+    }
+  }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] });
+  document.addEventListener('animationstart', (e) => {
+    if (e.target instanceof Element && e.target.classList.contains(SPIN)) lockSpin(e.target);
+  }, true);
+  lockSpinsIn(document.body);
+
   // The session went live in another Claude Code process or stopped being, or a subagent or shell it runs ended.
   window.addEventListener('message', (e) => {
     if (e.data?.type !== 'liveElsewhere') return;
@@ -359,6 +404,7 @@
     function renderChat() {
       if (!chat || !chatBar) return;
       const s = chatStatus || {};
+      syncRewind({ offered: !!s.rewindOffered, why: s.rewindWhy });
       chatBar.hidden = !(target === 'here' || s.running || s.busy || s.waiting);
       if (chatPickers) chatPickers.hidden = chatBar.hidden;
       chatPickers?.parentElement.classList.toggle('has-pickers', !chatBar.hidden);
@@ -1072,7 +1118,11 @@
     function grow() {
       input.style.height = 'auto';
       input.style.height = `${input.scrollHeight}px`;
-      sendBtn.disabled = (sending && (!!queued || unchanged())) || (!input.value.trim() && !images.length);
+      sendBtn.disabled =
+        (sending && (!!queued || unchanged())) ||
+        (!input.value.trim() && !images.length) ||
+        // A rewind under way (SA-324): a message now would land on the branch it leaves. The box keeps the text.
+        (target === 'here' && !!(chatStatus && chatStatus.rewinding));
     }
 
     /** The box holds just what the pending send took from it: nothing typed or added since. */
@@ -1355,8 +1405,9 @@
 
     // A `/` at the start of the box opens a list of what can follow it: Chat here's own commands and the slash commands
     // and skills Claude Code last listed in this folder (slashCommands.ts). A `/` at the start of a later word opens it
-    // with the skills only (SA-188): Claude Code runs a command only at the start of a message, and a skill named later
-    // is one Claude loads itself (docs/dev/claude-stream-json.md section 18). Typing filters it; the arrow keys move,
+    // with the rows marked midMessage only (SA-188, SA-194): Claude Code runs a command only at the start of a message,
+    // and a skill, or a command that is not built in, named later is one Claude loads itself
+    // (docs/dev/claude-stream-json.md section 18). Typing filters it; the arrow keys move,
     // Enter or Tab puts the name in place of the word (nothing is sent), and Escape closes it. A name typed out in full
     // still goes with one Enter, as before the list. The box keeps the keyboard throughout, and the list is its listbox
     // (aria-activedescendant). The text handling is media/mentions.js.
@@ -1378,13 +1429,13 @@
 
     /**
      * The `/word` the cursor is at the end of (`{ start, query }`, the query lower case), when the box offers the menu
-     * for it; else null. A `/` anywhere but the start of the box offers it only when there are skills to list.
+     * for it; else null. A `/` anywhere but the start of the box offers it only when there are rows marked midMessage.
      */
     function slashTyped() {
       if (!slashBox || !slashText || target !== 'here' || !slashCommands.length) return null;
       if (input.selectionStart !== input.selectionEnd) return null;
       const m = slashText.slashAt(input.value, input.selectionStart);
-      if (!m || (m.start > 0 && !slashCommands.some((c) => c.kind === 'skill'))) return null;
+      if (!m || (m.start > 0 && !slashCommands.some((c) => c.midMessage))) return null;
       return { start: m.start, query: m.query.toLowerCase() };
     }
 
@@ -1408,14 +1459,14 @@
      * even when a longer name with the same start is listed ahead of it (a project skill `context-loader` before the
      * built-in `context`).
      */
-    function slashMatches(q, skillsOnly) {
+    function slashMatches(q, midMessage) {
       const exact = [];
       const exactAlias = [];
       const starts = [];
       const aliasStarts = [];
       const within = [];
       for (const c of slashCommands) {
-        if (skillsOnly && c.kind !== 'skill') continue;
+        if (midMessage && !c.midMessage) continue;
         const n = c.name.toLowerCase();
         const aliases = slashAliases(c);
         if (n === q) exact.push(c);
@@ -1552,10 +1603,11 @@
       input.addEventListener('mouseup', renderSlash);
     }
 
-    // ---------- the @ menu (Chat here, Claude Code) ----------
+    // ---------- the @ menu (Chat here, Claude Code and Copilot CLI) ----------
 
     // An `@` at the start of the box or after a space opens a list of the files and folders in the session's folder,
-    // which Claude Code reads in when the message names one (SA-124). It works like the / menu: typing filters, the
+    // which Claude Code reads in when the message names one (SA-124), and Copilot CLI attaches as a reference its model
+    // opens (SA-318; paths with a space are left out there, as Copilot CLI cannot take them). It works like the / menu: typing filters, the
     // arrows move, Enter or Tab puts `@path ` in the box (nothing is sent), Escape closes it. The extension lists the
     // folder when the page asks, at most once in MENTION_FRESH_MS, so typing never waits on the disk. The text handling
     // is media/mentions.js.
@@ -1651,7 +1703,7 @@
       const p = mentionRows[i];
       const m = mentionTyped();
       if (!p || !m) return;
-      const done = mentions.insertMention(input.value, m.start, input.selectionStart, p);
+      const done = mentions.insertMention(input.value, m.start, input.selectionStart, p, chat.mentions);
       input.value = done.text;
       input.focus();
       input.setSelectionRange(done.cursor, done.cursor);
@@ -1763,9 +1815,11 @@
         renderLive(e.data.html);
         if (typeof e.data.todos === 'string') renderTodos(e.data.todos);
       } else if (e.data?.type === 'chatState') {
+        const wasRewinding = !!(chatStatus && chatStatus.rewinding);
         chatStatus = e.data;
         if (pendingMode && e.data.modeSeq >= pendingMode.seq) pendingMode = null;
         renderChat();
+        if (wasRewinding !== !!e.data.rewinding) grow();
       } else if (e.data?.type === 'chatCommands' && Array.isArray(e.data.commands)) {
         // Claude Code listed its commands anew (a turn's init): the open list follows.
         slashCommands = e.data.commands;
@@ -1773,12 +1827,21 @@
         renderSlash();
       } else if (e.data?.type === 'mentionFiles' && Array.isArray(e.data.entries)) {
         // The folder's list for the @ menu, asked for when an `@` was typed: an open (or waiting) list follows it.
-        mentionList = { entries: e.data.entries.filter((p) => typeof p === 'string'), truncated: !!e.data.truncated, at: Date.now() };
+        // `chat.mentions` names the tab's tool ('claude' or 'copilot'): Copilot CLI's tab leaves out paths it cannot take.
+        const entries = e.data.entries.filter((p) => typeof p === 'string');
+        mentionList = { entries: mentions ? mentions.mentionable(entries, chat && chat.mentions) : entries, truncated: !!e.data.truncated, at: Date.now() };
         renderMention();
       } else if (e.data?.type === 'chatRestore' && (e.data.text || e.data.images)) {
         // Messages that never reached Claude (Stop, or Claude Code would not start) come back to the box, with their
         // images. A refused `/rc` (ifEmpty) comes back only if nothing has been typed since; the chat says why.
         if (e.data.ifEmpty && input.value.trim()) return;
+        if (e.data.here && target !== 'here' && cfg.targets.some((x) => x.id === 'here')) {
+          // A rewound prompt (SA-324) is sent again in Chat here, where it was cut.
+          target = 'here';
+          chosenMode = null;
+          describe();
+          if (!menu.hidden) renderMenu();
+        }
         if (e.data.text) {
           // A send still waiting to be taken leaves the box first (SA-275). The restored messages are older, so should
           // it fail, it comes back after them.
@@ -3240,6 +3303,36 @@
   // A page drawn anew comes with the chat's cards as they stand.
   syncAskCards();
 
+  // ---------- Rewind on a prompt (SA-324) ----------
+
+  // Each Claude Code prompt with a record of its own has a Rewind button in its header row, shown only in a tab that can
+  // Chat here (`body.rewind-on`), on hover or focus. While a rewind cannot go it is greyed out, and its tooltip says why.
+  // The chat state says which (`rewindOffered`, `rewindWhy`); the buttons drawn since take it too.
+  // (rewindState and REWIND_TITLE are declared at the top: the chat state can come before this part of the page runs.)
+  function syncRewind(state) {
+    if (state) rewindState = { offered: !!state.offered, why: typeof state.why === 'string' ? state.why : '' };
+    document.body.classList.toggle('rewind-on', rewindState.offered);
+    // aria-disabled rather than disabled: a greyed-out button still shows its tooltip, and the keyboard still reaches it.
+    document.querySelectorAll('.msg-rewind').forEach((b) => {
+      b.setAttribute('aria-disabled', String(!rewindState.offered || !!rewindState.why));
+      b.title = rewindState.why ? `${REWIND_TITLE}: not now. ${rewindState.why}.` : REWIND_TITLE;
+    });
+  }
+  syncRewind();
+
+  document.addEventListener('click', (e) => {
+    const b = e.target.closest('button.msg-rewind');
+    if (!b || !rewindState.offered || rewindState.why) return;
+    const msg = b.closest('.msg.user');
+    // The latest prompt the page shows: Claude Code wants it named (docs/dev/rewind-and-checkpoints.md).
+    const shown = document.querySelectorAll('.msg.user .msg-rewind[data-rewind]');
+    const seen = shown.length ? shown[shown.length - 1].dataset.rewind : '';
+    const prompt = msg?.querySelector('.bubble')?.innerText || '';
+    // Greyed out at once; the next chat state says whether it may be pressed again.
+    syncRewind({ offered: true, why: 'A rewind is already under way' });
+    vscode.postMessage({ command: 'chatRewind', uuid: b.dataset.rewind, seen, prompt });
+  });
+
   // ---------- live updates ----------
 
   // The session's log grew while the tab was open. Only what changed is redrawn, in place, so the scroll position,
@@ -3260,6 +3353,7 @@
     const following = fromBottom() <= AT_BOTTOM;
     const added = u.patch ? patchBlocks(u.patch) : 0;
     if (u.patch) {
+      syncRewind();
       watchImages();
       syncAskCards();
     }
