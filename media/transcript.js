@@ -184,6 +184,48 @@
     }
   });
 
+  // VS Code's Reduce Motion (workbench.reduceMotion), changed while the tab is open: transcript.css keys its
+  // animations off this class rather than the system's media query alone, so "off" keeps the spinners turning (SA-325).
+  window.addEventListener('message', (e) => {
+    if (e.data?.type !== 'reduceMotion') return;
+    const value = e.data.value === 'on' || e.data.value === 'off' ? e.data.value : 'auto';
+    document.body.classList.remove('reduce-motion-on', 'reduce-motion-off', 'reduce-motion-auto');
+    document.body.classList.add(`reduce-motion-${value}`);
+  });
+
+  // Spinners (codicon-modifier-spin) keep turning through redraws (SA-325). A redraw replaces the spinner's element,
+  // and a new element's CSS animation starts again at 0deg, so a running row redrawn every half second or so never got
+  // past half a turn and looked stuck. Every spinner's animation is started at the document's time 0 instead, so a
+  // redrawn one carries on at the angle the one it replaced had reached. The observer runs before the page is painted,
+  // so the new spinner is never shown at 0deg first; `animationstart` catches one that starts later, as when a hidden
+  // section is shown.
+  const SPIN = 'codicon-modifier-spin';
+  function lockSpin(el) {
+    if (!el.getAnimations) return;
+    for (const a of el.getAnimations()) {
+      // CSS animations only (the spin), not a transition that happens to run on the same element.
+      if (typeof a.animationName === 'string' && a.startTime !== 0) a.startTime = 0;
+    }
+  }
+  function lockSpinsIn(node) {
+    if (node.nodeType !== 1) return;
+    if (node.classList.contains(SPIN)) lockSpin(node);
+    for (const el of node.getElementsByClassName(SPIN)) lockSpin(el);
+  }
+  new MutationObserver((records) => {
+    for (const r of records) {
+      if (r.type === 'attributes') {
+        if (r.target.classList?.contains(SPIN)) lockSpin(r.target);
+      } else {
+        for (const n of r.addedNodes) lockSpinsIn(n);
+      }
+    }
+  }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] });
+  document.addEventListener('animationstart', (e) => {
+    if (e.target instanceof Element && e.target.classList.contains(SPIN)) lockSpin(e.target);
+  }, true);
+  lockSpinsIn(document.body);
+
   // The session went live in another Claude Code process or stopped being, or a subagent or shell it runs ended.
   window.addEventListener('message', (e) => {
     if (e.data?.type !== 'liveElsewhere') return;

@@ -31,6 +31,8 @@
   from { opacity: 0; }
   to { opacity: 1; }
 }
+/* VS Code's Reduce Motion, as the page's <body> class has it (reduce-motion-on/off/auto); no class follows the system. */
+body.reduce-motion-on .sessions-tip { animation: none; }
 @media (prefers-reduced-motion: reduce) {
-  .sessions-tip { animation: none; }
+  body:not(.reduce-motion-off) .sessions-tip { animation: none; }
 }

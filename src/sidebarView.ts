@@ -8,6 +8,7 @@ import { SessionInfo } from './sessionParser';
 import { sortTime } from './sessionStore';
 import { sessionKey, SessionSource, SOURCE_IDS, SOURCES, sourceOf, toSources } from './sources';
 import { hoverDelayAttr } from './tooltips';
+import { reduceMotionClass, reduceMotionSetting } from './motion';
 import type { KeepWarmCard } from './transcriptPanel';
 
 /** What a session card needs; kept small because the whole list is posted to the webview on every change. */
@@ -148,6 +149,11 @@ export class SidebarView implements vscode.WebviewViewProvider {
     });
   }
 
+  /** Applies a changed `workbench.reduceMotion` (VS Code's Reduce Motion) to the page without reloading it. */
+  applyReduceMotion(): void {
+    this.view?.webview.postMessage({ type: 'reduceMotion', value: reduceMotionSetting() });
+  }
+
   focusSearch(): void {
     this.view?.show(false);
     this.view?.webview.postMessage({ type: 'focusSearch' });
@@ -284,7 +290,7 @@ export class SidebarView implements vscode.WebviewViewProvider {
 <link rel="stylesheet" href="${uri(media, 'sidebar.css')}">
 <link rel="stylesheet" href="${uri(media, 'tooltip.css')}">
 </head>
-<body${hoverDelayAttr()}>
+<body class="${reduceMotionClass()}"${hoverDelayAttr()}>
 <div id="app"></div>
 <script nonce="${nonce}" src="${uri(media, 'tooltip.js')}"></script>
 <script nonce="${nonce}" src="${uri(media, 'sidebar.js')}"></script>

@@ -970,8 +970,19 @@ mark.hit.current {
 }
 .zoom-badge.visible { opacity: 1; transition: none; }
 
+/* Reduced motion follows VS Code's Reduce Motion (workbench.reduceMotion), passed in as a class on <body>: on stops
+   animations, off keeps them whatever the system says, auto (and a page with no class) follows the system. With motion
+   reduced a spinner would be a still arc that looks stuck part-way round, so it shows a still filled circle instead
+   (its "Running" tooltip and text stay). */
+body.reduce-motion-on, body.reduce-motion-on *, body.reduce-motion-on *::before, body.reduce-motion-on *::after {
+  animation: none !important; transition: none !important; scroll-behavior: auto !important;
+}
+body.reduce-motion-on .codicon-loading.codicon-modifier-spin::before { content: "\ea71"; color: var(--vscode-progressBar-background, var(--vscode-focusBorder)); }
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+  body:not(.reduce-motion-off), body:not(.reduce-motion-off) *, body:not(.reduce-motion-off) *::before, body:not(.reduce-motion-off) *::after {
+    animation: none !important; transition: none !important; scroll-behavior: auto !important;
+  }
+  body:not(.reduce-motion-off) .codicon-loading.codicon-modifier-spin::before { content: "\ea71"; color: var(--vscode-progressBar-background, var(--vscode-focusBorder)); }
 }
 
 /* Sessions from other tools than Claude Code (GitHub Copilot CLI, VS Code Chat). */
@@ -1661,7 +1672,8 @@ body.has-composer .fab { bottom: calc(var(--composer-h, 110px) + 12px); }
 .chat-typing span:nth-child(2) { animation-delay: 0.15s; }
 .chat-typing span:nth-child(3) { animation-delay: 0.3s; }
 @keyframes chat-dot { 0%, 80%, 100% { opacity: 0.25; } 40% { opacity: 1; } }
-@media (prefers-reduced-motion: reduce) { .chat-typing span { animation: none; opacity: 0.6; } }
+body.reduce-motion-on .chat-typing span { animation: none; opacity: 0.6; }
+@media (prefers-reduced-motion: reduce) { body:not(.reduce-motion-off) .chat-typing span { animation: none; opacity: 0.6; } }
 
 /* Above the message box: the session is live in another Claude Code process, and what that still runs. */
 .live-elsewhere {

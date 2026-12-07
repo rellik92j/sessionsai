@@ -1373,6 +1373,123 @@ const LIVE_SCENARIOS = [
     },
   },
   {
+    // SA-325: a running subagent row's spinner keeps turning through the redraws its log causes, and follows VS Code's
+    // Reduce Motion (workbench.reduceMotion) rather than the system's setting alone.
+    name: 'live-subagent-spinner',
+    prompt: 'E2E live elsewhere, the subagent row spinner',
+    async run(ctx) {
+      const live = goLive(ctx);
+      const projectDir = path.dirname(logPath(ctx.s, ctx.id));
+      for (const [rel, text] of Object.entries(liveRunFiles({ id: ctx.id, cwd: ctx.s.work }))) {
+        mkdirSync(path.dirname(path.join(projectDir, rel)), { recursive: true });
+        writeFileSync(path.join(projectDir, rel), text);
+      }
+      const runLog = path.join(projectDir, `${ctx.id}/subagents/agent-${LIVE_AGENT}.jsonl`);
+      const appendRun = (n, command) =>
+        appendFileSync(
+          runLog,
+          JSON.stringify({
+            isSidechain: true,
+            agentId: LIVE_AGENT,
+            sessionId: ctx.id,
+            cwd: ctx.s.work,
+            uuid: `${LIVE_AGENT}-${n}`,
+            timestamp: new Date().toISOString(),
+            type: 'assistant',
+            message: { id: `msg_e2e_spin_${n}`, type: 'message', role: 'assistant', model: 'claude-stand-in', content: [{ type: 'tool_use', id: `toolu_e2e_spin_${n}`, name: 'Bash', input: { command } }], stop_reason: 'tool_use', usage: { input_tokens: 10, output_tokens: 2 } },
+          }) + '\n',
+        );
+      const sel = `#side-body details[data-section="agents"] [data-agent="${LIVE_AGENT}"] .side-step .codicon-modifier-spin`;
+      /**
+       * The row's spinner: its step, whether it is the element `mark` was put on (a redraw replaces it), its CSS
+       * animation (play state, start time, how far it is against the page's clock), the glyph it shows and its
+       * tooltip, and the page's Reduce Motion class. Marks the element it read with `mark`.
+       */
+      const spinner = async (mark) =>
+        (await transcript(ctx)).evaluate(
+          ({ sel, mark }) => {
+            const el = document.querySelector(sel);
+            if (!el) return undefined;
+            const was = el.dataset.e2eMark;
+            el.dataset.e2eMark = mark;
+            const a = el.getAnimations().find((x) => typeof x.animationName === 'string');
+            const now = document.timeline.currentTime;
+            return {
+              step: el.closest('.side-step')?.textContent || '',
+              was: was ?? null,
+              playState: a?.playState ?? null,
+              startTime: a ? a.startTime : null,
+              // How far the animation is behind the page's clock: 0 when it runs from the page's time 0.
+              lag: a ? Math.round(now - a.currentTime) : null,
+              currentTime: a ? Math.round(a.currentTime) : null,
+              glyph: getComputedStyle(el, '::before').content,
+              tip: el.getAttribute('title') || el.getAttribute('data-tip') || '',
+              motion: [...document.body.classList].filter((c) => c.startsWith('reduce-motion-')).join(' '),
+            };
+          },
+          { sel, mark },
+        );
+      const turning = (s) => !!s && s.playState === 'running' && s.startTime === 0 && Math.abs(s.lag) <= 50;
+      // codicon-loading is U+EB19, an open arc; with motion reduced the page shows codicon-circle-filled (U+EA71).
+      const STILL = '""';
+      const settingsFile = path.join(ctx.s.userData, 'User', 'settings.json');
+      const setReduceMotion = (value) => {
+        const settings = JSON.parse(readFileSync(settingsFile, 'utf8'));
+        if (value === undefined) delete settings['workbench.reduceMotion'];
+        else settings['workbench.reduceMotion'] = value;
+        writeFileSync(settingsFile, JSON.stringify(settings, null, 2));
+      };
+      const motionIs = (cls) => waitFor(`the page's class to be ${cls}`, async () => (await spinner('m'))?.motion === cls, 10_000);
+      try {
+        await openTranscript(ctx);
+        await waitFor('the transcript notice to list the subagent', async () => (await noticeText(ctx)).includes(SUBAGENT), 20_000);
+        const frame = await transcript(ctx);
+        if (!(await frame.$eval('body', (b) => b.classList.contains('side-open')))) await frame.click('#side-toggle');
+        await waitFor('the row to show its spinner', async () => (await spinner('0'))?.step === 'Writing…', 10_000);
+        let s = await spinner('0');
+        assert(s.motion === 'reduce-motion-auto', `the page's Reduce Motion class: ${JSON.stringify(s)}`);
+        assert(turning(s), `the spinner is not turning on the page's clock before any update: ${JSON.stringify(s)}`);
+        // Two updates to the run's log: each redraws the side panel, and the new spinner carries on where the old one was.
+        for (const [n, command] of [[3, 'npm test'], [4, 'npm run lint']]) {
+          appendRun(n, command);
+          await waitFor(`the row to show "Bash: ${command}"`, async () => (s = await spinner(String(n)))?.step === `Bash: ${command}`, 15_000);
+          assert(turning(s), `after update ${n - 2}, the spinner restarted or stopped: ${JSON.stringify(s)}`);
+          assert(s.glyph !== STILL && s.tip === 'Running', `after update ${n - 2}, the spinner's glyph or tooltip: ${JSON.stringify(s)}`);
+        }
+        // The system asks for reduced motion and VS Code's setting is auto (its default): a still circle, not an arc.
+        await ctx.page.emulateMedia({ reducedMotion: 'reduce' });
+        await waitFor('the spinner to stand still as a circle', async () => {
+          s = await spinner('r');
+          return s && s.playState === null && s.glyph === STILL;
+        }, 5_000).catch((e) => {
+          throw new Error(`${e.message}: ${JSON.stringify(s)}`);
+        });
+        assert(s.tip === 'Running', `reduced, the still icon's tooltip: ${JSON.stringify(s)}`);
+        // workbench.reduceMotion off: VS Code's setting wins over the system's, so it turns again, on the page's clock.
+        setReduceMotion('off');
+        await motionIs('reduce-motion-off');
+        await waitFor('the spinner to turn again with Reduce Motion off', async () => turning((s = await spinner('o'))) && s.glyph !== STILL, 5_000).catch((e) => {
+          throw new Error(`${e.message}: ${JSON.stringify(s)}`);
+        });
+        // workbench.reduceMotion on: still, whatever the system says.
+        await ctx.page.emulateMedia({ reducedMotion: 'no-preference' });
+        setReduceMotion('on');
+        await motionIs('reduce-motion-on');
+        await waitFor('the spinner to stand still with Reduce Motion on', async () => {
+          s = await spinner('n');
+          return s && s.playState === null && s.glyph === STILL;
+        }, 5_000).catch((e) => {
+          throw new Error(`${e.message}: ${JSON.stringify(s)}`);
+        });
+      } finally {
+        await ctx.page.emulateMedia({ reducedMotion: 'no-preference' }).catch(() => {});
+        setReduceMotion(undefined);
+        await motionIs('reduce-motion-auto').catch(() => {});
+        live.exit();
+      }
+    },
+  },
+  {
     // SA-286: a long session's running subagent is the 11th row, past the 8 Session details shows; it goes first
     // under Running, and goes back to its place in the order once it has finished and the pointer has left.
     name: 'live-subagents-running-past-eight',

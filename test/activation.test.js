@@ -498,18 +498,18 @@ test('bundled extension activates, fills the sidebar, and renders a transcript',
     handler({ type: 'run', command: 'openTranscript', id: 'aaaa-1111', highlight: ['const', 42] });
     await waitFor(() => /data-highlight=/.test(state.panels[0].webview.html), 'the transcript to render with highlights');
     assert.equal(state.panels.length, 1, 'existing panel reused');
-    assert.match(state.panels[0].webview.html, /<body class="line-full" data-session="[^"]*" data-highlight="\[&quot;const&quot;\]">/);
+    assert.match(state.panels[0].webview.html, /<body class="line-full reduce-motion-auto" data-session="[^"]*" data-highlight="\[&quot;const&quot;\]">/);
     assert.deepEqual(state.errors, []);
 
     // The transcriptLineWidth setting becomes a class on the page; an unknown value falls back to full.
     state.config = { ...(state.config ?? {}), transcriptLineWidth: 'narrow' };
     handler({ type: 'run', command: 'openTranscript', id: 'aaaa-1111' });
     await waitFor(() => !/line-full/.test(state.panels[0].webview.html), 'the transcript to render again');
-    assert.match(state.panels[0].webview.html, /<body class="line-narrow"/);
+    assert.match(state.panels[0].webview.html, /<body class="line-narrow reduce-motion-auto"/);
     state.config.transcriptLineWidth = 'huge';
     handler({ type: 'run', command: 'openTranscript', id: 'aaaa-1111' });
     await waitFor(() => !/line-narrow/.test(state.panels[0].webview.html), 'the transcript to render again');
-    assert.match(state.panels[0].webview.html, /<body class="line-full"/);
+    assert.match(state.panels[0].webview.html, /<body class="line-full reduce-motion-auto"/);
     delete state.config.transcriptLineWidth;
 
     // Transcripts share one preview tab until kept open (Keep open button, or keepOpen from a double-click).
@@ -835,16 +835,18 @@ async function activateWithSidebar(state) {
   }
   const posted = [];
   let handler;
+  // Kept so a test can read the page the sidebar was given (webview.html).
+  const webview = { ...vscode._webview(posted), onDidReceiveMessage: (f) => ((handler = f), { dispose() {} }) };
   state.providers['claudeSessions.list'].resolveWebviewView({
     visible: true,
-    webview: { ...vscode._webview(posted), onDidReceiveMessage: (f) => ((handler = f), { dispose() {} }) },
+    webview,
     onDidChangeVisibility: () => ({ dispose() {} }),
     onDidDispose: () => ({ dispose() {} }),
     show() {},
   });
   handler({ type: 'ready' });
   await waitForLoadedState(posted);
-  return { vscode, posted, send: handler, last: (type) => posted.filter((m) => m.type === type).pop() };
+  return { vscode, posted, webview, send: handler, last: (type) => posted.filter((m) => m.type === type).pop() };
 }
 
 test('the --agent agent is a label on the sidebar card, the transcript header and the Overview rows', async () => {
@@ -888,6 +890,48 @@ test('the --agent agent is a label on the sidebar card, the transcript header an
     overview.onMessage({ type: 'ready', range: 0, scope: 'all' });
     const ov = state.panelPosts.filter((m) => m.type === 'state').pop().overview;
     assert.deepEqual(ov.recentSessions.map((s) => [s.id, s.agent, s.title]), [['claude:agent-0001', 'planner', 'Plan the release'], ['claude:plain-0002', undefined, 'Tidy the docs']]);
+    assert.deepEqual(state.errors, []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("the sidebar and the transcript follow VS Code's Reduce Motion setting, at load and on change", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-reduce-motion-'));
+  const projectsDir = path.join(root, 'claude');
+  const noSources = path.join(root, 'none');
+  try {
+    writeSession(path.join(projectsDir, 'C--work-demo'), 'motion-0001', [
+      { type: 'user', message: { content: 'Run the tests' }, cwd: path.join(root, 'demo'), timestamp: '2026-11-19T09:00:00.000Z' },
+    ]);
+    // `reduceMotion` is VS Code's workbench.reduceMotion: the fake settings have one list for every section.
+    const state = { projectsDir, config: { copilotDir: noSources, vscodeUserDir: noSources, reduceMotion: 'on' }, providers: {}, commands: {}, panels: [], panelPosts: [], errors: [], terminals: [] };
+    const { webview, posted } = await activateWithSidebar(state);
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: 'claude:motion-0001' });
+    const page = () => state.panels[0].webview.html;
+    // At load, the setting is a class on each page's <body>, which their CSS keys off (not the system's media query alone).
+    assert.match(webview.html, /<body class="reduce-motion-on"/);
+    assert.match(page(), /<body class="[^"]*\breduce-motion-on\b/);
+    // Changed while they are open: each page is told, without a rebuild.
+    const change = (value) => {
+      if (value === undefined) delete state.config.reduceMotion;
+      else state.config.reduceMotion = value;
+      state.configListeners.forEach((l) => l({ affectsConfiguration: (s) => s === 'workbench.reduceMotion' || s === 'workbench' }));
+    };
+    const told = (list) => list.filter((m) => m.type === 'reduceMotion').map((m) => m.value);
+    change('off');
+    // Anything other than on or off is auto, VS Code's default: the system's setting decides.
+    change('sometimes');
+    change(undefined);
+    assert.deepEqual(told(posted), ['off', 'auto', 'auto']);
+    assert.deepEqual(told(state.panelPosts), ['off', 'auto', 'auto']);
+    // A page built after the change starts with it.
+    state.config.reduceMotion = 'off';
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: 'claude:motion-0001' });
+    assert.match(page(), /<body class="[^"]*\breduce-motion-off\b/);
+    // A change to another workbench setting tells the pages nothing.
+    state.configListeners.forEach((l) => l({ affectsConfiguration: (s) => s === 'workbench.hover.delay' || s === 'workbench' }));
+    assert.equal(told(posted).length, 3);
     assert.deepEqual(state.errors, []);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -8056,7 +8100,7 @@ test("Session details: a subagent's row shows its tokens and tool uses, and its 
       first,
       /<span class="side-main">[^<]*<\/span><span class="subagent-model" role="img" aria-label="Model claude-opus-4-1" title="Model: claude-opus-4-1 · Effort: not recorded \(its latest request\)">Opus<\/span><span class="side-sub">general-purpose · 2 tool uses · 6\.2k in · 70 out<\/span>/,
     );
-    assert.match(first, /<span class="side-step"><i class="codicon codicon-loading codicon-modifier-spin"><\/i><span>Bash: npm test<\/span><\/span>/);
+    assert.match(first, /<span class="side-step"><i class="codicon codicon-loading codicon-modifier-spin" title="Running"><\/i><span>Bash: npm test<\/span><\/span>/);
 
     // The run's log grows: only the side panel is sent, with the new step and counts.
     const watcher = state.watchers.find((w) => !w.disposed && w.pattern.pattern === `${id}/subagents/*.jsonl`);
