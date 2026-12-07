@@ -438,6 +438,30 @@ body.header-pinned .topbar { box-shadow: none; background: var(--vscode-editor-b
   background: color-mix(in srgb, var(--accent) 22%, var(--vscode-editor-background));
   border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
 }
+/*
+ * Rewind on a prompt (SA-324), first in its header row: only in a tab that can Chat here (body.rewind-on), and seen on
+ * hover or keyboard focus. Its box is no taller than the row's text, so the row keeps its height.
+ */
+.msg-rewind { display: none; }
+body.rewind-on .msg-rewind {
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 16px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--vscode-icon-foreground, var(--vscode-foreground));
+  cursor: pointer;
+  opacity: 0;
+}
+body.rewind-on .msg-rewind .codicon { font-size: 12px; }
+body.rewind-on .msg.user:hover .msg-rewind,
+body.rewind-on .msg-rewind:focus-visible { opacity: 0.85; }
+body.rewind-on .msg-rewind:hover:not([aria-disabled="true"]) { opacity: 1; background: var(--vscode-toolbar-hoverBackground, var(--subtle-2)); }
+body.rewind-on .msg.user:hover .msg-rewind[aria-disabled="true"],
+body.rewind-on .msg-rewind[aria-disabled="true"]:focus-visible { opacity: 0.35; cursor: default; }
 .msg.user .md > :first-child { margin-top: 0; }
 .msg.user .md > :last-child { margin-bottom: 0; }
 

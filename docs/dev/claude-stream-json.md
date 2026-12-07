@@ -2560,3 +2560,10 @@ the `rewind_files` control request restores files only when the process was star
 can never be rewound later. The `rewind_conversation` control request takes the conversation back to before a prompt
 in the running process, with no checkpointing needed, and leaves the cut turns in the log as a branch.
 `--resume-session-at`, with or without `--fork-session`, does the conversation half on the next start.
+
+Chat here's Rewind (SA-324) uses both requests in the chat's own process, only while it is idle: a `rewind_files` dry
+run for the confirm, then `rewind_conversation`, then `rewind_files` without `dry_run` when the code goes back too.
+`rewind_conversation` refuses a prompt that an earlier process sent (`{"rewound":false,"error":"stale target",
+"reason":"stale_target"}`) unless the request also names the latest prompt the client has shown, as
+`last_seen_user_message_uuid`. Chat here always sends it. With it, the request works in a process just started with
+`--resume` and no turn yet. Section 7 of the note has the probes.

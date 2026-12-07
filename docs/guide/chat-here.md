@@ -95,6 +95,32 @@ A message you send meanwhile isn't lost or refused. It shows below the transcrip
 
 Closing the tab sends nothing. Closing the window gives a running reply a moment to finish, then interrupts it.
 
+## Rewind to an earlier prompt
+
+To take the conversation back to before one of your prompts, as `/rewind` does in a terminal, hover the prompt and press the **Rewind** button (an undo arrow) at the left of its header row. It's on every prompt you typed in a Claude Code session that can chat here, also when no chat is running: pressing it then starts Claude Code for the rewind, after the same checks as a first message.
+
+A dialog asks first. It quotes the prompt and offers:
+
+- **Conversation and Code**: the conversation goes back to before the prompt, and the files Claude changed since then go back too. The dialog lists them, with how many lines change. A file Claude created since then is deleted. Changes made by shell commands (Bash) are not undone.
+- **Conversation Only**: the conversation goes back, and the files stay as they are.
+
+Either way the prompt leaves the transcript, which shows a **Rewound** line where the cut turns were, and its text goes back in the message box to edit and send again. Claude no longer knows about the cut turns. They stay in the session's log file, and the session's cost still counts them, since they were paid for.
+
+**Conversation and Code** is only offered when the files can go back:
+
+- If Claude changed no files since the prompt, the dialog says so.
+- A prompt sent before SessionsAI turned file checkpoints on for Chat here, or in a terminal session that had them off, has no copy of the files to go back to. The dialog says why, and only **Conversation Only** is offered.
+- With file checkpoints turned off for Claude Code itself (`CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING`, or a managed policy), the same.
+
+Rewind is greyed out, and its tooltip says why, while:
+
+- Claude is working, or a permission card waits for your answer. Press **Stop**, or wait for the turn to end.
+- messages are queued, or wait for an ended chat. Send or remove them first. A rewind never drops or reorders them.
+- the session is open in a terminal (use `/rewind` there) or in another Claude Code process.
+- another rewind is under way. Messages you send meanwhile stay in the box.
+
+Background subagents or shells that are still running don't stop a rewind. The dialog says they are still running: their results reach the conversation after the rewind. With Remote Control on, the claude.ai page may need a reload to show the rewind.
+
 ## Step out to a terminal and back
 
 Some things are easier in Claude Code's own terminal, such as a slash command Chat here doesn't run. To carry on there, open the ⌃ menu next to **Send** and pick **Continue in terminal** (Claude Code sessions only). The chat ends and the session resumes in a terminal, with the model and effort you picked in the tab. If Claude is still replying, you're asked whether to wait for the reply or stop it first. The transcript tab stays open, and anything in the message box stays there, unsent.
