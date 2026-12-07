@@ -115,8 +115,28 @@ record that names the cut, and the next prompt is parented on the kept entry:
 {"parentUuid":"<kept-uuid>","type":"user","message":{"role":"user","content":"Without tools: which words did I ask you to remember?"},"uuid":"<uuid>",…}
 ```
 
-**The transcript view shows the cut turns today.** `parseTranscript` reads records in file order, so on that log it
-shows apple, banana, and the new question, as if Claude still knew about banana. SA-323 fixes that.
+**The transcript view follows the live branch.** Before SA-323, `parseTranscript` read records in file order, so on
+that log it showed apple, banana, and the new question, as if Claude still knew about banana. It now leaves the cut
+turns out and draws one line where they were ("Rewound: 1 later prompt left out of the conversation"; "the rest of a
+reply" when the cut held no prompt). The session's usage and cost still count the cut requests, since they were paid
+for; the prompts still shown keep their own cost, and a cut that starts inside a shown prompt's turn counts toward it.
+The fixtures are `test/fixtures/claude-code/rewound-in-place.jsonl` and `rewound-resume-session-at.jsonl`, the tests
+`test/rewind.test.js`. A cut is found two ways (`RewindIndex` in `src/sessionParser.ts`):
+
+- a `last-prompt` record with `rewound: true`: the subtree of its `cutUuid` is cut, as written;
+- with no marker, the shape alone: a typed prompt parented on a record that already had a child earlier in the log,
+  where that earlier branch gets no record after the prompt. Its subtree is cut. A branch that does go on after it is
+  a second writer on the same session (`forked-session.jsonl`), not a rewind, and is kept.
+
+**The second rule also hides dead branches in ordinary, unmarked logs.** A count over 203 local Claude Code logs
+found 8 prompts with an earlier sibling, all with the earlier branch dead: 3 from these rewind runs, 2 where the
+earlier child was an invisible `system` record (nothing changes on screen, and no line is drawn), and 3 with no marker
+from everyday use: two terminal (`cli` 2.1.286) logs where a prompt was sent and taken back before any reply, then a
+new prompt sent on the same parent, and one `claude-vscode` 2.1.220 log where a prompt and its reply were cut. Those
+now show the "Rewound" line instead of the taken-back prompt. If a prompt is missing from a transcript, look in the
+log for a later prompt whose `parentUuid` names a record that already had a child: the missing prompt is on the
+branch that stopped there. Handoff facts and the sidebar's prompt details (`parseSession`) still read every prompt
+(SA-327).
 
 ### Conversation and files together
 

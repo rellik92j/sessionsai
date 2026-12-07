@@ -109,8 +109,9 @@ test('a real reply reading "No response requested." stays when the other branch 
   ]);
 });
 
-test('a rewound prompt parented on an earlier reply starts its own turn, with no branch marker', () => {
-  // Esc Esc in the terminal: a new prompt parented on an earlier record. Its reply follows it as usual.
+test('a rewound prompt parented on an earlier reply starts its own turn, and the turn it replaced is left out', () => {
+  // Esc Esc in the terminal: a new prompt parented on an earlier record. Its reply follows it as usual; the branch it
+  // replaced never goes on, so Claude no longer sees it and neither does the transcript (see rewind.test.js).
   const jsonl = (...recs) => recs.map((r) => JSON.stringify(r)).join('\n') + '\n';
   const entries = parseTranscript(
     jsonl(
@@ -125,8 +126,7 @@ test('a rewound prompt parented on an earlier reply starts its own turn, with no
   assert.deepEqual(entries.map((e) => [e.role, textOf(e), !!e.branch]), [
     ['user', 'one', false],
     ['assistant', 'a', false],
-    ['user', 'two', false],
-    ['assistant', 'b', false],
+    ['system', 'Rewound: 1 later prompt left out of the conversation', false],
     ['user', 'two, again', false],
     ['assistant', 'c', false],
   ]);
