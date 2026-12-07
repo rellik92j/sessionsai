@@ -877,6 +877,11 @@ background sessions, but plain `-p --resume` did not use it.
    folder, and:
    `-p --resume <id> --input-format stream-json --output-format stream-json --include-partial-messages --verbose
    --permission-prompt-tool stdio --permission-mode <explicit>`.
+   The chat process alone also gets `CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=1` added to the inherited environment
+   (`FILE_CHECKPOINT_ENV` and `chatEnv` in `claudeChat.ts`), so its edits can be rewound later
+   ([rewind-and-checkpoints.md](rewind-and-checkpoints.md)). A value the user already set for that variable is kept,
+   even `0`, and `CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING` passes through, which Claude Code lets win. One-shot runs
+   (keep-warm) and the usage, commands and defaults probes edit nothing and inherit the environment unchanged.
 2. **Render live from stdout, keep the file as the record.** Stream `text_delta`s into a pending bubble, replace it
    with the `assistant` blocks as they land (grouped by `message.id`), and end the turn on `result`. Skip unknown
    event types. When the file watcher re-reads the `.jsonl`, de-duplicate by `uuid`.

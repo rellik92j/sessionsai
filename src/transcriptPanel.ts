@@ -10,6 +10,7 @@ import {
   CHAT_IMAGE_TYPES,
   ChatImage,
   chatImages,
+  chatEnv,
   ChatMessage,
   CHAT_MODELS,
   ClaudeChat,
@@ -4185,14 +4186,17 @@ function restoreMessages(messages: readonly ChatMessage[]) {
 const STAND_IN_ENV = 'SESSIONSAI_E2E_CLAUDE';
 
 /**
- * Starts a claude process without a shell: the chat, its keep-warm pings and the usage check. The e2e stand-in script
- * runs on VS Code's own Node. The folder goes through launchFolder here, whatever launch function gave it.
+ * Starts a claude process without a shell: the chat, its keep-warm pings and the usage, commands and defaults probes.
+ * `extra` holds variables to add to the inherited environment (chatEnv): only the chat passes any (its file
+ * checkpoints); without it the process inherits the environment unchanged. The e2e stand-in script runs on VS Code's
+ * own Node. The folder goes through launchFolder here, whatever launch function gave it.
  */
-function spawnChat(exe: string, args: string[], cwd: string | undefined) {
+function spawnChat(exe: string, args: string[], cwd: string | undefined, extra?: Readonly<Record<string, string>>) {
   cwd = cwd && launchFolder(cwd);
   const standIn = e2eEnv(STAND_IN_ENV);
   if (standIn && exe === standIn) {
-    const child = spawn(process.execPath, [standIn, ...args], { cwd, shell: false, windowsHide: true, stdio: 'pipe', env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } });
+    const env = { ...(extra ? chatEnv(process.env, extra) : process.env), ELECTRON_RUN_AS_NODE: '1' };
+    const child = spawn(process.execPath, [standIn, ...args], { cwd, shell: false, windowsHide: true, stdio: 'pipe', env });
     // The stand-in notes `start` once it runs; these say whether it was started at all, and how it ended (SA-293).
     const resume = args.indexOf('--resume');
     const session = resume >= 0 ? args[resume + 1] : null;
@@ -4201,7 +4205,9 @@ function spawnChat(exe: string, args: string[], cwd: string | undefined) {
     child.on('exit', (code, signal) => e2eRecord({ event: 'chat-exited', session, pid: child.pid ?? null, code, signal }));
     return child;
   }
-  return spawn(exe, args, { cwd, shell: false, windowsHide: true, stdio: 'pipe' });
+  return extra
+    ? spawn(exe, args, { cwd, shell: false, windowsHide: true, stdio: 'pipe', env: chatEnv(process.env, extra) })
+    : spawn(exe, args, { cwd, shell: false, windowsHide: true, stdio: 'pipe' });
 }
 
 /**

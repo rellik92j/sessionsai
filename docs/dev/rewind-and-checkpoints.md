@@ -169,7 +169,10 @@ so every day it stays off is edits lost to rewind for good. It is worth doing be
 ## 5. Recommendation
 
 1. **Now:** start the chat process with `CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=1` (SA-322). Small, no UI, and it
-   makes "Continue in terminal" then `/rewind` able to restore Chat here's edits.
+   makes "Continue in terminal" then `/rewind` able to restore Chat here's edits. **Done:** the chat process gets it
+   (`FILE_CHECKPOINT_ENV` in `claudeChat.ts`); one-shot runs and probes do not, and a value the user already set for
+   the variable is kept ([claude-stream-json.md](claude-stream-json.md) section 9). `/rewind` in a terminal on such a
+   session is still to be checked by hand (section 6).
 2. **Then:** have the transcript follow a rewound log's live branch (SA-323), which is needed for any rewind, including
    one done in a terminal on a session the sidebar shows.
 3. **Then the feature:** a Rewind action on each of the user's prompts in Chat here, offering conversation and code,
