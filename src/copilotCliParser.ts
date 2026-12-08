@@ -178,8 +178,15 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
   // a refused one is dropped, and `model` goes back to what it was before. The settings no turn has run under yet are
   // kept in order, so a refusal goes back to the one the session was on just before it: an earlier change no turn ran
   // under and nothing refused counts, as it would at the end of the log, rather than the last one a turn confirmed.
+  // A setting a turn already ran under can be refused later too (the account loses the model): a resume with no
+  // --model writes no change, only session.resume and the refusing session.error (SA-367). Then the setting goes back
+  // to the one a turn ran under before it, or to auto if the session never ran on anything else; `model` stays the
+  // model that last answered. That this pair reaches the log is inferred from SA-357's stdout, not seen in a log: a
+  // log without it parses as before.
   type Pending = { selected: string; modelBefore: string | undefined; prev: Pending | undefined };
   let pending: Pending | undefined;
+  // The settings turns ran under, oldest first, with no two in a row the same.
+  let ranUnder: string[] = [];
   const propose = (model: string): void => {
     if (model.trim()) {
       pending = { selected: model.trim(), modelBefore: info.model, prev: pending };
@@ -188,6 +195,9 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
   const confirm = (): void => {
     if (pending) {
       info.selectedModel = pending.selected;
+      if (ranUnder[ranUnder.length - 1] !== pending.selected) {
+        ranUnder.push(pending.selected);
+      }
       pending = undefined;
     }
   };
@@ -235,6 +245,12 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
         while (pending && typeof d.message === 'string' && refusesModel(d.message, pending.selected)) {
           info.model = pending.modelBefore;
           pending = pending.prev;
+        }
+        // No change left to blame: the setting a turn already ran under was refused, on a resume with no --model.
+        if (!pending && info.selectedModel && typeof d.message === 'string' && refusesModel(d.message, info.selectedModel)) {
+          const refused = info.selectedModel.toLowerCase();
+          ranUnder = ranUnder.filter((m) => m.toLowerCase() !== refused);
+          info.selectedModel = ranUnder[ranUnder.length - 1] ?? (refused === 'auto' ? undefined : 'auto');
         }
         break;
       case 'assistant.turn_start':

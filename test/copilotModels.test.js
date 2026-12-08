@@ -579,6 +579,72 @@ test('a refused model goes back to the model the session was on just before it, 
   assert.equal(ran.selectedModel, 'model-a');
 });
 
+test('a model a turn ran under and a plain resume then refuses: the setting goes back to the one before it, or auto', () => {
+  // The record shapes are Copilot CLI 1.0.122's (SA-357). That a resume with no --model writes this session.resume +
+  // session.error pair to the session log is inferred from SA-357's stdout, not seen in a log; a log without the pair
+  // parses exactly as before (checked below), so if the inference is wrong nothing changes.
+  const all = lines('copilot-models', 'model-withdrawn-log.jsonl');
+  const at = (id) => all.findIndex((l) => l.includes(`"id":"${id}"`));
+  const parse = (ls) => parseCopilotSession(ls.join('\n') + '\n', 'f', 'a1b2c3d4-0000-4000-8000-0000000000eb');
+
+  // Turns under auto, then under gpt-example-9, then a plain resume refused for gpt-example-9: auto. `model` stays the
+  // model that last answered.
+  const s = parse(all);
+  assert.equal(s.selectedModel, 'auto');
+  assert.equal(s.model, 'gpt-example-9');
+  assert.equal(s.promptCount, 2);
+
+  // Without the resume + refusal pair: exactly as on dev, the model the last turn ran under.
+  const before = parse(all.slice(0, at('wd-16')));
+  assert.equal(before.selectedModel, 'gpt-example-9');
+  assert.equal(before.model, 'gpt-example-9');
+  const noPair = parse(all.filter((l) => !l.includes('"id":"wd-16"') && !l.includes('"id":"wd-17"')));
+  assert.equal(noPair.selectedModel, 'gpt-example-9');
+
+  // A session that only ever ran on the refused model: auto, not the refused model and not unset.
+  const onlyX = all
+    .slice(at('wd-08'))
+    .map((l) => l.replace('"selectedModel":"auto"', '"selectedModel":"gpt-example-9"'))
+    .filter((l) => !l.includes('"type":"session.model_change"'));
+  onlyX[0] = onlyX[0].replace('"type":"session.resume"', '"type":"session.start"');
+  const only = parse(onlyX);
+  assert.equal(only.selectedModel, 'auto');
+  assert.equal(only.model, 'gpt-example-9');
+
+  // A later turn that goes through under --model=auto is the setting from then on.
+  const later = [
+    JSON.stringify({ type: 'session.model_change', data: { source: 'startup', newModel: 'auto', previousModel: 'gpt-example-9' }, id: 'wd-19' }),
+    JSON.stringify({ type: 'session.auto_mode_resolved', data: { chosenModel: 'mai-example-2-flash' }, id: 'wd-20' }),
+    JSON.stringify({ type: 'user.message', data: { content: 'Once more.' }, id: 'wd-21' }),
+  ];
+  assert.equal(parse([...all, ...later]).selectedModel, 'auto');
+  // And a later --model=gpt-example-9 that a turn runs under again (the account got it back) is that model again.
+  const back = [
+    JSON.stringify({ type: 'session.model_change', data: { source: 'startup', newModel: 'gpt-example-9', previousModel: 'gpt-example-9' }, id: 'wd-19' }),
+    JSON.stringify({ type: 'user.message', data: { content: 'Once more.' }, id: 'wd-20' }),
+  ];
+  assert.equal(parse([...all, ...back]).selectedModel, 'gpt-example-9');
+
+  // An error that names the model but is not a refusal, and a refusal of another model, change nothing.
+  const swap = (message) => all.map((l) => (l.includes('"id":"wd-17"') ? l.replace(/"message":"(?:[^"\\]|\\.)*"/, JSON.stringify({ message }).slice(1, -1)) : l));
+  assert.equal(parse(swap('Rate limited while calling "gpt-example-9".')).selectedModel, 'gpt-example-9');
+  assert.equal(parse(swap('Execution failed: Model "claude-example-4.5" is not available.')).selectedModel, 'gpt-example-9');
+
+  // A --model=gpt-example-9 refused after turns ran under it: the change goes, and so does the setting it repeated.
+  const again = [
+    ...all.slice(0, at('wd-16')),
+    JSON.stringify({ type: 'session.model_change', data: { source: 'startup', newModel: 'gpt-example-9', previousModel: 'gpt-example-9' }, id: 'wd-19' }),
+    all[at('wd-17')],
+  ];
+  const a = parse(again);
+  assert.equal(a.selectedModel, 'auto');
+  assert.equal(a.model, 'gpt-example-9');
+
+  // Auto itself refused with nothing else run under: unset (Default), never auto again.
+  const autoOnly = [all[0], all[2], all[4], JSON.stringify({ type: 'session.error', data: { errorType: 'query', message: 'Execution failed: Model "auto" is not available.' }, id: 'wd-19' })];
+  assert.equal(parse(autoOnly).selectedModel, undefined);
+});
+
 test('the existing Copilot CLI fixtures still parse, and give the model they were set to', () => {
   const dir = path.join(fixtures, 'copilot-cli');
   const got = {};
