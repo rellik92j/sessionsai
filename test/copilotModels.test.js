@@ -6,7 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
 const { EventEmitter } = require('events');
-const { CopilotChat, copilotChatArgs, copilotSessionName, copilotTerminalArgs, isCopilotModel, refusesModel, unsafeCopilotModel } = require('../out/copilotChat');
+const { CopilotChat, copilotChatArgs, copilotSessionName, copilotTerminalArgs, isCopilotModel, refusesModel, unsafeCopilotModel, unsafeHandoffFolder, unsafeShellPath } = require('../out/copilotChat');
 const { CopilotModelCatalog, parseCopilotModels } = require('../out/copilotModels');
 const { parseCopilotSession } = require('../out/copilotCliParser');
 const { chatStateMessage } = require('../out/chatView');
@@ -155,6 +155,37 @@ test('Continue in terminal passes the picked model as --model <id>; Default and 
   for (const unsafe of ['x&calc', 'a b', '"x"', '%PATH%', 'a^b', '-x', 'a'.repeat(101)]) {
     assert.deepEqual(copilotTerminalArgs(ID, unsafe), ['--resume', ID], JSON.stringify(unsafe));
   }
+});
+
+test('a handoff folder is typed into a shell only when no character in its path is one a shell acts on (SA-366)', () => {
+  const ok = [
+    ['C:\\Users\\alex\\AppData\\Local\\Temp\\claude-sessions-handoffs', true],
+    ['C:\\Users\\José Ñúñez\\AppData\\Local\\Temp\\claude-sessions-handoffs', true],
+    ['C:\\Users\\a.b-c_d (Work)\\AppData\\Local\\Temp\\[1]+@#~\'x', true],
+    ['C:\\Users\\Владимир\\AppData\\Local\\Temp\\データ', true],
+    ['/var/folders/xy/abc123_def/T/claude-sessions-handoffs', false],
+    ['/tmp/claude-sessions-handoffs', false],
+    ['/home/a.b-c/tmp dir/claude-sessions-handoffs', false],
+  ];
+  for (const [p, windows] of ok) {
+    assert.equal(unsafeShellPath(p, windows), undefined, p);
+  }
+  // The decomposed form of an accented letter (e + U+0301) is a letter and a mark, so it is accepted as it is.
+  assert.equal(unsafeShellPath('C:\\Users\\Jose\u0301\\Temp', true), undefined);
+  const bad = ['$', '%', '!', '`', '"', '&', '|', '^', '<', '>', ';', ',', '=', '*', '?', '{', '}', '\r', '\n', '\t', '\0', '\u201C', '\u2019', '\u02BA', '\u0300', '\u01C3', '\u01C0', '\u02C6', '\u030E', '\u200D'];
+  for (const ch of bad) {
+    for (const windows of [true, false]) {
+      assert.equal(unsafeShellPath(`C:\\Users\\a${ch}b\\Temp`.replace(/\\/g, windows ? '\\' : '/'), windows), ch, `${JSON.stringify(ch)} windows=${windows}`);
+    }
+  }
+  // The first offending character is the one named.
+  assert.equal(unsafeShellPath('C:\\Users\\a%b$c\\Temp', true), '%');
+  // A backslash separates folders on Windows; in POSIX double quotes it can escape the next character.
+  assert.equal(unsafeShellPath('C:\\Temp\\x', true), undefined);
+  assert.equal(unsafeShellPath('/tmp/a\\b', false), '\\');
+
+  assert.match(unsafeHandoffFolder('C:\\Users\\a$b\\Temp\\claude-sessions-handoffs', '$'), /^The temporary folder C:\\Users\\a\$b\\Temp\\claude-sessions-handoffs has "\$", which a shell could act on, so nothing is typed into a terminal and Copilot CLI is not started\. .*TEMP and TMP.*TMPDIR/);
+  assert.match(unsafeHandoffFolder('/tmp/a\nb', '\n'), / has U\+000A, which /, 'a character that cannot be shown is named by its code point');
 });
 
 test('Continue in Copilot CLI names the session with only characters no shell acts on', () => {

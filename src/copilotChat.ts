@@ -118,6 +118,44 @@ export function copilotSessionName(title: string): string {
   return safe ? capSessionName(`Continued: ${safe}`) : 'Continued';
 }
 
+/**
+ * The first character of `p` that makes it unsafe to type into a terminal inside double quotes, or undefined when
+ * there is none. Continue in Copilot CLI, and Resume with a message when the message goes in a file, type a folder
+ * under the temp folder into a shell (`--add-dir "<dir>"`, and a prompt naming a file there), so the path must be
+ * literal in PowerShell, cmd and POSIX shells. It must also survive an npm .cmd shim: PowerShell re-quotes an argument
+ * for a .cmd file only when it has whitespace, so a space-free `--add-dir` value reaches cmd.exe bare, where `&`, `|`,
+ * `<`, `>` and `^` act. The path is tested as it is and never rewritten, since it has to name the real folder.
+ *
+ * An allowlist: letters, marks and digits in any script, space, and `. - _ : / ( ) [ ] + @ # ~ '`, with `\` only on
+ * Windows (in POSIX double quotes it can escape the next character). Everything else is refused: `$`, `%`, `!`, a
+ * backtick, `"`, `&`, `|`, `<`, `>`, `^`, `;`, `,`, `=`, control characters and line breaks, curly quotes (which close
+ * a string in PowerShell), and the letters and marks Windows best-fits to shell characters (see copilotSessionName).
+ * The acute accent U+0301 is kept, unlike in copilotSessionName: a path cannot be NFC-normalized, and a decomposed
+ * `é` (as macOS may store it) must still pass.
+ */
+export function unsafeShellPath(p: string, windows = process.platform === 'win32'): string | undefined {
+  for (const ch of p) {
+    const refused =
+      ch === '\\'
+        ? !windows
+        : /[ǀǃʹ-ʿ˂-ˏ̀̂̎]/.test(ch) ||!/^[\p{L}\p{M}\p{N} .\-_:/()[\]+@#~']$/u.test(ch);
+    if (refused) {
+      return ch;
+    }
+  }
+  return undefined;
+}
+
+/** What Continue in Copilot CLI or Resume with a message says when unsafeShellPath refuses the temp folder `dir`. */
+export function unsafeHandoffFolder(dir: string, ch: string): string {
+  const shown = /^[\p{L}\p{M}\p{N}\p{P}\p{S}]$/u.test(ch) ? `"${ch}"` : `U+${ch.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}`;
+  return (
+    `The temporary folder ${dir} has ${shown}, which a shell could act on, so nothing is typed into a terminal and ` +
+    `Copilot CLI is not started. The folder comes from the TEMP and TMP environment variables (TMPDIR on macOS and ` +
+    `Linux): point them at a folder whose path has only letters, digits, spaces and . - _ ( ) to use it.`
+  );
+}
+
 /** The longest `--name` copilotSessionName gives, in characters (code points). */
 export const SESSION_NAME_MAX = 120;
 

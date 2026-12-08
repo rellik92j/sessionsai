@@ -8,7 +8,16 @@ import { AgentInfo, claudeNewSessionArgs, claudeResumeArgs, claudeStartArgs, lis
 import { EFFORTS, unsafeClaudeSessionId, userSetValue } from './claudeChat';
 import { claudeDefaults, settingsFiles } from './claudeSettings';
 import { e2eEnv, honourE2eEnv } from './e2eEnv';
-import { copilotModelInputError, copilotSessionName, copilotTerminalArgs, isCopilotModel, unsafeCopilotModel, unsafeCopilotSessionId } from './copilotChat';
+import {
+  copilotModelInputError,
+  copilotSessionName,
+  copilotTerminalArgs,
+  isCopilotModel,
+  unsafeCopilotModel,
+  unsafeCopilotSessionId,
+  unsafeHandoffFolder,
+  unsafeShellPath,
+} from './copilotChat';
 import { formatRelative, isInside } from './format';
 import { buildHandoff, collectHandoffFacts, collectTranscriptFacts } from './handoff';
 import { launchFolder } from './launchFolder';
@@ -128,6 +137,21 @@ function refusesUnsafeCopilotModel(model: string | undefined): boolean {
   }
   vscode.window.showErrorMessage(unsafeCopilotModel(model));
   return true;
+}
+
+/**
+ * The folder Continue in Copilot CLI and Resume with a message put a file in, for the line typed into a shell to name;
+ * or undefined, after saying why, when its path has a character a shell could act on (unsafeShellPath). Nothing is
+ * written, read or started then: there is no fallback folder, since any other one sits under the same profile.
+ */
+function copilotHandoffDir(): string | undefined {
+  const dir = path.join(os.tmpdir(), 'claude-sessions-handoffs');
+  const unsafe = unsafeShellPath(dir);
+  if (unsafe !== undefined) {
+    vscode.window.showErrorMessage(unsafeHandoffFolder(dir, unsafe));
+    return undefined;
+  }
+  return dir;
 }
 
 /** True when the session's log is still on disk; otherwise false, after saying so. Copy Log Path and Reveal Log use it. */
@@ -700,6 +724,15 @@ export function activate(context: vscode.ExtensionContext): void {
     if (!isClaude(session) && refusesUnsafeCopilotModel(overrides.model)) {
       return false;
     }
+    // A Copilot CLI message that won't survive shell quoting goes in a file, whose folder is typed into the shell too:
+    // a temp folder a shell would act on is refused here, before any chat ends. A short plain message needs no folder.
+    let messageDir: string | undefined;
+    if (!isClaude(session) && (/["\r\n%`$]/.test(message) || message.length > 500)) {
+      messageDir = copilotHandoffDir();
+      if (!messageDir) {
+        return false;
+      }
+    }
     if (!(await freeFromChat(session))) {
       return false;
     }
@@ -721,8 +754,8 @@ export function activate(context: vscode.ExtensionContext): void {
       const quote = (s: string) => `"${s}"`;
       let prompt = message;
       const extra: string[] = [];
-      if (/["\r\n%`$]/.test(message) || message.length > 500) {
-        const dir = path.join(os.tmpdir(), 'claude-sessions-handoffs');
+      if (messageDir) {
+        const dir = messageDir;
         const file = path.join(dir, `message-${Date.now()}.md`);
         try {
           await fs.mkdir(dir, { recursive: true });
@@ -866,6 +899,11 @@ export function activate(context: vscode.ExtensionContext): void {
     if (target === 'copilot-cli' && refusesUnsafeCopilotModel(overrides.model)) {
       return false;
     }
+    // The handoff's folder is typed into a shell as well, so a temp folder a shell would act on is refused just as early.
+    const copilotDir = target === 'copilot-cli' ? copilotHandoffDir() : undefined;
+    if (target === 'copilot-cli' && !copilotDir) {
+      return false;
+    }
     const cwd = projectPath(session);
     const hasCwd = !!cwd && existsSync(cwd);
     const folderWarning = continueFolderWarning(cwd, hasCwd, target);
@@ -922,7 +960,7 @@ export function activate(context: vscode.ExtensionContext): void {
       return continueInClaudeChat(session, handoff);
     }
     if (target === 'copilot-cli') {
-      return continueInCopilot(handoff, title, hasCwd ? cwd : undefined, overrides);
+      return continueInCopilot(handoff, title, hasCwd ? cwd : undefined, overrides, copilotDir);
     }
     const [shellPath, ...shellArgs] = claudeCommandParts();
     // The CLI is the terminal's process rather than a command typed into a shell, so the multi-line handoff arrives
@@ -986,12 +1024,21 @@ export function activate(context: vscode.ExtensionContext): void {
    * Copilot CLI is often a .bat or .ps1 shim on Windows, which would split a multi-line argument, so the handoff goes
    * in a file the CLI is given access to, and the one-line prompt typed into the shell points at it.
    */
-  const continueInCopilot = async (handoff: string, title: string, cwd: string | undefined, overrides: Overrides): Promise<boolean> => {
-    // continueInNewSession checks first; this guards any other caller, since the model is typed into a shell.
+  const continueInCopilot = async (
+    handoff: string,
+    title: string,
+    cwd: string | undefined,
+    overrides: Overrides,
+    checkedDir?: string,
+  ): Promise<boolean> => {
+    // continueInNewSession checks first; this guards any other caller, since the model and folder are typed into a shell.
     if (refusesUnsafeCopilotModel(overrides.model)) {
       return false;
     }
-    const dir = path.join(os.tmpdir(), 'claude-sessions-handoffs');
+    const dir = checkedDir ?? copilotHandoffDir();
+    if (!dir) {
+      return false;
+    }
     const file = path.join(dir, `handoff-${Date.now()}.md`);
     try {
       await fs.mkdir(dir, { recursive: true });
