@@ -4,6 +4,68 @@ All notable changes to SessionsAI (published as Claude Sessions before 0.4.0) ar
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 Numbers in parentheses are the pull requests that made each change. Each version heading links to its GitHub release, which has the release notes and the `.vsix` for installing that version with **Install from VSIX…**.
 
+## [0.5.0](https://github.com/rellik92j/sessionsai/releases/tag/v0.5.0) - 2026-12-07
+
+The first regular release since 0.4.17. It brings everything from the 0.5.100 to 0.5.104 previews, listed below as one set of changes from 0.4.17.
+
+### Added
+- **Pre-release versions.** SessionsAI has a pre-release channel. On its page in the Extensions view, select **Switch to Pre-Release Version** to get new features before they reach a regular release, and **Switch to Release Version** to go back. A pre-release's version number ends in 100 or more. (#199)
+- **Rewind Chat here to an earlier prompt, with its files.** Each prompt in a Claude Code transcript that can Chat here has a **Rewind** button at the left of its header, shown on hover or keyboard focus. It does what `/rewind` does in a terminal: a dialog lists the files Claude changed since that prompt and offers **Conversation and Code** or **Conversation Only**, then the conversation goes back to before the prompt and its text returns to the message box to edit and send again. Chat here now starts Claude Code with file checkpoints on, so edits made in a chat can be put back. (#343, #345)
+- **Continue in terminal, and come back.** A Claude Code transcript's ⌃ menu next to Send has **Continue in terminal**. It ends the tab's chat and resumes the session in a terminal with the tab's model and effort, beside the transcript or in the panel (`claudeSessions.terminalLocation`). While the session is out, its tabs show **Show Terminal** and **Back to chat here**, which asks Claude Code in the terminal to exit and picks the session up in Chat here again. (#325, #327)
+- **See and change a file edit before you allow it.** In Chat here, the permission card for a Claude Code Edit or Write has **View diff**, which opens the file as it is beside the file with Claude's change, and **Edit, then allow**, which makes the right side editable. Press **Allow with my edits** and the edit runs with your text. An edit you changed, here or in the Claude Code extension's own diff, is marked **edited by you** in the transcript and shows the text that was written. (#193, #194, #197)
+- **@-mentions in Chat here.** Type `@` at the start of the message box or after a space to list the session folder's files and folders (honouring `.gitignore` in a git repository), then pick one to put `@path` in the box. Copilot CLI tabs have it too, leaving out paths with a space or an `@`. (#192, #195, #336)
+- **Pick the effort level in Chat here**, next to the model: **Default**, low, medium, high, **Extra high** or max. A change applies from your next message without restarting Claude Code. (#205)
+- **Choose how Claude goes on after a plan.** A plan card offers **Approve and use Auto**, **Approve and accept edits** and **Approve and ask me**, as Claude Code's terminal does. The highlighted button is the mode the chat was in before you picked Plan. (#211, #226)
+- **Skills and commands in the middle of a message.** A `/` at the start of a word later in the message opens the / menu with your skills and the folder's, your own and plugins' commands. Picking one replaces just that word. (#217, #338)
+- **Stop one subagent, or one background shell.** A running subagent has its own **Stop** on its transcript card, its row in Session details, its line in the Live notice and its **Open run** tab; it and any subagents it started stop, and Claude's turn carries on. A background shell Claude started, such as a watcher or dev server, has a **Stop** on its line in the Live notice. (#301, #307, #308, #314, #316)
+- **Message a running background subagent** from its **Open run** tab. What you send reaches the subagent through the main session, and the run shows it marked **passed on mid-run**. (#297, #318)
+- **Each subagent's model and effort**, as a chip such as `Opus 5.5 · med` on its card, its Session details row, its Live notice line and its **Open run** tab. (#296, #299, #303, #304)
+- **Open one edit in VS Code's diff editor.** An Edit, MultiEdit or Write row in a transcript has **Open diff**, which opens that edit beside the transcript, with the whole file before and after when the log has it. (#238, #289, #293)
+- **Review all changes.** The Files changed heading in Session details opens every file the session changed in VS Code's multi-file changes editor. (#280)
+- **API spend, Usage spend and Extra usage on the Plan usage line.** A Claude Code login billed through the Claude API (an API key, a Console login, Amazon Bedrock or Google Vertex AI) sees **API spend**, this computer's cost this month at list prices, with an optional limit in the new `claudeSessions.apiSpendLimitUsd` setting. A Team or Enterprise seat billed by usage sees **Usage spend**. A plan with paid extra usage gets an **Extra usage** row. A per-model weekly limit, such as "Weekly Opus", shows as its own row. Monthly figures reset when Anthropic's billing month does, at 00:00 UTC on the 1st. (#198, #201, #230, #235, #324)
+- **Keep warm for a custom time**, from 1 minute up to 24 hours, at the end of the Keep Prompt Cache Warm menu. (#253, #255)
+- **Settings and Permission Mode for New Chats…** at the end of the Sessions view's … menu, and in the command palette. (#231)
+- **A wider Session details panel.** Drag its left edge, up to half the tab; the width is kept in the new `claudeSessions.transcriptDetailsWidth` setting. (#330)
+- **The session's permission mode on the transcript's top bar**, after the model. (#331)
+- **Paste as Plain Text** in the message box's right-click menu. (#242)
+
+### Changed
+- **Chat here starts in your Claude Code settings' permission mode.** `claudeSessions.chatPermissionMode` has a new value, `claudeCode`, and it is now the default (it was `ask`). A chat starts in the mode `permissions.defaultMode` gives in your Claude Code settings, or Ask me when none sets one. If you relied on every chat starting in Ask me, set `claudeSessions.chatPermissionMode` to `ask`. (#215, #232, #233)
+- **The mode, model and effort pickers are compact chips in the message box.** They sit in a toolbar along the bottom of the box beside Send, as wide as what they show, and start on what the session last ran in. The row above the box holds the chat's state, with Stop and icon-only **Remote Control** and **End chat**. Before the first message they show what your Claude Code settings give, marked **(Claude Code default)**. (#240, #269, #329)
+- **The effort chip shows the level Claude Code really runs at**, following per-model levels under `modelSettings`, managed settings, `maxEffortLevel` and an organization's caps. (#229, #244, #249, #257, #261, #263, #265, #274, #279, #282)
+- **File edits show as a line diff** in VS Code's diff colours, with the file's line numbers for Claude Code and the changed words marked. (#207, #224)
+- **A commit opens in the multi-file changes editor** from Session details, each file as its own diff. Hover it for **Show commit message and stat**. (#204, #216)
+- **Show this session's edits opens a side-by-side diff** of the file before the session's first change against after its last. (#239)
+- **The / menu knows more skills sooner.** It lists your skills before a folder's first chat, picks up skills added since a folder's last chat, and marks plugin and claude.ai-synced skills as skills straight away. (#212, #236, #337, #339)
+- **Rewound turns are left out of the transcript.** After a rewind, the turns cut away no longer show; one line marks where they were. (#342)
+- **Logged questions, plans and denials read more clearly.** A question card shows the option picked, notes and why it went unanswered; a logged plan reads as a plan card; a tool call you denied reads as declined, with your note; a running foreground subagent shows as running. (#245, #246, #247, #248, #250, #258, #264)
+- **Running subagents and the in-progress to-do stay in view** in Session details, instead of behind **Show N more**. (#306, #310)
+- **A reopened tab follows a reply that is still finishing**, with Stop and Queue. (#256, #259)
+- **Tooltips open below their element and stay while you hover them**, as VS Code's own hovers do. (#302, #317)
+- **The transcript has one scrollbar beside Session details.** (#326)
+- **The Still running notice fits a narrow or split editor.** (#237, #271)
+- **The transcript follows VS Code's Reduce Motion setting** (`workbench.reduceMotion`). (#344)
+- **Pasting Excel cells puts in the text, not a picture**, and so do Word, PowerPoint and OneNote. (#242)
+- **Claude Opus 4.8 fast mode is costed at the standard rate**, following the synced price list. (#210)
+- **A shorter Marketplace page, with a user guide.** The README is a short overview, and every feature and setting is described in a user guide linked from it. (#188, #190)
+
+### Fixed
+- **Running spinners keep turning** on subagents and tool calls when their row is redrawn. (#344)
+- **Chat here keeps track of turns that involve subagents**: a subagent's hand-back is no longer taken for your message, and a background subagent still running in a terminal stays listed as running. (#251, #311, #319, #320, #321)
+- **A message sent while the one before it is still being taken is kept**, queues on Enter, and never sends twice. (#283, #290)
+- **Sent prompts no longer repeat below the reply in a new session's chat.** (#219)
+- **A permission mode picked just before Send applies to that turn.** (#270)
+- **An answered permission card for an MCP tool stays until its call has run.** (#254)
+- **Question cards stay next to the text that asks them.** (#243)
+- **A kept-warm session no longer says its prompt cache has expired.** (#218)
+- **Compare with before the session** finds the file under any spelling of its path, and opens a text diff whatever your editor associations. (#202, #295)
+- **Show this session's edits closes without asking to save.** (#294)
+- **Picking a file in the @ menu at the end of a line keeps the cursor on that line.** (#223)
+- **The transcript's top bar shortens figures instead of cutting them off.** (#191)
+- **The Plan usage line no longer draws a large empty block** for a login with no plan limits. (#198)
+- **Quote in reply and Jump to latest stay opaque on hover.** (#206)
+- **The note about images names the ⌃ menu next to Send.** (#187)
+
 ## [0.5.104](https://github.com/rellik92j/sessionsai/releases/tag/v0.5.104) - 2026-12-06 (preview)
 
 ### Added
