@@ -6,7 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
 const { EventEmitter } = require('events');
-const { CopilotChat, copilotChatArgs, copilotSessionName, copilotTerminalArgs,isCopilotModel, refusesModel, unsafeCopilotModel } = require('../out/copilotChat');
+const { CopilotChat, copilotChatArgs, copilotSessionName, copilotTerminalArgs, isCopilotModel, refusesModel, unsafeCopilotModel } = require('../out/copilotChat');
 const { CopilotModelCatalog, parseCopilotModels } = require('../out/copilotModels');
 const { parseCopilotSession } = require('../out/copilotCliParser');
 const { chatStateMessage } = require('../out/chatView');
@@ -173,6 +173,56 @@ test('Continue in Copilot CLI names the session with only characters no shell ac
   for (const title of risky) {
     assert.doesNotMatch(copilotSessionName(title), /[$`%!^|<>"\\\r\n\t“”„‟]/, JSON.stringify(title));
   }
+});
+
+test('Continue in Copilot CLI: letters that best-fit to shell characters on an ANSI code page become spaces', () => {
+  // Each of these turns into " ` ! ^ | or ' when Windows converts Unicode argv to an ANSI code page.
+  const lookalikes = [0x02ba, 0x030e, 0x02cb, 0x0300, 0x01c3, 0x02c6, 0x0302, 0x01c0, 0x02b9, 0x02bc];
+  for (const cp of lookalikes) {
+    const ch = String.fromCodePoint(cp);
+    assert.equal(copilotSessionName(`X${ch}Y`), 'Continued: X Y', `U+${cp.toString(16).toUpperCase().padStart(4, '0')}`);
+  }
+  // The rest of the modifier-letter quote, accent and bar family goes too.
+  for (let cp = 0x02b9; cp <= 0x02bf; cp++) {
+    assert.equal(copilotSessionName(`X${String.fromCodePoint(cp)}Y`), 'Continued: X Y', `U+${cp.toString(16)}`);
+  }
+  for (let cp = 0x02c2; cp <= 0x02cf; cp++) {
+    assert.equal(copilotSessionName(`X${String.fromCodePoint(cp)}Y`), 'Continued: X Y', `U+${cp.toString(16)}`);
+  }
+  // A decomposed accent is composed first, so the letter survives; other marks are kept.
+  assert.equal(copilotSessionName('Café à la carte'), 'Continued: Café à la carte');
+  assert.equal(copilotSessionName('हिन्दी'), 'Continued: हिन्दी', 'marks a script needs are kept');
+});
+
+test('Continue in Copilot CLI: variation selectors and zero-width joiners leave nothing behind', () => {
+  assert.equal(copilotSessionName('Ship it ❤️ now'), 'Continued: Ship it now');
+  assert.equal(copilotSessionName('Team \u{1F468}‍\u{1F4BB} work'), 'Continued: Team work');
+  assert.equal(copilotSessionName('a️b‍c'), 'Continued: abc');
+  assert.doesNotMatch(copilotSessionName('x ☺︎‍ y'), /[︀-️‍]/);
+});
+
+test('Continue in Copilot CLI: the name is capped at 120 characters, at a word boundary', () => {
+  const { SESSION_NAME_MAX } = require('../out/copilotChat');
+  assert.equal(SESSION_NAME_MAX, 120);
+  const words = Array.from({ length: 60 }, (_, i) => `word${i}`).join(' ');
+  const name = copilotSessionName(words);
+  assert.ok(name.length <= 120, `${name.length} characters`);
+  assert.ok(name.length > 100, 'cut near the limit, not far before it');
+  assert.ok(words.startsWith(name.slice('Continued: '.length)), 'a prefix of the title');
+  assert.match(name, /word\d+$/, 'ends on a whole word');
+  assert.ok(words.split(' ').includes(name.split(' ').pop()), 'the last word is not cut in half');
+  // One word longer than the limit is cut where it is.
+  const long = copilotSessionName('x'.repeat(500));
+  assert.equal(long, `Continued: ${'x'.repeat(120 - 'Continued: '.length)}`);
+  // A title that fits is unchanged, and the cap counts code points, so a non-BMP letter is never split.
+  assert.equal(copilotSessionName('short title'), 'Continued: short title');
+  const wide = copilotSessionName('\u{20000}'.repeat(200));
+  assert.equal(Array.from(wide).length, 120);
+  assert.doesNotMatch(wide, /[\uD800-\uDBFF]$/);
+  // A long rename on the real path: shell syntax is gone and the cap still holds.
+  const hostile = copilotSessionName('$(calc) `x` %PATH% '.repeat(200));
+  assert.ok(Array.from(hostile).length <= 120);
+  assert.doesNotMatch(hostile, /[$`%]/);
 });
 
 test('a refusal names the model passed and says it is not available', () => {

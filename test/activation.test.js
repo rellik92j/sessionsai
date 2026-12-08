@@ -1536,7 +1536,9 @@ test('Continue in Copilot CLI: shell syntax in the session title never reaches t
       assert.ok(t, name);
       const line = t.sent;
       assert.doesNotMatch(line, /[\r\n]/);
-      const [, sent] = /--name "([^"]*)" -i "/.exec(line);
+      const match = /--name "([^"]*)" -i "/.exec(line);
+      assert.ok(match, `no --name "…" -i in: ${line}`);
+      const [, sent] = match;
       assert.equal(sent, expected);
       assert.doesNotMatch(sent, /[$`%!]/);
       assert.match(line, /^copilot --add-dir "[^"]+" --name "[^"]*" -i "Read the handoff in [^"]+\.md: /);
