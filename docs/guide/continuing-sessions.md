@@ -28,6 +28,8 @@ The handoff includes:
 
 If you asked the old session to write a handoff (for example "save a handoff.md for this session", or a handoff skill), the new prompt opens with where it was saved, including any copies, and tells Claude to read it first. Claude is asked to summarize and wait for your instruction before changing anything.
 
+A new Claude Code session, in a Chat here tab or the CLI, is named **Continued:** followed by the old session's title, and the sidebar and its tab show that name. Continuing a session that was itself continued keeps one "Continued:".
+
 ### Where it opens
 
 By default, **Continue in New Session** opens the new session in a [Chat here](chat-here.md) tab, whatever tool the old session was in. The tab opens in the session's folder and is sent the handoff at once, so the new Claude Code session starts straight away. It takes one click: there's no agent step, so the new session starts with no agent. To pick one, use [**Continue in New Session with Tool or Model…**](#in-another-tool-or-with-another-model). This applies to the button on a card and in a transcript's top bar, the card's right-click menu, and the button on the note `/clear` shows in [Chat here](chat-here.md#clear).

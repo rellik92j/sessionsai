@@ -4470,6 +4470,7 @@ setInterval(() => {}, 1000);
     await waitFor(() => spawned.length === 1, 'the chat process to start');
     assert.ok(!spawned[0].args.includes('--resume'), spawned[0].args.join(' '));
     assert.ok(!spawned[0].args.includes('--model'), `Default picked back passes no --model: ${spawned[0].args.join(' ')}`);
+    assert.ok(!spawned[0].args.includes('--name'), `no handoff, no name: ${spawned[0].args.join(' ')}`);
     assert.equal(spawned[0].args[spawned[0].args.indexOf('--permission-mode') + 1], 'acceptEdits');
     assert.ok(spawned[0].args.includes('--permission-prompt-tool') && spawned[0].args.includes('--replay-user-messages'));
     assert.equal(spawned[0].cwd, repo);
@@ -4644,13 +4645,14 @@ test('Continue in New Session, Chat Here: the picker and the message box open a 
   // Each chat process is its own new session, with an id of its own: the n-th one started gets NEW_ID(n).
   const NEW_ID = (n) => `5c5c5c5c-1111-4222-8333-9444555500${String(n).padStart(2, '0')}`;
   const logOf = (n) => path.join(projectsDir, 'C--new', `${NEW_ID(n)}.jsonl`);
-  // Writes each prompt and a reply to its session's log, as the new-session stand-ins above do.
+  // Writes each prompt and a reply to its session's log, as the new-session stand-ins above do. Started with --name,
+  // it also logs the name as the session's custom title, as Claude Code does (claude-stream-json.md section 15a).
   const standIn = path.join(root, 'stand-in.js');
   fs.writeFileSync(
     standIn,
     `const fs = require('fs');
 const path = require('path');
-const [id, log, cwd] = process.argv.slice(2);
+const [id, log, cwd, name] = process.argv.slice(2);
 let buf = '';
 let n = 0;
 const out = (e) => process.stdout.write(JSON.stringify(e) + '\\n');
@@ -4669,6 +4671,9 @@ process.stdin.on('data', (d) => {
     out({ type: 'system', subtype: 'init', session_id: id, model: 'claude-stand-in', permissionMode: 'default', cwd });
     out({ type: 'user', message: { role: 'user', content: text }, session_id: id, uuid: 'cu-' + n + process.pid, isReplay: true });
     fs.appendFileSync(log, JSON.stringify({ type: 'assistant', message: { id: 'cm-' + n + process.pid, role: 'assistant', content: [{ type: 'text', text: 'Summarised.' }] }, cwd, sessionId: id, uuid: 'ca-' + n + process.pid, timestamp: at }) + '\\n');
+    if (name) {
+      fs.appendFileSync(log, JSON.stringify({ type: 'custom-title', customTitle: name, sessionId: id }) + '\\n' + JSON.stringify({ type: 'agent-name', agentName: name, sessionId: id }) + '\\n');
+    }
     out({ type: 'result', subtype: 'success', is_error: false, result: 'ok', duration_ms: 5, session_id: id });
   }
 });
@@ -4679,12 +4684,13 @@ setInterval(() => {}, 1000);
   const cp = require('child_process');
   const realSpawn = cp.spawn;
   const spawned = [];
+  const nameOf = (args) => (args.includes('--name') ? args[args.indexOf('--name') + 1] : undefined);
   cp.spawn = (exe, args, opts) => {
     if (exe !== process.execPath || !args.includes('--input-format')) {
       return realSpawn(exe, args, opts);
     }
     const n = spawned.length + 1;
-    const child = realSpawn(process.execPath, [standIn, NEW_ID(n), logOf(n), opts?.cwd ?? ''], opts);
+    const child = realSpawn(process.execPath, [standIn, NEW_ID(n), logOf(n), opts?.cwd ?? '', nameOf(args) ?? ''], opts);
     spawned.push(Object.assign(child, { args, cwd: opts?.cwd }));
     return child;
   };
@@ -4755,15 +4761,22 @@ setInterval(() => {}, 1000);
     state.pick = (items) => items.find((i) => i.value === 'chat-here') ?? items.find((i) => i.value === 'planner');
     assert.equal(await continueWith(inRepo), true);
     const panel = state.panels.at(-1);
+    // Named as the terminal path names it, and the tab says so from the start (SA-353).
+    assert.equal(panel.title, 'Continued: Plan the release', 'the new tab is titled with the name at once');
     await waitFor(() => spawned.length === 1, 'the chat process to start');
     assert.ok(!spawned[0].args.includes('--resume'), spawned[0].args.join(' '));
     assert.equal(spawned[0].args[spawned[0].args.indexOf('--agent') + 1], 'planner');
+    assert.equal(nameOf(spawned[0].args), 'Continued: Plan the release');
     assert.equal(spawned[0].cwd, repo);
     const handoff = await firstPrompt(1);
     assert.match(handoff, /^I'm continuing work from an earlier Claude Code session \("Plan the release"\)/);
     assert.match(handoff, /## Your last reply\nReady when you are\./);
     assert.match(handoff, /wait for my instruction\.$/);
     await waitFor(() => panel.webview.html.includes(`data-session="claude:${NEW_ID(1)}"`), 'the tab to take the new session');
+    // The logged name is the session's title once the tab has the session: the tab and the sidebar row.
+    await waitFor(() => panel.title === 'Continued: Plan the release', 'the adopted tab to keep the name');
+    const card = () => last('state')?.groups.flatMap((g) => g.sessions).find((c) => c.id === `claude:${NEW_ID(1)}`);
+    await waitFor(() => card()?.title === 'Continued: Plan the release', 'the sidebar row to be named');
     assert.deepEqual(state.terminals, []);
     assert.equal(state.memento['composerTarget.claude'], 'vscode-chat', "the picker leaves the message box's remembered target alone");
 
@@ -4804,6 +4817,7 @@ setInterval(() => {}, 1000);
     await waitFor(() => spawned.length === 3, 'the third chat process');
     assert.ok(!spawned[2].args.includes('--agent'), 'Default is no agent');
     assert.ok(!spawned[2].args.includes('--model'), spawned[2].args.join(' '));
+    assert.equal(nameOf(spawned[2].args), 'Continued: Plan the release', 'the message box names it too');
     const sent = await firstPrompt(3);
     assert.match(sent, /^I'm continuing work from an earlier Claude Code session/);
     assert.match(sent, /Carry on with my next request:\n\nNow add the tests\.$/);
@@ -4842,6 +4856,7 @@ setInterval(() => {}, 1000);
     await waitFor(() => spawned.length === 4, 'the one-click chat process');
     assert.ok(!spawned[3].args.includes('--resume'), spawned[3].args.join(' '));
     assert.ok(!spawned[3].args.includes('--agent'), spawned[3].args.join(' '));
+    assert.equal(nameOf(spawned[3].args), 'Continued: Plan the release', 'and the one-click');
     assert.equal(spawned[3].cwd, repo);
     assert.match(await firstPrompt(4), /^I'm continuing work from an earlier Claude Code session \("Plan the release"\)/);
     // From a transcript's top bar, the same; the transcript's tab then closes, as it does for every target.
@@ -4888,6 +4903,12 @@ setInterval(() => {}, 1000);
     assert.equal(warnings.length, 1, warnings.join('\n'));
     assert.match(warnings.pop(), /The session's folder no longer exists \(.*gone\)\. The new session starts in the default folder\./);
 
+    // Continuing a continued session keeps one "Continued: " prefix, as the terminal path does.
+    assert.equal(await state.commands['claudeSessions.continueInNewSession']({ sessionKey: `claude:${NEW_ID(1)}` }), true);
+    await waitFor(() => spawned.length === 9, 'the continued-again chat process');
+    assert.equal(nameOf(spawned[8].args), 'Continued: Plan the release');
+    assert.equal(state.panels.at(-1).title, 'Continued: Plan the release');
+
     // No Claude Code to start: the one-click tab's start error names the setting that takes the one-click back to the
     // session's own tool. A Chat here tab picked by hand has no such line: it was asked for.
     state.config.claudeCommand = path.join(root, 'missing', 'claude.exe');
@@ -4912,7 +4933,7 @@ setInterval(() => {}, 1000);
     assert.doesNotMatch(errorPost().html, hint);
     delete state.onPanel;
     state.config.claudeCommand = process.execPath;
-    assert.equal(spawned.length, 8);
+    assert.equal(spawned.length, 9);
 
     await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
     assert.deepEqual(state.errors, []);

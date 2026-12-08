@@ -882,7 +882,8 @@ export function activate(context: vscode.ExtensionContext): void {
     const title = session.title.replace(/^(Continued: )+/, '');
     if (chatHere) {
       // Sent at once, as the CLIs send theirs: the session starts, and Claude summarises and waits (or takes the request).
-      const sent = await transcripts.openNew(chatHere.cwd, chatHere.agent, handoff, oneClick);
+      // Named as the terminal path names its session (claudeNewSessionArgs): one "Continued: " prefix.
+      const sent = await transcripts.openNew(chatHere.cwd, chatHere.agent, handoff, oneClick, `Continued: ${title}`);
       if (sent === 'sent') {
         return true;
       }

@@ -103,6 +103,33 @@ test('an agent is passed as --agent to a new session only: a resumed one keeps t
   assert.ok(!chatArgs(undefined, 'ask').includes('--agent'));
 });
 
+test('a name is passed as --name to a new session only (a continued one); a plain new session and a resumed one get none', () => {
+  // A session continued in Chat here: the args its first process starts with, pinned whole.
+  assert.deepEqual(chatArgs(undefined, 'ask', undefined, 'planner', true, undefined, 'Continued: Plan the release'), [
+    '-p',
+    '--input-format',
+    'stream-json',
+    '--output-format',
+    'stream-json',
+    '--include-partial-messages',
+    '--verbose',
+    '--replay-user-messages',
+    '--include-hook-events',
+    '--permission-prompt-tool',
+    'stdio',
+    '--permission-mode',
+    'default',
+    '--agent',
+    'planner',
+    '--name',
+    'Continued: Plan the release',
+  ]);
+  // New Session, Chat Here: the same with no --agent and no --name.
+  assert.deepEqual(chatArgs(undefined, 'ask'), chatArgs(undefined, 'ask', undefined, 'planner', true, undefined, 'Continued: Plan the release').slice(0, -4));
+  // A later process resumes the session, which keeps the name it was logged with.
+  assert.ok(!chatArgs('sess-0001', 'ask', undefined, undefined, true, undefined, 'Continued: Plan the release').includes('--name'));
+});
+
 test('a prompt logged before its replay leaves the pending part at that log read, and its replay then names no other bubble', () => {
   const live = new LiveChat();
   const rec = (uuid, content, at, extra = {}) => JSON.stringify({ type: 'user', message: { role: 'user', content }, uuid, timestamp: new Date(at).toISOString(), ...extra });
@@ -588,6 +615,26 @@ test('a new session: nothing starts before the first message, which starts claud
   assert.deepEqual(ids, [NEW_ID]);
 
   // A new permission mode restarts the process: the new one resumes the session the first one started.
+  chat.setMode('plan');
+  await tick();
+  await tick();
+  chat.send('next');
+  await tick();
+  await tick();
+  assert.equal(spawns.length, 2);
+  assert.deepEqual(spawns[1].args, chatArgs(NEW_ID, 'plan'));
+  spawns[1].child.say(result());
+  await tick();
+  await chat.end(50);
+});
+
+test('a new chat passes its name to its first process only; the restart that resumes it does not', async () => {
+  const { chat, spawns } = makeChat({ sessionId: undefined, mode: 'acceptEdits', name: 'Continued: Plan the release' });
+  chat.send('Say ok.');
+  await tick();
+  assert.deepEqual(spawns[0].args, chatArgs(undefined, 'acceptEdits', undefined, undefined, true, undefined, 'Continued: Plan the release'));
+  spawns[0].child.say(...newSessionStream);
+  await tick();
   chat.setMode('plan');
   await tick();
   await tick();

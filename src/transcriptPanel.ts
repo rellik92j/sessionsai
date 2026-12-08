@@ -292,9 +292,10 @@ interface TranscriptTab {
    * the tab then takes the session from the model (adopt) and is that session's tab from there on.
    * `agent`, when one was picked, is the Claude Code agent the session starts as (`--agent` on its first process).
    * `oneClick`: opened by the one-click Continue in New Session, so a start error names the setting that sends it back
-   * to the session's own tool.
+   * to the session's own tool. `name`: the name the session starts with (`--name` on its first process), Continue in
+   * New Session's "Continued: <title>".
    */
-  draft?: { cwd: string; sessionId?: string; agent?: string; oneClick?: boolean };
+  draft?: { cwd: string; sessionId?: string; agent?: string; oneClick?: boolean; name?: string };
   /** The stand-in's key, for the first page drawn after adopt, so the page carries over what was typed in its box. */
   adoptedFrom?: string;
 }
@@ -2061,10 +2062,12 @@ export class TranscriptPanels {
    * With `first` (a handoff, from Continue in New Session), that message is sent at once, by the same path a typed one
    * takes, so the session starts straight away. Resolves to 'sent' then; to 'unsent' when the send was refused, and the
    * message is put back in the tab's box; and to 'closed' when the tab closed first. With no `first`, 'unsent'.
+   * `name` (Continue in New Session's "Continued: <title>") is the session's name: chatArgs passes it as `--name`, which
+   * Claude Code writes to the log as its custom title, and the tab is titled with it from the start.
    */
-  async openNew(cwd: string, agent?: string, first?: string, oneClick = false): Promise<'sent' | 'unsent' | 'closed'> {
-    const tab = this.create({ ...draftSession(cwd), agent }, [], false);
-    tab.draft = { cwd, agent, ...(oneClick ? { oneClick } : {}) };
+  async openNew(cwd: string, agent?: string, first?: string, oneClick = false, name?: string): Promise<'sent' | 'unsent' | 'closed'> {
+    const tab = this.create({ ...draftSession(cwd), agent, ...(name ? { title: name } : {}) }, [], false);
+    tab.draft = { cwd, agent, ...(oneClick ? { oneClick } : {}), ...(name ? { name } : {}) };
     await this.render(tab);
     if (first === undefined) {
       return 'unsent';
@@ -2813,6 +2816,8 @@ export class TranscriptPanels {
               effort: chatEffortFlag(tab, effortSeed),
               // The agent a new session starts as; a resumed one keeps the agent it started as.
               agent: tab.draft?.agent,
+              // Continue in New Session's "Continued: <title>", for a new session's first process only.
+              name: tab.draft?.name,
               // A one-click Continue in New Session went to Chat here by default: if claude can't be started from here,
               // its error says how to send the one-click to the session's own tool instead.
               launch: () => chatLaunch(tab.session, !!tab.draft, !!tab.draft?.oneClick),

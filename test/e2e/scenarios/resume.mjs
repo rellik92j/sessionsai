@@ -179,8 +179,8 @@ export async function withSetting(ctx, key, value, fn) {
   }
 }
 
-/** The session's own transcript tab, not the new Chat here tab, whose title (the handoff's first line) names it too. */
-const sourceTab = (ctx) => transcriptTab(ctx).filter({ hasNotText: 'continuing' });
+/** The session's own transcript tab, not the new Chat here tab, whose title ("Continued: <title>") names it too. */
+const sourceTab = (ctx) => transcriptTab(ctx).filter({ hasNotText: 'Continued: ' });
 
 // The quick picks and input boxes the pickers are drawn in, in the workbench page.
 
@@ -655,8 +655,17 @@ export default {
         await click(ctx, '[data-cmd="continueInNewSessionWithModel"]');
         // No agents on disk here, so picking the tool is the only step.
         await choose(ctx, `${CONTINUE_TITLE}: tool`, 'Chat here');
-        const { turn } = await chatHereSince(ctx, since);
+        const { turn, start } = await chatHereSince(ctx, since);
         assert(turn.text.trimEnd().endsWith('then wait for my instruction.'), `the handoff does not ask Claude to summarise and wait: ...${turn.text.slice(-120)}`);
+        // Named as the terminal path names its session (SA-353): --name on the first process, and the tab and the
+        // sidebar row read the name.
+        const name = `Continued: ${ctx.title}`;
+        assert(start.args[start.args.indexOf('--name') + 1] === name, `the new session was not named "${name}": ${JSON.stringify(start.args)}`);
+        const newTab = ctx.page.locator('.tabs-container .tab', { hasText: name });
+        await waitFor(`the new tab to be titled "${name}"`, async () => (await newTab.count()) === 1, 15_000);
+        const side = await sidebar(ctx);
+        const row = side.locator(`.card[data-id$=":${turn.session}"] .title`);
+        await waitFor(`the sidebar row to read "${name}"`, async () => (await row.count()) > 0 && (await row.first().textContent()).trim() === name, 15_000);
         // closeTranscriptOnResume is off in the sandbox, so the session's own tab is still there.
         assert((await sourceTab(ctx).count()) > 0, 'the transcript tab closed although closeTranscriptOnResume is off');
       },

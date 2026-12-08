@@ -1708,6 +1708,35 @@ wait for before it, and the log is already on disk when it comes.
 6. **Copilot CLI** is not offered: the command says Claude Code. **New Claude Code Session…** (a terminal, with a model,
    effort and agent) is unchanged.
 
+## 15a. A new session's name: `--name`
+
+Finding for SA-353, tested on 2026-12-08 against `2.1.339`, `haiku`, in a throwaway folder whose session log was
+deleted afterwards.
+
+**`--name` is honoured in print mode.** `claude -p --input-format stream-json --output-format stream-json --verbose
+--model haiku --name "Continued: Probe title" --max-turns 1`, with one stream-json user line on stdin, wrote the name
+as the log's very first records:
+
+```json
+{"type":"custom-title","customTitle":"Continued: Probe title","sessionId":"<new-session-id>"}
+{"type":"agent-name","agentName":"Continued: Probe title","sessionId":"<new-session-id>"}
+```
+
+The same pair was written three more times during the turn (four pairs in all). Nothing about the name appeared on
+stdout.
+
+**A later `--resume` without `--name` keeps it.** `claude -p --resume <id> …` with no `--name`, as every later process
+of a chat runs, wrote no new `custom-title` or `agent-name`, so the log's last `custom-title` was still the name.
+
+### What the chat does with this (SA-353)
+
+**Continue in New Session → Chat here** passes `--name "Continued: <title>"` to the new session's first process only
+(`chatArgs`'s `name`, like `--agent`), the same name the terminal path gives with `claudeNewSessionArgs`. A title that
+already starts with "Continued: " keeps one prefix. The draft tab is titled with that name from the moment it opens,
+and after adopt the title comes from the log's `custom-title`, so it stays the same. **New Session, Chat Here** passes
+no name. Rename (`writeCustomTitle`) is no substitute while the chat is live: a running Claude Code writes its own name
+back.
+
 ## 16. The model: `--model`, `init`, and the `set_model` control request
 
 Finding for SA-119, tested on 2026-11-29 against the same `2.1.332`, the native `claude.exe` on Windows 11, with the
