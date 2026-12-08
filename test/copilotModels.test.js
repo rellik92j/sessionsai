@@ -195,10 +195,10 @@ test('Continue in Copilot CLI: letters that best-fit to shell characters on an A
 });
 
 test('Continue in Copilot CLI: variation selectors and zero-width joiners leave nothing behind', () => {
-  assert.equal(copilotSessionName('Ship it ❤️ now'), 'Continued: Ship it now');
-  assert.equal(copilotSessionName('Team \u{1F468}‍\u{1F4BB} work'), 'Continued: Team work');
-  assert.equal(copilotSessionName('a️b‍c'), 'Continued: abc');
-  assert.doesNotMatch(copilotSessionName('x ☺︎‍ y'), /[︀-️‍]/);
+  assert.equal(copilotSessionName('Ship it \u2764\uFE0F now'), 'Continued: Ship it now');
+  assert.equal(copilotSessionName('Team \u{1F468}\u200D\u{1F4BB} work'), 'Continued: Team work');
+  assert.equal(copilotSessionName('a\uFE0Fb\u200Dc'), 'Continued: abc');
+  assert.doesNotMatch(copilotSessionName('x \u263A\uFE0E\u200D y'), /[\uFE00-\uFE0F\u200D]/);
 });
 
 test('Continue in Copilot CLI: the name is capped at 120 characters, at a word boundary', () => {
@@ -223,6 +223,26 @@ test('Continue in Copilot CLI: the name is capped at 120 characters, at a word b
   const hostile = copilotSessionName('$(calc) `x` %PATH% '.repeat(200));
   assert.ok(Array.from(hostile).length <= 120);
   assert.doesNotMatch(hostile, /[$`%]/);
+});
+
+test('Continue in Copilot CLI: a long word cut at the cap never parts a letter from its combining marks', () => {
+  const prefix = 'Continued: ';
+  const fill = 'x'.repeat(120 - prefix.length - 1);
+  // The base letter is the 120th character and its mark (U+0323, no precomposed form with q) the 121st: the letter
+  // goes with its mark rather than being kept bare.
+  assert.equal(copilotSessionName(`${fill}q\u0323zzz`), `${prefix}${fill}`);
+  // Several marks on one letter, the first of them inside the cap.
+  assert.equal(copilotSessionName(`${fill.slice(1)}q\u0323\u0307zzz`), `${prefix}${fill.slice(1)}`);
+  // A Devanagari consonant with its vowel sign (a spacing mark) is not split either.
+  assert.equal(copilotSessionName(`${fill}\u0915\u093F\u0915`), `${prefix}${fill}`);
+  // A letter whose marks all fit is kept whole.
+  assert.equal(copilotSessionName(`${fill.slice(2)}q\u0323zzzz`), `${prefix}${fill.slice(2)}q\u0323z`);
+  for (const name of [`${fill}q\u0323zzz`, `${fill}\u0915\u093F\u0915`, 'q\u0323'.repeat(200)]) {
+    const out = copilotSessionName(name);
+    assert.ok(Array.from(out).length <= 120);
+    const rest = name.slice(out.length - prefix.length);
+    assert.doesNotMatch(rest, /^\p{M}/u, `cut before a mark: ${JSON.stringify(rest.slice(0, 3))}`);
+  }
 });
 
 test('a refusal names the model passed and says it is not available', () => {

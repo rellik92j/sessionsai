@@ -126,7 +126,13 @@ function capSessionName(name: string): string {
   if (chars.length <= SESSION_NAME_MAX) {
     return name;
   }
-  const cut = chars.slice(0, SESSION_NAME_MAX).join('');
+  // A cut just before a combining mark would leave its base letter bare, so back up past the marks and the letter
+  // they belong to. The "Continued: " prefix has no marks, so this never reaches it.
+  let end = SESSION_NAME_MAX;
+  while (end > 0 && /\p{M}/u.test(chars[end])) {
+    end--;
+  }
+  const cut = chars.slice(0, end).join('');
   // When the next character is a space the cut is already at a word boundary. Otherwise go back to the last space,
   // as long as that keeps more than the "Continued:" prefix; one long word is cut where it is.
   const space = chars[SESSION_NAME_MAX] === ' ' ? cut.length : cut.lastIndexOf(' ');
