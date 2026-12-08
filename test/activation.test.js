@@ -5454,6 +5454,8 @@ test('Continue in terminal from a Copilot CLI tab: between turns at once, during
   const copilotDir = path.join(root, 'copilot');
   const ID = 'c335c335-1111-4222-8333-944455556666';
   const UNSAFE = 'c335&calc';
+  // A session whose log names the model it was last set to (SA-334's seed), and nothing picked in its tab.
+  const SEEDED = 'c335c335-2222-4333-8444-a55566667777';
   // A stand-in for copilot's chat turn: replies at once, or hangs on a "slow" message until killed.
   const standIn = path.join(root, 'stand-in.js');
   fs.writeFileSync(
@@ -5491,15 +5493,20 @@ process.stdin.on('end', () => {
   try {
     fs.mkdirSync(repo);
     const t0 = new Date(Date.now() - 120_000).toISOString();
-    for (const id of [ID, UNSAFE]) {
+    for (const id of [ID, UNSAFE, SEEDED]) {
       const dir = path.join(copilotDir, 'session-state', id);
       fs.mkdirSync(dir, { recursive: true });
       fs.writeFileSync(path.join(dir, 'workspace.yaml'), `id: ${id}\ncwd: ${repo}\nsummary: "Copilot out ${id.slice(-4)}"\n`);
       const file = path.join(dir, 'events.jsonl');
+      const modelChange =
+        id === SEEDED
+          ? [{ type: 'session.model_change', data: { previousModel: null, newModel: 'gpt-example-6.2-sol', source: 'startup' }, id: 'e-1b', timestamp: t0 }]
+          : [];
       fs.writeFileSync(
         file,
         [
           { type: 'session.start', data: { sessionId: id, version: 1, producer: 'copilot-agent', copilotVersion: '1.0.0', context: { cwd: repo } }, id: 'e-1', timestamp: t0 },
+          ...modelChange,
           { type: 'user.message', data: { content: 'Start the round trip' }, id: 'e-2', timestamp: t0 },
           { type: 'assistant.message', data: { messageId: 'm0', content: 'Ready.', toolRequests: [] }, id: 'e-3', timestamp: t0 },
         ]
@@ -5629,6 +5636,18 @@ process.stdin.on('end', () => {
     assert.deepEqual(await toTerminal('auto'), ['--resume', ID, '--model', 'auto']);
     assert.deepEqual(await toTerminal(''), ['--resume', ID], 'Default passes no --model');
     assert.deepEqual(await toTerminal('x&calc'), ['--resume', ID], 'an unsafe id is not taken, so Default stays');
+
+    // With nothing picked, the session's own last selected model (its session.model_change) goes with it.
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `copilot-cli:${SEEDED}` });
+    const seededPanel = state.panels.at(-1);
+    assert.notEqual(seededPanel, panel);
+    await seededPanel.onMessage({ command: 'chatToTerminal' });
+    const seededOut = state.terminals.at(-1);
+    assert.deepEqual(seededOut.shellArgs, ['--resume', SEEDED, '--model', 'gpt-example-6.2-sol'], 'the seeded model, before any pick');
+    seededOut.terminal.exitStatus = { code: 0, reason: 2 };
+    state.panelPosts.length = 0;
+    await seededPanel.onMessage({ command: 'backToChat' });
+    await cameBack();
 
     // A session id a shell could run as a command is refused, as for Resume, and no terminal starts.
     await state.commands['claudeSessions.openTranscript']({ sessionKey: `copilot-cli:${UNSAFE}` });
