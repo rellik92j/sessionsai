@@ -24,11 +24,16 @@ export class EditorTracker implements vscode.Disposable {
       w.onDidChangeActiveTextEditor((e) => e && this.look(e)),
       w.onDidChangeTextEditorSelection((e) => this.look(e.textEditor)),
       vscode.workspace.onDidCloseTextDocument((doc) => {
-        if (this.kept.get(this.current)?.doc === doc && this.set(undefined)) {
-          this.onChange();
+        if (this.kept.get(this.current)?.doc === doc) {
+          this.drop();
         }
       }),
     );
+    // VS Code may keep a document open for minutes after its last tab closes, so a closed tab is watched too.
+    const tabs = w.tabGroups;
+    if (tabs?.onDidChangeTabs) {
+      this.subscriptions.push(tabs.onDidChangeTabs(() => this.dropIfNoTab()));
+    }
     if (w.activeTextEditor) {
       this.take(w.activeTextEditor);
     }
@@ -42,6 +47,26 @@ export class EditorTracker implements vscode.Disposable {
   /** The snapshot numbered `id`, if it is one of the last few. */
   snapshot(id: number): EditorSnapshot | undefined {
     return this.kept.get(id)?.snapshot;
+  }
+
+  /** Forgets the current snapshot (its document closed) and says so. */
+  private drop(): void {
+    if (this.set(undefined)) {
+      this.onChange();
+    }
+  }
+
+  /** Drops the current snapshot when no tab in any group shows its document any more. */
+  private dropIfNoTab(): void {
+    const doc = this.kept.get(this.current)?.doc;
+    if (!doc) {
+      return;
+    }
+    const want = tabKey(doc.uri);
+    const shown = (vscode.window.tabGroups?.all ?? []).some((g) => g.tabs.some((t) => tabUris(t.input).some((u) => tabKey(u) === want)));
+    if (!shown) {
+      this.drop();
+    }
   }
 
   private look(editor: vscode.TextEditor): void {
@@ -86,6 +111,21 @@ export class EditorTracker implements vscode.Disposable {
     clearTimeout(this.timer);
     this.subscriptions.forEach((s) => s.dispose());
   }
+}
+
+/**
+ * The documents a tab shows: a text tab's file, both sides of a diff, a notebook. Read by shape, not by TabInput class,
+ * so a custom or webview tab simply shows none.
+ */
+function tabUris(input: unknown): vscode.Uri[] {
+  const i = (input ?? {}) as { uri?: vscode.Uri; modified?: vscode.Uri; original?: vscode.Uri };
+  return [i.uri, i.modified, i.original].filter((u): u is vscode.Uri => !!u && typeof u.path === 'string');
+}
+
+/** A document's identity for matching it to a tab. A notebook cell matches its notebook's tab, which has the same path. */
+function tabKey(uri: vscode.Uri): string {
+  const scheme = uri.scheme === 'vscode-notebook-cell' ? 'file' : uri.scheme;
+  return `${scheme}:${uri.path}`;
 }
 
 /** The notebook a cell's document belongs to, with the cell's number from 1: only a notebook saved as a file. */

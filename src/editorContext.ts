@@ -87,11 +87,16 @@ export function sameSnapshot(a: EditorSnapshot | undefined, b: EditorSnapshot | 
   return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
 }
 
-/** A path as the session sees it: relative to its folder `cwd`, with `/`, when inside it; absolute otherwise. */
+/**
+ * A path as the session sees it: relative to its folder `cwd`, with `/`, when inside it; absolute otherwise. Only a
+ * `..` segment means outside, so a name inside the folder that starts with `..` (`..cache/x.ts`) stays relative; a
+ * file on another drive gives an absolute `rel` and stays absolute.
+ */
 export function sessionPath(file: string, cwd: string | undefined): string {
   if (cwd) {
     const rel = path.relative(cwd, file);
-    if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+    const outside = rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel);
+    if (rel && !outside) {
       return rel.split(path.sep).join('/');
     }
   }

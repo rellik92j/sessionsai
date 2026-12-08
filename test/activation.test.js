@@ -8577,7 +8577,18 @@ setInterval(() => {}, 1000);
       terminals: [],
       infos: [],
       activeTextEditor: editor,
+      // demo.js open in two editor groups; a test step closes its tabs one by one.
+      tabGroups: {
+        get all() {
+          return groups;
+        },
+        close: async () => true,
+        onDidChangeTabs: (f) => (tabListeners.push(f), { dispose() {} }),
+      },
     };
+    const groups = [{ tabs: [{ input: { uri: doc.uri } }] }, { tabs: [{ input: { uri: doc.uri } }] }];
+    const tabListeners = [];
+    const tabsChanged = () => tabListeners.forEach((f) => f({ opened: [], closed: [], changed: [] }));
     await activateWithSidebar(state);
     await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ID}` });
     const panel = state.panels[0];
@@ -8641,6 +8652,24 @@ setInterval(() => {}, 1000);
     assert.deepEqual(posted('editorContext').at(-1), { type: 'editorContext', id: 0 });
     state.editorSelection.fire({ textEditor: editor });
     await waitFor(() => posted('editorContext').at(-1).label === 'src/demo.js:2-3', 'the chip to come back');
+
+    // VS Code can keep a document open after its tab closes, so tabs are watched too. Closing demo.js in one group
+    // keeps the chip while the other group still shows it; closing the last tab clears it.
+    const shown = posted('editorContext').at(-1);
+    groups[0].tabs = [];
+    tabsChanged();
+    assert.deepEqual(posted('editorContext').at(-1), shown);
+    // A diff tab whose changed side is demo.js still shows it.
+    groups[1].tabs = [{ input: { original: { scheme: 'git', path: '/src/demo.js' }, modified: doc.uri } }];
+    tabsChanged();
+    assert.deepEqual(posted('editorContext').at(-1), shown);
+    groups[1].tabs = [{ input: { uri: other.document.uri } }];
+    tabsChanged();
+    assert.deepEqual(posted('editorContext').at(-1), { type: 'editorContext', id: 0 });
+    groups[1].tabs.push({ input: { uri: doc.uri } });
+    tabsChanged();
+    state.editorSelection.fire({ textEditor: editor });
+    await waitFor(() => posted('editorContext').at(-1).label === 'src/demo.js:2-3', 'the chip to come back once the file is open again');
 
     // The setting off: the chip goes, and a number the page still had sends nothing.
     state.config.chatEditorContext = false;

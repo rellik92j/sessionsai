@@ -70,6 +70,21 @@ test('a file outside the session folder goes by its absolute path', () => {
   assert.equal(sessionPath(file, undefined), file);
   assert.equal(sessionPath(path.join(cwd, 'a', 'b.ts'), cwd), 'a/b.ts');
   assert.equal(contextLabel({ file: outside }, cwd), outside);
+  // The session folder itself, and its parent, are not inside it.
+  assert.equal(sessionPath(cwd, cwd), cwd);
+  assert.equal(sessionPath(path.dirname(cwd), cwd), path.dirname(cwd));
+});
+
+test('a name inside the session folder that starts with .. stays relative', () => {
+  assert.equal(sessionPath(path.join(cwd, '..cache', 'x.ts'), cwd), '..cache/x.ts');
+  assert.equal(sessionPath(path.join(cwd, '..x'), cwd), '..x');
+  assert.equal(contextLabel({ file: path.join(cwd, '..cache', 'x.ts') }, cwd), '..cache/x.ts');
+});
+
+test('a file on another drive goes by its absolute path', { skip: process.platform !== 'win32' }, () => {
+  const winCwd = 'C:\\work\\demo';
+  const other = 'D:\\notes\\a.md';
+  assert.equal(sessionPath(other, winCwd), other);
 });
 
 test('a selection past 20,000 characters is cut, with a note to read the file', () => {
