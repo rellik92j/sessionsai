@@ -8,7 +8,7 @@ import { AgentInfo, claudeNewSessionArgs, claudeResumeArgs, claudeStartArgs, lis
 import { EFFORTS, unsafeClaudeSessionId, userSetValue } from './claudeChat';
 import { claudeDefaults, settingsFiles } from './claudeSettings';
 import { e2eEnv, honourE2eEnv } from './e2eEnv';
-import { copilotTerminalArgs, unsafeCopilotSessionId } from './copilotChat';
+import { copilotModelInputError, copilotTerminalArgs, isCopilotModel, unsafeCopilotModel, unsafeCopilotSessionId } from './copilotChat';
 import { formatRelative, isInside } from './format';
 import { buildHandoff, collectHandoffFacts, collectTranscriptFacts } from './handoff';
 import { launchFolder } from './launchFolder';
@@ -115,6 +115,19 @@ function refusesUnsafeId(session: SessionInfo): boolean {
     vscode.window.showErrorMessage(unsafe);
   }
   return !!unsafe;
+}
+
+/**
+ * True, after saying why, when `model` is a Copilot CLI model id isCopilotModel refuses. Resume with a message and
+ * Continue in Copilot CLI type the model into a shell, so such an id is never sent and nothing starts. No model
+ * (Default) is never refused.
+ */
+function refusesUnsafeCopilotModel(model: string | undefined): boolean {
+  if (!model || isCopilotModel(model)) {
+    return false;
+  }
+  vscode.window.showErrorMessage(unsafeCopilotModel(model));
+  return true;
 }
 
 /** True when the session's log is still on disk; otherwise false, after saying so. Copy Log Path and Reveal Log use it. */
@@ -683,6 +696,10 @@ export function activate(context: vscode.ExtensionContext): void {
     if (refusesUnsafeId(session)) {
       return false;
     }
+    // Copilot CLI's model is typed into a shell: an unsafe one ends no chat and asks nothing.
+    if (!isClaude(session) && refusesUnsafeCopilotModel(overrides.model)) {
+      return false;
+    }
     if (!(await freeFromChat(session))) {
       return false;
     }
@@ -845,6 +862,10 @@ export function activate(context: vscode.ExtensionContext): void {
       vscode.window.showErrorMessage('The Claude Code extension (anthropic.claude-code) is not installed.');
       return false;
     }
+    // Before the folder warning and the log read, so an unsafe model reads nothing and writes no handoff.
+    if (target === 'copilot-cli' && refusesUnsafeCopilotModel(overrides.model)) {
+      return false;
+    }
     const cwd = projectPath(session);
     const hasCwd = !!cwd && existsSync(cwd);
     const folderWarning = continueFolderWarning(cwd, hasCwd, target);
@@ -965,6 +986,10 @@ export function activate(context: vscode.ExtensionContext): void {
    * in a file the CLI is given access to, and the one-line prompt typed into the shell points at it.
    */
   const continueInCopilot = async (handoff: string, title: string, cwd: string | undefined, overrides: Overrides): Promise<boolean> => {
+    // continueInNewSession checks first; this guards any other caller, since the model is typed into a shell.
+    if (refusesUnsafeCopilotModel(overrides.model)) {
+      return false;
+    }
     const dir = path.join(os.tmpdir(), 'claude-sessions-handoffs');
     const file = path.join(dir, `handoff-${Date.now()}.md`);
     try {
@@ -1559,7 +1584,10 @@ async function pickOverrides(
           { label: 'Fable', description: 'fable · latest Fable', value: 'fable' },
         ]
       : []),
-    ...(session?.model && sourceOf(session) === target ? [{ label: session.model, description: usedHere, value: session.model }] : []),
+    // Copilot CLI's model is typed into a shell, so a session model isCopilotModel refuses is not offered.
+    ...(session?.model && sourceOf(session) === target && (claude || isCopilotModel(session.model))
+      ? [{ label: session.model, description: usedHere, value: session.model }]
+      : []),
     { label: '$(edit) Other model…', description: 'enter a model name', value: OTHER_MODEL },
   ];
   const model = await vscode.window.showQuickPick(models, { title: `${title} (1/${steps}): model`, placeHolder: 'Model for the new session' });
@@ -1573,6 +1601,8 @@ async function pickOverrides(
         title,
         prompt: claude ? 'Model alias or full name, as for claude --model' : 'Model name, as for copilot --model',
         placeHolder: claude ? 'claude-opus-5-5' : 'gpt-5.4',
+        // Claude Code gets its model as an argument, not typed into a shell, so only Copilot CLI's is checked.
+        ...(claude ? {} : { validateInput: copilotModelInputError }),
       })
     )?.trim();
     if (!modelValue) {

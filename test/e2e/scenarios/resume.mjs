@@ -229,6 +229,22 @@ async function typeIn(ctx, title, text) {
   await ctx.page.keyboard.press('Enter');
 }
 
+/**
+ * In the input box titled `title`, types `text`, waits for the box's validation message to contain `message`, presses
+ * Enter, and checks the box is still open: a value that fails validateInput is never taken.
+ */
+async function typeRefused(ctx, title, text, message) {
+  await atStep(ctx, title, 'input');
+  await widget(ctx).locator('.quick-input-box input').fill(text);
+  const shown = widget(ctx).locator('.quick-input-message');
+  await waitFor(`the box to say "${message}"`, async () => ((await shown.isVisible()) ? await shown.innerText() : '').includes(message), 10_000, 150);
+  await ctx.page.keyboard.press('Enter');
+  await sleep(500);
+  await atStep(ctx, title, 'input');
+  const typed = await widget(ctx).locator('.quick-input-box input').inputValue();
+  assert(typed === text, `the box no longer holds ${JSON.stringify(text)} after Enter: ${JSON.stringify(typed)}`);
+}
+
 /** Cancels the open picker or input box with Escape and waits for it to close. */
 async function cancelStep(ctx) {
   await ctx.page.keyboard.press('Escape');
@@ -617,6 +633,8 @@ export default {
         const models = await rowLabels(ctx);
         assert(!models.includes('Opus'), `Copilot CLI's model picker offers Claude aliases: ${JSON.stringify(models)}`);
         await choose(ctx, `${CONTINUE_TITLE} (1/2): model`, 'Other model…');
+        // An id with shell syntax is refused in the box itself (SA-362): Enter does not take it.
+        await typeRefused(ctx, CONTINUE_TITLE, 'x&calc', 'A model id may only have letters, digits');
         await typeIn(ctx, CONTINUE_TITLE, 'gpt-e2e');
         await choose(ctx, `${CONTINUE_TITLE} (2/2): effort`, 'High');
         const ev = await terminalSince(ctx, since);

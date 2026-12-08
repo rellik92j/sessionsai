@@ -44,6 +44,24 @@ export function unsafeCopilotModel(model: string): string {
 }
 
 /**
+ * The validateInput of a box a Copilot CLI model id is typed into: undefined when the trimmed value is empty (an empty
+ * box cancels, so it is never an error) or isCopilotModel takes it; otherwise the reason, shown under the box. An id
+ * that is only too long says so on its own, so the user is not sent looking for a bad character.
+ */
+export function copilotModelInputError(value: string): string | undefined {
+  const v = value.trim();
+  // Read before the guard below, which narrows a refused `v` to never.
+  const length = v.length;
+  if (!v || isCopilotModel(v)) {
+    return undefined;
+  }
+  if (length > 100) {
+    return 'A model id is at most 100 characters.';
+  }
+  return 'A model id may only have letters, digits, ".", "_" and "-", and starts with a letter or digit.';
+}
+
+/**
  * The command line of one turn. The message itself goes on stdin, which Copilot CLI takes as the prompt when it is
  * piped: no quoting, no length limit, and nothing a shell shim could rewrite. The `=` forms keep each value in one
  * argument whatever it starts with. `model` adds `--model=<model>` last; none leaves the model to Copilot CLI. A model
