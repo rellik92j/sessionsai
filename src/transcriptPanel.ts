@@ -2036,18 +2036,22 @@ export class TranscriptPanels {
    * while a wheel step's write is still waiting wins: the waiting write is dropped, so it can't put the old level back.
    */
   applyZoomSetting(): void {
+    const value = zoomSetting();
     // The change our own write makes, reported while the write is under way.
     if (this.zoomWriting) {
+      e2eRecord({ event: 'zoom-setting', value, zoom: this.zoom, outcome: 'own-write' });
       return;
     }
-    const value = zoomSetting();
     // The setting's level is unchanged: our last write reported late, or a change that doesn't reach the level in force
     // here (a Global one under a workspace's own level, as another window's zoom makes). Not an edit, so a waiting
     // write still goes ahead. Comparing with the setting's last known level, not with our last write, keeps an edit
     // back to that write's level, after another edit replaced it, from being taken for its late report.
     if (value === this.zoomSaved) {
+      e2eRecord({ event: 'zoom-setting', value, zoom: this.zoom, outcome: 'unchanged' });
       return;
     }
+    // An e2e scenario whose tab never takes a level set in settings.json can tell from this whether the extension saw it.
+    e2eRecord({ event: 'zoom-setting', value, zoom: this.zoom, outcome: 'applied', tabs: [...this.tabs()].length });
     this.zoomSaved = value;
     if (this.zoomTimer) {
       clearTimeout(this.zoomTimer);
@@ -4691,6 +4695,14 @@ function spawnChat(exe: string, args: string[], cwd: string | undefined, extra?:
     e2eRecord({ event: 'chat-spawned', session, pid: child.pid ?? null });
     child.on('error', (err) => e2eRecord({ event: 'chat-spawn-error', session, error: err.message }));
     child.on('exit', (code, signal) => e2eRecord({ event: 'chat-exited', session, pid: child.pid ?? null, code, signal }));
+    // A process that would not exit after its stdin closed is killed (ClaudeChat.close): whether the kill landed, and
+    // when, set against a late chat-exited (SA-379).
+    const kill = child.kill.bind(child);
+    child.kill = (signal?: NodeJS.Signals | number) => {
+      const ok = kill(signal);
+      e2eRecord({ event: 'chat-killed', session, pid: child.pid ?? null, ok, exitCode: child.exitCode });
+      return ok;
+    };
     return child;
   }
   return extra

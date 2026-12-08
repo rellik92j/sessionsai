@@ -841,6 +841,40 @@ function editZoomSetting(ctx, value) {
   writeFileSync(settingsFile(ctx), JSON.stringify(settings, null, 2));
 }
 
+/**
+ * Sets transcriptZoom in settings.json by hand and waits for the tab to be at that level, for a scenario that only
+ * needs the page at a given width, not one that checks how the zoom follows the setting. It waits first for VS Code to
+ * report the new value (the Claude Code stub's `settings` events). VS Code writes a setting the extension changes (a
+ * dragged Session details width) into settings.json from its own copy of the file, so a hand edit just before that
+ * write lands is lost (SA-379). A scenario waits for such a write before calling this; an edit VS Code still never
+ * reports is written once more, with a `note:` line, since that is VS Code dropping a change on disk, not the
+ * extension. A tab that still does not take the level fails, naming what VS Code reported and what the extension made
+ * of it (`zoom-setting` events).
+ */
+async function zoomSettingTo(ctx, level, what) {
+  const all = () => events(ctx.s);
+  const since = all().at(-1)?.i ?? -1;
+  const reported = () => all().some((e) => e.i > since && e.event === 'settings' && e.values.transcriptZoom === level);
+  // A level the file already holds is no change, and VS Code reports none.
+  const already = zoomInSettings(ctx) === level;
+  editZoomSetting(ctx, level);
+  const seen = already || await waitFor('VS Code to report the zoom', reported, 5_000).then(
+    () => true,
+    () => false,
+  );
+  if (!seen) {
+    console.log(`     note: VS Code did not report transcriptZoom = ${level} within 5 s of the edit (the file now has ${zoomInSettings(ctx)}); writing it again`);
+    editZoomSetting(ctx, level);
+  }
+  try {
+    await waitZoom(ctx, level / 100, what);
+  } catch (err) {
+    const after = all().filter((e) => e.i > since && (e.event === 'settings' || e.event === 'zoom-setting'));
+    const lines = after.map((e) => (e.event === 'settings' ? `settings transcriptZoom=${e.values.transcriptZoom}` : `zoom-setting ${e.outcome} value=${e.value} zoom=${e.zoom}`));
+    throw new Error(`${err.message}; page zoom ${await zoomOf(ctx).catch(() => '?')}; since the edit: ${lines.join(', ') || 'nothing reported'}`);
+  }
+}
+
 /** Puts the zoom back to 100% for the scenarios after this one, whatever state a failure left it in. */
 async function putZoomBack(ctx) {
   // A write the wheel set off may still be on its way.
@@ -1944,8 +1978,7 @@ export default {
           const dockZoom = Math.min(100, Math.floor((width / 900) * 100));
           assert(dockZoom >= 70, `the transcript tab is ${width}px wide, too narrow to dock Session details even at 70%`);
           if (dockZoom < 100) {
-            editZoomSetting(ctx, dockZoom);
-            await waitZoom(ctx, dockZoom / 100);
+            await zoomSettingTo(ctx, dockZoom);
           }
           if (!(await (await page(ctx)).$eval('body', (b) => b.classList.contains('side-open')))) await (await page(ctx)).click('#side-toggle');
           await waitFor('the details panel to open', async () => (await page(ctx)).isVisible('#side-body'));
@@ -1955,6 +1988,8 @@ export default {
             document.querySelectorAll('#side [data-more]').forEach((m) => m.click());
           });
           await waitFor('the panel to scroll', async () => (b = await bars()).sideScrolls);
+          // Just opened, it slides in from the right: measured mid-slide, its left edge is still past the conversation's.
+          await waitFor('the panel to finish sliding in', async () => near((b = await bars()).sideRight, b.width));
 
           // Docked and open: the conversation's bar between the conversation and the panel, the panel's at the right.
           assert(b.docked && b.open && b.pageScrolls, `docked and open, with a conversation that scrolls: ${JSON.stringify(b)}`);
@@ -2082,8 +2117,7 @@ export default {
           // its scrollbar: only the panel's own shows at the right.
           const undockZoom = Math.min(200, Math.ceil((width / 900) * 100) + 10);
           assert(width / (undockZoom / 100) < 900, `the transcript tab is ${width}px wide, too wide to undock Session details even at 200%`);
-          editZoomSetting(ctx, undockZoom);
-          await waitZoom(ctx, undockZoom / 100);
+          await zoomSettingTo(ctx, undockZoom);
           await (await page(ctx)).click('#side-toggle');
           await waitFor('the panel to open over the conversation', async () => {
             b = await bars();
@@ -2137,8 +2171,7 @@ export default {
           const width = await (await page(ctx)).evaluate(() => window.innerWidth);
           const level = Math.round((width / w) * 100);
           assert(level >= 70 && level <= 200, `the transcript tab is ${width}px wide: a ${w}px page needs a zoom of ${level}%`);
-          editZoomSetting(ctx, level);
-          await waitZoom(ctx, level / 100);
+          await zoomSettingTo(ctx, level);
         };
         /** Drags the handle `by` of the page's pixels to the left (wider), or to the right when negative. */
         const dragBy = async (by) => {
@@ -2259,6 +2292,9 @@ export default {
           await dragBy(30);
           await widthIs(maxFor(s.page) - 30, 'and 30 back to the left');
           const chosen = maxFor(s.page) - 30;
+          // The drag's width is written to settings.json by VS Code from its own copy of the file: a zoom edited by
+          // hand before that write lands is lost, and the tab stays at this zoom (SA-379).
+          await waitFor(`${chosen} to be saved before the zoom changes`, async () => near(widthInSettings() ?? 0, chosen), 5_000);
           await zoomTo(1120);
           await widthIs(chosen, 'a wider tab to keep the width dragged in the narrower one');
           await dragBy(450 - chosen);
