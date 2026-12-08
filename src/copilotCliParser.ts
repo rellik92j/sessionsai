@@ -22,11 +22,18 @@ type ToolUsePart = Extract<TranscriptPart, { kind: 'tool_use' }>;
  * Whether an error says Copilot CLI refused `model`: the text names that model and says it is not available (Copilot
  * CLI 1.0.116 said `Model "<id>" is not available.`, 1.0.122 `Execution failed: Model "<id>" is not available.`, for a
  * model the account does not have). Both must hold, so another error that happens to name the model, or a refusal of
- * some other model, is not taken for it.
+ * some other model, is not taken for it. The model must appear as a whole name, case-insensitive: a refusal of
+ * `gpt-5-mini` or `gpt-5.1` does not name `gpt-5` (ids are often prefixes of each other). A sentence's closing `.`
+ * after the name still counts as the end of it.
  */
 export function refusesModel(text: string, model: string): boolean {
+  if (!model) {
+    return false;
+  }
   const lower = text.toLowerCase();
-  return lower.includes(model.toLowerCase()) && /\b(not available|unavailable|not supported|not enabled|not allowed)\b/.test(lower);
+  const id = model.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const named = new RegExp(`(?<![\\w.-])${id}(?![\\w-]|\\.[\\w-])`).test(lower);
+  return named && /\b(not available|unavailable|not supported|not enabled|not allowed)\b/.test(lower);
 }
 
 /** Top-level `key: value` pairs of a simple YAML file; nested blocks, lists and comments are ignored. */

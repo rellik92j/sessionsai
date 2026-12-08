@@ -269,13 +269,17 @@ Whether `/model` with no turn writes a `session.model_change` at all is not chec
 `--model` then writes no `session.model_change`, only `session.resume` `{ selectedModel: X }` and the refusing
 `session.error` (below). When such an error refuses the setting a turn already ran under, and no unconfirmed change is
 left to blame, the parser goes back one step in the chain of settings turns ran under (all of X's places in it go), or
-to `auto` if the session never ran on anything else; `model` stays the model that last answered. A `--model=X` refused
-after turns ran under X drops both the change and X the same way. That this pair reaches the session log is inferred
-from SA-357, which saw it on stdout for a plain resume (and saw the refused `--model` records reach the log with the
-same ids); it was not seen in a log. A log without the pair parses exactly as before, so if the inference is wrong
-nothing changes. Limits: a model the account gets back later is not picked up until a `session.model_change` names it
-again, because the parser does not read `session.resume`'s `selectedModel`; and if Auto is refused
-as well, a new tab still starts on `auto` when nothing else ran (the chat's own refused-model path then takes over).
+to `auto` if the session never ran on anything else; `model` stays the model that last answered. If the setting
+refused is `auto` itself and nothing else ran, the setting is left unset (Default), since `auto` would be refused again.
+A `--model=X` refused after turns ran under X drops both the change and X the same way. That this pair reaches the
+session log is inferred from SA-357, which saw it on stdout for a plain resume (and saw the refused `--model` records
+reach the log with the same ids); it was not seen in a log. A log without the pair parses exactly as before, so if the
+inference is wrong nothing changes. `refusesModel` matches the model as a whole id, case-insensitive: a refusal of
+`gpt-5-mini` or `gpt-5.1` is no refusal of `gpt-5`, since Copilot model ids are often prefixes of each other. Limits: a
+model the account gets back later is not picked up until a `session.model_change` names it again, because the parser
+does not read `session.resume`'s `selectedModel`. And the step back to `auto` is taken before anything shows that Auto
+is refused too: a new tab opened then starts on `auto`, and only if a later refusal of `auto` reaches the log does the
+setting go to unset as above (until then the chat's own refused-model path handles it).
 
 ### What a refused model and a plain resume do (SA-357)
 
