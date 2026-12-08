@@ -269,7 +269,12 @@ test('handoff notes: files and pages written when the user asked for a handoff, 
 test('handoff notes: a handoff skill, Claude-invoked or typed, marks its turn', () => {
   const memory = path.join(os.homedir(), '.claude', 'projects', 'p', 'memory', 'project_lead_handoff.md');
   const invoked = collectHandoffFacts(
-    jsonl(user('wrap up for today'), asst([tool('Skill', { skill: 'session-handoff' })]), asst([tool('Write', { file_path: memory })])),
+    jsonl(
+      user('wrap up for today'),
+      asst([skillCall('h1', 'session-handoff')]),
+      user([skillResult('h1')]),
+      asst([tool('Write', { file_path: memory })]),
+    ),
   );
   assert.deepEqual(invoked.handoffNotes, [memory]);
   const typed = collectHandoffFacts(
@@ -285,6 +290,28 @@ test('handoff notes: a handoff skill, Claude-invoked or typed, marks its turn', 
   assert.doesNotMatch(one, /Other copies/);
   const none = buildHandoff(session, { ...typed, handoffNotes: [] }, 'C:\\repo');
   assert.doesNotMatch(none, /handoff notes|First read/);
+});
+
+test('handoff notes: a handoff skill call that did not load does not mark its turn', () => {
+  const memory = path.join(os.homedir(), '.claude', 'projects', 'p', 'memory', 'project_lead_handoff.md');
+  const write = asst([tool('Write', { file_path: memory })]);
+  const failed = (content) => user([{ type: 'tool_result', tool_use_id: 'h1', content, is_error: true }]);
+  // Unknown skill, refused by a hook, turned down by the user, no result yet, and a call with no id.
+  const cases = {
+    unknown: [asst([skillCall('h1', 'session-handoff')]), failed('<tool_use_error>Unknown skill: session-handoff</tool_use_error>'), write],
+    hook: [asst([skillCall('h1', 'session-handoff')]), failed('PreToolUse:Skill hook error: blocked'), write],
+    rejected: [asst([skillCall('h1', 'session-handoff')]), failed("The user doesn't want to proceed with this tool use."), write],
+    pending: [asst([skillCall('h1', 'session-handoff'), tool('Write', { file_path: memory })])],
+    noId: [asst([{ type: 'tool_use', name: 'Skill', input: { skill: 'session-handoff' } }]), user([{ type: 'tool_result', content: 'Launching skill' }]), write],
+  };
+  for (const [name, recs] of Object.entries(cases)) {
+    assert.deepEqual(collectHandoffFacts(jsonl(user('wrap up for today'), ...recs)).handoffNotes, [], name);
+  }
+  // A failed call followed by one that loads marks the turn from then on.
+  const retried = collectHandoffFacts(
+    jsonl(user('wrap up for today'), ...cases.unknown, asst([skillCall('h2', 'session-handoff')]), user([skillResult('h2')]), write),
+  );
+  assert.deepEqual(retried.handoffNotes, [memory]);
 });
 
 test('shellWrites: redirections, tee, PowerShell cmdlets and copies', () => {
