@@ -62,6 +62,7 @@
 // synthetic link on example.invalid; it never connects anywhere.
 // `--model` and the set_model control request pick the model init and the assistant records report: an alias resolves
 // to claude-<alias>-stand-in, a name with "unknown" in it is refused, and with neither it is claude-stand-in.
+// A new session started with `--name` logs the name as its custom title before anything else (doc section 15a).
 // With no --permission-mode, --model or --effort, the folder's `.claude/settings.json` decides each, if it sets one;
 // for the mode, `<CLAUDE_CONFIG_DIR>/settings.json` (the user's settings) decides next.
 // `--effort` and an apply_flag_settings control request with `effortLevel` set the level each assistant record logs as
@@ -462,10 +463,22 @@ if (!sessionId || !args.includes('-p') || !logFile) {
   process.exit(1);
 }
 
-/** A new session's log is created by its first message (ensureLog), as Claude Code creates it. */
+/** `--name` (Continue in New Session into Chat here, SA-353): the name a new session starts with. */
+const sessionName = newSession && args.includes('--name') ? args[args.indexOf('--name') + 1] : undefined;
+
+/**
+ * A new session's log is created by its first message (ensureLog), as Claude Code creates it. Started with `--name`,
+ * its first records are the name, as a custom-title and an agent-name, as Claude Code 2.1.339 writes them in print
+ * mode (docs/dev/claude-stream-json.md section 15a). A later process resumes it with no `--name`, and writes none.
+ */
 function ensureLog() {
   if (newSession && !existsSync(logFile)) {
     mkdirSync(path.dirname(logFile), { recursive: true });
+    if (sessionName) {
+      appendFileSync(logFile, JSON.stringify({ type: 'custom-title', customTitle: sessionName, sessionId }) + '\n');
+      appendFileSync(logFile, JSON.stringify({ type: 'agent-name', agentName: sessionName, sessionId }) + '\n');
+      note('named', { name: sessionName });
+    }
     appendFileSync(logFile, JSON.stringify({ type: 'session-owner', sessionId }) + '\n');
     note('log-created', { file: logFile });
   }

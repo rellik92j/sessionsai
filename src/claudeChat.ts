@@ -284,8 +284,19 @@ export function resetHookEventsSupport(): void {
  * `effort`, when the user picked one, is passed as `--effort` for both, as `model` is: a resumed process does not keep
  * the level an earlier one ran at (doc section 16a). No `mode` leaves out --permission-mode, so Claude Code's own
  * settings decide it (FOLLOW_CLAUDE_CODE).
+ * `name` (a continued session's "Continued: <title>") is passed as `--name` for a new session only, as `agent` is:
+ * Claude Code honours it in print mode, writing it to the log as the session's custom title, and a later `--resume`
+ * without it keeps that title (docs/dev/claude-stream-json.md section 15a).
  */
-export function chatArgs(sessionId: string | undefined, mode: PermissionMode | undefined, model?: string, agent?: string, hookEvents = true, effort?: string): string[] {
+export function chatArgs(
+  sessionId: string | undefined,
+  mode: PermissionMode | undefined,
+  model?: string,
+  agent?: string,
+  hookEvents = true,
+  effort?: string,
+  name?: string,
+): string[] {
   return [
     '-p',
     ...(sessionId === undefined ? [] : ['--resume', sessionId]),
@@ -305,6 +316,7 @@ export function chatArgs(sessionId: string | undefined, mode: PermissionMode | u
     ...(model ? ['--model', model] : []),
     ...(effort ? ['--effort', effort] : []),
     ...(agent && sessionId === undefined ? ['--agent', agent] : []),
+    ...(name && sessionId === undefined ? ['--name', name] : []),
   ];
 }
 
@@ -2135,6 +2147,8 @@ export interface ChatOptions {
   effort?: string;
   /** The Claude Code agent a new session starts as: `--agent` on its first process only (chatArgs). */
   agent?: string;
+  /** The name a new session starts with: `--name` on its first process only (chatArgs). Continue in New Session's. */
+  name?: string;
   spawn: Spawner;
   /**
    * Start each process with FILE_CHECKPOINT_ENV, so its edits can be rewound later. On unless false: the chat wants it,
@@ -3367,7 +3381,7 @@ export class ClaudeChat implements SessionChat {
     const exe = where.exe;
     const hookEvents = !noHookEvents.has(exe);
     const args = [
-      ...chatArgs(this.sessionId, this.following ? undefined : this.mode, this.pickedModel, this.opts.agent, hookEvents, this.pickedEffort),
+      ...chatArgs(this.sessionId, this.following ? undefined : this.mode, this.pickedModel, this.opts.agent, hookEvents, this.pickedEffort, this.opts.name),
       ...(this.opts.extraArgs ?? []),
     ];
     this.hookEventsRefused = false;
