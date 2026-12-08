@@ -2930,8 +2930,8 @@ const queuedShown = async (ctx) => (await transcript(ctx)).$$eval('#chat-live .c
 /**
  * Presses Edit, Remove or Send now on the queued bubble showing `text`; waits until that bubble has gone.
  *
- * While a reply streams, the extension draws the whole pending part again on each new line, queued bubbles included
- * (SA-254). A Playwright click finds the button, waits for it to hold still, then clicks, and a redraw in between leaves
+ * While a reply streams, the page draws the pending part's changed parts again on each new line (SA-254), and a queued
+ * bubble is drawn again when it changes, as when its buttons were turned off or Send now comes or goes (SA-377). A Playwright click finds the button, waits for it to hold still, then clicks, and a redraw in between leaves
  * it holding a button that is gone ("element was detached from the DOM, retrying" until it times out). So the button is
  * found and clicked in one step inside the page, where no redraw can come between, and only when it shows and nothing
  * covers its middle, as a user's click needs. The page turns a bubble's buttons off once one is pressed, so a look that
@@ -3070,6 +3070,49 @@ const QUEUED_SCENARIOS = [
       // The bar counts one queued now (unless the turn has just ended and sent it).
       await waitFor('the chat bar to count one queued', async () => /working… 1 queued|^Ready|^Last turn/.test(await chatState(ctx)), 5_000);
       assert(!/2 queued/.test(await chatState(ctx)), `the chat bar says "${await chatState(ctx)}"`);
+      await turnCarriedOn(ctx);
+      const next = await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text !== 'Tell me twelve lines.', 30_000);
+      assert(next.text === keep, `the next turn was "${next.text}"`);
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-start' && e.text === drop), 'the removed message was sent');
+    },
+  },
+  {
+    // A real mouse press on Remove with a streamed line arriving between the button going down and coming up (SA-377).
+    // A user's click takes 80 to 150 ms and Claude Code streams many lines a second, so this is the usual case for them.
+    // The press has to land on the same button it went down on: the line may redraw the reply, never the queued bubble.
+    name: 'queued-remove-mid-line',
+    prompt: 'E2E remove a queued message while a line streams in',
+    async run(ctx) {
+      const drop = 'Drop this one mid-line.';
+      const keep = 'Keep this one mid-line.';
+      await queueBehindReply(ctx, [drop, keep]);
+      const frame = await transcript(ctx);
+      // Counts the pending part's redraws, and notes where the press went down and where its click went.
+      await frame.evaluate(() => {
+        const live = document.getElementById('chat-live');
+        window.__e2ePress = { redraws: 0, down: '', click: '' };
+        new MutationObserver(() => window.__e2ePress.redraws++).observe(live, { childList: true, subtree: true, characterData: true });
+        const name = (el) => (el?.closest?.('button[data-queued]') ? `button[data-queued="${el.closest('button[data-queued]').dataset.queued}"]` : el?.id ? `#${el.id}` : el?.tagName?.toLowerCase() || String(el));
+        document.addEventListener('mousedown', (e) => (window.__e2ePress.down = name(e.target)), true);
+        document.addEventListener('click', (e) => (window.__e2ePress.click = name(e.target)), true);
+      });
+      const button = frame.locator('#chat-live .chat-pending.queued', { hasText: drop }).locator('button[data-queued="remove"]');
+      await button.scrollIntoViewIfNeeded();
+      const box = await button.boundingBox();
+      assert(box, 'the Remove button has no box');
+      await ctx.page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 3 });
+      const before = await frame.evaluate(() => window.__e2ePress.redraws);
+      await ctx.page.mouse.down();
+      await waitFor('a streamed line to change the pending part', async () => (await frame.evaluate(() => window.__e2ePress.redraws)) > before, 3_000);
+      await ctx.page.mouse.up();
+      const press = await frame.evaluate(() => window.__e2ePress);
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-end'), 'the turn had already ended: the stand-in reply is too quick for this check');
+      assert(press.down === 'button[data-queued="remove"]', `the press went down on ${press.down}`);
+      await waitFor(`"${drop}" to leave the queue`, async () => !(await queuedShown(ctx)).some((t) => t.includes(drop)), 3_000).catch((err) => {
+        throw new Error(`${err.message}; the press went down on ${press.down} and its click went to ${press.click || 'nothing'}`);
+      });
+      assert(press.click === 'button[data-queued="remove"]', `the click went to ${press.click || 'nothing'}`);
+      assert((await queuedShown(ctx)).some((t) => t.includes(keep)), 'the other queued message went too');
       await turnCarriedOn(ctx);
       const next = await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text !== 'Tell me twelve lines.', 30_000);
       assert(next.text === keep, `the next turn was "${next.text}"`);

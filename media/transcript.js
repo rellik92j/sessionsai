@@ -977,11 +977,48 @@
       // A question card being answered is drawn again whenever the chat changes: what was picked and typed stays.
       const kept = askKeep();
       const noted = noteKeep();
-      chatLive.innerHTML = html;
+      patchLive(html);
       askRestore(kept);
       noteRestore(noted);
       syncAskCards();
       if (following) scrollPageTo(pageHeight());
+    }
+
+    /** What the extension last sent for each top-level part of the pending part (a bubble, the notice), by element. */
+    const liveSent = new WeakMap();
+
+    /**
+     * Draws the pending part, replacing only the top-level parts whose HTML changed since the extension last sent them
+     * (SA-377). While a reply streams only its bubble changes, so a queued bubble keeps its elements: a press on its
+     * Edit, Remove or Send now that a streamed line lands in the middle of still reaches the button, and hover and focus
+     * stay. Compared with what was sent, not with the element as it is now, which the page changes (tooltips, buttons
+     * turned off after a press). A part that is kept is never moved, since moving it would lose the press too: parts
+     * before it that went (the prompt, once the log has it) are removed, and new ones are put in around it.
+     */
+    function patchLive(html) {
+      const t = document.createElement('template');
+      t.innerHTML = html;
+      const old = [...chatLive.childNodes];
+      let j = 0;
+      for (const n of [...t.content.childNodes]) {
+        const sent = n.nodeType === Node.ELEMENT_NODE ? n.outerHTML : n.textContent;
+        let k = j;
+        while (k < old.length && liveSent.get(old[k]) !== sent) k++;
+        if (k < old.length) {
+          old.slice(j, k).forEach((o) => o.remove());
+          j = k + 1;
+        } else {
+          liveSent.set(n, sent);
+          chatLive.insertBefore(n, old[j] ?? null);
+        }
+      }
+      old.slice(j).forEach((o) => o.remove());
+    }
+
+    /** The page changed this part of the pending part (turned its buttons off): the next draw replaces it, as sent. */
+    function liveTouched(el) {
+      const part = el && [...chatLive.children].find((c) => c.contains(el));
+      if (part) liveSent.delete(part);
     }
 
     /** The to-do panel: hidden when the extension sends no list, folded to its head line when the user folded it. */
@@ -1050,6 +1087,7 @@
       const b = card.querySelector(`button[data-ask="${how}"]`);
       if (!b || b.disabled) return;
       card.querySelectorAll('.perm-actions button, input').forEach((x) => (x.disabled = true));
+      liveTouched(card);
       b.dataset.sent = '1';
       if (how === 'submit') vscode.postMessage({ command: 'chatAnswer', requestId: card.dataset.request, picks: askPicks(card) });
       else vscode.postMessage({ command: 'chatPermission', requestId: card.dataset.request, allow: false });
@@ -1113,6 +1151,7 @@
       const note = (i?.value || '').trim();
       if (!b || b.disabled || !note) return;
       card.querySelectorAll('.perm-actions button, .perm-note button, .perm-note input').forEach((x) => (x.disabled = true));
+      liveTouched(card);
       b.dataset.sent = '1';
       vscode.postMessage({ command: 'chatDenyNote', requestId: card.dataset.request, note });
     }
@@ -1132,6 +1171,7 @@
         const b = e.target.closest('button[data-queued]');
         if (!b || b.disabled) return;
         b.closest('.queued-actions')?.querySelectorAll('button').forEach((x) => (x.disabled = true));
+        liveTouched(b);
         vscode.postMessage({ command: 'chatQueued', action: b.dataset.queued, id: Number(b.dataset.id) });
       });
       // Allow / Allow for this session / Always allow / Deny on a permission card. The buttons go inactive at once; the
@@ -1140,6 +1180,7 @@
         const b = e.target.closest('button[data-perm]');
         if (!b || b.disabled) return;
         b.closest('.perm-actions')?.querySelectorAll('button').forEach((x) => (x.disabled = true));
+        liveTouched(b);
         const perm = b.dataset.perm;
         vscode.postMessage({
           command: 'chatPermission',
@@ -1156,7 +1197,10 @@
       chatLive?.addEventListener('click', (e) => {
         const b = e.target.closest('button[data-perm-diff]');
         if (!b || b.disabled) return;
-        if (b.dataset.permDiff === 'allow') b.closest('.chat-permission')?.querySelectorAll('.perm-actions button').forEach((x) => (x.disabled = true));
+        if (b.dataset.permDiff === 'allow') {
+          b.closest('.chat-permission')?.querySelectorAll('.perm-actions button').forEach((x) => (x.disabled = true));
+          liveTouched(b);
+        }
         vscode.postMessage({ command: 'chatDiff', requestId: b.dataset.request, action: b.dataset.permDiff });
       });
       // Deny with note: the button opens the note box; Enter or its Deny sends the deny with the note, Escape or Cancel
@@ -1227,7 +1271,7 @@
         vscode.setState({ ...saved });
         renderTodos(todosHtml);
       });
-      if (chatLive) chatLive.innerHTML = chat.live || '';
+      if (chatLive) patchLive(chat.live || '');
       renderTodos(chat.todos || '');
     }
 
