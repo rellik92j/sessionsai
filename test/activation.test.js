@@ -11680,3 +11680,152 @@ test("The Sessions view's … menu: Settings opens this extension's settings, an
     await stopStandInsAndRemove(root);
   }
 });
+
+test('New Session, Chat Here (GitHub Copilot CLI): the first turn starts a session with no --resume, the tab takes it, and the next turn resumes it (SA-336)', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-new-copilot-'));
+  const repo = path.join(root, 'repo');
+  const other = path.join(root, 'other');
+  const copilotDir = path.join(root, 'copilot');
+  const NEW_ID = 'c0c0c0c0-1111-4222-8333-9444555566a1';
+  const sessionDir = path.join(copilotDir, 'session-state', NEW_ID);
+  const log = path.join(sessionDir, 'events.jsonl');
+  // A stand-in for one Copilot CLI turn: with no --resume it makes the session (session.start), with one it resumes it;
+  // either way it logs and prints the message and a reply, then the result line.
+  const standIn = path.join(root, 'stand-in-copilot.js');
+  fs.writeFileSync(
+    standIn,
+    `const fs = require('fs');
+const sessionDir = ${JSON.stringify(sessionDir)};
+const log = ${JSON.stringify(log)};
+const id = ${JSON.stringify(NEW_ID)};
+const cwd = ${JSON.stringify(repo)};
+const resume = process.argv.some((a) => a.startsWith('--resume='));
+let text = '';
+process.stdin.on('data', (d) => (text += d));
+process.stdin.on('end', () => {
+  const n = Date.now();
+  const at = new Date().toISOString();
+  const out = (r) => {
+    process.stdout.write(JSON.stringify(r) + '\\n');
+    if (!r.ephemeral && r.type !== 'result') fs.appendFileSync(log, JSON.stringify(r) + '\\n');
+  };
+  fs.mkdirSync(sessionDir, { recursive: true });
+  if (!resume) {
+    fs.writeFileSync(sessionDir + '/workspace.yaml', 'id: ' + id + '\\ncwd: ' + cwd + '\\n');
+    out({ type: 'session.start', data: { sessionId: id, version: 1, producer: 'copilot-agent', copilotVersion: '1.0.123', selectedModel: 'auto', context: { cwd } }, id: 's-' + n, timestamp: at });
+  } else {
+    out({ type: 'session.resume', data: { selectedModel: 'auto', context: { cwd } }, id: 'r-' + n, timestamp: at });
+  }
+  out({ type: 'user.message', data: { content: text }, id: 'u-' + n, timestamp: at });
+  out({ type: 'assistant.message', data: { messageId: 'm-' + n, content: 'Reply to ' + text, toolRequests: [] }, id: 'a-' + n, timestamp: at });
+  out({ type: 'result', sessionId: id, exitCode: 0 });
+  process.exit(0);
+});
+`,
+  );
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const spawned = [];
+  cp.spawn = (exe, args, opts) => {
+    if (!args || !args.includes('--output-format')) {
+      // Anything else asked of the copilot stand-in (its model list) gets nothing.
+      return String(exe).replace(/"/g, '') === process.execPath ? realSpawn(process.execPath, ['-e', ''], { ...opts, shell: false }) : realSpawn(exe, args, opts);
+    }
+    const child = realSpawn(process.execPath, [standIn, ...args], { ...opts, shell: false });
+    spawned.push(Object.assign(child, { args, cwd: opts?.cwd }));
+    return child;
+  };
+  try {
+    fs.mkdirSync(repo);
+    fs.mkdirSync(other);
+    fs.mkdirSync(path.join(copilotDir, 'session-state'), { recursive: true });
+    const state = {
+      projectsDir: path.join(root, 'claude'),
+      config: { copilotDir, vscodeUserDir: path.join(root, 'none'), copilotCommand: process.execPath },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    const { vscode, posted: sidebarPosts } = await activateWithSidebar(state);
+    const folder = (p) => ({ name: path.basename(p), uri: { ...vscode.Uri.file(p), scheme: 'file' } });
+    const sidebarIds = () => (sidebarPosts.filter((m) => m.type === 'state').pop()?.groups ?? []).flatMap((g) => g.sessions.map((s) => s.id));
+
+    // The same folder step as the Claude Code one: picked among several, and cancelling it opens nothing.
+    vscode.workspace.workspaceFolders = [folder(repo), folder(other)];
+    let pickTitle;
+    state.pick = (items, options) => ((pickTitle = options?.title), undefined);
+    assert.equal(await state.commands['claudeSessions.newCopilotChatSession'](), false);
+    assert.match(pickTitle, /Copilot CLI.*: folder$/);
+    assert.equal(state.panels.length, 0);
+
+    // One folder: no picker, and no agent step. The tab starts nothing until its first message.
+    vscode.workspace.workspaceFolders = [folder(repo)];
+    state.pick = () => assert.fail('no picker for a single folder, and no agent step');
+    assert.equal(await state.commands['claudeSessions.newCopilotChatSession'](), true);
+    const panel = state.panels[0];
+    await waitFor(() => panel.webview.html.includes('id="composer"'), 'the new tab to be drawn');
+    const html = panel.webview.html;
+    assert.equal(panel.title, 'New session');
+    assert.match(html, /data-session="copilot-cli:new-[0-9a-f]+"/);
+    assert.match(html, /placeholder="Message to start a new GitHub Copilot CLI session"/);
+    assert.match(html, /A new GitHub Copilot CLI session in repo\. Your first message below starts it/);
+    assert.match(html, /title="GitHub Copilot CLI starts when you send the first message"/);
+    assert.ok(!html.includes('Claude Code'), 'nothing on the page says Claude Code');
+    for (const cmd of ['resume', 'continueInNewSession', 'rename', 'copyId', 'openRawFile', 'chatToTerminal']) {
+      assert.ok(!html.includes(`data-cmd="${cmd}"`), `no ${cmd} button before the session exists`);
+    }
+    const composer = JSON.parse(html.match(/data-composer="([^"]*)"/)[1].replace(/&quot;/g, '"').replace(/&amp;/g, '&'));
+    assert.deepEqual(composer.targets.map((t) => t.id), ['here'], 'Chat here is the only target');
+    assert.equal(spawned.length, 0);
+
+    const chatSend = async (text, permissionMode = 'edits') => {
+      state.panelPosts.length = 0;
+      await panel.onMessage({ command: 'chatSend', text, permissionMode });
+      return state.panelPosts.find((m) => m.type === 'sent' || m.type === 'sendFailed')?.type;
+    };
+    // A model picked before the first message applies to it, as does the permission mode.
+    await panel.onMessage({ command: 'chatModel', model: 'gpt-example-1' });
+    assert.equal(await chatSend('Start a Copilot session'), 'sent');
+    await waitFor(() => spawned.length === 1, 'the first turn to start');
+    assert.ok(!spawned[0].args.some((a) => a.startsWith('--resume')), spawned[0].args.join(' '));
+    assert.ok(spawned[0].args.includes('--allow-tool=write'), spawned[0].args.join(' '));
+    assert.ok(spawned[0].args.includes('--model=gpt-example-1'), spawned[0].args.join(' '));
+    assert.equal(path.resolve(spawned[0].cwd), path.resolve(repo));
+
+    // The session it started becomes the tab's, and the sidebar lists it.
+    await waitFor(() => panel.webview.html.includes(`data-session="copilot-cli:${NEW_ID}"`), 'the tab to take the new session');
+    await waitFor(() => sidebarIds().includes(`copilot-cli:${NEW_ID}`), 'the sidebar to list the new session');
+    await waitFor(() => panel.title === 'Start a Copilot session', 'the tab to be titled by its first prompt');
+    await waitFor(() => spawned[0].exitCode !== null, 'the first turn to end');
+
+    // The next message resumes it, and both prompts are in one log.
+    assert.equal(await chatSend('And a second one'), 'sent');
+    await waitFor(() => spawned.length === 2, 'the second turn to start');
+    assert.equal(spawned[1].args[0], `--resume=${NEW_ID}`);
+    await waitFor(() => fs.readFileSync(log, 'utf8').includes('And a second one'), 'the second prompt in the log');
+    assert.equal(fs.readFileSync(log, 'utf8').split('\n').filter((l) => l.includes('"type":"user.message"')).length, 2);
+    assert.deepEqual(fs.readdirSync(path.join(copilotDir, 'session-state')), [NEW_ID], 'one session');
+    await waitFor(() => spawned[1].exitCode !== null, 'the second turn to end');
+
+    // With no copilot to start, the first message of a new tab says so in the tab and goes back to the box.
+    state.config.copilotCommand = 'no-such-copilot-sa336';
+    assert.equal(await state.commands['claudeSessions.newCopilotChatSession'](), true);
+    const missing = state.panels.at(-1);
+    assert.notEqual(missing, panel);
+    await waitFor(() => missing.webview.html.includes('id="composer"'), 'the second new tab to be drawn');
+    state.panelPosts.length = 0;
+    await missing.onMessage({ command: 'chatSend', text: 'Nobody home', permissionMode: 'read' });
+    await waitFor(() => state.panelPosts.some((m) => m.type === 'chatLive' && /Copilot CLI was not found/.test(m.html)), 'the start error in the tab');
+    await waitFor(() => state.panelPosts.some((m) => m.type !== 'chatLive' && JSON.stringify(m).includes('Nobody home')), 'the message back in the box');
+    assert.equal(spawned.length, 2);
+    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
+    assert.deepEqual(state.errors, []);
+  } finally {
+    cp.spawn = realSpawn;
+    await stopStandInsAndRemove(root, spawned);
+  }
+});

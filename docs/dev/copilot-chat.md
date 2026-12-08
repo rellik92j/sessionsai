@@ -26,6 +26,52 @@ in the session's folder, with the message written to its stdin and stdin then cl
 - An unknown session id exits with code 1 and prints `Error: No session, task, or name matched '<id>'.` as plain text,
   not JSON.
 
+## A new session (SA-336)
+
+**New Session, Chat Here (GitHub Copilot CLI)** opens a tab with no session (a stand-in `copilot-cli:new-…` key) and
+starts nothing until the first message. That message runs the same command with no `--resume`:
+
+```
+copilot --output-format json --stream on [allowances] [--model=<id>]
+```
+
+Checked against GitHub Copilot CLI 1.0.123 on Windows, 2026-12-08, in a throwaway folder, with two turns (2 premium
+requests): the first as above with `--model=auto` and the prompt on stdin, the second with `--resume=<id>` of the id
+the first named.
+
+- **The first line names the session.** stdout began with `session.start`, whose `data.sessionId` was the new
+  session's folder name under `session-state/`, and the log's own first record was the same `session.start`. It also
+  had `selectedModel` (`auto`), `copilotVersion`, `startTime` and `context`. Then came `session.info`,
+  `session.auto_mode_resolved`, `instruction.update` and `user.message`, as on a resume, and the `result` line at the
+  end named the same `sessionId`.
+- **The resume appended to it.** The second turn's stdout had `session.resume`, its `result` named the same id, its
+  reply showed it had the first turn's context, and the log then held both `user.message` records. No second session
+  folder was made.
+- **A refused `--model` still makes a session** (SA-357, above): `session.start` with the refused model, then
+  `session.error` and exit code 1, and no `user.message`.
+
+So the chat (`CopilotChat`, with no `sessionId`) takes the id from `session.start`, or else from the `result` line,
+checks it with `unsafeCopilotSessionId`, and binds it **only once the session has taken the message** (`user.message`
+seen). From then on every turn passes `--resume=<id>`, and the tab takes the session from the model (`adopt`, as for
+a new Claude Code session). A first turn refused before the message is taken binds nothing, and the next message
+starts afresh: resuming that empty session would keep the refused model as its model and be refused again. The empty
+session folder such a turn leaves is hidden like any session with no prompts or replies. An id that
+fails `unsafeCopilotSessionId` is not taken; the tab says why, and the next message starts afresh too.
+
+A first turn stopped with Stop can take the message late: its kill's exit goes unheard for `KILL_WAIT_MS`, the chat
+stops waiting for it, and the process then prints `user.message` (more likely on macOS and Linux, where SIGTERM has a
+grace period). If no later turn has started by then, the chat binds that turn's session as it would have on time
+(`session.start`'s id, else its `result` line's, through the same check), so the next message resumes it rather than
+starting a second session. The same holds for a stopped first turn that took the message in time but had not named
+its session when the chat stopped waiting (no `session.start`): its `result` line, read late or at its exit, binds the
+tab. Once a later turn has started, it started a session of its own, and the stopped one's is left alone.
+
+The tab finds the new session among every loaded session, not only those the sidebar's source chips show, so it takes
+the session even with the Copilot CLI chip off; the sidebar then just doesn't list it.
+
+Left behind by the check: the session folder, the run's two `~/.copilot/logs/process-*.log` files and the throwaway
+folder were deleted afterwards; `~/.copilot/session-store.db` (binary) may still list the session.
+
 ## The JSON output
 
 `--output-format json` writes one JSON object per line: the session's own event records (the shapes `events.jsonl`

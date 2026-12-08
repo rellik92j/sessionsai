@@ -459,9 +459,11 @@ records, with the same `id`s, to the session's `events.jsonl` (shapes from `test
 text). Every message streams the same 12-line reply as the stand-in claude; one containing the word `edit` first makes
 an `apply_patch` call, which runs when the arguments allow writes (`--allow-tool=write` or `--allow-all-tools`) and is
 declined otherwise, as Copilot CLI declines what it cannot ask about. One containing the word `hold` waits 30 seconds
-before taking the message (no `user.message` yet), so a scenario can press Stop before copilot has it.
+before taking the message (no `user.message` yet), so a scenario can press Stop before copilot has it. With no
+`--resume=` (New Session, Chat Here for Copilot CLI, SA-336) it starts a new session: a new id, its `session-state/<id>/`
+folder, and a `session.start` naming it in place of `session.resume`.
 
-Its events: `start` (with `args`), `holding` (a `hold` message is waiting, with its `text`), `turn-start` (`text`: the message exactly as it came on stdin), `tool` (`allowed`),
+Its events: `start` (with `args`, and `newSession: true` for a new session's turn; its `session` is the new id), `holding` (a `hold` message is waiting, with its `text`), `turn-start` (`text`: the message exactly as it came on stdin), `tool` (`allowed`),
 `turn-end`, `exit`. Stop kills the process, so a stopped turn records neither `turn-end` nor `exit`; scenarios check
 that its `pid` is gone instead.
 

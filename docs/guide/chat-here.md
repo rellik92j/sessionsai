@@ -314,7 +314,15 @@ The tab is empty, with the message box on Chat here and the permission picker se
 
 Nothing runs until you send that first message, so closing the tab before then leaves no process and no session behind. The first message starts Claude Code in the background as Chat here does for an existing session. Once Claude Code has started the session, the tab becomes its transcript, named after your first prompt, and the session shows in the sidebar by itself. Until then the tab has no Resume, Continue or Remote Control, since there is no session yet to act on; they appear once it has started.
 
-This is for Claude Code only. **New Claude Code Session…** (+) still starts one in a terminal, with a model, effort and agent of your choice. See [Continuing sessions](continuing-sessions.md#start-a-new-session).
+**New Claude Code Session…** (+) still starts one in a terminal, with a model, effort and agent of your choice. See [Continuing sessions](continuing-sessions.md#start-a-new-session).
+
+### A new GitHub Copilot CLI session
+
+**New Session, Chat Here (GitHub Copilot CLI)**, in the sidebar's **…** menu or the Command Palette, does the same for a brand-new Copilot CLI session. The folder is chosen the same way, and there is no agent step. The tab's tool button and model button work as in any [Copilot CLI chat](#chat-with-a-copilot-cli-session): what you pick before the first message applies to it.
+
+Nothing runs until you send the first message. That message starts Copilot CLI in the folder with no session to resume, so Copilot CLI makes a new one. Once it has taken your message, the tab becomes that session's transcript, named after your first prompt, and the session shows in the sidebar (when its Copilot CLI chip is on). Every later message continues that session.
+
+If Copilot CLI refuses the first message before taking it (a model your account doesn't have, say), the message goes back to the box and the tab stays a new session, so your next message starts afresh. If Copilot CLI can't be started at all (not installed, say), the tab says why when you send, and your message goes back to the box. The `claudeSessions.copilotCommand` setting says which `copilot` to run.
 
 ### Continue a session in a new tab here
 
