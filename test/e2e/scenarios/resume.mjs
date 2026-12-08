@@ -150,14 +150,14 @@ async function chatHereSince(ctx, since) {
 }
 
 /** The one-click Continue's tooltip while it goes to Chat here (continueInNewSessionTarget unset, its default). */
-const CHAT_HERE_CONTINUE_TIP = 'Continue in a new Chat here tab, with a handoff of where this one left off';
+export const CHAT_HERE_CONTINUE_TIP = 'Continue in a new Chat here tab, with a handoff of where this one left off';
 
 /**
  * Runs `fn` with `value` as the `claudeSessions.<key>` user setting, then removes it again, whether `fn` passed or not.
  * Each change returns once VS Code has read it from settings.json: the Claude Code stub reports the settings as VS Code
  * sees them (`settings` events), and this waits for one with the new value rather than for a fixed time.
  */
-async function withSetting(ctx, key, value, fn) {
+export async function withSetting(ctx, key, value, fn) {
   const file = path.join(ctx.s.userData, 'User', 'settings.json');
   const seen = () => events(ctx.s).filter((e) => e.event === 'settings');
   const set = async (v) => {

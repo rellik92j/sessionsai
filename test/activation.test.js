@@ -4733,16 +4733,26 @@ setInterval(() => {}, 1000);
     // No Claude Code to start: the one-click tab's start error names the setting that takes the one-click back to the
     // session's own tool. A Chat here tab picked by hand has no such line: it was asked for.
     state.config.claudeCommand = path.join(root, 'missing', 'claude.exe');
+    // Each check reads the start error the new tab itself posted: other open tabs post chatLive too (an empty one, say),
+    // in an order that depends on timing.
     const hint = /set claudeSessions\.continueInNewSessionTarget to sameTool/;
-    state.panelPosts.length = 0;
+    const startError = /needs the Claude Code executable/;
+    let tabPosts;
+    state.onPanel = (panel) => {
+      const own = (tabPosts = []);
+      const post = panel.webview.postMessage;
+      panel.webview.postMessage = (m) => (own.push(m), post(m));
+    };
+    const errorPost = () => tabPosts?.filter((m) => m.type === 'chatLive' && startError.test(m.html)).at(-1);
     await state.commands['claudeSessions.continueInNewSession'](inRepo);
-    await waitFor(() => state.panelPosts.some((m) => m.type === 'chatLive' && /needs the Claude Code executable/.test(m.html)), 'the start error');
-    assert.match(state.panelPosts.filter((m) => m.type === 'chatLive').at(-1).html, hint);
-    state.panelPosts.length = 0;
+    await waitFor(() => errorPost(), 'the one-click tab start error');
+    assert.match(errorPost().html, hint);
+    tabPosts = undefined;
     state.pick = (items) => items.find((i) => i.value === 'chat-here') ?? items[0];
     await continueWith(inRepo);
-    await waitFor(() => state.panelPosts.some((m) => m.type === 'chatLive' && /needs the Claude Code executable/.test(m.html)), 'the picked tab start error');
-    assert.doesNotMatch(state.panelPosts.filter((m) => m.type === 'chatLive').at(-1).html, hint);
+    await waitFor(() => errorPost(), 'the picked tab start error');
+    assert.doesNotMatch(errorPost().html, hint);
+    delete state.onPanel;
     state.config.claudeCommand = process.execPath;
     assert.equal(spawned.length, 8);
 

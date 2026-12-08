@@ -107,6 +107,34 @@ export const ONE_CLICK_SAME_TOOL_HINT =
   "To continue in the session's own tool instead, set claudeSessions.continueInNewSessionTarget to sameTool.";
 
 /**
+ * Where a Chat here tab's Claude Code process starts: the executable `resolve` finds, in the session's folder `cwd`
+ * (`folderExists`: whether it is there), or why it cannot. `isNew`: a new session's tab rather than a resumed one.
+ * `oneClick`: the tab was opened by the one-click Continue in New Session, so when the executable can't be started from
+ * here (not found, or a Windows script shim the chat refuses) the error also names the setting that sends the one-click
+ * to the session's own tool. A folder that is gone gets no hint: the session's own tool would miss it as well.
+ */
+export function claudeChatLaunch(
+  cwd: string | undefined,
+  folderExists: boolean,
+  isNew: boolean,
+  resolve: () => { exe: string } | { error: string },
+  oneClick = false,
+): { exe: string; cwd: string } | { error: string } {
+  if (!cwd || !folderExists) {
+    return {
+      error: isNew
+        ? `The folder for this new session no longer exists (${cwd || 'unknown'}), so Claude Code cannot start there.`
+        : `The session's folder no longer exists (${cwd || 'unknown'}). Claude Code finds a session by the folder it ran in, so it cannot be resumed from here.`,
+    };
+  }
+  const found = resolve();
+  if ('error' in found) {
+    return oneClick ? { error: `${found.error} ${ONE_CLICK_SAME_TOOL_HINT}` } : found;
+  }
+  return { exe: found.exe, cwd };
+}
+
+/**
  * The warning Continue in New Session shows before it starts a new session in `target` for a session whose folder is
  * `cwd` (`exists`: whether that folder is there), or undefined for none. The chats (VS Code Chat, the Claude Code
  * extension) take no folder. Chat here warns only for a folder that is known but gone: a session that never had one (a

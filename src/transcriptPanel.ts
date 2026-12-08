@@ -115,10 +115,10 @@ import { parseTranscriptAndTasks } from './transcripts';
 import { diffBlocks, logSignature } from './transcriptUpdate';
 import {
   canResumeIn,
+  claudeChatLaunch,
   ContinueTarget,
   isClaude,
   NO_FOLDER,
-  ONE_CLICK_SAME_TOOL_HINT,
   oneClickContinueTitle,
   sessionKey,
   SessionSource,
@@ -2754,11 +2754,9 @@ export class TranscriptPanels {
               effort: chatEffortFlag(tab, effortSeed),
               // The agent a new session starts as; a resumed one keeps the agent it started as.
               agent: tab.draft?.agent,
-              launch: () => {
-                const where = chatLaunch(tab.session, !!tab.draft);
-                // A one-click Continue in New Session went to Chat here by default: say how to send it to the CLI instead.
-                return 'error' in where && tab.draft?.oneClick ? { error: `${where.error} ${ONE_CLICK_SAME_TOOL_HINT}` } : where;
-              },
+              // A one-click Continue in New Session went to Chat here by default: if claude can't be started from here,
+              // its error says how to send the one-click to the session's own tool instead.
+              launch: () => chatLaunch(tab.session, !!tab.draft, !!tab.draft?.oneClick),
               spawn: spawnChat,
               onLimits: (limits) => this.gotLimits(limits),
               onBilling: (billing) => this.gotBilling(billing),
@@ -4461,22 +4459,22 @@ function commandsFolder(session: SessionInfo): string | undefined {
 }
 
 /** Where the chat process starts: claude.exe (never a shell shim) in the session's own folder, or why it cannot. */
-function chatLaunch(session: SessionInfo, isNew = false): { exe: string; cwd?: string } | { error: string } {
+function chatLaunch(session: SessionInfo, isNew = false, oneClick = false): { exe: string; cwd?: string } | { error: string } {
   const cwd = launchFolder(projectPath(session));
-  if (!cwd || !existsSync(cwd)) {
-    return {
-      error: isNew
-        ? `The folder for this new session no longer exists (${cwd || 'unknown'}), so Claude Code cannot start there.`
-        : `The session's folder no longer exists (${cwd || 'unknown'}). Claude Code finds a session by the folder it ran in, so it cannot be resumed from here.`,
-    };
-  }
-  const standIn = e2eEnv(STAND_IN_ENV);
-  if (standIn) {
-    return { exe: standIn, cwd };
-  }
-  const command = vscode.workspace.getConfiguration('claudeSessions').get<string>('claudeCommand', 'claude') || 'claude';
-  const found = resolveClaudeExecutable(command, resolveEnv());
-  return 'error' in found ? found : { exe: found.exe, cwd };
+  return claudeChatLaunch(
+    cwd,
+    !!cwd && existsSync(cwd),
+    isNew,
+    () => {
+      const standIn = e2eEnv(STAND_IN_ENV);
+      if (standIn) {
+        return { exe: standIn };
+      }
+      const command = vscode.workspace.getConfiguration('claudeSessions').get<string>('claudeCommand', 'claude') || 'claude';
+      return resolveClaudeExecutable(command, resolveEnv());
+    },
+    oneClick,
+  );
 }
 
 /**

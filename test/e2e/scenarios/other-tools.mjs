@@ -12,6 +12,7 @@ import { mkdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { assert, clickCardAction, clickMenuItem, copied, events, frameWith, isExtensionTrace, logPath, selectText, waitFor, sidebar } from '../harness.mjs';
+import { CHAT_HERE_CONTINUE_TIP, withSetting } from './resume.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const DAY = 24 * 3600 * 1000;
@@ -27,35 +28,6 @@ const COPILOT_WORD = 'quokkapath';
 const VSCHAT_WORD = 'narwhalmount';
 const FIRST_PROMPT = 'Why does the router bounce the visitor twice?';
 const SECOND_PROMPT = 'Change the guard to run once';
-/** The one-click Continue's tooltip while it goes to Chat here (continueInNewSessionTarget unset, its default). */
-const CHAT_HERE_CONTINUE_TIP = 'Continue in a new Chat here tab, with a handoff of where this one left off';
-
-/**
- * Runs `fn` with `value` as the `claudeSessions.<key>` user setting, then removes it again, whether `fn` passed or not.
- * Each change returns once VS Code has read it from settings.json: the Claude Code stub reports the settings as VS Code
- * sees them (`settings` events), and this waits for one with the new value rather than for a fixed time.
- */
-async function withSetting(ctx, key, value, fn) {
-  const file = path.join(ctx.s.userData, 'User', 'settings.json');
-  const seen = () => events(ctx.s).filter((e) => e.event === 'settings');
-  const set = async (v) => {
-    await waitFor('the Claude Code stub to report the settings', () => seen().length, 20_000);
-    const holds = (e) => JSON.stringify(e.values[key]) === JSON.stringify(v);
-    if (holds(seen().at(-1))) return;
-    const since = seen().at(-1).i;
-    const settings = JSON.parse(readFileSync(file, 'utf8'));
-    if (v === undefined) delete settings[`claudeSessions.${key}`];
-    else settings[`claudeSessions.${key}`] = v;
-    writeFileSync(file, JSON.stringify(settings, null, 2));
-    await waitFor(`VS Code to pick up ${key} = ${JSON.stringify(v)}`, () => seen().some((e) => e.i > since && holds(e)), 10_000);
-  };
-  await set(value);
-  try {
-    return await fn();
-  } finally {
-    await set(undefined);
-  }
-}
 
 // Taken once, when the module loads, so the files' times and what the scenarios expect agree.
 const NOW = Date.now();
