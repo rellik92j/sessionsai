@@ -101,10 +101,12 @@ session had it on a subagent's records.
 
 - `skill.invoked` and `skill.invoked_ref`, by `data.name`, unless `trigger` is `context-load`: a skill preloaded for
   a custom agent was not chosen for the session's work. A missing `trigger` counts.
-- A tool call named `skill` (the `skill` argument, or `name`), once its `tool.execution_complete` has no
+- A tool call named `skill`, by its `arguments.skill` only, once its `tool.execution_complete` has no
   `success: false`, no `error`, and no `toolTelemetry.properties.found` of `"false"`. Copilot CLIs before the
   `skill.invoked` record (1.0.117 logs had none) still match this way. The names go into one set, so a tool call and
-  its `skill.invoked` are one use.
+  its `skill.invoked` are one use. A call with a blank `skill` counts nowhere, even with a `name` beside it (SA-376):
+  no real log has a `skill` call that names its skill by `name` alone, so that shape needs a real log before either
+  `skill:` or the details panel reads it.
 - A plugin's skill (a record with a string `pluginName`) counts under the name a user types: `<plugin>:<skill>`, or
   just `<plugin>` when the skill has its plugin's name. A tool call's name for it (the short name, `<plugin>:<skill>`,
   or the record's own `name`, any letter case) is the same use and is not counted again. A record with no

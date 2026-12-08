@@ -37,17 +37,18 @@ test('SkillCalls: a call with no result yet gives nothing', () => {
   assert.equal(calls.size, 1);
 });
 
-test('SkillCalls: a call with no id, no or an empty skill name, or another tool is ignored', () => {
+test('SkillCalls: a call with no id, no, an empty or a blank skill name, or another tool is ignored', () => {
   const calls = new SkillCalls();
   calls.call({ type: 'tool_use', name: 'Skill', input: { skill: 'ship-change' } });
   calls.call(use('t2', ''));
+  calls.call(use('t7', '  '));
   calls.call({ type: 'tool_use', id: 't3', name: 'Skill', input: {} });
   calls.call({ type: 'tool_use', id: 't4', name: 'Skill' });
   calls.call(use('t5', 'ship-change', 'Read'));
   calls.call({ type: 'text', id: 't6', name: 'Skill', input: { skill: 'ship-change' } });
   calls.call(null);
   assert.equal(calls.size, 0);
-  for (const id of ['t2', 't3', 't4', 't5', 't6']) {
+  for (const id of ['t2', 't3', 't4', 't5', 't6', 't7']) {
     assert.equal(calls.result(result(id)), undefined);
   }
 });
@@ -60,12 +61,13 @@ test('SkillCalls: only a tool_result block answers a call', () => {
   assert.equal(calls.size, 1);
 });
 
-test('a Skill call with an empty name is left out of skill: and the handoff alike', () => {
+test('a Skill call with an empty or whitespace-only name is left out of skill: and the handoff alike', () => {
+  // Each blank call gets a result that is not an error, so only the name keeps it out.
   const log =
     [
       { type: 'user', uuid: 'u1', message: { role: 'user', content: 'go' } },
-      { type: 'assistant', uuid: 'a1', message: { role: 'assistant', content: [use('t1', ''), use('t2', 'ship-change')] } },
-      { type: 'user', uuid: 'u2', message: { role: 'user', content: [result('t1'), result('t2')] } },
+      { type: 'assistant', uuid: 'a1', message: { role: 'assistant', content: [use('t1', ''), use('t3', '   '), use('t2', 'ship-change')] } },
+      { type: 'user', uuid: 'u2', message: { role: 'user', content: [result('t1'), result('t3'), result('t2')] } },
     ]
       .map((r) => JSON.stringify(r))
       .join('\n') + '\n';
@@ -94,7 +96,7 @@ test('copilotCallSucceeded: a skill call reporting found: "false" failed, whatev
   assert.equal(copilotCallSucceeded({ success: true, toolTelemetry: { properties: 'x' } }, true), true);
 });
 
-test('skillCallLoaded: a parsed skill call counts only with a name and a result that is not an error', () => {
+test('skillCallLoaded: a parsed skill call counts only with a non-blank skill and a result that is not an error', () => {
   const part = (over) => ({ kind: 'tool_use', name: 'Skill', input: '{}', args: { skill: 'ship-change' }, ...over });
   assert.equal(skillCallLoaded(part({ result: { text: 'ok', isError: false } })), true);
   assert.equal(skillCallLoaded(part({ name: 'skill', result: { text: 'ok', isError: false } })), true);
@@ -103,6 +105,8 @@ test('skillCallLoaded: a parsed skill call counts only with a name and a result 
   assert.equal(skillCallLoaded(part({ id: undefined })), false);
   assert.equal(skillCallLoaded(part({ result: { text: 'Unknown skill', isError: true } })), false);
   assert.equal(skillCallLoaded(part({ args: { skill: '' }, result: { text: 'ok', isError: false } })), false);
+  assert.equal(skillCallLoaded(part({ args: { skill: '  ' }, result: { text: 'ok', isError: false } })), false);
+  assert.equal(skillCallLoaded(part({ args: { skill: '', name: 'ship-change' }, result: { text: 'ok', isError: false } })), false);
   assert.equal(skillCallLoaded(part({ args: undefined, result: { text: 'ok', isError: false } })), false);
   assert.equal(skillCallLoaded(part({ name: 'Read', result: { text: 'ok', isError: false } })), false);
 });

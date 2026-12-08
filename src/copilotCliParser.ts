@@ -222,9 +222,10 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
         patchFiles(patch).forEach((f) => changedFiles.add(f));
       }
     }
-    // The `skill` tool: counted once its call succeeds, for CLIs that write no `skill.invoked` record.
+    // The `skill` tool: counted once its call succeeds, for CLIs that write no `skill.invoked` record. Only the
+    // `skill` argument names the skill, as in the details panel: no real log has a call that gives it as `name`.
     if (toolName.toLowerCase() === 'skill' && typeof id === 'string') {
-      const skill = typeof input.skill === 'string' ? input.skill : typeof input.name === 'string' ? input.name : '';
+      const skill = typeof input.skill === 'string' ? input.skill : '';
       if (skill.trim()) {
         skillCalls.set(id, skill.trim());
       }
@@ -594,7 +595,7 @@ export function parseCopilotTranscript(text: string): TranscriptEntry[] {
         const result = { text: truncate(resultText(d.result) || errText), isError };
         if (call) {
           call.result = result;
-          if (skillCallLoaded(call) && call.args?.skill?.trim()) {
+          if (skillCallLoaded(call)) {
             skillCalls.push(call);
           }
         } else {

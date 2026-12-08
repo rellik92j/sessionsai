@@ -151,11 +151,29 @@ test('facts: changed files from edit, create, apply_patch and fileEdits; a view 
 
 test('facts: a skill counts when the session called it, not when it was only loaded', () => {
   assert.deepEqual(factsSession().skills, ['house-style']);
-  const call = ev('assistant.message', { toolRequests: [{ toolCallId: 'k', name: 'Skill', arguments: { name: 'other' } }] });
+  const call = ev('assistant.message', { toolRequests: [{ toolCallId: 'k', name: 'Skill', arguments: { skill: 'other' } }] });
   const named = parseCopilotSession(jsonl(call, ev('tool.execution_complete', { toolCallId: 'k', success: true })), 'f', 'x');
   assert.deepEqual(named.skills, ['other']);
   const loadedOnly = parseCopilotSession(jsonl(ev('session.skills_loaded', { skills: [{ name: 'only-available' }] })), 'f', 'x');
   assert.deepEqual(loadedOnly.skills, []);
+});
+
+test('facts: a skill call names its skill by `skill` only, the same in skill: and the details panel', () => {
+  const { collectInsights } = require('../out/insights');
+  const call = (id, args) => [
+    ev('assistant.message', { content: '', toolRequests: [{ toolCallId: id, name: 'skill', arguments: args }] }),
+    ev('tool.execution_start', { toolCallId: id, toolName: 'skill', arguments: args }),
+    ev('tool.execution_complete', { toolCallId: id, success: true, result: { content: 'loaded' } }),
+  ];
+  const text = jsonl(
+    ...call('a', { skill: 'kept', name: 'ignored' }), // both fields: `skill` names it
+    ...call('b', { name: 'name-only' }), // no real log has this shape
+    ...call('c', { skill: '  ', name: 'blank-skill' }), // a blank `skill` does not fall back to `name`
+  );
+  const filter = parseCopilotSession(text, 'f', 'x').skills;
+  const panel = collectInsights(parseCopilotTranscript(text)).skills.map((s) => s.name);
+  assert.deepEqual(filter, ['kept']);
+  assert.deepEqual(panel, ['kept']);
 });
 
 // A session with skill records (synthetic text). Seen in the Copilot CLI 1.0.122 probe: the `skill` tool calls that
