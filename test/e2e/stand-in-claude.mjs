@@ -76,7 +76,8 @@
 // closed, before it exits: a window in which the reply is over but the process is still there.
 // An interrupt control request stops either script where it is, as Claude Code does.
 // rewind_files and rewind_conversation are answered as Claude Code 2.1.337 answers them (SA-324; see "rewind" below):
-// with CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=1, each prompt is a checkpoint that an "edit file" turn's file goes back to.
+// with CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING on (1, true, yes or on), each prompt is a checkpoint that an
+// "edit file" turn's file goes back to.
 // A session whose log has "no auto mode" in it (its synthetic first prompt) refuses --permission-mode auto: it runs
 // in default and its init reports default.
 // Every init lists the same slash commands and skills (SLASH_COMMANDS), for the message box's `/` menu, and the
@@ -535,7 +536,11 @@ function logRecord(rec) {
 // turn runs, and refuses a prompt this process did not send ("stale target") unless the request names the latest prompt
 // the client has seen (`last_seen_user_message_uuid`). Noted as `rewind-files` and `rewind-conversation`.
 
-const checkpoints = process.env.CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING === '1';
+// Read as Claude Code 2.1.337 reads its boolean variables: "1", "true", "yes" or "on", trimmed, in any case. The Agent
+// SDK itself sets it to "true", and Chat here keeps a value the user already set, so `true` must count as on (SA-347).
+const checkpoints = ['1', 'true', 'yes', 'on'].includes(
+  String(process.env.CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING ?? '').trim().toLowerCase(),
+);
 const historyFile = path.join(process.env.CLAUDE_CONFIG_DIR ?? '', 'file-history', String(sessionId), 'stand-in-checkpoints.json');
 /** The prompt of the running turn, while checkpointing: its changes are kept under it. */
 let checkpointPrompt;
