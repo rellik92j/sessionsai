@@ -1026,8 +1026,8 @@ export function activate(context: vscode.ExtensionContext): void {
   /**
    * New Session (Chat Here): a Claude Code session started in a transcript tab rather than a terminal. The folder is
    * the workspace's when it has one, picked when it has several, and chosen in a dialog when none is open. The tab
-   * starts nothing until its first message (TranscriptPanels.openNew). Copilot CLI is not offered: the command and
-   * its button say Claude Code. When the folder or the user's agents folder has Claude Code agents, the agent the
+   * starts nothing until its first message (TranscriptPanels.openNew). A Copilot CLI one has its own command
+   * (newCopilotChatSession). When the folder or the user's agents folder has Claude Code agents, the agent the
    * session starts as is picked next (Default is none); with none, there is no such step. True when a tab opened.
    */
   const newChatSession = async (): Promise<boolean> => {
@@ -1041,6 +1041,20 @@ export function activate(context: vscode.ExtensionContext): void {
       return false;
     }
     await transcripts.openNew(cwd, agent.name);
+    return true;
+  };
+
+  /**
+   * New Session, Chat Here (GitHub Copilot CLI), SA-336: the same as newChatSession for a Copilot CLI session, with the
+   * same folder step and no agent step. The tab starts nothing until its first message, which runs Copilot CLI with no
+   * `--resume`; a Copilot CLI that cannot be started says so then, in the tab. True when a tab opened.
+   */
+  const newCopilotChatSession = async (): Promise<boolean> => {
+    const cwd = await newChatFolder('New GitHub Copilot CLI Session, Chat Here');
+    if (!cwd) {
+      return false;
+    }
+    await transcripts.openNew(cwd, undefined, undefined, false, undefined, 'copilot-cli');
     return true;
   };
 
@@ -1403,6 +1417,7 @@ export function activate(context: vscode.ExtensionContext): void {
     ),
     vscode.commands.registerCommand('claudeSessions.newClaudeSession', () => newClaudeSession()),
     vscode.commands.registerCommand('claudeSessions.newChatSession', () => newChatSession()),
+    vscode.commands.registerCommand('claudeSessions.newCopilotChatSession', () => newCopilotChatSession()),
     vscode.commands.registerCommand('claudeSessions.openInClaudeCode', withClaudeSession('Open in Claude Code Chat', openInClaudeCode)),
     vscode.commands.registerCommand('claudeSessions.rename', withClaudeSession('Rename', rename)),
     // Optional arguments: search words to highlight in the transcript, and true to open it in its own tab

@@ -2,6 +2,7 @@
 // is one process: `copilot --resume=<id> --output-format json --stream on`, with the message on its stdin. Its stdout
 // is the session's own event records (the shapes events.jsonl holds, plus ephemeral deltas), one JSON object a line,
 // ending with a `result`. Each turn appends to the same session log, so consecutive messages continue one session.
+// A new session's chat (New Session, Chat Here) runs its first turn with no `--resume` and resumes what that started.
 // No VS Code imports here, so it can be unit-tested with plain Node.
 
 import { AutoOnlyState, autoOnlyHolds, toolHint } from './sessionParser';
@@ -66,10 +67,19 @@ export function copilotModelInputError(value: string): string | undefined {
  * The command line of one turn. The message itself goes on stdin, which Copilot CLI takes as the prompt when it is
  * piped: no quoting, no length limit, and nothing a shell shim could rewrite. The `=` forms keep each value in one
  * argument whatever it starts with. `model` adds `--model=<model>` last; none leaves the model to Copilot CLI. A model
- * isCopilotModel refuses is never added (CopilotChat refuses the turn before it gets here).
+ * isCopilotModel refuses is never added (CopilotChat refuses the turn before it gets here). With no `sessionId` there is
+ * no `--resume`: Copilot CLI starts a new session (New Session, Chat Here, SA-336).
  */
-export function copilotChatArgs(sessionId: string, mode: CopilotMode, model?: string): string[] {
-  return [`--resume=${sessionId}`, '--output-format', 'json', '--stream', 'on', ...copilotModeArgs(mode), ...(model && isCopilotModel(model) ? [`--model=${model}`] : [])];
+export function copilotChatArgs(sessionId: string | undefined, mode: CopilotMode, model?: string): string[] {
+  return [
+    ...(sessionId ? [`--resume=${sessionId}`] : []),
+    '--output-format',
+    'json',
+    '--stream',
+    'on',
+    ...copilotModeArgs(mode),
+    ...(model && isCopilotModel(model) ? [`--model=${model}`] : []),
+  ];
 }
 
 /**
@@ -550,7 +560,14 @@ export class CopilotLive extends LiveChat {
 export type CopilotSpawner = (exe: string, args: string[], cwd: string | undefined, shell: boolean) => ChatChild;
 
 export interface CopilotChatOptions {
-  sessionId: string;
+  /**
+   * The session each turn resumes. None for a new session's tab (SA-336): the first turn starts one (no `--resume`),
+   * and once the session has taken that turn's message, its id (from `session.start`, else the `result` line) is the
+   * chat's own, every later turn resumes it, and onSessionId is told.
+   */
+  sessionId?: string;
+  /** A new session's first turn named the session it started, and the session took its message (SA-336). */
+  onSessionId?: (sessionId: string) => void;
   /** Where to start a turn's process: the executable, the session's folder, whether it is a shim; or why it cannot. */
   launch: () => { exe: string; cwd?: string; shell?: boolean } | { error: string };
   mode: CopilotMode;
@@ -669,8 +686,15 @@ export class CopilotChat implements SessionChat {
   private explicitRefused: boolean;
   /** An Auto turn went through since that refusal (SA-371). */
   private autoWorked: boolean;
+  /** The session each turn resumes; none until a new session's first turn has started one and it took the message. */
+  private sessionId?: string;
+  /** The id the running turn's new session was given (`session.start`, else `result`), not bound yet (SA-336). */
+  private newId?: string;
+  /** The running turn's new session id could not go on a command line, so it is not taken. */
+  private newIdRefused = false;
 
   constructor(private readonly opts: CopilotChatOptions) {
+    this.sessionId = opts.sessionId || undefined;
     this.mode = opts.mode;
     this.model = opts.model || undefined;
     this.refused = new Set((opts.refusedModels ?? []).map((m) => m.trim().toLowerCase()).filter(Boolean));
@@ -891,7 +915,7 @@ export class CopilotChat implements SessionChat {
     if (this.busy || !this.queue.length || this.disposed) {
       return;
     }
-    const unsafe = unsafeCopilotSessionId(this.opts.sessionId) ?? (this.model !== undefined && !isCopilotModel(this.model) ? unsafeCopilotModel(this.model) : undefined);
+    const unsafe = (this.sessionId !== undefined ? unsafeCopilotSessionId(this.sessionId) : undefined) ?? (this.model !== undefined && !isCopilotModel(this.model) ? unsafeCopilotModel(this.model) : undefined);
     const where = unsafe ? { error: unsafe } : this.opts.launch();
     if ('error' in where) {
       this.failStart(where.error, false);
@@ -907,10 +931,12 @@ export class CopilotChat implements SessionChat {
     this.turnModel = this.model;
     this.turnErrors = [];
     this.turnSessionModel = undefined;
+    this.newId = undefined;
+    this.newIdRefused = false;
     this.opts.onTurnStart?.();
     this.live.mode = this.mode;
     this.live.markSent();
-    const args = copilotChatArgs(this.opts.sessionId, this.mode, this.turnModel);
+    const args = copilotChatArgs(this.sessionId, this.mode, this.turnModel);
     this.opts.log(`Starting: ${where.exe} ${args.join(' ')}${where.cwd ? ` (in ${where.cwd})` : ''}${where.shell ? ' through cmd.exe' : ''}`);
     let child: ChatChild;
     try {
@@ -1078,11 +1104,46 @@ export class CopilotChat implements SessionChat {
       if (obj(ev)?.type === 'session.resume') {
         this.turnSessionModel = str(obj(obj(ev)?.data)?.selectedModel)?.trim() || undefined;
       }
+      if (this.sessionId === undefined && this.newId === undefined) {
+        // A new session's turn (SA-336): `session.start` names it first; the `result` line at the end names it too.
+        const type = obj(ev)?.type;
+        const named = type === 'session.start' ? str(obj(obj(ev)?.data)?.sessionId) : type === 'result' ? str(obj(ev)?.sessionId) : undefined;
+        if (named?.trim()) {
+          this.newId = named.trim();
+        }
+      }
       changed = this.live.applyCopilot(ev) || changed;
+      this.bindNew();
     }
     if (changed) {
       this.opts.onChange();
     }
+  }
+
+  /**
+   * A new session's chat takes the session its first turn started (SA-336), once the turn has named it and the session
+   * has taken the message: every later turn resumes it. A turn refused before that (a refused model, not signed in, Stop
+   * before the message was taken) binds nothing, and the next message starts afresh: resuming that empty session would
+   * keep a refused `--model` as its model and be refused again (SA-357). An id that could not go on a command line is
+   * never taken.
+   */
+  private bindNew(): void {
+    const id = this.newId;
+    if (this.sessionId !== undefined || id === undefined || !this.taken || this.newIdRefused) {
+      return;
+    }
+    const unsafe = unsafeCopilotSessionId(id);
+    if (unsafe) {
+      // Kept as the turn's id, so the `result` line does not name it again; the next turn starts afresh.
+      this.newIdRefused = true;
+      this.opts.log(`The new session's id is not taken: ${unsafe}`);
+      this.live.notice(unsafe, 'error');
+      return;
+    }
+    this.newId = undefined;
+    this.sessionId = id;
+    this.opts.log(`New session: ${id}`);
+    this.opts.onSessionId?.(id);
   }
 
   private settle(): void {

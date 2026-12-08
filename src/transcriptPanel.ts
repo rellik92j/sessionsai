@@ -302,8 +302,9 @@ interface TranscriptTab {
    */
   edits?: { file: string; calls: ToolPart[]; changes: Map<string, ToolPart[]> };
   /**
-   * A new Claude Code session not started yet (New Session, Chat Here): `session` is a stand-in (draftSession) with no
-   * log, and no process runs until the first message. `sessionId` is set once that process's `init` names the session;
+   * A new Claude Code or Copilot CLI (SA-336) session not started yet (New Session, Chat Here): `session` is a stand-in
+   * (draftSession) with no log, and no process runs until the first message. `sessionId` is set once that process's
+   * `init` names the session (for Copilot CLI: its `session.start`, once the session has taken the message);
    * the tab then takes the session from the model (adopt) and is that session's tab from there on.
    * `agent`, when one was picked, is the Claude Code agent the session starts as (`--agent` on its first process).
    * `oneClick`: opened by the one-click Continue in New Session, so a start error names the setting that sends it back
@@ -476,14 +477,15 @@ export const REWIND_SEND_NOTICE = 'Not sent: a rewind is under way. Send it once
 export const DRAFT_CLEAR_NOTICE = 'This is a new session already, so there is nothing for /clear to clear. Type your first message.';
 
 /**
- * The stand-in SessionInfo of a new session's tab (TranscriptTab.draft): a Claude Code session in `cwd` with no log
- * (`filePath` is empty) and an id of its own, `new-…`, which no Claude Code session has, so it never matches one.
+ * The stand-in SessionInfo of a new session's tab (TranscriptTab.draft): a session of `source` (Claude Code, or Copilot
+ * CLI, SA-336) in `cwd` with no log (`filePath` is empty) and an id of its own, `new-…`, which no real session has, so
+ * it never matches one.
  */
-export function draftSession(cwd: string, id = `new-${randomBytes(6).toString('hex')}`): SessionInfo {
+export function draftSession(cwd: string, id = `new-${randomBytes(6).toString('hex')}`, source: 'claude' | 'copilot-cli' = 'claude'): SessionInfo {
   return {
     id,
-    source: 'claude',
-    key: `claude:${id}`,
+    source,
+    key: `${source}:${id}`,
     filePath: '',
     projectDir: '',
     cwd,
@@ -2182,9 +2184,18 @@ export class TranscriptPanels {
    * message is put back in the tab's box; and to 'closed' when the tab closed first. With no `first`, 'unsent'.
    * `name` (Continue in New Session's "Continued: <title>") is the session's name: chatArgs passes it as `--name`, which
    * Claude Code writes to the log as its custom title, and the tab is titled with it from the start.
+   * `source` 'copilot-cli' (SA-336) makes it a new GitHub Copilot CLI session instead: its first turn runs with no
+   * `--resume`, and once the session has taken that message, the tab takes the session that turn started.
    */
-  async openNew(cwd: string, agent?: string, first?: string, oneClick = false, name?: string): Promise<'sent' | 'unsent' | 'closed'> {
-    const tab = this.create({ ...draftSession(cwd), agent, ...(name ? { title: name } : {}) }, [], false);
+  async openNew(
+    cwd: string,
+    agent?: string,
+    first?: string,
+    oneClick = false,
+    name?: string,
+    source: 'claude' | 'copilot-cli' = 'claude',
+  ): Promise<'sent' | 'unsent' | 'closed'> {
+    const tab = this.create({ ...draftSession(cwd, undefined, source), agent, ...(name ? { title: name } : {}) }, [], false);
     tab.draft = { cwd, agent, ...(oneClick ? { oneClick } : {}), ...(name ? { name } : {}) };
     await this.render(tab);
     if (first === undefined) {
@@ -2209,7 +2220,7 @@ export class TranscriptPanels {
    */
   private adopt(tab: TranscriptTab): void {
     const id = tab.draft?.sessionId;
-    const session = id && !tab.disposed ? this.model.find(`claude:${id}`) : undefined;
+    const session = id && !tab.disposed ? this.model.find(`${sourceOf(tab.session)}:${id}`) : undefined;
     if (!session) {
       return;
     }
@@ -2929,6 +2940,15 @@ export class TranscriptPanels {
         sourceOf(session) === 'copilot-cli'
           ? new CopilotChat({
               ...common,
+              // A new session's tab starts one (no --resume), or resumes the one its earlier chat started (SA-336).
+              sessionId: tab.draft ? tab.draft.sessionId : session.id,
+              onSessionId: (id) => {
+                if (tab.draft && !tab.draft.sessionId) {
+                  tab.draft.sessionId = id;
+                  // Its log is on disk by now: the model reads it, and the tab takes it (adopt).
+                  void this.model.reload();
+                }
+              },
               mode: isCopilotMode(mode) ? mode : DEFAULT_COPILOT_MODE,
               // SA-334: the model picked in the tab, else the one the session was last set to; none is Default.
               model: chatModelFlag(tab),
@@ -6083,7 +6103,7 @@ function renderComposer(session: SessionInfo, o: HtmlOptions): string {
   const chatPickers = o.chat ? `<div class="chat-pickers" id="chat-pickers" role="group" aria-label="Chat settings" hidden>${pickers}</div>\n    ` : '';
   const pickMenu = o.chat ? '\n    <div class="composer-menu chat-pick-menu" id="chat-pick-menu" role="listbox" hidden></div>' : '';
   const notice = o.liveNotice ?? '';
-  const prompt = o.draft ? 'Message to start a new Claude Code session' : 'Message to continue this session';
+  const prompt = o.draft ? `Message to start a new ${tool} session` : 'Message to continue this session';
   // The box's `data-vscode-context` puts Paste as Plain Text in its right-click menu, beside VS Code's own Cut, Copy and
   // Paste (package.json, webview/context), and nowhere else on the page.
   return `<footer class="composer" id="composer" data-composer="${escapeHtml(JSON.stringify(data))}">
@@ -6552,7 +6572,7 @@ function renderDraftChips(session: SessionInfo): string {
   return [
     `<span class="chip" title="${escapeHtml(proj || NO_FOLDER)}"><i class="codicon codicon-folder"></i>${escapeHtml(projectName(proj))}</span>`,
     session.agent ? `<span class="chip agent" title="Agent the session starts as (claude --agent)"><i class="codicon codicon-hubot"></i>${escapeHtml(session.agent)}</span>` : '',
-    '<span class="chip" title="Claude Code starts when you send the first message"><i class="codicon codicon-circle-large"></i>Not started</span>',
+    `<span class="chip" title="${SOURCES[sourceOf(session)].label} starts when you send the first message"><i class="codicon codicon-circle-large"></i>Not started</span>`,
   ].filter(Boolean).join('');
 }
 
@@ -6709,7 +6729,7 @@ function buildPage(session: SessionInfo, o: HtmlOptions, parts: PageParts): stri
   const empty = sub
     ? 'This subagent run has no messages.'
     : o.draft
-      ? `A new Claude Code session in ${escapeHtml(projectName(projectPath(session)))}. Your first message below starts it; until then nothing runs.`
+      ? `A new ${SOURCES[sourceOf(session)].label} session in ${escapeHtml(projectName(projectPath(session)))}. Your first message below starts it; until then nothing runs.`
       : 'This session has no messages yet.';
   // Shown while no block has anything in it; transcript.js removes it once a live update brings one.
   const placeholder = parts.blocks.some(Boolean) ? '' : `<div class="empty"><i class="codicon codicon-comment-discussion"></i><p>${empty}</p></div>`;

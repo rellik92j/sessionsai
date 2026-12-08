@@ -207,6 +207,10 @@ const claudeLogs = (ctx) => {
 const userBubbles = async (ctx, text) => (await transcript(ctx)).evaluate((t) => [...document.querySelectorAll('.msg.user')].filter((m) => (m.textContent || '').includes(t)).length, text);
 /** The tab of a new session not started yet: its page's session key is the stand-in's, `claude:new-…`. */
 const newSessionTab = (ctx) => frameWith(ctx.page, 'body[data-session^="claude:new-"] #composer', 'the new session tab');
+/** New Session, Chat Here for GitHub Copilot CLI (SA-336), in the Command Palette and the Sessions view's … menu. */
+const NEW_COPILOT_CHAT_TITLE = 'New Session, Chat Here (GitHub Copilot CLI)';
+/** The tab of a new Copilot CLI session not started yet: its page's session key is the stand-in's, `copilot-cli:new-…`. */
+const newCopilotSessionTab = (ctx) => frameWith(ctx.page, 'body[data-session^="copilot-cli:new-"] #composer', 'the new Copilot CLI session tab');
 
 // ---------- the Sessions view's … menu (SA-208) ----------
 
@@ -2243,6 +2247,81 @@ const COPILOT_SCENARIOS = [
       const users = copilotUsers(ctx);
       assert(JSON.stringify(users.slice(-2)) === JSON.stringify(['Tell me twelve lines.', 'And twelve more.']), `the session log has ${JSON.stringify(users)}`);
       await waitFor('both prompts in the logged conversation', async () => (await logged(ctx, 'Tell me twelve lines.')) && (await logged(ctx, 'And twelve more.')), 15_000);
+    },
+  },
+  {
+    // SA-336: New Session, Chat Here (GitHub Copilot CLI) from the Command Palette. The tab starts nothing until the
+    // first message, which runs copilot with no --resume; the tab then takes the session it started, the sidebar lists
+    // it, and the second message resumes it, into the same log.
+    name: 'copilot-new-chat-two-messages',
+    source: COPILOT,
+    prompt: 'E2E Copilot new session in a chat tab',
+    async run(ctx) {
+      const since = eventMark(ctx);
+      await openCommandPalette(ctx.page);
+      await ctx.page.keyboard.type(NEW_COPILOT_CHAT_TITLE);
+      const row = ctx.page.locator('.quick-input-list .monaco-list-row', { hasText: NEW_COPILOT_CHAT_TITLE }).first();
+      await row.waitFor({ state: 'visible', timeout: 10_000 });
+      await row.click();
+      const frame = await newCopilotSessionTab(ctx);
+      const placeholder = await frame.$eval('#composer-input', (el) => el.getAttribute('placeholder'));
+      assert(placeholder === 'Message to start a new GitHub Copilot CLI session', `the box says "${placeholder}"`);
+      const empty = await frame.$eval('.conversation .empty', (el) => (el.textContent || '').trim());
+      assert(/^A new GitHub Copilot CLI session in /.test(empty), `the page says "${empty}"`);
+      await new Promise((r) => setTimeout(r, 1_500));
+      assert(!events(ctx.s).some((e) => e.i >= since && e.event === 'start'), 'copilot started before the first message');
+      const first = 'Start a new Copilot session.';
+      await send(frame, first);
+      const start = await waitFor('a copilot turn with no --resume', () => events(ctx.s).find((e) => e.i >= since && e.event === 'start'), 15_000);
+      assert(start.newSession && !start.args.some((a) => a.startsWith('--resume')), `the first turn started with ${JSON.stringify(start.args)}`);
+      const made = { ...ctx, id: start.session, title: first };
+      await waitFor('the tab to become the new session', () => frameWith(ctx.page, `body[data-session="copilot-cli:${made.id}"] #composer`, 'the new session tab', 1_000).then(Boolean, () => false), 20_000, 300);
+      await waitEvent(ctx.s, made.id, 'turn-end', undefined, 30_000);
+      await waitFor('the first prompt in the logged conversation', () => logged(made, first), 15_000);
+      await waitFor('the tab to be titled by the first prompt', async () => (await tab(made).count()) === 1, 10_000);
+      await sidebar(made);
+      // The second message resumes the session the first one started.
+      await send(await transcript(made), 'And a second message.');
+      await waitFor('the second turn to end', () => events(ctx.s, made.id).filter((e) => e.event === 'turn-end').length === 2, 30_000);
+      const turns = events(ctx.s, made.id).filter((e) => e.event === 'start');
+      assert(turns.length === 2 && turns[1].args[0] === `--resume=${made.id}`, `the turns started with ${JSON.stringify(turns.map((t) => t.args))}`);
+      const users = copilotUsers(made);
+      assert(JSON.stringify(users) === JSON.stringify([first, 'And a second message.']), `the new session's log has ${JSON.stringify(users)}`);
+      await waitFor('both prompts in the logged conversation', async () => (await logged(made, first)) && (await logged(made, 'And a second message.')), 15_000);
+    },
+  },
+  {
+    // SA-336: the same from the Sessions view's … menu, with a permission mode and a model picked before the first
+    // message: both go on the first turn, which has no --resume.
+    name: 'copilot-new-chat-mode-model',
+    source: COPILOT,
+    prompt: 'E2E Copilot new session with a mode and a model',
+    async run(ctx) {
+      const since = eventMark(ctx);
+      // viewMenuPick matches the label as a pattern, so its brackets are escaped.
+      await viewMenuPick(ctx, NEW_COPILOT_CHAT_TITLE.replace(/[()]/g, '\\$&'));
+      const frame = await newCopilotSessionTab(ctx);
+      await pickChatOption(frame, 'mode', 'edits');
+      await waitFor('the mode chip to show Allow edits', async () => (await chatPicker(await newCopilotSessionTab(ctx), 'mode')).value === 'edits', 5_000);
+      await waitFor(
+        'the model list from help config',
+        async () => (await chatPickerEntries(await newCopilotSessionTab(ctx), 'model')).some((x) => x.value === 'e2e-model-two'),
+        15_000,
+      );
+      await pickChatOption(await newCopilotSessionTab(ctx), 'model', 'e2e-model-two');
+      await waitFor('the model chip to show the pick', async () => (await chatPicker(await newCopilotSessionTab(ctx), 'model')).value === 'e2e-model-two', 5_000);
+      const first = 'Start a Copilot session on a picked model.';
+      await send(await newCopilotSessionTab(ctx), first);
+      const start = await waitFor('a copilot turn with no --resume', () => events(ctx.s).find((e) => e.i >= since && e.event === 'start'), 15_000);
+      assert(!start.args.some((a) => a.startsWith('--resume')), `started with ${JSON.stringify(start.args)}`);
+      assert(start.args.includes('--allow-tool=write'), `the mode did not apply: ${JSON.stringify(start.args)}`);
+      assert(start.args.at(-1) === '--model=e2e-model-two', `the model did not apply: ${JSON.stringify(start.args)}`);
+      const made = { ...ctx, id: start.session, title: first };
+      await waitEvent(ctx.s, made.id, 'turn-end', undefined, 30_000);
+      await waitFor('the tab to become the new session', () => frameWith(ctx.page, `body[data-session="copilot-cli:${made.id}"] #composer`, 'the new session tab', 1_000).then(Boolean, () => false), 20_000, 300);
+      const p = await chatPicker(await transcript(made), 'model');
+      assert(p.value === 'e2e-model-two', `the model chip says ${JSON.stringify(p)} once the tab is the session's`);
+      assert((await chatPicker(await transcript(made), 'mode')).value === 'edits', 'the mode chip lost the pick');
     },
   },
   {
