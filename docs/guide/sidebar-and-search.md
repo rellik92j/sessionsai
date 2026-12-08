@@ -93,6 +93,8 @@ Click the **?** in the search box for a list of the filters below. Click one to 
 
 VS Code chats never match `file:`, `skill:` or `has:`, and always match their `-` forms.
 
+A Copilot CLI plugin's skill is named the way you type it, `<plugin>:<skill>`, so `skill:<plugin>` finds every session that used one of that plugin's skills.
+
 ### Find the sessions that worked on a file
 
 Right-click a file in the Explorer, or right-click its editor tab, and choose **Search Sessions for This File**. The sidebar opens with the file name in the search box. **SessionsAI: Search Sessions for This File** in the Command Palette searches for the file in the active editor.

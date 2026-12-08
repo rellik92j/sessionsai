@@ -104,14 +104,50 @@ may carry `agentId` (a subagent's) or `checkpoint: true` (a replayed copy).
   `success: false`, no `error`, and no `toolTelemetry.properties.found` of `"false"`. Copilot CLIs before the
   `skill.invoked` record (1.0.117 logs had none) still match this way. The names go into one set, so a tool call and
   its `skill.invoked` are one use.
+- A plugin's skill (a record with a string `pluginName`) counts under the name a user types: `<plugin>:<skill>`, or
+  just `<plugin>` when the skill has its plugin's name. A tool call's name for it (the short name, `<plugin>:<skill>`,
+  or the record's own `name`, any letter case) is the same use and is not counted again. A record with no
+  `pluginName`, or one that is not a string, counts by `name` as before. See the next section.
 - *Unverified:* how a skill name that was not found is recorded. The probe never asked for a missing skill, and the
   1.0.122 skill tool runs in native code. `success: false` + `error` is assumed, and `found: "false"` (the probe's
   successful loads had `found: "true"`) is treated as a failure too. If the CLI reports a missing skill some other
   way, with `success: true`, that call still counts.
 - Not `session.skills_loaded`, `skill.context_delivered` or `skill.context_delivered_ref`.
 
-Not seen: a real `user-invoked` or `context-load` record, and a plugin's skill (`pluginName`, `pluginVersion`), whose
-`name` may not match the tool call's `skill` argument.
+Not seen: a real `user-invoked` or `context-load` record.
+
+## Plugin skill records (SA-361)
+
+Checked on 2026-12-08 against GitHub Copilot CLI 1.0.122 on Windows 11, in a throwaway folder with a local plugin
+loaded with `--plugin-dir` (nothing installed). The plugin's `plugin.json` was `{ name, description, version,
+skills: "skills" }`, with two skills under `skills/<folder>/SKILL.md`: one with its own name, and one with the
+plugin's name. Model `auto`, two prompts in one session (`-p`, then `--resume … -p`), `--allow-all-tools`.
+
+**What the log held**, per use, is the same five records as a project skill, with these differences:
+
+- `skill.invoked`: `name` is the skill's **short** name (its frontmatter `name`), with no plugin prefix. `source` is
+  `"plugin"`, and `pluginName` and `pluginVersion` (from `plugin.json`) sit beside it. `path` is the SKILL.md under
+  the plugin folder.
+- The `skill` tool call's argument is the short name too (`arguments: { skill: "<short>" }`). The skill list the model
+  is shown (`<available_skills>` in the system message) gives plugin skills by their short names, so that is what it
+  copies.
+- `tool.execution_complete`: `toolTelemetry.properties.skillSource: "plugin"`, and
+  `restrictedProperties: { skillName: "<short>", pluginName, pluginVersion }`.
+- A skill with the plugin's name was logged the same way: `name` and the argument were both the plugin's name.
+
+So in 1.0.122 the tool call and the record agree. The CLI's own code (the `/skills` dashboard in `cli-main.js`) still
+allows a plugin skill's `name` or command name to carry the `<plugin>:` prefix, and matches a skill under any of its
+name, its short name and `<plugin>:<short>`. The parser does the same, so a prefix on either side still counts once.
+A user types a plugin skill as `/<plugin>:<skill>` (just `/<plugin>` when the skill has the plugin's name), and that
+is the name `skill:` holds. Because `skill:` matches part of a name, `skill:<short>` and `skill:<plugin>` find it too.
+
+The records carry no `toolCallId`, so the parser cannot pair a record with its tool call, and it drops a tool call's
+name for the whole session, not per use. A non-plugin skill seen only as a tool call, with no record, is therefore
+dropped when the same session recorded a plugin skill with that short name. In 1.0.122 every successful use writes a
+record, so this does not happen there; a CLI that skips records would need a second look.
+
+Not seen: a plugin skill typed as `/<plugin>:<skill>` in the interactive CLI (`-p` has no slash commands), so the
+`user-invoked` record's `name` for one is unverified; a prefixed `name` is handled either way.
 
 ## Images: not sent (SA-74)
 

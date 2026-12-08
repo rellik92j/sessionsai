@@ -2,7 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { parseCopilotSession, parseCopilotTranscript, readYamlScalars } = require('../out/copilotCliParser');
+const { copilotSkillName, parseCopilotSession, parseCopilotTranscript, readYamlScalars } = require('../out/copilotCliParser');
 const { parseSession, MAX_SEARCH_TEXT } = require('../out/sessionParser');
 const { parseQuery, fieldsMatch } = require('../out/query');
 const { patchFiles } = require('../out/tools');
@@ -223,6 +223,93 @@ test('skills: the skill tool call alone counts only once it succeeds', () => {
   // A skill.invoked with no trigger (older or future shapes) counts; context-load never does.
   const noTrigger = parseCopilotSession(jsonl(ev('skill.invoked_ref', { name: ' spaced ' }), ev('skill.invoked_ref', { name: 'pre', trigger: 'context-load' })), 'f', 'x');
   assert.deepEqual(noTrigger.skills, ['spaced']);
+});
+
+test('copilotSkillName: <plugin>:<skill> for a plugin skill, <plugin> when it has the plugin name', () => {
+  assert.equal(copilotSkillName('tidy-notes', 'note-kit'), 'note-kit:tidy-notes');
+  assert.equal(copilotSkillName('note-kit:tidy-notes', 'note-kit'), 'note-kit:tidy-notes', 'not prefixed twice');
+  assert.equal(copilotSkillName('Note-Kit:tidy-notes', 'note-kit'), 'note-kit:tidy-notes', 'any letter case');
+  assert.equal(copilotSkillName('note-kit', 'note-kit'), 'note-kit');
+  assert.equal(copilotSkillName('note-kit:note-kit', 'note-kit'), 'note-kit');
+  assert.equal(copilotSkillName(' spaced ', ' note-kit '), 'note-kit:spaced');
+  // No plugin, or one that is not a string: the trimmed name, as for any other skill.
+  for (const plugin of [undefined, null, '', '  ', 7, {}]) {
+    assert.equal(copilotSkillName(' house-notes ', plugin), 'house-notes', String(plugin));
+  }
+  assert.equal(copilotSkillName('', 'note-kit'), '');
+});
+
+const pluginDir = path.join(__dirname, 'fixtures', 'copilot-cli-plugin-skills');
+const pluginSession = () =>
+  parseCopilotSession(
+    fs.readFileSync(path.join(pluginDir, 'events.jsonl'), 'utf8'),
+    'f',
+    '5d2c7a10-3b4e-4f8a-9c61-7e0b2d4f8a93',
+    fs.readFileSync(path.join(pluginDir, 'workspace.yaml'), 'utf8'),
+  );
+
+test('plugin skills: one use counts once, under the name a user types', () => {
+  const s = pluginSession();
+  assert.deepEqual(s.skills, [
+    'note-kit:tidy-notes', // short name in the call and the record (1.0.122), then a skill.invoked_ref repeat
+    'lint-kit:check-style', // the call has the plugin prefix, the record does not
+    'fmt-kit:wrap-lines', // the record has the plugin prefix, the call does not
+    'note-kit', // a skill with its plugin's name
+    'doctor', // a project skill ...
+    'note-kit:doctor', // ... and a plugin skill with the same short name, both used
+    'orphan-skill', // source plugin with no pluginName: by name, as before
+    'odd-skill', // a pluginName that is not a string: by name, as before
+  ]);
+  assert.equal(s.version, '1.0.122');
+  assert.equal(s.title, 'Use the plugin skills', 'the other metadata still parses');
+});
+
+test('plugin skills: skill: finds a plugin skill by its full name, its short name or its plugin', () => {
+  const s = pluginSession();
+  const match = (q) => fieldsMatch(parseQuery(q), s);
+  for (const q of ['skill:note-kit:tidy-notes', 'skill:tidy-notes', 'skill:note-kit', 'skill:fmt-kit:wrap-lines', 'skill:check-style', 'skill:doctor']) {
+    assert.ok(match(q), q);
+  }
+  for (const q of ['skill:missing-skill', 'skill:note-kit:missing']) {
+    assert.ok(!match(q), q);
+  }
+});
+
+test('plugin skills: records with no pluginName count exactly as before', () => {
+  const call = (id, skill) => ev('tool.execution_start', { toolCallId: id, toolName: 'skill', arguments: { skill } });
+  const done = (id) => ev('tool.execution_complete', { toolCallId: id, success: true });
+  const invoked = (data) => ev('skill.invoked', { trigger: 'agent-invoked', source: 'project', ...data });
+  // A call's name and a record's name that differ are two entries when there is no plugin, as before this change.
+  const s = parseCopilotSession(
+    jsonl(call('a', 'kit:short'), done('a'), invoked({ name: 'short' }), call('b', 'b-skill'), done('b'), invoked({ name: 'b-skill', pluginName: 7 })),
+    'f',
+    'x',
+  );
+  assert.deepEqual(s.skills, ['kit:short', 'short', 'b-skill']);
+  // The same calls with a pluginName on the first record: one entry under the plugin name.
+  const p = parseCopilotSession(
+    jsonl(call('a', 'short'), done('a'), invoked({ name: 'short', source: 'plugin', pluginName: 'kit' }), call('b', 'b-skill'), done('b'), invoked({ name: 'b-skill' })),
+    'f',
+    'x',
+  );
+  assert.deepEqual(p.skills, ['kit:short', 'b-skill']);
+  // A plugin skill used through a call alone (a CLI without the record) counts by the call's name, as before.
+  assert.deepEqual(parseCopilotSession(jsonl(call('a', 'kit:short'), done('a')), 'f', 'x').skills, ['kit:short']);
+});
+
+test('plugin skills: the name filter is session-wide, so a recordless call sharing a plugin skill short name is dropped', () => {
+  // A known limit, pinned so a change to it is deliberate. Records carry no toolCallId, so a call is not paired with
+  // its record. A project skill `doctor` seen only as a tool call (no skill.invoked, which 1.0.122 never does for a
+  // successful use) in a session that recorded the plugin skill `kit:doctor` is taken as that plugin skill's use.
+  const call = (id, skill) => ev('tool.execution_start', { toolCallId: id, toolName: 'skill', arguments: { skill } });
+  const done = (id) => ev('tool.execution_complete', { toolCallId: id, success: true });
+  const pluginUse = ev('skill.invoked', { trigger: 'agent-invoked', source: 'plugin', name: 'doctor', pluginName: 'kit' });
+  const s = parseCopilotSession(jsonl(call('a', 'doctor'), done('a'), pluginUse, call('b', 'doctor'), done('b')), 'f', 'x');
+  assert.deepEqual(s.skills, ['kit:doctor']);
+  // With its own record, the project skill stays its own entry.
+  const projectUse = ev('skill.invoked', { trigger: 'agent-invoked', source: 'project', name: 'doctor' });
+  const r = parseCopilotSession(jsonl(call('a', 'doctor'), done('a'), pluginUse, call('b', 'doctor'), done('b'), projectUse), 'f', 'x');
+  assert.deepEqual(r.skills, ['doctor', 'kit:doctor']);
 });
 
 test('facts: a failed git commit is not counted, a successful one is', () => {
