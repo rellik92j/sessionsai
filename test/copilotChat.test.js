@@ -874,6 +874,72 @@ test('a new session whose stopped first turn takes the message late still binds 
   assert.ok(!e.spawns[1].args.some((a) => a.startsWith('--resume')));
 });
 
+test('a new session whose stopped first turn took the message in time but named it only on the result line still binds the tab (SA-336)', async () => {
+  const result = { type: 'result', sessionId: NEW_ID, exitCode: 0 };
+  const slowNew = () => {
+    const named = [];
+    const made = makeSlowStopChat({ sessionId: undefined, onSessionId: (id) => named.push(id) });
+    return { ...made, named };
+  };
+
+  // user.message before Stop, no session.start; the kill's exit unheard past KILL_WAIT_MS, then the result line.
+  const { chat, spawns, unsent, clock, killHangs, named } = slowNew();
+  chat.send('first');
+  killHangs();
+  spawns[0].child.say(userRecord('u-1'));
+  chat.interrupt();
+  clock.advance(KILL_WAIT_MS);
+  assert.ok(!chat.status.busy && !chat.status.running, 'given up on');
+  assert.deepEqual(named, [], 'not named yet');
+  spawns[0].child.say(result);
+  assert.deepEqual(named, [NEW_ID], 'the result line binds the tab');
+  clock.advance(HAND_BACK_WAIT_MS);
+  spawns[0].child.exit(0);
+  assert.deepEqual(unsent, [], 'the session has the message');
+  assert.equal(clock.pending, 0);
+  chat.send('second');
+  assert.equal(spawns[1].args[0], `--resume=${NEW_ID}`, 'no second session');
+  assert.deepEqual(named, [NEW_ID]);
+
+  // The result line printed with no line end, read at the exit: the same.
+  const b = slowNew();
+  b.chat.send('first');
+  b.killHangs();
+  b.spawns[0].child.say(userRecord('u-1'));
+  b.chat.interrupt();
+  b.clock.advance(KILL_WAIT_MS);
+  b.spawns[0].child.stdout.emit('data', Buffer.from(JSON.stringify(result)));
+  assert.deepEqual(b.named, []);
+  b.spawns[0].child.exit(0);
+  assert.deepEqual(b.named, [NEW_ID]);
+  b.chat.send('second');
+  assert.equal(b.spawns[1].args[0], `--resume=${NEW_ID}`);
+
+  // A later turn started meanwhile: the stopped one binds nothing.
+  const c = slowNew();
+  c.chat.send('first');
+  c.killHangs();
+  c.spawns[0].child.say(userRecord('u-1'));
+  c.chat.interrupt();
+  c.chat.send('second');
+  c.clock.advance(KILL_WAIT_MS);
+  assert.equal(c.spawns.length, 2);
+  c.spawns[0].child.say(result);
+  assert.deepEqual(c.named, [], 'the stopped turn does not take the tab');
+
+  // An unsafe id on the result line is not taken.
+  const d = slowNew();
+  d.chat.send('first');
+  d.killHangs();
+  d.spawns[0].child.say(userRecord('u-1'));
+  d.chat.interrupt();
+  d.clock.advance(KILL_WAIT_MS);
+  d.spawns[0].child.say({ ...result, sessionId: 'x&calc' });
+  assert.deepEqual(d.named, []);
+  d.chat.send('second');
+  assert.ok(!d.spawns[1].args.some((a) => a.startsWith('--resume')));
+});
+
 test("output that comes after a process's exit still belongs to its turn", async () => {
   // A failed turn's error text, read after the exit, is in what the tab says, and its message goes back.
   const clock = fakeClock();

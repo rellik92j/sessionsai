@@ -62,8 +62,9 @@ A first turn stopped with Stop can take the message late: its kill's exit goes u
 stops waiting for it, and the process then prints `user.message` (more likely on macOS and Linux, where SIGTERM has a
 grace period). If no later turn has started by then, the chat binds that turn's session as it would have on time
 (`session.start`'s id, else its `result` line's, through the same check), so the next message resumes it rather than
-starting a second session. Once a later turn has started, it started a session of its own, and the stopped one's is
-left alone.
+starting a second session. The same holds for a stopped first turn that took the message in time but had not named
+its session when the chat stopped waiting (no `session.start`): its `result` line, read late or at its exit, binds the
+tab. Once a later turn has started, it started a session of its own, and the stopped one's is left alone.
 
 The tab finds the new session among every loaded session, not only those the sidebar's source chips show, so it takes
 the session even with the Copilot CLI chip off; the sidebar then just doesn't list it.

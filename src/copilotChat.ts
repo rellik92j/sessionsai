@@ -632,11 +632,6 @@ export const STDIO_DRAIN_MS = 250;
 /** Window close: how long a running turn may carry on before it is stopped. */
 const TURN_GRACE_MS = 1500;
 
-/**
- * One chat with a Copilot CLI session: a process per message, run one at a time; a message typed during a turn waits
- * (shown as queued) until that turn's process has exited. Stop kills the running turn's process. Ending the chat lets
- * a running turn finish, and starts no more.
- */
 /** A stopped turn given up on before its exit was heard (see CopilotChat.handBacks). */
 interface StaleTurn {
   text: string;
@@ -647,7 +642,7 @@ interface StaleTurn {
   turn: number;
   /** A new session's turn (SA-336): the id it named, before or after it was given up on. */
   newId?: string;
-  /** It took its message after all, and waits only to name its new session. */
+  /** It took its message (after all, or in time with its new session not named yet), and waits only to name that session. */
   taken?: boolean;
 }
 
@@ -658,6 +653,11 @@ function namedSessionId(ev: unknown): string | undefined {
   return named?.trim() || undefined;
 }
 
+/**
+ * One chat with a Copilot CLI session: a process per message, run one at a time; a message typed during a turn waits
+ * (shown as queued) until that turn's process has exited. Stop kills the running turn's process. Ending the chat lets
+ * a running turn finish, and starts no more.
+ */
 export class CopilotChat implements SessionChat {
   readonly live = new CopilotLive();
   private child?: ChatChild;
@@ -680,7 +680,8 @@ export class CopilotChat implements SessionChat {
   /**
    * Stopped turns given up on before their exit was heard, whose message copilot had not taken. Each message goes back
    * to the box once its process can no longer take it: at its exit, or HAND_BACK_WAIT_MS after the kill. A
-   * user.message from that process first means it took the message after all, and it stays sent.
+   * user.message from that process first means it took the message after all, and it stays sent. A new session's first
+   * turn that took its message in time but had not named its session is kept here too, for its result line (SA-336).
    */
   private handBacks = new Map<ChatChild, StaleTurn>();
   /** Counts the turns started, so a stopped new-session turn knows whether a later one has started since (SA-336). */
@@ -1258,6 +1259,10 @@ export class CopilotChat implements SessionChat {
         const newId = this.sessionId === undefined && !this.newIdRefused ? this.newId : undefined;
         this.handBacks.set(child, { text: this.inFlight, stdout: unfinished, timer, turn: this.turns, newId });
       }
+    } else if (stopped && !heard && this.taken && this.sessionId === undefined && this.newId === undefined && !this.newIdRefused) {
+      // A new session's first turn that took its message in time but has not named its session yet (no session.start):
+      // its result line, still to come, names it (SA-336). It waits for that line, or its exit, with nothing to hand back.
+      this.handBacks.set(child, { text: this.inFlight ?? '', stdout: unfinished, timer: undefined, turn: this.turns, taken: true });
     }
     if (!failed && !stopped) {
       this.okModel = { model: this.turnModel };
