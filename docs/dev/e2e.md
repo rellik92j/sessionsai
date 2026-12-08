@@ -797,7 +797,7 @@ opens every group) and put the chips and the search box back, so they hold which
 | `other-tools-vscode-chat-open` | Open in Chat (hover button, and the transcript's button) says the chat belongs to another folder, offering Open Folder in New Window and Read Transcript, which opens the conversation; no terminal starts. |
 | `other-tools-copy-and-reveal-log` | The VS Code Chat card's menu has Copy Log Path and Reveal Log in File Explorer but no Copy Resume Command. The Copilot CLI card's Copy Resume Command copies a `cd "<folder>" && … --resume <id>` line, Copy Log Path its `events.jsonl`, and Reveal Log records it; its transcript's ⌄ does the same three. Nothing is started. |
 | `other-tools-quote-in-reply-offered` | A Copilot CLI reply selected offers Quote in reply, which puts `> <the reply>` and an empty line in the box. With the mouse over it, the button's background is still opaque. A VS Code Chat transcript, which has no Chat here, has no Quote in reply button at all. |
-| `other-tools-chat-here-offered` | A Copilot CLI session's message-box menu starts with Chat here, chosen, then its tools; a VS Code Chat session's has no Chat here, cannot send to the same session, and has no chat bar. |
+| `other-tools-chat-here-offered` | A Copilot CLI session's message-box menu starts with Chat here, chosen, then its tools, including New Chat here session; a VS Code Chat session's has no Chat here, cannot send to the same session, and has no chat bar. |
 
 Not covered: what Continue in a new chat does in VS Code Chat itself (chat is off in the test window), and Open Folder in
 New Window (it would open a second window).
