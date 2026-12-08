@@ -157,11 +157,22 @@ short name. To list it under the name `skill:` uses, `parseCopilotTranscript` pa
 `tool.execution_complete`, so a record takes the latest successful `skill` call not yet paired whose argument is one of
 the record's spellings (`copilotSkillSpellings`, the same set `skill:` drops a call's name for). When the record has a
 `pluginName`, the call gets `skillName = copilotSkillName(name, pluginName)`, and `collectInsights` reads
-`skillName ?? args.skill`; the call's arguments stay as logged. A record with no `pluginName` still takes its call, so
-a project `doctor` is not renamed by a plugin `doctor` record that follows a later call, and the two are two rows, as
-in `skill:`. `user-invoked` records (no call) and `context-load` records are not paired. The plugin name comes from the
-record only, not from the completion's `restrictedProperties.pluginName`: with no record, `skill:` has the call's name,
-so the panel keeps it too. A CLI that wrote the record before the completion would leave the short name, as before.
+`skillName ?? args.skill`; the call's arguments stay as logged. Two rules decide which call a record takes:
+
+- **The latest matching call, not the oldest.** This is what keeps the project `doctor` and the plugin
+  `note-kit:doctor` apart in the plugin fixture: the plugin `doctor` record follows the second `doctor` call, so it
+  renames that call, and the first stays `doctor`. The two are two rows, as in `skill:`. The choice also matters when
+  an earlier same-name call has no record of its own (a 1.0.117-style log, or a dropped record): the record still
+  renames its own call, not the earlier one.
+- **A record with no `pluginName` still takes its call.** In the fixture each record already follows its own call, so
+  this rule changes nothing there. It matters when a project skill's call and record are followed by a plugin record
+  for the same name with no call of its own: that record then finds no call left and renames nothing, instead of
+  renaming the project call.
+
+`user-invoked` records (no call) and `context-load` records are not paired. The plugin name comes from the record only,
+not from the completion's `restrictedProperties.pluginName`: with no record, `skill:` has the call's name, so the panel
+keeps it too. With a CLI that writes the record before its call completes, the record finds no call to pair and the
+call keeps its short name, as before.
 
 Not seen: a plugin skill typed as `/<plugin>:<skill>` in the interactive CLI (`-p` has no slash commands), so the
 `user-invoked` record's `name` for one is unverified; a prefixed `name` is handled either way.

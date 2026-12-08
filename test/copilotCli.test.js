@@ -387,6 +387,12 @@ test('plugin skills: a record that cannot be paired renames nothing and breaks n
     names(call('x', 'a'), done('x'), call('y', 'a'), done('y'), invoked({ name: 'a', pluginName: undefined }), invoked({ name: 'a' })).sort(),
     ['a', 'kit:a'],
   );
+  // A record with no pluginName still takes its call, so a later plugin record for the same name has no call left.
+  assert.deepEqual(names(call('x', 'a'), done('x'), invoked({ name: 'a', pluginName: undefined }), invoked({ name: 'a' })), ['a']);
+  // The latest matching call, not the oldest: the record names the later `kit:a` call, which already has the full
+  // name, so the earlier `a` call stays short. Pairing the oldest would rename `a` and merge both into one row.
+  const counts = (...recs) => Object.fromEntries(collectInsights(parseCopilotTranscript(jsonl(...recs))).skills.map((s) => [s.name, s.count]));
+  assert.deepEqual(counts(call('x', 'a'), done('x'), call('y', 'kit:a'), done('y'), invoked({ name: 'a' })), { a: 1, 'kit:a': 1 });
   // The repeat form, and a record with a different letter case than the call.
   assert.deepEqual(names(call('x', 'A'), done('x'), invoked({ name: 'a' }, 'skill.invoked_ref')), ['kit:a']);
 });

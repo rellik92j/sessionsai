@@ -566,8 +566,9 @@ export function parseCopilotTranscript(text: string): TranscriptEntry[] {
       // carry (1.0.122 logs the short name in both). It has no toolCallId, so it is paired with the latest successful
       // `skill` call not yet paired that names the same skill: 1.0.122 writes it right after that call's
       // execution_complete. The call keeps its arguments as logged; `skillName` is the name the `skill:` filter counts
-      // it under. A record with no pluginName still takes its call, so a project skill `doctor` is not renamed by a
-      // plugin `doctor` record that follows a later call. A typed /name (`user-invoked`) has no call, and a skill
+      // it under. Taking the latest call keeps a project skill `doctor` short when a plugin `doctor` record follows a
+      // later `doctor` call. A record with no pluginName still takes its call, so a later plugin record for the same
+      // name with no call of its own renames nothing. A typed /name (`user-invoked`) has no call, and a skill
       // preloaded for a custom agent (`context-load`) is not this session's choice; a record with no call to pair
       // (a replay, an unknown order) changes nothing, and the call keeps the name it was logged with.
       case 'skill.invoked':
