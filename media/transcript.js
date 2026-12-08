@@ -473,7 +473,7 @@
     /** What the pickers add to what the session last ran with, from its log (SA-312). */
     const LAST_USED = '(last used)';
     /** What a Copilot CLI model picker says when only Auto has gone through after refusals (SA-371). */
-    const AUTO_ONLY = 'Copilot CLI refused the other models picked here, and only Auto has worked, so your account may allow only Auto.';
+    const AUTO_ONLY = 'Copilot CLI refused other models on this session and only Auto has worked, so your account may allow only Auto.';
     /** An effort level as the picker names it: Low, Medium, High, Extra high (Claude Code's `xhigh`), Max. */
     const effortName = (v) => (v === 'xhigh' ? 'Extra high' : v ? v.charAt(0).toUpperCase() + v.slice(1) : v);
     /** What an effort level's tooltip in the list says besides its note. */

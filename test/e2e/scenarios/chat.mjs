@@ -2644,7 +2644,7 @@ const COPILOT_SCENARIOS = [
       assert(/refused e2e-refused/.test((await chatPicker(await transcript(ctx), 'model')).title), 'the tooltip does not say what was refused');
       assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-start'), 'the refused turn took the message');
       // SA-371: the open list's note, and the list's entries, as the list shows them; Escape closes it again.
-      const AUTO_ONLY = /your account may allow only Auto/;
+      const AUTO_ONLY = /Copilot CLI refused other models on this session and only Auto has worked, so your account may allow only Auto\./;
       const modelList = async () => {
         const frame = await transcript(ctx);
         await openChatPicker(frame, 'model');

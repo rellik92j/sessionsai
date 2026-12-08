@@ -248,10 +248,11 @@ interface TranscriptTab {
   chatModelRefused?: string;
   /**
    * Copilot CLI only (SA-371): what this tab's chat last said of refused models and Auto (its AutoOnlyState, and
-   * whether the account may allow only Auto), with the session log's state as it stood then (autoOnlyLogKey). Unset
-   * until a chat here says something; the log stands in until then, and again once a reload changes its state.
+   * whether the account may allow only Auto), with the time of the last record the tab's copy of the log had then
+   * (`seen`, its lastTime). Unset until a chat here says something; the log stands in until then, and again from the
+   * first reload that has records after `seen`, which is the one with the chat's own turn in it.
    */
-  chatAutoOnly?: { state: AutoOnlyState; on: boolean; log: string };
+  chatAutoOnly?: { state: AutoOnlyState; on: boolean; seen?: number };
   /**
    * Copilot CLI only (SA-355): the model ids typed in this tab's picker (Other model…), offered in its list for as long
    * as the tab is open. One Copilot CLI refuses leaves the list.
@@ -637,21 +638,18 @@ function pickCopilotModel(tab: TranscriptTab, model: unknown): boolean {
   return false;
 }
 
-/** The session log's side of SA-371 as one string, so a tab can tell when a reload of the log changed it. */
-function autoOnlyLogKey(session: SessionInfo): string {
-  const s = session.autoOnlyState;
-  return [s?.explicitRefused, s?.autoWorked, autoOnlyHolds(s, session.refusedModels)].map((v) => (v ? 1 : 0)).join('');
-}
-
 /**
  * SA-371, Copilot CLI only: what a tab goes by for "the account may allow only Auto" (the state its next chat starts
- * from, and whether the picker says so). Its own chat's last word stands while the session log's state is still what
- * it was when the chat said it. Once a reload has changed the log's state (a turn that ran in a terminal, say), the
- * newer log wins: the tab's word is dropped, and a chat the tab still has takes the log's state too.
+ * from, and whether the picker says so). Its own chat's last word stands until the tab's copy of the log has a record
+ * after the last one it had when the chat spoke. That first newer log has the chat's own turn in it, and anything that
+ * also ran in the session by then (a turn in a terminal, say), so from then on the log wins: the tab's word is dropped,
+ * and a chat the tab still has takes the log's state too. The log's state alone can't tell: a chat's turn and a
+ * terminal's together can leave it just as it was before both.
  */
 function tabAutoOnly(tab: TranscriptTab): { state?: AutoOnlyState; on: boolean } {
   const own = tab.chatAutoOnly;
-  if (own && own.log === autoOnlyLogKey(tab.session)) {
+  const last = tab.session.lastTime;
+  if (own && (last === undefined || (own.seen !== undefined && last <= own.seen))) {
     return own;
   }
   if (own) {
@@ -2870,7 +2868,7 @@ export class TranscriptPanels {
               // SA-371: refused models and Auto, as this tab's last chat left them, unless the log has changed since.
               autoOnlyState: tabAutoOnly(tab).state,
               onAutoOnly: (state, on) => {
-                tab.chatAutoOnly = { state, on, log: autoOnlyLogKey(tab.session) };
+                tab.chatAutoOnly = { state, on, seen: tab.session.lastTime };
               },
               onModelRefused: (refused, now) => {
                 // The tab's next chat must not start on it either: the pick is the chat's own again.

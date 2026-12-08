@@ -1163,7 +1163,7 @@ test("a Copilot CLI tab's new chat gets the models the session's log saw refused
   }
 });
 
-test("a Copilot CLI tab's only-Auto hint: its chat's word stands until the log changes, then the newer log wins (SA-371)", () => {
+test("a Copilot CLI tab's only-Auto hint: its chat's word stands until the log has newer records, then the newer log wins (SA-371)", () => {
   const Module = require('module');
   const stub = new Proxy(function () {}, { get: (_t, k) => (k === Symbol.toPrimitive ? () => '' : stub), apply: () => stub, construct: () => stub });
   const originalLoad = Module._load;
@@ -1185,26 +1185,26 @@ test("a Copilot CLI tab's only-Auto hint: its chat's word stands until the log c
   // What chatState sends the page for the model picker's hint.
   const sent = (tab) => panels.chatState(tab, tab.chat?.status).modelAutoOnly;
   const BOTH = { explicitRefused: true, autoWorked: true };
-  const session = { id: ID, source: 'copilot-cli', autoOnlyState: { explicitRefused: true, autoWorked: false }, refusedModels: ['gpt-example-9'] };
+  const session = { id: ID, source: 'copilot-cli', autoOnlyState: { explicitRefused: true, autoWorked: false }, refusedModels: ['gpt-example-9'], lastTime: 1000 };
 
   // The log: refused, no Auto turn yet. No hint.
   const tab = { session };
   assert.equal(sent(tab), undefined);
-  // The tab's chat: an Auto turn went through. Its word stands while the log is as it was.
+  // The tab's chat: an Auto turn went through. Its word stands while the tab's log has nothing newer.
   const chat = panels.tabChat(tab);
   chat.opts.onAutoOnly(BOTH, true);
   assert.equal(sent(tab), true);
   tab.session = { ...session };
-  assert.equal(sent(tab), true, 'a reload that leaves the log state as it was changes nothing');
+  assert.equal(sent(tab), true, 'a reload with no newer record changes nothing');
   // The log catches up with the chat's turn: the same answer, now from the log.
-  tab.session = { ...session, autoOnlyState: BOTH };
+  tab.session = { ...session, autoOnlyState: BOTH, lastTime: 2000 };
   assert.equal(sent(tab), true);
   assert.equal(tab.chatAutoOnly, undefined);
   chat.opts.onAutoOnly(BOTH, true);
 
   // An explicit model goes through in the session outside this tab's chat (a terminal resume, say): the reloaded log
   // says so, the hint goes, the tab's running chat takes the log's state, and its next chat starts without it.
-  tab.session = { ...session, autoOnlyState: undefined, refusedModels: undefined };
+  tab.session = { ...session, autoOnlyState: undefined, refusedModels: undefined, lastTime: 3000 };
   assert.equal(sent(tab), undefined);
   assert.equal(tab.chatAutoOnly, undefined);
   assert.equal(chat.autoOnly, false);
@@ -1216,4 +1216,27 @@ test("a Copilot CLI tab's only-Auto hint: its chat's word stands until the log c
 
   // A Claude Code tab never gets the field.
   assert.equal(panels.chatState({ session: { id: ID, source: 'claude', autoOnlyState: BOTH } }, undefined).modelAutoOnly, undefined);
+
+  // The timing gap: the log had no refusal. The tab's chat has a model refused and an Auto turn go through, and before
+  // the tab reloads, an explicit model goes through in a terminal. The one reload brings both, and the log's state is
+  // what it was before them, but its records are newer, so the log wins and the hint goes.
+  const plain = { id: ID, source: 'copilot-cli', lastTime: 5000 };
+  const gap = { session: plain };
+  const gapChat = panels.tabChat(gap);
+  gapChat.opts.onAutoOnly(BOTH, true);
+  assert.equal(sent(gap), true);
+  gap.session = { ...plain, lastTime: 7000 };
+  assert.equal(sent(gap), undefined);
+  assert.equal(gap.chatAutoOnly, undefined);
+  assert.equal(gapChat.autoOnly, false);
+  gap.chat = undefined;
+  assert.equal(panels.tabChat(gap).opts.autoOnlyState, undefined);
+
+  // A chat that speaks before the session has any record keeps its word until the log has one.
+  const fresh = { session: { id: ID, source: 'copilot-cli' } };
+  panels.tabChat(fresh).opts.onAutoOnly(BOTH, true);
+  assert.equal(sent(fresh), true);
+  fresh.session = { id: ID, source: 'copilot-cli', autoOnlyState: BOTH, refusedModels: ['gpt-example-9'], lastTime: 10 };
+  assert.equal(sent(fresh), true);
+  assert.equal(fresh.chatAutoOnly, undefined);
 });

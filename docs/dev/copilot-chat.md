@@ -350,10 +350,12 @@ rule over the log, where a turn is a `confirm` on the session's model, so a tab 
 the hint at once. That a refusal reaches the log was observed, not inferred: SA-357's run with 1.0.122 (below) saw a
 refused `--model` turn's records reach the log with the same ids as on stdout.
 
-Which side wins: the tab keeps its chat's last word with the log's state as it stood then. The chat's word stands
-while the log's state is unchanged. Once a reload changes it (a turn that ran in a terminal resume, say), the newer log
-wins: the tab drops its word, a chat it still has takes the log's state (`syncAutoOnly`), and its next chat starts
-from the log. The tab's word is also dropped when the tab shows another session.
+Which side wins: the tab keeps its chat's last word with the time of the last record its copy of the log had then
+(`lastTime`). The chat's word stands until a reload brings a record after that time. That reload has the chat's own
+turn in it, and anything else that ran on the session by then (a turn in a terminal resume, say), so from then on the
+newer log wins: the tab drops its word, a chat it still has takes the log's state (`syncAutoOnly`), and its next chat
+starts from the log. Comparing the log's state instead would miss a chat's turn and a terminal's that land before one
+reload and leave the state as it was before both. The tab's word is also dropped when the tab shows another session.
 
 ### What a refused model and a plain resume do (SA-357)
 
