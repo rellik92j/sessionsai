@@ -472,10 +472,19 @@ test('a refused model goes back to the model the session was on just before it, 
   // Two changes to the refused model (1.0.122 writes a second one for the reasoning effort) go together.
   const twice = parse([...ranOnAuto, change('p5', 'auto', 'model-a'), change('p6', 'model-a', 'model-b'), change('p7', 'model-b', 'model-b'), refusal('p8', 'model-b')]);
   assert.equal(twice.selectedModel, 'model-a');
+  assert.equal(twice.model, 'model-a');
 
   // A new session whose start model no turn ran under, then a refused change: session.start's.
   const started = parse([ranOnAuto[0], change('p5', 'auto', 'model-b'), refusal('p6', 'model-b')]);
   assert.equal(started.selectedModel, 'auto');
+  assert.equal(started.model, 'auto');
+
+  // An un-run change to model-b, then a refused --model=model-b: both changes go, back to the auto the turn ran
+  // under. model is what that turn resolved to, the same as with no change at all.
+  const same = parse([...ranOnAuto, change('p5', 'auto', 'model-b'), change('p6', 'model-b', 'model-b'), refusal('p7', 'model-b')]);
+  assert.equal(same.selectedModel, 'auto');
+  assert.equal(same.model, 'mai-example-2-flash');
+  assert.equal(same.model, parse(ranOnAuto).model);
 
   // A later turn confirms the setting it ran under, and a refusal after it goes back to that one.
   const ran = parse([...ranOnAuto, change('p5', 'auto', 'model-a'), { type: 'assistant.turn_start', data: {}, id: 'p6' }, change('p7', 'model-a', 'model-b'), refusal('p8', 'model-b')]);
