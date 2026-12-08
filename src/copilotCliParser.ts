@@ -22,11 +22,28 @@ type ToolUsePart = Extract<TranscriptPart, { kind: 'tool_use' }>;
  * Whether an error says Copilot CLI refused `model`: the text names that model and says it is not available (Copilot
  * CLI 1.0.116 said `Model "<id>" is not available.`, 1.0.122 `Execution failed: Model "<id>" is not available.`, for a
  * model the account does not have). Both must hold, so another error that happens to name the model, or a refusal of
- * some other model, is not taken for it.
+ * some other model, is not taken for it. The model must appear as a whole name, case-insensitive: a refusal of
+ * `gpt-5-mini` or `gpt-5.1` does not name `gpt-5` (ids are often prefixes of each other). A sentence's closing `.`
+ * after the name still counts as the end of it.
+ *
+ * Terminal colour and other CSI escape sequences are taken out first, so a coloured id in plain error text still reads
+ * as the id. When the text has Copilot CLI's own `Model "<id>" is not available` phrase, only the ids quoted in that
+ * phrase count: `Model "y" is not available. Try gpt-5.` refuses y, not gpt-5. The whole-id search over the text is
+ * the fallback for text without that phrase.
  */
 export function refusesModel(text: string, model: string): boolean {
-  const lower = text.toLowerCase();
-  return lower.includes(model.toLowerCase()) && /\b(not available|unavailable|not supported|not enabled|not allowed)\b/.test(lower);
+  if (!model) {
+    return false;
+  }
+  const lower = text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '').toLowerCase();
+  const want = model.toLowerCase();
+  const quoted = [...lower.matchAll(/\bmodel\s+"([^"]+)"\s+is\s+not\s+available\b/g)].map((m) => m[1].trim());
+  if (quoted.length) {
+    return quoted.includes(want);
+  }
+  const id = want.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const named = new RegExp(`(?<![\\w.-])${id}(?![\\w-]|\\.[\\w-])`).test(lower);
+  return named && /\b(not available|unavailable|not supported|not enabled|not allowed)\b/.test(lower);
 }
 
 /** Top-level `key: value` pairs of a simple YAML file; nested blocks, lists and comments are ignored. */
@@ -178,8 +195,15 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
   // a refused one is dropped, and `model` goes back to what it was before. The settings no turn has run under yet are
   // kept in order, so a refusal goes back to the one the session was on just before it: an earlier change no turn ran
   // under and nothing refused counts, as it would at the end of the log, rather than the last one a turn confirmed.
+  // A setting a turn already ran under can be refused later too (the account loses the model): a resume with no
+  // --model writes no change, only session.resume and the refusing session.error (SA-367). Then the setting goes back
+  // to the one a turn ran under before it, or to auto if the session never ran on anything else; `model` stays the
+  // model that last answered. That this pair reaches the log is inferred from SA-357's stdout, not seen in a log: a
+  // log without it parses as before.
   type Pending = { selected: string; modelBefore: string | undefined; prev: Pending | undefined };
   let pending: Pending | undefined;
+  // The settings turns ran under, oldest first, with no two in a row the same.
+  let ranUnder: string[] = [];
   const propose = (model: string): void => {
     if (model.trim()) {
       pending = { selected: model.trim(), modelBefore: info.model, prev: pending };
@@ -188,6 +212,9 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
   const confirm = (): void => {
     if (pending) {
       info.selectedModel = pending.selected;
+      if (ranUnder[ranUnder.length - 1] !== pending.selected) {
+        ranUnder.push(pending.selected);
+      }
       pending = undefined;
     }
   };
@@ -235,6 +262,12 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
         while (pending && typeof d.message === 'string' && refusesModel(d.message, pending.selected)) {
           info.model = pending.modelBefore;
           pending = pending.prev;
+        }
+        // No change left to blame: the setting a turn already ran under was refused, on a resume with no --model.
+        if (!pending && info.selectedModel && typeof d.message === 'string' && refusesModel(d.message, info.selectedModel)) {
+          const refused = info.selectedModel.toLowerCase();
+          ranUnder = ranUnder.filter((m) => m.toLowerCase() !== refused);
+          info.selectedModel = ranUnder[ranUnder.length - 1] ?? (refused === 'auto' ? undefined : 'auto');
         }
         break;
       case 'assistant.turn_start':

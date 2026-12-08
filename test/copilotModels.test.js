@@ -253,6 +253,46 @@ test('a refusal names the model passed and says it is not available', () => {
   assert.ok(!refusesModel('', 'gpt-example-9'));
 });
 
+test('a refusal names the model as a whole id: one that only starts with it is another model', () => {
+  for (const [short, long] of [
+    ['claude-sonnet-4', 'claude-sonnet-4.5'],
+    ['gpt-5', 'gpt-5-mini'],
+    ['gpt-5.1', 'gpt-5.1-codex'],
+  ]) {
+    const message = `Execution failed: Model "${long}" is not available.`;
+    assert.ok(refusesModel(message, long), long);
+    assert.ok(!refusesModel(message, short), `${short} is not ${long}`);
+    // Unquoted, and with the sentence's full stop right after the id.
+    assert.ok(refusesModel(`Model ${short} is not available.`, short), short);
+    assert.ok(refusesModel(`Not available: ${short}.`, short), `${short} then a full stop`);
+    assert.ok(!refusesModel(`Model ${long} is not available.`, short), `${short} is not ${long}, unquoted`);
+    assert.ok(!refusesModel(`Not available: ${long}.`, short), `${short} is not ${long}, then a full stop`);
+  }
+  // A longer id never matches a shorter one it starts with, and nothing matches an empty id.
+  assert.ok(!refusesModel('Model "gpt-5" is not available.', 'gpt-5-mini'));
+  assert.ok(!refusesModel('Model "x-gpt-5" is not available.', 'gpt-5'), 'a longer id that ends with it');
+  assert.ok(!refusesModel('Model "gpt-5" is not available.', ''));
+  // Characters a regular expression gives meaning to are taken as written.
+  assert.ok(!refusesModel('Model "gpt-5x1" is not available.', 'gpt-5.1'));
+});
+
+test('a refusal in coloured text still names the model', () => {
+  // Colour and other CSI sequences around (or before) the id are taken out before the match.
+  assert.ok(refusesModel('Error: \x1b[31mgpt-5\x1b[0m is not available', 'gpt-5'));
+  assert.ok(refusesModel('\x1b[1;31mModel "gpt-5" is not available.\x1b[0m', 'gpt-5'));
+  assert.ok(refusesModel('Error: \x1b[31mgpt-5\x1b[0m\x1b[2K is not available', 'gpt-5'));
+  assert.ok(!refusesModel('Error: \x1b[31mgpt-5-mini\x1b[0m is not available', 'gpt-5'), 'a longer id, coloured');
+});
+
+test('a refusal phrase that quotes one model refuses that model only, not another the text names', () => {
+  const message = 'Execution failed: Model "y-example" is not available. Try gpt-5.';
+  assert.ok(refusesModel(message, 'y-example'));
+  assert.ok(refusesModel(message, 'Y-Example'), 'case-insensitive');
+  assert.ok(!refusesModel(message, 'gpt-5'), 'only suggested, not refused');
+  // Without that phrase the whole-id search over the text still applies.
+  assert.ok(refusesModel('gpt-5 is unavailable for your plan', 'gpt-5'));
+});
+
 // ---------- the chat, against a fake child process ----------
 
 function makeChat(overrides = {}) {
@@ -384,6 +424,35 @@ test('a model that went through earlier and is refused now is not the one the ch
   b.spawns[1].child.end(1, null);
   assert.deepEqual(b.refused, [['gpt-example-9', undefined]]);
   assert.equal(b.chat.model, undefined);
+});
+
+test('a refused model whose id starts with the last good one: the chat goes back to the last good one', () => {
+  const refusal = (model) => ({ type: 'session.error', data: { errorType: 'query', message: `Execution failed: Model "${model}" is not available.` }, id: 'e' });
+  for (const [short, long] of [
+    ['claude-sonnet-4', 'claude-sonnet-4.5'],
+    ['gpt-5', 'gpt-5-mini'],
+    ['gpt-5.1', 'gpt-5.1-codex'],
+  ]) {
+    const { chat, spawns, refused } = makeChat({ model: short });
+    chat.send('works');
+    ok(spawns[0].child);
+    chat.setModel(long);
+    chat.send('refused one');
+    assert.equal(modelArg(spawns[1]), `--model=${long}`);
+    spawns[1].child.say({ type: 'session.resume', data: { selectedModel: short, context: { cwd: 'C:\\work\\demo' } }, id: 'r' }, refusal(long));
+    spawns[1].child.end(1, null);
+    assert.deepEqual(refused, [[long, short]], long);
+    assert.equal(chat.model, short, long);
+    chat.send('again');
+    assert.equal(modelArg(spawns[2]), `--model=${short}`, long);
+
+    // With no --model passed and the session set to the shorter id, a refusal of the longer one is not the session's.
+    const b = makeChat();
+    b.chat.send('x');
+    b.spawns[0].child.say({ type: 'session.resume', data: { selectedModel: short, context: { cwd: 'C:\\work\\demo' } }, id: 'r' }, refusal(long));
+    b.spawns[0].child.end(1, null);
+    assert.deepEqual(b.refused, [], long);
+  }
 });
 
 test('refused with no turn that went through: back to the model the session was on; a pick made meanwhile is kept; other failures change nothing', () => {
@@ -577,6 +646,104 @@ test('a refused model goes back to the model the session was on just before it, 
   // A later turn confirms the setting it ran under, and a refusal after it goes back to that one.
   const ran = parse([...ranOnAuto, change('p5', 'auto', 'model-a'), { type: 'assistant.turn_start', data: {}, id: 'p6' }, change('p7', 'model-a', 'model-b'), refusal('p8', 'model-b')]);
   assert.equal(ran.selectedModel, 'model-a');
+});
+
+test('a model a turn ran under and a plain resume then refuses: the setting goes back to the one before it, or auto', () => {
+  // The record shapes are Copilot CLI 1.0.122's (SA-357). That a resume with no --model writes this session.resume +
+  // session.error pair to the session log is inferred from SA-357's stdout, not seen in a log; a log without the pair
+  // parses exactly as before (checked below), so if the inference is wrong nothing changes.
+  const all = lines('copilot-models', 'model-withdrawn-log.jsonl');
+  const at = (id) => all.findIndex((l) => l.includes(`"id":"${id}"`));
+  const parse = (ls) => parseCopilotSession(ls.join('\n') + '\n', 'f', 'a1b2c3d4-0000-4000-8000-0000000000eb');
+
+  // Turns under auto, then under gpt-example-9, then a plain resume refused for gpt-example-9: auto. `model` stays the
+  // model that last answered.
+  const s = parse(all);
+  assert.equal(s.selectedModel, 'auto');
+  assert.equal(s.model, 'gpt-example-9');
+  assert.equal(s.promptCount, 2);
+
+  // Without the resume + refusal pair: exactly as on dev, the model the last turn ran under.
+  const before = parse(all.slice(0, at('wd-16')));
+  assert.equal(before.selectedModel, 'gpt-example-9');
+  assert.equal(before.model, 'gpt-example-9');
+  const noPair = parse(all.filter((l) => !l.includes('"id":"wd-16"') && !l.includes('"id":"wd-17"')));
+  assert.equal(noPair.selectedModel, 'gpt-example-9');
+
+  // A session that only ever ran on the refused model: auto, not the refused model and not unset.
+  const onlyX = all
+    .slice(at('wd-08'))
+    .map((l) => l.replace('"selectedModel":"auto"', '"selectedModel":"gpt-example-9"'))
+    .filter((l) => !l.includes('"type":"session.model_change"'));
+  onlyX[0] = onlyX[0].replace('"type":"session.resume"', '"type":"session.start"');
+  const only = parse(onlyX);
+  assert.equal(only.selectedModel, 'auto');
+  assert.equal(only.model, 'gpt-example-9');
+
+  // A later turn that goes through under --model=auto is the setting from then on.
+  const later = [
+    JSON.stringify({ type: 'session.model_change', data: { source: 'startup', newModel: 'auto', previousModel: 'gpt-example-9' }, id: 'wd-19' }),
+    JSON.stringify({ type: 'session.auto_mode_resolved', data: { chosenModel: 'mai-example-2-flash' }, id: 'wd-20' }),
+    JSON.stringify({ type: 'user.message', data: { content: 'Once more.' }, id: 'wd-21' }),
+  ];
+  assert.equal(parse([...all, ...later]).selectedModel, 'auto');
+  // And a later --model=gpt-example-9 that a turn runs under again (the account got it back) is that model again.
+  const back = [
+    JSON.stringify({ type: 'session.model_change', data: { source: 'startup', newModel: 'gpt-example-9', previousModel: 'gpt-example-9' }, id: 'wd-19' }),
+    JSON.stringify({ type: 'user.message', data: { content: 'Once more.' }, id: 'wd-20' }),
+  ];
+  assert.equal(parse([...all, ...back]).selectedModel, 'gpt-example-9');
+
+  // An error that names the model but is not a refusal, and a refusal of another model, change nothing.
+  const swap = (message) => all.map((l) => (l.includes('"id":"wd-17"') ? l.replace(/"message":"(?:[^"\\]|\\.)*"/, JSON.stringify({ message }).slice(1, -1)) : l));
+  assert.equal(parse(swap('Rate limited while calling "gpt-example-9".')).selectedModel, 'gpt-example-9');
+  assert.equal(parse(swap('Execution failed: Model "claude-example-4.5" is not available.')).selectedModel, 'gpt-example-9');
+
+  // A --model=gpt-example-9 refused after turns ran under it: the change goes, and so does the setting it repeated.
+  const again = [
+    ...all.slice(0, at('wd-16')),
+    JSON.stringify({ type: 'session.model_change', data: { source: 'startup', newModel: 'gpt-example-9', previousModel: 'gpt-example-9' }, id: 'wd-19' }),
+    all[at('wd-17')],
+  ];
+  const a = parse(again);
+  assert.equal(a.selectedModel, 'auto');
+  assert.equal(a.model, 'gpt-example-9');
+
+  // Auto itself refused with nothing else run under: unset (Default), never auto again.
+  const autoOnly = [all[0], all[2], all[4], JSON.stringify({ type: 'session.error', data: { errorType: 'query', message: 'Execution failed: Model "auto" is not available.' }, id: 'wd-19' })];
+  assert.equal(parse(autoOnly).selectedModel, undefined);
+});
+
+test('a refused --model whose id starts with the one turns ran under: the setting goes back to that one', () => {
+  // claude-sonnet-4 and claude-sonnet-4.5 are two models: a refusal of the longer id is no refusal of the shorter one.
+  const parse = (records) => parseCopilotSession(records.map((r) => JSON.stringify(r)).join('\n') + '\n', 'f', 'a1b2c3d4-0000-4000-8000-0000000000ec');
+  for (const [short, long] of [
+    ['claude-sonnet-4', 'claude-sonnet-4.5'],
+    ['gpt-5', 'gpt-5-mini'],
+    ['gpt-5.1', 'gpt-5.1-codex'],
+  ]) {
+    const ran = [
+      { type: 'session.start', data: { copilotVersion: '1.0.122', selectedModel: short, context: { cwd: 'C:\\work\\demo' } }, id: 'q1' },
+      { type: 'user.message', data: { content: 'Say one word.' }, id: 'q2' },
+      { type: 'assistant.message', data: { model: short, content: 'Word.' }, id: 'q3' },
+    ];
+    const s = parse([
+      ...ran,
+      { type: 'session.resume', data: { selectedModel: short, context: { cwd: 'C:\\work\\demo' } }, id: 'q4' },
+      { type: 'session.model_change', data: { source: 'startup', previousModel: short, newModel: long }, id: 'q5' },
+      { type: 'session.error', data: { errorType: 'query', message: `Execution failed: Model "${long}" is not available.` }, id: 'q6' },
+    ]);
+    assert.equal(s.selectedModel, short, long);
+    assert.equal(s.model, short, long);
+    // And a plain resume refused for the longer id leaves the shorter setting alone.
+    // As in the real log, the plain resume writes its session.resume record before the error.
+    const plain = parse([
+      ...ran,
+      { type: 'session.resume', data: { selectedModel: short, context: { cwd: 'C:\\work\\demo' } }, id: 'q4' },
+      { type: 'session.error', data: { errorType: 'query', message: `Execution failed: Model "${long}" is not available.` }, id: 'q5' },
+    ]);
+    assert.equal(plain.selectedModel, short, `${long}, plain resume`);
+  }
 });
 
 test('the existing Copilot CLI fixtures still parse, and give the model they were set to', () => {
