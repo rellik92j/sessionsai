@@ -2589,7 +2589,7 @@ const COPILOT_SCENARIOS = [
         15_000,
       );
       assert(
-        JSON.stringify(entries.map((e) => e.value)) === JSON.stringify(['', 'auto', 'e2e-model-one', 'e2e-model-two', 'e2e-refused']),
+        JSON.stringify(entries.map((e) => e.value)) === JSON.stringify(['', 'auto', 'e2e-model-one', 'e2e-model-two', 'e2e-refused', ':other']),
         `the list: ${JSON.stringify(entries)}`,
       );
       const one = entries.find((e) => e.value === 'e2e-model-one');
@@ -2649,6 +2649,85 @@ const COPILOT_SCENARIOS = [
       assert(starts(ctx)[1].args.includes('--model=auto'), `started with ${JSON.stringify(starts(ctx)[1].args)}`);
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 30_000);
       assert(copilotUsers(ctx).at(-1) === text, `the log has ${JSON.stringify(copilotUsers(ctx).at(-1))}`);
+    },
+  },
+  {
+    // SA-355: Other model… at the end of a Copilot CLI tab's model list asks for an id in an input box. One that could
+    // not go on a command line is refused in the box; one the list lacks is taken, goes as --model, and stays offered in
+    // the tab. A typed id Copilot CLI refuses goes the way of a listed one, and leaves the list.
+    name: 'copilot-model-typed',
+    source: COPILOT,
+    prompt: 'E2E Copilot a typed model',
+    async run(ctx) {
+      const BOX = 'Model for this Copilot CLI tab';
+      const box = ctx.page.locator('.quick-input-widget');
+      const input = box.locator('.quick-input-box input');
+      const boxOpen = () =>
+        waitFor(
+          'the Other model… box',
+          async () => (await box.isVisible()) && ((await box.locator('.quick-input-title').first().innerText()) || '').includes(BOX) && !(await box.locator('.quick-input-list').isVisible()),
+          10_000,
+          150,
+        );
+      const boxClosed = () => waitFor('the box to close', async () => !(await box.isVisible()), 5_000);
+      const chipOn = (value) => waitFor(`the chip on ${value || 'Default'}`, async () => (await chatPicker(await transcript(ctx), 'model')).value === value, 5_000);
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      const entries = await waitFor(
+        'the list from help config',
+        async () => {
+          const e = await chatPickerEntries(await transcript(ctx), 'model');
+          return e.some((x) => x.value === 'e2e-model-two') ? e : false;
+        },
+        15_000,
+      );
+      const other = entries.at(-1);
+      assert(other.value === ':other' && /^Other model…/.test(other.text) && !other.selected, `the last entry: ${JSON.stringify(other)}`);
+
+      // Escape: nothing changes.
+      await pickChatOption(await transcript(ctx), 'model', ':other');
+      await boxOpen();
+      assert((await input.inputValue()) === '', `the box opened with ${JSON.stringify(await input.inputValue())}`);
+      await ctx.page.keyboard.press('Escape');
+      await boxClosed();
+      await chipOn('');
+
+      // An id with a character a shell could act on is refused in the box; Enter does not take it.
+      await pickChatOption(await transcript(ctx), 'model', ':other');
+      await boxOpen();
+      await input.fill('x&calc');
+      await waitFor('the box to say why', async () => /letters, digits/.test((await box.locator('.quick-input-message').first().innerText().catch(() => '')) || ''), 5_000);
+      await ctx.page.keyboard.press('Enter');
+      await new Promise((r) => setTimeout(r, 500));
+      assert(await box.isVisible(), 'Enter took an id the box refused');
+
+      // An id the list lacks: taken, shown on the chip, and passed with the next message.
+      await input.fill('e2e-typed-model');
+      await ctx.page.keyboard.press('Enter');
+      await boxClosed();
+      await chipOn('e2e-typed-model');
+      await send(await transcript(ctx), 'Tell me twelve lines.');
+      const first = await waitEvent(ctx.s, ctx.id, 'start');
+      assert(first.args.at(-1) === '--model=e2e-typed-model', `started with ${JSON.stringify(first.args)}`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+
+      // Another typed id, which the account does not have: the box opens on the pick; the turn is refused, the message
+      // comes back, and the chip goes back to the typed id that went through, which stays in the list.
+      const text = 'Try the typed refused model.';
+      await pickChatOption(await transcript(ctx), 'model', ':other');
+      await boxOpen();
+      assert((await input.inputValue()) === 'e2e-typed-model', `the box opened with ${JSON.stringify(await input.inputValue())}`);
+      await input.fill('e2e-typed-refused');
+      await ctx.page.keyboard.press('Enter');
+      await boxClosed();
+      await chipOn('e2e-typed-refused');
+      await send(await transcript(ctx), text);
+      await waitEvent(ctx.s, ctx.id, 'model-refused', (e) => e.model === 'e2e-typed-refused', 10_000);
+      await waitFor('the error in the tab', async () => /Copilot CLI refused the model e2e-typed-refused on this account/.test(await liveText(ctx)), 10_000);
+      await waitFor('the message back in the box', async () => (await composerText(ctx)) === text, 5_000);
+      await chipOn('e2e-typed-model');
+      const after = (await chatPickerEntries(await transcript(ctx), 'model')).map((e) => e.value);
+      assert(after.includes('e2e-typed-model') && !after.includes('e2e-typed-refused') && after.at(-1) === ':other', `the list after: ${JSON.stringify(after)}`);
     },
   },
 ];

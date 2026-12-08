@@ -48,7 +48,7 @@ import { hoverDelay, hoverDelayAttr } from './tooltips';
 import { ReduceMotion, reduceMotionClass, reduceMotionSetting } from './motion';
 import { aliasResolvesTo, canonicalModel, claudeDefaults, ClaudeDefaults, effortCap, managedEffort, ModelReport, ownDefaults, ownDefaultsWanted, settingsFiles } from './claudeSettings';
 import { chatModes, chatSpeaker, chatStateMessage, liveTodos, NoticeButton, renderLive, renderTodos } from './chatView';
-import { COPILOT_EXECUTABLE, CopilotChat, DEFAULT_COPILOT_MODE, isCopilotMode, isCopilotModel, unsafeCopilotModel } from './copilotChat';
+import { COPILOT_EXECUTABLE, CopilotChat, DEFAULT_COPILOT_MODE, copilotModelInputError, isCopilotMode, isCopilotModel, unsafeCopilotModel } from './copilotChat';
 import { COPILOT_MODELS_MAX_BYTES, COPILOT_MODELS_TIMEOUT_MS, CopilotModelCatalog, type CopilotModelList } from './copilotModels';
 import { shortModelName } from './modelNames';
 import { killTurnTree, turnSpawnOptions } from './copilotProcess';
@@ -247,6 +247,11 @@ interface TranscriptTab {
   /** Copilot CLI only (SA-334): the model it refused on the last pick that was sent, for the picker's tooltip. */
   chatModelRefused?: string;
   /**
+   * Copilot CLI only (SA-355): the model ids typed in this tab's picker (Other model…), offered in its list for as long
+   * as the tab is open. One Copilot CLI refuses leaves the list.
+   */
+  chatModelsTyped?: string[];
+  /**
    * The effort level picked in this tab's effort picker (Claude Code only): every chat the tab starts passes it as
    * `--effort`, and a running one is set to it from its next turn. '' is Default picked: Claude Code's own level. None:
    * nothing picked, so the level the session last ran at (seedEffort, SA-312), else Default.
@@ -385,6 +390,7 @@ const SESSION_ACTIONS = new Set([
   'chatQueued',
   'chatMode',
   'chatModel',
+  'chatModelOther',
   'chatEffort',
   'chatEnd',
   'chatRemote',
@@ -604,6 +610,25 @@ function seedModel(tab: TranscriptTab, probed?: Probed): string | undefined {
 /** The model a chat the tab starts passes as `--model`: the one picked ('' is Default: none), else the session's last. */
 const chatModelFlag = (tab: TranscriptTab, probed?: Probed): string | undefined =>
   tab.chatModel !== undefined ? tab.chatModel || undefined : seedModel(tab, probed);
+
+/**
+ * A model picked in a Copilot CLI tab, from its list or typed (SA-334, SA-355): every turn is a process of its own, so
+ * Default ('': no --model) can be picked at any time, and the next turn runs on the pick. An id that cannot go on a
+ * command line is never taken: the tab says why. Whether it was taken.
+ */
+function pickCopilotModel(tab: TranscriptTab, model: unknown): boolean {
+  if (model === '' || isCopilotModel(model)) {
+    tab.chatModel = model;
+    tab.chatModelRefused = undefined;
+    // CopilotChat.setModel takes '' as Default.
+    tab.chat?.setModel?.(model);
+    return true;
+  }
+  if (typeof model === 'string') {
+    tab.notice = unsafeCopilotModel(model);
+  }
+  return false;
+}
 
 /**
  * What the model picker shows (Claude Code only): what the tab's chat runs on or was switched to, else the model picked
@@ -2430,16 +2455,7 @@ export class TranscriptPanels {
         case 'chatModel':
           // The model picker: the next turn runs on it, in this chat and any the tab starts later.
           if (isCopilotTab(tab)) {
-            // SA-334: every Copilot CLI turn is a process of its own, so Default ('': no --model) can be picked at any
-            // time. An id that cannot go on a command line is never taken: the tab says why.
-            if (msg.model === '' || isCopilotModel(msg.model)) {
-              tab.chatModel = msg.model;
-              tab.chatModelRefused = undefined;
-              // CopilotChat.setModel takes '' as Default.
-              tab.chat?.setModel?.(msg.model);
-            } else if (typeof msg.model === 'string') {
-              tab.notice = unsafeCopilotModel(msg.model);
-            }
+            pickCopilotModel(tab, msg.model);
           } else if (isClaude(tab.session) && isChatModel(msg.model)) {
             tab.chatModel = msg.model;
             tab.chat?.setModel?.(msg.model);
@@ -2450,6 +2466,34 @@ export class TranscriptPanels {
           }
           this.postChat(tab);
           break;
+        case 'chatModelOther': {
+          // SA-355, Copilot CLI only: Other model… in the picker. A model id typed in a box, for a model the list from
+          // `copilot help config` lacks (newer than this Copilot CLI version, say). It opens on the tab's pick, selected,
+          // so typing replaces it. Escape, or Enter on an empty box, changes nothing. An id taken goes the way of one
+          // picked from the list, refusal by Copilot CLI included, and stays offered in this tab's list.
+          if (!isCopilotTab(tab)) {
+            break;
+          }
+          const current = chatModelFlag(tab) ?? '';
+          const typed = await vscode.window.showInputBox({
+            title: 'Model for this Copilot CLI tab',
+            prompt: 'A model id, as for copilot --model. It applies from your next message.',
+            placeHolder: 'A model id, such as gpt-6.2',
+            value: current,
+            valueSelection: [0, current.length],
+            validateInput: (text) => copilotModelInputError(text),
+          });
+          const id = typed?.trim();
+          if (!id || tab.disposed) {
+            break;
+          }
+          // validateInput only guards the box: the id is checked again before it is taken.
+          if (pickCopilotModel(tab, id) && !(tab.chatModelsTyped ??= []).includes(id)) {
+            tab.chatModelsTyped.push(id);
+          }
+          this.postChat(tab);
+          break;
+        }
         case 'chatEffort':
           // The effort picker (Claude Code only): '' is Default, kept as a pick so it wins over the level the session
           // last ran at (SA-312). The next turn runs at it, here and in later chats.
@@ -2789,6 +2833,8 @@ export class TranscriptPanels {
                 // The tab's next chat must not start on it either: the pick is the chat's own again.
                 tab.chatModel = now ?? '';
                 tab.chatModelRefused = refused;
+                // A typed id the account does not have is not offered again (SA-355).
+                tab.chatModelsTyped = tab.chatModelsTyped?.filter((m) => m !== refused);
               },
               launch: () => copilotLaunch(tab.session),
               spawn: spawnCopilot,
@@ -3198,6 +3244,8 @@ export class TranscriptPanels {
       copilotModels: catalog ? catalog.models.map((id) => ({ id, label: shortModelName(id) || id })) : undefined,
       copilotModelsState: catalog?.state,
       modelRefused: copilot ? tab.chatModelRefused : undefined,
+      // SA-355: the ids typed in this tab (Other model…), which its list keeps offering.
+      copilotTyped: copilot ? (tab.chatModelsTyped ?? []) : undefined,
       terminalOut: this.terminalOut.has(sessionKey(tab.session)),
       // Kept flat, as every other field of the state is.
       rewindOffered: rewind.offered,

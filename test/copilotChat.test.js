@@ -14,6 +14,7 @@ const {
   STDIO_DRAIN_MS,
   copilotChatArgs,
   copilotModeArgs,
+  copilotModelInputError,
   isCopilotMode,
   unsafeCopilotSessionId,
 } = require('../out/copilotChat');
@@ -49,6 +50,18 @@ test('each turn resumes the session by id, in JSON with streaming; the message g
   assert.deepEqual(chatModes('copilot-cli').map((m) => m.id), ['read', 'edits', 'all']);
   assert.ok(chatModes('copilot-cli').every((m) => m.label && m.title && m.note));
   assert.deepEqual(chatModes().map((m) => m.id), ['ask', 'acceptEdits', 'plan', 'auto', 'deny']);
+});
+
+test('a typed model id (SA-355): the box takes what isCopilotModel takes, trimmed; empty cancels; anything else says why', () => {
+  for (const ok of ['gpt-6.3', 'claude-sonnet-5.5', 'auto', '  gpt-6.3  ', 'A_b.c-9', '9x', 'x'.repeat(100)]) {
+    assert.equal(copilotModelInputError(ok), undefined, ok);
+  }
+  assert.equal(copilotModelInputError(''), undefined, 'empty cancels');
+  assert.equal(copilotModelInputError('   '), undefined, 'blank cancels');
+  for (const bad of ['x&calc', 'a b', '"x"', '%x%', '-x', '.x', '_x', 'x^y', 'x|y', 'gpt/6']) {
+    assert.match(copilotModelInputError(bad), /only have letters, digits/, bad);
+  }
+  assert.match(copilotModelInputError('x'.repeat(101)), /at most 100 characters/);
 });
 
 test('finding copilot: an executable without a shell, an npm .cmd shim through cmd.exe', () => {

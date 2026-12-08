@@ -85,7 +85,7 @@ Windows is where it has been run. The harness has a POSIX terminal stub too, but
   when `SESSIONSAI_E2E_COPILOT` names it (see `copilotLaunch` and `spawnCopilot`). Copilot CLI sessions are written to
   the sandbox's `COPILOT_HOME` (`copilotDir`), and the `sources` setting lists them only when a scenario has one. It
   also answers `help config` with a short model list for the model picker (`copilotModelsLaunch`), and fails a turn with
-  `--model=e2e-refused` as a model the account does not have.
+  `--model=e2e-refused`, or the unlisted `--model=e2e-typed-refused`, as a model the account does not have.
 - **A new session's chat** (New Session, Chat Here) starts the same stand-in `claude`, with no `--resume`, in the
   sandbox's work folder. That is the window's one workspace folder, so no folder picker shows.
 - **The terminals** Resume, Continue, Send and New Claude Code Session open run `claudeSessions.claudeCommand` (or
@@ -612,6 +612,7 @@ the `copilot-` scenarios, which set `source: 'copilot-cli'`):
 | `copilot-message-intact` | A message with quotes, a newline, `%`, `$`, backticks, `^`, a pipe and `<b>` reaches the stand-in's stdin and the log exactly as typed, and none of it is on the command line. |
 | `copilot-mention-menu` | In a Copilot CLI tab, `@ment` opens the @ menu with `mention-notes.md` and no path with a space (not `mention docs/` nor the file in it); Enter puts `@mention-notes.md ` in the box unquoted and starts nothing; sent, the stand-in gets `Read @mention-notes.md please`. |
 | `copilot-modes` | The picker offers Read only (the default, "Tool permissions: Read only" to a screen reader), Allow edits and Allow all tools, and there is no model or effort picker; Allow edits passes `--allow-tool=write` and the edit runs; Read only passes nothing, the edit is declined, and the tab notes that Allow edits would let it run. |
+| `copilot-model-typed` | Other model… is the last entry of a Copilot CLI tab's model list and opens an input box, empty with Default shown. Escape changes nothing. `x&calc` is refused in the box and Enter does not take it. `e2e-typed-model`, which the list lacks, is taken, shown on the chip, and passed as `--model=e2e-typed-model`. The box then opens on that id; `e2e-typed-refused` is refused by the stand-in, the tab says so, the message comes back to the box, the chip goes back to `e2e-typed-model`, and the list keeps `e2e-typed-model` but not the refused id. |
 | `copilot-mode-pick-then-send-at-once` | Allow edits is picked and the message sent with Enter in one go inside the page, before the extension can answer the pick: the chip shows Allow edits at once and the stand-in is started with `--allow-tool=write`. |
 | `copilot-resume-while-replying` | Resume Session from the sidebar during a Copilot reply: the "Copilot is still replying" modal names two GitHub Copilot CLI processes; Stop It Now kills the turn's process, and then the terminal starts. |
 | `copilot-terminal-guard` | Resume Session from the sidebar opens the terminal; then Chat here refuses with a warning naming two GitHub Copilot CLI processes, starts nothing, and the message stays in the box. |

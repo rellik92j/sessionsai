@@ -9,9 +9,10 @@
 // exactly as it came on stdin), `tool` (a call and whether it was allowed), `turn-end`, `exit`. Stop kills the process,
 // so a stopped turn has no `turn-end` and no `exit`; its pid is gone.
 //
-// `help config` prints a short list of models (SA-334), and `--model=e2e-refused` fails as a model the account does not
-// have, before the message is taken. As with Copilot CLI, the session stays set to it, so a later turn with no --model
-// fails too (SA-357); a turn that passes --model writes a session.model_change to the log.
+// `help config` prints a short list of models (SA-334), and `--model=e2e-refused`, or the unlisted e2e-typed-refused
+// (SA-355), fails as a model the account does not have, before the message is taken. As with Copilot CLI, the session
+// stays set to it, so a later turn with no --model fails too (SA-357); a turn that passes --model writes a
+// session.model_change to the log.
 //
 // Scripts, picked by a word in the message:
 //   "hold"         holds the message HOLD_MS before taking it (no user.message yet), noting `holding` once it waits,
@@ -31,8 +32,11 @@ const HOLD_MS = 30_000;
 const MODEL = 'copilot-stand-in';
 /** What `help config` lists under `model`. */
 const HELP_MODELS = ['e2e-model-one', 'e2e-model-two', 'e2e-refused'];
-/** A `--model` this "account" does not have: the turn fails at once, as Copilot CLI's did (docs/dev/copilot-chat.md). */
-const REFUSED_MODEL = 'e2e-refused';
+/**
+ * The `--model`s this "account" does not have: the turn fails at once, as Copilot CLI's did (docs/dev/copilot-chat.md).
+ * e2e-typed-refused is not in HELP_MODELS: it is typed in the picker's Other model… box (SA-355).
+ */
+const REFUSED_MODELS = ['e2e-refused', 'e2e-typed-refused'];
 /** What a session with no model recorded is set to, as Copilot CLI's own default (`auto` on the test account). */
 const DEFAULT_MODEL = 'auto';
 
@@ -173,7 +177,7 @@ const modelChange = () => {
 // A model the account does not have, as Copilot CLI 1.0.122 does it (docs/dev/copilot-chat.md, SA-357): the change to it
 // is written all the same, then a `session.error` naming it, exit code 1, and the message never taken (no
 // user.message). The session stays set to it, so a later turn with no --model is refused the same way.
-if ((model || before) === REFUSED_MODEL) {
+if (REFUSED_MODELS.includes(model || before)) {
   resume();
   modelChange();
   emit('session.error', { errorType: 'query', message: `Execution failed: Model "${model || before}" is not available.` });
