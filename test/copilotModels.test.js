@@ -847,6 +847,15 @@ test('refusedModels: the models the log saw refused, less any a turn ran under s
     JSON.stringify({ type: 'user.message', data: { content: 'Once more.' }, id: 'wd-20' }),
   ];
   assert.equal(parse([...withdrawn, ...plain]).refusedModels, undefined);
+  // A refused --model (gpt-example-9), then a plain resume that session.resume says is on it, and a turn goes through:
+  // no change was ever confirmed onto gpt-example-9, so only session.resume says what that turn ran under.
+  const refusedFlag = lines('copilot-models', 'model-refused-log.jsonl').slice(0, 12);
+  assert.deepEqual(parse(refusedFlag).refusedModels, ['gpt-example-9']);
+  const resumedOnIt = [
+    JSON.stringify({ type: 'session.resume', data: { selectedModel: 'gpt-example-9', context: { cwd: 'C:\\work\\demo' } }, id: 'rf-13' }),
+    JSON.stringify({ type: 'user.message', data: { content: 'Once more.' }, id: 'rf-14' }),
+  ];
+  assert.equal(parse([...refusedFlag, ...resumedOnIt]).refusedModels, undefined);
   // A change at the end of the log that no turn ran under does not.
   const unrun = [JSON.stringify({ type: 'session.model_change', data: { source: 'startup', newModel: 'gpt-example-9', previousModel: 'auto' }, id: 'wd-19' })];
   assert.deepEqual(parse([...withdrawn, ...unrun]).refusedModels, ['gpt-example-9']);
@@ -866,4 +875,42 @@ test('the existing Copilot CLI fixtures still parse, and give the model they wer
     '3f2a9c1e-0b7d-4e55-9a41-6c2d8e1f7a10': ['claude-sonnet-4.5', 'claude-sonnet-4.5'],
     'b380c8e3-1729-4e04-a560-1517aa38fb97': ['auto', 'mai-code-1.1-flash'],
   });
+});
+
+test("a Copilot CLI tab's new chat gets the models the session's log saw refused (tabChat)", () => {
+  // out/transcriptPanel.js, loaded against a stand-in for the vscode module that it only needs at load time.
+  const Module = require('module');
+  const stub = new Proxy(function () {}, { get: (_t, k) => (k === Symbol.toPrimitive ? () => '' : stub), apply: () => stub, construct: () => stub });
+  const originalLoad = Module._load;
+  Module._load = function (request, ...rest) {
+    return request === 'vscode' ? stub : originalLoad.call(this, request, ...rest);
+  };
+  let TranscriptPanels;
+  try {
+    ({ TranscriptPanels } = require(path.join(__dirname, '..', 'out', 'transcriptPanel.js')));
+  } finally {
+    Module._load = originalLoad;
+  }
+  // Catch the options the tab's chat is made with; the chat is still a CopilotChat.
+  const copilotChat = require('../out/copilotChat');
+  const made = [];
+  copilotChat.CopilotChat = class extends CopilotChat {
+    constructor(opts) {
+      super(opts);
+      made.push(opts);
+    }
+  };
+  try {
+    const panels = Object.create(TranscriptPanels.prototype);
+    panels.defaultsProber = { answer: () => undefined };
+    const chat = panels.tabChat({ session: { id: ID, source: 'copilot-cli', refusedModels: ['gpt-example-9', 'auto'] } });
+    assert.ok(chat instanceof CopilotChat);
+    assert.equal(made.length, 1);
+    assert.deepEqual(made[0].refusedModels, ['gpt-example-9', 'auto']);
+    // A session whose log saw none refused gives none.
+    panels.tabChat({ session: { id: ID, source: 'copilot-cli' } });
+    assert.equal(made[1].refusedModels, undefined);
+  } finally {
+    copilotChat.CopilotChat = CopilotChat;
+  }
 });
