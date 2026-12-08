@@ -34,10 +34,13 @@ If you asked the old session to write a handoff (for example "save a handoff.md 
 
 - the Claude Code CLI;
 - Claude Code Chat (the Claude Code extension's chat tab, offered when that extension is installed);
+- Chat here (a new Claude Code session in a SessionsAI tab, for a session from any tool);
 - GitHub Copilot CLI;
 - VS Code Chat.
 
 For a CLI it then asks which model and effort level to use, instead of that CLI's settings. The two chats open with the handoff in the input box, so you can pick a model there and press Enter. This also lets you move work between tools, for example from a Copilot chat to Claude Code.
+
+**Chat here** opens a new tab, as [New Session, Chat Here](chat-here.md#start-a-new-session-here) does, and sends it the handoff at once: the new session starts, and Claude summarizes and waits. It runs in the session's folder. If that folder no longer exists, you get the same warning as for the CLI, and the tab uses your workspace folder (or asks for one when several or none are open). If the folder or your `~/.claude/agents/` has agents, it asks which one to start as first. There's no model or effort step, because the tab has its own pickers. Cancelling any step opens nothing.
 
 Find it in a card's right-click menu, or click the ⌄ next to **Continue in new session** in a transcript. In a transcript, that menu also has the [copy and reveal entries](#copy-the-resume-command-or-the-log) and, for a Claude Code session whose cache is still warm, [**Keep prompt cache warm…**](usage-and-cost.md#keep-the-prompt-cache-warm).
 
@@ -84,11 +87,13 @@ For a Claude Code or Copilot CLI session, the box starts on **Chat here**, which
 
 ### The Send menu
 
-The ⌃ next to **Send** changes both: this session or a new one, and which tool (Chat here, the Claude Code CLI, the Claude Code chat, GitHub Copilot CLI or VS Code Chat). **Send with a model and effort…** asks for those first, for the CLIs. The tool you pick is remembered for that kind of session.
+The ⌃ next to **Send** changes both: this session or a new one, and which tool (Chat here, the Claude Code CLI, the Claude Code chat, New Chat here session, GitHub Copilot CLI or VS Code Chat). **Send with a model and effort…** asks for those first, for the CLIs. The tool you pick is remembered for that kind of session.
+
+**New Chat here session** is always a new Claude Code session with a handoff, in a tab of its own, whichever tool the session came from. Use **Chat here** to carry on in this same session.
 
 ### What happens when you send
 
-The CLIs and VS Code Chat send your message at once. The Claude Code chat can only put it in its input box, so press Enter there.
+The CLIs, VS Code Chat and a new Chat here session send your message at once. The Claude Code chat can only put it in its input box, so press Enter there.
 
 Once it's sent, the transcript tab closes, as it does after **Resume** (see `claudeSessions.closeTranscriptOnResume`). To move a Claude Code session to a terminal and keep its tab, use **Continue in terminal** in the same menu instead; see [Step out to a terminal and back](chat-here.md#step-out-to-a-terminal-and-back). If the session is already running in one of SessionsAI's terminals, that terminal comes forward and your message is copied to the clipboard to paste there.
 

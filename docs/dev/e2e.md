@@ -695,7 +695,7 @@ not count it.
 Area `resume`, `test/e2e/scenarios/resume.mjs`: resuming, continuing and starting sessions, on the harness's plain
 two-record sessions, one per scenario. `seed` adds a Claude Code session whose log file name has a `&` for
 `resume-shell-id-refused`. The scenarios whose agent step lists agents (`continue-with-model-sidebar-menu`,
-`send-with-model-effort-and-agent`, `new-session-palette`) are wrapped in `withAgents`, which writes a project agent
+`continue-chat-here-sidebar-menu`, `send-with-model-effort-and-agent`, `new-session-palette`) are wrapped in `withAgents`, which writes a project agent
 (`e2e-reviewer`) and a user agent (`e2e-planner`) as the scenario starts and removes them when it ends. They are not
 seeded for the whole run: with any agent on disk, New Session, Chat Here asks for one first, and the `chat` area's
 new-session scenarios do not expect that step. Each scenario reads the terminal stub's `argv` and `cwd` (or the Claude Code stub's
@@ -715,6 +715,8 @@ Search Sessions… (whose rows have a Resume button).
 | `continue-with-model-defaults` | Every step on Default leaves all three flags out. |
 | `continue-with-model-cancel` | Escape at the tool, model, effort, agent and typed-model steps opens nothing. |
 | `continue-with-model-other-tools` | Claude Code Chat gets the handoff as a new chat (no further steps); GitHub Copilot CLI has two steps and gets `--model`, `--reasoning-effort`, `--name` and a prompt pointing at a handoff file that holds the handoff. |
+| `continue-chat-here-sidebar-menu`, `continue-chat-here-topbar-chevron` | Chat here from the sidebar's right-click "with Tool or Model…" (with agents on disk, so its agent step lists them and the pick becomes `--agent`) and from the top bar's ⌄ (no agents, no further step): the stand-in `claude` starts with no `--resume` and its first turn is the handoff, the new tab takes that session and shows the handoff as its first prompt, and no terminal or Claude Code chat opens. The ⌄ one also checks the source tab stays open. |
+| `send-to-chat-here-new-tab` | Send to New Chat here session: the same checks, with the handoff ending in the message; the box empties. The box is then sent to the CLI's same session, so the remembered target goes back to one that counts as no choice. |
 | `send-to-cli-resumes-session`, `send-to-cli-with-handoff` | The message box's Send menu to the Claude Code CLI: `--resume <id> <message>`, or with "A new session, with a handoff" a handoff that ends with the message. |
 | `send-with-model-and-effort`, `send-with-model-effort-and-agent` | Send with a model and effort…: two steps for the same session (no agent), three for a handoff, and the flags come before the message. |
 | `send-with-model-cancel` | Cancelling either step opens nothing and leaves the message in the box. |
