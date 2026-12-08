@@ -625,6 +625,8 @@
     /** What a model from `copilot help config` says in a Copilot CLI tab's list (SA-334). */
     const COPILOT_LISTED =
       'A model this Copilot CLI version knows. Your account may not have it: Copilot CLI then refuses it, and this tab says so.';
+    /** The value of Other model… in a Copilot CLI tab's list (SA-355). No model id starts with ':' (isCopilotModel). */
+    const COPILOT_OTHER = ':other';
 
     /**
      * A Copilot CLI tab's model picker (SA-334): Default (no --model, so Copilot CLI decides), Auto (`--model=auto`,
@@ -641,14 +643,23 @@
         { value: 'auto', label: 'Auto', title: 'Copilot picks the model for each turn (--model=auto)' },
         ...listed.map((m) => ({ value: m.id, label: m.label || m.id, detail: m.label && m.label !== m.id ? m.id : '', title: COPILOT_LISTED })),
       ];
+      // SA-355: ids typed in this tab stay offered, by their ids, until Copilot CLI refuses one.
+      const typed = s.copilotTyped || [];
+      const TYPED = 'A model id typed in this tab. It is not in the list this Copilot CLI version gives';
       if (value && !entries.some((e) => e.value === value)) {
         const label = s.modelLabel || value;
-        entries.push({ value, label, detail: label !== value ? value : '', title: "Not in the list this Copilot CLI version gives" });
+        entries.push({ value, label, detail: label !== value ? value : '', title: typed.includes(value) ? TYPED : "Not in the list this Copilot CLI version gives" });
+      }
+      for (const id of typed) {
+        if (!entries.some((e) => e.value === id)) entries.push({ value: id, label: id, title: TYPED });
       }
       for (const e of entries) {
         e.note = s.modelLastUsed && value && e.value === value ? LAST_USED : '';
         if (e.note) e.title = 'The model this session was last set to';
       }
+      // Last, a box to type an id the list lacks, a model newer than this Copilot CLI version, say. It picks nothing
+      // itself: the extension asks for the id.
+      entries.push({ value: COPILOT_OTHER, label: 'Other model…', title: 'Type a model id, as for copilot --model' });
       modelPick.entries = entries;
       modelPick.value = value;
       const shown = (entries.find((e) => e.value === value) || {}).label || 'Default';
@@ -804,6 +815,11 @@
 
     /** An entry picked: the chip shows it at once, and the extension applies it as the select's change did. */
     function choose(p, value) {
+      if (p === modelPick && value === COPILOT_OTHER) {
+        // SA-355: the chip stays on what it shows until the extension has the typed id.
+        vscode.postMessage({ command: 'chatModelOther' });
+        return;
+      }
       p.value = value;
       renderChip(p);
       if (p === modePick) {

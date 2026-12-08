@@ -3253,8 +3253,8 @@ test('Chat here with a Copilot CLI session: the model picker lists help config, 
   const ID = 'c0c0c0c0-3434-4222-8333-944455556666';
   const sessionDir = path.join(copilotDir, 'session-state', ID);
   const log = path.join(sessionDir, 'events.jsonl');
-  // A stand-in for copilot: `help config` prints a short model list; a turn with --model=gpt-refused fails as a model
-  // the account does not have; any other turn takes its message and replies.
+  // A stand-in for copilot: `help config` prints a short model list; a turn with --model=gpt-refused, or the unlisted
+  // typed-refused (SA-355), fails as a model the account does not have; any other turn takes its message and replies.
   const standIn = path.join(root, 'stand-in.js');
   fs.writeFileSync(
     standIn,
@@ -3264,9 +3264,11 @@ if (args[0] === 'help') {
   process.exit(0);
 }
 const rec = (type, data, id) => JSON.stringify({ type, data, id, timestamp: new Date().toISOString() }) + '\\n';
-if (args.includes('--model=gpt-refused')) {
-  process.stdout.write(rec('session.error', { message: 'Model "gpt-refused" is not available.' }, 'err-' + process.pid));
-  process.exit(1);
+for (const refused of ['gpt-refused', 'typed-refused']) {
+  if (args.includes('--model=' + refused)) {
+    process.stdout.write(rec('session.error', { message: 'Model "' + refused + '" is not available.' }, 'err-' + process.pid));
+    process.exit(1);
+  }
 }
 let input = '';
 process.stdin.on('data', (d) => (input += d));
@@ -3393,6 +3395,49 @@ process.stdin.on('end', () => {
     assert.equal(await chatSend('after the refusal'), 'sent');
     await turnDone(6);
     assert.equal(modelArg(5), '--model=auto');
+
+    // SA-355, Other model…: a box opens on the tab's pick, selected, and checks what is typed with the list's pattern.
+    let box;
+    state.input = (options) => ((box = options), undefined);
+    await panel.onMessage({ command: 'chatModelOther' });
+    assert.equal(box.value, 'auto');
+    assert.deepEqual(box.valueSelection, [0, 4]);
+    assert.equal(box.validateInput('typed-model-7'), undefined);
+    assert.equal(box.validateInput('  typed-model-7 '), undefined, 'trimmed');
+    assert.equal(box.validateInput(''), undefined, 'an empty box cancels');
+    assert.match(box.validateInput('x&calc'), /letters, digits/);
+    // Escape leaves the pick as it was.
+    assert.equal(lastState().model, 'auto');
+    // A typed id past the box's check is still not taken, and the tab says why.
+    state.panelPosts.length = 0;
+    state.input = () => 'x&calc';
+    await panel.onMessage({ command: 'chatModelOther' });
+    assert.equal(lastState().model, 'auto');
+    assert.ok(posted('chatLive').some((m) => /has characters a shell could act on/.test(m.html)));
+    // An id the list lacks is taken, offered in the tab's list from then on, and passed with the next turn.
+    state.input = () => ' typed-model-7 ';
+    await panel.onMessage({ command: 'chatModelOther' });
+    assert.equal(lastState().model, 'typed-model-7');
+    assert.deepEqual(lastState().copilotTyped, ['typed-model-7']);
+    assert.equal(await chatSend('typed'), 'sent');
+    await turnDone(7);
+    assert.equal(modelArg(6), '--model=typed-model-7');
+    await panel.onMessage({ command: 'chatModel', model: 'auto' });
+    assert.deepEqual(lastState().copilotTyped, ['typed-model-7'], 'still offered after another pick');
+    // A typed id Copilot CLI refuses goes the way of a listed one: back to the last good pick, the message back in the
+    // box, and it leaves the tab's list.
+    await panel.onMessage({ command: 'chatModel', model: 'typed-model-7' });
+    state.input = () => 'typed-refused';
+    await panel.onMessage({ command: 'chatModelOther' });
+    assert.deepEqual(lastState().copilotTyped, ['typed-model-7', 'typed-refused']);
+    state.panelPosts.length = 0;
+    await panel.onMessage({ command: 'chatSend', text: 'typed refused one', permissionMode: 'read' });
+    await waitFor(() => spawned.length >= 8 && !alive(spawned[7].child) && lastState()?.modelRefused === 'typed-refused', 'the typed refusal');
+    assert.equal(modelArg(7), '--model=typed-refused');
+    assert.equal(lastState().model, 'typed-model-7', 'back on the last model that went through');
+    assert.deepEqual(lastState().copilotTyped, ['typed-model-7']);
+    await waitFor(() => posted('chatRestore').some((m) => m.text === 'typed refused one'), 'the typed message back in the box');
+    state.input = undefined;
 
     await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
     assert.deepEqual(state.errors, []);
