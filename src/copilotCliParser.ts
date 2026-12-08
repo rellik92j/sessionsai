@@ -14,6 +14,7 @@ import {
   toolHint,
   truncate,
 } from './sessionParser';
+import { PR_URL, fileAccess, filePathOf, isCommitCommand, isPrCreateCommand, isShellTool, patchFiles } from './tools';
 
 type ToolUsePart = Extract<TranscriptPart, { kind: 'tool_use' }>;
 
@@ -111,6 +112,52 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
   };
   const ws = workspaceYaml ? readYamlScalars(workspaceYaml) : {};
   const searchParts: string[] = [];
+  // The facts the `file:`, `skill:` and `has:` search filters read, by the Claude Code parser's rules.
+  const changedFiles = new Set<string>();
+  const skills = new Set<string>();
+  const seenCalls = new Set<string>();
+  const commitCalls = new Set<string>();
+  const prCalls = new Set<string>();
+  let commitCount = 0;
+
+  const noteToolCall = (id: unknown, name: unknown, rawArgs: unknown) => {
+    if (typeof id === 'string') {
+      if (seenCalls.has(id)) {
+        return;
+      }
+      seenCalls.add(id);
+    }
+    const toolName = typeof name === 'string' ? name : '';
+    const parsed = parseArgs(rawArgs);
+    const input = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
+    const access = fileAccess(toolName, input);
+    if (access && access !== 'read') {
+      const file = filePathOf(input);
+      if (file) {
+        changedFiles.add(file);
+      }
+      // A custom tool such as `apply_patch` takes the patch itself as a string argument.
+      const patch = typeof rawArgs === 'string' ? rawArgs : typeof input.arguments === 'string' ? input.arguments : undefined;
+      if (patch) {
+        patchFiles(patch).forEach((f) => changedFiles.add(f));
+      }
+    }
+    // A skill the session used, not one it only had available (`session.skills_loaded` is ignored).
+    if (toolName.toLowerCase() === 'skill') {
+      const skill = typeof input.skill === 'string' ? input.skill : typeof input.name === 'string' ? input.name : '';
+      if (skill.trim()) {
+        skills.add(skill.trim());
+      }
+    }
+    if (isShellTool(toolName) && typeof input.command === 'string' && typeof id === 'string') {
+      if (isCommitCommand(input.command)) {
+        commitCalls.add(id);
+      }
+      if (isPrCreateCommand(input.command)) {
+        prCalls.add(id);
+      }
+    }
+  };
 
   for (const r of records(text)) {
     if (!r || typeof r !== 'object' || typeof r.type !== 'string') {
@@ -173,10 +220,48 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
         if (typeof d.model === 'string') {
           info.model = d.model;
         }
+        for (const req of Array.isArray(d.toolRequests) ? d.toolRequests : []) {
+          if (req && typeof req === 'object') {
+            noteToolCall(req.toolCallId, req.name, req.arguments);
+          }
+        }
+        break;
+      }
+      case 'tool.execution_start':
+        // Usually announced already by the assistant message's toolRequests.
+        noteToolCall(d.toolCallId, d.toolName, d.arguments);
+        break;
+      case 'tool.execution_complete': {
+        for (const edit of Array.isArray(d.fileEdits) ? d.fileEdits : []) {
+          if (edit && typeof edit.path === 'string' && edit.path.trim()) {
+            changedFiles.add(edit.path.trim());
+          }
+        }
+        const id = typeof d.toolCallId === 'string' ? d.toolCallId : undefined;
+        const ok = d.success !== false && !d.error;
+        if (id && commitCalls.delete(id) && ok) {
+          commitCount++;
+        }
+        if (id && prCalls.delete(id) && ok) {
+          // The first pull request address in that call's own output; none sets nothing.
+          const r = d.result && typeof d.result === 'object' ? d.result : {};
+          const outputs = typeof d.result === 'string' ? [d.result] : [r.content, r.detailedContent];
+          const url = outputs.map((o) => (typeof o === 'string' ? o.match(PR_URL)?.[0] : undefined)).find(Boolean);
+          const m = url && /^https:\/\/github\.com\/([^\s/]+\/[^\s/]+)\/pull\/(\d+)$/.exec(url);
+          if (m) {
+            info.prUrl = url;
+            info.prRepository = m[1];
+            info.prNumber = Number(m[2]);
+          }
+        }
         break;
       }
     }
   }
+
+  info.changedFiles = [...changedFiles];
+  info.skills = [...skills];
+  info.commitCount = commitCount;
 
   if (typeof ws.cwd === 'string') {
     info.cwd = ws.cwd;

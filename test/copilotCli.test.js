@@ -4,6 +4,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { parseCopilotSession, parseCopilotTranscript, readYamlScalars } = require('../out/copilotCliParser');
 const { parseSession, MAX_SEARCH_TEXT } = require('../out/sessionParser');
+const { parseQuery, fieldsMatch } = require('../out/query');
+const { patchFiles } = require('../out/tools');
 
 const ID = '3f2a9c1e-0b7d-4e55-9a41-6c2d8e1f7a10';
 const dir = path.join(__dirname, 'fixtures', 'copilot-cli', ID);
@@ -126,6 +128,96 @@ test('a /clear turn and its context rollover (SA-129): one prompt, the empty rol
   assert.equal(s.lastPrompt, '/clear');
 });
 
+// ---------- the facts the file:, skill: and has: search filters read ----------
+
+const factsDir = path.join(__dirname, 'fixtures', 'copilot-cli-facts');
+const factsEvents = fs.readFileSync(path.join(factsDir, 'events.jsonl'), 'utf8');
+const factsSession = () =>
+  parseCopilotSession(factsEvents, 'f', '324d9ac3-e8d8-4aac-a782-bd470fa71e6e', fs.readFileSync(path.join(factsDir, 'workspace.yaml'), 'utf8'));
+
+test('facts: changed files from edit, create, apply_patch and fileEdits; a view is not a change', () => {
+  const s = factsSession();
+  assert.deepEqual(s.changedFiles, [
+    '/work/demo/src/greet.ts',
+    '/work/demo/src/index.ts',
+    'test/greet.test.ts',
+    'README.md',
+    '/work/demo/test/greet.test.ts',
+    '/work/demo/README.md',
+    'src/format.ts',
+  ]);
+  assert.ok(!s.changedFiles.includes('/work/demo/ignored.ts'), 'an unknown record type is skipped');
+});
+
+test('facts: a skill counts when the session called it, not when it was only loaded', () => {
+  assert.deepEqual(factsSession().skills, ['house-style']);
+  const named = parseCopilotSession(jsonl(ev('assistant.message', { toolRequests: [{ toolCallId: 'k', name: 'Skill', arguments: { name: 'other' } }] })), 'f', 'x');
+  assert.deepEqual(named.skills, ['other']);
+  const loadedOnly = parseCopilotSession(jsonl(ev('session.skills_loaded', { skills: [{ name: 'only-available' }] })), 'f', 'x');
+  assert.deepEqual(loadedOnly.skills, []);
+});
+
+test('facts: a failed git commit is not counted, a successful one is', () => {
+  assert.equal(factsSession().commitCount, 1);
+});
+
+test('facts: the first pull request address in a successful gh pr create output', () => {
+  const s = factsSession();
+  assert.equal(s.prUrl, 'https://github.com/example/demo/pull/42');
+  assert.equal(s.prNumber, 42);
+  assert.equal(s.prRepository, 'example/demo');
+  assert.equal(s.title, 'Add a greeting module', 'the other metadata still parses');
+  assert.equal(s.promptCount, 1);
+});
+
+test('facts: a failed gh pr create, or one with no address in its output, sets no pull request', () => {
+  const pr = (id) => ev('assistant.message', { toolRequests: [{ toolCallId: id, name: 'powershell', arguments: { command: 'gh pr create --fill' } }] });
+  const failed = parseCopilotSession(
+    jsonl(pr('p'), ev('tool.execution_complete', { toolCallId: 'p', success: false, error: { message: 'https://github.com/example/demo/pull/9 already exists' } })),
+    'f',
+    'x',
+  );
+  assert.equal(failed.prUrl, undefined);
+  const noUrl = parseCopilotSession(jsonl(pr('p'), ev('tool.execution_complete', { toolCallId: 'p', success: true, result: { content: 'Warning: 2 uncommitted changes' } })), 'f', 'x');
+  assert.equal(noUrl.prUrl, undefined);
+  assert.equal(noUrl.prNumber, undefined);
+  // An address printed by some other command is not this session's pull request.
+  const other = parseCopilotSession(
+    jsonl(
+      ev('assistant.message', { toolRequests: [{ toolCallId: 'v', name: 'bash', arguments: { command: 'gh pr view 3' } }] }),
+      ev('tool.execution_complete', { toolCallId: 'v', success: true, result: { content: 'https://github.com/example/demo/pull/3' } }),
+    ),
+    'f',
+    'x',
+  );
+  assert.equal(other.prUrl, undefined);
+});
+
+test('facts: the search filters match a Copilot CLI session, and their - forms the opposite', () => {
+  const s = factsSession();
+  const match = (q) => fieldsMatch(parseQuery(q), s);
+  for (const q of ['file:greet.ts', 'file:src/index', 'file:format.ts', 'skill:house', 'has:commits', 'has:pr', 'has:edits', '-file:router.ts', '-skill:only-available']) {
+    assert.ok(match(q), q);
+  }
+  for (const q of ['-file:greet.ts', '-skill:house', '-has:commits', '-has:pr', '-has:edits', 'skill:only-available', 'file:ignored.ts']) {
+    assert.ok(!match(q), q);
+  }
+  // A session that did none of it matches only the - forms.
+  const quiet = parseCopilotSession(jsonl(ev('user.message', { content: 'hi' }), ev('assistant.message', { content: 'hello' })), 'f', 'x');
+  for (const q of ['has:commits', 'has:pr', 'has:edits', 'file:a', 'skill:a']) {
+    assert.ok(!fieldsMatch(parseQuery(q), quiet), q);
+    assert.ok(fieldsMatch(parseQuery('-' + q), quiet), '-' + q);
+  }
+});
+
+test('patchFiles reads every file a patch touches', () => {
+  assert.deepEqual(
+    patchFiles('*** Begin Patch\r\n*** Add File: a.ts\r\n+x\r\n*** Update File: b.ts\r\n*** Move to: c.ts\r\n*** Delete File: d.ts\r\n*** End Patch'),
+    ['a.ts', 'b.ts', 'c.ts', 'd.ts'],
+  );
+  assert.deepEqual(patchFiles('no patch here'), []);
+});
+
 test('search text is capped', () => {
   const big = 'x'.repeat(150_000);
   const s = parseCopilotSession(jsonl(ev('user.message', { content: big }), ev('assistant.message', { content: big })), 'f', 'x');
@@ -144,9 +236,13 @@ test('fuzz: truncated and garbage input never throws', () => {
   let seed = 7;
   const rand = (n) => ((seed = (seed * 1103515245 + 12345) % 2 ** 31), seed % n);
   for (let i = 0; i < 300; i++) {
-    let text = events.slice(0, rand(events.length));
+    const source = i % 4 === 1 ? factsEvents : events;
+    let text = source.slice(0, rand(source.length));
     if (i % 3 === 0) {
-      text += '\n{"type":"user.message","data":null}\n[1,2]\nnull\n{"type":5}\n{"type":"tool.execution_complete","data":{"error":{}}}';
+      text +=
+        '\n{"type":"user.message","data":null}\n[1,2]\nnull\n{"type":5}\n{"type":"tool.execution_complete","data":{"error":{}}}' +
+        '\n{"type":"tool.execution_complete","data":{"toolCallId":"call_pr","fileEdits":[null,{"path":5}],"result":null}}' +
+        '\n{"type":"assistant.message","data":{"toolRequests":[null,{"name":"skill","arguments":[1]},{"name":7,"arguments":"*** Add File: "}]}}';
     }
     if (i % 5 === 0) {
       const at = rand(text.length + 1);

@@ -33,7 +33,7 @@ export type FieldFilter =
   | { kind: 'file' | 'skill'; value: string; negate: boolean }
   | { kind: 'has'; value: HasWhat; negate: boolean };
 
-/** What a session did, as the field filters see it (Claude Code sessions record these). */
+/** What a session did, as the field filters see it (Claude Code and Copilot CLI sessions record these). */
 export interface SessionFacts {
   changedFiles?: string[];
   skills?: string[];

@@ -30,8 +30,10 @@ To chat with a Copilot CLI session in its transcript tab, see [Chat with a Copil
 
 - **Open in Claude Code Chat**.
 - The usage and cost figures. Copilot logs record no token usage, so the [Overview](usage-and-cost.md#the-overview) labels its cost **Claude only** when other tools are shown. The Overview has its own source chips.
-- Keep warm, renaming and the search filters `file:`, `skill:` and `has:`.
+- Keep warm and renaming.
 - Images in transcripts.
+
+The search filters `file:`, `skill:` and `has:` work for Claude Code and Copilot CLI sessions, not for VS Code chats. A Copilot CLI session that opened a pull request with `gh pr create` gets the pull request badge and **Open Pull Request**, as a Claude Code session does.
 
 ## Where the sessions come from
 

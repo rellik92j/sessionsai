@@ -40,7 +40,7 @@
         <ul>
           ${SEARCH_FILTERS.map(([insert, desc]) => `<li><button data-insert="${insert}"><code>${insert}</code></button><span>${desc}</span></li>`).join('')}
         </ul>
-        <p class="note">file:, skill: and has: are for Claude Code sessions. Start one with - for the opposite: -has:pr.</p>
+        <p class="note">file:, skill: and has: are for Claude Code and Copilot CLI sessions. Start one with - for the opposite: -has:pr.</p>
       </div>
       <div class="controls">
         <div class="segmented" role="radiogroup" aria-label="Group sessions by">

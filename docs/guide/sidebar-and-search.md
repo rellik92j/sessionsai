@@ -87,9 +87,11 @@ Click the **?** in the search box for a list of the filters below. Click one to 
 | `-flaky` or `-"some phrase"` | sessions that *don't* contain it |
 | `redis OR postgres` | sessions containing either word |
 | `source:copilot` or `-source:chat` | sessions from one tool, or all but one (`claude`, `copilot`, `chat`) |
-| `file:auth.ts` | Claude Code sessions that changed a file whose path contains `auth.ts` (`file:src/auth` works too) |
-| `skill:ship` | Claude Code sessions that loaded a skill whose name contains `ship` |
-| `has:commits`, `has:pr`, `has:edits` | Claude Code sessions that made a commit, opened a pull request or changed files; `-has:…` for the opposite |
+| `file:auth.ts` | Claude Code and Copilot CLI sessions that changed a file whose path contains `auth.ts` (`file:src/auth` works too) |
+| `skill:ship` | Claude Code and Copilot CLI sessions that used a skill whose name contains `ship` |
+| `has:commits`, `has:pr`, `has:edits` | Claude Code and Copilot CLI sessions that made a commit, opened a pull request or changed files; `-has:…` for the opposite |
+
+VS Code chats never match `file:`, `skill:` or `has:`, and always match their `-` forms.
 
 ### Find the sessions that worked on a file
 
