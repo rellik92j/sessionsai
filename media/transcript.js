@@ -179,6 +179,14 @@
     });
   }
 
+  // The continueInNewSessionTarget setting, changed while the tab is open: the top bar's Continue in new session says
+  // where it goes now. tooltip.js moves a title to data-tip, so either may hold the one shown now.
+  window.addEventListener('message', (e) => {
+    if (e.data?.type !== 'continueTitle' || typeof e.data.title !== 'string') return;
+    const btn = document.querySelector('.topbar-actions [data-cmd="continueInNewSession"]');
+    if (btn && btn.title !== e.data.title && btn.getAttribute('data-tip') !== e.data.title) btn.title = e.data.title;
+  });
+
   // The transcriptLineWidth setting, changed while the tab is open.
   window.addEventListener('message', (e) => {
     if (e.data?.type === 'lineWidth') {

@@ -115,7 +115,19 @@ import { skillFolders } from './skillFolders';
 import { debounceWithMaxWait, modelEffortHtml, modelEffortTitle, progressCounts, SubagentProgress, SubagentProgressReader, type ModelEffort } from './subagentProgress';
 import { parseTranscriptAndTasks } from './transcripts';
 import { diffBlocks, logSignature } from './transcriptUpdate';
-import { canResumeIn, ContinueTarget, isClaude, NO_FOLDER, sessionKey, SessionSource, SourceInfo, SOURCES, sourceOf } from './sources';
+import {
+  canResumeIn,
+  claudeChatLaunch,
+  ContinueTarget,
+  isClaude,
+  NO_FOLDER,
+  oneClickContinueTitle,
+  sessionKey,
+  SessionSource,
+  SourceInfo,
+  SOURCES,
+  sourceOf,
+} from './sources';
 import { UsageSummary } from './usage';
 import { autoCheckDue, shortReason, USAGE_AUTO_LOOK_MS, UsageChecker } from './usageCheck';
 import { Billing, BillingInfo, normalizeBilling, sameBilling, StoredBilling } from './loginBilling';
@@ -279,8 +291,10 @@ interface TranscriptTab {
    * log, and no process runs until the first message. `sessionId` is set once that process's `init` names the session;
    * the tab then takes the session from the model (adopt) and is that session's tab from there on.
    * `agent`, when one was picked, is the Claude Code agent the session starts as (`--agent` on its first process).
+   * `oneClick`: opened by the one-click Continue in New Session, so a start error names the setting that sends it back
+   * to the session's own tool.
    */
-  draft?: { cwd: string; sessionId?: string; agent?: string };
+  draft?: { cwd: string; sessionId?: string; agent?: string; oneClick?: boolean };
   /** The stand-in's key, for the first page drawn after adopt, so the page carries over what was typed in its box. */
   adoptedFrom?: string;
 }
@@ -422,13 +436,16 @@ const SHOW_TERMINAL_BUTTON: NoticeButton = {
  */
 export const CLEAR_NOTICE =
   "/clear isn't sent from here: Claude Code would start a new session, and this tab would stay on this one. To start afresh, use Continue in new session.";
-/** The button on CLEAR_NOTICE: the same as the top bar's Continue in new session. */
-const CONTINUE_NEW_BUTTON: NoticeButton = {
+/** The button on CLEAR_NOTICE: the same as the top bar's Continue in new session, and titled as it is. */
+const continueNewButton = (): NoticeButton => ({
   command: 'continueInNewSession',
   label: 'Continue in new session',
   icon: 'arrow-circle-right',
-  title: 'Start a new Claude Code session with a handoff of where this one left off',
-};
+  title: oneClickContinueTitle('topBar', 'claude', continueTargetSetting()),
+});
+
+/** The continueInNewSessionTarget setting: where the one-click Continue in New Session goes. */
+const continueTargetSetting = (): unknown => vscode.workspace.getConfiguration('claudeSessions').get('continueInNewSessionTarget');
 /** The title of a new session's tab until its first prompt gives it one. */
 export const NEW_SESSION_TITLE = 'New session';
 
@@ -464,7 +481,7 @@ export function draftSession(cwd: string, id = `new-${randomBytes(6).toString('h
 
 /** The button the tab's notice carries, if any. */
 const noticeButton =(notice: string | undefined): NoticeButton | undefined =>
-  notice === REMOTE_TERMINAL_NOTICE ? SHOW_TERMINAL_BUTTON : notice === CLEAR_NOTICE ? CONTINUE_NEW_BUTTON : undefined;
+  notice === REMOTE_TERMINAL_NOTICE ? SHOW_TERMINAL_BUTTON : notice === CLEAR_NOTICE ? continueNewButton() : undefined;
 
 /** Continue in terminal (SA-218): the session is open in the terminal it went to, and comes back here from it. */
 export const TERMINAL_OUT_NOTICE = 'This session is open in a terminal. Come back here to carry on chatting.';
@@ -1849,6 +1866,23 @@ export class TranscriptPanels {
     }
   }
 
+  /**
+   * Applies a changed continueInNewSessionTarget setting to the open tabs without rebuilding them: the top bar's
+   * Continue in new session tooltip, and the /clear note's button, say where the one-click goes now.
+   */
+  applyContinueTarget(): void {
+    const setting = continueTargetSetting();
+    for (const tab of this.tabs()) {
+      if (tab.disposed) {
+        continue;
+      }
+      tab.panel.webview.postMessage({ type: 'continueTitle', title: oneClickContinueTitle('topBar', sourceOf(tab.session), setting) });
+      if (tab.notice === CLEAR_NOTICE) {
+        this.postChat(tab);
+      }
+    }
+  }
+
   /** Applies a changed transcriptLineWidth setting to the open tabs without rebuilding them. */
   applyLineWidth(): void {
     const value = lineWidthSetting();
@@ -2028,9 +2062,9 @@ export class TranscriptPanels {
    * takes, so the session starts straight away. Resolves to 'sent' then; to 'unsent' when the send was refused, and the
    * message is put back in the tab's box; and to 'closed' when the tab closed first. With no `first`, 'unsent'.
    */
-  async openNew(cwd: string, agent?: string, first?: string): Promise<'sent' | 'unsent' | 'closed'> {
+  async openNew(cwd: string, agent?: string, first?: string, oneClick = false): Promise<'sent' | 'unsent' | 'closed'> {
     const tab = this.create({ ...draftSession(cwd), agent }, [], false);
-    tab.draft = { cwd, agent };
+    tab.draft = { cwd, agent, ...(oneClick ? { oneClick } : {}) };
     await this.render(tab);
     if (first === undefined) {
       return 'unsent';
@@ -2779,7 +2813,9 @@ export class TranscriptPanels {
               effort: chatEffortFlag(tab, effortSeed),
               // The agent a new session starts as; a resumed one keeps the agent it started as.
               agent: tab.draft?.agent,
-              launch: () => chatLaunch(tab.session, !!tab.draft),
+              // A one-click Continue in New Session went to Chat here by default: if claude can't be started from here,
+              // its error says how to send the one-click to the session's own tool instead.
+              launch: () => chatLaunch(tab.session, !!tab.draft, !!tab.draft?.oneClick),
               spawn: spawnChat,
               onLimits: (limits) => this.gotLimits(limits),
               onBilling: (billing) => this.gotBilling(billing),
@@ -4511,22 +4547,22 @@ function commandsFolder(session: SessionInfo): string | undefined {
 }
 
 /** Where the chat process starts: claude.exe (never a shell shim) in the session's own folder, or why it cannot. */
-function chatLaunch(session: SessionInfo, isNew = false): { exe: string; cwd?: string } | { error: string } {
+function chatLaunch(session: SessionInfo, isNew = false, oneClick = false): { exe: string; cwd?: string } | { error: string } {
   const cwd = launchFolder(projectPath(session));
-  if (!cwd || !existsSync(cwd)) {
-    return {
-      error: isNew
-        ? `The folder for this new session no longer exists (${cwd || 'unknown'}), so Claude Code cannot start there.`
-        : `The session's folder no longer exists (${cwd || 'unknown'}). Claude Code finds a session by the folder it ran in, so it cannot be resumed from here.`,
-    };
-  }
-  const standIn = e2eEnv(STAND_IN_ENV);
-  if (standIn) {
-    return { exe: standIn, cwd };
-  }
-  const command = vscode.workspace.getConfiguration('claudeSessions').get<string>('claudeCommand', 'claude') || 'claude';
-  const found = resolveClaudeExecutable(command, resolveEnv());
-  return 'error' in found ? found : { exe: found.exe, cwd };
+  return claudeChatLaunch(
+    cwd,
+    !!cwd && existsSync(cwd),
+    isNew,
+    () => {
+      const standIn = e2eEnv(STAND_IN_ENV);
+      if (standIn) {
+        return { exe: standIn };
+      }
+      const command = vscode.workspace.getConfiguration('claudeSessions').get<string>('claudeCommand', 'claude') || 'claude';
+      return resolveClaudeExecutable(command, resolveEnv());
+    },
+    oneClick,
+  );
 }
 
 /**
@@ -6471,7 +6507,7 @@ function buildPage(session: SessionInfo, o: HtmlOptions, parts: PageParts): stri
     <button class="icon-btn" data-cmd="openRawFile" title="Open the subagent's raw log"><i class="codicon codicon-json"></i></button>`
     : `
     <button class="btn primary" data-cmd="resume" title="${escapeHtml(source.resumeTitle)}"><i class="codicon codicon-${source.id === 'vscode-chat' ? 'chat-sparkle' : 'play'}"></i><span>${escapeHtml(source.resumeLabel)}</span></button>
-    <button class="btn" data-cmd="continueInNewSession" title="${escapeHtml(source.id === 'vscode-chat' ? 'Start a new chat with a handoff of where this one left off' : `Start a new ${source.label} session with a handoff of where this one left off`)}"><i class="codicon codicon-arrow-circle-right"></i><span>Continue in new session</span></button>
+    <button class="btn" data-cmd="continueInNewSession" title="${escapeHtml(oneClickContinueTitle('topBar', source.id, continueTargetSetting()))}"><i class="codicon codicon-arrow-circle-right"></i><span>Continue in new session</span></button>
     <button class="icon-btn" data-cmd="continueInNewSessionWithModel" title="Continue in another tool, or with a different model or effort…"><i class="codicon codicon-chevron-down"></i></button>
     ${claude && o.hasClaudeCode ? '<button class="btn" data-cmd="openInClaudeCode" title="Open in the Claude Code chat"><i class="codicon codicon-comment-discussion"></i><span>Open in chat</span></button>' : ''}
     ${keepOpen}

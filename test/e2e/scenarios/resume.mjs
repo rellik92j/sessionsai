@@ -149,6 +149,36 @@ async function chatHereSince(ctx, since) {
   return { turn, start, frame };
 }
 
+/** The one-click Continue's tooltip while it goes to Chat here (continueInNewSessionTarget unset, its default). */
+export const CHAT_HERE_CONTINUE_TIP = 'Continue in a new Chat here tab, with a handoff of where this one left off';
+
+/**
+ * Runs `fn` with `value` as the `claudeSessions.<key>` user setting, then removes it again, whether `fn` passed or not.
+ * Each change returns once VS Code has read it from settings.json: the Claude Code stub reports the settings as VS Code
+ * sees them (`settings` events), and this waits for one with the new value rather than for a fixed time.
+ */
+export async function withSetting(ctx, key, value, fn) {
+  const file = path.join(ctx.s.userData, 'User', 'settings.json');
+  const seen = () => events(ctx.s).filter((e) => e.event === 'settings');
+  const set = async (v) => {
+    await waitFor('the Claude Code stub to report the settings', () => seen().length, 20_000);
+    const holds = (e) => JSON.stringify(e.values[key]) === JSON.stringify(v);
+    if (holds(seen().at(-1))) return;
+    const since = seen().at(-1).i;
+    const settings = JSON.parse(readFileSync(file, 'utf8'));
+    if (v === undefined) delete settings[`claudeSessions.${key}`];
+    else settings[`claudeSessions.${key}`] = v;
+    writeFileSync(file, JSON.stringify(settings, null, 2));
+    await waitFor(`VS Code to pick up ${key} = ${JSON.stringify(v)}`, () => seen().some((e) => e.i > since && holds(e)), 10_000);
+  };
+  await set(value);
+  try {
+    return await fn();
+  } finally {
+    await set(undefined);
+  }
+}
+
 /** The session's own transcript tab, not the new Chat here tab, whose title (the handoff's first line) names it too. */
 const sourceTab = (ctx) => transcriptTab(ctx).filter({ hasNotText: 'continuing' });
 
@@ -234,6 +264,19 @@ async function cardButton(ctx, action) {
     25_000,
     300,
   );
+}
+
+/** The tooltip of one of the session card's quick-action buttons (tooltip.js keeps it in data-tip once it takes it). */
+async function cardTip(ctx, action) {
+  const side = await sidebar(ctx);
+  const button = side.locator(`.card[data-id$=":${ctx.id}"] [data-action="${action}"]`).first();
+  return (await button.getAttribute('data-tip')) ?? (await button.getAttribute('title'));
+}
+
+/** The tooltip of the transcript top bar's Continue in new session. */
+async function topBarTip(frame) {
+  const button = frame.locator('.topbar-actions [data-cmd="continueInNewSession"]').first();
+  return (await button.getAttribute('data-tip')) ?? (await button.getAttribute('title'));
 }
 
 /** The sidebar's + (New Claude Code Session…) in its title bar. */
@@ -410,32 +453,61 @@ export default {
     },
 
     // ---------- Continue in New Session ----------
+    // The one-click goes to a new Chat here tab by default (continueInNewSessionTarget), with no step at all; the
+    // sandbox has no agents on disk here, but the one-click never asks for one anyway.
     {
       name: 'continue-sidebar-menu',
       prompt: 'E2E continue from the sidebar menu',
       async run(ctx) {
         const since = mark(ctx);
         await sidebarMenu(ctx, 'Continue in New Session');
-        assertContinued(ctx, await terminalSince(ctx, since), []);
+        const { start } = await chatHereSince(ctx, since);
+        assert(!start.args.includes('--agent'), `the one-click started an agent: ${JSON.stringify(start.args)}`);
       },
     },
     {
       name: 'continue-card-button',
       prompt: 'E2E continue from the card button',
-      async run(ctx) {
+      run: withAgents(async (ctx) => {
+        const tip = await cardTip(ctx, 'continueInNewSession');
+        assert(tip === CHAT_HERE_CONTINUE_TIP, `the card's Continue tooltip reads "${tip}"`);
         const since = mark(ctx);
         await cardButton(ctx, 'continueInNewSession');
-        assertContinued(ctx, await terminalSince(ctx, since), []);
-      },
+        // Agents on disk, and still no agent step: one click is the whole of it.
+        const { start } = await chatHereSince(ctx, since);
+        assert(!start.args.includes('--agent'), `the one-click started an agent: ${JSON.stringify(start.args)}`);
+        assert(!(await widget(ctx).isVisible()), 'a picker opened for the one-click');
+      }),
     },
     {
       name: 'continue-topbar',
       prompt: 'E2E continue from the transcript top bar',
       async run(ctx) {
-        await openTranscript(ctx);
+        const frame = await openTranscript(ctx);
+        const tip = await topBarTip(frame);
+        assert(tip === CHAT_HERE_CONTINUE_TIP, `the top bar's Continue tooltip reads "${tip}"`);
         const since = mark(ctx);
         await click(ctx, '[data-cmd="continueInNewSession"]');
-        assertContinued(ctx, await terminalSince(ctx, since), []);
+        await chatHereSince(ctx, since);
+      },
+    },
+    {
+      name: 'continue-same-tool-setting',
+      prompt: 'E2E continue in the same tool by setting',
+      async run(ctx) {
+        // continueInNewSessionTarget sameTool: the one-click is the session's own CLI again, and the tooltips say so,
+        // in an open transcript too, without reopening it.
+        const frame = await openTranscript(ctx);
+        await withSetting(ctx, 'continueInNewSessionTarget', 'sameTool', async () => {
+          const cli = 'Continue in a new session: starts the CLI with a handoff of where this one left off';
+          await waitFor('the card tooltip to follow the setting', async () => (await cardTip(ctx, 'continueInNewSession')) === cli, 10_000);
+          const top = 'Start a new Claude Code session with a handoff of where this one left off';
+          await waitFor('the top bar tooltip to follow the setting', async () => (await topBarTip(frame)) === top, 10_000);
+          const since = mark(ctx);
+          await cardButton(ctx, 'continueInNewSession');
+          assertContinued(ctx, await terminalSince(ctx, since), []);
+        });
+        await waitFor('the top bar tooltip to go back to Chat here', async () => (await topBarTip(frame)) === CHAT_HERE_CONTINUE_TIP, 10_000);
       },
     },
 

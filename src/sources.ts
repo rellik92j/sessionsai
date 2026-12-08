@@ -68,6 +68,85 @@ export function canResumeIn(source: SessionSource, target: ContinueTarget): bool
   return source === 'claude' ? target === 'claude' || target === 'claude-chat' : source === 'copilot-cli' && target === 'copilot-cli';
 }
 
+/**
+ * Where the one-click Continue in New Session goes (the transcript's top bar, the sidebar card and its right-click, the
+ * /clear note's button), as the `continueInNewSessionTarget` setting says: 'chatHere' (the default) a new Chat here tab,
+ * 'sameTool' the session's own tool. A value this build does not know is the default.
+ */
+export type OneClickContinueSetting = 'chatHere' | 'sameTool';
+export const oneClickContinueSetting = (value: unknown): OneClickContinueSetting => (value === 'sameTool' ? 'sameTool' : 'chatHere');
+
+/** The one-click's target for a session from `source`, with the setting's value `setting`. */
+export function oneClickContinueTarget(source: SessionSource, setting: unknown): ContinueTarget {
+  return oneClickContinueSetting(setting) === 'sameTool' ? source : 'chat-here';
+}
+
+/** The one-click's tooltip where it goes to Chat here, in every place it shows. */
+export const CHAT_HERE_CONTINUE_TITLE = 'Continue in a new Chat here tab, with a handoff of where this one left off';
+
+/**
+ * The one-click's tooltip: on the sidebar card (`card`), or on the transcript's top bar and the /clear note (`topBar`).
+ * With 'sameTool' these are the tooltips from before Chat here was the default, word for word.
+ */
+export function oneClickContinueTitle(place: 'card' | 'topBar', source: SessionSource, setting: unknown): string {
+  if (oneClickContinueSetting(setting) === 'chatHere') {
+    return CHAT_HERE_CONTINUE_TITLE;
+  }
+  if (place === 'card') {
+    return source === 'vscode-chat'
+      ? 'Continue in a new chat, with a handoff of where this one left off'
+      : 'Continue in a new session: starts the CLI with a handoff of where this one left off';
+  }
+  return source === 'vscode-chat'
+    ? 'Start a new chat with a handoff of where this one left off'
+    : `Start a new ${SOURCES[source].label} session with a handoff of where this one left off`;
+}
+
+/** Added to a one-click Chat here tab's start error: the setting that takes the one-click back to the session's tool. */
+export const ONE_CLICK_SAME_TOOL_HINT =
+  "To continue in the session's own tool instead, set claudeSessions.continueInNewSessionTarget to sameTool.";
+
+/**
+ * Where a Chat here tab's Claude Code process starts: the executable `resolve` finds, in the session's folder `cwd`
+ * (`folderExists`: whether it is there), or why it cannot. `isNew`: a new session's tab rather than a resumed one.
+ * `oneClick`: the tab was opened by the one-click Continue in New Session, so when the executable can't be started from
+ * here (not found, or a Windows script shim the chat refuses) the error also names the setting that sends the one-click
+ * to the session's own tool. A folder that is gone gets no hint: the session's own tool would miss it as well.
+ */
+export function claudeChatLaunch(
+  cwd: string | undefined,
+  folderExists: boolean,
+  isNew: boolean,
+  resolve: () => { exe: string } | { error: string },
+  oneClick = false,
+): { exe: string; cwd: string } | { error: string } {
+  if (!cwd || !folderExists) {
+    return {
+      error: isNew
+        ? `The folder for this new session no longer exists (${cwd || 'unknown'}), so Claude Code cannot start there.`
+        : `The session's folder no longer exists (${cwd || 'unknown'}). Claude Code finds a session by the folder it ran in, so it cannot be resumed from here.`,
+    };
+  }
+  const found = resolve();
+  if ('error' in found) {
+    return oneClick ? { error: `${found.error} ${ONE_CLICK_SAME_TOOL_HINT}` } : found;
+  }
+  return { exe: found.exe, cwd };
+}
+
+/**
+ * The warning Continue in New Session shows before it starts a new session in `target` for a session whose folder is
+ * `cwd` (`exists`: whether that folder is there), or undefined for none. The chats (VS Code Chat, the Claude Code
+ * extension) take no folder. Chat here warns only for a folder that is known but gone: a session that never had one (a
+ * VS Code chat from an empty window) opens quietly in the workspace folder, or asks for one.
+ */
+export function continueFolderWarning(cwd: string, exists: boolean, target: ContinueTarget): string | undefined {
+  if (exists || target === 'vscode-chat' || target === 'claude-chat' || (target === 'chat-here' && !cwd)) {
+    return undefined;
+  }
+  return `The session's folder no longer exists (${cwd || 'unknown'}). The new session starts in the default folder.`;
+}
+
 /** A session's source; sessions built without one (by commands' callers, say) are Claude Code's. */
 export const sourceOf = (s: SessionInfo): SessionSource => s.source ?? 'claude';
 

@@ -332,7 +332,7 @@ Hook lines need Claude Code 2.1.89 or later; with an older Claude Code the chat 
 
 ## /clear
 
-`/clear` isn't sent from Chat here. In Claude Code it starts a new session, and the tab would go on showing this one, so `/clear` (and its other names, `/reset` and `/new`) stays in the message box and the tab says why. To start afresh, use **Continue in new session**, from the button on that note or the top bar.
+`/clear` isn't sent from Chat here. In Claude Code it starts a new session, and the tab would go on showing this one, so `/clear` (and its other names, `/reset` and `/new`) stays in the message box and the tab says why. To start afresh, use **Continue in new session**, from the button on that note or the top bar. It opens a new Chat here tab with a handoff of where this one left off (see [Where it opens](continuing-sessions.md#where-it-opens)).
 
 ## Slash commands and skills: the / menu
 

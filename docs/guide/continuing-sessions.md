@@ -28,6 +28,12 @@ The handoff includes:
 
 If you asked the old session to write a handoff (for example "save a handoff.md for this session", or a handoff skill), the new prompt opens with where it was saved, including any copies, and tells Claude to read it first. Claude is asked to summarize and wait for your instruction before changing anything.
 
+### Where it opens
+
+By default, **Continue in New Session** opens the new session in a [Chat here](chat-here.md) tab, whatever tool the old session was in. The tab opens in the session's folder and is sent the handoff at once, so the new Claude Code session starts straight away. It takes one click: there's no agent step, so the new session starts with no agent. To pick one, use [**Continue in New Session with Tool or Model…**](#in-another-tool-or-with-another-model). This applies to the button on a card and in a transcript's top bar, the card's right-click menu, and the button on the note `/clear` shows in [Chat here](chat-here.md#clear).
+
+To have it continue in the session's own tool instead, as earlier versions did, set `claudeSessions.continueInNewSessionTarget` to `sameTool`. A Claude Code session then continues in the Claude Code CLI in a terminal, a Copilot CLI session in the Copilot CLI, and a VS Code chat in a new VS Code chat. The buttons' tooltips say which one they open. If the tab can't start the Claude Code executable from here, because it isn't found, `claudeSessions.claudeCommand` isn't an executable, or, on Windows, only an npm `.cmd` script is installed, its error names this setting. Other start errors, such as a folder that no longer exists, don't.
+
 ### In another tool, or with another model
 
 **Continue in New Session with Tool or Model…** does the same, but first asks where the new session runs:
@@ -40,7 +46,7 @@ If you asked the old session to write a handoff (for example "save a handoff.md 
 
 For a CLI it then asks which model and effort level to use, instead of that CLI's settings. The two chats open with the handoff in the input box, so you can pick a model there and press Enter. This also lets you move work between tools, for example from a Copilot chat to Claude Code.
 
-**Chat here** opens a new tab, as [New Session, Chat Here](chat-here.md#start-a-new-session-here) does, and sends it the handoff at once: the new session starts, and Claude summarizes and waits. It runs in the session's folder. If that folder no longer exists, you get the same warning as for the CLI, and the tab uses your workspace folder (or asks for one when several or none are open). If the folder or your `~/.claude/agents/` has agents, it asks which one to start as first. There's no model or effort step, because the tab has its own pickers. Cancelling any step opens nothing.
+**Chat here** opens a new tab, as [New Session, Chat Here](chat-here.md#start-a-new-session-here) does, and sends it the handoff at once: the new session starts, and Claude summarizes and waits. It runs in the session's folder. If that folder no longer exists, you get the same warning as for the CLI, and the tab uses your workspace folder (or asks for one when several or none are open). A session that never had a folder, such as a VS Code chat from a window with no folder open, gets no warning: the tab just uses your workspace folder, or asks. If the folder or your `~/.claude/agents/` has agents, it asks which one to start as first. There's no model or effort step, because the tab has its own pickers. Cancelling any step opens nothing.
 
 Find it in a card's right-click menu, or click the ⌄ next to **Continue in new session** in a transcript. In a transcript, that menu also has the [copy and reveal entries](#copy-the-resume-command-or-the-log) and, for a Claude Code session whose cache is still warm, [**Keep prompt cache warm…**](usage-and-cost.md#keep-the-prompt-cache-warm).
 

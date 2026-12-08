@@ -12,6 +12,7 @@ import { mkdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { assert, clickCardAction, clickMenuItem, copied, events, frameWith, isExtensionTrace, logPath, selectText, waitFor, sidebar } from '../harness.mjs';
+import { CHAT_HERE_CONTINUE_TIP, withSetting } from './resume.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const DAY = 24 * 3600 * 1000;
@@ -273,9 +274,13 @@ const scenarios = [
         await cli.hover();
         assert((await cli.locator('[data-action="resume"]').getAttribute('data-tip')).startsWith('Resume this session with the GitHub Copilot CLI'), 'the Copilot CLI card does not offer Resume');
         assert(await cli.locator('[data-action="continueInNewSession"]').isVisible(), 'the Copilot CLI card does not offer Continue');
+        // Continue goes to a new Chat here tab by default (continueInNewSessionTarget), from either tool, and says so.
+        const cliTip = await cli.locator('[data-action="continueInNewSession"]').getAttribute('data-tip');
+        assert(cliTip === CHAT_HERE_CONTINUE_TIP, `the Copilot CLI card's Continue reads "${cliTip}"`);
         await chat.hover();
         assert((await chat.locator('[data-action="resume"]').getAttribute('data-tip')).startsWith('Open this conversation in VS Code Chat'), 'the VS Code Chat card does not offer Open in Chat');
-        assert(/new chat/i.test(await chat.locator('[data-action="continueInNewSession"]').getAttribute('data-tip')), 'the VS Code Chat card does not offer a new chat');
+        const chatTip = await chat.locator('[data-action="continueInNewSession"]').getAttribute('data-tip');
+        assert(chatTip === CHAT_HERE_CONTINUE_TIP, `the VS Code Chat card's Continue reads "${chatTip}"`);
         for (const card of [cli, chat]) assert((await card.locator('[data-action="openInClaudeCode"]').count()) === 0, 'a card that is not a Claude Code session offers Open in Claude Code chat');
       });
     },
@@ -366,7 +371,8 @@ const scenarios = [
           assert((await text(frame, 'details.tool .tool-body'))[0].includes('export function login() {}'), 'the tool call does not show its output');
           // Open in Chat is this tool's Resume.
           assert((await frame.textContent('[data-cmd="resume"] span')).trim() === 'Open in Chat', 'Resume is not worded Open in Chat');
-          assert(/new chat/i.test(await frame.getAttribute('[data-cmd="continueInNewSession"]', 'data-tip')), 'Continue is not a new chat');
+          const continueTip = await frame.getAttribute('[data-cmd="continueInNewSession"]', 'data-tip');
+          assert(continueTip === CHAT_HERE_CONTINUE_TIP, `Continue does not say it opens a Chat here tab: "${continueTip}"`);
           for (const cmd of ['rename', 'openInClaudeCode']) assert(!(await has(frame, `[data-cmd="${cmd}"]`)), `the page offers ${cmd}`);
         } finally {
           await closeTab(ctx.page, VSCHAT_TITLE);
@@ -423,7 +429,9 @@ const scenarios = [
     name: 'other-tools-copilot-continue',
     prompt: 'E2E other tools copilot continue',
     async run(ctx) {
-      await withEveryTool(ctx, async (side) => {
+      // With continueInNewSessionTarget sameTool, the one-click continues a Copilot CLI session in the Copilot CLI (by
+      // default it goes to Chat here, which the resume area covers).
+      await withSetting(ctx, 'continueInNewSessionTarget', 'sameTool', () => withEveryTool(ctx, async (side) => {
         await searchShows(side, 'source:copilot otools', [COPILOT]);
         const before = events(ctx.s).filter((e) => e.event === 'terminal-resume').length;
         await cardMenu(ctx, side, COPILOT, 'Continue in New Session');
@@ -442,7 +450,7 @@ const scenarios = [
         const handoff = readFileSync(file, 'utf8');
         for (const want of [FIRST_PROMPT, SECOND_PROMPT]) assert(handoff.includes(want), `the handoff does not carry the prompt "${want}"`);
         assert(call.argv.includes('--add-dir'), 'the new session is not given access to the handoff folder');
-      });
+      }));
     },
   },
   {

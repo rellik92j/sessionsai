@@ -5514,11 +5514,21 @@ const SCENARIOS = [
       await waitFor('the notice for /reset', async () => /\/clear isn't sent from here/.test(await notice()), 5_000);
       assert((await composerText(ctx)) === '/reset', `the box holds "${await composerText(ctx)}", not /reset`);
       assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-start' && /^\/(clear|reset|new)/.test(e.text)), 'a /clear command went to Claude as a turn');
-      // The notice's button is Continue in new session: a new session starts in a terminal, named after this one.
+      // The notice's button is Continue in new session, which by default (continueInNewSessionTarget) starts a new
+      // session in a new Chat here tab, sent a handoff of this one at once, and opens no terminal (SA-352).
+      const tip = await (await transcript(ctx)).$eval(button, (b) => b.getAttribute('data-tip') ?? b.getAttribute('title'));
+      assert(tip === 'Continue in a new Chat here tab, with a handoff of where this one left off', `the button's tooltip reads "${tip}"`);
       const since = events(ctx.s).at(-1).i + 1;
       await (await transcript(ctx)).click(button);
-      const term = await waitFor('the terminal stub to be run', () => events(ctx.s).find((e) => e.event === 'terminal-resume' && e.i >= since), 20_000);
-      assert(term.argv[0] === '--name' && term.argv[1] === `Continued: ${ctx.title}`, `the terminal did not continue the session: ${JSON.stringify(term.argv.slice(0, 2))}`);
+      const turn = await waitFor(
+        'the new Chat here session to be sent the handoff',
+        () => events(ctx.s).find((e) => e.i >= since && e.event === 'turn-start' && String(e.text).startsWith("I'm continuing work")),
+        30_000,
+      );
+      assert(turn.session !== ctx.id && String(turn.text).includes(`"${ctx.title}"`), `the handoff did not go to a new session about this one: ${turn.session}`);
+      const start = events(ctx.s).find((e) => e.i >= since && e.event === 'start' && e.session === turn.session);
+      assert(start && !start.args.includes('--resume'), `the handoff went to a resumed session: ${JSON.stringify(start?.args)}`);
+      assert(!events(ctx.s).some((e) => e.i >= since && e.event === 'terminal-resume'), 'a terminal opened as well');
     },
   },
   {

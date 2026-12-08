@@ -18,7 +18,7 @@ import { NewChatModeItem, newChatModeItems, settingValueFor } from './newChatMod
 import { isEmptyQuery, parseQuery } from './query';
 import { SessionInfo, SessionSource } from './sessionParser';
 import { defaultCopilotDir, defaultProjectsDir, defaultVsCodeUserDirs, SessionStore, SourceRoots, sortTime, writeCustomTitle } from './sessionStore';
-import { canResumeIn, CONTINUE_TARGETS, ContinueTarget, isClaude, sessionKey, SOURCE_IDS, SOURCES, sourceOf, toSources } from './sources';
+import { canResumeIn, continueFolderWarning, CONTINUE_TARGETS, ContinueTarget, isClaude, oneClickContinueTarget, sessionKey, SOURCE_IDS, SOURCES, sourceOf, toSources } from './sources';
 import { parseTranscriptFor } from './transcripts';
 import { OverviewPanel } from './overviewPanel';
 import { SidebarView } from './sidebarView';
@@ -561,6 +561,10 @@ export function activate(context: vscode.ExtensionContext): void {
       if (e.affectsConfiguration(`${CONFIG}.transcriptZoom`)) {
         transcripts.applyZoomSetting();
       }
+      // The sidebar's cards follow through refreshView below, as for any setting.
+      if (e.affectsConfiguration(`${CONFIG}.continueInNewSessionTarget`)) {
+        transcripts.applyContinueTarget();
+      }
       if (e.affectsConfiguration(`${CONFIG}.sources`)) {
         applySources();
       }
@@ -826,12 +830,16 @@ export function activate(context: vscode.ExtensionContext): void {
    * Claude Code extension's chat) use their own model pickers. 'chat-here' opens a new Claude Code session in a
    * transcript tab (as New Session, Chat Here does) in the session's folder, or the fallback newChatFolder gives, and
    * sends it the handoff at once; its agent is asked as newChatAgent asks, unless `overrides` names one.
+   * `oneClick`: the one-click Continue in New Session, which stays one click: no agent step (no `--agent`, as its
+   * terminal never had one), and a Chat here tab that cannot start Claude Code names the setting that sends it back to
+   * the session's own tool.
    */
   const continueInNewSession = async (
     session: SessionInfo,
     overrides: Overrides = {},
     target: ContinueTarget = sourceOf(session),
     request?: string,
+    oneClick = false,
   ): Promise<boolean> => {
     if (target === 'claude-chat' && !hasClaudeCode()) {
       vscode.window.showErrorMessage('The Claude Code extension (anthropic.claude-code) is not installed.');
@@ -839,8 +847,9 @@ export function activate(context: vscode.ExtensionContext): void {
     }
     const cwd = projectPath(session);
     const hasCwd = !!cwd && existsSync(cwd);
-    if (!hasCwd && target !== 'vscode-chat' && target !== 'claude-chat') {
-      vscode.window.showWarningMessage(`The session's folder no longer exists (${cwd || 'unknown'}). The new session starts in the default folder.`);
+    const folderWarning = continueFolderWarning(cwd, hasCwd, target);
+    if (folderWarning) {
+      vscode.window.showWarningMessage(folderWarning);
     }
     // Chat here: a tab needs a folder to start Claude Code in, and the agent it starts as, before anything is read.
     let chatHere: { cwd: string; agent?: string } | undefined;
@@ -850,7 +859,7 @@ export function activate(context: vscode.ExtensionContext): void {
       if (!folder) {
         return false;
       }
-      const agent = overrides.agent ? { name: overrides.agent } : await newChatAgent(folder, title);
+      const agent = overrides.agent || oneClick ? { name: overrides.agent } : await newChatAgent(folder, title);
       if (!agent) {
         return false;
       }
@@ -873,7 +882,7 @@ export function activate(context: vscode.ExtensionContext): void {
     const title = session.title.replace(/^(Continued: )+/, '');
     if (chatHere) {
       // Sent at once, as the CLIs send theirs: the session starts, and Claude summarises and waits (or takes the request).
-      const sent = await transcripts.openNew(chatHere.cwd, chatHere.agent, handoff);
+      const sent = await transcripts.openNew(chatHere.cwd, chatHere.agent, handoff, oneClick);
       if (sent === 'sent') {
         return true;
       }
@@ -1272,7 +1281,12 @@ export function activate(context: vscode.ExtensionContext): void {
       const s = toSession(arg);
       return !!s && typeof text === 'string' && sendMessage(s, text, target as ContinueTarget, mode === 'same' ? 'same' : 'handoff', pickModel === true);
     }),
-    vscode.commands.registerCommand('claudeSessions.continueInNewSession', withSession((s) => continueInNewSession(s))),
+    // The one-click (top bar, sidebar card and right-click, the /clear note): Chat here, or the session's own tool, as
+    // the continueInNewSessionTarget setting says.
+    vscode.commands.registerCommand(
+      'claudeSessions.continueInNewSession',
+      withSession((s) => continueInNewSession(s, {}, oneClickContinueTarget(sourceOf(s), config().get('continueInNewSessionTarget')), undefined, true)),
+    ),
     // From a transcript's ⌄ (`from` is 'transcript'), the picker also offers keep-warm, for a Claude Code session whose
     // cache can still be kept warm, and Copy Resume Command, Copy Log Path and Reveal Log.
     vscode.commands.registerCommand('claudeSessions.continueInNewSessionWithModel', (arg: unknown, from?: unknown) =>
