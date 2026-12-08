@@ -6220,6 +6220,13 @@ test('a temp folder with characters a shell acts on is refused before Send (with
     assert.equal(written(), 0, 'no message file');
     assert.match(state.errors.pop(), refusal);
 
+    // A short message with `!` (history expansion in bash and zsh) needs a file too, so it is refused the same way (SA-369).
+    r = await run(() => send('next please!'), [undefined, undefined]);
+    assert.equal(r.ok, false);
+    assert.equal(r.t, undefined, 'no terminal');
+    assert.equal(written(), 0, 'no message file');
+    assert.match(state.errors.pop(), refusal);
+
     // A short plain message needs no folder, so the temp folder does not matter.
     r = await run(() => send('next please'), [undefined, undefined]);
     assert.equal(r.ok, true);
@@ -6238,6 +6245,13 @@ test('a temp folder with characters a shell acts on is refused before Send (with
     assert.equal(r.ok, true);
     assert.equal(r.t, undefined, 'no new terminal');
     assert.deepEqual(copied, ['Say "again"']);
+    assert.equal(written(), 0, 'no message file');
+    assert.deepEqual(state.errors, []);
+    // So does one with `!` (SA-369).
+    r = await run(() => send('again!'), [undefined, undefined]);
+    assert.equal(r.ok, true);
+    assert.equal(r.t, undefined, 'no new terminal');
+    assert.deepEqual(copied, ['Say "again"', 'again!']);
     assert.equal(written(), 0, 'no message file');
     assert.deepEqual(state.errors, []);
 
@@ -6310,6 +6324,24 @@ test('a temp folder with characters a shell acts on is refused before Send (with
     assert.equal(r.ok, true);
     assert.equal(r.t.sent, undefined, 'argv, never sendText');
     assert.ok(r.t.shellArgs.includes('Say "next" for $HOME'));
+    assert.deepEqual(state.errors, []);
+
+    // With a safe temp folder, a short message with a character off the inline allowlist goes through the file, which
+    // carries it unchanged; the shell line names only the folder and the file (SA-369).
+    const safeTmp = path.join(root, 'safe-tmp');
+    fs.mkdirSync(safeTmp);
+    process.env.TMPDIR = process.env.TEMP = process.env.TMP = safeTmp;
+    for (const message of ['next please!', 'fix&calc', 'C:\\temp\\']) {
+      r = await run(() => send(message), [undefined, undefined]);
+      assert.equal(r.ok, true, message);
+      const line = r.t.sent;
+      const [, dir] = /--add-dir "([^"]+)"/.exec(line);
+      const [, file] = /-i "My next message is in (.+?\.md)\. Read it and do what it asks\."$/.exec(line);
+      assert.ok(file.startsWith(dir), message);
+      assert.ok(dir.startsWith(safeTmp), message);
+      assert.equal(fs.readFileSync(file, 'utf8'), message);
+      assert.ok(!line.includes(message), `${message} is not on the shell line`);
+    }
     assert.deepEqual(state.errors, []);
   } finally {
     restore();

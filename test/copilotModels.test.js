@@ -6,7 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
 const { EventEmitter } = require('events');
-const { CopilotChat, copilotChatArgs, copilotSessionName, copilotTerminalArgs, isCopilotModel, refusesModel, unsafeCopilotModel, unsafeHandoffFolder, unsafeShellPath } = require('../out/copilotChat');
+const { CopilotChat, copilotChatArgs, copilotMessageNeedsFile, copilotSessionName, INLINE_MESSAGE_MAX, copilotTerminalArgs, isCopilotModel, refusesModel, unsafeCopilotModel, unsafeHandoffFolder, unsafeShellPath } = require('../out/copilotChat');
 const { CopilotModelCatalog, parseCopilotModels } = require('../out/copilotModels');
 const { parseCopilotSession } = require('../out/copilotCliParser');
 const { chatStateMessage } = require('../out/chatView');
@@ -198,6 +198,38 @@ test('a handoff folder is typed into a shell only when no character in its path 
 
   assert.match(unsafeHandoffFolder('C:\\Users\\a$b\\Temp\\claude-sessions-handoffs', '$'), /^The temporary folder C:\\Users\\a\$b\\Temp\\claude-sessions-handoffs has "\$", which a shell could act on, so nothing is typed into a terminal and Copilot CLI is not started\. .*TEMP and TMP.*TMPDIR/);
   assert.match(unsafeHandoffFolder('/tmp/a\nb', '\n'), / has U\+000A, which /, 'a character that cannot be shown is named by its code point');
+});
+
+test('a short Copilot CLI message is typed inline only when every character is on the allowlist (SA-369)', () => {
+  const inline = [
+    'next please',
+    'Fix the parser, then run the tests; ok?',
+    "it's done (mostly) - see src/a.ts [line 3] @alex #12 a+b=c ~ok_x: yes.",
+    'Überprüfe café naïve',
+    'Владимир データ 中文 ١٢٣',
+    'fix,me',
+    'Jose\u0301',
+    'Ka\u02BBiulani',
+    'x'.repeat(INLINE_MESSAGE_MAX),
+  ];
+  for (const m of inline) {
+    assert.equal(copilotMessageNeedsFile(m), false, m);
+  }
+  const viaFile = [
+    'hi!', '!!', 'echo !$', 'a!b',
+    'C:\\temp', 'ends with \\', 'a\\\\b',
+    'say \u201Cnext\u201D', '\u201Enext\u201C', 'it\u2019s',
+    'fix&calc', 'a|b', 'a<b', 'a>b', 'a^b',
+    'say "next"', 'cost $5', '%PATH%', 'a`b', 'line\nbreak', 'cr\rhere', 'tab\there', 'a*b', 'a{b}', 'nul\0',
+    // Best-fit lookalikes, both the ANSI and the OEM sets, on every platform.
+    'a\u02BAb', 'a\u01C3b', 'a\u0300b', 'a\u02C6b', 'u\u0308b', 'a\u3007b', 'a\u20DDb',
+    // Emoji and joiners are not letters, so they go through the file too.
+    'ship it \u{1F680}', 'a\u200Db',
+    'x'.repeat(INLINE_MESSAGE_MAX + 1),
+  ];
+  for (const m of viaFile) {
+    assert.equal(copilotMessageNeedsFile(m), true, JSON.stringify(m));
+  }
 });
 
 test('Continue in Copilot CLI names the session with only characters no shell acts on', () => {
