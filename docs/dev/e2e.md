@@ -820,6 +820,12 @@ Throw to fail; `assert(ok, message)` is there for that. Things to know:
   a card waits beside an open diff editor, say. `click` then finds the frame again and retries, unless the click was
   already made, and `waitInTranscript(ctx, selector, what)` waits for an element the same way. Prefer them to the
   frame's own `waitForSelector` and `click`, which fail with "Frame was detached" when their frame goes.
+- **The pending part is redrawn on every streamed line.** While a reply streams, `#chat-live` gets new HTML with each
+  line, so a button in it (a queued bubble's Edit, Remove or Send now) is a new element each time. A Playwright click
+  can keep finding a button that is gone by the time it clicks, and times out on "element was detached from the DOM,
+  retrying". `queuedAction` in the chat area finds the button, checks that it shows and nothing covers it, and clicks
+  it in one `evaluate`, which no redraw can come between. Do the same for a button in the pending part that a scenario
+  presses mid-reply.
 - **Opening a transcript that is open already rebuilds its page.** A click on its sidebar card renders the page
   again, so the frame `openTranscript` hands back can be the old one, and a `$eval` on it then fails with "Cannot find
   context with specified id" (SA-243). Once the tab is open, use `transcript(ctx)` rather than opening it again, and

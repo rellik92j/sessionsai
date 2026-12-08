@@ -2926,10 +2926,43 @@ async function pastePlainTextFromMenu(ctx, before) {
 /** The queued bubbles in the pending part, by their text. */
 const queuedShown = async (ctx) => (await transcript(ctx)).$$eval('#chat-live .chat-pending.queued .bubble', (els) => els.map((el) => el.textContent || ''));
 
-/** Presses Edit or Remove on the queued bubble showing `text`; waits until that bubble has gone. */
+/**
+ * Presses Edit, Remove or Send now on the queued bubble showing `text`; waits until that bubble has gone.
+ *
+ * While a reply streams, the extension draws the whole pending part again on each new line, queued bubbles included
+ * (SA-254). A Playwright click finds the button, waits for it to hold still, then clicks, and a redraw in between leaves
+ * it holding a button that is gone ("element was detached from the DOM, retrying" until it times out). So the button is
+ * found and clicked in one step inside the page, where no redraw can come between, and only when it shows and nothing
+ * covers its middle, as a user's click needs. The page turns a bubble's buttons off once one is pressed, so a look that
+ * finds them off means an earlier try already pressed it (its answer lost to a rebuilt page) and it is not pressed again.
+ */
 async function queuedAction(ctx, text, action) {
-  const frame = await transcript(ctx);
-  await frame.locator('#chat-live .chat-pending.queued', { hasText: text }).locator(`button[data-queued="${action}"]`).click({ timeout: 5_000 });
+  let state = '';
+  await waitFor(
+    `${action} on "${text}" to be pressed`,
+    async () => {
+      state = await (await transcript(ctx)).evaluate(
+        ([want, act]) => {
+          const bubble = [...document.querySelectorAll('#chat-live .chat-pending.queued')].find((el) => (el.querySelector('.bubble')?.textContent || '').includes(want));
+          const b = bubble?.querySelector(`button[data-queued="${act}"]`);
+          if (!b) return 'no button';
+          if (b.disabled) return 'pressed';
+          b.scrollIntoView({ block: 'nearest' });
+          const r = b.getBoundingClientRect();
+          if (!r.width || !r.height) return 'hidden';
+          const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+          if (!top || !b.contains(top)) return 'covered';
+          b.click();
+          return 'pressed';
+        },
+        [text, action],
+      );
+      return state === 'pressed';
+    },
+    5_000,
+  ).catch((err) => {
+    throw new Error(`${err.message}; the button was last ${state || 'not looked at'}`);
+  });
   await waitFor(`"${text}" to leave the queue`, async () => !(await queuedShown(ctx)).some((t) => t.includes(text)), 5_000);
 }
 
