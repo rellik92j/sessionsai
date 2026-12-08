@@ -55,7 +55,7 @@ export interface SessionInsights {
   pullRequests: string[];
   /** The todo list as the session last left it. */
   todos: Todo[];
-  /** Skills Claude loaded with the Skill tool, with how often. */
+  /** Skills Claude loaded with the Skill tool or the user typed as /name (Claude Code), with how often. */
   skills: { name: string; count: number }[];
   /** Slash commands typed as prompts ("/model", "/start-change …"), by name. */
   commands: { name: string; count: number }[];
@@ -235,6 +235,11 @@ export function collectInsights(entries: TranscriptEntry[]): SessionInsights {
       const cmd = /^\/([\w:.-]+)/.exec(text);
       if (cmd) {
         bump(commands, cmd[1], () => ({ name: `/${cmd[1]}`, count: 0 }));
+      }
+      // A skill the user typed as /name counts as a skill too, as well as a command.
+      const typed = e.typedSkill;
+      if (typed) {
+        bump(skills, typed, () => ({ name: typed, count: 0 }));
       }
       if (text) {
         prompts.push({ index, text, turn: e.turn });

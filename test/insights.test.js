@@ -175,6 +175,49 @@ test('parseSession records changed files, skills and successful commits for sear
   assert.equal(s.commitCount, 1);
 });
 
+const typedSkillsLog = () => fs.readFileSync(path.join(__dirname, 'fixtures', 'claude-code', 'typed-skills.jsonl'), 'utf8');
+
+test('parseSession counts a skill the user typed as /name, but not a built-in command', () => {
+  const s = parseSession(typedSkillsLog(), 'f', 'p', 'id');
+  // Typed /ship-change (then loaded again with the Skill tool: once), typed /plug:tool-skill, Skill-tool review-notes.
+  // Not /model or /clear (no load), /init (its meta text is no skill load), /deploy-notes (a prompt came next), nor
+  // the stray load no command came before.
+  assert.deepEqual(s.skills, ['ship-change', 'plug:tool-skill', 'review-notes']);
+  const { parseQuery, fieldsMatch } = require('../out/query');
+  const ok = (q) => fieldsMatch(parseQuery(q), s);
+  assert.ok(ok('skill:ship-change'));
+  assert.ok(ok('skill:tool-skill'));
+  assert.ok(!ok('-skill:ship'));
+  for (const q of ['skill:clear', 'skill:model', 'skill:init', 'skill:deploy', 'skill:stray']) {
+    assert.ok(!ok(q), q);
+  }
+});
+
+test('a typed skill counts only when its load comes right after the command', () => {
+  const cmd = (name) => user(`<command-message>${name}</command-message>\n<command-name>/${name}</command-name>`);
+  const load = (name, extra = {}) => ({ ...user([{ type: 'text', text: `Base directory for this skill: C:\\repo\\.claude\\skills\\${name}\n\n# ${name}` }]), isMeta: true, ...extra });
+  const skillsOf = (...recs) => parseSession(jsonl(...recs), 'f', 'p', 'id').skills;
+  assert.deepEqual(skillsOf(cmd('a'), load('a')), ['a']);
+  // A Skill-tool load carries its call's id: it is no typed skill.
+  assert.deepEqual(skillsOf(cmd('a'), load('a', { sourceToolUseID: 'toolu_x' })), []);
+  // A reply between the two: the command loaded nothing.
+  assert.deepEqual(skillsOf(cmd('a'), { type: 'assistant', message: { id: 'm1', role: 'assistant', content: [{ type: 'text', text: 'ok' }] } }, load('a')), []);
+  // Not meta: a prompt that happens to start with the same words.
+  assert.deepEqual(skillsOf(cmd('a'), user('Base directory for this skill: x')), []);
+});
+
+test('the details panel lists typed skills with Skill-tool ones, and still lists every command', () => {
+  const entries = parseTranscript(typedSkillsLog());
+  assert.deepEqual(
+    entries.filter((e) => e.typedSkill).map((e) => e.typedSkill),
+    ['ship-change', 'plug:tool-skill'],
+  );
+  const ins = collectInsights(entries);
+  const counts = Object.fromEntries(ins.skills.map((s) => [s.name, s.count]));
+  assert.deepEqual(counts, { 'ship-change': 2, 'plug:tool-skill': 1, 'review-notes': 1 });
+  assert.deepEqual(ins.commands.map((c) => c.name).sort(), ['/clear', '/deploy-notes', '/init', '/model', '/plug:tool-skill', '/ship-change']);
+});
+
 test('file:, skill: and has: search filters', () => {
   const { parseQuery, fieldsMatch, isEmptyQuery } = require('../out/query');
   const s = { changedFiles: ['C:\\repo\\src\\Auth.ts'], skills: ['ship-change'], commitCount: 2 };

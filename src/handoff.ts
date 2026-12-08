@@ -4,7 +4,7 @@
 import * as os from 'os';
 import * as path from 'path';
 import { isInside } from './format';
-import { classifyUserContent, records, SessionInfo, TranscriptEntry } from './sessionParser';
+import { classifyUserContent, commandSkillName, isTypedSkillLoad, records, SessionInfo, TranscriptEntry } from './sessionParser';
 import { SessionSource, SOURCES, sourceOf } from './sources';
 
 export interface HandoffFacts {
@@ -38,9 +38,6 @@ const MIN_FINAL_REPLY = 200;
 
 /** A last prompt shorter than this gets the prompt before it too. */
 const SHORT_PROMPT = 300;
-
-/** How Claude Code opens the message that loads a skill, whether Claude invoked it or the user typed /name. */
-const SKILL_LOAD = /^Base directory for this skill:/;
 
 /**
  * A prompt asking for a handoff to be written: "create and save a handoff.md for this session", "write a hand-off
@@ -205,8 +202,8 @@ export function collectHandoffFacts(text: string): HandoffFacts {
     }
     const content = r.message?.content;
     if (r.isMeta) {
-      if (command && r.type === 'user' && !r.sourceToolUseID && SKILL_LOAD.test(contentText(content))) {
-        skills.add(command.split(/\s/)[0].replace(/^\//, ''));
+      if (command && isTypedSkillLoad(r)) {
+        skills.add(commandSkillName(command));
         newPrompt(command);
         handoff.prompt(command);
         handoff.skill(command.split(/\s/)[0]);

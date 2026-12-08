@@ -88,7 +88,7 @@ Click the **?** in the search box for a list of the filters below. Click one to 
 | `redis OR postgres` | sessions containing either word |
 | `source:copilot` or `-source:chat` | sessions from one tool, or all but one (`claude`, `copilot`, `chat`) |
 | `file:auth.ts` | Claude Code and Copilot CLI sessions that changed a file whose path contains `auth.ts` (`file:src/auth` works too) |
-| `skill:ship` | Claude Code and Copilot CLI sessions that used a skill whose name contains `ship` |
+| `skill:ship` | Claude Code and Copilot CLI sessions that used a skill whose name contains `ship`, whether Claude loaded it or, in Claude Code, you typed it as `/ship-change` (Claude Code's own bundled skills, such as `/simplify`, count only when Claude loads them) |
 | `has:commits`, `has:pr`, `has:edits` | Claude Code and Copilot CLI sessions that made a commit, opened a pull request or changed files; `-has:…` for the opposite |
 
 VS Code chats never match `file:`, `skill:` or `has:`, and always match their `-` forms.
