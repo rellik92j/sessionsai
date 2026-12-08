@@ -9,6 +9,7 @@ import { EFFORTS, unsafeClaudeSessionId, userSetValue } from './claudeChat';
 import { claudeDefaults, settingsFiles } from './claudeSettings';
 import { e2eEnv, honourE2eEnv } from './e2eEnv';
 import {
+  copilotMessageNeedsFile,
   copilotModelInputError,
   copilotSessionName,
   copilotTerminalArgs,
@@ -724,15 +725,16 @@ export function activate(context: vscode.ExtensionContext): void {
     if (!isClaude(session) && refusesUnsafeCopilotModel(overrides.model)) {
       return false;
     }
-    // A Copilot CLI message that won't survive shell quoting goes in a file, whose folder is typed into the shell too:
-    // a temp folder a shell would act on is refused here, before any chat ends. A short plain message needs no folder,
-    // and neither does one for a session whose terminal is still open: resume() puts that on the clipboard.
+    // A Copilot CLI message with any character a shell could act on (copilotMessageNeedsFile) goes in a file, whose
+    // folder is typed into the shell too: a temp folder a shell would act on is refused here, before any chat ends. A
+    // short plain message needs no folder, and neither does one for a session whose terminal is still open: resume()
+    // puts that on the clipboard.
     const key = sessionKey(session);
     const isOpen = () => {
       const t = sessionTerminals.get(key);
       return !!t && t.exitStatus === undefined;
     };
-    const needsFile = !isClaude(session) && (/["\r\n%`$]/.test(message) || message.length > 500);
+    const needsFile = !isClaude(session) && copilotMessageNeedsFile(message);
     let messageDir: string | undefined;
     if (needsFile && !isOpen()) {
       messageDir = copilotHandoffDir();
@@ -1072,7 +1074,9 @@ export function activate(context: vscode.ExtensionContext): void {
       quote(dir),
       ...(overrides.model ? ['--model', quote(overrides.model)] : []),
       ...(overrides.effort ? ['--reasoning-effort', overrides.effort] : []),
-      // The title comes from session data, so it is cut down to characters no shell acts on (copilotSessionName).
+      // The title comes from session data, so it is cut down to characters no shell acts on (copilotSessionName). It
+      // keeps `/`, which Git Bash rewrites in an argument that looks like a path; the name is safe only because it
+      // always starts with "Continued: " (SESSION_NAME_PREFIX, pinned by a unit test).
       '--name',
       quote(copilotSessionName(title)),
       '-i',
