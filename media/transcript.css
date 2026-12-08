@@ -468,6 +468,22 @@ body.rewind-on .msg-rewind[aria-disabled="true"]:focus-visible { opacity: 0.35; 
 /* A prompt's images: thumbnails whose bytes the page asks for as they come into view; a click opens one full size. */
 .prompt-images { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
 .prompt-images:first-child { margin-top: 0; }
+/* The editor context a prompt went with (SA-345): chips under its text, in place of the blocks Claude got. */
+.prompt-context { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.prompt-context:first-child { margin-top: 0; }
+.prompt-context-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 0 8px;
+  border-radius: 10px;
+  border: 1px solid var(--hairline);
+  font-size: 12px;
+  color: var(--muted);
+}
+.prompt-context-chip .codicon { font-size: 12px; flex: none; }
+.prompt-context-chip > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .prompt-image {
   width: 120px;
   height: 90px;
@@ -1338,6 +1354,44 @@ body.has-composer .fab { bottom: calc(var(--composer-h, 110px) + 12px); }
 }
 .chat-images { display: flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); }
 .chat-images .codicon { font-size: 12px; }
+
+/* The editor context that goes with the next Chat here message (SA-345): one chip, the file and its lines, with ×. */
+.composer-context { display: flex; margin: 0 0 8px; min-width: 0; }
+.composer-context[hidden] { display: none; }
+.composer-context-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 1px 2px 1px 8px;
+  border-radius: 10px;
+  border: 1px solid var(--vscode-input-border, var(--hairline));
+  background: var(--subtle);
+  font-size: 12px;
+  color: var(--muted);
+}
+.composer-context-chip .codicon { font-size: 12px; flex: none; }
+/* What was typed keeps the context back (a slash command, an @ mention): struck through, and the tooltip says why. */
+.composer-context-chip.held { opacity: 0.6; }
+.composer-context-chip.held .composer-context-label { text-decoration: line-through; }
+.composer-context-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.composer-context-dismiss {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+.composer-context-dismiss:hover { background: var(--vscode-toolbar-hoverBackground, var(--hairline)); color: var(--vscode-foreground); }
+.composer-context-dismiss:focus-visible { outline: 1px solid var(--vscode-focusBorder); }
 .composer-box textarea {
   flex: 1;
   min-width: 0;

@@ -1,0 +1,103 @@
+// Follows the last text editor for Chat here's editor context (SA-345): which file it shows and what is selected in it.
+// A transcript tab is a webview, so focusing it leaves no active text editor: the last one is kept, as Claude Code's
+// own IDE integration keeps the last selection. Each change gets a number, so a send names the snapshot its chip showed.
+import * as vscode from 'vscode';
+import { EditorSnapshot, sameSnapshot, snapshotOf } from './editorContext';
+
+/** How long the tracker waits for the selection to settle before it says it changed. */
+const SETTLE_MS = 150;
+/** How many snapshots are kept by number, for a send that names one the chip showed a moment ago. */
+const KEPT = 8;
+
+export class EditorTracker implements vscode.Disposable {
+  private readonly subscriptions: vscode.Disposable[] = [];
+  /** The current snapshot's number, 0 for none. */
+  private current = 0;
+  private seq = 0;
+  private readonly kept = new Map<number, { snapshot: EditorSnapshot; doc: vscode.TextDocument }>();
+  private timer: NodeJS.Timeout | undefined;
+
+  constructor(private readonly onChange: () => void) {
+    const w = vscode.window;
+    this.subscriptions.push(
+      // Undefined (a webview took focus) and editors Chat here cannot name (output, a diff's git side) keep the last one.
+      w.onDidChangeActiveTextEditor((e) => e && this.look(e)),
+      w.onDidChangeTextEditorSelection((e) => this.look(e.textEditor)),
+      vscode.workspace.onDidCloseTextDocument((doc) => {
+        if (this.kept.get(this.current)?.doc === doc && this.set(undefined)) {
+          this.onChange();
+        }
+      }),
+    );
+    if (w.activeTextEditor) {
+      this.take(w.activeTextEditor);
+    }
+  }
+
+  /** The current snapshot's number (0 for none) and the snapshot. */
+  get now(): { id: number; snapshot?: EditorSnapshot } {
+    return { id: this.current, snapshot: this.kept.get(this.current)?.snapshot };
+  }
+
+  /** The snapshot numbered `id`, if it is one of the last few. */
+  snapshot(id: number): EditorSnapshot | undefined {
+    return this.kept.get(id)?.snapshot;
+  }
+
+  private look(editor: vscode.TextEditor): void {
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => {
+      if (this.take(editor)) {
+        this.onChange();
+      }
+    }, SETTLE_MS);
+    this.timer.unref?.();
+  }
+
+  /** Takes the editor's snapshot; true when it changed. An editor that gives none leaves the last one. */
+  private take(editor: vscode.TextEditor): boolean {
+    const snap = snapshotOf(editor as unknown as Parameters<typeof snapshotOf>[0], (uri) => notebookOf(uri as unknown as vscode.Uri));
+    if (!snap) {
+      return false;
+    }
+    return this.set(snap, editor.document);
+  }
+
+  private set(snapshot: EditorSnapshot | undefined, doc?: vscode.TextDocument): boolean {
+    if (sameSnapshot(snapshot, this.kept.get(this.current)?.snapshot)) {
+      return false;
+    }
+    if (!snapshot || !doc) {
+      this.current = 0;
+      return true;
+    }
+    this.current = ++this.seq;
+    this.kept.set(this.current, { snapshot, doc });
+    for (const id of this.kept.keys()) {
+      if (this.kept.size <= KEPT) {
+        break;
+      }
+      this.kept.delete(id);
+    }
+    return true;
+  }
+
+  dispose(): void {
+    clearTimeout(this.timer);
+    this.subscriptions.forEach((s) => s.dispose());
+  }
+}
+
+/** The notebook a cell's document belongs to, with the cell's number from 1: only a notebook saved as a file. */
+function notebookOf(uri: vscode.Uri): { file: string; cell: number } | undefined {
+  for (const nb of vscode.workspace.notebookDocuments ?? []) {
+    if (nb.uri.scheme !== 'file') {
+      continue;
+    }
+    const cell = nb.getCells().find((c) => c.document.uri.toString() === uri.toString());
+    if (cell) {
+      return { file: nb.uri.fsPath, cell: cell.index + 1 };
+    }
+  }
+  return undefined;
+}

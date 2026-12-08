@@ -215,6 +215,9 @@ function fakeVscode(state) {
         return disposable;
       },
       onDidChangeWorkspaceFolders: () => disposable,
+      // A test fires state.closeDocument as if a document had closed (Chat here's editor context, SA-345).
+      onDidCloseTextDocument: (state.closeDocument = new EventEmitter()).event,
+      notebookDocuments: [],
       // Providers are kept by scheme, so a test can read a virtual document the extension serves.
       registerTextDocumentContentProvider: (scheme, provider) => (((state.contentProviders ??= {})[scheme] = provider), disposable),
       // The open documents a test lists in state.textDocuments.
@@ -241,6 +244,12 @@ function fakeVscode(state) {
       // A test fires these as if the window lost focus or another terminal became the active one.
       onDidChangeWindowState: (state.windowState = new EventEmitter()).event,
       onDidChangeActiveTerminal: (state.activeTerminal = new EventEmitter()).event,
+      // The text editor a test sets in state.activeTextEditor, and these fired as if it changed or its selection did.
+      get activeTextEditor() {
+        return state.activeTextEditor;
+      },
+      onDidChangeActiveTextEditor: (state.activeEditor = new EventEmitter()).event,
+      onDidChangeTextEditorSelection: (state.editorSelection = new EventEmitter()).event,
       // `shown` counts show() calls; `sent` is the last sendText and `typed` every one; `terminal` is the object
       // returned, so a test can close it (exitStatus). dispose() closes it as an extension would (no exit code).
       createTerminal: (options) => {
@@ -8503,6 +8512,148 @@ setInterval(() => {}, 1000);
     cp.spawn = realSpawn;
     if (savedEnv === undefined) delete process.env.CLAUDE_CODE_EFFORT_LEVEL;
     else process.env.CLAUDE_CODE_EFFORT_LEVEL = savedEnv;
+    await stopStandInsAndRemove(root, spawned.map((s) => s.child));
+  }
+});
+
+test('Chat here sends the last editor\'s file and selected lines with a message, as the chip showed them (SA-345)', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-editor-context-'));
+  const projectsDir = path.join(root, 'claude');
+  const repo = path.join(root, 'repo');
+  const ID = '8a8a8a8a-1111-4222-8333-944455556690';
+  // A stand-in for claude.exe: records its stdin and ends each turn with a result.
+  const standIn = path.join(root, 'stand-in.js');
+  fs.writeFileSync(
+    standIn,
+    `const fs = require('fs');
+const stdinLog = ${JSON.stringify(root)} + '/stdin-' + process.pid + '.log';
+let buf = '';
+const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+process.stdin.on('data', (d) => {
+  buf += d;
+  let i;
+  while ((i = buf.indexOf('\\n')) >= 0) {
+    const line = buf.slice(0, i);
+    buf = buf.slice(i + 1);
+    fs.appendFileSync(stdinLog, line + '\\n');
+    if (JSON.parse(line).type === 'user') out({ type: 'result', subtype: 'success', is_error: false, result: 'ok', duration_ms: 5 });
+  }
+});
+process.stdin.on('end', () => setTimeout(() => process.exit(0), 50));
+setInterval(() => {}, 1000);
+`,
+  );
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const spawned = [];
+  cp.spawn = (exe, args, opts) => {
+    if (exe !== process.execPath || !args.includes('--input-format')) {
+      return realSpawn(exe, args, opts);
+    }
+    const child = realSpawn(process.execPath, [standIn], opts);
+    spawned.push({ args, child });
+    return child;
+  };
+  try {
+    fs.mkdirSync(repo, { recursive: true });
+    const file = path.join(repo, 'src', 'demo.js');
+    const doc = { uri: { scheme: 'file', fsPath: file, path: '/src/demo.js' }, getText: () => 'function beta() {}\nfunction gamma() {}\n' };
+    // Lines 2 and 3 picked with Shift+Down: the selection ends at the start of line 4, which is not in it.
+    const editor = { document: doc, selection: { start: { line: 1, character: 0 }, end: { line: 3, character: 0 }, isEmpty: false } };
+    const old = new Date(Date.now() - 60_000);
+    writeSession(path.join(projectsDir, 'C--repo'), ID, [
+      { type: 'user', message: { content: 'Start the editor context test' }, cwd: repo, uuid: 'ec-1', timestamp: old.toISOString() },
+      { type: 'assistant', message: { id: 'm1', model: 'claude-opus-5-5', content: [{ type: 'text', text: 'Ready.' }] }, uuid: 'ec-2', timestamp: old.toISOString() },
+    ]);
+    fs.utimesSync(path.join(projectsDir, 'C--repo', `${ID}.jsonl`), old, old);
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none'), claudeCommand: process.execPath },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+      activeTextEditor: editor,
+    };
+    await activateWithSidebar(state);
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ID}` });
+    const panel = state.panels[0];
+    assert.match(panel.webview.html, /id="composer-context"/);
+    const posted = (type) => state.panelPosts.filter((m) => m.type === type);
+    const stdin = (n) => {
+      const f = path.join(root, `stdin-${spawned[n].child.pid}.log`);
+      return fs.existsSync(f) ? fs.readFileSync(f, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+    };
+    const sentUsers = () => stdin(0).filter((m) => m.type === 'user').map((m) => m.message.content);
+
+    // The page loads: its chip names the file as the session's folder does, and the lines.
+    await panel.onMessage({ command: 'pageLoaded' });
+    const chip = posted('editorContext').at(-1);
+    assert.equal(chip.label, 'src/demo.js:2-3');
+    assert.ok(chip.id > 0);
+    assert.match(chip.title, /lines 2 to 3 of .*demo\.js/);
+
+    // Focusing the transcript tab leaves no active text editor: the last one's context stays.
+    state.activeTextEditor = undefined;
+    state.activeEditor.fire(undefined);
+    await new Promise((r) => setTimeout(r, 300));
+    await panel.onMessage({ command: 'pageLoaded' });
+    assert.deepEqual(posted('editorContext').at(-1), chip);
+
+    // Sent with the chip's number: the typed text, then Claude Code's own selection block.
+    await panel.onMessage({ command: 'chatSend', text: 'What does this do?', context: chip.id });
+    await waitFor(() => spawned.length === 1 && sentUsers().length === 1 && posted('chatState').at(-1)?.busy === false, 'the first turn to end');
+    assert.deepEqual(sentUsers()[0], [
+      { type: 'text', text: 'What does this do?' },
+      {
+        type: 'text',
+        text: '<ide_selection>The user selected the lines 2 to 3 from src/demo.js:\nfunction beta() {}\nfunction gamma() {}\n\n\nThis may or may not be related to the current task.</ide_selection>',
+      },
+    ]);
+    // The pending bubble shows the chip, not the block.
+    const live = posted('chatLive').map((m) => m.html).join('');
+    assert.match(live, /prompt-context-chip[^>]*><i[^>]*><\/i><span>src\/demo\.js:2-3<\/span>/);
+    assert.doesNotMatch(live, /ide_selection/);
+
+    // Dismissed (no number), a slash command, or an @ mention (Claude Code reads one only in a message of text alone):
+    // the message goes as typed.
+    await panel.onMessage({ command: 'chatSend', text: 'again' });
+    await waitFor(() => sentUsers().length === 2 && posted('chatState').at(-1)?.busy === false, 'the second turn to end');
+    await panel.onMessage({ command: 'chatSend', text: '/review now', context: chip.id });
+    await waitFor(() => sentUsers().length === 3 && posted('chatState').at(-1)?.busy === false, 'the third turn to end');
+    await panel.onMessage({ command: 'chatSend', text: 'Compare with @notes.txt', context: chip.id });
+    await waitFor(() => sentUsers().length === 4 && posted('chatState').at(-1)?.busy === false, 'the fourth turn to end');
+    assert.deepEqual(sentUsers().slice(1), ['again', '/review now', 'Compare with @notes.txt']);
+
+    // Another file, nothing selected: a new number, the file alone. Closing it clears the chip.
+    const other = { document: { uri: { scheme: 'file', fsPath: path.join(repo, 'README.md'), path: '/README.md' }, getText: () => '' }, selection: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 }, isEmpty: true } };
+    state.editorSelection.fire({ textEditor: other });
+    await waitFor(() => posted('editorContext').at(-1).label === 'README.md', 'the chip to follow the other file');
+    assert.ok(posted('editorContext').at(-1).id > chip.id);
+    // An output panel, say, names no file: the last one stays.
+    state.activeEditor.fire({ document: { uri: { scheme: 'output', fsPath: 'x', path: 'x' }, getText: () => 'log' }, selection: { start: { line: 0, character: 0 }, end: { line: 0, character: 3 }, isEmpty: false } });
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(posted('editorContext').at(-1).label, 'README.md');
+    state.closeDocument.fire(other.document);
+    assert.deepEqual(posted('editorContext').at(-1), { type: 'editorContext', id: 0 });
+    state.editorSelection.fire({ textEditor: editor });
+    await waitFor(() => posted('editorContext').at(-1).label === 'src/demo.js:2-3', 'the chip to come back');
+
+    // The setting off: the chip goes, and a number the page still had sends nothing.
+    state.config.chatEditorContext = false;
+    state.changeConfig('chatEditorContext');
+    assert.deepEqual(posted('editorContext').at(-1), { type: 'editorContext', id: 0 });
+    await panel.onMessage({ command: 'chatSend', text: 'off now', context: chip.id });
+    await waitFor(() => sentUsers().length === 5, 'the fifth message');
+    assert.equal(sentUsers()[4], 'off now');
+
+    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
+    assert.deepEqual(state.errors, []);
+  } finally {
+    cp.spawn = realSpawn;
     await stopStandInsAndRemove(root, spawned.map((s) => s.child));
   }
 });

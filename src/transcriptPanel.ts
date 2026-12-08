@@ -38,6 +38,7 @@ import {
   REWIND_QUEUED_REASON,
   resolveClaudeExecutable,
   resolveExecutable,
+  SentContext,
   SessionChat,
   startingPermissionMode,
   userSetValue,
@@ -47,7 +48,9 @@ import { REWIND_BOTH, REWIND_ELSEWHERE_REASON, REWIND_TERMINAL_REASON, REWIND_TI
 import { hoverDelay, hoverDelayAttr } from './tooltips';
 import { ReduceMotion, reduceMotionClass, reduceMotionSetting } from './motion';
 import { aliasResolvesTo, canonicalModel, claudeDefaults, ClaudeDefaults, effortCap, managedEffort, ModelReport, ownDefaults, ownDefaultsWanted, settingsFiles } from './claudeSettings';
-import { chatModes, chatSpeaker, chatStateMessage, liveTodos, NoticeButton, renderLive, renderTodos } from './chatView';
+import { chatModes, chatSpeaker, chatStateMessage, contextChips, liveTodos, NoticeButton, renderLive, renderTodos } from './chatView';
+import { contextBlocks, contextLabel, contextTitle, holdsContextBack, ideContextLabel, ideContextPlaceholder } from './editorContext';
+import { EditorTracker } from './editorTracker';
 import { COPILOT_EXECUTABLE, CopilotChat, DEFAULT_COPILOT_MODE, copilotModelInputError, isCopilotMode, isCopilotModel, unsafeCopilotModel } from './copilotChat';
 import { COPILOT_MODELS_MAX_BYTES, COPILOT_MODELS_TIMEOUT_MS, CopilotModelCatalog, type CopilotModelList } from './copilotModels';
 import { shortModelName } from './modelNames';
@@ -1102,6 +1105,8 @@ export class TranscriptPanels {
   private readonly terminalOut = new Map<string, TerminalOut>();
   /** Looks at those terminals for an exit while any is out: a process can exit and leave its terminal open. */
   private terminalOutPoll?: NodeJS.Timeout;
+  /** Follows the last text editor for Chat here's editor context (SA-345), while claudeSessions.chatEditorContext is on. */
+  private editorTracker?: EditorTracker;
 
   constructor(
     private readonly extensionUri: vscode.Uri,
@@ -1153,6 +1158,7 @@ export class TranscriptPanels {
       }
     });
     vscode.window.onDidChangeActiveTerminal(() => this.focusMovedElsewhere());
+    this.applyEditorContextSetting();
   }
 
   /** The reader put the keyboard somewhere other than a transcript tab (the sidebar calls it on a click or key). */
@@ -1915,6 +1921,57 @@ export class TranscriptPanels {
     }
   }
 
+  /**
+   * Starts or stops following the last text editor for Chat here's editor context (claudeSessions.chatEditorContext,
+   * SA-345), and tells the open tabs: with the setting off, no chip shows and nothing is sent.
+   */
+  applyEditorContextSetting(): void {
+    const on = vscode.workspace.getConfiguration('claudeSessions').get<boolean>('chatEditorContext', true) !== false;
+    if (on && !this.editorTracker) {
+      this.editorTracker = new EditorTracker(() => this.postEditorContexts());
+    } else if (!on && this.editorTracker) {
+      this.editorTracker.dispose();
+      this.editorTracker = undefined;
+    }
+    this.postEditorContexts();
+  }
+
+  private postEditorContexts(): void {
+    for (const tab of this.tabs()) {
+      this.postEditorContext(tab);
+    }
+  }
+
+  /** The chip a Chat here tab's message box shows: the last editor's file and lines, as this session's folder names them. */
+  private postEditorContext(tab: TranscriptTab): void {
+    if (tab.run || tab.disposed || !isClaude(tab.session) || !canChatHere(tab.session)) {
+      return;
+    }
+    const now = this.editorTracker?.now;
+    const label = contextLabel(now?.snapshot, projectPath(tab.session));
+    panelPost(tab, label ? { type: 'editorContext', id: now!.id, label, title: contextTitle(now!.snapshot) } : { type: 'editorContext', id: 0 });
+  }
+
+  /**
+   * The editor context a Chat here message goes with: the snapshot numbered `id`, the one its chip showed, as text
+   * blocks for this session's folder. None for a slash command or a message with an `@` mention (holdsContextBack), with
+   * the setting off, or for a number no longer kept.
+   */
+  private sentContext(tab: TranscriptTab, id: unknown, text: string): SentContext | undefined {
+    if (typeof id !== 'number' || id <= 0 || !this.editorTracker || holdsContextBack(text) || !isClaude(tab.session)) {
+      return undefined;
+    }
+    const snapshot = this.editorTracker.snapshot(id);
+    const cwd = projectPath(tab.session);
+    const blocks = contextBlocks(snapshot, cwd);
+    const label = contextLabel(snapshot, cwd);
+    if (!blocks.length || !label) {
+      logChat(`${tab.session.id.slice(0, 8)} Editor context ${id} is no longer kept: the message goes without it.`);
+      return undefined;
+    }
+    return { blocks, label };
+  }
+
   /** Applies a changed `workbench.reduceMotion` (VS Code's Reduce Motion) to the open tabs without rebuilding them. */
   applyReduceMotion(): void {
     const value = reduceMotionSetting();
@@ -2256,6 +2313,8 @@ export class TranscriptPanels {
         for (const back of tab.run ? tab.runUnsent ?? [] : []) {
           panelPost(tab, { type: 'runMessageUnsent', ...back });
         }
+        // The message box's editor context chip (SA-345): a page drawn anew starts without it.
+        this.postEditorContext(tab);
         return;
       }
       if (msg?.command === 'zoom') {
@@ -2437,10 +2496,13 @@ export class TranscriptPanels {
           // A mode the page showed from before its last pick the tab has handled is stale, and is no pick (SA-257): the
           // turn runs in the picked mode.
           const stale = typeof msg.modeSeq === 'number' && msg.modeSeq < (tab.chatModeSeq ?? 0);
+          // The editor context its chip showed (SA-345), by number; none when the chip was dismissed or not shown.
+          const context = this.sentContext(tab, msg.context, text);
+          const message: ChatMessage = { text, ...(typeof images !== 'string' && images.length ? { images } : {}), ...(context ? { context: context.blocks, contextLabel: context.label } : {}) };
           const ok =
             typeof images !== 'string' &&
             (!!text.trim() || images.length > 0) &&
-            (await this.chatSend(tab, images.length ? { text, images } : { text }, stale ? undefined : msg.permissionMode, accepted));
+            (await this.chatSend(tab, message, stale ? undefined : msg.permissionMode, accepted));
           e2eRecord({ event: 'chat-send-done', session: tab.session.id, ok: !!ok, answered });
           if (ok) {
             accepted();
@@ -2807,7 +2869,7 @@ export class TranscriptPanels {
       this.hooks.rememberTarget?.(sourceOf(session), 'here');
     }
     for (const t of texts) {
-      chat.send(t.text, t.images);
+      chat.send(t.text, t.images, t.context && t.contextLabel ? { blocks: t.context, label: t.contextLabel } : undefined);
     }
     if (remote) {
       chat.setRemoteControl?.(true);
@@ -4179,6 +4241,8 @@ export class TranscriptPanels {
     }
     clearInterval(this.usageLookTimer);
     clearInterval(this.terminalOutPoll);
+    this.editorTracker?.dispose();
+    this.editorTracker = undefined;
     for (const out of this.terminalOut.values()) {
       clearTimeout(out.timer);
     }
@@ -5828,8 +5892,20 @@ function renderEntry(
   if (e.role === 'user') {
     const images = e.images ?? [];
     // The thumbnails stand in for the parser's "[image]" placeholder; a thumbnail that cannot be drawn shows it instead.
-    const parts = images.length ? e.parts.filter((p) => !(p.kind === 'text' && p.text === imagesLabel(images.length))) : e.parts;
-    const body = renderParts(parts, 'user', showThinking) + renderPromptImages(images);
+    let parts = images.length ? e.parts.filter((p) => !(p.kind === 'text' && p.text === imagesLabel(images.length))) : e.parts;
+    // The editor context that went with it (SA-345) shows as chips; for a prompt of context alone they stand in for the
+    // parser's placeholder text too.
+    const context = e.context ?? [];
+    if (context.length) {
+      parts = parts.filter((p) => !(p.kind === 'text' && p.text === ideContextPlaceholder(context)));
+    }
+    const chips = contextChips(
+      context.map((c) => ({
+        label: ideContextLabel(c),
+        title: c.lines ? `Sent with the message: ${c.lines[0] === c.lines[1] ? `line ${c.lines[0]}` : `lines ${c.lines[0]} to ${c.lines[1]}`} of ${c.path}, and their text` : `Sent with the message: the name of the open file, ${c.path}`,
+      })),
+    );
+    const body = renderParts(parts, 'user', showThinking) + renderPromptImages(images) + chips;
     const queued = e.relayed
       ? '<span class="pill relayed" title="Passed on by the main session while this subagent was working. The subagent read it at its next step."><i class="codicon codicon-mail"></i>passed on mid-run</span>'
       : e.queued
@@ -6002,6 +6078,7 @@ function renderComposer(session: SessionInfo, o: HtmlOptions): string {
   <div class="live-elsewhere" id="live-elsewhere" role="status"${notice ? '' : ' hidden'}>${notice}</div>
   ${chatBar}
   <div class="composer-images" id="composer-images" aria-label="Images to send with the message" hidden></div>
+  ${o.chat && !copilot ? '<div class="composer-context" id="composer-context" hidden></div>' : ''}
   <div class="composer-note" id="composer-note" role="status" hidden></div>
   <div class="composer-box">
     <textarea id="composer-input" rows="1" placeholder="${prompt}" aria-label="${prompt}" aria-describedby="composer-status" data-vscode-context="${escapeHtml(JSON.stringify({ webviewSection: 'composer' }))}"></textarea>

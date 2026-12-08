@@ -2626,3 +2626,55 @@ run for the confirm, then `rewind_conversation`, then `rewind_files` without `dr
 "reason":"stale_target"}`) unless the request also names the latest prompt the client has shown, as
 `last_seen_user_message_uuid`. Chat here always sends it. With it, the request works in a process just started with
 `--resume` and no turn yet. Section 7 of the note has the probes.
+
+## 22. The open file and selected lines: `<ide_selection>` and `<ide_opened_file>` (SA-345)
+
+Findings for SA-345, read from the native `claude.exe` `2.1.337` and checked with two real-CLI probes (`haiku`, a
+throwaway folder, the session logs and the folder deleted afterwards): one on `2.1.337` (the plan step) and one on
+`2.1.339` (the `@path` check below).
+
+**Two ways Claude Code learns about the editor.** In a terminal connected to an IDE (`/ide`), the IDE's MCP server sends
+`selection_changed` notifications (`{selection: {start, end}, text, filePath}`), and the interactive UI turns the latest
+one into meta attachments of type `selected_lines_in_ide` and `opened_file_in_ide` on the next prompt. In `-p` mode that
+pipeline does not run: `--ide` connects only when exactly one IDE is found, and the selection hook belongs to the
+interactive UI. The official VS Code extension's chat panel goes the other way, over stream-json: it adds the context to
+the user message as **whole text blocks**:
+
+```json
+{"type":"user","message":{"role":"user","content":[
+  {"type":"text","text":"What does this do?"},
+  {"type":"text","text":"<ide_selection>The user selected the lines 12 to 14 from src/app.ts:\n<the lines' text>\n\nThis may or may not be related to the current task.</ide_selection>"}
+]},"parent_tool_use_id":null,"session_id":""}
+```
+
+With nothing selected, the block is `<ide_opened_file>The user opened the file <path> in the IDE. This may or may not
+be related to the current task.</ide_opened_file>`. Claude Code knows these blocks: it filters whole blocks with these
+tags (and `<terminal …>`) out of what the user typed, and its display collapses them. In the probe the model used the
+block (it named the file and line), the `isReplay` echo and the user record kept both blocks as sent, and `last-prompt`
+held only the typed text.
+
+**`@path` is not expanded in a message of blocks.** Section 19's expansion (an `attachment` record of type `file` and a
+synthetic Read before the turn) happens for a message whose `content` is a string. Sent as blocks (the typed text with
+`@notes.txt`, then an `<ide_selection>` block), no `file` attachment was logged, and Claude opened the file itself with
+a Read call. So Chat here sends no context with a message that has an `@` mention, and none with a slash command.
+
+### What Chat here does with this
+
+1. **Snapshot.** `EditorTracker` (`src/editorTracker.ts`) follows the last text editor: `onDidChangeActiveTextEditor`
+   (an `undefined`, a webview taking focus, keeps the last one; so does an editor with no file, such as Output) and
+   `onDidChangeTextEditorSelection`, settled for 150 ms. `onDidCloseTextDocument` clears it. Each change gets a number,
+   and the last 8 snapshots are kept by number. It runs only while `claudeSessions.chatEditorContext` is on.
+2. **Chip.** Each Claude Code Chat here tab is posted `{type: 'editorContext', id, label, title}` (`id: 0` for none),
+   with the label relative to that session's folder (`contextLabel` and `sessionPath` in `src/editorContext.ts`). The
+   page shows it in `#composer-context` for the `here` target only, greys it out for a `/` or `@` message, and its ×
+   hides it until the number changes or a message is sent.
+3. **Send.** The page's `chatSend` carries `context: <id>` when the chip shows and nothing holds it back. The extension
+   turns that snapshot into the block texts (`contextBlocks`): the selection's text is cut at 20,000 characters with a
+   note, a selection ending at column 0 ends on the line before, a notebook cell is `<notebook> (cell N)`, and an
+   untitled document is `Untitled-1 (unsaved)` and goes only with a selection. `userLine` writes them after the text and
+   before any images. A queued message keeps them; one taken back to the box (Edit, Stop) drops them.
+4. **Reading them back.** `splitIdeContext` takes whole blocks with these two tags, in either order, out of a user
+   message's content; `classifyUserContent` returns them as `context`, so a prompt's text, the session title, search
+   text and handoffs leave them out, and the transcript shows them as chips. A message of blocks alone is a prompt whose
+   text names them (`[src/app.ts:7]`), never noise. A block with other wording, or a tag inside other text, stays text.
+   `promptText` in `claudeChat.ts` leaves them out too, so a bubble's replay and log record match its typed text.

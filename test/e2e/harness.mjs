@@ -213,6 +213,9 @@ export function makeSandbox(sessions) {
     'claudeSessions.copilotCommand': s.terminalStub,
     // The transcript's Resume and Open in chat buttons keep the tab open, so a scenario can see what is left in it.
     'claudeSessions.closeTranscriptOnResume': false,
+    // Chat here's editor context (SA-345) is off, so a file or diff an earlier scenario opened never adds a block to a
+    // later scenario's message. `chat-editor-context` turns it on for itself.
+    'claudeSessions.chatEditorContext': false,
   };
   mkdirSync(path.join(s.userData, 'User'), { recursive: true });
   writeFileSync(path.join(s.userData, 'User', 'settings.json'), JSON.stringify(settings, null, 2));

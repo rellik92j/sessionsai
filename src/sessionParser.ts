@@ -6,6 +6,7 @@ import { UsageCollector, UsageSummary } from './usage';
 import { answerLoggedAsk, ASK_TOOL_NAME, LoggedAsk, loggedAsk } from './loggedQuestions';
 import { LoggedPlan, loggedPlan, PLAN_TOOL_NAME, settleLoggedPlan } from './loggedPlans';
 import { denialNote, isUserDenial } from './denyMessages';
+import { IdeContext, ideContextPlaceholder, splitIdeContext } from './editorContext';
 
 export type TitleSource = 'custom' | 'ai' | 'prompt' | 'command' | 'none';
 
@@ -213,6 +214,11 @@ export interface TranscriptEntry {
    * the coordinator (Claude Code only).
    */
   relayed?: true;
+  /**
+   * On a user prompt: the file and lines its IDE context blocks named (Chat here's editor context, or the official
+   * Claude Code extension's), shown as chips under the bubble rather than as text (Claude Code only).
+   */
+  context?: IdeContext[];
   /**
    * On an assistant entry: a reply from another branch of the conversation. Two Claude Code processes wrote to the
    * same session at once, and this reply, logged after the other process's later prompts, is shown under the prompt it
@@ -499,8 +505,11 @@ const NOISE_PATTERNS = [
 ];
 
 type Classified =
-  /** `images`: how many image blocks the prompt carries. */
-  | { kind: 'prompt'; text: string; images?: number }
+  /**
+   * `images`: how many image blocks the prompt carries. `context`: the file and lines its IDE context blocks named
+   * (editorContext.ts), which are not in `text`.
+   */
+  | { kind: 'prompt'; text: string; images?: number; context?: IdeContext[] }
   | { kind: 'command'; text: string }
   | { kind: 'noise' };
 
@@ -519,29 +528,40 @@ export function marksImages(text: string): boolean {
 
 /**
  * Classifies a user message's content as a real prompt, a slash command, or noise. A prompt of images alone is a
- * prompt whose text is the images' placeholder.
+ * prompt whose text is the images' placeholder. The IDE context blocks the official Claude Code extension and Chat here
+ * send (`<ide_selection>`, `<ide_opened_file>`, as whole text blocks) are not the prompt's text: they come back as
+ * `context`. A prompt of those blocks alone is one whose text names what they hold, as for images.
  */
 export function classifyUserContent(content: unknown): Classified {
   let raw: string;
   let images = 0;
+  let context: IdeContext[] = [];
   if (typeof content === 'string') {
     raw = content;
   } else if (Array.isArray(content)) {
     if (content.some((p) => p && p.type === 'tool_result')) {
       return { kind: 'noise' };
     }
-    raw = content
+    const split = splitIdeContext(content);
+    context = split.context;
+    const blocks = split.rest as any[];
+    raw = blocks
       .filter((p) => p && p.type === 'text' && typeof p.text === 'string')
       .map((p) => p.text as string)
       .join('\n');
-    images = content.filter((p) => p && p.type === 'image').length;
+    images = blocks.filter((p) => p && p.type === 'image').length;
   } else {
     return { kind: 'noise' };
   }
 
   const text = raw.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim();
+  const withContext = (c: Classified): Classified => (c.kind === 'prompt' && context.length ? { ...c, context } : c);
   if (!text) {
-    return images ? { kind: 'prompt', text: imagesLabel(images), images } : { kind: 'noise' };
+    return images
+      ? withContext({ kind: 'prompt', text: imagesLabel(images), images })
+      : context.length
+        ? { kind: 'prompt', text: ideContextPlaceholder(context), context }
+        : { kind: 'noise' };
   }
 
   if (text.startsWith('<command-name>') || text.startsWith('<command-message>')) {
@@ -554,7 +574,7 @@ export function classifyUserContent(content: unknown): Classified {
   if (NOISE_PATTERNS.some((re) => re.test(text))) {
     return { kind: 'noise' };
   }
-  return images ? { kind: 'prompt', text, images } : { kind: 'prompt', text };
+  return withContext(images ? { kind: 'prompt', text, images } : { kind: 'prompt', text });
 }
 
 const SKILL_LOAD = /^Base directory for this skill:/;
@@ -791,7 +811,7 @@ export function parseQueuedPrompt(r: any): string | undefined {
  * parseQueuedPrompt's prompt, with how many images it carries. A line written to stream-json with image blocks is
  * logged with `prompt` as that block list, text and images, not as a string (Claude Code 2.1.332, SA-143).
  */
-function queuedPrompt(r: any): { text: string; images?: number } | undefined {
+function queuedPrompt(r: any): { text: string; images?: number; context?: IdeContext[] } | undefined {
   const a = r?.type === 'attachment' && !r.isMeta ? r.attachment : undefined;
   if (!a || a.type !== 'queued_command' || a.commandMode !== 'prompt' || a.isMeta || (typeof a.prompt !== 'string' && !Array.isArray(a.prompt))) {
     return undefined;
@@ -2036,6 +2056,9 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
           parts.push({ kind: 'text', text: imagesLabel(queued.images) });
         }
         const entry: TranscriptEntry = { role: 'user', timestamp: r.timestamp ?? r.attachment?.timestamp, parts, queued: true };
+        if (queued.context) {
+          entry.context = queued.context;
+        }
         if (queued.images) {
           const where = () => {
             const offset = byteAt(lineStart);
@@ -2141,6 +2164,9 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
     }
     const entry: TranscriptEntry = repeated ?? { role: 'user', timestamp: r.timestamp, parts };
     if (!repeated) {
+      if (c.kind === 'prompt' && c.context) {
+        entry.context = c.context;
+      }
       entries.push(entry);
       if (c.kind === 'prompt' && typeof r.uuid === 'string' && r.uuid && !r.isSidechain && !r.isMeta) {
         entry.uuid = r.uuid;
