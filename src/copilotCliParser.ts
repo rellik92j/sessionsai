@@ -14,7 +14,17 @@ import {
   toolHint,
   truncate,
 } from './sessionParser';
-import { PR_URL, fileAccess, filePathOf, isCommitCommand, isPrCreateCommand, isShellTool, patchFiles } from './tools';
+import {
+  PR_URL,
+  copilotCallSucceeded,
+  fileAccess,
+  filePathOf,
+  isCommitCommand,
+  isPrCreateCommand,
+  isShellTool,
+  patchFiles,
+  skillCallLoaded,
+} from './tools';
 
 type ToolUsePart = Extract<TranscriptPart, { kind: 'tool_use' }>;
 
@@ -403,20 +413,14 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
           }
         }
         const id = typeof d.toolCallId === 'string' ? d.toolCallId : undefined;
-        const ok = d.success !== false && !d.error;
+        const ok = copilotCallSucceeded(d);
         if (id && commitCalls.delete(id) && ok) {
           commitCount++;
         }
         const skill = id ? skillCalls.get(id) : undefined;
         if (id && skill !== undefined) {
           skillCalls.delete(id);
-          // A successful load reports `toolTelemetry.properties.found: "true"` (seen in 1.0.122). How a skill
-          // name that was not found is reported is unverified: `success: false` + `error` is assumed, and
-          // `found: "false"` is treated as a failure too.
-          const tel = d.toolTelemetry && typeof d.toolTelemetry === 'object' ? d.toolTelemetry : {};
-          const props = tel.properties && typeof tel.properties === 'object' ? tel.properties : {};
-          const found = props.found !== 'false' && props.found !== false;
-          if (ok && found) {
+          if (copilotCallSucceeded(d, true)) {
             // The same name as its `skill.invoked` record, so one use is one entry in the set.
             skills.add(skill);
           }
@@ -562,16 +566,13 @@ export function parseCopilotTranscript(text: string): TranscriptEntry[] {
       }
       case 'tool.execution_complete': {
         const call = typeof d.toolCallId === 'string' ? toolUses.get(d.toolCallId) : undefined;
-        // A skill load that reports `found: "false"` failed, whatever `success` says (the same rule as the `skill:` filter).
-        const tel = d.toolTelemetry && typeof d.toolTelemetry === 'object' ? d.toolTelemetry : {};
-        const props = tel.properties && typeof tel.properties === 'object' ? tel.properties : {};
-        const skillNotFound = call?.name.toLowerCase() === 'skill' && (props.found === 'false' || props.found === false);
-        const isError = d.success === false || !!d.error || skillNotFound;
+        // The same rule as the `skill:` filter: a skill load that reports `found: "false"` failed, whatever `success` says.
+        const isError = !copilotCallSucceeded(d, call?.name.toLowerCase() === 'skill');
         const errText = typeof d.error === 'string' ? d.error : typeof d.error?.message === 'string' ? d.error.message : '';
         const result = { text: truncate(resultText(d.result) || errText), isError };
         if (call) {
           call.result = result;
-          if (call.name.toLowerCase() === 'skill' && !isError && call.args?.skill?.trim()) {
+          if (skillCallLoaded(call) && call.args?.skill?.trim()) {
             skillCalls.push(call);
           }
         } else {
