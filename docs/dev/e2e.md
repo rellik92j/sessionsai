@@ -215,6 +215,22 @@ The transcript's conversation scrolls in `<body>`, not the window (SA-291), so `
 transcript scenario reads and sets the scroll with `scrolledBy`, `scrollPage` and `fromBottom` in
 `scenarios/transcript.mjs`, which work in the window's pixels whatever the tab's zoom.
 
+A transcript scenario that only needs the page at some width (`transcript-details-scrollbars`,
+`transcript-details-resize`) sets `claudeSessions.transcriptZoom` with `zoomSettingTo` in `scenarios/transcript.mjs`. It
+edits settings.json, waits for the Claude Code stub's `settings` line with the new level, writes the file once more
+(with a `note:` line) if VS Code reports none within 5 s, and then waits for the tab's zoom. A timeout there lists
+what came after the edit: the `settings` lines and the extension's `zoom-setting` lines (`value`, `zoom`, and
+`outcome`: `applied`, `unchanged` when the level matches the setting's last known one, `own-write` while its own write
+is under way). These have no `session`, so they are in the timeout's message, not the scenario's `.events.json`. The
+zoom scenarios, which check how the tab follows the setting, still edit it with `editZoomSetting` and no second write.
+
+A setting the extension changes is written into settings.json by VS Code from its own copy of the file, so a hand edit
+that lands just before that write is lost. `transcript-details-resize` timed out once in a full run waiting for 70%
+(SA-379): it set the zoom by hand right after a drag, whose `transcriptDetailsWidth` write VS Code had not made yet. In
+an experiment, every zoom edited within a few milliseconds of a drag's mouse-up was overwritten by the old level, and
+none 15 ms or more after it was. So a scenario that drags the panel waits for the width to reach settings.json before
+it edits the file by hand, and the same goes for any setting the extension writes.
+
 One side effect to know when writing a scenario: with no preview tab left to reuse, the first transcript a scenario
 opens from the sidebar is a new tab. The workbench focuses a new webview tab before its page has loaded, and that focus
 is lost, so the extension focuses the tab again once its first page has loaded (the page's `pageLoaded` message in
@@ -262,6 +278,9 @@ the box emptied and no `start` from the stand-in). Each line carries the `sessio
 - `chat-spawned` (`pid`) when the extension starts the stand-in, `chat-spawn-error` if that fails, and `chat-exited`
   (`code`, `signal`) when it ends. A start with no `--resume` (a new session's chat, the defaults probe) has a null
   `session`, so a scenario's `.events.json` leaves it out;
+- `chat-killed` (`pid`, `ok`: what the kill returned, `exitCode`) when the extension kills a process that did not exit
+  within 3 s of its stdin closing. A `chat-exited` that comes more than a second after it, with a `chat-send` in
+  between, is the chat giving up on the exit and writing the next message to the old process (SA-380);
 - `chat-send-done` when the extension has answered the page (`ok`; `answered` when the box was emptied earlier, for a
   message that waited for an ended chat).
 
