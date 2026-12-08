@@ -252,10 +252,11 @@ function fakeVscode(state) {
         return state.activeTextEditor;
       },
       onDidChangeActiveTextEditor: (state.activeEditor = new EventEmitter()).event,
-      // The text editors a test lists in state.visibleTextEditors.
+      // The text editors a test lists in state.visibleTextEditors, and this fired as if that list changed.
       get visibleTextEditors() {
         return state.visibleTextEditors ?? [];
       },
+      onDidChangeVisibleTextEditors: (state.visibleEditors = new EventEmitter()).event,
       onDidChangeTextEditorSelection: (state.editorSelection = new EventEmitter()).event,
       // `shown` counts show() calls; `sent` is the last sendText and `typed` every one; `terminal` is the object
       // returned, so a test can close it (exitStatus). dispose() closes it as an extension would (no exit code).
@@ -8670,23 +8671,43 @@ setInterval(() => {}, 1000);
     groups[1].tabs = [{ input: { original: { scheme: 'git', path: '/src/demo.js' }, modified: doc.uri } }];
     tabsChanged();
     assert.deepEqual(posted('editorContext').at(-1), shown);
+    // Closing the last tab, in VS Code's order: the tab change fires while visibleTextEditors still lists the closed
+    // editor, so the chip stays; the visible editors' change that follows clears it.
+    const demoEditor = { document: { uri: { scheme: 'file', fsPath: file, path: '/src/demo.js' } } };
+    state.visibleTextEditors = [demoEditor];
     groups[1].tabs = [{ input: { uri: other.document.uri } }];
     tabsChanged();
+    assert.deepEqual(posted('editorContext').at(-1), shown);
+    state.visibleTextEditors = [];
+    state.visibleEditors.fire([]);
     assert.deepEqual(posted('editorContext').at(-1), { type: 'editorContext', id: 0 });
     groups[1].tabs.push({ input: { uri: doc.uri } });
     tabsChanged();
     state.editorSelection.fire({ textEditor: editor });
     await waitFor(() => posted('editorContext').at(-1).label === 'src/demo.js:2-3', 'the chip to come back once the file is open again');
+    // A click in the file just before it closes: the selection still settling when its last tab goes must not bring
+    // the chip back once it settles.
+    const clicked = { document: doc, selection: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 }, isEmpty: true } };
+    state.editorSelection.fire({ textEditor: clicked });
+    groups[1].tabs = [{ input: { uri: other.document.uri } }];
+    tabsChanged();
+    assert.deepEqual(posted('editorContext').at(-1), { type: 'editorContext', id: 0 });
+    await new Promise((r) => setTimeout(r, 300));
+    assert.deepEqual(posted('editorContext').at(-1), { type: 'editorContext', id: 0 });
+    groups[1].tabs.push({ input: { uri: doc.uri } });
+    tabsChanged();
+    state.editorSelection.fire({ textEditor: editor });
+    await waitFor(() => posted('editorContext').at(-1).label === 'src/demo.js:2-3', 'the chip to come back after the click case');
 
     // A tab whose input cannot be read (a merge editor, say) shows no file, but a visible text editor still showing
     // demo.js keeps the chip; with neither, it clears.
     groups[0].tabs = [];
     groups[1].tabs = [{ input: { base: doc.uri } }];
-    state.visibleTextEditors = [{ document: { uri: { scheme: 'file', fsPath: file, path: '/src/demo.js' } } }];
+    state.visibleTextEditors = [demoEditor];
     tabsChanged();
     assert.equal(posted('editorContext').at(-1).label, 'src/demo.js:2-3');
     state.visibleTextEditors = [];
-    tabsChanged();
+    state.visibleEditors.fire([]);
     assert.deepEqual(posted('editorContext').at(-1), { type: 'editorContext', id: 0 });
 
     // A notebook cell: its chip names the notebook and the cell, and it matches the notebook's tab. A notebook diff

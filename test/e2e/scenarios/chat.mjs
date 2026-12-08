@@ -6118,6 +6118,14 @@ const SCENARIOS = [
         assert(second.text === 'And once more, plainly', `the second turn's text: ${JSON.stringify(second.text)}`);
         await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.i >= before && e.how === 'completed', 30_000);
         await waitFor('the chip to come back after the send', async () => (await chip()) === `${name}:2-3`, 10_000);
+
+        // Closing the file's tab (its only one) clears the chip: back on the transcript tab, nothing is left to send.
+        await editorTab.click();
+        await ctx.page.locator('.monaco-editor .view-line', { hasText: 'const first = 1;' }).first().click();
+        await ctx.page.keyboard.press('Control+W');
+        await editorTab.waitFor({ state: 'detached', timeout: 10_000 });
+        await tab(ctx).click();
+        await waitFor('the chip to go once the file is closed', async () => (await chip()) === '', 8_000);
       } finally {
         await setSetting(ctx, 'claudeSessions.chatEditorContext', false);
         rmSync(file, { force: true });

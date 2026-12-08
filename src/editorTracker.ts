@@ -16,6 +16,8 @@ export class EditorTracker implements vscode.Disposable {
   private seq = 0;
   private readonly kept = new Map<number, { snapshot: EditorSnapshot; doc: vscode.TextDocument }>();
   private timer: NodeJS.Timeout | undefined;
+  /** The editor whose selection is settling, until the timer takes it. */
+  private pending: vscode.TextEditor | undefined;
 
   constructor(private readonly onChange: () => void) {
     const w = vscode.window;
@@ -24,6 +26,9 @@ export class EditorTracker implements vscode.Disposable {
       w.onDidChangeActiveTextEditor((e) => e && this.look(e)),
       w.onDidChangeTextEditorSelection((e) => this.look(e.textEditor)),
       vscode.workspace.onDidCloseTextDocument((doc) => {
+        if (this.pending?.document === doc) {
+          this.cancel();
+        }
         if (this.kept.get(this.current)?.doc === doc) {
           this.drop();
         }
@@ -33,6 +38,11 @@ export class EditorTracker implements vscode.Disposable {
     const tabs = w.tabGroups;
     if (tabs?.onDidChangeTabs) {
       this.subscriptions.push(tabs.onDidChangeTabs(() => this.dropIfNoTab()));
+    }
+    // A tab change fires while visibleTextEditors still lists the editor that just closed, so the check runs again
+    // once the visible editors catch up.
+    if (w.onDidChangeVisibleTextEditors) {
+      this.subscriptions.push(w.onDidChangeVisibleTextEditors(() => this.dropIfNoTab()));
     }
     if (w.activeTextEditor) {
       this.take(w.activeTextEditor);
@@ -56,28 +66,23 @@ export class EditorTracker implements vscode.Disposable {
     }
   }
 
-  /**
-   * Drops the current snapshot when no tab in any group shows its document any more, and no visible text editor does
-   * either. The visible editors count too because a tab's input may be one we cannot read (a merge editor, or a kind
-   * VS Code adds later), and such a tab must not drop the chip while its editor still shows the file.
-   */
+  /** Drops the current snapshot, and any selection still settling, whose document nothing shows any more. */
   private dropIfNoTab(): void {
-    const doc = this.kept.get(this.current)?.doc;
-    if (!doc) {
-      return;
+    // A selection still settling in an editor whose file just closed must not bring the chip back once it settles.
+    if (this.pending && !shown(this.pending.document)) {
+      this.cancel();
     }
-    const want = tabKey(doc.uri);
-    const w = vscode.window;
-    const inTab = (w.tabGroups?.all ?? []).some((g) => g.tabs.some((t) => tabUris(t.input).some((u) => tabKey(u) === want)));
-    const inEditor = (w.visibleTextEditors ?? []).some((e) => e.document === doc || tabKey(e.document.uri) === want);
-    if (!inTab && !inEditor) {
+    const doc = this.kept.get(this.current)?.doc;
+    if (doc && !shown(doc)) {
       this.drop();
     }
   }
 
   private look(editor: vscode.TextEditor): void {
     clearTimeout(this.timer);
+    this.pending = editor;
     this.timer = setTimeout(() => {
+      this.pending = undefined;
       if (this.take(editor)) {
         this.onChange();
       }
@@ -85,8 +90,17 @@ export class EditorTracker implements vscode.Disposable {
     this.timer.unref?.();
   }
 
-  /** Takes the editor's snapshot; true when it changed. An editor that gives none leaves the last one. */
+  /** Forgets a selection that has not settled yet. */
+  private cancel(): void {
+    clearTimeout(this.timer);
+    this.pending = undefined;
+  }
+
+  /** Takes the editor's snapshot; true when it changed. An editor that gives none, or whose file closed, leaves the last one. */
   private take(editor: vscode.TextEditor): boolean {
+    if (editor.document.isClosed) {
+      return false;
+    }
     const snap = snapshotOf(editor as unknown as Parameters<typeof snapshotOf>[0], (uri) => notebookOf(uri as unknown as vscode.Uri));
     if (!snap) {
       return false;
@@ -114,9 +128,20 @@ export class EditorTracker implements vscode.Disposable {
   }
 
   dispose(): void {
-    clearTimeout(this.timer);
+    this.cancel();
     this.subscriptions.forEach((s) => s.dispose());
   }
+}
+
+/**
+ * Whether a tab in any group, or a visible text editor, still shows the document. The visible editors count too
+ * because a tab's input may be one we cannot read (a merge editor, or a kind VS Code adds later).
+ */
+function shown(doc: vscode.TextDocument): boolean {
+  const want = tabKey(doc.uri);
+  const w = vscode.window;
+  const inTab = (w.tabGroups?.all ?? []).some((g) => g.tabs.some((t) => tabUris(t.input).some((u) => tabKey(u) === want)));
+  return inTab || (w.visibleTextEditors ?? []).some((e) => e.document === doc || tabKey(e.document.uri) === want);
 }
 
 /**
