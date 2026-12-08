@@ -119,7 +119,7 @@ function firstUrl(text: string): string | undefined {
 }
 
 /**
- * Follows a handoff the user asked for. A turn whose prompt asks for one, or that runs a handoff skill, is a handoff
+ * Follows a handoff the user asked for. A turn whose prompt asks for one, or that loads a handoff skill, is a handoff
  * turn: the notes files it writes and the pages it publishes are the handoff. Later copies (the same file name) count
  * too wherever they go, since a handoff is often saved in more than one place.
  */
@@ -230,6 +230,8 @@ export function collectHandoffFacts(text: string): HandoffFacts {
           skillCalls.delete(p.tool_use_id);
           if (!p.is_error) {
             skills.add(skill);
+            // Only a handoff skill that loaded makes this a handoff turn, by the same rule as the list above.
+            handoff.skill(skill);
           }
         }
         if (p?.type === 'tool_result' && publishes.delete(p.tool_use_id)) {
@@ -253,7 +255,6 @@ export function collectHandoffFacts(text: string): HandoffFacts {
           if (typeof p.id === 'string') {
             skillCalls.set(p.id, p.input.skill.replace(/^\//, ''));
           }
-          handoff.skill(p.input.skill);
         }
         if (handoff.active && typeof p.id === 'string' && typeof p.name === 'string' && isPublishTool(p.name, p.input)) {
           publishes.add(p.id);
