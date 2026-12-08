@@ -96,8 +96,9 @@ export { refusesModel };
  * page (U+02BA and U+030E to `"`, U+02CB and U+0300 to a backtick, U+01C3 to `!`, U+02C6 and U+0302 to `^`, U+01C0 to
  * `|`, U+02B9 and U+02BC to `'`). Copilot CLI reads wide-character argv, so none of them reaches a shell as one, but a
  * copilotCommand wrapper that reads ANSI argv and starts a shell itself could convert them. They become spaces, with
- * the rest of the modifier-letter quote, accent and bar family. The title is NFC-normalized first, so a decomposed
- * accented letter (e + U+0301) is kept as one letter. Variation selectors and zero-width joiners are dropped, so an
+ * the rest of the modifier-letter quote, accent and bar family. So does a stray diaeresis U+0308, which OEM code pages
+ * 437 and 862 best-fit to `"`. The title is NFC-normalized first, so a decomposed accented letter (e + U+0301, or
+ * u + U+0308) is kept as one letter. Variation selectors and zero-width joiners are dropped, so an
  * emoji leaves no invisible remainder. The name is capped at SESSION_NAME_MAX characters, cut at a word boundary
  * where there is one, so a long rename cannot push the line past cmd's 8191-character limit.
  *
@@ -110,12 +111,62 @@ export function copilotSessionName(title: string): string {
     .normalize('NFC')
     .replace(/[‘’‚‛“”„‟]/g, "'")
     .replace(/[–—]/g, '-')
+    .replace(/̈/g, ' ')
     .replace(/[ǀǃʹ-ʿ˂-ˏ̀-̂̎]/g, ' ')
     .replace(/[︀-️‍]/g, '')
     .replace(/[^\p{L}\p{M}\p{N} .,:;\-_()[\]/+=?@'#&]/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
   return safe ? capSessionName(`Continued: ${safe}`) : 'Continued';
+}
+
+/**
+ * The first character of `p` that makes it unsafe to type into a terminal inside double quotes, or undefined when
+ * there is none. Continue in Copilot CLI, and Resume with a message when the message goes in a file, type a folder
+ * under the temp folder into a shell (`--add-dir "<dir>"`, and a prompt naming a file there), so the path must be
+ * literal in PowerShell, cmd and POSIX shells. It must also survive an npm .cmd shim: PowerShell re-quotes an argument
+ * for a .cmd file only when it has whitespace, so a space-free `--add-dir` value reaches cmd.exe bare, where `&`, `|`,
+ * `<`, `>` and `^` act. The path is tested as it is and never rewritten, since it has to name the real folder.
+ *
+ * An allowlist: letters, marks and digits in any script, space, and `. - _ : / ( ) [ ] + @ # ~ '`, with `\` only on
+ * Windows (in POSIX double quotes it can escape the next character). Everything else is refused: `$`, `%`, `!`, a
+ * backtick, `"`, `&`, `|`, `<`, `>`, `^`, `;`, `,`, `=`, control characters and line breaks, and curly quotes (which
+ * close a string in PowerShell).
+ *
+ * Of the letters and marks, only those Windows best-fits to a shell character are refused (see copilotSessionName):
+ * on every platform U+01C0, U+01C3, U+02BA, U+02C6, U+02CB, U+0300, U+0302 and U+030E, which the ANSI code pages map;
+ * and on Windows also U+0306, U+0308, U+030C, U+0327, U+20DD and U+3007, which only OEM code pages (437, 857, 862) map,
+ * to `"`, `^`, `,` or a tab. A macOS path never goes through best-fit, so a decomposed `ü` there passes. Other modifier
+ * letters pass, such as the ʻokina U+02BB in a Hawaiian name. The acute accent U+0301 is kept, unlike in
+ * copilotSessionName: a path cannot be NFC-normalized, and a decomposed `é` (as macOS may store it) must still pass.
+ *
+ * `(` and `)` are allowed. Current npm .cmd shims expand `%*` outside any `IF ( … )` block; in an old shim that put it
+ * inside one, a bare `)` could only end the block early (a parse error or wrong arguments), never chain a command,
+ * since `& | < > ^` are refused.
+ */
+export function unsafeShellPath(p: string, windows = process.platform === 'win32'): string | undefined {
+  for (const ch of p) {
+    const refused =
+      ch === '\\'
+        ? !windows
+        : /[\u01C0\u01C3\u02BA\u02C6\u02CB\u0300\u0302\u030E]/.test(ch) ||
+          (windows && /[\u0306\u0308\u030C\u0327\u20DD\u3007]/.test(ch)) ||
+          !/^[\p{L}\p{M}\p{N} .\-_:/()[\]+@#~']$/u.test(ch);
+    if (refused) {
+      return ch;
+    }
+  }
+  return undefined;
+}
+
+/** What Continue in Copilot CLI or Resume with a message says when unsafeShellPath refuses the temp folder `dir`. */
+export function unsafeHandoffFolder(dir: string, ch: string): string {
+  const shown = /^[\p{L}\p{M}\p{N}\p{P}\p{S}]$/u.test(ch) ? `"${ch}"` : `U+${ch.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}`;
+  return (
+    `The temporary folder ${dir} has ${shown}, which a shell could act on, so nothing is typed into a terminal and ` +
+    `Copilot CLI is not started. The folder comes from the TEMP and TMP environment variables (TMPDIR on macOS and ` +
+    `Linux): point them at a folder whose path has only letters, digits, spaces and . - _ ( ) to use it.`
+  );
 }
 
 /** The longest `--name` copilotSessionName gives, in characters (code points). */

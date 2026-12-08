@@ -6111,6 +6111,229 @@ test('a Copilot CLI model id is checked before Send (resume with a message) or C
   }
 });
 
+test('a temp folder with characters a shell acts on is refused before Send (with a message file) or Continue in Copilot CLI types it into a shell; Claude Code is unchanged (SA-366)', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-copilot-tmp-'));
+  const repo = path.join(root, 'repo');
+  const copilotDir = path.join(root, 'copilot');
+  const projectsDir = path.join(root, 'claude');
+  // A real folder whose name a shell would expand: `$x` in PowerShell and POSIX shells, `%y%` in cmd.
+  const tmp = path.join(root, 'tmp$x%y%');
+  const ID = 'c366c366-1111-4222-8333-944455556666';
+  // A session whose folder is gone: Continue in Copilot CLI would warn about it, and read its log, before the handoff.
+  const GONE = 'c366c366-3333-4444-8555-b66677778888';
+  const CLAUDE_ID = 'aaaa-3660';
+  const standIn = path.join(root, 'stand-in.js');
+  fs.writeFileSync(standIn, "process.stdin.resume();\nsetInterval(() => {}, 1000);\n");
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const spawned = [];
+  cp.spawn = (exe, args, opts) => {
+    if (exe !== process.execPath || !args.some((a) => String(a).startsWith('--resume='))) {
+      return realSpawn(exe, args, opts);
+    }
+    const child = realSpawn(process.execPath, [standIn, ...args], opts);
+    spawned.push(child);
+    return child;
+  };
+  const alive = (child) => child.exitCode === null && child.signalCode === null;
+  const fsp = require('fs/promises');
+  const realReadFile = fsp.readFile;
+  const reads = [];
+  fsp.readFile = (file, ...rest) => (reads.push(String(file)), realReadFile(file, ...rest));
+  const saved = { TMPDIR: process.env.TMPDIR, TEMP: process.env.TEMP, TMP: process.env.TMP, CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR };
+  const restore = () => {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) {
+        delete process.env[k];
+      } else {
+        process.env[k] = v;
+      }
+    }
+  };
+  process.env.CLAUDE_CONFIG_DIR = path.join(root, 'config');
+  try {
+    fs.mkdirSync(repo);
+    fs.mkdirSync(tmp);
+    const t0 = new Date(Date.now() - 600_000).toISOString();
+    for (const id of [ID, GONE]) {
+      const dir = path.join(copilotDir, 'session-state', id);
+      const cwd = id === GONE ? path.join(root, 'gone') : repo;
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'workspace.yaml'), `id: ${id}\ncwd: ${cwd}\nsummary: "Copilot temp ${id.slice(-4)}"\n`);
+      const file = path.join(dir, 'events.jsonl');
+      fs.writeFileSync(
+        file,
+        [
+          { type: 'session.start', data: { sessionId: id, version: 1, producer: 'copilot-agent', copilotVersion: '1.0.0', context: { cwd } }, id: 'e-1', timestamp: t0 },
+          { type: 'user.message', data: { content: 'Start the temp check' }, id: 'e-2', timestamp: t0 },
+          { type: 'assistant.message', data: { messageId: 'm0', content: 'Ready.', toolRequests: [] }, id: 'e-3', timestamp: t0 },
+        ]
+          .map((r) => JSON.stringify(r))
+          .join('\n') + '\n',
+      );
+      const old = new Date(Date.now() - 600_000);
+      fs.utimesSync(file, old, old);
+    }
+    writeSession(path.join(projectsDir, 'repo'), CLAUDE_ID, [{ type: 'user', message: { content: 'A Claude Code session' }, cwd: repo, timestamp: t0 }]);
+    const state = {
+      projectsDir,
+      config: { copilotDir, vscodeUserDir: path.join(root, 'none'), copilotCommand: 'copilot' },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    const { vscode } = await activateWithSidebar(state);
+    const warnings = [];
+    let answer;
+    vscode.window.showWarningMessage = async (m, ...items) => (warnings.push(m), typeof answer === 'function' ? answer(m, items) : answer);
+    process.env.TMPDIR = process.env.TEMP = process.env.TMP = tmp;
+    assert.equal(os.tmpdir(), tmp, 'the extension sees the unsafe temp folder');
+    const handoffs = path.join(tmp, 'claude-sessions-handoffs');
+    const written = () => (fs.existsSync(handoffs) ? fs.readdirSync(handoffs).length : 0);
+    // Answers each pick by value in turn (undefined is Default); returns what started.
+    const run = async (start, picks) => {
+      const answers = [...picks];
+      state.pick = (items) => {
+        const value = answers.shift();
+        return items.find((i) => i.value === value);
+      };
+      const before = state.terminals.length;
+      const ok = await start();
+      const t = state.terminals.length > before ? state.terminals.at(-1) : undefined;
+      if (t) {
+        t.terminal.exitStatus = { code: 0 };
+      }
+      return { ok, t };
+    };
+    const refusal = /^The temporary folder .+ has "\$", which a shell could act on, so nothing is typed into a terminal and Copilot CLI is not started\. .*TEMP and TMP/;
+    const session = { sessionKey: `copilot-cli:${ID}` };
+    const send = (text) => state.commands['claudeSessions.sendMessage'](session, text, 'copilot-cli', 'same', true);
+
+    // Send with a message that needs a file (it has a double quote): refused, with no file and no terminal.
+    let r = await run(() => send('Say "next"'), [undefined, undefined]);
+    assert.equal(r.ok, false);
+    assert.equal(r.t, undefined, 'no terminal');
+    assert.equal(written(), 0, 'no message file');
+    assert.match(state.errors.pop(), refusal);
+
+    // A short plain message needs no folder, so the temp folder does not matter.
+    r = await run(() => send('next please'), [undefined, undefined]);
+    assert.equal(r.ok, true);
+    assert.equal(r.t.sent, `copilot --resume ${ID} -i "next please"`);
+    assert.equal(written(), 0);
+    assert.deepEqual(state.errors, []);
+
+    // With the session's terminal still open, Send puts even a quoted message on the clipboard: no folder is typed, so
+    // the temp folder is not checked.
+    const copied = [];
+    vscode.env.clipboard.writeText = async (text) => copied.push(text);
+    assert.equal(await send('next please'), true);
+    const live = state.terminals.at(-1).terminal;
+    assert.equal(live.exitStatus, undefined, 'the terminal is still open');
+    r = await run(() => send('Say "again"'), [undefined, undefined]);
+    assert.equal(r.ok, true);
+    assert.equal(r.t, undefined, 'no new terminal');
+    assert.deepEqual(copied, ['Say "again"']);
+    assert.equal(written(), 0, 'no message file');
+    assert.deepEqual(state.errors, []);
+
+    // The Chat here tab is mid-reply and the terminal closes while Send asks to stop it: the folder, not checked while
+    // the terminal was open, is checked then, so nothing is typed.
+    state.config.copilotCommand = process.execPath;
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `copilot-cli:${ID}` });
+    const panel = state.panels.at(-1);
+    const replying = async (n) => {
+      state.panelPosts.length = 0;
+      await panel.onMessage({ command: 'chatSend', text: `slow ${n}`, permissionMode: 'read' });
+      await waitFor(() => spawned.length === n && state.panelPosts.filter((m) => m.type === 'chatState').at(-1)?.busy, 'the Chat here turn to start');
+    };
+    // The tab will not start a turn while the terminal has the session, so the terminal is closed for that, then counted
+    // as open again: the state Send sees if the terminal's end has not been reported yet.
+    live.exitStatus = { code: 0 };
+    await replying(1);
+    live.exitStatus = undefined;
+    warnings.length = 0;
+    answer = (_m, items) => ((live.exitStatus = { code: 0 }), items.find((i) => i === 'Stop It Now'));
+    r = await run(() => send('Say "late"'), [undefined, undefined]);
+    answer = undefined;
+    assert.equal(r.ok, false);
+    assert.equal(r.t, undefined, 'no terminal');
+    assert.equal(written(), 0, 'no message file');
+    assert.match(state.errors.pop(), refusal);
+    assert.equal(warnings.length, 1, 'asked to stop the reply');
+    await waitFor(() => !alive(spawned[0]), 'the turn to be stopped', 15000);
+
+    // With the session's Chat here tab mid-reply, the refusal ends nothing: no Wait/Stop question, the reply runs on.
+    await replying(2);
+    answer = (_m, items) => items.find((i) => i === 'Stop It Now');
+    warnings.length = 0;
+    r = await run(() => send('x'.repeat(501)), [undefined, undefined]);
+    answer = undefined;
+    assert.equal(r.ok, false);
+    assert.equal(r.t, undefined, 'no terminal');
+    assert.equal(written(), 0, 'no message file');
+    assert.match(state.errors.pop(), refusal);
+    assert.deepEqual(warnings, [], 'the chat is not asked to end');
+    await new Promise((res) => setTimeout(res, 200));
+    assert.ok(alive(spawned[1]), 'the reply runs on');
+    await panel.onMessage({ command: 'chatStop' });
+    await waitFor(() => !alive(spawned[1]), 'the turn to be stopped', 15000);
+    state.config.copilotCommand = 'copilot';
+
+    // Continue in New Session with Tool or Model, to GitHub Copilot CLI: refused before the log is read.
+    reads.length = 0;
+    r = await run(() => state.commands['claudeSessions.continueInNewSessionWithModel'](session), ['copilot-cli', undefined, undefined]);
+    assert.equal(r.ok, false);
+    assert.equal(r.t, undefined, 'no terminal');
+    assert.equal(written(), 0, 'no handoff file');
+    assert.match(state.errors.pop(), refusal);
+    assert.deepEqual(reads.filter((f) => f.includes(ID)), [], 'the log is not read');
+
+    // A session whose folder is gone: the refusal comes first, so there is no folder warning either.
+    warnings.length = 0;
+    r = await run(() => state.commands['claudeSessions.continueInNewSessionWithModel']({ sessionKey: `copilot-cli:${GONE}` }), ['copilot-cli', undefined, undefined]);
+    assert.equal(r.ok, false);
+    assert.equal(r.t, undefined, 'no terminal');
+    assert.match(state.errors.pop(), refusal);
+    assert.deepEqual(warnings, [], 'no folder warning');
+    assert.deepEqual(reads.filter((f) => f.includes(GONE)), [], 'the log is not read');
+
+    // Claude Code: the handoff and the message are arguments (never typed into a shell), so the temp folder is not checked.
+    r = await run(() => state.commands['claudeSessions.continueInNewSessionWithModel']({ sessionKey: `claude:${CLAUDE_ID}` }), ['claude', undefined, undefined, undefined]);
+    assert.equal(r.ok, true);
+    assert.equal(r.t.sent, undefined, 'argv, never sendText');
+    r = await run(() => state.commands['claudeSessions.sendMessage']({ sessionKey: `claude:${CLAUDE_ID}` }, 'Say "next" for $HOME', 'claude', 'same', true), [undefined, undefined, undefined]);
+    assert.equal(r.ok, true);
+    assert.equal(r.t.sent, undefined, 'argv, never sendText');
+    assert.ok(r.t.shellArgs.includes('Say "next" for $HOME'));
+    assert.deepEqual(state.errors, []);
+  } finally {
+    restore();
+    cp.spawn = realSpawn;
+    fsp.readFile = realReadFile;
+    await stopStandInsAndRemove(root, spawned);
+  }
+});
+
+// The early check above returns before the launch, so no run can reach a Copilot CLI target without a folder. This
+// reads the source instead: a missing folder must stop the Copilot target, never fall through to the Claude Code launch.
+test('Continue in Copilot CLI without a checked folder returns false rather than falling through to Claude Code (SA-366)', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'extension.ts'), 'utf8').replace(/\r\n/g, '\n');
+  const start = src.indexOf('const continueInNewSession = async (');
+  assert.ok(start >= 0, 'continueInNewSession is in src/extension.ts');
+  const body = src.slice(start, src.indexOf('\n  };\n', start));
+  const launch = body.indexOf('claudeCommandParts()');
+  assert.ok(launch >= 0, 'the Claude Code launch is in continueInNewSession');
+  assert.doesNotMatch(body, /target === 'copilot-cli' && copilotDir/, 'the Copilot dispatch does not depend on the folder, so it cannot be skipped');
+  const dispatch = /if \(target === 'copilot-cli'\) \{\s*(?:\/\/[^\n]*\s*)*if \(!copilotDir\) \{\s*return false;\s*\}\s*return continueInCopilot\(/.exec(body);
+  assert.ok(dispatch, 'a Copilot CLI target with no folder returns false before continueInCopilot');
+  assert.ok(dispatch.index < launch, 'and before the Claude Code launch');
+});
+
 test('Chat here: a chat ended mid-reply lets the reply finish; Resume can wait for it or stop it now, and window close interrupts after a grace period', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-chat-'));
   const projectsDir = path.join(root, 'claude');
