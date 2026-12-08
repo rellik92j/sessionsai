@@ -63,6 +63,25 @@ export function copilotSkillName(name: string, pluginName?: unknown): string {
   return !short || short.toLowerCase() === plugin.toLowerCase() ? plugin : `${plugin}:${short}`;
 }
 
+/**
+ * Every name a `skill` tool call may give for the skill a `skill.invoked` record names, trimmed and lowercased: the
+ * record's own name, and for a plugin's skill also `<plugin>:<skill>`, the short name and the plugin name (a skill
+ * with its plugin's name). Empty for an empty name.
+ */
+export function copilotSkillSpellings(name: string, pluginName?: unknown): string[] {
+  const n = name.trim();
+  if (!n) {
+    return [];
+  }
+  const canonical = copilotSkillName(n, pluginName);
+  const plugin = typeof pluginName === 'string' ? pluginName.trim() : '';
+  if (!plugin) {
+    return [n.toLowerCase()];
+  }
+  const short = canonical.toLowerCase() === plugin.toLowerCase() ? plugin : canonical.slice(plugin.length + 1);
+  return [...new Set([n, canonical, short, `${plugin}:${short}`].map((s) => s.toLowerCase()))];
+}
+
 /** Top-level `key: value` pairs of a simple YAML file; nested blocks, lists and comments are ignored. */
 export function readYamlScalars(text: string): Record<string, string> {
   const out: Record<string, string> = {};
@@ -427,12 +446,8 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
           const canonical = copilotSkillName(name, d.pluginName);
           skills.add(canonical);
           recordedSkills.add(canonical);
-          const plugin = typeof d.pluginName === 'string' ? d.pluginName.trim() : '';
-          if (plugin) {
-            const short = canonical.toLowerCase() === plugin.toLowerCase() ? plugin : canonical.slice(plugin.length + 1);
-            for (const alias of [name, canonical, short, `${plugin}:${short}`]) {
-              pluginSkillAliases.add(alias.toLowerCase());
-            }
+          if (typeof d.pluginName === 'string' && d.pluginName.trim()) {
+            copilotSkillSpellings(name, d.pluginName).forEach((alias) => pluginSkillAliases.add(alias));
           }
         }
         break;
@@ -487,6 +502,8 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
 export function parseCopilotTranscript(text: string): TranscriptEntry[] {
   const entries: TranscriptEntry[] = [];
   const toolUses = new Map<string, ToolUsePart>();
+  // Successful `skill` calls not yet paired with the `skill.invoked` record that follows them, oldest first.
+  const skillCalls: ToolUsePart[] = [];
 
   const pushAssistant = (timestamp: string | undefined, parts: TranscriptPart[]) => {
     const prev = entries[entries.length - 1];
@@ -554,8 +571,41 @@ export function parseCopilotTranscript(text: string): TranscriptEntry[] {
         const result = { text: truncate(resultText(d.result) || errText), isError };
         if (call) {
           call.result = result;
+          if (call.name.toLowerCase() === 'skill' && !isError && call.args?.skill?.trim()) {
+            skillCalls.push(call);
+          }
         } else {
           entries.push({ role: 'tool', timestamp: ts, parts: [{ kind: 'tool_result', ...result }] });
+        }
+        break;
+      }
+      // The record of a skill the model loaded names a plugin's skill by `pluginName`, which the `skill` call does not
+      // carry (1.0.122 logs the short name in both). It has no toolCallId, so it is paired with the latest successful
+      // `skill` call not yet paired that names the same skill: 1.0.122 writes it right after that call's
+      // execution_complete. The call keeps its arguments as logged; `skillName` is the name the `skill:` filter counts
+      // it under. Taking the latest call keeps a project skill `doctor` short when a plugin `doctor` record follows a
+      // later `doctor` call. A record with no pluginName still takes its call, so a later plugin record for the same
+      // name with no call of its own renames nothing. A typed /name (`user-invoked`) has no call, and a skill
+      // preloaded for a custom agent (`context-load`) is not this session's choice; a record with no call to pair
+      // (a replay, an unknown order) changes nothing, and the call keeps the name it was logged with.
+      case 'skill.invoked':
+      case 'skill.invoked_ref': {
+        const name = typeof d.name === 'string' ? d.name.trim() : '';
+        if (!name || d.trigger === 'context-load' || d.trigger === 'user-invoked') {
+          break;
+        }
+        const spellings = copilotSkillSpellings(name, d.pluginName);
+        let i = skillCalls.length - 1;
+        while (i >= 0 && !spellings.includes((skillCalls[i].args?.skill ?? '').trim().toLowerCase())) {
+          i--;
+        }
+        if (i < 0) {
+          break;
+        }
+        const [call] = skillCalls.splice(i, 1);
+        const canonical = copilotSkillName(name, d.pluginName);
+        if (typeof d.pluginName === 'string' && d.pluginName.trim() && canonical !== call.args?.skill) {
+          call.skillName = canonical;
         }
         break;
       }
