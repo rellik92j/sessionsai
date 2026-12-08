@@ -536,6 +536,80 @@ test('refused with no turn that went through: back to the model the session was 
   );
 });
 
+// The model-refused.jsonl stream for a --model=auto turn that Copilot CLI refuses, on a session it had left on
+// gpt-example-9 (a refused --model stays the session's, SA-357): the resume says gpt-example-9, the error names auto.
+const autoRefusedStream = () =>
+  lines('copilot-stream', 'model-refused.jsonl').map((l) => l.replace(/gpt-example-9/g, '\0').replace(/"auto"/g, '"gpt-example-9"').replace(/\0/g, 'auto'));
+const lastNotice = (chat) => chat.live.pieces.filter((p) => p.kind === 'notice').at(-1).text;
+const knownRefusedNotice =
+  /^Copilot CLI refused the model auto on this account, and it refused gpt-example-9 earlier too, so the model picker is on Default\. Pick another model for the next message\. Your message is back in the box\./;
+
+test('Auto refused after a model the chat saw refused: Default and a pick, not the refused model again', () => {
+  const stream = autoRefusedStream();
+  assert.match(stream[0], /"selectedModel":"gpt-example-9"/);
+  assert.match(stream.find((l) => l.includes('session.error')), /Model \\"auto\\" is not available/);
+
+  const { chat, spawns, refused } = makeChat({ model: 'gpt-example-9' });
+  chat.send('x');
+  spawns[0].child.say(...lines('copilot-stream', 'model-refused.jsonl'));
+  spawns[0].child.end(1, null);
+  assert.equal(chat.model, 'auto');
+  chat.send('x');
+  assert.equal(modelArg(spawns[1]), '--model=auto');
+  spawns[1].child.say(...stream);
+  spawns[1].child.end(1, null);
+  assert.deepEqual(refused, [['gpt-example-9', 'auto'], ['auto', undefined]]);
+  assert.equal(chat.model, undefined);
+  assert.match(lastNotice(chat), knownRefusedNotice);
+  assert.doesNotMatch(lastNotice(chat), /refuses the next message too/);
+  chat.send('x');
+  assert.equal(modelArg(spawns[2]), undefined);
+});
+
+test('Auto refused on a session the log saw refuse its model: Default and a pick, not that model', () => {
+  // A new tab on auto after a plain resume refused gpt-example-9 (SA-367): the log's refusals come in as refusedModels.
+  const { chat, spawns, refused } = makeChat({ model: 'auto', refusedModels: ['GPT-Example-9'] });
+  chat.send('x');
+  spawns[0].child.say(...autoRefusedStream());
+  spawns[0].child.end(1, null);
+  assert.deepEqual(refused, [['auto', undefined]]);
+  assert.equal(chat.model, undefined);
+  assert.match(lastNotice(chat), knownRefusedNotice);
+
+  // A model known to be refused that has nothing to do with this refusal changes nothing (SA-357's path as before).
+  const b = makeChat({ model: 'gpt-example-9', refusedModels: ['claude-example-4.5'] });
+  b.chat.send('x');
+  b.spawns[0].child.say(...lines('copilot-stream', 'model-refused.jsonl'));
+  b.spawns[0].child.end(1, null);
+  assert.deepEqual(b.refused, [['gpt-example-9', 'auto']]);
+  assert.match(lastNotice(b.chat), /model picker is on auto again\./);
+});
+
+test('a model known to be refused that a turn then goes through on may be gone back to again', () => {
+  // With --model: the account has gpt-example-9 again, so it is the last good turn's model to go back to.
+  const { chat, spawns, refused } = makeChat({ model: 'gpt-example-9', refusedModels: ['gpt-example-9'] });
+  chat.send('works');
+  ok(spawns[0].child);
+  chat.setModel('auto');
+  chat.send('x');
+  spawns[1].child.say(...autoRefusedStream());
+  spawns[1].child.end(1, null);
+  assert.deepEqual(refused, [['auto', 'gpt-example-9']]);
+  assert.equal(chat.model, 'gpt-example-9');
+
+  // With no --model: the turn ran on the session's model, which session.resume named.
+  const b = makeChat({ refusedModels: ['gpt-example-9'] });
+  b.chat.send('works');
+  b.spawns[0].child.say({ type: 'session.resume', data: { selectedModel: 'gpt-example-9', context: { cwd: 'C:\\work\\demo' } }, id: 'r' });
+  ok(b.spawns[0].child);
+  b.chat.setModel('auto');
+  b.chat.send('x');
+  b.spawns[1].child.say(...autoRefusedStream());
+  b.spawns[1].child.end(1, null);
+  assert.deepEqual(b.refused, [['auto', 'gpt-example-9']]);
+  assert.equal(b.chat.model, 'gpt-example-9');
+});
+
 test('the chat bar: the session model stays marked last used and Default stays pickable while a Copilot chat runs', () => {
   const lastUsed = { model: true, modelDefaultPickable: true, modelDefaultAlways: true };
   const running = { running: true, busy: true, queued: 0, mode: 'read' };
@@ -746,15 +820,97 @@ test('a refused --model whose id starts with the one turns ran under: the settin
   }
 });
 
+test('refusedModels: the models the log saw refused, less any a turn ran under since', () => {
+  const parse = (ls) => parseCopilotSession(ls.join('\n') + '\n', 'f', 'a1b2c3d4-0000-4000-8000-0000000000ed');
+  // A refused --model, a refused change, and the same refused on a plain resume; then a turn under auto.
+  assert.deepEqual(parse(lines('copilot-models', 'model-refused-log.jsonl')).refusedModels, ['gpt-example-9', 'claude-example-4.5']);
+
+  // A plain resume refused for the model turns ran under (SA-367).
+  const withdrawn = lines('copilot-models', 'model-withdrawn-log.jsonl');
+  assert.deepEqual(parse(withdrawn).refusedModels, ['gpt-example-9']);
+  // Then --model=auto refused too: both.
+  const autoToo = [
+    JSON.stringify({ type: 'session.resume', data: { selectedModel: 'gpt-example-9', context: { cwd: 'C:\\work\\demo' } }, id: 'wd-19' }),
+    JSON.stringify({ type: 'session.model_change', data: { source: 'startup', newModel: 'auto', previousModel: 'gpt-example-9' }, id: 'wd-20' }),
+    JSON.stringify({ type: 'session.error', data: { errorType: 'query', message: 'Execution failed: Model "auto" is not available.' }, id: 'wd-21' }),
+  ];
+  assert.deepEqual(parse([...withdrawn, ...autoToo]).refusedModels, ['gpt-example-9', 'auto']);
+  // A later turn under gpt-example-9 (the account got it back) takes it out; with none left, unset.
+  const back = [
+    JSON.stringify({ type: 'session.model_change', data: { source: 'startup', newModel: 'gpt-example-9', previousModel: 'gpt-example-9' }, id: 'wd-19' }),
+    JSON.stringify({ type: 'user.message', data: { content: 'Once more.' }, id: 'wd-20' }),
+  ];
+  assert.equal(parse([...withdrawn, ...back]).refusedModels, undefined);
+  // A turn with no change runs on the model session.resume named: that one goes too.
+  const plain = [
+    JSON.stringify({ type: 'session.resume', data: { selectedModel: 'gpt-example-9', context: { cwd: 'C:\\work\\demo' } }, id: 'wd-19' }),
+    JSON.stringify({ type: 'user.message', data: { content: 'Once more.' }, id: 'wd-20' }),
+  ];
+  assert.equal(parse([...withdrawn, ...plain]).refusedModels, undefined);
+  // A refused --model (gpt-example-9), then a plain resume that session.resume says is on it, and a turn goes through:
+  // no change was ever confirmed onto gpt-example-9, so only session.resume says what that turn ran under.
+  const refusedFlag = lines('copilot-models', 'model-refused-log.jsonl').slice(0, 12);
+  assert.deepEqual(parse(refusedFlag).refusedModels, ['gpt-example-9']);
+  const resumedOnIt = [
+    JSON.stringify({ type: 'session.resume', data: { selectedModel: 'gpt-example-9', context: { cwd: 'C:\\work\\demo' } }, id: 'rf-13' }),
+    JSON.stringify({ type: 'user.message', data: { content: 'Once more.' }, id: 'rf-14' }),
+  ];
+  assert.equal(parse([...refusedFlag, ...resumedOnIt]).refusedModels, undefined);
+  // A change at the end of the log that no turn ran under does not.
+  const unrun = [JSON.stringify({ type: 'session.model_change', data: { source: 'startup', newModel: 'gpt-example-9', previousModel: 'auto' }, id: 'wd-19' })];
+  assert.deepEqual(parse([...withdrawn, ...unrun]).refusedModels, ['gpt-example-9']);
+  // An error that is no refusal adds nothing.
+  assert.equal(parse([withdrawn[0], JSON.stringify({ type: 'session.error', data: { message: 'Rate limited.' }, id: 'x' })]).refusedModels, undefined);
+});
+
 test('the existing Copilot CLI fixtures still parse, and give the model they were set to', () => {
   const dir = path.join(fixtures, 'copilot-cli');
   const got = {};
   for (const id of fs.readdirSync(dir)) {
     const s = parseCopilotSession(read('copilot-cli', id, 'events.jsonl'), 'f', id, read('copilot-cli', id, 'workspace.yaml'));
     got[id] = [s.selectedModel, s.model];
+    assert.equal(s.refusedModels, undefined, id);
   }
   assert.deepEqual(got, {
     '3f2a9c1e-0b7d-4e55-9a41-6c2d8e1f7a10': ['claude-sonnet-4.5', 'claude-sonnet-4.5'],
     'b380c8e3-1729-4e04-a560-1517aa38fb97': ['auto', 'mai-code-1.1-flash'],
   });
+});
+
+test("a Copilot CLI tab's new chat gets the models the session's log saw refused (tabChat)", () => {
+  // out/transcriptPanel.js, loaded against a stand-in for the vscode module that it only needs at load time.
+  const Module = require('module');
+  const stub = new Proxy(function () {}, { get: (_t, k) => (k === Symbol.toPrimitive ? () => '' : stub), apply: () => stub, construct: () => stub });
+  const originalLoad = Module._load;
+  Module._load = function (request, ...rest) {
+    return request === 'vscode' ? stub : originalLoad.call(this, request, ...rest);
+  };
+  let TranscriptPanels;
+  try {
+    ({ TranscriptPanels } = require(path.join(__dirname, '..', 'out', 'transcriptPanel.js')));
+  } finally {
+    Module._load = originalLoad;
+  }
+  // Catch the options the tab's chat is made with; the chat is still a CopilotChat.
+  const copilotChat = require('../out/copilotChat');
+  const made = [];
+  copilotChat.CopilotChat = class extends CopilotChat {
+    constructor(opts) {
+      super(opts);
+      made.push(opts);
+    }
+  };
+  try {
+    const panels = Object.create(TranscriptPanels.prototype);
+    panels.defaultsProber = { answer: () => undefined };
+    const chat = panels.tabChat({ session: { id: ID, source: 'copilot-cli', refusedModels: ['gpt-example-9', 'auto'] } });
+    assert.ok(chat instanceof CopilotChat);
+    assert.equal(made.length, 1);
+    assert.deepEqual(made[0].refusedModels, ['gpt-example-9', 'auto']);
+    // A session whose log saw none refused gives none.
+    panels.tabChat({ session: { id: ID, source: 'copilot-cli' } });
+    assert.equal(made[1].refusedModels, undefined);
+  } finally {
+    copilotChat.CopilotChat = CopilotChat;
+  }
 });
