@@ -151,10 +151,78 @@ test('facts: changed files from edit, create, apply_patch and fileEdits; a view 
 
 test('facts: a skill counts when the session called it, not when it was only loaded', () => {
   assert.deepEqual(factsSession().skills, ['house-style']);
-  const named = parseCopilotSession(jsonl(ev('assistant.message', { toolRequests: [{ toolCallId: 'k', name: 'Skill', arguments: { name: 'other' } }] })), 'f', 'x');
+  const call = ev('assistant.message', { toolRequests: [{ toolCallId: 'k', name: 'Skill', arguments: { name: 'other' } }] });
+  const named = parseCopilotSession(jsonl(call, ev('tool.execution_complete', { toolCallId: 'k', success: true })), 'f', 'x');
   assert.deepEqual(named.skills, ['other']);
   const loadedOnly = parseCopilotSession(jsonl(ev('session.skills_loaded', { skills: [{ name: 'only-available' }] })), 'f', 'x');
   assert.deepEqual(loadedOnly.skills, []);
+});
+
+// A session with skill records (synthetic text). Seen in the Copilot CLI 1.0.122 probe: the `skill` tool calls that
+// succeed (call_skill_1, call_skill_2) with their execution_start/complete records, `skill.invoked` with trigger
+// `agent-invoked`, `skill.invoked_ref`, and `skill.context_delivered_ref`. From the 1.0.121 schema only, never seen
+// in a log: the `user-invoked` and `context-load` skill.invoked records, the inline `skill.context_delivered`, and
+// `session.skills_loaded` (ephemeral, so not on disk). Assumed: the failed call call_skill_3 (`success: false` +
+// `error`), since the probe never asked for a skill that does not exist.
+const skillsDir = path.join(__dirname, 'fixtures', 'copilot-cli-skills');
+const skillsEvents = fs.readFileSync(path.join(skillsDir, 'events.jsonl'), 'utf8');
+const skillsSession = () =>
+  parseCopilotSession(skillsEvents, 'f', '8e6b1f0a-4c2d-4f7e-9b35-2a1d0c9e5f17', fs.readFileSync(path.join(skillsDir, 'workspace.yaml'), 'utf8'));
+
+test('skills: skill.invoked and skill.invoked_ref count; available, preloaded and failed ones do not', () => {
+  const s = skillsSession();
+  // house-notes: a skill tool call plus skill.invoked, then again with skill.invoked_ref, counted once.
+  // typed-skill: a user-invoked skill.invoked with no tool call.
+  assert.deepEqual(s.skills, ['house-notes', 'typed-skill']);
+  for (const not of ['only-available', 'agent-preloaded', 'missing-skill', 'unknown-type', 'half-a-line']) {
+    assert.ok(!s.skills.includes(not), not);
+  }
+  assert.equal(s.promptCount, 3, 'the other metadata still parses');
+  assert.equal(s.version, '1.0.122');
+});
+
+test('skills: skill:<name> matches only a skill the session used', () => {
+  const s = skillsSession();
+  const match = (q) => fieldsMatch(parseQuery(q), s);
+  for (const q of ['skill:house-notes', 'skill:typed', '-skill:only-available', '-skill:agent-preloaded', '-skill:missing-skill']) {
+    assert.ok(match(q), q);
+  }
+  for (const q of ['-skill:house-notes', '-skill:typed-skill', 'skill:only-available', 'skill:agent-preloaded', 'skill:missing-skill']) {
+    assert.ok(!match(q), q);
+  }
+});
+
+test('skills: the skill tool call alone counts only once it succeeds', () => {
+  const call = (id, skill) => ev('tool.execution_start', { toolCallId: id, toolName: 'skill', arguments: { skill } });
+  const done = (id, data) => ev('tool.execution_complete', { toolCallId: id, ...data });
+  const s = parseCopilotSession(
+    jsonl(call('a', 'ok-skill'), done('a', { success: true }), call('b', 'bad-skill'), done('b', { success: false, error: { message: 'not found' } }), call('c', 'never-finished')),
+    'f',
+    'x',
+  );
+  assert.deepEqual(s.skills, ['ok-skill']);
+  // A call whose telemetry says the skill was not found does not count, even with success: true.
+  const notFound = parseCopilotSession(
+    jsonl(
+      call('a', 'seen-skill'),
+      done('a', { success: true, toolTelemetry: { properties: { found: 'true' } } }),
+      call('b', 'unfound-skill'),
+      done('b', { success: true, toolTelemetry: { properties: { found: 'false' } } }),
+      call('c', 'odd-telemetry'),
+      done('c', { success: true, toolTelemetry: { properties: 'x' } }),
+      call('d', 'unfound-bool-skill'),
+      done('d', { success: true, toolTelemetry: { properties: { found: false } } }),
+    ),
+    'f',
+    'x',
+  );
+  assert.deepEqual(notFound.skills, ['seen-skill', 'odd-telemetry']);
+  // A tool call and its skill.invoked record are one use.
+  const both = parseCopilotSession(jsonl(call('a', 'one'), done('a', { success: true }), ev('skill.invoked', { name: 'one', trigger: 'agent-invoked' })), 'f', 'x');
+  assert.deepEqual(both.skills, ['one']);
+  // A skill.invoked with no trigger (older or future shapes) counts; context-load never does.
+  const noTrigger = parseCopilotSession(jsonl(ev('skill.invoked_ref', { name: ' spaced ' }), ev('skill.invoked_ref', { name: 'pre', trigger: 'context-load' })), 'f', 'x');
+  assert.deepEqual(noTrigger.skills, ['spaced']);
 });
 
 test('facts: a failed git commit is not counted, a successful one is', () => {
@@ -236,13 +304,14 @@ test('fuzz: truncated and garbage input never throws', () => {
   let seed = 7;
   const rand = (n) => ((seed = (seed * 1103515245 + 12345) % 2 ** 31), seed % n);
   for (let i = 0; i < 300; i++) {
-    const source = i % 4 === 1 ? factsEvents : events;
+    const source = i % 4 === 1 ? factsEvents : i % 4 === 3 ? skillsEvents : events;
     let text = source.slice(0, rand(source.length));
     if (i % 3 === 0) {
       text +=
         '\n{"type":"user.message","data":null}\n[1,2]\nnull\n{"type":5}\n{"type":"tool.execution_complete","data":{"error":{}}}' +
         '\n{"type":"tool.execution_complete","data":{"toolCallId":"call_pr","fileEdits":[null,{"path":5}],"result":null}}' +
-        '\n{"type":"assistant.message","data":{"toolRequests":[null,{"name":"skill","arguments":[1]},{"name":7,"arguments":"*** Add File: "}]}}';
+        '\n{"type":"assistant.message","data":{"toolRequests":[null,{"name":"skill","arguments":[1]},{"name":7,"arguments":"*** Add File: "}]}}' +
+        '\n{"type":"skill.invoked","data":{"name":[1],"trigger":5}}\n{"type":"skill.invoked_ref","data":"x"}';
     }
     if (i % 5 === 0) {
       const at = rand(text.length + 1);
