@@ -5,6 +5,7 @@
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { assert, chatHere, chatPicker, chatPickerEntries, chatPickerText, click, clickMenuItem, events, frameWith, isExtensionTrace, logPath, logText, logged, MARKDOWN_PREVIEW, markdownPreviewOpen, modal, openChatPicker, openCommandPalette, openTranscript, pickChatOption, pickModeAndSendAtOnce, resetWorkbench, send, sidebar, sidebarMenu, tab, textDiffShows, tooltipDelay, tooltipState, transcript, waitEvent, waitFor, waitForKeyboard, waitInTranscript, withEditorAssociations, withTerminalStayingUp } from '../harness.mjs';
+import { sendChecked } from '../harness.mjs';
 
 const FIRST_LINE = 'Line 2 of the stand-in reply.';
 const LAST_LINE = 'Line 12 of the stand-in reply. Done.';
@@ -4533,7 +4534,8 @@ const SCENARIOS = [
     async run(ctx) {
       const frame = await openTranscript(ctx);
       await chatHere(frame);
-      await send(frame, 'Run a command that needs permission.');
+      // Checked: once, as the run's first scenario, this message never reached the extension (SA-250).
+      await sendChecked(ctx, 'Run a command that needs permission.');
       await waitEvent(ctx.s, ctx.id, 'permission-asked');
       await (await transcript(ctx)).waitForSelector('#chat-live .chat-permission.active button[data-perm="allow"]', { timeout: 10_000 });
       await waitFor('the chat bar to wait for an answer', async () => /Waiting for your answer/.test(await chatState(ctx)));
