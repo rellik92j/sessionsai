@@ -61,12 +61,13 @@ test('SkillCalls: only a tool_result block answers a call', () => {
   assert.equal(calls.size, 1);
 });
 
-test('a Skill call with an empty name is left out of skill: and the handoff alike', () => {
+test('a Skill call with an empty or whitespace-only name is left out of skill: and the handoff alike', () => {
+  // Each blank call gets a result that is not an error, so only the name keeps it out.
   const log =
     [
       { type: 'user', uuid: 'u1', message: { role: 'user', content: 'go' } },
-      { type: 'assistant', uuid: 'a1', message: { role: 'assistant', content: [use('t1', ''), use('t2', 'ship-change')] } },
-      { type: 'user', uuid: 'u2', message: { role: 'user', content: [result('t1'), result('t2')] } },
+      { type: 'assistant', uuid: 'a1', message: { role: 'assistant', content: [use('t1', ''), use('t3', '   '), use('t2', 'ship-change')] } },
+      { type: 'user', uuid: 'u2', message: { role: 'user', content: [result('t1'), result('t3'), result('t2')] } },
     ]
       .map((r) => JSON.stringify(r))
       .join('\n') + '\n';

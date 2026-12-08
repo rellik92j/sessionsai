@@ -595,7 +595,7 @@ export function parseCopilotTranscript(text: string): TranscriptEntry[] {
         const result = { text: truncate(resultText(d.result) || errText), isError };
         if (call) {
           call.result = result;
-          if (skillCallLoaded(call) && call.args?.skill?.trim()) {
+          if (skillCallLoaded(call)) {
             skillCalls.push(call);
           }
         } else {
