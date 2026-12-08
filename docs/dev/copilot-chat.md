@@ -62,12 +62,52 @@ Everything else (`session.mcp_*`, `session.skills_loaded`, `model.call_*`, `sess
   address in its own output (`result.content`, then `result.detailedContent`) sets `prUrl`, `prNumber` and
   `prRepository`, so the card's badge and **Open Pull Request** work as they do for Claude Code's `pr-link` record. A
   failed call, or one with no address in its output, sets nothing.
-- **Skills.** Only a tool call named `skill` counts, with the skill named by its `skill` (or `name`) argument, which is
-  Claude Code's rule for its `Skill` tool. **`session.skills_loaded` is ignored, and its shape is unverified:** no local
-  log had one when this was written, and the name suggests it lists the skills that were *available* when the session
-  started, not the ones it used. Counting it could make `skill:x` match every session in a repository that has skill
-  `x`. Whether Copilot CLI calls a skill through a tool named `skill` is unverified as well; if it does not,
-  `skill:` simply never matches a Copilot CLI session (no false matches).
+- **Skills.** A skill the session *used*, never one it only had available. See the next section for the records.
+
+## Skill records (SA-354)
+
+Checked on 2026-12-07 against GitHub Copilot CLI 1.0.122 on Windows 11, in a throwaway folder with one project skill
+(`.github/skills/<name>/SKILL.md`), default model (`auto`), two prompts in one session (`-p`, then `--resume … -p`),
+`--allow-all-tools`. The field lists below come from that log; the parts marked *schema only* come from the
+`schemas/session-events.schema.json` and `copilot-sdk/generated/session-events.d.ts` shipped in the 1.0.121 package.
+
+**What the log held, in order, for each use:**
+
+1. `assistant.message` with a `toolRequests` entry `{ toolCallId, name: "skill", arguments: { skill: "<name>" } }`.
+2. `tool.execution_start` `{ toolCallId, toolName: "skill", arguments: { skill }, turnId, model }`.
+3. `tool.execution_complete` `{ toolCallId, success: true, result: { content: "Skill \"<name>\" loaded successfully. …" },
+   toolTelemetry: { properties: { skillSource, found: "true", skillNameHash }, restrictedProperties: { skillName },
+   metrics: { skillContentLength, … } }, … }`.
+4. The first use in the session: `skill.invoked` `{ name, path, content, allowedTools, source, description, trigger,
+   model, invokedAtTurn }`. `content` is the whole SKILL.md body. A later use of the same body: `skill.invoked_ref`,
+   the same fields with `contentId: "sha256:…"` and `contentLength` in place of `content`. Neither carries a
+   `toolCallId`.
+5. `skill.context_delivered_ref` `{ interactionId, source: "skill-<name>", contentId, prefix, suffix }` (or
+   `skill.context_delivered` with the text inline): the wrapper text given to the model. The schema says it is not an
+   invocation.
+
+**What was not in the log:** `session.skills_loaded`. The schema marks it `ephemeral: true`, "not persisted to the
+session event log on disk"; it lists the resolved skills (`skills[]: { name, description, source, userInvocable,
+enabled, … }`), so it is the *available* list and only shows on the `--output-format json` stream.
+
+**`trigger`:** both uses in the probe were `agent-invoked`. In `-p` mode a prompt that starts with `/<skill>` is not a
+slash command: `user.message.content` holds the text as typed and the model calls the `skill` tool. *Schema only:*
+`user-invoked` (a `/name` typed in the interactive CLI, which makes no tool call) and `context-load` (a skill preloaded
+because a custom agent is configured with it). An event may also carry `agentId` (a subagent's) or `checkpoint: true`
+(a replayed copy).
+
+**What `parseCopilotSession` counts for `skill:`:**
+
+- `skill.invoked` and `skill.invoked_ref`, by `data.name`, unless `trigger` is `context-load`: a skill preloaded for
+  a custom agent was not chosen for the session's work. A missing `trigger` counts.
+- A tool call named `skill` (the `skill` argument, or `name`), once its `tool.execution_complete` has no
+  `success: false` and no `error`. Copilot CLIs before the `skill.invoked` record (1.0.117 logs had none) still match
+  this way; a skill name that was not found does not. The names go into one set, so a tool call and its
+  `skill.invoked` are one use.
+- Not `session.skills_loaded`, `skill.context_delivered` or `skill.context_delivered_ref`.
+
+Not seen: a real `user-invoked` or `context-load` record, and a plugin's skill (`pluginName`, `pluginVersion`), whose
+`name` may not match the tool call's `skill` argument.
 
 ## Images: not sent (SA-74)
 

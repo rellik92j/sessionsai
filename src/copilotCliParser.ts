@@ -118,6 +118,7 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
   const seenCalls = new Set<string>();
   const commitCalls = new Set<string>();
   const prCalls = new Set<string>();
+  const skillCalls = new Map<string, string>();
   let commitCount = 0;
 
   const noteToolCall = (id: unknown, name: unknown, rawArgs: unknown) => {
@@ -142,11 +143,11 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
         patchFiles(patch).forEach((f) => changedFiles.add(f));
       }
     }
-    // A skill the session used, not one it only had available (`session.skills_loaded` is ignored).
-    if (toolName.toLowerCase() === 'skill') {
+    // The `skill` tool: counted once its call succeeds, for CLIs that write no `skill.invoked` record.
+    if (toolName.toLowerCase() === 'skill' && typeof id === 'string') {
       const skill = typeof input.skill === 'string' ? input.skill : typeof input.name === 'string' ? input.name : '';
       if (skill.trim()) {
-        skills.add(skill.trim());
+        skillCalls.set(id, skill.trim());
       }
     }
     if (isShellTool(toolName) && typeof input.command === 'string' && typeof id === 'string') {
@@ -242,6 +243,14 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
         if (id && commitCalls.delete(id) && ok) {
           commitCount++;
         }
+        const skill = id ? skillCalls.get(id) : undefined;
+        if (id && skill !== undefined) {
+          skillCalls.delete(id);
+          if (ok) {
+            // The same name as its `skill.invoked` record, so one use is one entry in the set.
+            skills.add(skill);
+          }
+        }
         if (id && prCalls.delete(id) && ok) {
           // The first pull request address in that call's own output; none sets nothing.
           const r = d.result && typeof d.result === 'object' ? d.result : {};
@@ -253,6 +262,17 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
             info.prRepository = m[1];
             info.prNumber = Number(m[2]);
           }
+        }
+        break;
+      }
+      // A skill the session used: typed as /name (`user-invoked`) or loaded by the model (`agent-invoked`).
+      // A repeat use is `skill.invoked_ref`. A skill preloaded for a custom agent (`context-load`) was not
+      // chosen for this session's work, and `session.skills_loaded` (the available list) is never counted.
+      case 'skill.invoked':
+      case 'skill.invoked_ref': {
+        const name = typeof d.name === 'string' ? d.name.trim() : '';
+        if (name && d.trigger !== 'context-load') {
+          skills.add(name);
         }
         break;
       }
