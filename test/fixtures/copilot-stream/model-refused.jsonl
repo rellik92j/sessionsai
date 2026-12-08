@@ -1,0 +1,2 @@
+{"type":"session.resume","data":{"resumeTime":"2026-12-07T10:00:00.000Z","context":{"cwd":"C:\\work\\demo"},"alreadyInUse":false,"sessionWasActive":false},"id":"mr-0001","timestamp":"2026-12-07T10:00:00.000Z","parentId":null}
+{"type":"session.error","data":{"message":"Model \"gpt-example-9\" is not available."},"id":"mr-0002","timestamp":"2026-12-07T10:00:00.100Z","parentId":"mr-0001"}

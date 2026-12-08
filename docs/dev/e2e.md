@@ -83,7 +83,9 @@ Windows is where it has been run. The harness has a POSIX terminal stub too, but
   reads them with `events(s)` and no session id.
 - **The chat's `copilot`**, for a GitHub Copilot CLI session, is `test/e2e/stand-in-copilot.mjs`, run the same way
   when `SESSIONSAI_E2E_COPILOT` names it (see `copilotLaunch` and `spawnCopilot`). Copilot CLI sessions are written to
-  the sandbox's `COPILOT_HOME` (`copilotDir`), and the `sources` setting lists them only when a scenario has one.
+  the sandbox's `COPILOT_HOME` (`copilotDir`), and the `sources` setting lists them only when a scenario has one. It
+  also answers `help config` with a short model list for the model picker (`copilotModelsLaunch`), and fails a turn with
+  `--model=e2e-refused` as a model the account does not have.
 - **A new session's chat** (New Session, Chat Here) starts the same stand-in `claude`, with no `--resume`, in the
   sandbox's work folder. That is the window's one workspace folder, so no folder picker shows.
 - **The terminals** Resume, Continue, Send and New Claude Code Session open run `claudeSessions.claudeCommand` (or

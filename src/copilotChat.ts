@@ -29,12 +29,47 @@ export function copilotModeArgs(mode: CopilotMode): string[] {
 }
 
 /**
+ * Whether `v` can go on a command line as `--model=<v>`: letters, digits, `.`, `_` and `-`, starting with a letter or
+ * digit, at most 100 characters. Copilot CLI's model ids (`gpt-6.2-sol`, `claude-sonnet-5.5`, `auto`) all fit. A turn
+ * runs through cmd.exe when copilot is an npm .cmd shim, so anything else (a space, `&`, `"`, `%`, `^`) is never passed.
+ */
+export const isCopilotModel = (v: unknown): v is string => typeof v === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(v);
+
+/** What the tab says when a model id cannot be passed, and why. */
+export function unsafeCopilotModel(model: string): string {
+  return (
+    `The model ${JSON.stringify(model.slice(0, 120))} has characters a shell could act on, so it is not put on a command line ` +
+    `and Copilot CLI is not started. A model id may only have letters, digits, ".", "_" and "-".`
+  );
+}
+
+/**
  * The command line of one turn. The message itself goes on stdin, which Copilot CLI takes as the prompt when it is
  * piped: no quoting, no length limit, and nothing a shell shim could rewrite. The `=` forms keep each value in one
- * argument whatever it starts with.
+ * argument whatever it starts with. `model` adds `--model=<model>` last; none leaves the model to Copilot CLI. A model
+ * isCopilotModel refuses is never added (CopilotChat refuses the turn before it gets here).
  */
-export function copilotChatArgs(sessionId: string, mode: CopilotMode): string[] {
-  return [`--resume=${sessionId}`, '--output-format', 'json', '--stream', 'on', ...copilotModeArgs(mode)];
+export function copilotChatArgs(sessionId: string, mode: CopilotMode, model?: string): string[] {
+  return [`--resume=${sessionId}`, '--output-format', 'json', '--stream', 'on', ...copilotModeArgs(mode), ...(model && isCopilotModel(model) ? [`--model=${model}`] : [])];
+}
+
+/**
+ * The command line of Continue in terminal for a Copilot CLI session (SA-335): `--resume <id>`, then `--model <model>`
+ * when the tab has one picked. An npm .cmd shim runs the terminal's process through cmd.exe too, so a model
+ * isCopilotModel refuses is left out and the terminal starts on Copilot CLI's own model; none (Default) passes none.
+ */
+export function copilotTerminalArgs(sessionId: string, model?: string): string[] {
+  return ['--resume', sessionId, ...(model && isCopilotModel(model) ? ['--model', model] : [])];
+}
+
+/**
+ * Whether a failed turn's error says Copilot CLI refused `model`: the text names that model and says it is not
+ * available (Copilot CLI 1.0.116 said `Model "<id>" is not available.` for a model the account does not have). Both
+ * must hold, so another error that happens to name the model, or a refusal of some other model, is not taken for it.
+ */
+export function refusesModel(text: string, model: string): boolean {
+  const lower = text.toLowerCase();
+  return lower.includes(model.toLowerCase()) && /\b(not available|unavailable|not supported|not enabled|not allowed)\b/.test(lower);
 }
 
 /**
@@ -118,6 +153,11 @@ export class CopilotLive extends LiveChat {
   protected logKey = 'id';
   /** The mode of the running turn, for what a declined tool says. */
   mode: CopilotMode = DEFAULT_COPILOT_MODE;
+  /**
+   * The model the last turn's replies came from, as Copilot CLI reported it: an `assistant.message`'s `model`, or the
+   * one Auto chose (`session.auto_mode_resolved`). For the model picker's tooltip.
+   */
+  reportedModel?: string;
 
   /** Applies one parsed stdout line; true when the pieces changed. Unknown types and shapes are skipped. */
   applyCopilot(line: unknown): boolean {
@@ -127,6 +167,10 @@ export class CopilotLive extends LiveChat {
       return false;
     }
     const id = str(ev.id);
+    const answered = ev.type === 'assistant.message' ? str(d.model) : ev.type === 'session.auto_mode_resolved' ? str(d.chosenModel) : undefined;
+    if (answered?.trim()) {
+      this.reportedModel = answered.trim();
+    }
     switch (ev.type) {
       case 'user.message': {
         // A message the CLI writes for itself (the empty one with a `source` after a context rollover, SA-134) is
@@ -340,6 +384,13 @@ export interface CopilotChatOptions {
   /** Where to start a turn's process: the executable, the session's folder, whether it is a shim; or why it cannot. */
   launch: () => { exe: string; cwd?: string; shell?: boolean } | { error: string };
   mode: CopilotMode;
+  /** The model each turn passes as `--model`; none leaves it to Copilot CLI. */
+  model?: string;
+  /**
+   * Copilot CLI refused `refused`, the model a turn passed: the chat is back on `now` (the model of its last turn that
+   * went through, else none), and the tab's picker should show that.
+   */
+  onModelRefused?: (refused: string, now: string | undefined) => void;
   spawn: CopilotSpawner;
   onChange: () => void;
   /** Messages taken back unsent (Stop, a process that would not start), for the message box. */
@@ -412,9 +463,18 @@ export class CopilotChat implements SessionChat {
   private readonly clock: ChatClock;
   lastActivity = 0;
   mode: CopilotMode;
+  /** The model the next turn passes as `--model`; none leaves it to Copilot CLI. */
+  model: string | undefined;
+  /** The running turn's `--model`, if it passed one. */
+  private turnModel?: string;
+  /** The `session.error` messages the running turn printed, to tell a refused model from other failures. */
+  private turnErrors: string[] = [];
+  /** The model of this chat's last turn that went through (`model` none: Default); unset before one has. */
+  private okModel?: { model: string | undefined };
 
   constructor(private readonly opts: CopilotChatOptions) {
     this.mode = opts.mode;
+    this.model = opts.model || undefined;
     this.clock = opts.clock ?? realClock;
   }
 
@@ -424,6 +484,8 @@ export class CopilotChat implements SessionChat {
       busy: this.busy,
       queued: this.queue.length,
       mode: this.mode,
+      model: this.model,
+      modelId: this.live.reportedModel,
       finishing: (this.disposed && this.busy && !!this.child) || undefined,
       lastTurn: this.lastTurn,
     };
@@ -486,6 +548,18 @@ export class CopilotChat implements SessionChat {
   setMode(mode: string): void {
     if (isCopilotMode(mode) && mode !== this.mode) {
       this.mode = mode;
+      this.opts.onChange();
+    }
+  }
+
+  /**
+   * Applies from the next message, as setMode does: each turn is a new process with its own `--model`. None (Default)
+   * passes no --model, which a Copilot CLI turn can go back to at any time.
+   */
+  setModel(model: string | undefined): void {
+    const next = model || undefined;
+    if (next !== this.model) {
+      this.model = next;
       this.opts.onChange();
     }
   }
@@ -584,7 +658,7 @@ export class CopilotChat implements SessionChat {
     if (this.busy || !this.queue.length || this.disposed) {
       return;
     }
-    const unsafe = unsafeCopilotSessionId(this.opts.sessionId);
+    const unsafe = unsafeCopilotSessionId(this.opts.sessionId) ?? (this.model !== undefined && !isCopilotModel(this.model) ? unsafeCopilotModel(this.model) : undefined);
     const where = unsafe ? { error: unsafe } : this.opts.launch();
     if ('error' in where) {
       this.failStart(where.error, false);
@@ -597,9 +671,11 @@ export class CopilotChat implements SessionChat {
     this.stdout = '';
     this.tail = [];
     this.started = Date.now();
+    this.turnModel = this.model;
+    this.turnErrors = [];
     this.live.mode = this.mode;
     this.live.markSent();
-    const args = copilotChatArgs(this.opts.sessionId, this.mode);
+    const args = copilotChatArgs(this.opts.sessionId, this.mode, this.turnModel);
     this.opts.log(`Starting: ${where.exe} ${args.join(' ')}${where.cwd ? ` (in ${where.cwd})` : ''}${where.shell ? ' through cmd.exe' : ''}`);
     let child: ChatChild;
     try {
@@ -661,6 +737,30 @@ export class CopilotChat implements SessionChat {
     this.opts.onChange();
   }
 
+  /**
+   * A failed turn that passed `--model=X`, whose error says Copilot CLI refused X (refusesModel): the chat goes back to
+   * the model of its last turn that went through (else Default), unless another model was picked meanwhile, so the
+   * next message is not refused the same way. The tab is told, and the chat says what happened.
+   */
+  private noteRefusedModel(): void {
+    const refused = this.turnModel;
+    if (!refused || ![...this.turnErrors, ...this.tail].some((t) => refusesModel(t, refused))) {
+      return;
+    }
+    if (this.model === refused) {
+      this.model = this.okModel?.model;
+    }
+    const now = this.model;
+    this.opts.log(`Copilot CLI refused the model ${refused}; the chat is on ${now ?? 'Default'} now.`);
+    const back = this.taken ? '' : ' Your message is back in the box.';
+    this.live.notice(
+      `Copilot CLI refused the model ${refused} on this account, so the model picker is on ${now ?? 'Default'} again.${back} ` +
+        `The list offers every model this Copilot CLI version knows, and your account may not have them all.`,
+      'error',
+    );
+    this.opts.onModelRefused?.(refused, now);
+  }
+
   private keepTail(text: string): void {
     this.tail = [...this.tail, ...text.split(/\r?\n/).filter((l) => l.trim())].slice(-5);
   }
@@ -706,6 +806,10 @@ export class CopilotChat implements SessionChat {
       if (isUserMessageRecord(ev)) {
         this.taken = true;
       }
+      const error = obj(ev)?.type === 'session.error' ? str(obj(obj(ev)?.data)?.message) : undefined;
+      if (error) {
+        this.turnErrors.push(error);
+      }
       changed = this.live.applyCopilot(ev) || changed;
     }
     if (changed) {
@@ -749,6 +853,7 @@ export class CopilotChat implements SessionChat {
           this.opts.onUnsent(unsent);
         }
       }
+      this.noteRefusedModel();
     } else if (stopped && !this.taken && this.inFlight !== undefined) {
       // Stopped before the session took the message: it was never sent, so it goes back to the box. Messages sent
       // after Stop stay queued and run next, as they would after any stopped turn.
@@ -761,6 +866,9 @@ export class CopilotChat implements SessionChat {
         const timer = this.clock.setTimeout(() => this.handBack(child), HAND_BACK_WAIT_MS - KILL_WAIT_MS);
         this.handBacks.set(child, { text: this.inFlight, stdout: unfinished, timer });
       }
+    }
+    if (!failed && !stopped) {
+      this.okModel = { model: this.turnModel };
     }
     this.live.endTurn();
     this.lastTurn = { durationMs: Date.now() - this.started, error: failed || undefined, interrupted: stopped || undefined };

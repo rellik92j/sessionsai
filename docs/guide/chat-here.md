@@ -123,7 +123,7 @@ Background subagents or shells that are still running don't stop a rewind. The d
 
 ## Step out to a terminal and back
 
-Some things are easier in the CLI's own terminal, such as a slash command Chat here doesn't run. To carry on there, open the ⌃ menu next to **Send** and pick **Continue in terminal**. It's there for Claude Code and GitHub Copilot CLI sessions. The chat ends and the session resumes in a terminal. A Claude Code session gets the model and effort you picked in the tab. A Copilot CLI session starts on Copilot CLI's own model setting. If a reply is still running, you're asked whether to wait for it or stop it first. The transcript tab stays open, and anything in the message box stays there, unsent.
+Some things are easier in the CLI's own terminal, such as a slash command Chat here doesn't run. To carry on there, open the ⌃ menu next to **Send** and pick **Continue in terminal**. It's there for Claude Code and GitHub Copilot CLI sessions. The chat ends and the session resumes in a terminal. A Claude Code session gets the model and effort you picked in the tab. A Copilot CLI session gets the model its model picker shows, or starts on Copilot CLI's own model setting when the picker is on Default. If a reply is still running, you're asked whether to wait for it or stop it first. The transcript tab stays open, and anything in the message box stays there, unsent.
 
 A Copilot CLI session starts with the `claudeSessions.copilotCommand` setting, as **Resume** does. If Copilot CLI can't start, the session comes back to the tab with a note that names that setting.
 
@@ -376,13 +376,25 @@ Images can't be sent to a Copilot CLI session from here: pasting or dropping one
 
 ### What Copilot may do
 
-Copilot CLI cannot ask for approval in this mode, so the permission button in the message box (the only one a Copilot CLI tab has) picks what it may do up front:
+Copilot CLI cannot ask for approval in this mode, so the permission button in the message box picks what it may do up front:
 
 - **Read only** (the default): reading and searching files in the session's folder, nothing else.
 - **Allow edits** (`--allow-tool=write`): file edits too, still no shell commands.
 - **Allow all tools** (`--allow-all-tools`): shell commands too; paths stay limited to the session's folder.
 
 A tool call the mode does not allow is declined, with a note in the tab naming the mode that would let it run. A change applies from the next message.
+
+### Which model Copilot uses
+
+Next to the permission button, a second button picks the model. It starts on the model the session was last set to, marked **(last used)**, or on **Default** if the session's log doesn't say. Its list has:
+
+- **Default**: no model is passed, so Copilot CLI decides, from its own settings or the session's.
+- **Auto**: Copilot picks the model for each turn.
+- The models your Copilot CLI version knows, under short names such as **GPT 6.2 Sol**, with the full name beside each. SessionsAI reads this list from `copilot help config` once per window.
+
+The list is every model that Copilot CLI version knows, and your account may not have them all. If Copilot CLI refuses a model, the tab shows its error and puts your message back in the box. The button goes back to the model of the chat's last turn that worked (or **Default**), and its tooltip names the refused model, so you can send again at once. If the list can't be read (no `copilot` on the PATH, say), the button offers Default, Auto and the session's own model only. SessionsAI tries to read the list again a minute later, the next time a Copilot CLI tab needs it.
+
+Each message runs its own process, so a change applies from your next message, even while Copilot is replying, and you can go back to **Default** at any time. The pick belongs to the tab and doesn't change your Copilot CLI settings. Hover the button to see which model Copilot answered with last, which is useful with **Auto**.
 
 ### What it needs
 

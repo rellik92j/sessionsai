@@ -637,7 +637,7 @@ export function chatStateMessage(
     modelOwn?: { model?: string };
   },
   modeSeq = 0,
-  lastUsed?: { mode?: boolean; modeUnoffered?: string; model?: boolean; effort?: boolean; modelDefaultPickable?: boolean },
+  lastUsed?: { mode?: boolean; modeUnoffered?: string; model?: boolean; effort?: boolean; modelDefaultPickable?: boolean; modelDefaultAlways?: boolean },
 ) {
   // SA-266: with no settings level for the model, the level Claude Code reported as the model's own default.
   const own = !defaults?.effort ? defaults?.effortOwn : undefined;
@@ -710,9 +710,11 @@ export function chatStateMessage(
     // Chat here does not offer it. `modelDefaultPickable`: Default can be picked over the session's model (no chat yet).
     modeLastUsed: !status && !!lastUsed?.mode,
     modeUnoffered: !status ? lastUsed?.modeUnoffered : undefined,
-    modelLastUsed: !status && !!lastUsed?.model,
+    // SA-334: a Copilot CLI tab's chat starts a process per turn, so its model stays marked as last used, and Default
+    // stays pickable, while a chat runs too (`modelDefaultAlways`).
+    modelLastUsed: (!status || !!lastUsed?.modelDefaultAlways) && !!lastUsed?.model,
     effortLastUsed: !status && !!lastUsed?.effort,
-    modelDefaultPickable: !status && !!lastUsed?.modelDefaultPickable,
+    modelDefaultPickable: (!status || !!lastUsed?.modelDefaultAlways) && !!lastUsed?.modelDefaultPickable,
     last,
     // Remote Control (Claude Code only): off, turning on, or on with the link to show.
     remote:

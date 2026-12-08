@@ -571,6 +571,10 @@
      */
     function renderModel(s) {
       if (!modelPick) return;
+      if (chat.modelsFor === 'copilot') {
+        renderCopilotModel(s);
+        return;
+      }
       const value = s.model || '';
       if (!modelPick.entries.some((e) => e.value === value)) {
         const label = value ? s.modelLabel || value : 'Default';
@@ -606,6 +610,49 @@
         s.modelId ? `Claude Code in this chat runs on ${s.modelId} now.` : '',
         s.modelLastUsed ? 'No model picked, so a chat here starts on the model this session last ran on.' : '',
         !value && own ? `${ownWhy}.` : '',
+      ];
+      renderChip(modelPick);
+    }
+
+    /** What a model from `copilot help config` says in a Copilot CLI tab's list (SA-334). */
+    const COPILOT_LISTED =
+      'A model this Copilot CLI version knows. Your account may not have it: Copilot CLI then refuses it, and this tab says so.';
+
+    /**
+     * A Copilot CLI tab's model picker (SA-334): Default (no --model, so Copilot CLI decides), Auto (`--model=auto`,
+     * Copilot picks per turn), then the models `copilot help config` lists, by their short names with the id beside.
+     * That list is what this Copilot CLI version knows, not what the account has, which the chip's tooltip says. The
+     * model the session was last set to is marked as last used while nothing is picked, and added when the list lacks
+     * it. Every turn is a process of its own, so any entry, Default included, can be picked at any time.
+     */
+    function renderCopilotModel(s) {
+      const value = s.model || '';
+      const listed = (s.copilotModels || []).filter((m) => m.id !== 'auto');
+      const entries = [
+        { value: '', label: 'Default', title: "No --model: Copilot CLI decides, from its own settings or the session's model" },
+        { value: 'auto', label: 'Auto', title: 'Copilot picks the model for each turn (--model=auto)' },
+        ...listed.map((m) => ({ value: m.id, label: m.label || m.id, detail: m.label && m.label !== m.id ? m.id : '', title: COPILOT_LISTED })),
+      ];
+      if (value && !entries.some((e) => e.value === value)) {
+        const label = s.modelLabel || value;
+        entries.push({ value, label, detail: label !== value ? value : '', title: "Not in the list this Copilot CLI version gives" });
+      }
+      for (const e of entries) {
+        e.note = s.modelLastUsed && value && e.value === value ? LAST_USED : '';
+        if (e.note) e.title = 'The model this session was last set to';
+      }
+      modelPick.entries = entries;
+      modelPick.value = value;
+      const shown = (entries.find((e) => e.value === value) || {}).label || 'Default';
+      modelPick.lines = [
+        s.modelId ? `Copilot CLI in this chat last answered with ${s.modelId}${value === 'auto' ? ', picked by Auto' : ''}.` : '',
+        s.modelLastUsed ? 'No model picked, so a chat here starts on the model this session was last set to.' : '',
+        s.modelRefused ? `Copilot CLI refused ${s.modelRefused} on this account, so the picker is on ${shown} again.` : '',
+        s.copilotModelsState === 'loading'
+          ? 'Reading the list of models from Copilot CLI…'
+          : s.copilotModelsState === 'failed'
+            ? "Copilot CLI's list of models could not be read, so only Default, Auto and this session's own model are offered."
+            : '',
       ];
       renderChip(modelPick);
     }
