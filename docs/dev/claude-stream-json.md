@@ -2456,6 +2456,36 @@ What the chat does with this (`slashAt` and `insertSlash` in `media/mentions.js`
    line break the space goes in, so the cursor stays on that line), keeps the rest of the message, and leaves the cursor after it. Escape closes the menu for that word; Enter on a name typed out in
    full, or with the menu closed, sends.
 
+### A typed skill in the session log (SA-358)
+
+Read on 2026-12-07 from the local Claude Code logs (record types, keys and tag order only, no text): 8 skills typed as
+`/name` at the start of a prompt, on CLI `2.1.290` to `2.1.330`, all of the same shape.
+
+1. The command's own record: `type: "user"`, not meta, string content holding the tags message-first,
+   `<command-message>name</command-message>\n<command-name>/name</command-name>`, then `\n<command-args>…</command-args>`
+   when there are arguments. A plugin's skill is `/plugin:skill`.
+2. **The very next record** is the skill's load: `type: "user"`, `isMeta: true`, `turnCompanion: true`, **no**
+   `sourceToolUseID`, and content `[{type: "text"}]` whose text starts `Base directory for this skill:`. Its other keys
+   are the usual ones (cwd, entrypoint, gitBranch, isSidechain, message, parentUuid, promptId, sessionId, slug,
+   timestamp, type, userType, uuid, version). Nothing came between the two in any sample.
+
+What is not a typed skill:
+
+- A **Skill-tool load** writes the same `Base directory` text, but its record carries the call's `sourceToolUseID`. The
+  `Skill` tool_use already counts it.
+- **Built-in commands** (`/model`, `/clear`, `/effort`, `/compact`, `/config` and others) write the tags name-first and
+  are followed by a `<local-command-stdout>` record, a `system` record or a meta caveat, never by a load.
+- **Built-in prompt commands and bundled skills** (`/init`, `/fewer-permission-prompts`, `/simplify`) are followed by
+  a meta `turnCompanion` text record, but with no `Base directory` line, since they have no folder. Nothing in the log
+  tells a bundled skill from `/init`, so neither counts.
+- A typed **folder command** (`.claude/commands/x.md`) or **MCP prompt** writes no `Base directory` line either, and is
+  not counted, though the Skill tool counts a command Claude loads itself (SA-188 above).
+
+`isTypedSkillLoad` and `commandSkillName` in `src/sessionParser.ts` hold this rule. `parseSession` adds a typed skill to
+`skills` (the `skill:` filter), `buildTranscript` sets `typedSkill` on the command's entry (the details panel's Skills
+list, through `collectInsights`), and `collectHandoffFacts` puts it on the handoff's Skills line. A newer CLI that logs
+the load differently would simply not count, as before.
+
 ## 19. `@path` mentions in a user turn
 
 Finding for SA-124, tested on 2026-11-30 against the same `2.1.332`, the native `claude.exe` on Windows 11, `haiku`,

@@ -188,6 +188,11 @@ export interface TranscriptEntry {
    * in the log; the transcript reads one when its thumbnail comes into view (readLoggedImages).
    */
   images?: LoggedImage[];
+  /**
+   * On a slash command the user typed: the skill it loaded, by name ("ship-change" for `/ship-change …`), when the
+   * next record is the skill's load (see isTypedSkillLoad). Built-ins such as /clear load none (Claude Code only).
+   */
+  typedSkill?: string;
 }
 
 /** Where one image block of a prompt is in the session's log, without its bytes. */
@@ -499,6 +504,30 @@ export function classifyUserContent(content: unknown): Classified {
     return { kind: 'noise' };
   }
   return images ? { kind: 'prompt', text, images } : { kind: 'prompt', text };
+}
+
+const SKILL_LOAD = /^Base directory for this skill:/;
+
+/**
+ * True for the record Claude Code writes when the user types a skill as `/name`: logged right after the command's own
+ * record, it is a `user` record with `isMeta` (and `turnCompanion`) and no `sourceToolUseID`, whose first text starts
+ * "Base directory for this skill:". A skill Claude loads with the Skill tool writes the same text but carries the
+ * call's `sourceToolUseID`, and a built-in command (/clear, /model, /init) or a bundled skill writes no such line.
+ * Seen on Claude Code 2.1.290 to 2.1.330; see docs/dev/claude-stream-json.md.
+ */
+export function isTypedSkillLoad(r: any): boolean {
+  if (r?.type !== 'user' || !r.isMeta || r.sourceToolUseID) {
+    return false;
+  }
+  const content = r.message?.content;
+  const first = Array.isArray(content) ? content.find((p) => p?.type === 'text') : undefined;
+  const text = typeof content === 'string' ? content : typeof first?.text === 'string' ? first.text : '';
+  return SKILL_LOAD.test(text);
+}
+
+/** The skill a typed command names: "ship-change" for "/ship-change looks good". */
+export function commandSkillName(command: string): string {
+  return command.split(/\s/)[0].replace(/^\//, '');
 }
 
 const PEER_MESSAGE = /<cross-session-message\b([^>]*)>([\s\S]*?)(?:<\/cross-session-message>|$)/;
@@ -838,6 +867,8 @@ export function parseSession(
   const assistantIds = new Set<string>();
   const changedFiles = new Set<string>();
   const skills = new Set<string>();
+  /** A slash command the user typed, until the next user or assistant record says whether it loaded a skill. */
+  let pendingCommand: string | undefined;
   /** Ids of `git commit` tool calls, counted once their result comes back without an error. */
   const commitCalls = new Set<string>();
   let commitCount = 0;
@@ -960,6 +991,9 @@ export function parseSession(
       }
       continue;
     }
+    // A typed skill is a command whose very next user or assistant record is the skill's load.
+    const command = pendingCommand;
+    pendingCommand = undefined;
     if (!info.cwd && typeof r.cwd === 'string') {
       info.cwd = r.cwd;
     }
@@ -1027,6 +1061,10 @@ export function parseSession(
       }
     }
     if (r.isMeta) {
+      if (command && isTypedSkillLoad(r)) {
+        skills.add(commandSkillName(command));
+        continue;
+      }
       const handback = parseAgentMessage(r);
       if (handback) {
         if (!handbacks.isRepeat(handback)) {
@@ -1050,6 +1088,7 @@ export function parseSession(
       }
     } else if (c.kind === 'command') {
       firstCommand ??= c.text;
+      pendingCommand = c.text;
     }
     if (c.kind !== 'noise') {
       queuedPrompts.clear();
@@ -1644,6 +1683,8 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
   const cutTurns = new Set<string>();
   /** Prompts queued mid-turn since the last typed prompt, so a user record repeating one shows once. */
   let queuedEntries: TranscriptEntry[] = [];
+  /** A slash command's entry, until the next user or assistant record says whether it loaded a skill. */
+  let pendingCommand: { entry: TranscriptEntry; text: string } | undefined;
   /**
    * Shows an entry for a turn: at the end when it is the latest turn, as before; otherwise right after what is already
    * shown for that turn (before the next prompt), so an answer from the other branch sits under its own question.
@@ -1750,6 +1791,11 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
     index?.add(r);
     if (!r || typeof r !== 'object' || (r.isSidechain && !options.sidechain)) {
       continue;
+    }
+    // A typed skill is a command whose very next user or assistant record is the skill's load.
+    const command = pendingCommand;
+    if (r.type === 'user' || r.type === 'assistant') {
+      pendingCommand = undefined;
     }
     const group = rewound && typeof r.uuid === 'string' ? rewound.get(r.uuid) : undefined;
     if (group) {
@@ -1946,6 +1992,10 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
       continue;
     }
     if (r.isMeta && !(options.sidechain && isCoordinatorMessage(r))) {
+      if (command && isTypedSkillLoad(r)) {
+        command.entry.typedSkill = commandSkillName(command.text);
+        continue;
+      }
       const peer = parsePeerRecord(r);
       const entry = peer ? peerEntry(peer, r.timestamp) : undefined;
       if (entry) {
@@ -2030,6 +2080,9 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
       entries.push(entry);
       if (c.kind === 'prompt' && typeof r.uuid === 'string' && r.uuid && !r.isSidechain && !r.isMeta) {
         entry.uuid = r.uuid;
+      }
+      if (c.kind === 'command') {
+        pendingCommand = { entry, text: c.text };
       }
     }
     // Where the images are, so the transcript can draw them when they come into view.
