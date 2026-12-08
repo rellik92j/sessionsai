@@ -5502,6 +5502,15 @@ process.stdin.on('end', () => {
         id === SEEDED
           ? [{ type: 'session.model_change', data: { previousModel: null, newModel: 'gpt-example-6.2-sol', source: 'startup' }, id: 'e-1b', timestamp: t0 }]
           : [];
+      // A later answer from another model, so the session's answering model (`model`) differs from the
+      // one it was set to (`selectedModel`): the seed must read the latter.
+      const laterAnswer =
+        id === SEEDED
+          ? [
+              { type: 'user.message', data: { content: 'And again' }, id: 'e-4', timestamp: t0 },
+              { type: 'assistant.message', data: { messageId: 'm1', model: 'gpt-example-answerer', content: 'Done.', toolRequests: [] }, id: 'e-5', timestamp: t0 },
+            ]
+          : [];
       fs.writeFileSync(
         file,
         [
@@ -5509,6 +5518,7 @@ process.stdin.on('end', () => {
           ...modelChange,
           { type: 'user.message', data: { content: 'Start the round trip' }, id: 'e-2', timestamp: t0 },
           { type: 'assistant.message', data: { messageId: 'm0', content: 'Ready.', toolRequests: [] }, id: 'e-3', timestamp: t0 },
+          ...laterAnswer,
         ]
           .map((r) => JSON.stringify(r))
           .join('\n') + '\n',
