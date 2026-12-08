@@ -2618,8 +2618,10 @@ const COPILOT_SCENARIOS = [
     },
   },
   {
-    // SA-334: a model the account does not have. The turn fails before taking the message; the tab shows the error, the
-    // message goes back to the box, the chip goes back to Default, and sending again works.
+    // SA-334: a model the account does not have. The turn fails before taking the message; the tab shows the error and
+    // the message goes back to the box. Copilot CLI keeps the refused model as the session's (SA-357), so the chip goes
+    // back to the model the session was on before (the stand-in's default, auto), not Default, and sending again passes
+    // it and works.
     name: 'copilot-model-refused',
     source: COPILOT,
     prompt: 'E2E Copilot a refused model',
@@ -2638,13 +2640,13 @@ const COPILOT_SCENARIOS = [
       await waitFor('the error in the tab', async () => /Copilot CLI refused the model e2e-refused on this account/.test(await liveText(ctx)), 10_000);
       assert(/is not available/.test(await liveText(ctx)), `the tab shows: ${await liveText(ctx)}`);
       await waitFor('the message back in the box', async () => (await composerText(ctx)) === text, 5_000);
-      await waitFor('the chip back on Default', async () => (await chatPicker(await transcript(ctx), 'model')).name === 'Model: Default', 5_000);
+      await waitFor('the chip back on Auto', async () => (await chatPicker(await transcript(ctx), 'model')).name === 'Model: Auto', 5_000);
       assert(/refused e2e-refused/.test((await chatPicker(await transcript(ctx), 'model')).title), 'the tooltip does not say what was refused');
       assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-start'), 'the refused turn took the message');
-      // The session is still usable: Send again runs, with no --model.
+      // The session is still usable: Send again runs, passing the model it was on before.
       await (await transcript(ctx)).press('#composer-input', 'Enter');
       await waitFor('a second turn', () => starts(ctx).length === 2, 10_000);
-      assert(!starts(ctx)[1].args.some((a) => a.startsWith('--model')), `started with ${JSON.stringify(starts(ctx)[1].args)}`);
+      assert(starts(ctx)[1].args.includes('--model=auto'), `started with ${JSON.stringify(starts(ctx)[1].args)}`);
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 30_000);
       assert(copilotUsers(ctx).at(-1) === text, `the log has ${JSON.stringify(copilotUsers(ctx).at(-1))}`);
     },

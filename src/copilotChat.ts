@@ -7,6 +7,7 @@
 import { toolHint } from './sessionParser';
 import { ChatChild, ChatMessage, ChatStatus, ExecutableSpec, LiveChat, LivePiece, SessionChat } from './claudeChat';
 import { GROUP_KILL_GRACE_MS } from './copilotProcess';
+import { refusesModel } from './copilotCliParser';
 
 /**
  * What the chat's picker offers. Copilot CLI cannot ask for approval in this mode (a request with no rule is declined
@@ -80,15 +81,8 @@ export function copilotTerminalArgs(sessionId: string, model?: string): string[]
   return ['--resume', sessionId, ...(model && isCopilotModel(model) ? ['--model', model] : [])];
 }
 
-/**
- * Whether a failed turn's error says Copilot CLI refused `model`: the text names that model and says it is not
- * available (Copilot CLI 1.0.116 said `Model "<id>" is not available.` for a model the account does not have). Both
- * must hold, so another error that happens to name the model, or a refusal of some other model, is not taken for it.
- */
-export function refusesModel(text: string, model: string): boolean {
-  const lower = text.toLowerCase();
-  return lower.includes(model.toLowerCase()) && /\b(not available|unavailable|not supported|not enabled|not allowed)\b/.test(lower);
-}
+/** Whether a failed turn's error says Copilot CLI refused `model` (the session parser reads refusals in logs too). */
+export { refusesModel };
 
 /**
  * Why a Copilot CLI session id cannot go on a command line, or undefined when it can. The id is the session's folder
@@ -487,6 +481,8 @@ export class CopilotChat implements SessionChat {
   private turnModel?: string;
   /** The `session.error` messages the running turn printed, to tell a refused model from other failures. */
   private turnErrors: string[] = [];
+  /** The model the session was set to as the running turn resumed it, before its `--model` (session.resume's selectedModel). */
+  private turnSessionModel?: string;
   /** The model of this chat's last turn that went through (`model` none: Default); unset before one has. */
   private okModel?: { model: string | undefined };
 
@@ -691,6 +687,7 @@ export class CopilotChat implements SessionChat {
     this.started = Date.now();
     this.turnModel = this.model;
     this.turnErrors = [];
+    this.turnSessionModel = undefined;
     this.live.mode = this.mode;
     this.live.markSent();
     const args = copilotChatArgs(this.opts.sessionId, this.mode, this.turnModel);
@@ -756,23 +753,34 @@ export class CopilotChat implements SessionChat {
   }
 
   /**
-   * A failed turn that passed `--model=X`, whose error says Copilot CLI refused X (refusesModel): the chat goes back to
-   * the model of its last turn that went through (else Default), unless another model was picked meanwhile, so the
-   * next message is not refused the same way. The tab is told, and the chat says what happened.
+   * A failed turn whose error says Copilot CLI refused a model (refusesModel): the `--model=X` it passed, or with none,
+   * the model the session is set to. Copilot CLI keeps a refused `--model` as the session's model, so a turn with no
+   * --model after it is refused the same way (1.0.122, SA-357). The chat therefore goes back to a model it passes: that
+   * of its last turn that went through, else the one the session was set to before this turn (its session.resume's
+   * selectedModel), unless another model was picked meanwhile. Default only when neither is known. The tab is told,
+   * and the chat says what happened.
    */
   private noteRefusedModel(): void {
-    const refused = this.turnModel;
+    const passed = this.turnModel;
+    const refused = passed ?? this.turnSessionModel;
     if (!refused || ![...this.turnErrors, ...this.tail].some((t) => refusesModel(t, refused))) {
       return;
     }
-    if (this.model === refused) {
-      this.model = this.okModel?.model;
+    const before = this.turnSessionModel && this.turnSessionModel !== refused && isCopilotModel(this.turnSessionModel) ? this.turnSessionModel : undefined;
+    if (this.model === passed) {
+      this.model = this.okModel?.model ?? before;
     }
     const now = this.model;
-    this.opts.log(`Copilot CLI refused the model ${refused}; the chat is on ${now ?? 'Default'} now.`);
+    this.opts.log(`Copilot CLI refused the model ${refused}${passed ? '' : ' (the session\'s own)'}; the chat is on ${now ?? 'Default'} now.`);
     const back = this.taken ? '' : ' Your message is back in the box.';
+    const what = passed ? `the model ${refused}` : `the model ${refused}, which this session is set to,`;
+    const then = now
+      ? `, so the model picker is on ${now} again.`
+      : passed
+        ? ', so the model picker is on Default again. If Copilot CLI refuses the next message too, pick another model.'
+        : '. Pick another model (Auto, say) for the next message.';
     this.live.notice(
-      `Copilot CLI refused the model ${refused} on this account, so the model picker is on ${now ?? 'Default'} again.${back} ` +
+      `Copilot CLI refused ${what} on this account${then}${back} ` +
         `The list offers every model this Copilot CLI version knows, and your account may not have them all.`,
       'error',
     );
@@ -827,6 +835,9 @@ export class CopilotChat implements SessionChat {
       const error = obj(ev)?.type === 'session.error' ? str(obj(obj(ev)?.data)?.message) : undefined;
       if (error) {
         this.turnErrors.push(error);
+      }
+      if (obj(ev)?.type === 'session.resume') {
+        this.turnSessionModel = str(obj(obj(ev)?.data)?.selectedModel)?.trim() || undefined;
       }
       changed = this.live.applyCopilot(ev) || changed;
     }
