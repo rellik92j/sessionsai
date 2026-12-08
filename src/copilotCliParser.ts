@@ -175,11 +175,14 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
   // session.model_change's. A `--model` the account does not have is written all the same, as a change (or, for a new
   // session, as session.start's selectedModel) followed by a session.error that refuses it and no turn (Copilot CLI
   // 1.0.122, SA-357). So a setting counts once a turn runs under it, or at the end of the log if nothing refused it;
-  // a refused one is dropped, and `model` goes back to what it was before.
-  let pending: { selected: string; modelBefore: string | undefined } | undefined;
+  // a refused one is dropped, and `model` goes back to what it was before. The settings no turn has run under yet are
+  // kept in order, so a refusal goes back to the one the session was on just before it: an earlier change no turn ran
+  // under and nothing refused counts, as it would at the end of the log, rather than the last one a turn confirmed.
+  type Pending = { selected: string; modelBefore: string | undefined; prev: Pending | undefined };
+  let pending: Pending | undefined;
   const propose = (model: string): void => {
     if (model.trim()) {
-      pending = { selected: model.trim(), modelBefore: pending ? pending.modelBefore : info.model };
+      pending = { selected: model.trim(), modelBefore: info.model, prev: pending };
     }
   };
   const confirm = (): void => {
@@ -228,9 +231,10 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
         break;
       case 'session.error':
         // A model Copilot CLI refused stays out of both (SA-357): the log records the change to it all the same.
-        if (pending && typeof d.message === 'string' && refusesModel(d.message, pending.selected)) {
+        // A refusal can follow two changes to the same model (1.0.122 writes a second one for the reasoning effort).
+        while (pending && typeof d.message === 'string' && refusesModel(d.message, pending.selected)) {
           info.model = pending.modelBefore;
-          pending = undefined;
+          pending = pending.prev;
         }
         break;
       case 'assistant.turn_start':

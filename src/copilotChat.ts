@@ -756,8 +756,8 @@ export class CopilotChat implements SessionChat {
    * A failed turn whose error says Copilot CLI refused a model (refusesModel): the `--model=X` it passed, or with none,
    * the model the session is set to. Copilot CLI keeps a refused `--model` as the session's model, so a turn with no
    * --model after it is refused the same way (1.0.122, SA-357). The chat therefore goes back to a model it passes: that
-   * of its last turn that went through, else the one the session was set to before this turn (its session.resume's
-   * selectedModel), unless another model was picked meanwhile. Default only when neither is known. The tab is told,
+   * of its last turn that went through (unless that is the model refused now), else the one the session was set to
+   * before this turn (its session.resume's selectedModel), unless another model was picked meanwhile. Default only when neither is known. The tab is told,
    * and the chat says what happened.
    */
   private noteRefusedModel(): void {
@@ -767,6 +767,10 @@ export class CopilotChat implements SessionChat {
       return;
     }
     const before = this.turnSessionModel && this.turnSessionModel !== refused && isCopilotModel(this.turnSessionModel) ? this.turnSessionModel : undefined;
+    // A model that went through earlier and is refused now (withdrawn from the account, say) is no model to go back to.
+    if (this.okModel?.model === refused) {
+      this.okModel = undefined;
+    }
     if (this.model === passed) {
       this.model = this.okModel?.model ?? before;
     }

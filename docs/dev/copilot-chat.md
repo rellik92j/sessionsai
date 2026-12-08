@@ -256,11 +256,14 @@ count (below).
 that names X and says it is not available counts as refused (`refusesModel`). So does a turn that passed no `--model`
 whose error names the model the session is set to (its `session.resume`'s `selectedModel`). Because Copilot CLI keeps a
 refused model as the session's (below), going back to Default would be refused the same way: the chat goes back to the
-model of its last turn that went through, else the model the session was set to before the refused turn (that turn's
-`session.resume` `selectedModel`), unless another was picked meanwhile, and says so. Default only when neither is known,
+model of its last turn that went through (unless that is the model refused now, say one the account has lost since),
+else the model the session was set to before the refused turn (that turn's `session.resume` `selectedModel`), unless
+another was picked meanwhile, and says so. Default only when neither is known,
 and then the notice says to pick another model if the next message is refused too. A message the turn never took goes
 back to the box as for any failed turn. The session parser leaves a refused model out of `selectedModel` (and `model`),
-so a tab opened later does not start on it.
+so a tab opened later does not start on it. It goes back to the setting the session was on just before the refused
+change: an earlier change no turn ran under (a `/model` and a quit, say) still counts, as it would at the end of the log.
+Whether `/model` with no turn writes a `session.model_change` at all is not checked.
 
 ### What a refused model and a plain resume do (SA-357)
 
