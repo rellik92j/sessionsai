@@ -1711,6 +1711,8 @@ const LIVE_SCENARIOS = [
 const COPILOT = 'copilot-cli';
 const SHELL_ID = 'e2e00000-shell&echo-e2e-injected';
 const SHELL_PROMPT = 'E2E Copilot session id with a shell character';
+/** copilot-model-pick's session, which seed() gives a `session.model_change` to e2e-model-one (SA-334). */
+const COPILOT_MODEL_PROMPT = 'E2E Copilot pick the model';
 /** True once no process has the pid any more: Stop kills a Copilot turn, so its stand-in records no exit. */
 const pidGone = (pid) => {
   try {
@@ -2376,8 +2378,8 @@ const COPILOT_SCENARIOS = [
       assert(JSON.stringify(modes) === JSON.stringify(['Read only', 'Allow edits', 'Allow all tools']), `the picker offers ${JSON.stringify(modes)}`);
       const shown = await chatPicker(frame, 'mode');
       assert(shown.value === 'read' && shown.name === 'Tool permissions: Read only', `read only is not the default: ${JSON.stringify(shown)}`);
-      // Copilot CLI has the permission picker only.
-      assert(!(await frame.$('#chat-model')) && !(await frame.$('#chat-effort')), 'a Copilot CLI tab offers a model or effort picker');
+      // Copilot CLI has the permission and model pickers (SA-334), and no effort picker.
+      assert(!!(await frame.$('#chat-model')) && !(await frame.$('#chat-effort')), 'a Copilot CLI tab has no model picker, or offers an effort picker');
       // Allow edits: the call runs.
       await pickChatOption(frame, 'mode', 'edits');
       await send(frame, 'Make an edit.');
@@ -2568,6 +2570,85 @@ const COPILOT_SCENARIOS = [
       await waitFor('the message to come back to the box', async () => (await composerText(bad)) === text, 5_000);
     },
   },
+  {
+    // SA-334: the model chip in a Copilot CLI tab. The session was last set to e2e-model-one (seed, below); the list is
+    // the stand-in's `help config`; a pick goes as --model from the next message, and Default passes none.
+    name: 'copilot-model-pick',
+    source: COPILOT,
+    prompt: COPILOT_MODEL_PROMPT,
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await waitFor('the model chip to start on the last model', async () => (await chatPicker(await transcript(ctx), 'model')).value === 'e2e-model-one', 10_000);
+      const entries = await waitFor(
+        'the list from help config',
+        async () => {
+          const e = await chatPickerEntries(await transcript(ctx), 'model');
+          return e.some((x) => x.value === 'e2e-model-two') ? e : false;
+        },
+        15_000,
+      );
+      assert(
+        JSON.stringify(entries.map((e) => e.value)) === JSON.stringify(['', 'auto', 'e2e-model-one', 'e2e-model-two', 'e2e-refused']),
+        `the list: ${JSON.stringify(entries)}`,
+      );
+      const one = entries.find((e) => e.value === 'e2e-model-one');
+      assert(one.selected && /\(last used\)/.test(one.text) && one.detail === 'e2e-model-one', `the last model's entry: ${JSON.stringify(one)}`);
+      assert(entries.every((e) => !e.disabled), `an entry cannot be picked: ${JSON.stringify(entries)}`);
+      assert(events(ctx.s).some((e) => e.event === 'help'), 'help config was not read');
+      // Nothing picked: the last model goes.
+      await send(await transcript(ctx), 'Tell me twelve lines.');
+      const first = await waitEvent(ctx.s, ctx.id, 'start');
+      assert(first.args.at(-1) === '--model=e2e-model-one', `started with ${JSON.stringify(first.args)}`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+      // Another model, with the chat in the tab: the next message runs on it.
+      await pickChatOption(await transcript(ctx), 'model', 'e2e-model-two');
+      await waitFor('the chip to show the pick', async () => (await chatPicker(await transcript(ctx), 'model')).value === 'e2e-model-two', 5_000);
+      await send(await transcript(ctx), 'And twelve more.');
+      await waitFor('a second turn', () => starts(ctx).length === 2, 10_000);
+      assert(starts(ctx)[1].args.at(-1) === '--model=e2e-model-two', `started with ${JSON.stringify(starts(ctx)[1].args)}`);
+      await waitFor('the second turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 2, 30_000);
+      // Default: no --model at all.
+      await pickChatOption(await transcript(ctx), 'model', '');
+      await waitFor('the chip to show Default', async () => (await chatPicker(await transcript(ctx), 'model')).name === 'Model: Default', 5_000);
+      await send(await transcript(ctx), 'And twelve again.');
+      await waitFor('a third turn', () => starts(ctx).length === 3, 10_000);
+      assert(!starts(ctx)[2].args.some((a) => a.startsWith('--model')), `Default started with ${JSON.stringify(starts(ctx)[2].args)}`);
+      await waitFor('the third turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 3, 30_000);
+    },
+  },
+  {
+    // SA-334: a model the account does not have. The turn fails before taking the message; the tab shows the error, the
+    // message goes back to the box, the chip goes back to Default, and sending again works.
+    name: 'copilot-model-refused',
+    source: COPILOT,
+    prompt: 'E2E Copilot a refused model',
+    async run(ctx) {
+      const text = 'Try the refused model.';
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await waitFor(
+        'the list from help config',
+        async () => (await chatPickerEntries(await transcript(ctx), 'model')).some((x) => x.value === 'e2e-refused'),
+        15_000,
+      );
+      await pickChatOption(await transcript(ctx), 'model', 'e2e-refused');
+      await send(await transcript(ctx), text);
+      await waitEvent(ctx.s, ctx.id, 'model-refused', undefined, 10_000);
+      await waitFor('the error in the tab', async () => /Copilot CLI refused the model e2e-refused on this account/.test(await liveText(ctx)), 10_000);
+      assert(/is not available/.test(await liveText(ctx)), `the tab shows: ${await liveText(ctx)}`);
+      await waitFor('the message back in the box', async () => (await composerText(ctx)) === text, 5_000);
+      await waitFor('the chip back on Default', async () => (await chatPicker(await transcript(ctx), 'model')).name === 'Model: Default', 5_000);
+      assert(/refused e2e-refused/.test((await chatPicker(await transcript(ctx), 'model')).title), 'the tooltip does not say what was refused');
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-start'), 'the refused turn took the message');
+      // The session is still usable: Send again runs, with no --model.
+      await (await transcript(ctx)).press('#composer-input', 'Enter');
+      await waitFor('a second turn', () => starts(ctx).length === 2, 10_000);
+      assert(!starts(ctx)[1].args.some((a) => a.startsWith('--model')), `started with ${JSON.stringify(starts(ctx)[1].args)}`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 30_000);
+      assert(copilotUsers(ctx).at(-1) === text, `the log has ${JSON.stringify(copilotUsers(ctx).at(-1))}`);
+    },
+  },
 ];
 
 /**
@@ -2589,6 +2670,17 @@ function seed(s) {
   writeFileSync(file, records.map((r) => JSON.stringify(r)).join('\n') + '\n');
   writeFileSync(path.join(dir, 'workspace.yaml'), `id: ${SHELL_ID}\ncwd: ${s.work}\ncreated_at: ${at(0)}\nupdated_at: ${at(2000)}\n`);
   utimesSync(file, new Date(dayAgo), new Date(dayAgo));
+  // copilot-model-pick's session, when it is in this run, was last set to e2e-model-one (SA-334): a model_change as
+  // Copilot CLI logs one, after the two-record default log.
+  const states = path.join(s.copilot, 'session-state');
+  for (const id of readdirSync(states)) {
+    const log = path.join(states, id, 'events.jsonl');
+    if (existsSync(log) && readFileSync(log, 'utf8').includes(JSON.stringify(COPILOT_MODEL_PROMPT))) {
+      const change = { type: 'session.model_change', data: { previousModel: 'auto', newModel: 'e2e-model-one', source: 'startup' }, id: `${id.slice(0, 8)}-c4`, timestamp: at(3000), parentId: `${id.slice(0, 8)}-c3` };
+      appendFileSync(log, JSON.stringify(change) + '\n');
+      utimesSync(log, new Date(dayAgo), new Date(dayAgo));
+    }
+  }
 }
 
 // ---------- images in the message box (SA-74) ----------

@@ -1,4 +1,4 @@
-import { execFile, spawn } from 'child_process';
+import { execFile, spawn, type SpawnOptions } from 'child_process';
 import { createHash, randomBytes } from 'crypto';
 import { existsSync, statSync } from 'fs';
 import * as fs from 'fs/promises';
@@ -48,7 +48,9 @@ import { hoverDelay, hoverDelayAttr } from './tooltips';
 import { ReduceMotion, reduceMotionClass, reduceMotionSetting } from './motion';
 import { aliasResolvesTo, canonicalModel, claudeDefaults, ClaudeDefaults, effortCap, managedEffort, ModelReport, ownDefaults, ownDefaultsWanted, settingsFiles } from './claudeSettings';
 import { chatModes, chatSpeaker, chatStateMessage, liveTodos, NoticeButton, renderLive, renderTodos } from './chatView';
-import { COPILOT_EXECUTABLE, CopilotChat, DEFAULT_COPILOT_MODE, isCopilotMode } from './copilotChat';
+import { COPILOT_EXECUTABLE, CopilotChat, DEFAULT_COPILOT_MODE, isCopilotMode, isCopilotModel, unsafeCopilotModel } from './copilotChat';
+import { COPILOT_MODELS_MAX_BYTES, COPILOT_MODELS_TIMEOUT_MS, CopilotModelCatalog, type CopilotModelList } from './copilotModels';
+import { shortModelName } from './modelNames';
 import { killTurnTree, turnSpawnOptions } from './copilotProcess';
 import { CommandsProber } from './commandProbe';
 import { AppliedDefaults, DefaultsProber } from './defaultsProbe';
@@ -224,11 +226,14 @@ interface TranscriptTab {
   /** Claude Code only (SA-312): the mode the session last ran in when Chat here does not offer it, so it starts in another. */
   chatModeUnoffered?: string;
   /**
-   * The model picked in this tab's model picker (Claude Code only): every chat the tab starts passes it as `--model`,
-   * and a running one switches to it from its next turn. '' is Default picked: no --model. None: nothing picked, so
-   * the model the session last ran on (seedModel, SA-312), else Claude Code's own choice.
+   * The model picked in this tab's model picker (Claude Code, and Copilot CLI since SA-334): every chat the tab starts
+   * passes it as `--model`, and a running one switches to it from its next turn. '' is Default picked: no --model.
+   * None: nothing picked, so the model the session last ran on (seedModel, SA-312), else the CLI's own choice. A model
+   * Copilot CLI refused is put back to the chat's last good one here too.
    */
   chatModel?: string;
+  /** Copilot CLI only (SA-334): the model it refused on the last pick that was sent, for the picker's tooltip. */
+  chatModelRefused?: string;
   /**
    * The effort level picked in this tab's effort picker (Claude Code only): every chat the tab starts passes it as
    * `--effort`, and a running one is set to it from its next turn. '' is Default picked: Claude Code's own level. None:
@@ -540,6 +545,9 @@ export type ComposerTarget = ContinueTarget | 'here';
 /** Whether "Chat here" can run the session's own CLI: Claude Code and GitHub Copilot CLI sessions. */
 export const canChatHere = (session: SessionInfo): boolean => isClaude(session) || sourceOf(session) === 'copilot-cli';
 
+/** A tab of a GitHub Copilot CLI session itself (not a subagent run's view). */
+const isCopilotTab = (tab: { session: SessionInfo; run?: unknown }): boolean => sourceOf(tab.session) === 'copilot-cli' && !tab.run;
+
 /** A mode the session's chat takes, or undefined when `mode` is not one. */
 function chatModeFor(session: SessionInfo, mode: unknown): string | undefined {
   return sourceOf(session) === 'copilot-cli' ? (isCopilotMode(mode) ? mode : undefined) : isPermissionMode(mode) ? mode : undefined;
@@ -562,6 +570,12 @@ type Probed = (model: string | undefined) => AppliedDefaults | undefined;
  * run's, have none.
  */
 function seedModel(tab: TranscriptTab, probed?: Probed): string | undefined {
+  if (isCopilotTab(tab)) {
+    // SA-334: the model the session was last set to, `auto` included, when it can go on a command line. There is no
+    // way to know what a turn with no --model runs on, so it is seeded even when that may well be the same.
+    const m = tab.session.selectedModel;
+    return !tab.draft && !tab.run && isCopilotModel(m) ? m : undefined;
+  }
   if (!isClaude(tab.session) || tab.draft || tab.run) {
     return undefined;
   }
@@ -580,6 +594,10 @@ const chatModelFlag = (tab: TranscriptTab, probed?: Probed): string | undefined 
  * when Claude Code's settings name none. None when nothing says (a new session before its first reply).
  */
 function shownModel(tab: TranscriptTab, probed?: Probed): string | undefined {
+  if (isCopilotTab(tab)) {
+    // Each Copilot CLI turn is a process of its own, so the tab's pick (or the seed) is what the next one passes.
+    return chatModelFlag(tab);
+  }
   if (!isClaude(tab.session)) {
     return undefined;
   }
@@ -953,6 +971,23 @@ export class TranscriptPanels {
    * chat with no --model starts on. One short CLI process per model at a time, started as a tab's chips need it.
    */
   private readonly defaultsProber = new DefaultsProber({ launch: usageCheckLaunch, spawn: spawnChat, log: (line) => logChat(line) });
+  /**
+   * SA-334: the models a Copilot CLI tab's model picker offers, from `copilot help config`, read once per window for each
+   * copilot executable. Every Copilot CLI tab is drawn again once it has an answer.
+   */
+  private readonly copilotModels = new CopilotModelCatalog(
+    (key) => readCopilotHelpConfig(JSON.parse(key) as { exe: string; shell?: boolean }),
+    () => {
+      for (const t of this.tabs()) {
+        if (!t.disposed && isCopilotTab(t)) {
+          this.postChatState(t);
+        }
+      }
+    },
+    (line) => logChat(line),
+  );
+  /** Where `copilot help config` runs (copilotModelsLaunch), worked out again at most once a minute. */
+  private copilotModelsWhere?: { at: number; key?: string };
   /** What the defaults probes' answers depend on (defaultsStamp), and when it was last worked out. */
   private defaultsStampCache?: { at: number; value: string };
   /**
@@ -1959,6 +1994,7 @@ export class TranscriptPanels {
         tab.remoteStarting = undefined;
         // A model or effort picked for one session is not another's.
         tab.chatModel = undefined;
+        tab.chatModelRefused = undefined;
         tab.chatEffort = undefined;
       }
       // A finishing reply the preview tab showed (showEnding) is not the new session's, nor shown in a subagent run. A
@@ -2358,8 +2394,19 @@ export class TranscriptPanels {
           break;
         }
         case 'chatModel':
-          // The model picker (Claude Code only): the next turn runs on it, in this chat and any the tab starts later.
-          if (isClaude(tab.session) && isChatModel(msg.model)) {
+          // The model picker: the next turn runs on it, in this chat and any the tab starts later.
+          if (isCopilotTab(tab)) {
+            // SA-334: every Copilot CLI turn is a process of its own, so Default ('': no --model) can be picked at any
+            // time. An id that cannot go on a command line is never taken: the tab says why.
+            if (msg.model === '' || isCopilotModel(msg.model)) {
+              tab.chatModel = msg.model;
+              tab.chatModelRefused = undefined;
+              // CopilotChat.setModel takes '' as Default.
+              tab.chat?.setModel?.(msg.model);
+            } else if (typeof msg.model === 'string') {
+              tab.notice = unsafeCopilotModel(msg.model);
+            }
+          } else if (isClaude(tab.session) && isChatModel(msg.model)) {
             tab.chatModel = msg.model;
             tab.chat?.setModel?.(msg.model);
           } else if (isClaude(tab.session) && msg.model === '' && !tab.chat) {
@@ -2699,7 +2746,19 @@ export class TranscriptPanels {
       const effortSeed = seedEffort(tab, shownDefaults(tab, probed));
       tab.chat =
         sourceOf(session) === 'copilot-cli'
-          ? new CopilotChat({ ...common, mode: isCopilotMode(mode) ? mode : DEFAULT_COPILOT_MODE, launch: () => copilotLaunch(tab.session), spawn: spawnCopilot })
+          ? new CopilotChat({
+              ...common,
+              mode: isCopilotMode(mode) ? mode : DEFAULT_COPILOT_MODE,
+              // SA-334: the model picked in the tab, else the one the session was last set to; none is Default.
+              model: chatModelFlag(tab),
+              onModelRefused: (refused, now) => {
+                // The tab's next chat must not start on it either: the pick is the chat's own again.
+                tab.chatModel = now ?? '';
+                tab.chatModelRefused = refused;
+              },
+              launch: () => copilotLaunch(tab.session),
+              spawn: spawnCopilot,
+            })
           : new ClaudeChat({
               ...common,
               // A new session's tab starts one (no --resume), or resumes the one its earlier chat started.
@@ -3080,6 +3139,7 @@ export class TranscriptPanels {
     const effortSeed = seedEffort(tab, defaults);
     // What the pickers show from the session's log (SA-312), marked as last used while no chat runs and nothing is picked.
     const idle = !tab.chat && !tab.ending && isClaude(tab.session);
+    const copilot = isCopilotTab(tab);
     const lastUsed = idle
       ? {
           mode: !!tab.chatModeLastUsed && !tab.chatModePicked,
@@ -3088,10 +3148,20 @@ export class TranscriptPanels {
           effort: tab.chatEffort === undefined && !!effortSeed,
           modelDefaultPickable: true,
         }
-      : undefined;
+      : copilot
+        ? // SA-334: the model the session was last set to, marked as last used until something is picked; Default can
+          // always be picked, since every turn is a process of its own.
+          { model: tab.chatModel === undefined && !!seedModel(tab), modelDefaultPickable: true, modelDefaultAlways: true }
+        : undefined;
     const rewind = this.rewindState(tab);
+    const catalog = copilot ? this.copilotModelList() : undefined;
     return {
       ...chatStateMessage(status, tab.chatMode, tab.waiting?.length ?? 0, !!tab.remoteStarting, shownModel(tab, probed), shownEffort(tab, effortSeed), defaults, tab.chatModeSeq, lastUsed),
+      // SA-334, Copilot CLI only: the models `copilot help config` lists (with their short names), whether that list is
+      // still being read or could not be read, and the model Copilot CLI refused on the last pick sent.
+      copilotModels: catalog ? catalog.models.map((id) => ({ id, label: shortModelName(id) || id })) : undefined,
+      copilotModelsState: catalog?.state,
+      modelRefused: copilot ? tab.chatModelRefused : undefined,
       terminalOut: this.terminalOut.has(sessionKey(tab.session)),
       // Kept flat, as every other field of the state is.
       rewindOffered: rewind.offered,
@@ -3176,6 +3246,20 @@ export class TranscriptPanels {
       }
     }
     return shownDefaults(tab, (model) => this.defaultsProber.answer(model));
+  }
+
+  /**
+   * SA-334: the model list for a Copilot CLI tab's picker, as copilotModels has it for the copilot the chat would run.
+   * No copilot to run (not installed, a setting that names none) gives an empty list, as a failed read does.
+   */
+  private copilotModelList(): CopilotModelList {
+    const now = Date.now();
+    if (!this.copilotModelsWhere || now - this.copilotModelsWhere.at >= 60_000) {
+      const where = copilotModelsLaunch();
+      this.copilotModelsWhere = { at: now, key: 'error' in where ? undefined : JSON.stringify(where) };
+    }
+    const key = this.copilotModelsWhere.key;
+    return key ? this.copilotModels.get(key) : { state: 'failed', models: [] };
   }
 
   /**
@@ -4497,6 +4581,67 @@ function spawnCopilot(exe: string, args: string[], cwd: string | undefined, shel
   } as ChatChild;
 }
 
+/**
+ * SA-334: where `copilot help config` runs, which lists the models the picker offers: the copilot a turn would run (the
+ * stand-in under the e2e tests), without a folder of its own. Or why there is none.
+ */
+function copilotModelsLaunch(): { exe: string; shell?: boolean } | { error: string } {
+  const standIn = e2eEnv(COPILOT_STAND_IN_ENV);
+  if (standIn) {
+    return { exe: standIn };
+  }
+  const command = vscode.workspace.getConfiguration('claudeSessions').get<string>('copilotCommand', 'copilot') || 'copilot';
+  const found = resolveExecutable(command, resolveEnv(), COPILOT_EXECUTABLE);
+  return 'error' in found ? found : { exe: found.exe, shell: found.shell };
+}
+
+/**
+ * Runs `copilot help config` and resolves to what it printed, or rejects when it fails, exits other than 0 or takes
+ * longer than COPILOT_MODELS_TIMEOUT_MS (killed then, its whole tree as a turn's is). Its arguments are fixed, so an npm
+ * .cmd shim runs through cmd.exe as a turn does. It reads no session and calls no model.
+ */
+function readCopilotHelpConfig(where: { exe: string; shell?: boolean }): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const args = ['help', 'config'];
+    const standIn = e2eEnv(COPILOT_STAND_IN_ENV);
+    const options: SpawnOptions = { cwd: os.tmpdir(), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] };
+    let child: ReturnType<typeof spawn>;
+    try {
+      child =
+        standIn && where.exe === standIn
+          ? spawn(process.execPath, [standIn, ...args], turnSpawnOptions({ ...options, shell: false, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } }))
+          : spawn(where.shell ? `"${where.exe}"` : where.exe, args, turnSpawnOptions({ ...options, shell: !!where.shell }));
+    } catch (err) {
+      reject(err as Error);
+      return;
+    }
+    let out = '';
+    let done = false;
+    const finish = (err?: Error) => {
+      if (!done) {
+        done = true;
+        clearTimeout(timer);
+        if (err) {
+          reject(err);
+        } else {
+          resolve(out);
+        }
+      }
+    };
+    const timer = setTimeout(() => {
+      killTurnTree(child);
+      finish(new Error(`no answer in ${COPILOT_MODELS_TIMEOUT_MS / 1000} s`));
+    }, COPILOT_MODELS_TIMEOUT_MS);
+    child.stdout?.on('data', (d) => {
+      if (out.length < COPILOT_MODELS_MAX_BYTES) {
+        out += String(d);
+      }
+    });
+    child.on('error', (err) => finish(err));
+    child.on('close', (code) => finish(code === 0 ? undefined : new Error(`exited with code ${code}`)));
+  });
+}
+
 /** Where a Copilot CLI turn starts: copilot (an executable, or a .cmd shim) in the session's own folder, or why not. */
 function copilotLaunch(session: SessionInfo): { exe: string; cwd?: string; shell?: boolean } | { error: string } {
   const cwd = launchFolder(projectPath(session));
@@ -5629,8 +5774,10 @@ function composerData(session: SessionInfo, o: HtmlOptions) {
     chat: o.chat && {
       mode: o.chat.mode,
       modes: chatModes(own),
-      // The model picker's choices (Claude Code only); `state.model` says which one shows.
-      models: own === 'claude' ? CHAT_MODELS : null,
+      // The model picker's choices; `state.model` says which one shows. A Copilot CLI tab's (SA-334) come with the state
+      // (`copilotModels`), as `copilot help config` is read in the background; `modelsFor` tells the page whose they are.
+      models: own === 'claude' ? CHAT_MODELS : own === 'copilot-cli' ? [] : null,
+      modelsFor: own === 'claude' ? 'claude' : own === 'copilot-cli' ? 'copilot' : undefined,
       // The effort picker's levels after Default (Claude Code only); `state.effort` says which one shows.
       efforts: own === 'claude' ? EFFORTS : null,
       live: o.chat.live,
@@ -5683,7 +5830,13 @@ function renderComposer(session: SessionInfo, o: HtmlOptions): string {
   const pickers =
     chip('chat-mode', 'shield', copilot ? 'Tool permissions' : 'Permission mode', modeTitle) +
     (copilot
-      ? ''
+      ? // SA-334: the model only; whether Copilot CLI takes an effort is SA-338's.
+        chip(
+          'chat-model',
+          'hubot',
+          'Model',
+          'A change applies from the next message. The list is the models this Copilot CLI version knows; your account may not have them all, and Copilot CLI refuses one it does not have.',
+        )
       : chip('chat-model', 'hubot', 'Model', 'A change applies from the next message, with no restart, and every chat this tab starts later uses it too.') +
         chip('chat-effort', 'dashboard', 'Effort', 'A change applies from the next message, with no restart, and every chat this tab starts later uses it too.'));
   // The chat's status row above the box (SA-213): what the chat is doing, on one line, then Stop, and Remote Control and

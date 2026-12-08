@@ -184,6 +184,9 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
         }
         if (typeof d.selectedModel === 'string') {
           info.model = d.selectedModel;
+          if (d.selectedModel.trim()) {
+            info.selectedModel = d.selectedModel.trim();
+          }
         }
         break;
       }
@@ -191,6 +194,10 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
         // "auto" is resolved per turn; the assistant messages carry the model that answered.
         if (typeof d.newModel === 'string' && d.newModel !== 'auto') {
           info.model = d.newModel;
+        }
+        // What the session was set to, "auto" included: the latest change wins over session.start's.
+        if (typeof d.newModel === 'string' && d.newModel.trim()) {
+          info.selectedModel = d.newModel.trim();
         }
         break;
       case 'session.auto_mode_resolved':

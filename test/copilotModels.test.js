@@ -1,0 +1,290 @@
+// The model picker in Copilot CLI Chat here tabs (SA-334): the list `copilot help config` gives, the id check, the
+// --model a turn passes, a model Copilot CLI refuses, and the model a session was last set to.
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const path = require('path');
+const { EventEmitter } = require('events');
+const { CopilotChat, copilotChatArgs, isCopilotModel, refusesModel, unsafeCopilotModel } = require('../out/copilotChat');
+const { CopilotModelCatalog, parseCopilotModels } = require('../out/copilotModels');
+const { parseCopilotSession } = require('../out/copilotCliParser');
+const { chatStateMessage } = require('../out/chatView');
+
+const fixtures = path.join(__dirname, 'fixtures');
+const read = (...p) => fs.readFileSync(path.join(fixtures, ...p), 'utf8');
+const lines = (...p) => read(...p).split('\n').filter((l) => l.trim());
+const ID = 'c0c0c0c0-0000-4000-8000-000000000001';
+
+// ---------- the list ----------
+
+test('the models under `model` in copilot help config, in order, without repeats or ids a shell could act on', () => {
+  assert.deepEqual(parseCopilotModels(read('copilot-models', 'help-config.txt')), [
+    'claude-example-5.5',
+    'gpt-example-6.2-sol',
+    'mai-example-2-flash',
+    'gemini-example-4',
+  ]);
+  // Windows line ends read the same.
+  assert.deepEqual(parseCopilotModels(read('copilot-models', 'help-config.txt').replace(/\n/g, '\r\n')).length, 4);
+});
+
+test('text it cannot read gives an empty list, never an error', () => {
+  for (const text of ['', 'garbage', '`model`:', '  `model`: AI model\n\n    - "gpt-x"', '  `model`: AI model\n    - gpt-unquoted', '  `models`: x\n    - "gpt-x"', undefined, null, 42]) {
+    assert.deepEqual(parseCopilotModels(text), [], JSON.stringify(text));
+  }
+  // The list ends at the first line that is not one of its entries.
+  assert.deepEqual(parseCopilotModels('  `model`: x\n    - "a-1"\n    other text\n    - "b-2"\n'), ['a-1']);
+});
+
+test('the list is read once per copilot, says loading until then, and failed when the read fails or lists nothing', async () => {
+  const reads = [];
+  const done = [];
+  const answers = { good: read('copilot-models', 'help-config.txt'), empty: 'Configuration Settings:\n', bad: null };
+  const catalog = new CopilotModelCatalog(
+    (key) => {
+      reads.push(key);
+      if (key === 'throws') throw new Error('spawn EINVAL');
+      return answers[key] === null ? Promise.reject(new Error('exited with code 1')) : Promise.resolve(answers[key]);
+    },
+    (key) => done.push(key),
+  );
+  assert.deepEqual(catalog.get('good'), { state: 'loading', models: [] });
+  assert.equal(catalog.get('good').state, 'loading');
+  await catalog.settled('good');
+  await new Promise((r) => setImmediate(r));
+  assert.equal(catalog.get('good').state, 'ready');
+  assert.equal(catalog.get('good').models.length, 4);
+  for (const key of ['empty', 'bad', 'throws']) {
+    catalog.get(key);
+    await catalog.settled(key);
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(catalog.get(key), { state: 'failed', models: [] }, key);
+  }
+  assert.deepEqual(reads, ['good', 'empty', 'bad', 'throws'], 'each copilot is read once');
+  assert.deepEqual(done, ['good', 'empty', 'bad', 'throws']);
+});
+
+// ---------- the id and the command line ----------
+
+test('a model id goes on the command line only when it has letters, digits, ".", "_" and "-"', () => {
+  for (const id of ['auto', 'gpt-6.2-sol', 'claude-sonnet-5.5', 'mai_code-2', 'K3', 'a'.repeat(100)]) {
+    assert.ok(isCopilotModel(id), id);
+  }
+  for (const id of ['', '-x', '.x', 'a b', 'a&calc', 'a|b', 'a"b', '%PATH%', 'a^b', 'a<b', 'a;b', 'a[1m]', 'a:b', 'a/b', 'é', 'a\nb', 'a'.repeat(101), undefined, null, 3]) {
+    assert.ok(!isCopilotModel(id), JSON.stringify(id));
+  }
+  assert.match(unsafeCopilotModel('a&calc'), /^The model "a&calc" has characters a shell could act on/);
+});
+
+test('--model=<id> goes last, and only when a model is given; Default passes none', () => {
+  const base = [`--resume=${ID}`, '--output-format', 'json', '--stream', 'on'];
+  assert.deepEqual(copilotChatArgs(ID, 'read'), base);
+  assert.deepEqual(copilotChatArgs(ID, 'read', undefined), base);
+  assert.deepEqual(copilotChatArgs(ID, 'read', ''), base);
+  assert.deepEqual(copilotChatArgs(ID, 'read', 'auto'), [...base, '--model=auto']);
+  assert.deepEqual(copilotChatArgs(ID, 'all', 'gpt-6.2-sol'), [...base, '--allow-all-tools', '--model=gpt-6.2-sol']);
+  assert.deepEqual(copilotChatArgs(ID, 'read', 'x&calc'), base, 'an unsafe id is never added');
+});
+
+test('a refusal names the model passed and says it is not available', () => {
+  assert.ok(refusesModel('Model "gpt-example-9" is not available.', 'gpt-example-9'));
+  assert.ok(refusesModel('model GPT-Example-9 is unavailable for your plan', 'gpt-example-9'));
+  assert.ok(!refusesModel('Model "gpt-example-8" is not available.', 'gpt-example-9'), 'another model');
+  assert.ok(!refusesModel('gpt-example-9: rate limited', 'gpt-example-9'), 'another error');
+  assert.ok(!refusesModel('', 'gpt-example-9'));
+});
+
+// ---------- the chat, against a fake child process ----------
+
+function makeChat(overrides = {}) {
+  const spawns = [];
+  const unsent = [];
+  const refused = [];
+  let changes = 0;
+  const spawn = (exe, args, cwd, shell) => {
+    const child = new EventEmitter();
+    child.stdin = Object.assign(new EventEmitter(), { write: (s) => (child.stdinText = s), end: () => undefined });
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.kill = () => setImmediate(() => child.end(null, 'SIGTERM'));
+    child.say = (...ls) => child.stdout.emit('data', Buffer.from(ls.map((l) => (typeof l === 'string' ? l : JSON.stringify(l))).join('\n') + '\n'));
+    child.end = (code, signal) => {
+      child.emit('exit', code, signal);
+      child.emit('close', code, signal);
+    };
+    spawns.push({ exe, args, cwd, shell, child });
+    return child;
+  };
+  const chat = new CopilotChat({
+    sessionId: ID,
+    mode: 'read',
+    launch: () => ({ exe: 'C:\\npm\\copilot.cmd', cwd: 'C:\\work\\demo', shell: true }),
+    spawn,
+    onChange: () => changes++,
+    onUnsent: (t) => unsent.push(...t),
+    onModelRefused: (r, now) => refused.push([r, now]),
+    log: () => undefined,
+    ...overrides,
+  });
+  return { chat, spawns, unsent, refused, changes: () => changes };
+}
+const modelArg = (spawn) => spawn.args.find((a) => a.startsWith('--model='));
+const ok = (child, id = 'u-1') => {
+  child.say({ type: 'user.message', data: { content: 'x' }, id });
+  child.end(0, null);
+};
+
+test('the model the chat starts on is passed, and a change applies from the next turn only', () => {
+  const { chat, spawns } = makeChat({ model: 'gpt-6.2-sol' });
+  chat.send('first');
+  chat.send('second');
+  assert.equal(modelArg(spawns[0]), '--model=gpt-6.2-sol');
+  assert.equal(chat.status.model, 'gpt-6.2-sol');
+  chat.setModel('auto');
+  assert.equal(spawns.length, 1, 'the running turn carries on');
+  ok(spawns[0].child);
+  assert.equal(modelArg(spawns[1]), '--model=auto');
+  // Default ('' or none) passes no --model, also while a chat runs.
+  chat.setModel('');
+  assert.equal(chat.model, undefined);
+  chat.send('third');
+  ok(spawns[1].child);
+  assert.equal(modelArg(spawns[2]), undefined);
+});
+
+test('the model Copilot CLI answered with is reported for the tooltip, Auto\'s choice included', () => {
+  const { chat, spawns } = makeChat({ model: 'auto' });
+  chat.send('hi');
+  spawns[0].child.say(
+    { type: 'user.message', data: { content: 'hi' }, id: 'u-1' },
+    { type: 'session.auto_mode_resolved', data: { chosenModel: 'mai-example-2-flash' }, id: 'a-1' },
+  );
+  assert.equal(chat.status.modelId, 'mai-example-2-flash');
+  spawns[0].child.say({ type: 'assistant.message', data: { messageId: 'm', model: 'mai-example-3', content: 'Hi.', toolRequests: [] }, id: 'm-1' });
+  assert.equal(chat.status.modelId, 'mai-example-3');
+  assert.equal(chatStateMessage(chat.status, chat.mode, 0, false, 'auto').modelId, 'mai-example-3');
+});
+
+test('an id that cannot go on a command line is refused: nothing starts, the message goes back, and the tab says why', () => {
+  const { chat, spawns, unsent } = makeChat({ model: 'gpt&calc' });
+  chat.send('hello');
+  assert.equal(spawns.length, 0);
+  assert.deepEqual(unsent, ['hello']);
+  const note = chat.live.pieces.find((p) => p.kind === 'notice');
+  assert.equal(note.tone, 'error');
+  assert.match(note.text, /^The model "gpt&calc" has characters a shell could act on/);
+  assert.ok(!chat.status.busy && !chat.active);
+});
+
+test('a model Copilot CLI refuses: the error shows, the message goes back, and the next turn runs on the last good model', () => {
+  const { chat, spawns, unsent, refused } = makeChat({ model: 'gpt-example-6.2-sol' });
+  chat.send('works');
+  ok(spawns[0].child);
+  chat.setModel('gpt-example-9');
+  chat.send('refused one');
+  chat.send('waiting');
+  assert.equal(modelArg(spawns[1]), '--model=gpt-example-9');
+  spawns[1].child.say(...lines('copilot-stream', 'model-refused.jsonl'));
+  spawns[1].child.end(1, null);
+  assert.deepEqual(unsent, ['refused one', 'waiting'], 'never taken, so both go back to the box');
+  assert.deepEqual(refused, [['gpt-example-9', 'gpt-example-6.2-sol']]);
+  assert.equal(chat.model, 'gpt-example-6.2-sol');
+  const notes = chat.live.pieces.filter((p) => p.kind === 'notice').map((p) => p.text);
+  assert.ok(notes.some((t) => /Model "gpt-example-9" is not available\./.test(t)), notes.join('\n'));
+  assert.ok(notes.some((t) => /^Copilot CLI refused the model gpt-example-9 on this account, so the model picker is on gpt-example-6\.2-sol again\. Your message is back in the box\./.test(t)), notes.join('\n'));
+  assert.ok(chat.status.lastTurn.error);
+  // The session is still usable: the next message runs on the last good model.
+  chat.send('refused one');
+  assert.equal(spawns.length, 3);
+  assert.equal(modelArg(spawns[2]), '--model=gpt-example-6.2-sol');
+  ok(spawns[2].child, 'u-3');
+  assert.ok(!chat.status.lastTurn.error);
+});
+
+test('refused with no turn that went through: back to Default; a pick made meanwhile is kept; other failures change nothing', () => {
+  const a = makeChat({ model: 'gpt-example-9' });
+  a.chat.send('x');
+  a.spawns[0].child.say(...lines('copilot-stream', 'model-refused.jsonl'));
+  a.spawns[0].child.end(1, null);
+  assert.deepEqual(a.refused, [['gpt-example-9', undefined]]);
+  assert.equal(a.chat.model, undefined);
+  assert.match(a.chat.live.pieces.filter((p) => p.kind === 'notice').at(-1).text, /model picker is on Default again/);
+
+  // Another model picked while the refused turn ran stays picked.
+  const b = makeChat({ model: 'gpt-example-9' });
+  b.chat.send('x');
+  b.chat.setModel('auto');
+  b.spawns[0].child.say(...lines('copilot-stream', 'model-refused.jsonl'));
+  b.spawns[0].child.end(1, null);
+  assert.deepEqual(b.refused, [['gpt-example-9', 'auto']]);
+  assert.equal(b.chat.model, 'auto');
+
+  // A refusal printed as plain text counts too.
+  const c = makeChat({ model: 'gpt-example-9' });
+  c.chat.send('x');
+  c.spawns[0].child.say('Error: Model "gpt-example-9" is not available.');
+  c.spawns[0].child.end(1, null);
+  assert.equal(c.refused.length, 1);
+
+  // A failure that is no refusal of the model passed keeps the model.
+  const d = makeChat({ model: 'gpt-example-9' });
+  d.chat.send('x');
+  d.spawns[0].child.say({ type: 'session.error', data: { message: 'Model "gpt-other" is not available.' }, id: 'e' }, "Error: No session, task, or name matched 'x'.");
+  d.spawns[0].child.end(1, null);
+  assert.deepEqual(d.refused, []);
+  assert.equal(d.chat.model, 'gpt-example-9');
+
+  // With no --model passed, nothing was refused.
+  const e = makeChat();
+  e.chat.send('x');
+  e.spawns[0].child.say(...lines('copilot-stream', 'model-refused.jsonl'));
+  e.spawns[0].child.end(1, null);
+  assert.deepEqual(e.refused, []);
+});
+
+test('the chat bar: the session model stays marked last used and Default stays pickable while a Copilot chat runs', () => {
+  const lastUsed = { model: true, modelDefaultPickable: true, modelDefaultAlways: true };
+  const running = { running: true, busy: true, queued: 0, mode: 'read' };
+  const s = chatStateMessage(running, 'read', 0, false, 'gpt-6.2-sol', undefined, undefined, 0, lastUsed);
+  assert.equal(s.modelLastUsed, true);
+  assert.equal(s.modelDefaultPickable, true);
+  assert.equal(s.model, 'gpt-6.2-sol');
+  // A Claude Code chat's are as before: only with no chat.
+  const claude = chatStateMessage(running, 'ask', 0, false, 'opus', undefined, undefined, 0, { model: true, modelDefaultPickable: true });
+  assert.equal(claude.modelLastUsed, false);
+  assert.equal(claude.modelDefaultPickable, false);
+});
+
+// ---------- the model the session was last set to ----------
+
+test('selectedModel: the last session.model_change, auto included; the answering model stays `model`', () => {
+  const text = read('copilot-models', 'model-change.jsonl');
+  const s = parseCopilotSession(text, 'f', 'a1b2c3d4-0000-4000-8000-00000000c0de');
+  assert.equal(s.selectedModel, 'gpt-example-6.2-sol');
+  assert.equal(s.model, 'gpt-example-6.2-sol');
+  assert.equal(s.promptCount, 2);
+  // Before the second change: auto as set, while `model` is the one Auto picked.
+  const first = text.split('\n').slice(0, 5).join('\n');
+  const t = parseCopilotSession(first, 'f', 'x');
+  assert.equal(t.selectedModel, 'auto');
+  assert.equal(t.model, 'mai-example-2-flash');
+  // session.start's selectedModel when there is no change after it.
+  const started = parseCopilotSession(JSON.stringify({ type: 'session.start', data: { selectedModel: 'claude-example-5.5' } }) + '\n', 'f', 'y');
+  assert.equal(started.selectedModel, 'claude-example-5.5');
+  // None recorded: none.
+  assert.equal(parseCopilotSession('', 'f', 'z').selectedModel, undefined);
+});
+
+test('the existing Copilot CLI fixtures still parse, and give the model they were set to', () => {
+  const dir = path.join(fixtures, 'copilot-cli');
+  const got = {};
+  for (const id of fs.readdirSync(dir)) {
+    const s = parseCopilotSession(read('copilot-cli', id, 'events.jsonl'), 'f', id, read('copilot-cli', id, 'workspace.yaml'));
+    got[id] = [s.selectedModel, s.model];
+  }
+  assert.deepEqual(got, {
+    '3f2a9c1e-0b7d-4e55-9a41-6c2d8e1f7a10': ['claude-sonnet-4.5', 'claude-sonnet-4.5'],
+    'b380c8e3-1729-4e04-a560-1517aa38fb97': ['auto', 'mai-code-1.1-flash'],
+  });
+});

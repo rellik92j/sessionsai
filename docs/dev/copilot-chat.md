@@ -40,7 +40,7 @@ that the log does not keep. `--stream on` (the default) adds the deltas. What th
 | `assistant.tool_call_delta` (ephemeral) | A tool call while its input streams, by `toolCallId`. |
 | `assistant.message` | The finished text and `toolRequests`; its `id` is in the log. `arguments` is an object, or a string for a custom tool such as `apply_patch`. |
 | `tool.execution_start`, `tool.execution_complete` | The call's state: `success`, or `error.code` `"denied"` when it needed approval. |
-| `session.error` | Shown as an error. |
+| `session.error` | Shown as an error. One that names the turn's `--model` as not available puts the model picker back (below). |
 | `result` | Last line: `sessionId`, `exitCode`, and usage totals that are running totals for the session, not this turn. |
 
 Everything else (`session.mcp_*`, `session.skills_loaded`, `model.call_*`, `session.usage_checkpoint`,
@@ -221,6 +221,48 @@ carries text only, so the chat has no way to send it.
 So an `@` menu in Copilot CLI tabs could insert `@path ` for any path without whitespace, and Copilot would attach it as a
 reference the model then opens. A path with a space in it cannot be mentioned at all. The user chose to offer the menu
 without those paths (SA-318, top of this section).
+
+## Picking the model (SA-334)
+
+Checked against GitHub Copilot CLI 1.0.117 (plan step) and 1.0.122 (build) on Windows, 2026-12-07, with no model call:
+only `--help`, `help config` and, at 1.0.117, an ACP `initialize` and `session/new` whose two empty session folders were
+deleted. Nothing was left under `~/.copilot`: `help config` writes no log and no session.
+
+**Where the list comes from.** Copilot CLI has no command or flag that lists the models an account can use. `--model
+<model>` takes any id ("use 'auto' to let Copilot pick automatically"). `copilot help config` lists the values its `model`
+setting takes, one `- "<id>"` line each under the line that starts `` `model`: `` (32 ids at 1.0.117, 35 at 1.0.122:
+claude-\*, gpt-\*, mai-code-\*, gemini-\*, grok-\*, kimi-\*). That is the catalog of the CLI build, **not** what the
+account has: the Images check above had `claude-haiku-4.5` and others from it refused on the test account. ACP
+`session/new` offers only `mode` and `allow_all` config options, and `~/.copilot` caches no model list. So the picker
+offers Default (no `--model`), Auto (`--model=auto`) and that catalog, and says the account may not have every entry.
+`src/copilotModels.ts` reads it once per window per copilot executable, keeps only ids `isCopilotModel` takes, and falls
+back to Default, Auto and the session's own model when the read fails or finds no list.
+
+**The id on the command line.** A turn may run through cmd.exe (an npm `.cmd` shim), so `--model=<id>` is passed only
+for ids of letters, digits, `.`, `_` and `-` (`isCopilotModel`). A turn whose model fails that check starts no process,
+and the tab says why.
+
+**Where the picker starts.** A session's `model` (what `parseCopilotSession` gave before) is the model that answered,
+which with `auto` is the one Copilot picked (`mai-code-2-flash`, say); passing that back would pin it. The picker starts
+on `selectedModel` instead: the last `session.model_change`'s `newModel`, `auto` included, else `session.start`'s
+`selectedModel`. Logs from 1.0.117 and 1.0.122 write a `session.model_change` (`source: "startup"`, or `cause:
+"initial_resolution"`) at each start, and no `selectedModel` on `session.start`.
+
+**A refused model.** The Images check (1.0.116) saw `session.error` "Model … is not available" and exit code 1 at once
+for a `--model` the account does not have. A turn that passed `--model=X`, failed, and printed an error (a
+`session.error`, or plain text) that names X and says it is not available counts as refused (`refusesModel`): the
+chat goes back to the model of its last turn that went through (else Default), unless another was picked meanwhile, and
+says so. A message the turn never took goes back to the box as for any failed turn.
+
+**Not verified** (no model calls were made for this item, since each spends the user's premium requests):
+
+- The order of records on a refused `--model`: whether a `user.message` (the message taken) comes before the
+  `session.error`, and whether a `session.model_change` to the refused model reaches the session's log, which would make
+  the next tab start on it. The tab keeps its own pick after a refusal, so only a tab opened later would.
+- Whether `--resume` with no `--model` keeps the session's selected model or takes the `model` setting. The guide says
+  Default leaves it to Copilot CLI, "from its own settings or the session's".
+- That `assistant.message.model` and `session.auto_mode_resolved` appear on stdout as they do in the log; the tooltip's
+  "last answered with" relies on it.
 
 ## Permissions
 

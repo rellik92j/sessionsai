@@ -48,6 +48,12 @@ export interface SessionInfo {
   version?: string;
   model?: string;
   /**
+   * GitHub Copilot CLI only: the model the session was last set to run on, as picked (`auto` included), from its last
+   * `session.model_change` (`newModel`), else `session.start` (`selectedModel`). Not `model`, which is the model that
+   * answered (with `auto`, the one Copilot picked). Chat here's model picker starts on it (SA-334).
+   */
+  selectedModel?: string;
+  /**
    * Claude Code only: the permission mode the session last ran in, as the CLI names it (`default`, `acceptEdits`,
    * `plan`, `auto`, `dontAsk`, `bypassPermissions`, or a name this build does not know), from the `permissionMode` its
    * prompt records carry and its `permission-mode` records (a mode changed mid-session), whichever came last. Unset for

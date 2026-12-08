@@ -1000,7 +1000,8 @@ setInterval(() => {}, 1000);
     const realSpawn = cp.spawn;
     const spawned = [];
     cp.spawn = (exe, args, opts) => {
-      if (exe !== process.execPath || args[0] === standIn) {
+      // `copilot help config` (SA-334) reads the model picker's list; it is no launch in a session's folder.
+      if (exe !== process.execPath || args[0] === standIn || args[0] === 'help') {
         return realSpawn(exe, args, opts);
       }
       const child = realSpawn(process.execPath, [standIn], opts);
@@ -1384,9 +1385,10 @@ test('Copilot CLI and VS Code Chat sessions: source chips, filters, search, tran
     assert.deepEqual(copilotBox.targets.map((x) => x.id).slice(0, 2), ['here', 'copilot-cli']);
     assert.equal(copilotBox.chat.mode, 'read');
     assert.deepEqual(copilotBox.chat.modes.map((m) => m.id), ['read', 'edits', 'all']);
-    // No model or effort picker: those are Claude Code's alone.
-    assert.equal(copilotBox.chat.models, null);
-    assert.doesNotMatch(html, /id="chat-model"/);
+    // A model picker (SA-334), whose list comes with the chat state; no effort picker, which is Claude Code's alone.
+    assert.deepEqual(copilotBox.chat.models, []);
+    assert.equal(copilotBox.chat.modelsFor, 'copilot');
+    assert.match(html, /class="chat-pick" id="chat-model"[^>]*data-role="Model"/);
     assert.match(html, /class="chat-pick" id="chat-mode"[^>]*data-role="Tool permissions"/);
     assert.equal(copilotBox.chat.efforts, null);
     assert.doesNotMatch(html, /id="chat-effort"/);
@@ -3177,6 +3179,162 @@ process.stdin.on('end', () => {
   } finally {
     cp.spawn = realSpawn;
     await stopStandInsAndRemove(root, spawned.map((s) => s.child));
+  }
+});
+
+test('Chat here with a Copilot CLI session: the model picker lists help config, starts on the last model, and passes the pick as --model (SA-334)', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-copilot-model-'));
+  const repo = path.join(root, 'repo');
+  const copilotDir = path.join(root, 'copilot');
+  const ID = 'c0c0c0c0-3434-4222-8333-944455556666';
+  const sessionDir = path.join(copilotDir, 'session-state', ID);
+  const log = path.join(sessionDir, 'events.jsonl');
+  // A stand-in for copilot: `help config` prints a short model list; a turn with --model=gpt-refused fails as a model
+  // the account does not have; any other turn takes its message and replies.
+  const standIn = path.join(root, 'stand-in.js');
+  fs.writeFileSync(
+    standIn,
+    `const args = process.argv.slice(2);
+if (args[0] === 'help') {
+  process.stdout.write('Configuration Settings:\\n\\n  \`model\`: AI model to use for Copilot CLI.\\n    - "gpt-example-6.2-sol"\\n    - "mai-example-2-flash"\\n    - "gpt-refused"\\n\\n');
+  process.exit(0);
+}
+const rec = (type, data, id) => JSON.stringify({ type, data, id, timestamp: new Date().toISOString() }) + '\\n';
+if (args.includes('--model=gpt-refused')) {
+  process.stdout.write(rec('session.error', { message: 'Model "gpt-refused" is not available.' }, 'err-' + process.pid));
+  process.exit(1);
+}
+let input = '';
+process.stdin.on('data', (d) => (input += d));
+process.stdin.on('end', () => {
+  const n = process.pid;
+  process.stdout.write(rec('user.message', { content: input }, 'u-' + n));
+  process.stdout.write(rec('assistant.message', { messageId: 'm-' + n, model: 'mai-example-2-flash', content: 'Done.', toolRequests: [] }, 'a-' + n));
+  process.exit(0);
+});
+`,
+  );
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const spawned = [];
+  const helps = [];
+  cp.spawn = (exe, args, opts) => {
+    if (exe !== process.execPath || args[0] === standIn) {
+      return realSpawn(exe, args, opts);
+    }
+    const child = realSpawn(process.execPath, [standIn, ...args], opts);
+    (args[0] === 'help' ? helps : spawned).push({ args, opts, child });
+    return child;
+  };
+  const alive = (child) => child.exitCode === null && child.signalCode === null;
+  try {
+    fs.mkdirSync(repo);
+    fs.mkdirSync(sessionDir, { recursive: true });
+    fs.writeFileSync(path.join(sessionDir, 'workspace.yaml'), `id: ${ID}\ncwd: ${repo}\nsummary: "Copilot model test"\n`);
+    const t0 = new Date(Date.now() - 120_000).toISOString();
+    fs.writeFileSync(
+      log,
+      [
+        { type: 'session.start', data: { sessionId: ID, version: 1, producer: 'copilot-agent', copilotVersion: '1.0.0', context: { cwd: repo } }, id: 'e-1', timestamp: t0 },
+        { type: 'session.model_change', data: { previousModel: null, newModel: 'gpt-example-6.2-sol', source: 'startup' }, id: 'e-2', timestamp: t0 },
+        { type: 'user.message', data: { content: 'Start the Copilot model test' }, id: 'e-3', timestamp: t0 },
+        { type: 'assistant.message', data: { messageId: 'm0', model: 'gpt-example-6.2-sol', content: 'Ready.', toolRequests: [] }, id: 'e-4', timestamp: t0 },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join('\n') + '\n',
+    );
+    const old = new Date(Date.now() - 60_000);
+    fs.utimesSync(log, old, old);
+    const state = {
+      projectsDir: path.join(root, 'claude'),
+      config: { copilotDir, vscodeUserDir: path.join(root, 'none'), copilotCommand: process.execPath },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    await activateWithSidebar(state);
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `copilot-cli:${ID}` });
+    const panel = state.panels[0];
+    assert.match(panel.webview.html, /class="chat-pick" id="chat-model"[^>]*data-role="Model"/);
+    assert.doesNotMatch(panel.webview.html, /id="chat-effort"/);
+    const posted = (type) => state.panelPosts.filter((m) => m.type === type);
+    const lastState = () => posted('chatState').at(-1);
+
+    // The list is read in the background, once, and every Copilot CLI tab is drawn again with it.
+    await waitFor(() => lastState()?.copilotModelsState === 'ready', 'the model list');
+    assert.deepEqual(lastState().copilotModels, [
+      { id: 'gpt-example-6.2-sol', label: 'GPT Example 6.2 Sol' },
+      { id: 'mai-example-2-flash', label: 'Mai Example 2 Flash' },
+      { id: 'gpt-refused', label: 'GPT Refused' },
+    ]);
+    assert.equal(helps.length, 1);
+    assert.deepEqual(helps[0].args, ['help', 'config']);
+    // Nothing picked: the model the session was last set to, marked as last used, with Default pickable.
+    assert.equal(lastState().model, 'gpt-example-6.2-sol');
+    assert.equal(lastState().modelLastUsed, true);
+    assert.equal(lastState().modelDefaultPickable, true);
+
+    const chatSend = async (text) => {
+      state.panelPosts.length = 0;
+      await panel.onMessage({ command: 'chatSend', text, permissionMode: 'read' });
+      return state.panelPosts.find((m) => m.type === 'sent' || m.type === 'sendFailed')?.type;
+    };
+    const turnDone = (n) => waitFor(() => spawned.length >= n && !alive(spawned[n - 1].child) && lastState()?.busy === false, `turn ${n} to end`);
+    const modelArg = (n) => spawned[n].args.find((a) => a.startsWith('--model='));
+
+    // The seed goes as --model.
+    assert.equal(await chatSend('first'), 'sent');
+    await turnDone(1);
+    assert.equal(modelArg(0), '--model=gpt-example-6.2-sol');
+    assert.equal(lastState().modelId, 'mai-example-2-flash', 'the model the turn answered with, for the tooltip');
+    assert.equal(lastState().modelLastUsed, true, 'still nothing picked');
+
+    // A pick applies from the next message; Default passes no --model, also with a chat in the tab.
+    await panel.onMessage({ command: 'chatModel', model: 'auto' });
+    assert.equal(lastState().model, 'auto');
+    assert.equal(lastState().modelLastUsed, false);
+    assert.equal(await chatSend('second'), 'sent');
+    await turnDone(2);
+    assert.equal(modelArg(1), '--model=auto');
+    await panel.onMessage({ command: 'chatModel', model: '' });
+    assert.equal(lastState().model, undefined);
+    assert.equal(await chatSend('third'), 'sent');
+    await turnDone(3);
+    assert.equal(modelArg(2), undefined);
+    assert.deepEqual(spawned[2].args, [`--resume=${ID}`, '--output-format', 'json', '--stream', 'on']);
+
+    // An id that cannot go on a command line is not taken, and the tab says why.
+    state.panelPosts.length = 0;
+    await panel.onMessage({ command: 'chatModel', model: 'gpt&calc' });
+    assert.equal(lastState().model, undefined);
+    assert.ok(posted('chatLive').some((m) => /has characters a shell could act on/.test(m.html)));
+
+    // A model Copilot CLI refuses: the error shows in the tab, the message goes back to the box, the picker goes back to
+    // the last model that went through (Default here), and the next message runs.
+    await panel.onMessage({ command: 'chatModel', model: 'auto' });
+    assert.equal(await chatSend('fourth'), 'sent');
+    await turnDone(4);
+    await panel.onMessage({ command: 'chatModel', model: 'gpt-refused' });
+    assert.equal(await chatSend('refused one'), 'sent');
+    await waitFor(() => spawned.length >= 5 && !alive(spawned[4].child) && lastState()?.modelRefused === 'gpt-refused', 'the refusal');
+    assert.equal(modelArg(4), '--model=gpt-refused');
+    assert.equal(lastState().model, 'auto', 'back on the last model that went through');
+    await waitFor(() => posted('chatRestore').some((m) => m.text === 'refused one'), 'the message back in the box');
+    assert.ok(posted('chatLive').some((m) => /Model &quot;gpt-refused&quot; is not available|Model "gpt-refused" is not available/.test(m.html)), 'the error shows');
+    assert.ok(posted('chatLive').some((m) => /Copilot CLI refused the model gpt-refused on this account/.test(m.html)));
+    assert.equal(await chatSend('after the refusal'), 'sent');
+    await turnDone(6);
+    assert.equal(modelArg(5), '--model=auto');
+
+    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
+    assert.deepEqual(state.errors, []);
+  } finally {
+    cp.spawn = realSpawn;
+    await stopStandInsAndRemove(root, [...spawned, ...helps].map((s) => s.child));
   }
 });
 
