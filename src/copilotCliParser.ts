@@ -527,10 +527,14 @@ export function parseCopilotTranscript(text: string): TranscriptEntry[] {
         break;
       }
       case 'tool.execution_complete': {
-        const isError = d.success === false || !!d.error;
+        const call = typeof d.toolCallId === 'string' ? toolUses.get(d.toolCallId) : undefined;
+        // A skill load that reports `found: "false"` failed, whatever `success` says (the same rule as the `skill:` filter).
+        const tel = d.toolTelemetry && typeof d.toolTelemetry === 'object' ? d.toolTelemetry : {};
+        const props = tel.properties && typeof tel.properties === 'object' ? tel.properties : {};
+        const skillNotFound = call?.name.toLowerCase() === 'skill' && (props.found === 'false' || props.found === false);
+        const isError = d.success === false || !!d.error || skillNotFound;
         const errText = typeof d.error === 'string' ? d.error : typeof d.error?.message === 'string' ? d.error.message : '';
         const result = { text: truncate(resultText(d.result) || errText), isError };
-        const call = typeof d.toolCallId === 'string' ? toolUses.get(d.toolCallId) : undefined;
         if (call) {
           call.result = result;
         } else {

@@ -884,6 +884,8 @@ export function parseSession(
   /** Ids of `git commit` tool calls, counted once their result comes back without an error. */
   const commitCalls = new Set<string>();
   let commitCount = 0;
+  /** Skill tool calls by id, with the skill each names, counted once their result comes back without an error. */
+  const skillCalls = new Map<string, string>();
   const usage = new UsageCollector();
   /** Hand-backs already added to the search text, by delivery. */
   const handbacks = new HandbackDeliveries();
@@ -1053,8 +1055,8 @@ export function parseSession(
             if (file) {
               changedFiles.add(file);
             }
-            if (name === 'Skill' && typeof p.input.skill === 'string') {
-              skills.add(p.input.skill);
+            if (name === 'Skill' && typeof p.input.skill === 'string' && typeof p.id === 'string') {
+              skillCalls.set(p.id, p.input.skill);
             }
             if (isShellTool(name) && typeof p.input.command === 'string' && isCommitCommand(p.input.command) && typeof p.id === 'string') {
               commitCalls.add(p.id);
@@ -1065,10 +1067,21 @@ export function parseSession(
       continue;
     }
 
-    if (commitCalls.size && Array.isArray(r.message?.content)) {
+    if ((commitCalls.size || skillCalls.size) && Array.isArray(r.message?.content)) {
       for (const p of r.message.content) {
-        if (p?.type === 'tool_result' && commitCalls.delete(p.tool_use_id) && !p.is_error) {
+        if (p?.type !== 'tool_result') {
+          continue;
+        }
+        if (commitCalls.delete(p.tool_use_id) && !p.is_error) {
           commitCount++;
+        }
+        // A skill counts once it loaded: not an unknown one, a call a hook or the user refused, or one still running.
+        const skill = skillCalls.get(p.tool_use_id);
+        if (skill !== undefined) {
+          skillCalls.delete(p.tool_use_id);
+          if (!p.is_error) {
+            skills.add(skill);
+          }
         }
       }
     }

@@ -312,6 +312,39 @@ test('plugin skills: the name filter is session-wide, so a recordless call shari
   assert.deepEqual(r.skills, ['doctor', 'kit:doctor']);
 });
 
+test('skills: the details panel counts a skill tool call only once it succeeds', () => {
+  const { collectInsights } = require('../out/insights');
+  // house-notes: two successful calls. missing-skill: success false, so not listed.
+  assert.deepEqual(collectInsights(parseCopilotTranscript(skillsEvents)).skills, [{ name: 'house-notes', count: 2 }]);
+  const call = (id, skill) => ev('assistant.message', { toolRequests: [{ toolCallId: id, name: 'skill', arguments: { skill } }] });
+  const done = (id, data) => ev('tool.execution_complete', { toolCallId: id, ...data });
+  const entries = parseCopilotTranscript(
+    jsonl(
+      call('a', 'seen-skill'),
+      done('a', { success: true, toolTelemetry: { properties: { found: 'true' } } }),
+      call('b', 'unfound-skill'),
+      done('b', { success: true, toolTelemetry: { properties: { found: 'false' } } }),
+      call('c', 'odd-telemetry'),
+      done('c', { success: true, toolTelemetry: { properties: 'x' } }),
+      call('d', 'unfound-bool-skill'),
+      done('d', { success: true, toolTelemetry: { properties: { found: false } } }),
+      call('e', 'never-finished'),
+    ),
+  );
+  assert.deepEqual(
+    collectInsights(entries).skills.map((s) => s.name),
+    ['seen-skill', 'odd-telemetry'],
+  );
+  // The transcript marks a not-found load as failed, so the panel and the transcript agree.
+  const results = Object.fromEntries(entries.flatMap((e) => e.parts).filter((p) => p.kind === 'tool_use').map((p) => [p.args.skill, p.result?.isError]));
+  assert.deepEqual(results, { 'seen-skill': false, 'unfound-skill': true, 'odd-telemetry': false, 'unfound-bool-skill': true, 'never-finished': undefined });
+  // found: "false" on some other tool is not read as a failure.
+  const other = parseCopilotTranscript(
+    jsonl(ev('assistant.message', { toolRequests: [{ toolCallId: 'v', name: 'view', arguments: { path: 'a.md' } }] }), done('v', { success: true, toolTelemetry: { properties: { found: 'false' } } })),
+  );
+  assert.equal(other[0].parts[0].result.isError, false);
+});
+
 test('facts: a failed git commit is not counted, a successful one is', () => {
   assert.equal(factsSession().commitCount, 1);
 });

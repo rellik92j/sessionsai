@@ -70,7 +70,7 @@ The **Session details** panel (the sidebar button at the top right) lists what t
 - commits (click one to see its changes);
 - pull requests;
 - its to-do list as it left it;
-- skills and slash commands;
+- skills and slash commands (a skill counts once it loaded, so one that failed to load or was refused isn't listed);
 - subagents;
 - MCP servers;
 - web lookups;

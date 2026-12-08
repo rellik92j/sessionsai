@@ -144,7 +144,7 @@ test('the details panel counts a refused call under its tool but not as failed',
 });
 
 test('no call in the other Claude Code fixtures reads as declined', () => {
-  const hooked = ['hook-blocked.jsonl', 'hook-denied-json.jsonl', 'user-denied.jsonl', 'exit-plan-mode.jsonl'];
+  const hooked = ['hook-blocked.jsonl', 'hook-denied-json.jsonl', 'user-denied.jsonl', 'exit-plan-mode.jsonl', 'failed-skill.jsonl'];
   for (const name of fs.readdirSync(FIXTURES).filter((f) => f.endsWith('.jsonl') && !hooked.includes(f))) {
     const declined = toolsOf(parseTranscript(read(name))).filter((t) => t.result?.declined);
     assert.deepEqual(declined, [], name);
