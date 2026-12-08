@@ -65,6 +65,66 @@ test('the list is read once per copilot, says loading until then, and failed whe
   assert.deepEqual(done, ['good', 'empty', 'bad', 'throws']);
 });
 
+test('a failed read is kept for 60 s, then read again once; a read that works is kept for good', async () => {
+  let clock = 1_000_000;
+  const reads = [];
+  const done = [];
+  // Fails twice (a timeout, then a text with no list), then works.
+  const answers = [() => Promise.reject(new Error('timed out')), () => Promise.resolve('Configuration Settings:\n'), () => Promise.resolve(read('copilot-models', 'help-config.txt'))];
+  const catalog = new CopilotModelCatalog(
+    (key) => {
+      reads.push(clock);
+      return answers[reads.length - 1]();
+    },
+    (key) => done.push(key),
+    () => undefined,
+    () => clock,
+  );
+  const settle = async () => {
+    await catalog.settled('k');
+    await new Promise((r) => setImmediate(r));
+  };
+  catalog.get('k');
+  await settle();
+  assert.deepEqual(catalog.get('k'), { state: 'failed', models: [] });
+  assert.equal(reads.length, 1);
+
+  // The failure is kept: no read before 60 s.
+  for (const later of [0, 1, 30_000, 59_999]) {
+    clock = 1_000_000 + later;
+    assert.equal(catalog.get('k').state, 'failed');
+  }
+  await settle();
+  assert.equal(reads.length, 1, 'no retry before 60 s');
+
+  // At 60 s the next request reads again, once, and keeps showing the fallback while it runs.
+  clock = 1_060_000;
+  assert.deepEqual(catalog.get('k'), { state: 'failed', models: [] });
+  assert.deepEqual(catalog.get('k'), { state: 'failed', models: [] });
+  assert.equal(reads.length, 2, 'one retry, not one per request');
+  await settle();
+  assert.equal(catalog.get('k').state, 'failed', 'the retry found no list either');
+  assert.deepEqual(done, ['k', 'k']);
+
+  // That failure starts its own 60 s.
+  clock = 1_119_999;
+  catalog.get('k');
+  assert.equal(reads.length, 2);
+  clock = 1_120_000;
+  catalog.get('k');
+  assert.equal(reads.length, 3);
+  await settle();
+  assert.equal(catalog.get('k').state, 'ready');
+  assert.equal(catalog.get('k').models.length, 4);
+
+  // A read that worked is never read again.
+  clock += 10 * 60_000;
+  catalog.get('k');
+  await settle();
+  assert.equal(reads.length, 3, 'a success stops the retries');
+  assert.deepEqual(reads, [1_000_000, 1_060_000, 1_120_000]);
+});
+
 // ---------- the id and the command line ----------
 
 test('a model id goes on the command line only when it has letters, digits, ".", "_" and "-"', () => {

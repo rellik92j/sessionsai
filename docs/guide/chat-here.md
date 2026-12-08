@@ -392,7 +392,7 @@ Next to the permission button, a second button picks the model. It starts on the
 - **Auto**: Copilot picks the model for each turn.
 - The models your Copilot CLI version knows, under short names such as **GPT 6.2 Sol**, with the full name beside each. SessionsAI reads this list from `copilot help config` once per window.
 
-The list is every model that Copilot CLI version knows, and your account may not have them all. If Copilot CLI refuses a model, the tab shows its error and puts your message back in the box. The button goes back to the model of the chat's last turn that worked (or **Default**), and its tooltip names the refused model, so you can send again at once. If the list can't be read (no `copilot` on the PATH, say), the button offers Default, Auto and the session's own model only.
+The list is every model that Copilot CLI version knows, and your account may not have them all. If Copilot CLI refuses a model, the tab shows its error and puts your message back in the box. The button goes back to the model of the chat's last turn that worked (or **Default**), and its tooltip names the refused model, so you can send again at once. If the list can't be read (no `copilot` on the PATH, say), the button offers Default, Auto and the session's own model only. SessionsAI tries to read the list again a minute later, the next time a Copilot CLI tab needs it.
 
 Each message runs its own process, so a change applies from your next message, even while Copilot is replying, and you can go back to **Default** at any time. The pick belongs to the tab and doesn't change your Copilot CLI settings. Hover the button to see which model Copilot answered with last, which is useful with **Auto**.
 

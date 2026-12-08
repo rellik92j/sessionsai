@@ -236,7 +236,9 @@ account has: the Images check above had `claude-haiku-4.5` and others from it re
 `session/new` offers only `mode` and `allow_all` config options, and `~/.copilot` caches no model list. So the picker
 offers Default (no `--model`), Auto (`--model=auto`) and that catalog, and says the account may not have every entry.
 `src/copilotModels.ts` reads it once per window per copilot executable, keeps only ids `isCopilotModel` takes, and falls
-back to Default, Auto and the session's own model when the read fails or finds no list.
+back to Default, Auto and the session's own model when the read fails or finds no list. A list that was read is kept for
+the window. A failed read is kept for 60 s (`COPILOT_MODELS_RETRY_MS`); the first request for the list after that reads
+it once more, with the fallback still shown, so a slow first start of copilot recovers without a window reload.
 
 **The id on the command line.** A turn may run through cmd.exe (an npm `.cmd` shim), so `--model=<id>` is passed only
 for ids of letters, digits, `.`, `_` and `-` (`isCopilotModel`). A turn whose model fails that check starts no process,

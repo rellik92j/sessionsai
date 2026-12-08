@@ -10,6 +10,8 @@ import { isCopilotModel } from './copilotChat';
 export const COPILOT_MODELS_TIMEOUT_MS = 10_000;
 /** More output than `help config` ever prints: anything past it is not read. */
 export const COPILOT_MODELS_MAX_BYTES = 1024 * 1024;
+/** How long a failed read is kept before the next request for the list reads it again. */
+export const COPILOT_MODELS_RETRY_MS = 60_000;
 
 /**
  * The model ids under the `model` setting in `copilot help config`'s text: the quoted `- "<id>"` lines right after the
@@ -42,46 +44,73 @@ export function parseCopilotModels(text: string): string[] {
 /** The list as the picker has it: being read, read (maybe empty), or failed to read (empty). */
 export type CopilotModelList = { state: 'loading' | 'ready' | 'failed'; models: string[] };
 
+type Entry = { list: CopilotModelList; pending?: Promise<void>; failedAt?: number };
+
 /**
- * `copilot help config`, read once per window for each copilot executable (the setting can change), and kept. `read`
- * runs it and resolves to its stdout, or rejects. While it runs, `get` says 'loading'; `onDone` is called once it has
- * an answer, so the tabs can be drawn again.
+ * `copilot help config`, read for each copilot executable (the setting can change) and kept. A list that was read stays
+ * for the window. A failed read (a timeout on a slow first start, say) is kept for COPILOT_MODELS_RETRY_MS, and the
+ * first request for the list after that reads it again, once, while the picker keeps showing the fallback. `read` runs
+ * the command and resolves to its stdout, or rejects. While the first read runs, `get` says 'loading'; `onDone` is
+ * called each time a read has an answer, so the tabs can be drawn again. `now` is the clock, for tests.
  */
 export class CopilotModelCatalog {
-  private entries = new Map<string, { list: CopilotModelList; pending?: Promise<void> }>();
+  private entries = new Map<string, Entry>();
 
-  constructor(private readonly read: (key: string) => Promise<string>, private readonly onDone: (key: string) => void, private readonly log: (line: string) => void = () => undefined) {}
+  constructor(
+    private readonly read: (key: string) => Promise<string>,
+    private readonly onDone: (key: string) => void,
+    private readonly log: (line: string) => void = () => undefined,
+    private readonly now: () => number = Date.now,
+  ) {}
 
   /** The list for `key` (the resolved executable), starting to read it the first time it is asked for. */
   get(key: string): CopilotModelList {
     const known = this.entries.get(key);
-    if (known) {
-      return known.list;
+    if (!known) {
+      const entry: Entry = { list: { state: 'loading', models: [] } };
+      this.entries.set(key, entry);
+      this.start(key, entry);
+      return entry.list;
     }
-    const entry: { list: CopilotModelList; pending?: Promise<void> } = { list: { state: 'loading', models: [] } };
-    this.entries.set(key, entry);
+    if (known.list.state === 'failed' && !known.pending && known.failedAt !== undefined && this.now() - known.failedAt >= COPILOT_MODELS_RETRY_MS) {
+      this.log('copilot help config: reading the model list again after the last read failed.');
+      this.start(key, known);
+    }
+    return known.list;
+  }
+
+  private start(key: string, entry: Entry): void {
+    entry.failedAt = undefined;
     let run: Promise<string>;
     try {
       run = this.read(key);
     } catch (err) {
       run = Promise.reject(err);
     }
-    entry.pending = run.then(
+    const pending = run.then(
       (text) => {
         const models = parseCopilotModels(text);
-        entry.list = models.length ? { state: 'ready', models } : { state: 'failed', models: [] };
+        if (models.length) {
+          entry.list = { state: 'ready', models };
+        } else {
+          entry.list = { state: 'failed', models: [] };
+          entry.failedAt = this.now();
+        }
         this.log(models.length ? `copilot help config: ${models.length} models.` : 'copilot help config: no model list found in its output.');
       },
       (err: unknown) => {
         entry.list = { state: 'failed', models: [] };
+        entry.failedAt = this.now();
         this.log(`copilot help config failed: ${err instanceof Error ? err.message : String(err)}`);
       },
     );
-    void entry.pending.then(() => {
-      entry.pending = undefined;
+    entry.pending = pending;
+    void pending.then(() => {
+      if (entry.pending === pending) {
+        entry.pending = undefined;
+      }
       this.onDone(key);
     });
-    return entry.list;
   }
 
   /** Resolves once the read for `key`, if one runs, has an answer. For tests. */

@@ -973,7 +973,7 @@ export class TranscriptPanels {
   private readonly defaultsProber = new DefaultsProber({ launch: usageCheckLaunch, spawn: spawnChat, log: (line) => logChat(line) });
   /**
    * SA-334: the models a Copilot CLI tab's model picker offers, from `copilot help config`, read once per window for each
-   * copilot executable. Every Copilot CLI tab is drawn again once it has an answer.
+   * copilot executable (a failed read is tried again after 60 s). Every Copilot CLI tab is drawn again once it has an answer.
    */
   private readonly copilotModels = new CopilotModelCatalog(
     (key) => readCopilotHelpConfig(JSON.parse(key) as { exe: string; shell?: boolean }),
