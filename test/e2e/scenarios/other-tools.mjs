@@ -498,11 +498,11 @@ const scenarios = [
           await frame.click('#composer-more');
           return { ids, same, checked };
         };
-        // A Copilot CLI session offers Chat here, first and chosen, beside the tools it can be continued in.
+        // A Copilot CLI session offers Chat here, first and chosen, beside the tools it can be continued in, including a new Chat here session.
         let frame = await open(ctx, side, COPILOT, COPILOT_TITLE);
         try {
           const cli = await targets(frame);
-          assert(cli.ids.join() === 'here,copilot-cli,claude,claude-chat,vscode-chat', `a Copilot CLI session offers ${cli.ids.join()}`);
+          assert(cli.ids.join() === 'here,copilot-cli,claude,claude-chat,chat-here,vscode-chat', `a Copilot CLI session offers ${cli.ids.join()}`);
           assert(cli.checked === 'here' && cli.same, 'Chat here is not the default for a Copilot CLI session');
           assert(await has(frame, '#chat-bar'), 'the Copilot CLI transcript has no chat bar to show');
         } finally {
