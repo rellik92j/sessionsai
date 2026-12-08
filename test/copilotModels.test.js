@@ -6,7 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
 const { EventEmitter } = require('events');
-const { CopilotChat, copilotChatArgs, copilotTerminalArgs, isCopilotModel, refusesModel, unsafeCopilotModel } = require('../out/copilotChat');
+const { CopilotChat, copilotChatArgs, copilotSessionName, copilotTerminalArgs,isCopilotModel, refusesModel, unsafeCopilotModel } = require('../out/copilotChat');
 const { CopilotModelCatalog, parseCopilotModels } = require('../out/copilotModels');
 const { parseCopilotSession } = require('../out/copilotCliParser');
 const { chatStateMessage } = require('../out/chatView');
@@ -154,6 +154,24 @@ test('Continue in terminal passes the picked model as --model <id>; Default and 
   assert.deepEqual(copilotTerminalArgs(ID, ''), ['--resume', ID], 'Default');
   for (const unsafe of ['x&calc', 'a b', '"x"', '%PATH%', 'a^b', '-x', 'a'.repeat(101)]) {
     assert.deepEqual(copilotTerminalArgs(ID, unsafe), ['--resume', ID], JSON.stringify(unsafe));
+  }
+});
+
+test('Continue in Copilot CLI names the session with only characters no shell acts on', () => {
+  assert.equal(copilotSessionName('Create Chat Session'), 'Continued: Create Chat Session', 'a plain title is unchanged');
+  assert.equal(copilotSessionName('Fix #12 & more'), 'Continued: Fix #12 & more', '# and & are literal inside double quotes');
+  assert.equal(copilotSessionName('a $(calc) b'), 'Continued: a (calc) b');
+  assert.equal(copilotSessionName('50% `x`'), 'Continued: 50 x');
+  assert.equal(copilotSessionName('%PATH%!x'), 'Continued: PATH x');
+  assert.equal(copilotSessionName('"quoted" | <in> ^ \\path'), 'Continued: quoted in path');
+  assert.equal(copilotSessionName('“curly” ‘single’ – em — dash'), "Continued: 'curly' 'single' - em - dash");
+  assert.equal(copilotSessionName('first line\nsecond\r\nthird'), 'Continued: first line second third');
+  assert.equal(copilotSessionName('Café 日本語 naïve'), 'Continued: Café 日本語 naïve', 'letters in any script are kept');
+  assert.equal(copilotSessionName('$`%!'), 'Continued', 'nothing safe left: a bare Continued');
+  assert.equal(copilotSessionName(''), 'Continued');
+  const risky = ['$(rm -rf ~)', '`whoami`', '%COMSPEC%', '!!', 'a\\b', 'say "hi"', 'x\r\ny', '${HOME}', '„x“', 'a ^& b', 'tab\there', '🚀 launch'];
+  for (const title of risky) {
+    assert.doesNotMatch(copilotSessionName(title), /[$`%!^|<>"\\\r\n\t“”„‟]/, JSON.stringify(title));
   }
 });
 

@@ -1503,6 +1503,53 @@ test('Copilot CLI and VS Code Chat sessions: source chips, filters, search, tran
   }
 });
 
+test('Continue in Copilot CLI: shell syntax in the session title never reaches the command line', async () => {
+  const id = 'b380c8e3-1729-4e04-a560-1517aa38fb97';
+  // A renamed session (user_named) keeps its name as typed, so the title is exactly this. Quoted in the YAML, where an
+  // unquoted " #" would start a comment.
+  for (const [name, expected] of [
+    ['a $(calc) b 50% `x` Fix #1 & more', 'Continued: a (calc) b 50 x Fix #1 & more'],
+    ['$`%!', 'Continued'],
+  ]) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-copilot-name-'));
+    const copilotDir = path.join(root, 'copilot');
+    try {
+      const folder = path.join(copilotDir, 'session-state', id);
+      fs.cpSync(path.join(__dirname, 'fixtures', 'copilot-cli', id), folder, { recursive: true });
+      relocate(copilotDir, 'C:\\Users\\bisch', path.join(root, 'home'));
+      const yaml = path.join(folder, 'workspace.yaml');
+      fs.writeFileSync(yaml, fs.readFileSync(yaml, 'utf8').replace(/^name: .*$/m, () => `name: ${JSON.stringify(name)}`).replace(/^user_named: false$/m, 'user_named: true'));
+      const state = {
+        projectsDir: path.join(root, 'claude'),
+        config: { copilotDir, vscodeUserDir: path.join(root, 'none'), continueInNewSessionTarget: 'sameTool' },
+        providers: {},
+        commands: {},
+        panels: [],
+        panelPosts: [],
+        errors: [],
+        terminals: [],
+        infos: [],
+      };
+      await activateWithSidebar(state);
+      await state.commands['claudeSessions.continueInNewSession']({ sessionKey: `copilot-cli:${id}` });
+      const t = state.terminals.pop();
+      assert.ok(t, name);
+      const line = t.sent;
+      assert.doesNotMatch(line, /[\r\n]/);
+      const [, sent] = /--name "([^"]*)" -i "/.exec(line);
+      assert.equal(sent, expected);
+      assert.doesNotMatch(sent, /[$`%!]/);
+      assert.match(line, /^copilot --add-dir "[^"]+" --name "[^"]*" -i "Read the handoff in [^"]+\.md: /);
+      fs.rmSync(/Read the handoff in (.+?\.md):/.exec(line)[1]);
+      // The terminal tab is not a shell, so its name keeps the title as it was.
+      assert.ok(t.name.includes(`Continued: ${name}`.slice(0, 30 + 'Continued: '.length)), t.name);
+      assert.deepEqual(state.errors, []);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
 test('Claude Code agents: an agent step after effort for a new Claude Code CLI session, passed as --agent', async () => {
   const fixtures = path.join(__dirname, 'fixtures', 'claude-agents');
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-agents-'));

@@ -85,6 +85,24 @@ export function copilotTerminalArgs(sessionId: string, model?: string): string[]
 export { refusesModel };
 
 /**
+ * The `--name` Continue in Copilot CLI gives the new session: `Continued: <title>` with the title reduced to characters
+ * that are literal inside double quotes in PowerShell, cmd (and an npm .cmd shim's `%*`) and POSIX shells. The title
+ * comes from session data (a first prompt, a summary, a rename) and is typed into a terminal, so `$(…)`, a backtick,
+ * `%VAR%` or `!` would be acted on by the shell. Letters, marks, digits, spaces and `. , : ; - _ ( ) [ ] / + = ? @ ' # &`
+ * are kept; curly quotes (which close a string in PowerShell) become `'`, en and em dashes `-`, and anything else,
+ * line breaks included, a space. A title with nothing left gives a bare `Continued`.
+ */
+export function copilotSessionName(title: string): string {
+  const safe = title
+    .replace(/[‘’‚‛“”„‟]/g, "'")
+    .replace(/[–—]/g, '-')
+    .replace(/[^\p{L}\p{M}\p{N} .,:;\-_()[\]/+=?@'#&]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return safe ? `Continued: ${safe}` : 'Continued';
+}
+
+/**
  * Why a Copilot CLI session id cannot go on a command line, or undefined when it can. The id is the session's folder
  * name under session-state (a UUID when Copilot CLI made it), and it goes onto a shell's command line unquoted: cmd.exe
  * for a .cmd shim in Chat here, the terminal's shell for Resume. A folder named `x&calc` would run calc, so anything
