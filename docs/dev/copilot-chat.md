@@ -177,6 +177,25 @@ call keeps its short name, as before.
 Not seen: a plugin skill typed as `/<plugin>:<skill>` in the interactive CLI (`-p` has no slash commands), so the
 `user-invoked` record's `name` for one is unverified; a prefixed `name` is handled either way.
 
+**What `parseCopilotTranscript` does for the details panel (SA-359), schema only:** a model-loaded skill is already
+in the panel's Skills list through its `skill` tool call. A `user-invoked` skill makes no tool call, so the transcript
+sets `typedSkill` on its prompt, the same field Claude Code's typed `/name` sets. The schema's `user-invoked` means
+"explicit user action, such as via a slash command or UI affordance". Neither `skill.invoked` nor `skill.invoked_ref`
+carries an `interactionId`, `turnId` or `toolCallId` (only `invokedAtTurn`, a projected message count), so the match
+is by position and kept narrow:
+
+- Only `trigger: "user-invoked"` with a non-empty string `name`, and not on an event with `agentId` or
+  `checkpoint: true`.
+- It goes to the latest prompt if nothing has answered it yet, otherwise to the next prompt. One skill per prompt.
+- A prompt is a `user.message` without `agentId` whose `source` does not start with `skill-`. The schema describes
+  `user.message.source` as "e.g. `skill-pdf` for hidden skill injection", so a typed skill may also write such a
+  message with the skill's text. The transcript still shows it as a prompt; hiding it is a separate change.
+- If the same turn also has a `skill` tool call for that name, the prompt's `typedSkill` is dropped, so one use
+  counts once.
+
+If the real shape differs, the panel stays as it was before: the skill is found by `skill:` and is not in Skills.
+Confirming it needs a `/name` typed in an interactive Copilot CLI session, which `-p` cannot produce.
+
 ## Images: not sent (SA-74)
 
 Checked against GitHub Copilot CLI 1.0.116 on 2026-11-29, in a throwaway folder and session. Chat here in a Copilot CLI

@@ -432,6 +432,59 @@ test('skills: the details panel counts a skill tool call only once it succeeds',
   assert.equal(other[0].parts[0].result.isError, false);
 });
 
+// The details panel's Skills section for Copilot CLI. A `user-invoked` skill.invoked is schema only (see
+// docs/dev/copilot-chat.md, "Skill records"), so where it sits relative to its prompt is a guess; the fixture below
+// (real event shapes, synthetic text) covers both orders and the hidden `source: "skill-<name>"` user.message.
+const { collectInsights } = require('../out/insights');
+const skillCounts = (entries) => Object.fromEntries(collectInsights(entries).skills.map((s) => [s.name, s.count]));
+
+test('details panel: a user-invoked Copilot skill is listed once per prompt, a model-loaded one per tool call', () => {
+  const entries = parseCopilotTranscript(skillsEvents);
+  assert.deepEqual(
+    entries.filter((e) => e.typedSkill).map((e) => [e.parts[0].text, e.typedSkill]),
+    [['/typed-skill go', 'typed-skill']],
+  );
+  const ins = collectInsights(entries);
+  // house-notes: two skill tool calls (agent-invoked; its skill.invoked records add nothing). missing-skill is a
+  // tool call the panel lists as it does for Claude Code. Not the available, preloaded or malformed ones.
+  assert.deepEqual(skillCounts(entries), { 'house-notes': 2, 'typed-skill': 1, 'missing-skill': 1 });
+  assert.deepEqual(ins.commands.map((c) => c.name).sort(), ['/house-notes', '/typed-skill']);
+});
+
+test('details panel: typed skills in either order, once each, and never from a subagent or a replay', () => {
+  const typedEvents = fs.readFileSync(path.join(__dirname, 'fixtures', 'copilot-cli-typed-skills', 'events.jsonl'), 'utf8');
+  const entries = parseCopilotTranscript(typedEvents);
+  assert.deepEqual(
+    entries.filter((e) => e.typedSkill).map((e) => [e.parts[0].text, e.typedSkill]),
+    [
+      // The record after its prompt.
+      ['/draft-reply first', 'draft-reply'],
+      // A skill.invoked_ref logged before its prompt, with the hidden skill message after it.
+      ['/draft-reply again', 'draft-reply'],
+      // After the hidden skill message, past a subagent's, a replayed and a model-loaded record; trimmed; the
+      // second user-invoked record for the same prompt is not added.
+      ['/tidy-notes now', 'tidy-notes'],
+    ],
+  );
+  // both-ways: the same use also logged a skill tool call, so it counts once, from the call. late-skill: no prompt
+  // came after it.
+  assert.deepEqual(skillCounts(entries), { 'draft-reply': 2, 'tidy-notes': 1, 'both-ways': 1 });
+});
+
+test('details panel: a Copilot log with no user-invoked record gives the same insights as before', () => {
+  const withoutTyped = skillsEvents
+    .split('\n')
+    .filter((l) => !l.includes('"user-invoked"'))
+    .join('\n');
+  const before = collectInsights(parseCopilotTranscript(withoutTyped));
+  const after = collectInsights(parseCopilotTranscript(skillsEvents));
+  assert.deepEqual({ ...after, skills: after.skills.filter((s) => s.name !== 'typed-skill') }, before);
+  assert.equal(after.skills.length, before.skills.length + 1);
+  for (const log of [events, factsEvents]) {
+    assert.ok(!parseCopilotTranscript(log).some((e) => 'typedSkill' in e));
+  }
+});
+
 test('facts: a failed git commit is not counted, a successful one is', () => {
   assert.equal(factsSession().commitCount, 1);
 });

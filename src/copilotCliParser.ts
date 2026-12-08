@@ -508,8 +508,15 @@ export function parseCopilotTranscript(text: string): TranscriptEntry[] {
   const toolUses = new Map<string, ToolUsePart>();
   // Successful `skill` calls not yet paired with the `skill.invoked` record that follows them, oldest first.
   const skillCalls: ToolUsePart[] = [];
+  // Prompts the user wrote, as opposed to a hidden skill injection (`user.message` with `source: "skill-<name>"`).
+  const prompts = new Set<TranscriptEntry>();
+  // The latest prompt, while nothing has answered it yet: a skill the user invokes is loaded before the model runs.
+  let openPrompt: TranscriptEntry | undefined;
+  // A user-invoked skill logged before its prompt, kept for the next one.
+  let pendingSkill: string | undefined;
 
   const pushAssistant = (timestamp: string | undefined, parts: TranscriptPart[]) => {
+    openPrompt = undefined;
     const prev = entries[entries.length - 1];
     if (prev?.role === 'assistant') {
       prev.parts.push(...parts);
@@ -528,7 +535,34 @@ export function parseCopilotTranscript(text: string): TranscriptEntry[] {
       case 'user.message': {
         const content = typeof d.content === 'string' ? d.content.trim() : '';
         if (content) {
-          entries.push({ role: 'user', timestamp: ts, parts: [{ kind: 'text', text: content }] });
+          const entry: TranscriptEntry = { role: 'user', timestamp: ts, parts: [{ kind: 'text', text: content }] };
+          entries.push(entry);
+          const hidden = typeof d.source === 'string' && d.source.startsWith('skill-');
+          if (!hidden && !r.agentId) {
+            prompts.add(entry);
+            openPrompt = entry;
+            if (pendingSkill) {
+              entry.typedSkill = pendingSkill;
+              pendingSkill = undefined;
+            }
+          }
+        }
+        break;
+      }
+      // A skill the user invoked (a slash command or a pick in the CLI's UI) is listed with the prompt that invoked
+      // it, so the details panel counts it. Schema only: no log seen so far has a `user-invoked` record from an
+      // interactive session, and the record carries no id that ties it to its prompt, so it goes to the prompt
+      // nothing has answered yet, or the next one. A skill the model loaded is counted from its `skill` tool call.
+      case 'skill.invoked':
+      case 'skill.invoked_ref': {
+        const name = typeof d.name === 'string' ? d.name.trim() : '';
+        if (!name || d.trigger !== 'user-invoked' || r.agentId || r.checkpoint === true) {
+          break;
+        }
+        if (openPrompt) {
+          openPrompt.typedSkill ??= name;
+        } else {
+          pendingSkill ??= name;
         }
         break;
       }
@@ -618,6 +652,20 @@ export function parseCopilotTranscript(text: string): TranscriptEntry[] {
           entries.push({ role: 'system', timestamp: ts, parts: [{ kind: 'text', text: `Error: ${d.message}` }] });
         }
         break;
+    }
+  }
+
+  // If the turn also called the `skill` tool for the same skill, that call already counts the use.
+  let typed: TranscriptEntry | undefined;
+  for (const e of entries) {
+    if (prompts.has(e)) {
+      typed = e.typedSkill ? e : undefined;
+    } else if (typed) {
+      const name = typed.typedSkill;
+      if (e.parts.some((p) => p.kind === 'tool_use' && p.name.toLowerCase() === 'skill' && p.args?.skill === name)) {
+        delete typed.typedSkill;
+        typed = undefined;
+      }
     }
   }
   return entries;
