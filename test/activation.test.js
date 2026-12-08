@@ -5779,6 +5779,156 @@ process.stdin.on('end', () => {
   }
 });
 
+test('a Copilot CLI model id is checked before Send (resume with a message) or Continue in Copilot CLI types it into a shell; Claude Code is unchanged (SA-362)', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-copilot-model-'));
+  const repo = path.join(root, 'repo');
+  const copilotDir = path.join(root, 'copilot');
+  const projectsDir = path.join(root, 'claude');
+  // The message and handoff files go under os.tmpdir(); pointed here, the test can count them.
+  const tmp = path.join(root, 'tmp');
+  const ID = 'c362c362-1111-4222-8333-944455556666';
+  // A session whose log names a model with shell syntax: it is never offered as "used by this session".
+  const ODD = 'c362c362-2222-4333-8444-a55566667777';
+  const CLAUDE_ID = 'aaaa-3620';
+  const saved = { TMPDIR: process.env.TMPDIR, TEMP: process.env.TEMP, TMP: process.env.TMP, CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR };
+  const restore = () => {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) {
+        delete process.env[k];
+      } else {
+        process.env[k] = v;
+      }
+    }
+  };
+  process.env.CLAUDE_CONFIG_DIR = path.join(root, 'config');
+  try {
+    fs.mkdirSync(repo);
+    fs.mkdirSync(tmp);
+    const t0 = new Date(Date.now() - 600_000).toISOString();
+    for (const [id, model] of [[ID, 'gpt-example-6.2-sol'], [ODD, 'x&calc']]) {
+      const dir = path.join(copilotDir, 'session-state', id);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'workspace.yaml'), `id: ${id}\ncwd: ${repo}\nsummary: "Copilot model ${id.slice(-4)}"\n`);
+      const file = path.join(dir, 'events.jsonl');
+      fs.writeFileSync(
+        file,
+        [
+          { type: 'session.start', data: { sessionId: id, version: 1, producer: 'copilot-agent', copilotVersion: '1.0.0', context: { cwd: repo } }, id: 'e-1', timestamp: t0 },
+          { type: 'session.model_change', data: { previousModel: null, newModel: model, source: 'startup' }, id: 'e-1b', timestamp: t0 },
+          { type: 'user.message', data: { content: 'Start the model check' }, id: 'e-2', timestamp: t0 },
+          { type: 'assistant.message', data: { messageId: 'm0', content: 'Ready.', toolRequests: [] }, id: 'e-3', timestamp: t0 },
+        ]
+          .map((r) => JSON.stringify(r))
+          .join('\n') + '\n',
+      );
+      const old = new Date(Date.now() - 600_000);
+      fs.utimesSync(file, old, old);
+    }
+    writeSession(path.join(projectsDir, 'repo'), CLAUDE_ID, [{ type: 'user', message: { content: 'A Claude Code session' }, cwd: repo, timestamp: t0 }]);
+    const state = {
+      projectsDir,
+      config: { copilotDir, vscodeUserDir: path.join(root, 'none'), copilotCommand: 'copilot' },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    await activateWithSidebar(state);
+    process.env.TMPDIR = process.env.TEMP = process.env.TMP = tmp;
+    const written = () => {
+      const dir = path.join(tmp, 'claude-sessions-handoffs');
+      return fs.existsSync(dir) ? fs.readdirSync(dir).length : 0;
+    };
+    const OTHER = '\0other';
+    let boxes;
+    let shown;
+    // Answers each pick by value in turn (undefined is Default) and the model box with `typed`; returns what started.
+    const run = async (start, picks, typed) => {
+      boxes = [];
+      shown = [];
+      const answers = [...picks];
+      state.pick = (items) => {
+        shown.push(items);
+        const value = answers.shift();
+        return items.find((i) => i.value === value);
+      };
+      state.input = (options) => (boxes.push(options), typed);
+      const before = state.terminals.length;
+      const ok = await start();
+      const t = state.terminals.length > before ? state.terminals.at(-1) : undefined;
+      if (t) {
+        // Ended, so the next Send opens a new terminal rather than typing into this one.
+        t.terminal.exitStatus = { code: 0 };
+      }
+      return { ok, t };
+    };
+    const session = { sessionKey: `copilot-cli:${ID}` };
+    // The message has a double quote, so Send puts it in a message file first: a refused model must write none.
+    const send = (s = session) => state.commands['claudeSessions.sendMessage'](s, 'Say "next"', 'copilot-cli', 'same', true);
+    const cont = () => state.commands['claudeSessions.continueInNewSessionWithModel'](session);
+
+    // Send, resuming the session: the model it used, a typed safe id, and a typed unsafe id.
+    let r = await run(send, ['gpt-example-6.2-sol', undefined]);
+    assert.equal(r.ok, true);
+    assert.match(r.t.sent, /^copilot --resume c362c362-1111-4222-8333-944455556666 --add-dir "[^"]+" --model "gpt-example-6\.2-sol" -i "/);
+    assert.equal(boxes.length, 0);
+    assert.equal(written(), 1, 'the message file');
+    r = await run(send, [OTHER, undefined], '  gpt-example-2 ');
+    assert.equal(r.ok, true);
+    assert.match(r.t.sent, / --model "gpt-example-2" -i "/);
+    const validate = boxes[0].validateInput;
+    assert.equal(typeof validate, 'function', 'the Copilot CLI box checks what is typed');
+    assert.match(validate('x&calc'), /letters, digits, "\.", "_" and "-"/);
+    for (const bad of ['a"b', 'a b', '%PATH%', '$(x)', '`x`', 'a|b', '-model', 'x'.repeat(101)]) {
+      assert.equal(typeof validate(bad), 'string', bad);
+    }
+    for (const good of ['gpt-example-2', '  auto  ', '', '   ']) {
+      assert.equal(validate(good), undefined, JSON.stringify(good));
+    }
+    assert.equal(written(), 2);
+    r = await run(send, [OTHER, undefined], 'x&calc');
+    assert.equal(r.ok, false);
+    assert.equal(r.t, undefined, 'no terminal');
+    assert.equal(written(), 2, 'no message file');
+    assert.match(state.errors.pop(), /^The model "x&calc" has characters a shell could act on, so it is not put on a command line and Copilot CLI is not started\./);
+
+    // Continue in New Session with Tool or Model, to GitHub Copilot CLI: the same three.
+    r = await run(cont, ['copilot-cli', 'gpt-example-6.2-sol', undefined]);
+    assert.equal(r.ok, true);
+    assert.match(r.t.sent, /^copilot --add-dir "[^"]+" --model "gpt-example-6\.2-sol" --name "Continued: /);
+    assert.equal(written(), 3, 'the handoff file');
+    r = await run(cont, ['copilot-cli', OTHER, undefined], 'gpt-example-2');
+    assert.equal(r.ok, true);
+    assert.match(r.t.sent, / --model "gpt-example-2" --name "Continued: /);
+    assert.equal(typeof boxes[0].validateInput, 'function');
+    assert.equal(written(), 4);
+    r = await run(cont, ['copilot-cli', OTHER, undefined], 'x&calc');
+    assert.equal(r.ok, false);
+    assert.equal(r.t, undefined, 'no terminal');
+    assert.equal(written(), 4, 'no handoff file');
+    assert.match(state.errors.pop(), /^The model "x&calc" has characters a shell could act on/);
+
+    // A session whose own model has shell syntax: that model is not offered, so only Default and Other model are.
+    r = await run(() => send({ sessionKey: `copilot-cli:${ODD}` }), ['(no such row, so the step is cancelled)']);
+    assert.equal(r.ok, false, 'cancelled at the model step');
+    assert.deepEqual(shown[0].map((i) => i.value), [undefined, OTHER]);
+
+    // Claude Code: its box has no check, and the model is an argument (never typed into a shell), as before.
+    r = await run(() => state.commands['claudeSessions.continueInNewSessionWithModel']({ sessionKey: `claude:${CLAUDE_ID}` }), ['claude', OTHER, undefined, undefined], 'x&calc');
+    assert.equal(r.ok, true);
+    assert.equal(boxes[0].validateInput, undefined);
+    assert.equal(r.t.sent, undefined, 'argv, never sendText');
+    assert.deepEqual(r.t.shellArgs.slice(0, 2), ['--model', 'x&calc']);
+    assert.deepEqual(state.errors, []);
+  } finally {
+    restore();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('Chat here: a chat ended mid-reply lets the reply finish; Resume can wait for it or stop it now, and window close interrupts after a grace period', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-chat-'));
   const projectsDir = path.join(root, 'claude');
