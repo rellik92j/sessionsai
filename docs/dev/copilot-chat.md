@@ -58,6 +58,13 @@ starts afresh: resuming that empty session would keep the refused model as its m
 session folder such a turn leaves is hidden like any session with no prompts or replies. An id that
 fails `unsafeCopilotSessionId` is not taken; the tab says why, and the next message starts afresh too.
 
+A first turn stopped with Stop can take the message late: its kill's exit goes unheard for `KILL_WAIT_MS`, the chat
+stops waiting for it, and the process then prints `user.message` (more likely on macOS and Linux, where SIGTERM has a
+grace period). If no later turn has started by then, the chat binds that turn's session as it would have on time
+(`session.start`'s id, else its `result` line's, through the same check), so the next message resumes it rather than
+starting a second session. Once a later turn has started, it started a session of its own, and the stopped one's is
+left alone.
+
 The tab finds the new session among every loaded session, not only those the sidebar's source chips show, so it takes
 the session even with the Copilot CLI chip off; the sidebar then just doesn't list it.
 

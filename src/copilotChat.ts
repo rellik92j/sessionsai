@@ -637,6 +637,27 @@ const TURN_GRACE_MS = 1500;
  * (shown as queued) until that turn's process has exited. Stop kills the running turn's process. Ending the chat lets
  * a running turn finish, and starts no more.
  */
+/** A stopped turn given up on before its exit was heard (see CopilotChat.handBacks). */
+interface StaleTurn {
+  text: string;
+  /** The start of a line it had not finished printing. */
+  stdout: string;
+  timer: unknown;
+  /** Which turn it was (CopilotChat.turns as it started). */
+  turn: number;
+  /** A new session's turn (SA-336): the id it named, before or after it was given up on. */
+  newId?: string;
+  /** It took its message after all, and waits only to name its new session. */
+  taken?: boolean;
+}
+
+/** The id a new session's turn names: `session.start` first, the `result` line at the end (SA-336). */
+function namedSessionId(ev: unknown): string | undefined {
+  const type = obj(ev)?.type;
+  const named = type === 'session.start' ? str(obj(obj(ev)?.data)?.sessionId) : type === 'result' ? str(obj(ev)?.sessionId) : undefined;
+  return named?.trim() || undefined;
+}
+
 export class CopilotChat implements SessionChat {
   readonly live = new CopilotLive();
   private child?: ChatChild;
@@ -661,7 +682,9 @@ export class CopilotChat implements SessionChat {
    * to the box once its process can no longer take it: at its exit, or HAND_BACK_WAIT_MS after the kill. A
    * user.message from that process first means it took the message after all, and it stays sent.
    */
-  private handBacks = new Map<ChatChild, { text: string; stdout: string; timer: unknown }>();
+  private handBacks = new Map<ChatChild, StaleTurn>();
+  /** Counts the turns started, so a stopped new-session turn knows whether a later one has started since (SA-336). */
+  private turns = 0;
   /** Processes whose exit has been heard, while what is left of their stdout drains. */
   private exitHeard = new WeakSet<ChatChild>();
   private readonly clock: ChatClock;
@@ -879,7 +902,11 @@ export class CopilotChat implements SessionChat {
     }, KILL_WAIT_MS);
   }
 
-  /** Output from a stopped turn's process the chat no longer waits on: only a user.message matters, and only to it. */
+  /**
+   * Output from a stopped turn's process the chat no longer waits on: only a user.message matters, and only to it. A
+   * new session's first turn that takes its message this late still started the session (SA-336): the chat binds to
+   * it, as it would have on time, unless a later turn has started since (that one started a session of its own).
+   */
   private onStaleStdout(child: ChatChild, chunk: string): void {
     const pending = this.handBacks.get(child);
     if (!pending) {
@@ -888,22 +915,59 @@ export class CopilotChat implements SessionChat {
     pending.stdout += chunk;
     const lines = pending.stdout.split('\n');
     pending.stdout = lines.pop() ?? '';
-    if (lines.some(isUserMessage)) {
-      this.opts.log('A stopped turn took its message after all; it stays sent.');
-      this.clock.clearTimeout(pending.timer);
+    for (const line of lines) {
+      let ev: unknown;
+      try {
+        ev = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      pending.newId ??= namedSessionId(ev);
+      if (!pending.taken && isUserMessageRecord(ev)) {
+        pending.taken = true;
+        this.opts.log('A stopped turn took its message after all; it stays sent.');
+        this.clock.clearTimeout(pending.timer);
+      }
+    }
+    if (!pending.taken) {
+      return;
+    }
+    const late = this.sessionId === undefined && this.turns === pending.turn;
+    if (late && pending.newId !== undefined) {
+      this.handBacks.delete(child);
+      this.bindStale(pending.newId);
+    } else if (!late) {
       this.handBacks.delete(child);
     }
+    // Otherwise it took the message and has not named its session yet: the rest of its output may (the result line).
+  }
+
+  /** Binds the session a stopped first turn started and gave its message to, late (SA-336), as bindNew would have. */
+  private bindStale(id: string): void {
+    const unsafe = unsafeCopilotSessionId(id);
+    if (unsafe) {
+      this.opts.log(`The new session's id is not taken: ${unsafe}`);
+      return;
+    }
+    this.sessionId = id;
+    this.opts.log(`New session (from a stopped turn): ${id}`);
+    this.opts.onSessionId?.(id);
+    this.opts.onChange();
   }
 
   /** A stopped turn's process has exited, or has had as long as it can take: its untaken message goes back. */
-  private handBack(child: ChatChild): void {
+  private handBack(child: ChatChild, exited = false): void {
+    // A process that is done has finished its last line, even one printed with no line end.
+    if (exited && this.handBacks.get(child)?.stdout.trim()) {
+      this.onStaleStdout(child, '\n');
+    }
     const pending = this.handBacks.get(child);
     if (!pending) {
       return;
     }
     this.clock.clearTimeout(pending.timer);
     this.handBacks.delete(child);
-    if (isUserMessage(pending.stdout)) {
+    if (pending.taken || isUserMessage(pending.stdout)) {
       return;
     }
     this.opts.log('A stopped turn never took its message; it goes back to the box.');
@@ -924,6 +988,7 @@ export class CopilotChat implements SessionChat {
     const text = this.queue.shift()!;
     this.busy = true;
     this.inFlight = text;
+    this.turns++;
     this.taken = false;
     this.stdout = '';
     this.tail = [];
@@ -979,7 +1044,7 @@ export class CopilotChat implements SessionChat {
       if (this.child === child) {
         this.onExit(child, code, signal);
       } else {
-        this.handBack(child);
+        this.handBack(child, true);
       }
     };
     child.on('exit', (code, signal) => {
@@ -1106,11 +1171,7 @@ export class CopilotChat implements SessionChat {
       }
       if (this.sessionId === undefined && this.newId === undefined) {
         // A new session's turn (SA-336): `session.start` names it first; the `result` line at the end names it too.
-        const type = obj(ev)?.type;
-        const named = type === 'session.start' ? str(obj(obj(ev)?.data)?.sessionId) : type === 'result' ? str(obj(ev)?.sessionId) : undefined;
-        if (named?.trim()) {
-          this.newId = named.trim();
-        }
+        this.newId = namedSessionId(ev);
       }
       changed = this.live.applyCopilot(ev) || changed;
       this.bindNew();
@@ -1193,7 +1254,9 @@ export class CopilotChat implements SessionChat {
         // Still possibly running: on macOS and Linux it may not even have had its SIGKILL yet. Back to the box only
         // once it can no longer take the message (the kill was KILL_WAIT_MS ago).
         const timer = this.clock.setTimeout(() => this.handBack(child), HAND_BACK_WAIT_MS - KILL_WAIT_MS);
-        this.handBacks.set(child, { text: this.inFlight, stdout: unfinished, timer });
+        // A new session's turn keeps the id it already named, in case it takes the message yet (SA-336).
+        const newId = this.sessionId === undefined && !this.newIdRefused ? this.newId : undefined;
+        this.handBacks.set(child, { text: this.inFlight, stdout: unfinished, timer, turn: this.turns, newId });
       }
     }
     if (!failed && !stopped) {

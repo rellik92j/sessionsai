@@ -665,9 +665,9 @@ function fakeClock() {
 }
 
 /** A chat on a fake clock whose first turn's kill is never followed by an exit until the test emits one. */
-function makeSlowStopChat() {
+function makeSlowStopChat(overrides = {}) {
   const clock = fakeClock();
-  const made = makeChat({ clock });
+  const made = makeChat({ clock, ...overrides });
   const killHangs = () => {
     const child = made.spawns.at(-1).child;
     child.kill = () => (child.killed = true);
@@ -794,6 +794,84 @@ test('a user.message line the give-up cuts in two still counts: the stopped turn
   c.spawns[0].child.stdout.emit('data', Buffer.from(other.slice(10)));
   c.clock.advance(HAND_BACK_WAIT_MS);
   assert.deepEqual(c.unsent, ['not taken']);
+});
+
+test('a new session whose stopped first turn takes the message late still binds the tab; the next turn resumes it (SA-336)', async () => {
+  const start = { type: 'session.start', data: { sessionId: NEW_ID }, id: 's-1' };
+  const slowNew = () => {
+    const named = [];
+    const made = makeSlowStopChat({ sessionId: undefined, onSessionId: (id) => named.push(id) });
+    return { ...made, named };
+  };
+
+  // Stop on the first turn, the kill's exit unheard past KILL_WAIT_MS, then session.start and user.message arrive.
+  const { chat, spawns, unsent, clock, killHangs, named } = slowNew();
+  chat.send('first');
+  killHangs();
+  chat.interrupt();
+  clock.advance(KILL_WAIT_MS);
+  assert.ok(!chat.status.busy && !chat.status.running, 'given up on');
+  spawns[0].child.say(start, userRecord('u-late'));
+  assert.deepEqual(named, [NEW_ID], 'the tab binds to the session the stopped turn started');
+  clock.advance(HAND_BACK_WAIT_MS);
+  spawns[0].child.exit(0);
+  assert.deepEqual(unsent, [], 'the session has the message');
+  assert.equal(clock.pending, 0);
+  chat.send('second');
+  assert.equal(spawns[1].args[0], `--resume=${NEW_ID}`, 'no second session');
+  assert.deepEqual(named, [NEW_ID]);
+
+  // session.start printed before the give-up, user.message after it: the same.
+  const b = slowNew();
+  b.chat.send('first');
+  b.killHangs();
+  b.spawns[0].child.say(start);
+  b.chat.interrupt();
+  b.clock.advance(KILL_WAIT_MS);
+  b.spawns[0].child.say(userRecord('u-late'));
+  assert.deepEqual(b.named, [NEW_ID]);
+  b.chat.send('second');
+  assert.equal(b.spawns[1].args[0], `--resume=${NEW_ID}`);
+
+  // No session.start: the result line at its exit, printed with no line end, names the session.
+  const c = slowNew();
+  c.chat.send('first');
+  c.killHangs();
+  c.chat.interrupt();
+  c.clock.advance(KILL_WAIT_MS);
+  c.spawns[0].child.say(userRecord('u-late'));
+  assert.deepEqual(c.named, [], 'not named yet');
+  c.spawns[0].child.stdout.emit('data', Buffer.from(JSON.stringify({ type: 'result', sessionId: NEW_ID, exitCode: 0 })));
+  c.spawns[0].child.exit(0);
+  assert.deepEqual(c.named, [NEW_ID]);
+  assert.deepEqual(c.unsent, []);
+  c.chat.send('second');
+  assert.equal(c.spawns[1].args[0], `--resume=${NEW_ID}`);
+
+  // A later turn started meanwhile (with no --resume, so a session of its own): too late, the stopped one binds nothing.
+  const d = slowNew();
+  d.chat.send('first');
+  d.killHangs();
+  d.chat.interrupt();
+  d.chat.send('second');
+  d.clock.advance(KILL_WAIT_MS);
+  assert.equal(d.spawns.length, 2);
+  assert.ok(!d.spawns[1].args.some((a) => a.startsWith('--resume')));
+  d.spawns[0].child.say(start, userRecord('u-late'));
+  assert.deepEqual(d.named, [], 'the stopped turn does not take the tab');
+  d.spawns[1].child.say({ type: 'session.start', data: { sessionId: 'c0c0c0c0-0000-4000-8000-0000000000b2' }, id: 's-2' }, userRecord('u-2'));
+  assert.deepEqual(d.named, ['c0c0c0c0-0000-4000-8000-0000000000b2'], 'the running turn binds its own');
+
+  // An id a shell could act on is not taken late either.
+  const e = slowNew();
+  e.chat.send('first');
+  e.killHangs();
+  e.chat.interrupt();
+  e.clock.advance(KILL_WAIT_MS);
+  e.spawns[0].child.say({ type: 'session.start', data: { sessionId: 'x&calc' }, id: 's-1' }, userRecord('u-late'));
+  assert.deepEqual(e.named, []);
+  e.chat.send('second');
+  assert.ok(!e.spawns[1].args.some((a) => a.startsWith('--resume')));
 });
 
 test("output that comes after a process's exit still belongs to its turn", async () => {
