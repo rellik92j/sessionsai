@@ -114,6 +114,11 @@ may carry `agentId` (a subagent's) or `checkpoint: true` (a replayed copy).
   way, with `success: true`, that call still counts.
 - Not `session.skills_loaded`, `skill.context_delivered` or `skill.context_delivered_ref`.
 
+The details panel (`collectInsights` over `parseCopilotTranscript`) follows the same rule for `skill` tool calls
+(SA-370): `parseCopilotTranscript` marks a `skill` call whose `found` is `"false"` (or `false`) as an error even with
+`success: true`, and the panel lists only calls with a result that is not an error. Claude Code's `Skill` calls
+follow it too, in the panel and for `skill:`.
+
 Not seen: a real `user-invoked` or `context-load` record.
 
 ## Plugin skill records (SA-361)

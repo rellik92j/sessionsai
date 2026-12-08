@@ -55,7 +55,10 @@ export interface SessionInsights {
   pullRequests: string[];
   /** The todo list as the session last left it. */
   todos: Todo[];
-  /** Skills Claude loaded with the Skill tool or the user typed as /name (Claude Code), with how often. */
+  /**
+   * Skills loaded successfully with the Skill tool (a call with an error result, or none yet, is left out) or typed by
+   * the user as /name (Claude Code), with how often.
+   */
   skills: { name: string; count: number }[];
   /** Slash commands typed as prompts ("/model", "/start-change …"), by name. */
   commands: { name: string; count: number }[];
@@ -284,8 +287,11 @@ export function collectInsights(entries: TranscriptEntry[]): SessionInsights {
       }
 
       if (name === 'skill' && p.args?.skill) {
+        // Only a load that came back without an error counts: not an unknown skill, a refused call or one still running.
         const skill = p.args.skill;
-        bump(skills, skill, () => ({ name: skill, count: 0 }));
+        if (p.result && !failed) {
+          bump(skills, skill, () => ({ name: skill, count: 0 }));
+        }
       } else if ((name === 'agent' || name === 'task') && (p.args?.description || p.args?.subagent_type)) {
         const agentId = p.id ? runs.get(p.id) : undefined;
         const bg = (!!p.id && background.has(p.id)) || /^Async agent launched\b/.test(p.result?.text ?? '');
