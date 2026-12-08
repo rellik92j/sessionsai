@@ -279,10 +279,21 @@ inference is wrong nothing changes. `refusesModel` matches the model as a whole 
 terminal colour (CSI) sequences out of the text first. When the text has the `Model "<id>" is not available` phrase,
 only the ids quoted in it count, so a refusal that suggests another model by name does not refuse that one; text
 without the phrase falls back to the whole-id search. Limits: a
-model the account gets back later is not picked up until a `session.model_change` names it again, because the parser
-does not read `session.resume`'s `selectedModel`. And the step back to `auto` is taken before anything shows that Auto
-is refused too: a new tab opened then starts on `auto`, and only if a later refusal of `auto` reaches the log does the
-setting go to unset as above (until then the chat's own refused-model path handles it).
+model the account gets back later is not picked up until a `session.model_change` names it again, because
+`selectedModel` does not follow `session.resume`'s `selectedModel`. And the step back to `auto` is taken before anything
+shows that Auto is refused too: a new tab opened then starts on `auto`, and only if a later refusal of `auto` reaches the
+log does the setting go to unset as above (until then the chat's own refused-model path handles it).
+
+**Never back to a model known to be refused (SA-368).** If Auto is refused too, the `--model=auto` turn's
+`session.resume` says the session is on X, the model refused before, and going back to X would only be refused again.
+So the chat keeps the models it knows are refused: those the log's `session.error` records refused (the parser's
+`refusedModels`, checked against each unconfirmed change, the setting, and the last `session.resume` `selectedModel`;
+the tab passes them to the chat), and each one the chat itself sees refused. A model leaves the set once a turn goes
+through on it, in the log or in the chat, so a model the account gets back is usable again. After a refusal the chat goes
+back neither to its last good turn's model nor to the session's earlier model when that one is in the set; with neither
+left it goes to Default, and the notice names the model refused earlier and asks for another pick, without the "if the
+next message is refused too" hedge (the session now keeps the model just refused). The rule applies to any refused
+model, not only `auto`.
 
 ### What a refused model and a plain resume do (SA-357)
 

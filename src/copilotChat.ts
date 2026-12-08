@@ -458,6 +458,8 @@ export interface CopilotChatOptions {
    * went through, else none), and the tab's picker should show that.
    */
   onModelRefused?: (refused: string, now: string | undefined) => void;
+  /** Models the session log already saw Copilot CLI refuse (SessionInfo.refusedModels): a refusal never goes back to one. */
+  refusedModels?: string[];
   spawn: CopilotSpawner;
   onChange: () => void;
   /** Messages taken back unsent (Stop, a process that would not start), for the message box. */
@@ -540,10 +542,16 @@ export class CopilotChat implements SessionChat {
   private turnSessionModel?: string;
   /** The model of this chat's last turn that went through (`model` none: Default); unset before one has. */
   private okModel?: { model: string | undefined };
+  /**
+   * Models known to be refused on this account, lower-cased: the log's (refusedModels) and each this chat saw refused,
+   * less any a turn went through on since. A refusal never sends the chat back to one of them (SA-368).
+   */
+  private refused: Set<string>;
 
   constructor(private readonly opts: CopilotChatOptions) {
     this.mode = opts.mode;
     this.model = opts.model || undefined;
+    this.refused = new Set((opts.refusedModels ?? []).map((m) => m.trim().toLowerCase()).filter(Boolean));
     this.clock = opts.clock ?? realClock;
   }
 
@@ -812,8 +820,9 @@ export class CopilotChat implements SessionChat {
    * the model the session is set to. Copilot CLI keeps a refused `--model` as the session's model, so a turn with no
    * --model after it is refused the same way (1.0.122, SA-357). The chat therefore goes back to a model it passes: that
    * of its last turn that went through (unless that is the model refused now), else the one the session was set to
-   * before this turn (its session.resume's selectedModel), unless another model was picked meanwhile. Default only when neither is known. The tab is told,
-   * and the chat says what happened.
+   * before this turn (its session.resume's selectedModel), unless another model was picked meanwhile. Default only when
+   * neither is known. Neither is gone back to when it is known to be refused (this.refused): with Auto refused after X
+   * was, the resume says X, and X would be refused again (SA-368). The tab is told, and the chat says what happened.
    */
   private noteRefusedModel(): void {
     const passed = this.turnModel;
@@ -821,9 +830,14 @@ export class CopilotChat implements SessionChat {
     if (!refused || ![...this.turnErrors, ...this.tail].some((t) => refusesModel(t, refused))) {
       return;
     }
-    const before = this.turnSessionModel && this.turnSessionModel !== refused && isCopilotModel(this.turnSessionModel) ? this.turnSessionModel : undefined;
+    const known = (m: string | undefined): boolean => !!m && this.refused.has(m.toLowerCase());
+    this.refused.add(refused.toLowerCase());
+    const earlier = this.turnSessionModel && this.turnSessionModel !== refused && isCopilotModel(this.turnSessionModel) ? this.turnSessionModel : undefined;
+    // The model the session was on, when it was refused earlier too: no model to go back to.
+    const skipped = known(earlier) ? earlier : undefined;
+    const before = skipped ? undefined : earlier;
     // A model that went through earlier and is refused now (withdrawn from the account, say) is no model to go back to.
-    if (this.okModel?.model === refused) {
+    if (known(this.okModel?.model)) {
       this.okModel = undefined;
     }
     if (this.model === passed) {
@@ -835,9 +849,11 @@ export class CopilotChat implements SessionChat {
     const what = passed ? `the model ${refused}` : `the model ${refused}, which this session is set to,`;
     const then = now
       ? `, so the model picker is on ${now} again.`
-      : passed
-        ? ', so the model picker is on Default again. If Copilot CLI refuses the next message too, pick another model.'
-        : '. Pick another model (Auto, say) for the next message.';
+      : skipped
+        ? `, and it refused ${skipped} earlier too, so the model picker is on Default. Pick another model for the next message.`
+        : passed
+          ? ', so the model picker is on Default again. If Copilot CLI refuses the next message too, pick another model.'
+          : '. Pick another model (Auto, say) for the next message.';
     this.live.notice(
       `Copilot CLI refused ${what} on this account${then}${back} ` +
         `The list offers every model this Copilot CLI version knows, and your account may not have them all.`,
@@ -957,6 +973,11 @@ export class CopilotChat implements SessionChat {
     }
     if (!failed && !stopped) {
       this.okModel = { model: this.turnModel };
+      // The account has that model after all (given back, say): it may be gone back to again.
+      const ran = this.turnModel ?? this.turnSessionModel;
+      if (ran) {
+        this.refused.delete(ran.toLowerCase());
+      }
     }
     this.live.endTurn();
     this.lastTurn = { durationMs: Date.now() - this.started, error: failed || undefined, interrupted: stopped || undefined };

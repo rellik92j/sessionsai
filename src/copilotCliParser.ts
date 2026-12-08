@@ -204,18 +204,28 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
   let pending: Pending | undefined;
   // The settings turns ran under, oldest first, with no two in a row the same.
   let ranUnder: string[] = [];
+  // The models Copilot CLI refused (lower-cased key, id as logged), less those a turn ran under since (SA-368): a chat
+  // started on this session does not go back to one of them. `sessionModel` is the model the session runs a turn
+  // under with no change: session.resume's selectedModel, then the change a turn confirmed.
+  const refused = new Map<string, string>();
+  let sessionModel: string | undefined;
   const propose = (model: string): void => {
     if (model.trim()) {
       pending = { selected: model.trim(), modelBefore: info.model, prev: pending };
     }
   };
-  const confirm = (): void => {
+  // `turn` false: the end of the log, where a change nothing refused counts, though no turn ran under it.
+  const confirm = (turn = true): void => {
     if (pending) {
       info.selectedModel = pending.selected;
+      sessionModel = pending.selected;
       if (ranUnder[ranUnder.length - 1] !== pending.selected) {
         ranUnder.push(pending.selected);
       }
       pending = undefined;
+    }
+    if (turn && sessionModel) {
+      refused.delete(sessionModel.toLowerCase());
     }
   };
 
@@ -247,6 +257,11 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
         }
         break;
       }
+      case 'session.resume':
+        if (typeof d.selectedModel === 'string' && d.selectedModel.trim()) {
+          sessionModel = d.selectedModel.trim();
+        }
+        break;
       case 'session.model_change':
         if (typeof d.newModel === 'string') {
           propose(d.newModel);
@@ -257,6 +272,18 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
         }
         break;
       case 'session.error':
+        if (typeof d.message === 'string') {
+          const message = d.message;
+          const candidates = [sessionModel, info.selectedModel];
+          for (let p = pending; p; p = p.prev) {
+            candidates.push(p.selected);
+          }
+          for (const m of candidates) {
+            if (m && refusesModel(message, m)) {
+              refused.set(m.toLowerCase(), m);
+            }
+          }
+        }
         // A model Copilot CLI refused stays out of both (SA-357): the log records the change to it all the same.
         // A refusal can follow two changes to the same model (1.0.122 writes a second one for the reasoning effort).
         while (pending && typeof d.message === 'string' && refusesModel(d.message, pending.selected)) {
@@ -368,7 +395,10 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
     }
   }
   // A change no turn ran under yet, and no refusal followed: what the session is set to all the same.
-  confirm();
+  confirm(false);
+  if (refused.size) {
+    info.refusedModels = [...refused.values()];
+  }
 
   info.changedFiles = [...changedFiles];
   info.skills = [...skills];

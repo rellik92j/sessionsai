@@ -2832,6 +2832,8 @@ export class TranscriptPanels {
               mode: isCopilotMode(mode) ? mode : DEFAULT_COPILOT_MODE,
               // SA-334: the model picked in the tab, else the one the session was last set to; none is Default.
               model: chatModelFlag(tab),
+              // SA-368: a refusal never sends the chat back to a model the log already saw refused.
+              refusedModels: session.refusedModels,
               onModelRefused: (refused, now) => {
                 // The tab's next chat must not start on it either: the pick is the chat's own again.
                 tab.chatModel = now ?? '';

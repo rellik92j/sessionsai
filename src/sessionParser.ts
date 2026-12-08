@@ -54,6 +54,12 @@ export interface SessionInfo {
    */
   selectedModel?: string;
   /**
+   * GitHub Copilot CLI only: the models its `session.error` records say Copilot CLI refused on this account, less any a
+   * turn ran under after the refusal; unset when there are none. A chat here never goes back to one of them after a
+   * refusal (SA-368).
+   */
+  refusedModels?: string[];
+  /**
    * Claude Code only: the permission mode the session last ran in, as the CLI names it (`default`, `acceptEdits`,
    * `plan`, `auto`, `dontAsk`, `bypassPermissions`, or a name this build does not know), from the `permissionMode` its
    * prompt records carry and its `permission-mode` records (a mode changed mid-session), whichever came last. Unset for
