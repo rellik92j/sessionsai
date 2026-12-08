@@ -20,7 +20,10 @@ export interface HandoffFacts {
   read: string[];
   /** Unfinished items from the latest TodoWrite, if the session used one. */
   todos: { content: string; status: string }[];
-  /** Skills Claude invoked or the user typed as /name (plugin skills as "plugin:skill"), in first-use order. */
+  /**
+   * Skills Claude loaded with the Skill tool (a call with an error result, or none yet, is left out) or the user typed
+   * as /name (plugin skills as "plugin:skill"), in first-use order.
+   */
   skills: string[];
   /** MCP servers (connectors, plugin servers) whose tools the session called, as their tool prefix "mcp__<server>". */
   mcpServers: string[];
@@ -196,6 +199,8 @@ export function collectHandoffFacts(text: string): HandoffFacts {
   const handoff = new HandoffTracker();
   // Publish calls made in a handoff turn, waiting for the result that names their URL.
   const publishes = new Set<string>();
+  // Skill tool calls by id, with the skill each names, listed once their result comes back without an error.
+  const skillCalls = new Map<string, string>();
   for (const r of records(text)) {
     if (!r || typeof r !== 'object' || r.isSidechain || r.isCompactSummary) {
       continue;
@@ -219,6 +224,14 @@ export function collectHandoffFacts(text: string): HandoffFacts {
         handoff.prompt(c.text);
       }
       for (const p of Array.isArray(content) ? content : []) {
+        // A skill is listed once it loaded: not an unknown one, a call a hook or the user refused, or one still running.
+        const skill = p?.type === 'tool_result' ? skillCalls.get(p.tool_use_id) : undefined;
+        if (skill !== undefined) {
+          skillCalls.delete(p.tool_use_id);
+          if (!p.is_error) {
+            skills.add(skill);
+          }
+        }
         if (p?.type === 'tool_result' && publishes.delete(p.tool_use_id)) {
           const out = typeof p.content === 'string' ? p.content : Array.isArray(p.content) ? p.content.map((c: unknown) => contentText([c])).join('\n') : '';
           handoff.url(firstUrl(out));
@@ -237,7 +250,9 @@ export function collectHandoffFacts(text: string): HandoffFacts {
       } else if (p?.type === 'tool_use') {
         final = [];
         if (p.name === 'Skill' && typeof p.input?.skill === 'string' && p.input.skill) {
-          skills.add(p.input.skill.replace(/^\//, ''));
+          if (typeof p.id === 'string') {
+            skillCalls.set(p.id, p.input.skill.replace(/^\//, ''));
+          }
           handoff.skill(p.input.skill);
         }
         if (handoff.active && typeof p.id === 'string' && typeof p.name === 'string' && isPublishTool(p.name, p.input)) {

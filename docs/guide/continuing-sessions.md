@@ -23,6 +23,7 @@ The handoff includes:
 - your last request and Claude's last reply;
 - the files it edited and read;
 - any open to-dos;
+- the MCP servers it used and, for a Claude Code session, the skills it loaded (a skill that failed to load, or was refused, isn't listed);
 - the current `git status`;
 - the path to the old transcript.
 
