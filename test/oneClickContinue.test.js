@@ -67,6 +67,12 @@ test('the setting hint is added only when the executable cannot be started from 
   const shim = claudeChatLaunch('C:\\repo', true, true, resolve('C:\\npm'), true);
   assert.match(shim.error, /script shim/);
   assert.ok(hinted(shim), shim.error);
+  // claudeSessions.claudeCommand is not an executable (a command line, or a path to no file): the hint.
+  for (const command of ['npx claude', 'C:\\nowhere\\claude.exe']) {
+    const notExe = claudeChatLaunch('C:\\repo', true, true, () => resolveClaudeExecutable(command, env('C:\\npm')), true);
+    assert.match(notExe.error, /^Chat here needs the Claude Code executable itself, but claudeSessions\.claudeCommand is /);
+    assert.ok(hinted(notExe), notExe.error);
+  }
   // The folder is gone: no hint (the session's own tool would miss it as well), and the executable is not looked up.
   let looked = false;
   const gone = claudeChatLaunch('C:\\gone', false, true, () => ((looked = true), { exe: 'x' }), true);
