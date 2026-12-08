@@ -27,6 +27,35 @@ const COPILOT_WORD = 'quokkapath';
 const VSCHAT_WORD = 'narwhalmount';
 const FIRST_PROMPT = 'Why does the router bounce the visitor twice?';
 const SECOND_PROMPT = 'Change the guard to run once';
+/** The one-click Continue's tooltip while it goes to Chat here (continueInNewSessionTarget unset, its default). */
+const CHAT_HERE_CONTINUE_TIP = 'Continue in a new Chat here tab, with a handoff of where this one left off';
+
+/**
+ * Runs `fn` with `value` as the `claudeSessions.<key>` user setting, then removes it again, whether `fn` passed or not.
+ * Each change returns once VS Code has read it from settings.json: the Claude Code stub reports the settings as VS Code
+ * sees them (`settings` events), and this waits for one with the new value rather than for a fixed time.
+ */
+async function withSetting(ctx, key, value, fn) {
+  const file = path.join(ctx.s.userData, 'User', 'settings.json');
+  const seen = () => events(ctx.s).filter((e) => e.event === 'settings');
+  const set = async (v) => {
+    await waitFor('the Claude Code stub to report the settings', () => seen().length, 20_000);
+    const holds = (e) => JSON.stringify(e.values[key]) === JSON.stringify(v);
+    if (holds(seen().at(-1))) return;
+    const since = seen().at(-1).i;
+    const settings = JSON.parse(readFileSync(file, 'utf8'));
+    if (v === undefined) delete settings[`claudeSessions.${key}`];
+    else settings[`claudeSessions.${key}`] = v;
+    writeFileSync(file, JSON.stringify(settings, null, 2));
+    await waitFor(`VS Code to pick up ${key} = ${JSON.stringify(v)}`, () => seen().some((e) => e.i > since && holds(e)), 10_000);
+  };
+  await set(value);
+  try {
+    return await fn();
+  } finally {
+    await set(undefined);
+  }
+}
 
 // Taken once, when the module loads, so the files' times and what the scenarios expect agree.
 const NOW = Date.now();
@@ -273,9 +302,13 @@ const scenarios = [
         await cli.hover();
         assert((await cli.locator('[data-action="resume"]').getAttribute('data-tip')).startsWith('Resume this session with the GitHub Copilot CLI'), 'the Copilot CLI card does not offer Resume');
         assert(await cli.locator('[data-action="continueInNewSession"]').isVisible(), 'the Copilot CLI card does not offer Continue');
+        // Continue goes to a new Chat here tab by default (continueInNewSessionTarget), from either tool, and says so.
+        const cliTip = await cli.locator('[data-action="continueInNewSession"]').getAttribute('data-tip');
+        assert(cliTip === CHAT_HERE_CONTINUE_TIP, `the Copilot CLI card's Continue reads "${cliTip}"`);
         await chat.hover();
         assert((await chat.locator('[data-action="resume"]').getAttribute('data-tip')).startsWith('Open this conversation in VS Code Chat'), 'the VS Code Chat card does not offer Open in Chat');
-        assert(/new chat/i.test(await chat.locator('[data-action="continueInNewSession"]').getAttribute('data-tip')), 'the VS Code Chat card does not offer a new chat');
+        const chatTip = await chat.locator('[data-action="continueInNewSession"]').getAttribute('data-tip');
+        assert(chatTip === CHAT_HERE_CONTINUE_TIP, `the VS Code Chat card's Continue reads "${chatTip}"`);
         for (const card of [cli, chat]) assert((await card.locator('[data-action="openInClaudeCode"]').count()) === 0, 'a card that is not a Claude Code session offers Open in Claude Code chat');
       });
     },
@@ -366,7 +399,8 @@ const scenarios = [
           assert((await text(frame, 'details.tool .tool-body'))[0].includes('export function login() {}'), 'the tool call does not show its output');
           // Open in Chat is this tool's Resume.
           assert((await frame.textContent('[data-cmd="resume"] span')).trim() === 'Open in Chat', 'Resume is not worded Open in Chat');
-          assert(/new chat/i.test(await frame.getAttribute('[data-cmd="continueInNewSession"]', 'data-tip')), 'Continue is not a new chat');
+          const continueTip = await frame.getAttribute('[data-cmd="continueInNewSession"]', 'data-tip');
+          assert(continueTip === CHAT_HERE_CONTINUE_TIP, `Continue does not say it opens a Chat here tab: "${continueTip}"`);
           for (const cmd of ['rename', 'openInClaudeCode']) assert(!(await has(frame, `[data-cmd="${cmd}"]`)), `the page offers ${cmd}`);
         } finally {
           await closeTab(ctx.page, VSCHAT_TITLE);
@@ -423,7 +457,9 @@ const scenarios = [
     name: 'other-tools-copilot-continue',
     prompt: 'E2E other tools copilot continue',
     async run(ctx) {
-      await withEveryTool(ctx, async (side) => {
+      // With continueInNewSessionTarget sameTool, the one-click continues a Copilot CLI session in the Copilot CLI (by
+      // default it goes to Chat here, which the resume area covers).
+      await withSetting(ctx, 'continueInNewSessionTarget', 'sameTool', () => withEveryTool(ctx, async (side) => {
         await searchShows(side, 'source:copilot otools', [COPILOT]);
         const before = events(ctx.s).filter((e) => e.event === 'terminal-resume').length;
         await cardMenu(ctx, side, COPILOT, 'Continue in New Session');
@@ -442,7 +478,7 @@ const scenarios = [
         const handoff = readFileSync(file, 'utf8');
         for (const want of [FIRST_PROMPT, SECOND_PROMPT]) assert(handoff.includes(want), `the handoff does not carry the prompt "${want}"`);
         assert(call.argv.includes('--add-dir'), 'the new session is not given access to the handoff folder');
-      });
+      }));
     },
   },
   {

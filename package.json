@@ -681,6 +681,19 @@
           "default": true,
           "description": "Close a transcript tab when you resume the session, continue it in a new session, or open it in Claude Code chat from that tab, so the session takes its place."
         },
+        "claudeSessions.continueInNewSessionTarget": {
+          "type": "string",
+          "enum": [
+            "chatHere",
+            "sameTool"
+          ],
+          "enumDescriptions": [
+            "A new Claude Code session in a Chat here tab, whatever tool the session was in.",
+            "A new session in the session's own tool: the Claude Code CLI, the GitHub Copilot CLI or VS Code Chat."
+          ],
+          "default": "chatHere",
+          "markdownDescription": "Where the one-click **Continue in New Session** starts the new session, with a handoff of where this one left off: the transcript's top-bar button, the sidebar card's button and its right-click menu, and the button under the `/clear` note. **Continue in New Session with Tool or Model…** and the message box's Send menu let you pick the tool each time, and are not affected. `sameTool` is how the one-click worked before Chat here was the default."
+        },
         "claudeSessions.hideEmptySessions": {
           "type": "boolean",
           "default": true,

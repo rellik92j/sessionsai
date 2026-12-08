@@ -402,7 +402,7 @@ test('bundled extension activates, fills the sidebar, and renders a transcript',
   const noSources = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-none-'));
   const state = {
     projectsDir,
-    config: { copilotDir: noSources, vscodeUserDir: noSources },
+    config: { copilotDir: noSources, vscodeUserDir: noSources, continueInNewSessionTarget: 'sameTool' },
     providers: {},
     commands: {},
     panels: [],
@@ -638,7 +638,8 @@ test('bundled extension activates, fills the sidebar, and renders a transcript',
     };
     assert.deepEqual(await loadAfter('mmmm', doubleClick), [[1, false]], 'the second click of a double-click meanwhile');
 
-    // Continue in new session: the CLI is the terminal's process, with the handoff as one argument (no shell typing).
+    // Continue in new session, with continueInNewSessionTarget sameTool (state.config), so the session's own tool as
+    // before Chat here was the default: the CLI is the terminal's process, with the handoff as one argument.
     await state.panels[0].onMessage({ command: 'continueInNewSession' });
     await waitFor(() => state.terminals.length > 0, 'a terminal');
     const t = state.terminals.pop();
@@ -1039,7 +1040,7 @@ setInterval(() => {}, 1000);
       fs.utimesSync(events, old, old);
       const state = {
         projectsDir,
-        config: { copilotDir, vscodeUserDir: path.join(root, 'none'), claudeCommand: process.execPath, copilotCommand: process.execPath, reuseTranscriptTab: false },
+        config: { copilotDir, vscodeUserDir: path.join(root, 'none'), claudeCommand: process.execPath, copilotCommand: process.execPath, reuseTranscriptTab: false, continueInNewSessionTarget: 'sameTool' },
         providers: {},
         commands: {},
         panels: [],
@@ -1317,7 +1318,7 @@ test('Copilot CLI and VS Code Chat sessions: source chips, filters, search, tran
 
     const state = {
       projectsDir,
-      config: { copilotDir, vscodeUserDir: userDir },
+      config: { copilotDir, vscodeUserDir: userDir, continueInNewSessionTarget: 'sameTool' },
       providers: {},
       commands: {},
       panels: [],
@@ -2963,6 +2964,20 @@ test('Chat here: refuses a second writer, shows start errors in the tab, and spa
       assert.ok(!posted('chatState').some((m) => m.running || m.busy), `${text} started Claude Code`);
       assert.equal(posted('chatRestore').length, 0, text);
     }
+    // The button, and the top bar's, say where the one-click goes: a Chat here tab by default (SA-352). With
+    // continueInNewSessionTarget sameTool, a new Claude Code session, as before; an open tab follows the change.
+    const chatHereTitle = 'title="Continue in a new Chat here tab, with a handoff of where this one left off"';
+    const sameToolTitle = 'Start a new Claude Code session with a handoff of where this one left off';
+    assert.ok(posted('chatLive').at(-1).html.includes(`data-notice="continueInNewSession" ${chatHereTitle}`));
+    assert.ok(panel.webview.html.includes(`data-cmd="continueInNewSession" ${chatHereTitle}`));
+    state.panelPosts.length = 0;
+    state.config.continueInNewSessionTarget = 'sameTool';
+    state.changeConfig('continueInNewSessionTarget');
+    assert.deepEqual(posted('continueTitle').map((m) => m.title), [sameToolTitle]);
+    assert.ok(posted('chatLive').at(-1).html.includes(`data-notice="continueInNewSession" title="${sameToolTitle}"`));
+    delete state.config.continueInNewSessionTarget;
+    state.changeConfig('continueInNewSessionTarget');
+    assert.ok(posted('chatLive').at(-1).html.includes(`data-notice="continueInNewSession" ${chatHereTitle}`));
     assert.deepEqual(warnings, [], 'no toast besides the tab notice');
 
     // Open in a terminal this extension started: Chat here refuses, naming the forked log.
@@ -4541,7 +4556,7 @@ setInterval(() => {}, 1000);
       infos: [],
       memento: { 'composerTarget.claude': 'vscode-chat' },
     };
-    const { vscode } = await activateWithSidebar(state);
+    const { vscode, last } = await activateWithSidebar(state);
     const warnings = [];
     vscode.window.showWarningMessage = async (m) => (warnings.push(m), undefined);
     const folder = (p) => ({ name: path.basename(p), uri: { ...vscode.Uri.file(p), scheme: 'file' } });
@@ -4653,6 +4668,59 @@ setInterval(() => {}, 1000);
     delete state.onPanel;
     assert.equal(spawned.length, 3, 'no process for a closed tab');
     assert.match(warnings.pop(), /closed before the handoff could be sent/);
+
+    // The one-click Continue in New Session (SA-352), with continueInNewSessionTarget unset (chatHere): a new Chat here
+    // tab in the session's folder, sent the handoff at once. No step at all, not even the agent step this folder has
+    // agents for, so no --agent; and no terminal.
+    titles.length = 0;
+    state.pick = (items, options) => (titles.push(options.title), undefined);
+    assert.equal(await state.commands['claudeSessions.continueInNewSession'](inRepo), true);
+    assert.deepEqual(titles, [], 'no picker');
+    await waitFor(() => spawned.length === 4, 'the one-click chat process');
+    assert.ok(!spawned[3].args.includes('--resume'), spawned[3].args.join(' '));
+    assert.ok(!spawned[3].args.includes('--agent'), spawned[3].args.join(' '));
+    assert.equal(spawned[3].cwd, repo);
+    assert.match(await firstPrompt(4), /^I'm continuing work from an earlier Claude Code session \("Plan the release"\)/);
+    // From a transcript's top bar, the same; the transcript's tab then closes, as it does for every target.
+    await state.commands['claudeSessions.openTranscript'](inRepo);
+    const fromTab = state.panels.filter((p) => p.webview.html.includes('data-session="claude:here-repo"')).at(-1);
+    let closed = false;
+    const dispose = fromTab.dispose;
+    fromTab.dispose = (...a) => ((closed = true), dispose?.apply(fromTab, a));
+    await fromTab.onMessage({ command: 'continueInNewSession' });
+    await waitFor(() => spawned.length === 5, 'the top bar one-click chat process');
+    assert.equal(spawned[4].cwd, repo);
+    assert.ok(closed, 'the transcript closed');
+    assert.deepEqual(state.terminals, []);
+    // The sidebar card's tooltip says so for every tool; with sameTool, the tooltips from before, word for word.
+    const chatHereTitle = 'Continue in a new Chat here tab, with a handoff of where this one left off';
+    assert.deepEqual(last('state').continueTitles, { claude: chatHereTitle, 'copilot-cli': chatHereTitle, 'vscode-chat': chatHereTitle });
+    state.config.continueInNewSessionTarget = 'sameTool';
+    state.changeConfig('continueInNewSessionTarget');
+    await waitFor(() => last('state').continueTitles.claude !== chatHereTitle, 'the sidebar to follow the setting');
+    assert.deepEqual(last('state').continueTitles, {
+      claude: 'Continue in a new session: starts the CLI with a handoff of where this one left off',
+      'copilot-cli': 'Continue in a new session: starts the CLI with a handoff of where this one left off',
+      'vscode-chat': 'Continue in a new chat, with a handoff of where this one left off',
+    });
+    delete state.config.continueInNewSessionTarget;
+    state.changeConfig('continueInNewSessionTarget');
+
+    // No Claude Code to start: the one-click tab's start error names the setting that takes the one-click back to the
+    // session's own tool. A Chat here tab picked by hand has no such line: it was asked for.
+    state.config.claudeCommand = path.join(root, 'missing', 'claude.exe');
+    const hint = /set claudeSessions\.continueInNewSessionTarget to sameTool/;
+    state.panelPosts.length = 0;
+    await state.commands['claudeSessions.continueInNewSession'](inRepo);
+    await waitFor(() => state.panelPosts.some((m) => m.type === 'chatLive' && /needs the Claude Code executable/.test(m.html)), 'the start error');
+    assert.match(state.panelPosts.filter((m) => m.type === 'chatLive').at(-1).html, hint);
+    state.panelPosts.length = 0;
+    state.pick = (items) => items.find((i) => i.value === 'chat-here') ?? items[0];
+    await continueWith(inRepo);
+    await waitFor(() => state.panelPosts.some((m) => m.type === 'chatLive' && /needs the Claude Code executable/.test(m.html)), 'the picked tab start error');
+    assert.doesNotMatch(state.panelPosts.filter((m) => m.type === 'chatLive').at(-1).html, hint);
+    state.config.claudeCommand = process.execPath;
+    assert.equal(spawned.length, 5);
 
     await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
     assert.deepEqual(state.errors, []);
