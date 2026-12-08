@@ -1,7 +1,7 @@
 // Pure parsing of Claude Code session logs (~/.claude/projects/<project>/<sessionId>.jsonl).
 // No VS Code imports here so it can be unit-tested with plain Node.
 
-import { fileAccess, filePathOf, isCommitCommand, isShellTool } from './tools';
+import { fileAccess, filePathOf, isCommitCommand, isShellTool, SkillCalls } from './tools';
 import { UsageCollector, UsageSummary } from './usage';
 import { answerLoggedAsk, ASK_TOOL_NAME, LoggedAsk, loggedAsk } from './loggedQuestions';
 import { LoggedPlan, loggedPlan, PLAN_TOOL_NAME, settleLoggedPlan } from './loggedPlans';
@@ -923,8 +923,8 @@ export function parseSession(
   /** Ids of `git commit` tool calls, counted once their result comes back without an error. */
   const commitCalls = new Set<string>();
   let commitCount = 0;
-  /** Skill tool calls by id, with the skill each names, counted once their result comes back without an error. */
-  const skillCalls = new Map<string, string>();
+  /** Skill tool calls, counted once their result comes back without an error. */
+  const skillCalls = new SkillCalls();
   const usage = new UsageCollector();
   /** Hand-backs already added to the search text, by delivery. */
   const handbacks = new HandbackDeliveries();
@@ -1094,9 +1094,7 @@ export function parseSession(
             if (file) {
               changedFiles.add(file);
             }
-            if (name === 'Skill' && typeof p.input.skill === 'string' && typeof p.id === 'string') {
-              skillCalls.set(p.id, p.input.skill);
-            }
+            skillCalls.call(p);
             if (isShellTool(name) && typeof p.input.command === 'string' && isCommitCommand(p.input.command) && typeof p.id === 'string') {
               commitCalls.add(p.id);
             }
@@ -1115,12 +1113,9 @@ export function parseSession(
           commitCount++;
         }
         // A skill counts once it loaded: not an unknown one, a call a hook or the user refused, or one still running.
-        const skill = skillCalls.get(p.tool_use_id);
+        const skill = skillCalls.result(p);
         if (skill !== undefined) {
-          skillCalls.delete(p.tool_use_id);
-          if (!p.is_error) {
-            skills.add(skill);
-          }
+          skills.add(skill);
         }
       }
     }

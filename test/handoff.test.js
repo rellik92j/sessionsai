@@ -130,6 +130,20 @@ test('only a Skill call that loaded is listed under Skills used', () => {
   assert.deepEqual(noId.skills, []);
 });
 
+test('a Skill call logged as /name is listed without the leading /', () => {
+  // SkillCalls keeps the name as logged (skill: shows "/ship-change"); only the handoff strips the "/".
+  const f = collectHandoffFacts(
+    jsonl(
+      user('Ship it'),
+      asst([skillCall('s1', '/ship-change'), skillCall('s2', 'ship-change')]),
+      user([skillResult('s1'), skillResult('s2')]),
+      asst([{ type: 'text', text: 'Done.' }]),
+    ),
+  );
+  assert.deepEqual(f.skills, ['ship-change'], 'the "/" form and the bare form are one skill');
+  assert.match(buildHandoff(session, f, 'C:\\repo'), /- Skills: ship-change\n/);
+});
+
 test('skills typed as /name are listed and count as the request; built-in commands are not', () => {
   const load = (name, extra = {}) => user([{ type: 'text', text: `Base directory for this skill: C:\\skills\\${name}\n\n# Skill` }], { isMeta: true, ...extra });
   const command = (name, args = '') =>

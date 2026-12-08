@@ -3,7 +3,7 @@
 // No VS Code imports here so it can be unit-tested with plain Node.
 
 import { TranscriptEntry, TranscriptPart, TurnStats } from './sessionParser';
-import { COMMIT_LINE, PR_URL, commitSubject, fileAccess, filePathOf, isCommitCommand, isPrCreateCommand, isShellTool } from './tools';
+import { COMMIT_LINE, PR_URL, commitSubject, fileAccess, filePathOf, isCommitCommand, isPrCreateCommand, isShellTool, skillCallLoaded } from './tools';
 
 export { commitSubject } from './tools';
 
@@ -286,11 +286,11 @@ export function collectInsights(entries: TranscriptEntry[]): SessionInsights {
         }
       }
 
-      if (name === 'skill' && p.args?.skill) {
+      if (name === 'skill') {
         // Only a load that came back without an error counts: not an unknown skill, a refused call or one still running.
         // A Copilot CLI plugin skill is listed as `<plugin>:<skill>`, the name the `skill:` filter uses.
-        const skill = p.skillName ?? p.args.skill;
-        if (p.result && !failed) {
+        if (skillCallLoaded(p)) {
+          const skill = p.skillName ?? p.args!.skill;
           bump(skills, skill, () => ({ name: skill, count: 0 }));
         }
       } else if ((name === 'agent' || name === 'task') && (p.args?.description || p.args?.subagent_type)) {
