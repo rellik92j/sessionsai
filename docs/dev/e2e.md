@@ -595,6 +595,7 @@ the `copilot-` scenarios, which set `source: 'copilot-cli'`):
 | `terminal-round-trip-closed-by-hand` | The same, out in the terminal: Show Terminal gives it the keyboard and the notice stays. Closing the terminal's tab with its close button brings the session back to Chat here with no note and nothing typed into the terminal, and a message then gets its reply. |
 | `queued-edit` | Two messages queued behind a running reply, the first with a pasted image. Edit on the first takes it out of the queue: its text and image come back to the box, which takes the keyboard, and the second stays queued. The reply runs to its end with no interrupt, the second message is the next turn, and the first is never sent. Sent again changed, it goes with its image, to the same process. |
 | `queued-remove` | Two messages queued behind a running reply, the first with an image. Remove on the first drops it: nothing comes back to the box, the second stays queued and the bar counts one. The reply runs to its end with no interrupt, the next turn is the second message, and the removed one is never sent. |
+| `queued-remove-mid-line` | Two messages queued behind a running reply. A real mouse press on the first one's Remove goes down, waits until a streamed line changes the pending part, then comes up (SA-377). The press went down on Remove and its click reaches Remove, so the first leaves the queue and the second stays. The reply runs to its end, the next turn is the second message, and the removed one is never sent. Before SA-377 the line redrew the queued bubble too, the click went nowhere, and the message stayed queued. |
 | `paste-text-beside-image` | Excel's cells on the real clipboard as Excel puts them, text (`a<tab>b` / `1<tab>2`), HTML and a picture, all at once (`setClipboard`, in VS Code's main process). Ctrl+V in the box, after Chat here: the paste carries the text and a PNG, the box holds the cells as text with their tab and line break, and no thumbnail or note shows. Then a picture alone on the clipboard: Ctrl+V attaches it as a thumbnail and leaves the text as it was. |
 | `paste-plain-text-menu` | The same three formats on the clipboard. Right-click in the box: its menu has Paste as Plain Text right after VS Code's Paste. Into the empty box it puts the cells as text, Send comes on and the box grows; over a selected word it replaces the word, with the cursor after the text. No thumbnail either time. A right-click on a logged prompt, and on the session's sidebar card (which has Resume Session), offer no Paste as Plain Text, and the Command Palette, typed `SessionsAI: P`, lists Permission Mode for New Chats and not it. |
 | `send-now-hides-edit-remove` | Two messages queued behind a running text reply, each with Send now, Edit and Remove, and Send now's tooltip says that with no tool call running it runs as its own turn once the reply ends. Send now on the first: its bubble says "sent, reaches Claude after the running tool" and has no buttons, the second keeps all three, and the bar counts one queued. The reply runs to its end with no interrupt; the sent message is the next turn, ahead of the second, in the same process, and it shows once. |
@@ -820,12 +821,13 @@ Throw to fail; `assert(ok, message)` is there for that. Things to know:
   a card waits beside an open diff editor, say. `click` then finds the frame again and retries, unless the click was
   already made, and `waitInTranscript(ctx, selector, what)` waits for an element the same way. Prefer them to the
   frame's own `waitForSelector` and `click`, which fail with "Frame was detached" when their frame goes.
-- **The pending part is redrawn on every streamed line.** While a reply streams, `#chat-live` gets new HTML with each
-  line, so a button in it (a queued bubble's Edit, Remove or Send now) is a new element each time. A Playwright click
-  can keep finding a button that is gone by the time it clicks, and times out on "element was detached from the DOM,
-  retrying". `queuedAction` in the chat area finds the button, checks that it shows and nothing covers it, and clicks
-  it in one `evaluate`, which no redraw can come between. Do the same for a button in the pending part that a scenario
-  presses mid-reply.
+- **The pending part's changed parts are redrawn on every streamed line.** While a reply streams, `#chat-live` gets new
+  HTML with each line. The page replaces only the top-level parts whose HTML changed (SA-377), so a queued bubble that
+  did not change keeps its elements, but a part that did change (the reply, a bubble whose buttons were turned off, a
+  bubble that gains or loses Send now) is new each time. A Playwright click can keep finding a button that is gone by the time it
+  clicks, and times out on "element was detached from the DOM, retrying". `queuedAction` in the chat area finds the
+  button, checks that it shows and nothing covers it, and clicks it in one `evaluate`, which no redraw can come
+  between. Do the same for a button in the pending part that a scenario presses mid-reply.
 - **Opening a transcript that is open already rebuilds its page.** A click on its sidebar card renders the page
   again, so the frame `openTranscript` hands back can be the old one, and a `$eval` on it then fails with "Cannot find
   context with specified id" (SA-243). Once the tab is open, use `transcript(ctx)` rather than opening it again, and
