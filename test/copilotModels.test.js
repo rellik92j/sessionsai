@@ -6,7 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
 const { EventEmitter } = require('events');
-const { CopilotChat, copilotChatArgs, copilotTerminalArgs, isCopilotModel, refusesModel, unsafeCopilotModel } = require('../out/copilotChat');
+const { CopilotChat, copilotChatArgs, copilotSessionName, copilotTerminalArgs, isCopilotModel, refusesModel, unsafeCopilotModel } = require('../out/copilotChat');
 const { CopilotModelCatalog, parseCopilotModels } = require('../out/copilotModels');
 const { parseCopilotSession } = require('../out/copilotCliParser');
 const { chatStateMessage } = require('../out/chatView');
@@ -154,6 +154,94 @@ test('Continue in terminal passes the picked model as --model <id>; Default and 
   assert.deepEqual(copilotTerminalArgs(ID, ''), ['--resume', ID], 'Default');
   for (const unsafe of ['x&calc', 'a b', '"x"', '%PATH%', 'a^b', '-x', 'a'.repeat(101)]) {
     assert.deepEqual(copilotTerminalArgs(ID, unsafe), ['--resume', ID], JSON.stringify(unsafe));
+  }
+});
+
+test('Continue in Copilot CLI names the session with only characters no shell acts on', () => {
+  assert.equal(copilotSessionName('Create Chat Session'), 'Continued: Create Chat Session', 'a plain title is unchanged');
+  assert.equal(copilotSessionName('Fix #12 & more'), 'Continued: Fix #12 & more', '# and & are literal inside double quotes');
+  assert.equal(copilotSessionName('a $(calc) b'), 'Continued: a (calc) b');
+  assert.equal(copilotSessionName('50% `x`'), 'Continued: 50 x');
+  assert.equal(copilotSessionName('%PATH%!x'), 'Continued: PATH x');
+  assert.equal(copilotSessionName('"quoted" | <in> ^ \\path'), 'Continued: quoted in path');
+  assert.equal(copilotSessionName('“curly” ‘single’ – em — dash'), "Continued: 'curly' 'single' - em - dash");
+  assert.equal(copilotSessionName('first line\nsecond\r\nthird'), 'Continued: first line second third');
+  assert.equal(copilotSessionName('Café 日本語 naïve'), 'Continued: Café 日本語 naïve', 'letters in any script are kept');
+  assert.equal(copilotSessionName('$`%!'), 'Continued', 'nothing safe left: a bare Continued');
+  assert.equal(copilotSessionName(''), 'Continued');
+  const risky = ['$(rm -rf ~)', '`whoami`', '%COMSPEC%', '!!', 'a\\b', 'say "hi"', 'x\r\ny', '${HOME}', '„x“', 'a ^& b', 'tab\there', '🚀 launch'];
+  for (const title of risky) {
+    assert.doesNotMatch(copilotSessionName(title), /[$`%!^|<>"\\\r\n\t“”„‟]/, JSON.stringify(title));
+  }
+});
+
+test('Continue in Copilot CLI: letters that best-fit to shell characters on an ANSI code page become spaces', () => {
+  // Each of these turns into " ` ! ^ | or ' when Windows converts Unicode argv to an ANSI code page.
+  const lookalikes = [0x02ba, 0x030e, 0x02cb, 0x0300, 0x01c3, 0x02c6, 0x0302, 0x01c0, 0x02b9, 0x02bc];
+  for (const cp of lookalikes) {
+    const ch = String.fromCodePoint(cp);
+    assert.equal(copilotSessionName(`X${ch}Y`), 'Continued: X Y', `U+${cp.toString(16).toUpperCase().padStart(4, '0')}`);
+  }
+  // The rest of the modifier-letter quote, accent and bar family goes too.
+  for (let cp = 0x02b9; cp <= 0x02bf; cp++) {
+    assert.equal(copilotSessionName(`X${String.fromCodePoint(cp)}Y`), 'Continued: X Y', `U+${cp.toString(16)}`);
+  }
+  for (let cp = 0x02c2; cp <= 0x02cf; cp++) {
+    assert.equal(copilotSessionName(`X${String.fromCodePoint(cp)}Y`), 'Continued: X Y', `U+${cp.toString(16)}`);
+  }
+  // A decomposed accent is composed first, so the letter survives; other marks are kept.
+  assert.equal(copilotSessionName('Café à la carte'), 'Continued: Café à la carte');
+  assert.equal(copilotSessionName('हिन्दी'), 'Continued: हिन्दी', 'marks a script needs are kept');
+});
+
+test('Continue in Copilot CLI: variation selectors and zero-width joiners leave nothing behind', () => {
+  assert.equal(copilotSessionName('Ship it \u2764\uFE0F now'), 'Continued: Ship it now');
+  assert.equal(copilotSessionName('Team \u{1F468}\u200D\u{1F4BB} work'), 'Continued: Team work');
+  assert.equal(copilotSessionName('a\uFE0Fb\u200Dc'), 'Continued: abc');
+  assert.doesNotMatch(copilotSessionName('x \u263A\uFE0E\u200D y'), /[\uFE00-\uFE0F\u200D]/);
+});
+
+test('Continue in Copilot CLI: the name is capped at 120 characters, at a word boundary', () => {
+  const { SESSION_NAME_MAX } = require('../out/copilotChat');
+  assert.equal(SESSION_NAME_MAX, 120);
+  const words = Array.from({ length: 60 }, (_, i) => `word${i}`).join(' ');
+  const name = copilotSessionName(words);
+  assert.ok(name.length <= 120, `${name.length} characters`);
+  assert.ok(name.length > 100, 'cut near the limit, not far before it');
+  assert.ok(words.startsWith(name.slice('Continued: '.length)), 'a prefix of the title');
+  assert.match(name, /word\d+$/, 'ends on a whole word');
+  assert.ok(words.split(' ').includes(name.split(' ').pop()), 'the last word is not cut in half');
+  // One word longer than the limit is cut where it is.
+  const long = copilotSessionName('x'.repeat(500));
+  assert.equal(long, `Continued: ${'x'.repeat(120 - 'Continued: '.length)}`);
+  // A title that fits is unchanged, and the cap counts code points, so a non-BMP letter is never split.
+  assert.equal(copilotSessionName('short title'), 'Continued: short title');
+  const wide = copilotSessionName('\u{20000}'.repeat(200));
+  assert.equal(Array.from(wide).length, 120);
+  assert.doesNotMatch(wide, /[\uD800-\uDBFF]$/);
+  // A long rename on the real path: shell syntax is gone and the cap still holds.
+  const hostile = copilotSessionName('$(calc) `x` %PATH% '.repeat(200));
+  assert.ok(Array.from(hostile).length <= 120);
+  assert.doesNotMatch(hostile, /[$`%]/);
+});
+
+test('Continue in Copilot CLI: a long word cut at the cap never parts a letter from its combining marks', () => {
+  const prefix = 'Continued: ';
+  const fill = 'x'.repeat(120 - prefix.length - 1);
+  // The base letter is the 120th character and its mark (U+0323, no precomposed form with q) the 121st: the letter
+  // goes with its mark rather than being kept bare.
+  assert.equal(copilotSessionName(`${fill}q\u0323zzz`), `${prefix}${fill}`);
+  // Several marks on one letter, the first of them inside the cap.
+  assert.equal(copilotSessionName(`${fill.slice(1)}q\u0323\u0307zzz`), `${prefix}${fill.slice(1)}`);
+  // A Devanagari consonant with its vowel sign (a spacing mark) is not split either.
+  assert.equal(copilotSessionName(`${fill}\u0915\u093F\u0915`), `${prefix}${fill}`);
+  // A letter whose marks all fit is kept whole.
+  assert.equal(copilotSessionName(`${fill.slice(2)}q\u0323zzzz`), `${prefix}${fill.slice(2)}q\u0323z`);
+  for (const name of [`${fill}q\u0323zzz`, `${fill}\u0915\u093F\u0915`, 'q\u0323'.repeat(200)]) {
+    const out = copilotSessionName(name);
+    assert.ok(Array.from(out).length <= 120);
+    const rest = name.slice(out.length - prefix.length);
+    assert.doesNotMatch(rest, /^\p{M}/u, `cut before a mark: ${JSON.stringify(rest.slice(0, 3))}`);
   }
 });
 

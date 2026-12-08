@@ -8,7 +8,7 @@ import { AgentInfo, claudeNewSessionArgs, claudeResumeArgs, claudeStartArgs, lis
 import { EFFORTS, unsafeClaudeSessionId, userSetValue } from './claudeChat';
 import { claudeDefaults, settingsFiles } from './claudeSettings';
 import { e2eEnv, honourE2eEnv } from './e2eEnv';
-import { copilotModelInputError, copilotTerminalArgs, isCopilotModel, unsafeCopilotModel, unsafeCopilotSessionId } from './copilotChat';
+import { copilotModelInputError, copilotSessionName, copilotTerminalArgs, isCopilotModel, unsafeCopilotModel, unsafeCopilotSessionId } from './copilotChat';
 import { formatRelative, isInside } from './format';
 import { buildHandoff, collectHandoffFacts, collectTranscriptFacts } from './handoff';
 import { launchFolder } from './launchFolder';
@@ -1007,8 +1007,9 @@ export function activate(context: vscode.ExtensionContext): void {
       quote(dir),
       ...(overrides.model ? ['--model', quote(overrides.model)] : []),
       ...(overrides.effort ? ['--reasoning-effort', overrides.effort] : []),
+      // The title comes from session data, so it is cut down to characters no shell acts on (copilotSessionName).
       '--name',
-      quote(`Continued: ${title}`),
+      quote(copilotSessionName(title)),
       '-i',
       quote(`Read the handoff in ${file}: it describes where an earlier session left off. Then do what its last paragraph asks.`),
     ];

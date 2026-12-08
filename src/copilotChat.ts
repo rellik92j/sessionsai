@@ -85,6 +85,61 @@ export function copilotTerminalArgs(sessionId: string, model?: string): string[]
 export { refusesModel };
 
 /**
+ * The `--name` Continue in Copilot CLI gives the new session: `Continued: <title>` with the title reduced to characters
+ * that are literal inside double quotes in PowerShell, cmd (and an npm .cmd shim's `%*`) and POSIX shells. The title
+ * comes from session data (a first prompt, a summary, a rename) and is typed into a terminal, so `$(…)`, a backtick,
+ * `%VAR%` or `!` would be acted on by the shell. Letters, marks, digits, spaces and `. , : ; - _ ( ) [ ] / + = ? @ ' # &`
+ * are kept; curly quotes (which close a string in PowerShell) become `'`, en and em dashes `-`, and anything else,
+ * line breaks included, a space. A title with nothing left gives a bare `Continued`.
+ *
+ * Some letters and marks look like shell characters and become them when Windows "best-fits" Unicode to an ANSI code
+ * page (U+02BA and U+030E to `"`, U+02CB and U+0300 to a backtick, U+01C3 to `!`, U+02C6 and U+0302 to `^`, U+01C0 to
+ * `|`, U+02B9 and U+02BC to `'`). Copilot CLI reads wide-character argv, so none of them reaches a shell as one, but a
+ * copilotCommand wrapper that reads ANSI argv and starts a shell itself could convert them. They become spaces, with
+ * the rest of the modifier-letter quote, accent and bar family. The title is NFC-normalized first, so a decomposed
+ * accented letter (e + U+0301) is kept as one letter. Variation selectors and zero-width joiners are dropped, so an
+ * emoji leaves no invisible remainder. The name is capped at SESSION_NAME_MAX characters, cut at a word boundary
+ * where there is one, so a long rename cannot push the line past cmd's 8191-character limit.
+ *
+ * Out of scope: a terminal running a legacy double-byte code page (Shift-JIS, GBK, Big5), where the second byte of a
+ * kept letter can be 0x5C (`\`) or 0x60 (a backtick). VS Code terminals are UTF-8, where every byte of a non-ASCII
+ * character is 0x80 or above and so can never be a shell character.
+ */
+export function copilotSessionName(title: string): string {
+  const safe = title
+    .normalize('NFC')
+    .replace(/[‘’‚‛“”„‟]/g, "'")
+    .replace(/[–—]/g, '-')
+    .replace(/[ǀǃʹ-ʿ˂-ˏ̀-̂̎]/g, ' ')
+    .replace(/[︀-️‍]/g, '')
+    .replace(/[^\p{L}\p{M}\p{N} .,:;\-_()[\]/+=?@'#&]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return safe ? capSessionName(`Continued: ${safe}`) : 'Continued';
+}
+
+/** The longest `--name` copilotSessionName gives, in characters (code points). */
+export const SESSION_NAME_MAX = 120;
+
+function capSessionName(name: string): string {
+  const chars = Array.from(name);
+  if (chars.length <= SESSION_NAME_MAX) {
+    return name;
+  }
+  // A cut just before a combining mark would leave its base letter bare, so back up past the marks and the letter
+  // they belong to. The "Continued: " prefix has no marks, so this never reaches it.
+  let end = SESSION_NAME_MAX;
+  while (end > 0 && /\p{M}/u.test(chars[end])) {
+    end--;
+  }
+  const cut = chars.slice(0, end).join('');
+  // When the next character is a space the cut is already at a word boundary. Otherwise go back to the last space,
+  // as long as that keeps more than the "Continued:" prefix; one long word is cut where it is.
+  const space = chars[SESSION_NAME_MAX] === ' ' ? cut.length : cut.lastIndexOf(' ');
+  return (space > 'Continued:'.length ? cut.slice(0, space) : cut).trim();
+}
+
+/**
  * Why a Copilot CLI session id cannot go on a command line, or undefined when it can. The id is the session's folder
  * name under session-state (a UUID when Copilot CLI made it), and it goes onto a shell's command line unquoted: cmd.exe
  * for a .cmd shim in Chat here, the terminal's shell for Resume. A folder named `x&calc` would run calc, so anything
