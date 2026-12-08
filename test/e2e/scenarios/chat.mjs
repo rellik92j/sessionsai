@@ -2643,12 +2643,48 @@ const COPILOT_SCENARIOS = [
       await waitFor('the chip back on Auto', async () => (await chatPicker(await transcript(ctx), 'model')).name === 'Model: Auto', 5_000);
       assert(/refused e2e-refused/.test((await chatPicker(await transcript(ctx), 'model')).title), 'the tooltip does not say what was refused');
       assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-start'), 'the refused turn took the message');
+      // SA-371: the open list's note, and the list's entries, as the list shows them; Escape closes it again.
+      const AUTO_ONLY = /Copilot CLI refused other models on this session and only Auto has worked, so your account may allow only Auto\./;
+      const modelList = async () => {
+        const frame = await transcript(ctx);
+        await openChatPicker(frame, 'model');
+        const got = await frame.$eval('#chat-pick-menu', (m) => ({
+          hint: m.querySelector('.menu-hint')?.textContent || '',
+          // A screen reader reads the note as the list's description (aria-describedby), and skips its icon.
+          describedBy: (m.getAttribute('aria-describedby') && document.getElementById(m.getAttribute('aria-describedby'))?.textContent) || '',
+          iconHidden: m.querySelector('.menu-hint .codicon')?.getAttribute('aria-hidden') === 'true',
+          entries: [...m.querySelectorAll('button[data-pick]')].map((b) => b.dataset.value),
+          focused: document.activeElement?.dataset?.value,
+        }));
+        await frame.page().keyboard.press('Escape');
+        await waitFor("the model picker's list to close", () => frame.$eval('#chat-pick-menu', (m) => m.hidden), 5_000);
+        return got;
+      };
+      // Refused, but Auto has not gone through yet: no note.
+      const before = await modelList();
+      assert(!before.hint, `a note before Auto went through: ${JSON.stringify(before)}`);
       // The session is still usable: Send again runs, passing the model it was on before.
       await (await transcript(ctx)).press('#composer-input', 'Enter');
       await waitFor('a second turn', () => starts(ctx).length === 2, 10_000);
       assert(starts(ctx)[1].args.includes('--model=auto'), `started with ${JSON.stringify(starts(ctx)[1].args)}`);
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 30_000);
       assert(copilotUsers(ctx).at(-1) === text, `the log has ${JSON.stringify(copilotUsers(ctx).at(-1))}`);
+      // SA-371: a model refused and only Auto worked since. The list says the account may allow only Auto, keeps every
+      // entry, and the focus goes to an entry, not the note; the chip's tooltip says it too.
+      await waitFor('the tooltip to say only Auto may work', async () => AUTO_ONLY.test((await chatPicker(await transcript(ctx), 'model')).title), 10_000);
+      const only = await modelList();
+      assert(AUTO_ONLY.test(only.hint) && only.describedBy === only.hint && only.iconHidden, `the note: ${JSON.stringify(only)}`);
+      assert(JSON.stringify(only.entries) === JSON.stringify(before.entries), `the list changed: ${JSON.stringify(before.entries)} to ${JSON.stringify(only.entries)}`);
+      assert(only.focused === 'auto', `the focus is on ${JSON.stringify(only.focused)}`);
+      // Another model goes through: the account allows more than Auto, and the note goes.
+      await pickChatOption(await transcript(ctx), 'model', 'e2e-model-one');
+      await send(await transcript(ctx), 'And on another model.');
+      await waitFor('a third turn', () => starts(ctx).length === 3, 10_000);
+      assert(starts(ctx)[2].args.includes('--model=e2e-model-one'), `started with ${JSON.stringify(starts(ctx)[2].args)}`);
+      await waitFor('the third turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end' && e.how === 'completed').length === 2, 30_000);
+      await waitFor('the tooltip to drop the note', async () => !AUTO_ONLY.test((await chatPicker(await transcript(ctx), 'model')).title), 10_000);
+      const after = await modelList();
+      assert(!after.hint && !after.describedBy, `the note is still there: ${JSON.stringify(after)}`);
     },
   },
   {

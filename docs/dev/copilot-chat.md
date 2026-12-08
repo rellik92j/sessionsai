@@ -336,6 +336,32 @@ left it goes to Default, and the notice names the model refused earlier and asks
 next message is refused too" hedge (the session now keeps the model just refused). The rule applies to any refused
 model, not only `auto`.
 
+**A hint when only Auto works (SA-371).** SA-357's test account allowed only Auto. The model picker says the account
+may allow only Auto (a note row above the list, which the listbox names in `aria-describedby`, and a tooltip line; the
+list itself is unchanged) while three things hold: a model other than `auto` was refused, a turn has gone through on
+`auto` since, and no turn has gone through on another model since. Auto known refused turns it off.
+
+The state is two facts kept apart, `AutoOnlyState` (`explicitRefused`: a refusal stands; `autoWorked`: an Auto turn
+went through since), and `autoOnlyHolds` reads the hint from them and the refused models. Keeping them apart means a
+chat made again between a refusal and the first Auto turn still knows of the refusal. The chat keeps them (a turn's
+model is its `--model`, else its `session.resume` `selectedModel`; a Default turn with neither counts for nothing) and
+tells the tab through `onAutoOnly` whenever either changes. The parser gives `SessionInfo.autoOnlyState` by the same
+rule over the log, where a turn is a `confirm` on the session's model, so a tab opened later on such a session shows
+the hint at once. That a refusal reaches the log was observed, not inferred: SA-357's run with 1.0.122 (below) saw a
+refused `--model` turn's records reach the log with the same ids as on stdout.
+
+Which side wins: the tab keeps its chat's last word with the time of the last record its copy of the log had when the
+turn the chat spoke of started (`lastTime`, noted from the chat's `onTurnStart`). The chat's word stands until a
+reload brings a record after that time. Such a reload has (some of) the chat's own turn in it, and anything else that
+ran on the session by then (a turn in a terminal resume, say), so from then on the newer log wins: the tab drops its
+word, a chat it still has takes the log's state (`syncAutoOnly`), and its next chat starts from the log. Taking the
+time at the turn's start, not when the chat speaks, matters because the chat speaks only once its process has closed,
+and the log reload is a 1.5 s trailing debounce: a terminal's turn that reached a reload while the process was still
+closing would otherwise count as older than the chat's word. A reload in the middle of the chat's own turn can make
+the hint follow the log for a moment; the turn's last records put it right. Comparing the log's state instead would
+miss a chat's turn and a terminal's that land before one reload and leave the state as it was before both. The tab's
+word is also dropped when the tab shows another session.
+
 ### What a refused model and a plain resume do (SA-357)
 
 Checked with one throwaway session against GitHub Copilot CLI 1.0.122 on Windows, 2026-12-08, in prompt mode (`copilot

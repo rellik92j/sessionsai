@@ -472,6 +472,8 @@
     const MANAGED = '(managed settings)';
     /** What the pickers add to what the session last ran with, from its log (SA-312). */
     const LAST_USED = '(last used)';
+    /** What a Copilot CLI model picker says when only Auto has gone through after refusals (SA-371). */
+    const AUTO_ONLY = 'Copilot CLI refused other models on this session and only Auto has worked, so your account may allow only Auto.';
     /** An effort level as the picker names it: Low, Medium, High, Extra high (Claude Code's `xhigh`), Max. */
     const effortName = (v) => (v === 'xhigh' ? 'Extra high' : v ? v.charAt(0).toUpperCase() + v.slice(1) : v);
     /** What an effort level's tooltip in the list says besides its note. */
@@ -663,7 +665,10 @@
       modelPick.entries = entries;
       modelPick.value = value;
       const shown = (entries.find((e) => e.value === value) || {}).label || 'Default';
+      // SA-371: models were refused and only Auto has gone through since. Said above the list, which keeps every entry.
+      modelPick.hint = s.modelAutoOnly ? AUTO_ONLY : '';
       modelPick.lines = [
+        modelPick.hint,
         s.modelId ? `Copilot CLI in this chat last answered with ${s.modelId}${value === 'auto' ? ', picked by Auto' : ''}.` : '',
         s.modelLastUsed ? 'No model picked, so a chat here starts on the model this session was last set to.' : '',
         s.modelRefused ? `Copilot CLI refused ${s.modelRefused} on this account, so the picker is on ${shown} again.` : '',
@@ -767,6 +772,9 @@
       if (!p) return;
       const html =
         `<div class="menu-label" role="presentation">${esc(p.chip.dataset.role)}</div>` +
+        // A note is no option, so like the label it is presentation inside the listbox; the listbox points at it with
+        // aria-describedby, so a screen reader reads it as the list opens (SA-371).
+        (p.hint ? `<div class="menu-hint" id="chat-pick-hint" role="presentation"><i class="codicon codicon-info" aria-hidden="true"></i><span>${esc(p.hint)}</span></div>` : '') +
         p.entries
           .map((e, i) => {
             const on = e.value === p.value;
@@ -783,6 +791,8 @@
       const focused = pickMenu.contains(document.activeElement) ? document.activeElement.dataset.value : undefined;
       pickHtml = html;
       pickMenu.innerHTML = html;
+      if (p.hint) pickMenu.setAttribute('aria-describedby', 'chat-pick-hint');
+      else pickMenu.removeAttribute('aria-describedby');
       if (focused !== undefined) [...pickMenu.querySelectorAll('button:not([disabled])')].find((b) => b.dataset.value === focused)?.focus();
     }
 
@@ -809,6 +819,7 @@
       pickHtml = '';
       pickMenu.hidden = true;
       pickMenu.innerHTML = '';
+      pickMenu.removeAttribute('aria-describedby');
       p.chip.setAttribute('aria-expanded', 'false');
       if (refocus) p.chip.focus();
     }

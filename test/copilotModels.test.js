@@ -9,6 +9,7 @@ const { EventEmitter } = require('events');
 const { CopilotChat, copilotChatArgs, copilotMessageNeedsFile, copilotSessionName, INLINE_MESSAGE_MAX, SESSION_NAME_PREFIX, copilotTerminalArgs, isCopilotModel, refusesModel, unsafeCopilotModel, unsafeHandoffFolder, unsafeShellPath } = require('../out/copilotChat');
 const { CopilotModelCatalog, parseCopilotModels } = require('../out/copilotModels');
 const { parseCopilotSession } = require('../out/copilotCliParser');
+const { autoOnlyHolds } = require('../out/sessionParser');
 const { chatStateMessage } = require('../out/chatView');
 
 const fixtures = path.join(__dirname, 'fixtures');
@@ -697,6 +698,138 @@ test('a model known to be refused that a turn then goes through on may be gone b
   assert.equal(b.chat.model, 'gpt-example-9');
 });
 
+// SA-371: a chat whose tab hears when the account may allow only Auto (said), and the state it is read from (states).
+const makeAutoChat = (overrides = {}) => {
+  const said = [];
+  const states = [];
+  const c = makeChat({ onAutoOnly: (state, on) => (states.push(state), said.push(on)), ...overrides });
+  return { ...c, said, states };
+};
+const BOTH = { explicitRefused: true, autoWorked: true };
+const resumedOn = (model) => ({ type: 'session.resume', data: { selectedModel: model, context: { cwd: 'C:\\work\\demo' } }, id: 'r' });
+
+test('autoOnly: on once an Auto turn goes through after a refusal, off once another model does', () => {
+  const { chat, spawns, said, states } = makeAutoChat({ model: 'gpt-example-9' });
+  assert.equal(chat.autoOnly, false);
+  chat.send('x');
+  spawns[0].child.say(...lines('copilot-stream', 'model-refused.jsonl'));
+  spawns[0].child.end(1, null);
+  // Refused, but Auto has not gone through yet: no hint, and the tab hears of the refusal.
+  assert.equal(chat.model, 'auto');
+  assert.equal(chat.autoOnly, false);
+  assert.deepEqual(said, [false]);
+  assert.deepEqual(states, [{ explicitRefused: true, autoWorked: false }]);
+  chat.send('x');
+  ok(spawns[1].child);
+  assert.equal(chat.autoOnly, true);
+  assert.deepEqual(said, [false, true]);
+  assert.deepEqual(chat.autoOnlyState, BOTH);
+  // Another Auto turn keeps it, and says nothing new.
+  chat.send('x');
+  ok(spawns[2].child);
+  assert.equal(chat.autoOnly, true);
+  assert.deepEqual(said, [false, true]);
+  // A turn that goes through on an explicit model: the account allows more than Auto.
+  chat.setModel('claude-example-4.5');
+  chat.send('x');
+  ok(spawns[3].child);
+  assert.equal(chat.autoOnly, false);
+  assert.deepEqual(said, [false, true, false]);
+  assert.deepEqual(states.at(-1), { explicitRefused: false, autoWorked: true });
+});
+
+test('onTurnStart: the tab hears as each turn starts, before the chat says anything of it (SA-371)', () => {
+  const order = [];
+  const { chat, spawns } = makeChat({
+    model: 'gpt-example-9',
+    onTurnStart: () => order.push(`start ${spawns.length}`),
+    onAutoOnly: (_state, on) => order.push(`said ${on}`),
+  });
+  chat.send('x');
+  spawns[0].child.say(...lines('copilot-stream', 'model-refused.jsonl'));
+  spawns[0].child.end(1, null);
+  chat.send('x');
+  ok(spawns[1].child);
+  assert.deepEqual(order, ['start 0', 'said false', 'start 1', 'said true']);
+});
+
+test('autoOnly: a chat seeded between a refusal and the first Auto turn keeps the refusal (SA-371)', () => {
+  const a = makeAutoChat({ autoOnlyState: { explicitRefused: true, autoWorked: false } });
+  assert.equal(a.chat.autoOnly, false);
+  a.chat.setModel('auto');
+  a.chat.send('x');
+  ok(a.spawns[0].child);
+  assert.equal(a.chat.autoOnly, true);
+  assert.deepEqual(a.said, [true]);
+  // Seeded with Auto having worked but no refusal standing: an Auto turn alone says nothing.
+  const b = makeAutoChat({ model: 'auto', autoOnlyState: { explicitRefused: false, autoWorked: true } });
+  b.chat.send('x');
+  ok(b.spawns[0].child);
+  assert.equal(b.chat.autoOnly, false);
+  // syncAutoOnly takes the log's state, and tells the tab nothing.
+  b.chat.syncAutoOnly(BOTH);
+  assert.equal(b.chat.autoOnly, true);
+  b.chat.syncAutoOnly(undefined);
+  assert.equal(b.chat.autoOnly, false);
+  assert.deepEqual(b.said, []);
+});
+
+test('autoOnly: a Default turn counts by the model session.resume names, and counts for nothing without one', () => {
+  const a = makeAutoChat({ autoOnlyState: BOTH });
+  assert.equal(a.chat.autoOnly, true);
+  a.chat.send('x');
+  ok(a.spawns[0].child);
+  assert.equal(a.chat.autoOnly, true, 'no model known: unchanged');
+  a.chat.send('x');
+  a.spawns[1].child.say(resumedOn('auto'));
+  ok(a.spawns[1].child);
+  assert.equal(a.chat.autoOnly, true);
+  a.chat.send('x');
+  a.spawns[2].child.say(resumedOn('gpt-example-9'));
+  ok(a.spawns[2].child);
+  assert.equal(a.chat.autoOnly, false);
+  assert.deepEqual(a.said, [false]);
+});
+
+test('autoOnly: the log seeds it; an explicit success, a new refusal, or Auto refused turns it off', () => {
+  // Seeded, then a turn that goes through on an explicit model.
+  const a = makeAutoChat({ model: 'gpt-example-9', autoOnlyState: BOTH });
+  a.chat.send('x');
+  ok(a.spawns[0].child);
+  assert.equal(a.chat.autoOnly, false);
+  assert.deepEqual(a.said, [false]);
+
+  // Seeded, then another explicit refusal: off until Auto goes through again after it.
+  const b = makeAutoChat({ model: 'gpt-example-9', autoOnlyState: BOTH });
+  b.chat.send('x');
+  b.spawns[0].child.say(...lines('copilot-stream', 'model-refused.jsonl'));
+  b.spawns[0].child.end(1, null);
+  assert.equal(b.chat.autoOnly, false);
+  b.chat.send('x');
+  ok(b.spawns[1].child);
+  assert.equal(b.chat.autoOnly, true);
+  assert.deepEqual(b.said, [false, true]);
+
+  // Seeded, then Auto refused too: "may allow only Auto" would be wrong.
+  const c = makeAutoChat({ model: 'auto', autoOnlyState: BOTH, refusedModels: ['gpt-example-9'] });
+  c.chat.send('x');
+  c.spawns[0].child.say(...autoRefusedStream());
+  c.spawns[0].child.end(1, null);
+  assert.equal(c.chat.autoOnly, false);
+  assert.deepEqual(c.said, [false]);
+
+  // Seeded with Auto already known refused: off from the start.
+  assert.equal(makeAutoChat({ autoOnlyState: BOTH, refusedModels: ['Auto'] }).chat.autoOnly, false);
+
+  // A failure that is no refusal changes nothing.
+  const d = makeAutoChat({ model: 'gpt-example-9', autoOnlyState: BOTH });
+  d.chat.send('x');
+  d.spawns[0].child.say({ type: 'session.error', data: { message: 'Rate limited.' }, id: 'e' });
+  d.spawns[0].child.end(1, null);
+  assert.equal(d.chat.autoOnly, true);
+  assert.deepEqual(d.said, []);
+});
+
 test('the chat bar: the session model stays marked last used and Default stays pickable while a Copilot chat runs', () => {
   const lastUsed = { model: true, modelDefaultPickable: true, modelDefaultAlways: true };
   const running = { running: true, busy: true, queued: 0, mode: 'read' };
@@ -950,6 +1083,38 @@ test('refusedModels: the models the log saw refused, less any a turn ran under s
   assert.equal(parse([withdrawn[0], JSON.stringify({ type: 'session.error', data: { message: 'Rate limited.' }, id: 'x' })]).refusedModels, undefined);
 });
 
+test('autoOnly: the log saw models refused and only Auto go through after them (SA-371)', () => {
+  const parsed = (ls) => parseCopilotSession(ls.join('\n') + '\n', 'f', 'a1b2c3d4-0000-4000-8000-0000000000ed');
+  // What the picker goes by: whether autoOnlyHolds, else undefined (as the log gives no state).
+  const parse = (ls) => {
+    const s = parsed(ls);
+    return { autoOnly: s.autoOnlyState ? autoOnlyHolds(s.autoOnlyState, s.refusedModels) : undefined, state: s.autoOnlyState };
+  };
+  const refusedLog = lines('copilot-models', 'model-refused-log.jsonl');
+  // Two models refused, then a turn under auto.
+  assert.equal(parse(refusedLog).autoOnly, true);
+  assert.deepEqual(parse(refusedLog).state, { explicitRefused: true, autoWorked: true });
+  // The same log cut before that last Auto turn: refused, but Auto has not gone through since. The refusal is kept
+  // apart, so a chat seeded from it shows the hint once its first Auto turn goes through.
+  assert.equal(parse(refusedLog.slice(0, 19)).autoOnly, false);
+  assert.deepEqual(parse(refusedLog.slice(0, 19)).state, { explicitRefused: true, autoWorked: false });
+  // An explicit model that goes through after the Auto turn.
+  const explicit = [
+    JSON.stringify({ type: 'session.model_change', data: { source: 'startup', newModel: 'gpt-example-8', previousModel: 'auto' }, id: 'ao-1' }),
+    JSON.stringify({ type: 'user.message', data: { content: 'Once more.' }, id: 'ao-2' }),
+  ];
+  assert.equal(parse([...refusedLog, ...explicit]).autoOnly, undefined);
+  // Auto refused after it: not only Auto either.
+  const autoRefused = [
+    JSON.stringify({ type: 'session.resume', data: { selectedModel: 'auto', context: { cwd: 'C:\\work\\demo' } }, id: 'ao-3' }),
+    JSON.stringify({ type: 'session.error', data: { errorType: 'query', message: 'Execution failed: Model "auto" is not available.' }, id: 'ao-4' }),
+  ];
+  assert.equal(parse([...refusedLog, ...autoRefused]).autoOnly, false);
+  // A model withdrawn after turns ran under it, and no Auto turn since: the refusal stands, Auto has not worked.
+  assert.deepEqual(parse(lines('copilot-models', 'model-withdrawn-log.jsonl')), { autoOnly: false, state: { explicitRefused: true, autoWorked: false } });
+  assert.equal(parse(lines('copilot-models', 'model-change.jsonl')).autoOnly, undefined);
+});
+
 test('the existing Copilot CLI fixtures still parse, and give the model they were set to', () => {
   const dir = path.join(fixtures, 'copilot-cli');
   const got = {};
@@ -957,6 +1122,7 @@ test('the existing Copilot CLI fixtures still parse, and give the model they wer
     const s = parseCopilotSession(read('copilot-cli', id, 'events.jsonl'), 'f', id, read('copilot-cli', id, 'workspace.yaml'));
     got[id] = [s.selectedModel, s.model];
     assert.equal(s.refusedModels, undefined, id);
+    assert.equal(s.autoOnlyState, undefined, id);
   }
   assert.deepEqual(got, {
     '3f2a9c1e-0b7d-4e55-9a41-6c2d8e1f7a10': ['claude-sonnet-4.5', 'claude-sonnet-4.5'],
@@ -997,7 +1163,159 @@ test("a Copilot CLI tab's new chat gets the models the session's log saw refused
     // A session whose log saw none refused gives none.
     panels.tabChat({ session: { id: ID, source: 'copilot-cli' } });
     assert.equal(made[1].refusedModels, undefined);
+    // SA-371: the state the account may allow only Auto is read from comes from the log.
+    assert.equal(made[0].autoOnlyState, undefined);
+    assert.equal(chat.autoOnly, false);
+    const tab = { session: { id: ID, source: 'copilot-cli', autoOnlyState: { explicitRefused: true, autoWorked: true } } };
+    assert.equal(panels.tabChat(tab).autoOnly, true);
+    assert.deepEqual(made.at(-1).autoOnlyState, { explicitRefused: true, autoWorked: true });
+    // A log with the refusal but no Auto turn since seeds both facts, so the next Auto turn shows the hint.
+    const between = { session: { id: ID, source: 'copilot-cli', autoOnlyState: { explicitRefused: true, autoWorked: false } } };
+    assert.equal(panels.tabChat(between).autoOnly, false);
+    assert.deepEqual(made.at(-1).autoOnlyState, { explicitRefused: true, autoWorked: false });
   } finally {
     copilotChat.CopilotChat = CopilotChat;
   }
+});
+
+test("a Copilot CLI tab's only-Auto hint: its chat's word stands until the log has newer records, then the newer log wins (SA-371)", () => {
+  const Module = require('module');
+  const stub = new Proxy(function () {}, { get: (_t, k) => (k === Symbol.toPrimitive ? () => '' : stub), apply: () => stub, construct: () => stub });
+  const originalLoad = Module._load;
+  Module._load = function (request, ...rest) {
+    return request === 'vscode' ? stub : originalLoad.call(this, request, ...rest);
+  };
+  let TranscriptPanels;
+  try {
+    ({ TranscriptPanels } = require(path.join(__dirname, '..', 'out', 'transcriptPanel.js')));
+  } finally {
+    Module._load = originalLoad;
+  }
+  const panels = Object.create(TranscriptPanels.prototype);
+  panels.defaultsProber = { answer: () => undefined };
+  panels.terminalOut = new Map();
+  panels.chatDefaults = () => undefined;
+  panels.rewindState = () => ({ offered: false });
+  panels.copilotModelList = () => ({ models: [], state: 'ready' });
+  // What chatState sends the page for the model picker's hint.
+  const sent = (tab) => panels.chatState(tab, tab.chat?.status).modelAutoOnly;
+  const BOTH = { explicitRefused: true, autoWorked: true };
+  const session = { id: ID, source: 'copilot-cli', autoOnlyState: { explicitRefused: true, autoWorked: false }, refusedModels: ['gpt-example-9'], lastTime: 1000 };
+
+  // The log: refused, no Auto turn yet. No hint.
+  const tab = { session };
+  assert.equal(sent(tab), undefined);
+  // The tab's chat: an Auto turn went through. Its word stands while the tab's log has nothing newer.
+  const chat = panels.tabChat(tab);
+  chat.opts.onAutoOnly(BOTH, true);
+  assert.equal(sent(tab), true);
+  tab.session = { ...session };
+  assert.equal(sent(tab), true, 'a reload with no newer record changes nothing');
+  // The log catches up with the chat's turn: the same answer, now from the log.
+  tab.session = { ...session, autoOnlyState: BOTH, lastTime: 2000 };
+  assert.equal(sent(tab), true);
+  assert.equal(tab.chatAutoOnly, undefined);
+  chat.opts.onAutoOnly(BOTH, true);
+
+  // An explicit model goes through in the session outside this tab's chat (a terminal resume, say): the reloaded log
+  // says so, the hint goes, the tab's running chat takes the log's state, and its next chat starts without it.
+  tab.session = { ...session, autoOnlyState: undefined, refusedModels: undefined, lastTime: 3000 };
+  assert.equal(sent(tab), undefined);
+  assert.equal(tab.chatAutoOnly, undefined);
+  assert.equal(chat.autoOnly, false);
+  assert.deepEqual(chat.autoOnlyState, { explicitRefused: false, autoWorked: false });
+  tab.chat = undefined;
+  const next = panels.tabChat(tab);
+  assert.equal(next.autoOnly, false);
+  assert.equal(next.opts.autoOnlyState, undefined);
+
+  // A Claude Code tab never gets the field.
+  assert.equal(panels.chatState({ session: { id: ID, source: 'claude', autoOnlyState: BOTH } }, undefined).modelAutoOnly, undefined);
+
+  // The timing gap: the log had no refusal. The tab's chat has a model refused and an Auto turn go through, and before
+  // the tab reloads, an explicit model goes through in a terminal. The one reload brings both, and the log's state is
+  // what it was before them, but its records are newer, so the log wins and the hint goes.
+  const plain = { id: ID, source: 'copilot-cli', lastTime: 5000 };
+  const gap = { session: plain };
+  const gapChat = panels.tabChat(gap);
+  gapChat.opts.onAutoOnly(BOTH, true);
+  assert.equal(sent(gap), true);
+  gap.session = { ...plain, lastTime: 7000 };
+  assert.equal(sent(gap), undefined);
+  assert.equal(gap.chatAutoOnly, undefined);
+  assert.equal(gapChat.autoOnly, false);
+  gap.chat = undefined;
+  assert.equal(panels.tabChat(gap).opts.autoOnlyState, undefined);
+
+  // A chat that speaks before the session has any record keeps its word until the log has one.
+  const fresh = { session: { id: ID, source: 'copilot-cli' } };
+  panels.tabChat(fresh).opts.onAutoOnly(BOTH, true);
+  assert.equal(sent(fresh), true);
+  fresh.session = { id: ID, source: 'copilot-cli', autoOnlyState: BOTH, refusedModels: ['gpt-example-9'], lastTime: 10 };
+  assert.equal(sent(fresh), true);
+  assert.equal(fresh.chatAutoOnly, undefined);
+});
+
+test("a Copilot CLI tab's only-Auto hint: the chat's word is tied to the log as it was when its turn started (SA-371)", () => {
+  const Module = require('module');
+  const stub = new Proxy(function () {}, { get: (_t, k) => (k === Symbol.toPrimitive ? () => '' : stub), apply: () => stub, construct: () => stub });
+  const originalLoad = Module._load;
+  Module._load = function (request, ...rest) {
+    return request === 'vscode' ? stub : originalLoad.call(this, request, ...rest);
+  };
+  let TranscriptPanels;
+  try {
+    ({ TranscriptPanels } = require(path.join(__dirname, '..', 'out', 'transcriptPanel.js')));
+  } finally {
+    Module._load = originalLoad;
+  }
+  const panels = Object.create(TranscriptPanels.prototype);
+  panels.defaultsProber = { answer: () => undefined };
+  panels.terminalOut = new Map();
+  panels.chatDefaults = () => undefined;
+  panels.rewindState = () => ({ offered: false });
+  panels.copilotModelList = () => ({ models: [], state: 'ready' });
+  const sent = (tab) => panels.chatState(tab, tab.chat?.status).modelAutoOnly;
+  const REFUSED = { explicitRefused: true, autoWorked: false };
+  const BOTH = { explicitRefused: true, autoWorked: true };
+  const session = { id: ID, source: 'copilot-cli', autoOnlyState: REFUSED, refusedModels: ['gpt-example-9'], lastTime: 5000 };
+
+  // The copilot process outlives the 1.5 s reload debounce: the chat's Auto turn starts, an explicit model goes through
+  // in a terminal, and a reload brings that before the chat's process has closed. Then the chat says "on". The log is
+  // newer than the turn's start, so it wins, and the hint stays off.
+  const linger = { session };
+  const chat = panels.tabChat(linger);
+  chat.opts.onTurnStart();
+  linger.session = { ...session, autoOnlyState: undefined, refusedModels: undefined, lastTime: 6000 };
+  chat.opts.onAutoOnly(BOTH, true);
+  assert.equal(sent(linger), undefined);
+  assert.equal(linger.chatAutoOnly, undefined);
+  assert.equal(chat.autoOnly, false);
+  linger.chat = undefined;
+  assert.equal(panels.tabChat(linger).opts.autoOnlyState, undefined);
+
+  // A reload in the middle of the tab's own Auto turn: the log has the turn's first records but not yet the one that
+  // confirms it, so the hint follows the log (off) for a moment. The chat's word is older than that reload, so the log
+  // still decides; once the turn's records land, the log says Auto worked, and the hint is on.
+  const own = { session };
+  const ownChat = panels.tabChat(own);
+  ownChat.opts.onTurnStart();
+  own.session = { ...session, lastTime: 5500 };
+  assert.equal(sent(own), undefined, 'mid-turn, the hint follows the log');
+  ownChat.opts.onAutoOnly(BOTH, true);
+  assert.equal(sent(own), undefined, 'until the turn has landed');
+  own.session = { ...session, autoOnlyState: BOTH, lastTime: 6500 };
+  assert.equal(sent(own), true);
+  own.chat = undefined;
+  assert.deepEqual(panels.tabChat(own).opts.autoOnlyState, BOTH);
+
+  // A turn with no reload in it: the chat's word stands until the log has the turn.
+  const quick = { session };
+  const quickChat = panels.tabChat(quick);
+  quickChat.opts.onTurnStart();
+  quickChat.opts.onAutoOnly(BOTH, true);
+  assert.equal(sent(quick), true);
+  quick.session = { ...session, autoOnlyState: BOTH, lastTime: 5200 };
+  assert.equal(sent(quick), true);
+  assert.equal(quick.chatAutoOnly, undefined);
 });

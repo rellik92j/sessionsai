@@ -108,7 +108,7 @@ import { renderMarkdown } from './markdown';
 import { projectName, projectPath, SessionModel } from './model';
 import { PermissionDiffs } from './permissionDiff';
 import { diffFile } from './proposedEdit';
-import { imagesLabel, LoggedImage, LOGGED_IMAGE_TYPES, parseTranscript, SessionInfo, SubagentRun, TranscriptEntry, TranscriptPart, TurnStats } from './sessionParser';
+import { AutoOnlyState, autoOnlyHolds, imagesLabel, LoggedImage, LOGGED_IMAGE_TYPES, parseTranscript, SessionInfo, SubagentRun, TranscriptEntry, TranscriptPart, TurnStats } from './sessionParser';
 import { findSubagentRun, readNestedRuns, readSubagentRuns, runParent } from './sessionStore';
 import { commandsFromInitialize, fallbackReported, loadReported, ReportedCommands, sameReported, SlashCommand, slashMenu, storedKinds, storedNewest, storeReported, withMcpPrompts } from './slashCommands';
 import { skillFolders } from './skillFolders';
@@ -246,6 +246,13 @@ interface TranscriptTab {
   chatModel?: string;
   /** Copilot CLI only (SA-334): the model it refused on the last pick that was sent, for the picker's tooltip. */
   chatModelRefused?: string;
+  /**
+   * Copilot CLI only (SA-371): what this tab's chat last said of refused models and Auto (its AutoOnlyState, and
+   * whether the account may allow only Auto), with the time of the last record the tab's copy of the log had when the
+   * turn it said that of started (`seen`, its lastTime). Unset until a chat here says something; the log stands in
+   * until then, and again from the first reload that has records after `seen`, which has the chat's own turn in it.
+   */
+  chatAutoOnly?: { state: AutoOnlyState; on: boolean; seen?: number };
   /**
    * Copilot CLI only (SA-355): the model ids typed in this tab's picker (Other model…), offered in its list for as long
    * as the tab is open. One Copilot CLI refuses leaves the list.
@@ -629,6 +636,30 @@ function pickCopilotModel(tab: TranscriptTab, model: unknown): boolean {
     tab.notice = unsafeCopilotModel(model);
   }
   return false;
+}
+
+/**
+ * SA-371, Copilot CLI only: what a tab goes by for "the account may allow only Auto" (the state its next chat starts
+ * from, and whether the picker says so). Its own chat's last word stands until the tab's copy of the log has a record
+ * after the last one it had when the turn the chat spoke of started. That newer log has (some of) the chat's own turn
+ * in it, and anything that also ran in the session by then (a turn in a terminal, say), so from then on the log wins:
+ * the tab's word is dropped, and a chat the tab still has takes the log's state too. A reload in the middle of the
+ * chat's turn can make the hint follow the log for a moment; the turn's last records put it right. The log's state
+ * alone can't tell: a chat's turn and a terminal's together can leave it just as it was before both.
+ */
+function tabAutoOnly(tab: TranscriptTab): { state?: AutoOnlyState; on: boolean } {
+  const own = tab.chatAutoOnly;
+  const last = tab.session.lastTime;
+  if (own && (last === undefined || (own.seen !== undefined && last <= own.seen))) {
+    return own;
+  }
+  if (own) {
+    tab.chatAutoOnly = undefined;
+    if (tab.chat instanceof CopilotChat) {
+      tab.chat.syncAutoOnly(tab.session.autoOnlyState);
+    }
+  }
+  return { state: tab.session.autoOnlyState, on: autoOnlyHolds(tab.session.autoOnlyState, tab.session.refusedModels) };
 }
 
 /**
@@ -2055,6 +2086,7 @@ export class TranscriptPanels {
         // A model or effort picked for one session is not another's.
         tab.chatModel = undefined;
         tab.chatModelRefused = undefined;
+        tab.chatAutoOnly = undefined;
         tab.chatEffort = undefined;
       }
       // A finishing reply the preview tab showed (showEnding) is not the new session's, nor shown in a subagent run. A
@@ -2825,6 +2857,8 @@ export class TranscriptPanels {
       // With nothing picked, the model and level the session last ran on (SA-312), as the pickers show them.
       const probed: Probed = (m) => this.defaultsProber.answer(m);
       const effortSeed = seedEffort(tab, shownDefaults(tab, probed));
+      // SA-371: how far the tab's copy of the log went when the chat's current turn started (none before its first).
+      let turn: { seen?: number } | undefined;
       tab.chat =
         sourceOf(session) === 'copilot-cli'
           ? new CopilotChat({
@@ -2834,6 +2868,16 @@ export class TranscriptPanels {
               model: chatModelFlag(tab),
               // SA-368: a refusal never sends the chat back to a model the log already saw refused.
               refusedModels: session.refusedModels,
+              // SA-371: refused models and Auto, as this tab's last chat left them, unless the log has changed since.
+              autoOnlyState: tabAutoOnly(tab).state,
+              // Tied to the log as it was when the turn started, not when the chat speaks: a turn that ran elsewhere
+              // and reached a reload while this chat's process was still closing then still counts as newer.
+              onTurnStart: () => {
+                turn = { seen: tab.session.lastTime };
+              },
+              onAutoOnly: (state, on) => {
+                tab.chatAutoOnly = { state, on, seen: turn ? turn.seen : tab.session.lastTime };
+              },
               onModelRefused: (refused, now) => {
                 // The tab's next chat must not start on it either: the pick is the chat's own again.
                 tab.chatModel = now ?? '';
@@ -3251,6 +3295,8 @@ export class TranscriptPanels {
       copilotModels: catalog ? catalog.models.map((id) => ({ id, label: shortModelName(id) || id })) : undefined,
       copilotModelsState: catalog?.state,
       modelRefused: copilot ? tab.chatModelRefused : undefined,
+      // SA-371: the account may allow only Auto, for a hint in the model list and the picker's tooltip.
+      modelAutoOnly: copilot ? tabAutoOnly(tab).on || undefined : undefined,
       // SA-355: the ids typed in this tab (Other model…), which its list keeps offering.
       copilotTyped: copilot ? (tab.chatModelsTyped ?? []) : undefined,
       terminalOut: this.terminalOut.has(sessionKey(tab.session)),

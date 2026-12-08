@@ -231,6 +231,10 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
   // under with no change: session.resume's selectedModel, then the change a turn confirmed.
   const refused = new Map<string, string>();
   let sessionModel: string | undefined;
+  // SA-371: a model other than Auto was refused and no turn ran under one since; and a turn ran under Auto after it.
+  let explicitRefused = false;
+  let autoWorked = false;
+  const isAuto = (m: string): boolean => m.toLowerCase() === 'auto';
   const propose = (model: string): void => {
     if (model.trim()) {
       pending = { selected: model.trim(), modelBefore: info.model, prev: pending };
@@ -248,6 +252,11 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
     }
     if (turn && sessionModel) {
       refused.delete(sessionModel.toLowerCase());
+      if (isAuto(sessionModel)) {
+        autoWorked = true;
+      } else {
+        explicitRefused = false;
+      }
     }
   };
 
@@ -303,6 +312,10 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
           for (const m of candidates) {
             if (m && refusesModel(message, m)) {
               refused.set(m.toLowerCase(), m);
+              if (!isAuto(m)) {
+                explicitRefused = true;
+                autoWorked = false;
+              }
             }
           }
         }
@@ -430,6 +443,10 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
   confirm(false);
   if (refused.size) {
     info.refusedModels = [...refused.values()];
+  }
+  // Both facts, kept apart: a chat seeded from them still knows of a refusal that no Auto turn has followed yet.
+  if (explicitRefused) {
+    info.autoOnlyState = { explicitRefused, autoWorked };
   }
 
   info.changedFiles = [...changedFiles];
