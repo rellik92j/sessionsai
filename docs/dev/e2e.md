@@ -270,6 +270,16 @@ So a failure whose last line is a `may-start-chat` step stopped in that step; on
 extension. These lines and `focus-on-load` say what the extension checked, not that anything started, so a scenario
 that asserts nothing ran for a session leaves them out with `isExtensionTrace(e)` from `harness.mjs`.
 
+`sendChecked(ctx, text)` in `harness.mjs` sends a message as `send` does and then waits up to 10 s for that
+`chat-send` line. Once, as the first scenario of a run, `permission-allow`'s first message never reached the stand-in:
+the screenshot showed the chat bar up, an empty box and no bubble for the message, which is how a page drawn anew
+looks, and the stand-in recorded nothing (SA-250). Twenty-four later runs with it first, some beside a busy CPU or a
+second e2e run, did not fail again: the page was always loaded and in front before the message went, and the first
+chat started 0.1 to 0.7 s after it was spawned. So when no `chat-send` comes, the extension never had the message and
+sending it again cannot send it twice: `sendChecked` sends it once more from the page now in front, with a `note:` line
+saying whether the first page was replaced (its frame detached), what its box held and what the workbench showed. A
+second miss fails the scenario with the same details. `permission-allow` uses it.
+
 Opening a new tab also takes longer than switching the preview tab, so what a click or double-click sets off lands
 later. A double-click is two clicks and then the double-click: the first click opens the preview tab, and the
 double-click then turns it into a tab of its own and brings it forward, which closes a menu or palette opened in the

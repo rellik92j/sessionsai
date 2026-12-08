@@ -913,6 +913,32 @@ export async function send(frame, text) {
 }
 
 /**
+ * Sends `text` from the session's message box, as `send` does, and checks that the extension got it: its `chat-send`
+ * line (docs/dev/e2e.md) comes within 10 s. Returns the frame it was sent from.
+ *
+ * Once, as the first scenario of a run, `permission-allow`'s first message never reached the stand-in: the transcript
+ * showed the chat bar up, an empty box and no bubble for the message, which is how a page drawn anew looks, and the
+ * stand-in recorded nothing (SA-250; not reproduced since, so the cause is not known). When no `chat-send` comes, the extension never had the message, so typing it
+ * again cannot send it twice: it is sent once more from the page now in front, with a `note:` line that says whether
+ * the first page was replaced (its frame detached), what its box held, and the workbench's state. A message the
+ * extension did get is never sent again.
+ */
+export async function sendChecked(ctx, text) {
+  const since = events(ctx.s).at(-1)?.i ?? -1;
+  const got = () => events(ctx.s, ctx.id).some((e) => e.i > since && e.event === 'chat-send');
+  for (let attempt = 1; ; attempt++) {
+    const frame = await transcript(ctx);
+    await send(frame, text);
+    if (await waitFor('the extension to get the message', got, 10_000, 100).catch(() => false)) return frame;
+    const detached = frame.isDetached();
+    const box = detached ? null : await frame.$eval('#composer-input', (el) => el.value).catch((err) => `unreadable: ${err.message.slice(0, 80)}`);
+    const where = `first page replaced: ${detached}; its box: ${JSON.stringify(box)}; the workbench: ${JSON.stringify(await workbenchState(ctx.page))}`;
+    if (attempt === 2) throw new Error(`The extension never got the message "${text}", sent twice (${where})`);
+    console.log(`     note: the extension never got the message "${text}" (${where}); sending it again`);
+  }
+}
+
+/**
  * Clicks `selector` in the session's transcript. The page can be rebuilt (a new frame) while the click waits for its
  * element, for instance while a card waits beside an open diff editor (SA-222), and Playwright then fails the click
  * with "Frame was detached", or, when the page went just as the frame was found, "Cannot find context with specified
