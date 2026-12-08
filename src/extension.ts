@@ -974,7 +974,11 @@ export function activate(context: vscode.ExtensionContext): void {
     if (target === 'claude-chat') {
       return continueInClaudeChat(session, handoff);
     }
-    if (target === 'copilot-cli' && copilotDir) {
+    if (target === 'copilot-cli') {
+      // The folder was checked above. Without one, stop here: falling through would start Claude Code instead.
+      if (!copilotDir) {
+        return false;
+      }
       return continueInCopilot(handoff, title, hasCwd ? cwd : undefined, overrides, copilotDir);
     }
     const [shellPath, ...shellArgs] = claudeCommandParts();

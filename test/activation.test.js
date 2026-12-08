@@ -6319,6 +6319,21 @@ test('a temp folder with characters a shell acts on is refused before Send (with
   }
 });
 
+// The early check above returns before the launch, so no run can reach a Copilot CLI target without a folder. This
+// reads the source instead: a missing folder must stop the Copilot target, never fall through to the Claude Code launch.
+test('Continue in Copilot CLI without a checked folder returns false rather than falling through to Claude Code (SA-366)', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'extension.ts'), 'utf8').replace(/\r\n/g, '\n');
+  const start = src.indexOf('const continueInNewSession = async (');
+  assert.ok(start >= 0, 'continueInNewSession is in src/extension.ts');
+  const body = src.slice(start, src.indexOf('\n  };\n', start));
+  const launch = body.indexOf('claudeCommandParts()');
+  assert.ok(launch >= 0, 'the Claude Code launch is in continueInNewSession');
+  assert.doesNotMatch(body, /target === 'copilot-cli' && copilotDir/, 'the Copilot dispatch does not depend on the folder, so it cannot be skipped');
+  const dispatch = /if \(target === 'copilot-cli'\) \{\s*(?:\/\/[^\n]*\s*)*if \(!copilotDir\) \{\s*return false;\s*\}\s*return continueInCopilot\(/.exec(body);
+  assert.ok(dispatch, 'a Copilot CLI target with no folder returns false before continueInCopilot');
+  assert.ok(dispatch.index < launch, 'and before the Claude Code launch');
+});
+
 test('Chat here: a chat ended mid-reply lets the reply finish; Resume can wait for it or stop it now, and window close interrupts after a grace period', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-chat-'));
   const projectsDir = path.join(root, 'claude');
