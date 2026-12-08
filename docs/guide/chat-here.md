@@ -276,6 +276,18 @@ Some apps copy a picture of what you selected along with its text: cells copied 
 
 To be sure only text goes in, right-click in the message box and choose **Paste as Plain Text**, next to **Cut**, **Copy** and **Paste**. It puts the clipboard's text where your cursor is, replacing any selected text, and never adds an image. This works in a GitHub Copilot CLI tab too.
 
+## The open file and selected lines
+
+In a Claude Code session, Chat here tells Claude which file you have open and which lines you have selected, as Claude Code's own VS Code extension does. A chip above the message box shows what goes with your next message: the file's path and the selected lines, such as `src/app.ts:12-30`, or just `src/app.ts` when nothing is selected. Hover over it for the full path.
+
+- **What is sent.** With lines selected, Claude gets their line numbers and their text, up to 20,000 characters; past that the text is cut, and Claude is told to read the file for the rest. With nothing selected, Claude gets only the file's path. Paths inside the session's folder are relative to it; files elsewhere go by their full path.
+- **Which editor.** The last text editor you used. Clicking into the transcript tab keeps it, so you can select lines, then come back and type. Only the main selection counts when there are several. A notebook cell goes as its notebook's file, with the cell's number. A file you have never saved is sent only when you select lines in it. Other editors, such as the Output panel, leave the last file as it was. Closing the file removes the chip; if it is open in more than one editor group, or in a diff, the chip goes once the last of those tabs closes.
+- **Leaving it out.** The chip's **×** leaves it out of your next message. The chip comes back once you select something else, open another file, or send.
+- **When nothing goes.** A message that starts with `/` (a slash command), and a message with an `@` mention, go without it: Claude Code reads a mentioned file only in a message of text alone. The chip is struck through while what you have typed holds it back, and its tooltip says why.
+- **In the transcript.** Your message's bubble shows the chip under your text. The selected text is not repeated there, and it is left out of the session's title and search. Sessions you ran in Claude Code's own VS Code extension show their file and selection chips the same way.
+
+To turn this off, set `claudeSessions.chatEditorContext` to `false`. GitHub Copilot CLI tabs don't have it.
+
 ## Quote in reply
 
 Select text anywhere in the conversation, or in a reply that is still streaming in, and a **Quote in reply** button shows under it. It puts the passage in the message box as a quote (each line starting with `> `) where your cursor was, with an empty line after it for your answer. Nothing is sent until you press Enter.

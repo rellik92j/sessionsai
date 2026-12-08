@@ -6,6 +6,7 @@ import * as path from 'path';
 import { ASK_SKIP_MESSAGE, DENY_MESSAGE, denyNoteMessage, ENDED_DENY_MESSAGE, MAX_DENY_NOTE_CHARS, ownDenyMessage, PLAN_DENY_MESSAGE, STOP_DENY_MESSAGE, USER_DENY_MESSAGE } from './denyMessages';
 import { KEPT_MESSAGE, type EditedAnswer } from './proposedEdit';
 import { toolHint } from './sessionParser';
+import { splitIdeContext } from './editorContext';
 import { CommandDetail, commandsFromInit, detailsFromInitialize, initializeLine, ReportedCommands, withDetails } from './slashCommands';
 import { accountFromInitialize, accountFromInitKeySource, BillingInfo, billingFrom, LoginAccount, noApiKeyInUse } from './loginBilling';
 import { limitsFromRateLimitEvent, limitsFromUsageReply, UsageLimits, usageRequestLine } from './usageLimits';
@@ -359,6 +360,19 @@ export interface ChatMessage {
    * Taken back unsent, it goes back to the run's own view (onRelayUnsent), never into the main message box.
    */
   relay?: { agentId: string; text: string };
+  /**
+   * The editor context that goes with it (SA-345): Claude Code's `<ide_selection>` / `<ide_opened_file>` text blocks,
+   * written after the text (userLine), and the chip that names them on its bubble. Taken back unsent, it is dropped:
+   * the message box shows the editor as it is then.
+   */
+  context?: string[];
+  contextLabel?: string;
+}
+
+/** The editor context a message is sent with: its text blocks, and its chip's label. */
+export interface SentContext {
+  blocks: string[];
+  label: string;
 }
 
 /**
@@ -440,15 +454,18 @@ export function chatImages(raw: unknown): ChatImage[] | string {
  * One user turn, as a stdin line. With images, `content` is a list of blocks: the text, then one `image` block per
  * image (doc section 12). Without, it is the plain string, as before. `composed`: SessionsAI wrote the text, not the
  * user, so the line carries `client_composed: true` and Claude Code runs no slash command and expands no `@path` in it
- * (doc section 1b).
+ * (doc section 1b). `context`: the editor context's text blocks (SA-345, doc section 22), after the text and before
+ * the images, so the content is a list of blocks with them too.
  */
-export function userLine(text: string, images: readonly ChatImage[] = [], composed = false): string {
-  const content = images.length
-    ? [
-        ...(text ? [{ type: 'text', text }] : []),
-        ...images.map((i) => ({ type: 'image', source: { type: 'base64', media_type: i.mediaType, data: i.data } })),
-      ]
-    : text;
+export function userLine(text: string, images: readonly ChatImage[] = [], composed = false, context: readonly string[] = []): string {
+  const content =
+    images.length || context.length
+      ? [
+          ...(text ? [{ type: 'text', text }] : []),
+          ...context.map((c) => ({ type: 'text', text: c })),
+          ...images.map((i) => ({ type: 'image', source: { type: 'base64', media_type: i.mediaType, data: i.data } })),
+        ]
+      : text;
   return JSON.stringify({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null, session_id: '', ...(composed ? { client_composed: true } : {}) }) + '\n';
 }
 
@@ -911,6 +928,8 @@ export type LivePiece =
       id: number;
       text: string;
       images?: number;
+      /** The chip label of the editor context sent with it (SA-345). */
+      context?: string;
       uuid?: string;
       queued?: boolean;
       /**
@@ -1187,12 +1206,21 @@ const CLAIM_MAX_LINES = 2_000;
 /** The most texts of Send now messages taken as answered (settleEarly) kept for a late replay. */
 const MAX_SETTLED = 8;
 
-/** A user message's text: a string, or its text blocks joined, leaving out its images. */
+/**
+ * A user message's text: a string, or its text blocks joined, leaving out its images and its editor context blocks
+ * (SA-345), so a message sent with context matches its bubble's typed text.
+ */
 function promptText(content: unknown): string {
   if (typeof content === 'string') {
     return content;
   }
-  return Array.isArray(content) ? content.map((b) => obj(b)).map((b) => (b?.type === 'text' ? str(b.text) ?? '' : '')).join('') : '';
+  const rest = splitIdeContext(content).rest;
+  return Array.isArray(rest) ? rest.map((b) => obj(b)).map((b) => (b?.type === 'text' ? str(b.text) ?? '' : '')).join('') : '';
+}
+
+/** The stdin line for a message: its text, editor context and images. */
+function messageLine(m: ChatMessage): string {
+  return userLine(m.text, m.images, m.composed, m.context);
 }
 
 /**
@@ -1377,12 +1405,12 @@ export class LiveChat {
     return denyLine(card.requestId, message);
   }
 
-  addUser(text: string, queued: boolean, images = 0): void {
+  addUser(text: string, queued: boolean, images = 0, context?: string): void {
     // A new turn clears errors and notes from earlier ones; one queued behind a running turn leaves that turn's alone.
     if (!queued) {
       this.pieces = this.pieces.filter((p) => p.kind !== 'notice' && !(p.kind === 'permission' && p.state !== 'pending'));
     }
-    this.pieces.push({ kind: 'user', id: this.nextId++, text, images: images || undefined, queued: queued || undefined, sentAt: queued ? undefined : Date.now() });
+    this.pieces.push({ kind: 'user', id: this.nextId++, text, images: images || undefined, context: context || undefined, queued: queued || undefined, sentAt: queued ? undefined : Date.now() });
   }
 
   /**
@@ -2268,8 +2296,11 @@ export interface SessionChat {
   readonly active: boolean;
   /** When this chat last heard from its process; its own writes to the log are not another writer's. */
   readonly lastActivity: number;
-  /** `images` go with the message; only a CLI that takes them (Claude Code) is given any. */
-  send(text: string, images?: ChatImage[]): void;
+  /**
+   * `images` go with the message; only a CLI that takes them (Claude Code) is given any. So does `context`, the editor
+   * context's blocks (SA-345).
+   */
+  send(text: string, images?: ChatImage[], context?: SentContext): void;
   /**
    * The user's answer to a permission card, `scope` `session` (or `true`) for "Allow for this session" and `project` for
    * "Always allow"; false when nothing was waiting on it. A plan card is approved into `planMode` (SA-186), Ask me when
@@ -2822,12 +2853,13 @@ export class ClaudeChat implements SessionChat {
     return !!this.child || this.busy || this.queue.length > 0;
   }
 
-  send(text: string, images: ChatImage[] = []): void {
+  send(text: string, images: ChatImage[] = [], context?: SentContext): void {
     if (this.disposed || (!text.trim() && !images.length)) {
       return;
     }
-    this.live.addUser(text, this.busy || this.queue.length > 0 || !!this.closing, images.length);
-    this.queue.push(images.length ? { text, images } : { text });
+    const withContext = context?.blocks.length ? context : undefined;
+    this.live.addUser(text, this.busy || this.queue.length > 0 || !!this.closing, images.length, withContext?.label);
+    this.queue.push({ text, ...(images.length ? { images } : {}), ...(withContext ? { context: withContext.blocks, contextLabel: withContext.label } : {}) });
     this.opts.onChange();
     void this.pump();
   }
@@ -3220,7 +3252,7 @@ export class ClaudeChat implements SessionChat {
     const [message] = this.queue.splice(at, 1);
     this.early.set(id, message);
     this.opts.log(`Send now: a queued message went to the running turn (${this.queue.length} still queued).`);
-    this.write(userLine(message.text, message.images, message.composed));
+    this.write(messageLine(message));
     this.opts.onChange();
     return true;
   }
@@ -3367,7 +3399,7 @@ export class ClaudeChat implements SessionChat {
     this.heard = false;
     this.requests = new Map();
     this.live.markSent();
-    this.write(userLine(message.text, message.images, message.composed));
+    this.write(messageLine(message));
     this.opts.onChange();
   }
 
@@ -3596,7 +3628,7 @@ export class ClaudeChat implements SessionChat {
       return true;
     }
     if (resend) {
-      this.write(userLine(resend.text, resend.images, resend.composed));
+      this.write(messageLine(resend));
     }
     if (remote) {
       this.remoteWanted = true;

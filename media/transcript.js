@@ -342,6 +342,41 @@
     const chatBar = document.getElementById('chat-bar');
     // The pickers' toolbar inside the box (SA-213); it shows and hides with the status row above the box.
     const chatPickers = document.getElementById('chat-pickers');
+    // The editor context chip (SA-345, Claude Code's Chat here): the last editor's file and lines, which go with the
+    // next message. `editorCtx` is what the extension last said ({ id, label, title }, or null); × hides it until
+    // the file or selection changes (a new id) or a message is sent.
+    const contextBox = document.getElementById('composer-context');
+    let editorCtx = null;
+    let dismissedCtx = 0;
+    const contextShown = () => !!(contextBox && target === 'here' && editorCtx && editorCtx.id && editorCtx.id !== dismissedCtx);
+    /**
+     * Why the chip's context would not go with what the box holds now, or ''. A slash command takes none. Nor does a
+     * message with an `@` mention: Claude Code reads a mention only in a message of text alone, and the context makes it
+     * a list of blocks (docs/dev/claude-stream-json.md section 22).
+     */
+    const contextHeld = () => {
+      const text = input.value.trim();
+      if (text.startsWith('/')) return 'Not sent with a slash command.';
+      if (/(^|\s)@("[^"\n]+"|[^\s"]+)/.test(text)) return 'Not sent with an @ mention: Claude Code reads the mentioned file only in a message of text alone.';
+      return '';
+    };
+    /** The context goes with a Chat here message now: shown, not dismissed, and not held back by what was typed. */
+    const contextSent = () => contextShown() && !contextHeld();
+    function renderContext() {
+      if (!contextBox) return;
+      const show = contextShown();
+      const held = show ? contextHeld() : '';
+      contextBox.hidden = !show;
+      contextBox.innerHTML = show
+        ? `<span class="composer-context-chip${held ? ' held' : ''}" title="${esc(held || editorCtx.title || '')}"><i class="codicon codicon-file-code" aria-hidden="true"></i><span class="composer-context-label">${esc(editorCtx.label)}</span><button type="button" class="composer-context-dismiss" data-dismiss-context title="Don't send this with the message" aria-label="Don't send ${esc(editorCtx.label)} with the message"><i class="codicon codicon-close" aria-hidden="true"></i></button></span>`
+        : '';
+    }
+    contextBox?.addEventListener('click', (e) => {
+      if (!e.target.closest('button[data-dismiss-context]') || !editorCtx) return;
+      dismissedCtx = editorCtx.id;
+      renderContext();
+      input.focus();
+    });
     const chatMode = document.getElementById('chat-mode');
     const chatModel = document.getElementById('chat-model');
     const chatEffort = document.getElementById('chat-effort');
@@ -412,6 +447,7 @@
      * running whatever the target. Hidden, the box is as it is for any other target, the text and Send on one row.
      */
     function renderChat() {
+      renderContext();
       if (!chat || !chatBar) return;
       const s = chatStatus || {};
       syncRewind({ offered: !!s.rewindOffered, why: s.rewindWhy });
@@ -1409,7 +1445,16 @@
       setMenu(false);
       if (target === 'here') {
         const sent = images.length ? images.map((im) => ({ mediaType: im.mediaType, data: im.data })) : undefined;
-        vscode.postMessage({ command: 'chatSend', text, images: sent, permissionMode: modePick ? modePick.value : undefined, modeSeq: pendingMode ? pendingMode.seq : (chatStatus && chatStatus.modeSeq) || 0 });
+        // The editor context goes by the number of the snapshot its chip shows, so it is the one seen (SA-345). A slash
+        // command or an @ mention takes none (contextHeld); the extension checks that again.
+        vscode.postMessage({
+          command: 'chatSend',
+          text,
+          images: sent,
+          context: contextSent() ? editorCtx.id : undefined,
+          permissionMode: modePick ? modePick.value : undefined,
+          modeSeq: pendingMode ? pendingMode.seq : (chatStatus && chatStatus.modeSeq) || 0,
+        });
         return;
       }
       vscode.postMessage({ command: 'send', text, target, mode: mode(), pickModel: !!pickModel });
@@ -1838,6 +1883,7 @@
       saveDraft();
       renderSlash();
       renderMention();
+      renderContext();
     });
     input.addEventListener('keydown', (e) => {
       if (slashKey(e) || mentionKey(e)) return;
@@ -1868,6 +1914,9 @@
         sending = false;
         pending = null;
         held = false;
+        // A chip dismissed for that message shows again for the next one.
+        dismissedCtx = 0;
+        renderContext();
         saveDraft();
         note('');
         renderImages();
@@ -1895,6 +1944,10 @@
         held = false;
         grow();
         input.focus();
+      } else if (e.data?.type === 'editorContext') {
+        // The last editor's file and lines changed, or the setting was turned off (no id): the chip follows.
+        editorCtx = e.data.id ? { id: e.data.id, label: String(e.data.label || ''), title: String(e.data.title || '') } : null;
+        renderContext();
       } else if (e.data?.type === 'chatLive') {
         renderLive(e.data.html);
         if (typeof e.data.todos === 'string') renderTodos(e.data.todos);

@@ -603,6 +603,11 @@
           "default": true,
           "markdownDescription": "Show a notification when a **Chat here** reply finishes, or when a permission, plan or question card is waiting for you, while its transcript tab is not the active tab of a focused window. The notification's **Show** button brings the tab back. A turn you stopped yourself is not notified."
         },
+        "claudeSessions.chatEditorContext": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Send the open file and the selected lines with a **Chat here** message in a Claude Code session, as Claude Code's own VS Code integration does. A chip above the message box shows what goes, and its **×** leaves it out of the next message. What is sent: the file's path, and for a selection its line numbers and its text, up to 20,000 characters. Nothing is sent with a slash command or a message with an `@` mention."
+        },
         "claudeSessions.apiSpendLimitUsd": {
           "type": "number",
           "default": 0,

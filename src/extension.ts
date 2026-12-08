@@ -603,6 +603,9 @@ export function activate(context: vscode.ExtensionContext): void {
       if (e.affectsConfiguration(`${CONFIG}.continueInNewSessionTarget`)) {
         transcripts.applyContinueTarget();
       }
+      if (e.affectsConfiguration(`${CONFIG}.chatEditorContext`)) {
+        transcripts.applyEditorContextSetting();
+      }
       if (e.affectsConfiguration(`${CONFIG}.sources`)) {
         applySources();
       }

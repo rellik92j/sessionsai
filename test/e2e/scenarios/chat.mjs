@@ -6056,6 +6056,83 @@ const SCENARIOS = [
     },
   },
   {
+    // SA-345: the last editor's file and selected lines go with a Chat here message, shown first as a chip in the box.
+    name: 'chat-editor-context',
+    prompt: 'E2E the editor context chip',
+    async run(ctx) {
+      const name = 'editor-context-demo.js';
+      const file = path.join(ctx.s.work, name);
+      writeFileSync(file, 'const first = 1;\nconst second = 2;\nconst third = 3;\nconst fourth = 4;\n');
+      // Off in the sandbox (so no other scenario's message carries a block), on for this one, and off again after.
+      await setSetting(ctx, 'claudeSessions.chatEditorContext', true);
+      try {
+        const frame = await openTranscript(ctx);
+        await chatHere(frame);
+        const since = eventMark(ctx);
+        // Open the file with Quick Open, put the cursor on line 2 and take two lines with Shift+Down: the selection ends
+        // at the start of line 4, so it covers lines 2 and 3.
+        await openCommandPalette(ctx.page);
+        await ctx.page.keyboard.press('Backspace');
+        await ctx.page.keyboard.type(name);
+        await ctx.page.locator('.quick-input-list .monaco-list-row', { hasText: name }).first().waitFor({ state: 'visible', timeout: 10_000 });
+        await ctx.page.keyboard.press('Enter');
+        const editorTab = ctx.page.locator('.tabs-container .tab', { hasText: name }).first();
+        await editorTab.waitFor({ state: 'visible', timeout: 10_000 });
+        // A click on line 2 gives the editor the keyboard, whatever had it; Home goes to the line's start.
+        await ctx.page.locator('.quick-input-widget .quick-input-box input').first().waitFor({ state: 'hidden', timeout: 10_000 });
+        await ctx.page.locator('.monaco-editor .view-line', { hasText: 'const second = 2;' }).first().click();
+        await waitFor('the cursor to be on line 2', async () => /Ln 2, Col \d+/.test((await ctx.page.locator('.statusbar').first().innerText()) || ''), 10_000);
+        await ctx.page.keyboard.press('Home');
+        await ctx.page.keyboard.press('Shift+ArrowDown');
+        await ctx.page.keyboard.press('Shift+ArrowDown');
+        // The status bar shows the selection ("(… selected)") once the editor has it.
+        await waitFor('the two lines to be selected', async () => /\(\d+ selected\)/.test((await ctx.page.locator('.statusbar').first().innerText()) || ''), 10_000);
+        // Back to the transcript tab: it is a webview, so no text editor is active there, and the chip keeps the last one.
+        await tab(ctx).click();
+        const chip = async () =>
+          (await transcript(ctx)).$eval('#composer-context', (el) => (el.hidden ? '' : el.querySelector('.composer-context-label')?.textContent || ''));
+        await waitFor('the chip to name the file and lines', async () => (await chip()) === `${name}:2-3`, 10_000);
+
+        // Sent: the typed text, then Claude Code's own selection block with the lines' text.
+        await send(await transcript(ctx), 'Explain these lines');
+        const block = `<ide_selection>The user selected the lines 2 to 3 from ${name}:\nconst second = 2;\nconst third = 3;\n\n\nThis may or may not be related to the current task.</ide_selection>`;
+        const started = await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.i >= since && e.text.startsWith('Explain these lines'), 15_000);
+        assert(started.text === `Explain these lines${block}`, `the turn's text: ${JSON.stringify(started.text)}`);
+        await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.i >= since && e.how === 'completed', 30_000);
+        // The bubble shows the text and a chip, not the block, once the log has it too.
+        await waitFor('the logged bubble to show the chip', async () =>
+          (await transcript(ctx)).evaluate(
+            (label) => [...document.querySelectorAll('.msg.user:not(.chat-pending) .prompt-context-chip')].some((el) => el.textContent === label),
+            `${name}:2-3`,
+          ), 20_000);
+        const shown = await (await transcript(ctx)).evaluate(() => document.querySelector('#transcript, main, body').innerText);
+        assert(!/ide_selection|may or may not be related/.test(shown), 'the block shows as text');
+        assert((await chip()) === `${name}:2-3`, 'the chip did not come back for the next message');
+
+        // × leaves it out of the next message, and it is back once that one has gone.
+        await click(ctx, '#composer-context button[data-dismiss-context]');
+        await waitFor('the chip to go', async () => (await chip()) === '', 5_000);
+        const before = eventMark(ctx);
+        await send(await transcript(ctx), 'And once more, plainly');
+        const second = await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.i >= before, 15_000);
+        assert(second.text === 'And once more, plainly', `the second turn's text: ${JSON.stringify(second.text)}`);
+        await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.i >= before && e.how === 'completed', 30_000);
+        await waitFor('the chip to come back after the send', async () => (await chip()) === `${name}:2-3`, 10_000);
+
+        // Closing the file's tab (its only one) clears the chip: back on the transcript tab, nothing is left to send.
+        await editorTab.click();
+        await ctx.page.locator('.monaco-editor .view-line', { hasText: 'const first = 1;' }).first().click();
+        await ctx.page.keyboard.press('Control+W');
+        await editorTab.waitFor({ state: 'detached', timeout: 10_000 });
+        await tab(ctx).click();
+        await waitFor('the chip to go once the file is closed', async () => (await chip()) === '', 8_000);
+      } finally {
+        await setSetting(ctx, 'claudeSessions.chatEditorContext', false);
+        rmSync(file, { force: true });
+      }
+    },
+  },
+  {
     name: 'mention-menu-keyboard',
     prompt: 'E2E the @ menu with the keyboard',
     async run(ctx) {
