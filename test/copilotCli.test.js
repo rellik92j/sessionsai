@@ -160,8 +160,9 @@ test('facts: a skill counts when the session called it, not when it was only loa
 
 // A session with skill records (synthetic text). Seen in the Copilot CLI 1.0.122 probe: the `skill` tool calls that
 // succeed (call_skill_1, call_skill_2) with their execution_start/complete records, `skill.invoked` with trigger
-// `agent-invoked`, `skill.invoked_ref`, and `skill.context_delivered_ref`. From the 1.0.121 schema only, never seen
-// in a log: the `user-invoked` and `context-load` skill.invoked records, the inline `skill.context_delivered`, and
+// `agent-invoked`, `skill.invoked_ref`, and `skill.context_delivered_ref`. A `user-invoked` skill.invoked was seen
+// later in a real interactive session (copilot-cli-typed-skills has its order). From the 1.0.121 schema only, never
+// seen in a log: the `context-load` skill.invoked record, the inline `skill.context_delivered`, and
 // `session.skills_loaded` (ephemeral, so not on disk). Assumed: the failed call call_skill_3 (`success: false` +
 // `error`), since the probe never asked for a skill that does not exist.
 const skillsDir = path.join(__dirname, 'fixtures', 'copilot-cli-skills');
@@ -399,8 +400,11 @@ test('plugin skills: a record that cannot be paired renames nothing and breaks n
 
 test('skills: the details panel counts a skill tool call only once it succeeds', () => {
   const { collectInsights } = require('../out/insights');
-  // house-notes: two successful calls. missing-skill: success false, so not listed.
-  assert.deepEqual(collectInsights(parseCopilotTranscript(skillsEvents)).skills, [{ name: 'house-notes', count: 2 }]);
+  // house-notes: two successful calls. missing-skill: success false, so not listed. typed-skill: the user typed it.
+  assert.deepEqual(collectInsights(parseCopilotTranscript(skillsEvents)).skills, [
+    { name: 'house-notes', count: 2 },
+    { name: 'typed-skill', count: 1 },
+  ]);
   const call = (id, skill) => ev('assistant.message', { toolRequests: [{ toolCallId: id, name: 'skill', arguments: { skill } }] });
   const done = (id, data) => ev('tool.execution_complete', { toolCallId: id, ...data });
   const entries = parseCopilotTranscript(
@@ -430,6 +434,148 @@ test('skills: the details panel counts a skill tool call only once it succeeds',
     jsonl(ev('assistant.message', { toolRequests: [{ toolCallId: 'v', name: 'view', arguments: { path: 'a.md' } }] }), done('v', { success: true, toolTelemetry: { properties: { found: 'false' } } })),
   );
   assert.equal(other[0].parts[0].result.isError, false);
+});
+
+// The details panel's Skills section for Copilot CLI. A real interactive 1.0.122 session logs a typed /name's
+// `user-invoked` skill.invoked before its prompt, after the previous answer and an agent-sourced user.message (see
+// docs/dev/copilot-chat.md, "Skill records"). The fixture below (real event shapes, synthetic text) has that order,
+// the record after its prompt as well, and the hidden `source: "skill-<name>"` user.message the schema describes.
+const { collectInsights } = require('../out/insights');
+const skillCounts = (entries) => Object.fromEntries(collectInsights(entries).skills.map((s) => [s.name, s.count]));
+
+test('details panel: a user-invoked Copilot skill is listed once per prompt, a model-loaded one per tool call', () => {
+  const entries = parseCopilotTranscript(skillsEvents);
+  assert.deepEqual(
+    entries.filter((e) => e.typedSkill).map((e) => [e.parts[0].text, e.typedSkill]),
+    [['/typed-skill go', 'typed-skill']],
+  );
+  const ins = collectInsights(entries);
+  // house-notes: two skill tool calls (agent-invoked; its skill.invoked records add nothing). missing-skill failed,
+  // so it is not listed. Not the available, preloaded or malformed ones.
+  assert.deepEqual(skillCounts(entries), { 'house-notes': 2, 'typed-skill': 1 });
+  assert.deepEqual(ins.commands.map((c) => c.name).sort(), ['/house-notes', '/typed-skill']);
+});
+
+test('details panel: typed skills in either order, once each, and never from a subagent or a replay', () => {
+  const typedEvents = fs.readFileSync(path.join(__dirname, 'fixtures', 'copilot-cli-typed-skills', 'events.jsonl'), 'utf8');
+  const entries = parseCopilotTranscript(typedEvents);
+  assert.deepEqual(
+    entries.filter((e) => e.typedSkill).map((e) => [e.parts[0].text, e.typedSkill]),
+    [
+      // The record after its prompt.
+      ['/draft-reply first', 'draft-reply'],
+      // A skill.invoked_ref logged before its prompt, with the hidden skill message after it.
+      ['/draft-reply again', 'draft-reply'],
+      // After the hidden skill message, past a subagent's, a replayed and a model-loaded record; trimmed; the
+      // second user-invoked record for the same prompt is not added.
+      ['/tidy-notes now', 'tidy-notes'],
+      // Held past an inter-agent message (`source: "agent-<id>"`, no agentId) to the prompt the user typed.
+      ['/relay-skill go', 'relay-skill'],
+      // The real interactive order: an answered prompt, a subagent's agent-sourced message and answer, a
+      // session.resume, the record, the subagent's end, then its prompt.
+      ['/plan-trip to the coast', 'plan-trip'],
+      // A plugin's skill, under the name a user types (as skill: has it).
+      ['/note-kit:tidy go', 'note-kit:tidy'],
+      // Followed by a failed call of the same name, which counts nowhere, so the typed skill stays.
+      ['/retry-skill go', 'retry-skill'],
+    ],
+  );
+  // both-ways and case-skill: the same use also logged a successful skill tool call, so it counts once, from the
+  // call (for case-skill the names differ in case and spaces). late-skill: no prompt came after it.
+  assert.deepEqual(skillCounts(entries), {
+    'draft-reply': 2,
+    'tidy-notes': 1,
+    'both-ways': 1,
+    'relay-skill': 1,
+    'case-skill': 1,
+    'plan-trip': 1,
+    'note-kit:tidy': 1,
+    'retry-skill': 1,
+  });
+});
+
+test('details panel: the real interactive order attaches a typed Copilot skill to its /name prompt', () => {
+  const typedEvents = fs.readFileSync(path.join(__dirname, 'fixtures', 'copilot-cli-typed-skills', 'events.jsonl'), 'utf8');
+  const entries = parseCopilotTranscript(typedEvents);
+  const agentMsg = entries.find((e) => e.role === 'user' && e.parts[0].text === 'The survey found three files.');
+  const prompt = entries.find((e) => e.role === 'user' && e.parts[0].text === '/plan-trip to the coast');
+  assert.ok(agentMsg && prompt);
+  assert.equal(agentMsg.typedSkill, undefined, "not the subagent's message before the record");
+  assert.equal(prompt.typedSkill, 'plan-trip');
+  // Not the answered prompt that started the subagent.
+  const answered = entries.find((e) => e.role === 'user' && e.parts[0].text === 'Survey the notes folder.');
+  assert.ok(answered);
+  assert.equal(answered.typedSkill, undefined);
+});
+
+test('details panel: a typed Copilot skill is dropped only for a successful call of the same skill, in any spelling', () => {
+  const typed = (data) => ev('skill.invoked', { trigger: 'user-invoked', source: 'project', ...data });
+  const prompt = (content) => ev('user.message', { content });
+  const call = (id, skill) => ev('assistant.message', { toolRequests: [{ toolCallId: id, name: 'skill', arguments: { skill } }] });
+  const done = (id, data = { success: true }) => ev('tool.execution_complete', { toolCallId: id, ...data });
+  const counts = (...recs) => skillCounts(parseCopilotTranscript(jsonl(...recs)));
+  // A failed call (success false, or found "false") leaves the typed skill counted once.
+  assert.deepEqual(counts(typed({ name: 'a' }), prompt('/a'), call('x', 'a'), done('x', { success: false, error: 'no' })), { a: 1 });
+  assert.deepEqual(
+    counts(typed({ name: 'a' }), prompt('/a'), call('x', 'A'), done('x', { success: true, toolTelemetry: { properties: { found: 'false' } } })),
+    { a: 1 },
+  );
+  // A call still running has not loaded anything either.
+  assert.deepEqual(counts(typed({ name: 'a' }), prompt('/a'), call('x', 'a')), { a: 1 });
+  // A successful call counts the use, once.
+  assert.deepEqual(counts(typed({ name: ' a ' }), prompt('/a'), call('x', 'A'), done('x')), { A: 1 });
+  // A typed plugin skill and a call with its short name, renamed by its agent-invoked record: one use, under the
+  // plugin name.
+  const plugin = { source: 'plugin', pluginName: 'kit' };
+  assert.deepEqual(
+    counts(
+      typed({ name: 'tidy', ...plugin }),
+      prompt('/kit:tidy'),
+      call('x', 'tidy'),
+      done('x'),
+      ev('skill.invoked', { trigger: 'agent-invoked', name: 'tidy', ...plugin }),
+    ),
+    { 'kit:tidy': 1 },
+  );
+  // ... and a call that names it in full, with no record to rename it.
+  assert.deepEqual(counts(typed({ name: 'tidy', ...plugin }), prompt('/kit:tidy'), call('x', 'Kit:Tidy'), done('x')), { 'Kit:Tidy': 1 });
+  // A call of another skill does not cancel the typed one.
+  assert.deepEqual(counts(typed({ name: 'tidy', ...plugin }), prompt('/kit:tidy'), call('x', 'other'), done('x')), { 'kit:tidy': 1, other: 1 });
+});
+
+test('details panel: a Copilot user.message with any source is shown but never takes a typed skill', () => {
+  const typedEvents = fs.readFileSync(path.join(__dirname, 'fixtures', 'copilot-cli-typed-skills', 'events.jsonl'), 'utf8');
+  const entries = parseCopilotTranscript(typedEvents);
+  const relay = entries.find((e) => e.role === 'user' && e.parts[0].text === 'Report back to the lead.');
+  assert.ok(relay, 'the agent-sourced message still shows in the transcript');
+  assert.equal(relay.typedSkill, undefined);
+  for (const e of entries.filter((x) => x.role === 'user' && x.parts[0].text.startsWith('<skill-context'))) {
+    assert.equal(e.typedSkill, undefined);
+  }
+});
+
+test('details panel: a typed Copilot skill and its tool call match trimmed and in any case', () => {
+  const typedEvents = fs.readFileSync(path.join(__dirname, 'fixtures', 'copilot-cli-typed-skills', 'events.jsonl'), 'utf8');
+  const entries = parseCopilotTranscript(typedEvents);
+  const prompt = entries.find((e) => e.role === 'user' && e.parts[0].text === '/Case-Skill go');
+  assert.ok(prompt);
+  // The record says " Case-Skill ", the tool call "case-skill": one use, so the prompt carries no typedSkill.
+  assert.equal(prompt.typedSkill, undefined);
+  assert.equal(skillCounts(entries)['Case-Skill'], undefined);
+});
+
+test('details panel: a Copilot log with no user-invoked record gives the same insights as before', () => {
+  const withoutTyped = skillsEvents
+    .split('\n')
+    .filter((l) => !l.includes('"user-invoked"'))
+    .join('\n');
+  const before = collectInsights(parseCopilotTranscript(withoutTyped));
+  const after = collectInsights(parseCopilotTranscript(skillsEvents));
+  assert.deepEqual({ ...after, skills: after.skills.filter((s) => s.name !== 'typed-skill') }, before);
+  assert.equal(after.skills.length, before.skills.length + 1);
+  for (const log of [events, factsEvents]) {
+    assert.ok(!parseCopilotTranscript(log).some((e) => 'typedSkill' in e));
+  }
 });
 
 test('facts: a failed git commit is not counted, a successful one is', () => {

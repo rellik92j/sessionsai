@@ -247,7 +247,8 @@ export interface TranscriptEntry {
   images?: LoggedImage[];
   /**
    * On a slash command the user typed: the skill it loaded, by name ("ship-change" for `/ship-change …`), when the
-   * next record is the skill's load (see isTypedSkillLoad). Built-ins such as /clear load none (Claude Code only).
+   * next record is the skill's load (see isTypedSkillLoad). Built-ins such as /clear load none. Copilot CLI sets it
+   * from a `user-invoked` `skill.invoked` record (see parseCopilotTranscript).
    */
   typedSkill?: string;
 }

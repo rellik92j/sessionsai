@@ -57,7 +57,7 @@ export interface SessionInsights {
   todos: Todo[];
   /**
    * Skills loaded successfully with the Skill tool (a call with an error result, or none yet, is left out) or typed by
-   * the user as /name (Claude Code), with how often.
+   * the user as /name (Claude Code and Copilot CLI), with how often.
    */
   skills: { name: string; count: number }[];
   /** Slash commands typed as prompts ("/model", "/start-change …"), by name. */
