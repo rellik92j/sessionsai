@@ -919,19 +919,25 @@ const warmLog = (prompt, tall) => (log) => {
  * Makes the seeded session's last request two minutes old again, as of now. The logs are seeded when the run starts, so
  * in a long run the cache has aged by the time a scenario reads the 30-minute row ("no refresh needed in that time"
  * needs more than 30 minutes left). The menu reads the extension's own copy of the session, not the page, so this waits
- * for the sidebar's card to show the new time before it returns. Call it before opening the transcript.
+ * for the sidebar's card to show this very request's time before it returns. Call it before opening the transcript.
+ *
+ * The wait has to be for this request and not merely a recent one: early in a run the seeded request is recent too, so
+ * such a wait passes before the extension has read the new line. Keep-warm notes the last request when it starts, and a
+ * request it reads after that counts as the next real turn: one that wrote its cache and read none, so the tile says the
+ * turn "did not read its context from the cache" in place of the stop note (SA-267).
  */
 async function freshenWarmLog(ctx) {
   const log = logs.get(ctx.id);
   const from = log.lines.length;
-  log.text((Date.now() - 2 * 60_000 - log.start) / 1000, 'Ready.', {
+  const rec = log.text((Date.now() - 2 * 60_000 - log.start) / 1000, 'Ready.', {
     usage: { input_tokens: 10, output_tokens: 50, cache_read_input_tokens: 0, cache_creation_input_tokens: 120_000, cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 120_000 } },
   });
   log.flush(ctx.s, from);
+  const at = Date.parse(rec.timestamp);
   const side = await sidebar(ctx);
   await waitFor(
     "the sidebar card to show the session's new last request",
-    async () => side.$eval(`.card[data-id$=":${ctx.id}"] time[data-t]`, (t, now) => Number(t.dataset.t) > now - 10 * 60_000, Date.now()).catch(() => false),
+    async () => side.$eval(`.card[data-id$=":${ctx.id}"] time[data-t]`, (t, at) => Number(t.dataset.t) >= at, at).catch(() => false),
     20_000,
   );
 }
