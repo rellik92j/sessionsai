@@ -6227,13 +6227,48 @@ test('a temp folder with characters a shell acts on is refused before Send (with
     assert.equal(written(), 0);
     assert.deepEqual(state.errors, []);
 
-    // With the session's Chat here tab mid-reply, the refusal ends nothing: no Wait/Stop question, the reply runs on.
+    // With the session's terminal still open, Send puts even a quoted message on the clipboard: no folder is typed, so
+    // the temp folder is not checked.
+    const copied = [];
+    vscode.env.clipboard.writeText = async (text) => copied.push(text);
+    assert.equal(await send('next please'), true);
+    const live = state.terminals.at(-1).terminal;
+    assert.equal(live.exitStatus, undefined, 'the terminal is still open');
+    r = await run(() => send('Say "again"'), [undefined, undefined]);
+    assert.equal(r.ok, true);
+    assert.equal(r.t, undefined, 'no new terminal');
+    assert.deepEqual(copied, ['Say "again"']);
+    assert.equal(written(), 0, 'no message file');
+    assert.deepEqual(state.errors, []);
+
+    // The Chat here tab is mid-reply and the terminal closes while Send asks to stop it: the folder, not checked while
+    // the terminal was open, is checked then, so nothing is typed.
     state.config.copilotCommand = process.execPath;
     await state.commands['claudeSessions.openTranscript']({ sessionKey: `copilot-cli:${ID}` });
     const panel = state.panels.at(-1);
-    state.panelPosts.length = 0;
-    await panel.onMessage({ command: 'chatSend', text: 'slow one', permissionMode: 'read' });
-    await waitFor(() => spawned.length === 1 && state.panelPosts.filter((m) => m.type === 'chatState').at(-1)?.busy, 'the Chat here turn to start');
+    const replying = async (n) => {
+      state.panelPosts.length = 0;
+      await panel.onMessage({ command: 'chatSend', text: `slow ${n}`, permissionMode: 'read' });
+      await waitFor(() => spawned.length === n && state.panelPosts.filter((m) => m.type === 'chatState').at(-1)?.busy, 'the Chat here turn to start');
+    };
+    // The tab will not start a turn while the terminal has the session, so the terminal is closed for that, then counted
+    // as open again: the state Send sees if the terminal's end has not been reported yet.
+    live.exitStatus = { code: 0 };
+    await replying(1);
+    live.exitStatus = undefined;
+    warnings.length = 0;
+    answer = (_m, items) => ((live.exitStatus = { code: 0 }), items.find((i) => i === 'Stop It Now'));
+    r = await run(() => send('Say "late"'), [undefined, undefined]);
+    answer = undefined;
+    assert.equal(r.ok, false);
+    assert.equal(r.t, undefined, 'no terminal');
+    assert.equal(written(), 0, 'no message file');
+    assert.match(state.errors.pop(), refusal);
+    assert.equal(warnings.length, 1, 'asked to stop the reply');
+    await waitFor(() => !alive(spawned[0]), 'the turn to be stopped', 15000);
+
+    // With the session's Chat here tab mid-reply, the refusal ends nothing: no Wait/Stop question, the reply runs on.
+    await replying(2);
     answer = (_m, items) => items.find((i) => i === 'Stop It Now');
     warnings.length = 0;
     r = await run(() => send('x'.repeat(501)), [undefined, undefined]);
@@ -6244,9 +6279,9 @@ test('a temp folder with characters a shell acts on is refused before Send (with
     assert.match(state.errors.pop(), refusal);
     assert.deepEqual(warnings, [], 'the chat is not asked to end');
     await new Promise((res) => setTimeout(res, 200));
-    assert.ok(alive(spawned[0]), 'the reply runs on');
+    assert.ok(alive(spawned[1]), 'the reply runs on');
     await panel.onMessage({ command: 'chatStop' });
-    await waitFor(() => !alive(spawned[0]), 'the turn to be stopped', 15000);
+    await waitFor(() => !alive(spawned[1]), 'the turn to be stopped', 15000);
     state.config.copilotCommand = 'copilot';
 
     // Continue in New Session with Tool or Model, to GitHub Copilot CLI: refused before the log is read.

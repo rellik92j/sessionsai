@@ -172,11 +172,23 @@ test('a handoff folder is typed into a shell only when no character in its path 
   }
   // The decomposed form of an accented letter (e + U+0301) is a letter and a mark, so it is accepted as it is.
   assert.equal(unsafeShellPath('C:\\Users\\Jose\u0301\\Temp', true), undefined);
-  const bad = ['$', '%', '!', '`', '"', '&', '|', '^', '<', '>', ';', ',', '=', '*', '?', '{', '}', '\r', '\n', '\t', '\0', '\u201C', '\u2019', '\u02BA', '\u0300', '\u01C3', '\u01C0', '\u02C6', '\u030E', '\u200D'];
+  const bad = ['$', '%', '!', '`', '"', '&', '|', '^', '<', '>', ';', ',', '=', '*', '?', '{', '}', '\r', '\n', '\t', '\0', '\u201C', '\u2019', '\u02BA', '\u0300', '\u01C3', '\u01C0', '\u02C6', '\u030E', '\u02CB', '\u0302', '\u200D'];
   for (const ch of bad) {
     for (const windows of [true, false]) {
       assert.equal(unsafeShellPath(`C:\\Users\\a${ch}b\\Temp`.replace(/\\/g, windows ? '\\' : '/'), windows), ch, `${JSON.stringify(ch)} windows=${windows}`);
     }
+  }
+  // Only the modifier letters that best-fit to a shell character are refused: the ʻokina U+02BB in a Hawaiian name, and
+  // the rest of the family, pass.
+  assert.equal(unsafeShellPath('C:\\Users\\Ka\u02BBiulani\\AppData\\Local\\Temp\\claude-sessions-handoffs', true), undefined);
+  for (const cp of [0x02b9, 0x02bb, 0x02bc, 0x02bd, 0x02be, 0x02bf, 0x02c1, 0x02c7, 0x02c8, 0x02ca, 0x02cf]) {
+    assert.equal(unsafeShellPath(`/home/a${String.fromCodePoint(cp)}b`, false), undefined, `U+${cp.toString(16)}`);
+  }
+  // Marks and letters only OEM code pages best-fit to `"`, `^`, `,` or a tab: refused on Windows, kept elsewhere, so a
+  // decomposed ü (u + U+0308) in a macOS path still passes.
+  for (const ch of ['\u0306', '\u0308', '\u030C', '\u0327', '\u20DD', '\u3007']) {
+    assert.equal(unsafeShellPath(`C:\\Users\\u${ch}b\\Temp`, true), ch, `U+${ch.codePointAt(0).toString(16)} windows`);
+    assert.equal(unsafeShellPath(`/Users/u${ch}b/tmp`, false), undefined, `U+${ch.codePointAt(0).toString(16)} posix`);
   }
   // The first offending character is the one named.
   assert.equal(unsafeShellPath('C:\\Users\\a%b$c\\Temp', true), '%');
@@ -223,6 +235,9 @@ test('Continue in Copilot CLI: letters that best-fit to shell characters on an A
   // A decomposed accent is composed first, so the letter survives; other marks are kept.
   assert.equal(copilotSessionName('Café à la carte'), 'Continued: Café à la carte');
   assert.equal(copilotSessionName('हिन्दी'), 'Continued: हिन्दी', 'marks a script needs are kept');
+  // A stray diaeresis U+0308 best-fits to `"` on OEM code pages 437 and 862, so it goes; one that composes stays.
+  assert.equal(copilotSessionName('7̈Y'), 'Continued: 7 Y');
+  assert.equal(copilotSessionName('naïve über'), 'Continued: naïve über');
 });
 
 test('Continue in Copilot CLI: variation selectors and zero-width joiners leave nothing behind', () => {
