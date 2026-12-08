@@ -108,7 +108,7 @@ import { renderMarkdown } from './markdown';
 import { projectName, projectPath, SessionModel } from './model';
 import { PermissionDiffs } from './permissionDiff';
 import { diffFile } from './proposedEdit';
-import { imagesLabel, LoggedImage, LOGGED_IMAGE_TYPES, parseTranscript, SessionInfo, SubagentRun, TranscriptEntry, TranscriptPart, TurnStats } from './sessionParser';
+import { AutoOnlyState, autoOnlyHolds, imagesLabel, LoggedImage, LOGGED_IMAGE_TYPES, parseTranscript, SessionInfo, SubagentRun, TranscriptEntry, TranscriptPart, TurnStats } from './sessionParser';
 import { findSubagentRun, readNestedRuns, readSubagentRuns, runParent } from './sessionStore';
 import { commandsFromInitialize, fallbackReported, loadReported, ReportedCommands, sameReported, SlashCommand, slashMenu, storedKinds, storedNewest, storeReported, withMcpPrompts } from './slashCommands';
 import { skillFolders } from './skillFolders';
@@ -247,10 +247,11 @@ interface TranscriptTab {
   /** Copilot CLI only (SA-334): the model it refused on the last pick that was sent, for the picker's tooltip. */
   chatModelRefused?: string;
   /**
-   * Copilot CLI only (SA-371): this tab's chat says the account may allow only Auto (CopilotChat.autoOnly), or no longer
-   * does. Unset until a chat here says either; the session log's autoOnly stands in until then.
+   * Copilot CLI only (SA-371): what this tab's chat last said of refused models and Auto (its AutoOnlyState, and
+   * whether the account may allow only Auto), with the session log's state as it stood then (autoOnlyLogKey). Unset
+   * until a chat here says something; the log stands in until then, and again once a reload changes its state.
    */
-  chatAutoOnly?: boolean;
+  chatAutoOnly?: { state: AutoOnlyState; on: boolean; log: string };
   /**
    * Copilot CLI only (SA-355): the model ids typed in this tab's picker (Other model…), offered in its list for as long
    * as the tab is open. One Copilot CLI refuses leaves the list.
@@ -634,6 +635,32 @@ function pickCopilotModel(tab: TranscriptTab, model: unknown): boolean {
     tab.notice = unsafeCopilotModel(model);
   }
   return false;
+}
+
+/** The session log's side of SA-371 as one string, so a tab can tell when a reload of the log changed it. */
+function autoOnlyLogKey(session: SessionInfo): string {
+  const s = session.autoOnlyState;
+  return [s?.explicitRefused, s?.autoWorked, autoOnlyHolds(s, session.refusedModels)].map((v) => (v ? 1 : 0)).join('');
+}
+
+/**
+ * SA-371, Copilot CLI only: what a tab goes by for "the account may allow only Auto" (the state its next chat starts
+ * from, and whether the picker says so). Its own chat's last word stands while the session log's state is still what
+ * it was when the chat said it. Once a reload has changed the log's state (a turn that ran in a terminal, say), the
+ * newer log wins: the tab's word is dropped, and a chat the tab still has takes the log's state too.
+ */
+function tabAutoOnly(tab: TranscriptTab): { state?: AutoOnlyState; on: boolean } {
+  const own = tab.chatAutoOnly;
+  if (own && own.log === autoOnlyLogKey(tab.session)) {
+    return own;
+  }
+  if (own) {
+    tab.chatAutoOnly = undefined;
+    if (tab.chat instanceof CopilotChat) {
+      tab.chat.syncAutoOnly(tab.session.autoOnlyState);
+    }
+  }
+  return { state: tab.session.autoOnlyState, on: autoOnlyHolds(tab.session.autoOnlyState, tab.session.refusedModels) };
 }
 
 /**
@@ -2840,10 +2867,10 @@ export class TranscriptPanels {
               model: chatModelFlag(tab),
               // SA-368: a refusal never sends the chat back to a model the log already saw refused.
               refusedModels: session.refusedModels,
-              // SA-371: whether the account may allow only Auto, as this tab's last chat left it, else as the log says.
-              autoOnly: tab.chatAutoOnly ?? !!session.autoOnly,
-              onAutoOnly: (on) => {
-                tab.chatAutoOnly = on;
+              // SA-371: refused models and Auto, as this tab's last chat left them, unless the log has changed since.
+              autoOnlyState: tabAutoOnly(tab).state,
+              onAutoOnly: (state, on) => {
+                tab.chatAutoOnly = { state, on, log: autoOnlyLogKey(tab.session) };
               },
               onModelRefused: (refused, now) => {
                 // The tab's next chat must not start on it either: the pick is the chat's own again.
@@ -3263,7 +3290,7 @@ export class TranscriptPanels {
       copilotModelsState: catalog?.state,
       modelRefused: copilot ? tab.chatModelRefused : undefined,
       // SA-371: the account may allow only Auto, for a hint in the model list and the picker's tooltip.
-      modelAutoOnly: copilot ? (tab.chatAutoOnly ?? !!tab.session.autoOnly) || undefined : undefined,
+      modelAutoOnly: copilot ? tabAutoOnly(tab).on || undefined : undefined,
       // SA-355: the ids typed in this tab (Other model…), which its list keeps offering.
       copilotTyped: copilot ? (tab.chatModelsTyped ?? []) : undefined,
       terminalOut: this.terminalOut.has(sessionKey(tab.session)),

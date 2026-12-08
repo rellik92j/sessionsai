@@ -337,14 +337,23 @@ next message is refused too" hedge (the session now keeps the model just refused
 model, not only `auto`.
 
 **A hint when only Auto works (SA-371).** SA-357's test account allowed only Auto. The model picker says the account
-may allow only Auto (a note row above the list, and a tooltip line; the list itself is unchanged) while three things
-hold: a model other than `auto` was refused, a turn has gone through on `auto` since, and no turn has gone through on
-another model since. Auto known refused turns it off. The chat keeps this as `CopilotChat.autoOnly` (a turn's model is
-its `--model`, else its `session.resume` `selectedModel`; a Default turn with neither counts for nothing) and tells
-the tab through `onAutoOnly`. The parser gives `SessionInfo.autoOnly` by the same rule over the log, where a turn is a
-`confirm` on the session's model, so a tab opened later on such a session shows the hint at once. The tab's own value
-wins over the log's once a chat in it has decided, and it is cleared when the tab shows another session. It rests on
-the same inference as `refusedModels`: that a refusal reaches the log.
+may allow only Auto (a note row above the list, which the listbox names in `aria-describedby`, and a tooltip line; the
+list itself is unchanged) while three things hold: a model other than `auto` was refused, a turn has gone through on
+`auto` since, and no turn has gone through on another model since. Auto known refused turns it off.
+
+The state is two facts kept apart, `AutoOnlyState` (`explicitRefused`: a refusal stands; `autoWorked`: an Auto turn
+went through since), and `autoOnlyHolds` reads the hint from them and the refused models. Keeping them apart means a
+chat made again between a refusal and the first Auto turn still knows of the refusal. The chat keeps them (a turn's
+model is its `--model`, else its `session.resume` `selectedModel`; a Default turn with neither counts for nothing) and
+tells the tab through `onAutoOnly` whenever either changes. The parser gives `SessionInfo.autoOnlyState` by the same
+rule over the log, where a turn is a `confirm` on the session's model, so a tab opened later on such a session shows
+the hint at once. That a refusal reaches the log was observed, not inferred: SA-357's run with 1.0.122 (below) saw a
+refused `--model` turn's records reach the log with the same ids as on stdout.
+
+Which side wins: the tab keeps its chat's last word with the log's state as it stood then. The chat's word stands
+while the log's state is unchanged. Once a reload changes it (a turn that ran in a terminal resume, say), the newer log
+wins: the tab drops its word, a chat it still has takes the log's state (`syncAutoOnly`), and its next chat starts
+from the log. The tab's word is also dropped when the tab shows another session.
 
 ### What a refused model and a plain resume do (SA-357)
 

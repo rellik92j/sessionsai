@@ -2650,7 +2650,9 @@ const COPILOT_SCENARIOS = [
         await openChatPicker(frame, 'model');
         const got = await frame.$eval('#chat-pick-menu', (m) => ({
           hint: m.querySelector('.menu-hint')?.textContent || '',
-          hintRole: m.querySelector('.menu-hint')?.getAttribute('role') || '',
+          // A screen reader reads the note as the list's description (aria-describedby), and skips its icon.
+          describedBy: (m.getAttribute('aria-describedby') && document.getElementById(m.getAttribute('aria-describedby'))?.textContent) || '',
+          iconHidden: m.querySelector('.menu-hint .codicon')?.getAttribute('aria-hidden') === 'true',
           entries: [...m.querySelectorAll('button[data-pick]')].map((b) => b.dataset.value),
           focused: document.activeElement?.dataset?.value,
         }));
@@ -2671,7 +2673,7 @@ const COPILOT_SCENARIOS = [
       // entry, and the focus goes to an entry, not the note; the chip's tooltip says it too.
       await waitFor('the tooltip to say only Auto may work', async () => AUTO_ONLY.test((await chatPicker(await transcript(ctx), 'model')).title), 10_000);
       const only = await modelList();
-      assert(AUTO_ONLY.test(only.hint) && only.hintRole === 'note', `the note: ${JSON.stringify(only)}`);
+      assert(AUTO_ONLY.test(only.hint) && only.describedBy === only.hint && only.iconHidden, `the note: ${JSON.stringify(only)}`);
       assert(JSON.stringify(only.entries) === JSON.stringify(before.entries), `the list changed: ${JSON.stringify(before.entries)} to ${JSON.stringify(only.entries)}`);
       assert(only.focused === 'auto', `the focus is on ${JSON.stringify(only.focused)}`);
       // Another model goes through: the account allows more than Auto, and the note goes.
@@ -2682,7 +2684,7 @@ const COPILOT_SCENARIOS = [
       await waitFor('the third turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end' && e.how === 'completed').length === 2, 30_000);
       await waitFor('the tooltip to drop the note', async () => !AUTO_ONLY.test((await chatPicker(await transcript(ctx), 'model')).title), 10_000);
       const after = await modelList();
-      assert(!after.hint, `the note is still there: ${JSON.stringify(after)}`);
+      assert(!after.hint && !after.describedBy, `the note is still there: ${JSON.stringify(after)}`);
     },
   },
   {

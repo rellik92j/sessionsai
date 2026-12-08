@@ -4,7 +4,7 @@
 // ending with a `result`. Each turn appends to the same session log, so consecutive messages continue one session.
 // No VS Code imports here, so it can be unit-tested with plain Node.
 
-import { toolHint } from './sessionParser';
+import { AutoOnlyState, autoOnlyHolds, toolHint } from './sessionParser';
 import { ChatChild, ChatMessage, ChatStatus, ExecutableSpec, LiveChat, LivePiece, SessionChat } from './claudeChat';
 import { GROUP_KILL_GRACE_MS } from './copilotProcess';
 import { refusesModel } from './copilotCliParser';
@@ -564,12 +564,15 @@ export interface CopilotChatOptions {
   /** Models the session log already saw Copilot CLI refuse (SessionInfo.refusedModels): a refusal never goes back to one. */
   refusedModels?: string[];
   /**
-   * The session log already says the account may allow only Auto (SessionInfo.autoOnly), or this tab's earlier chat
-   * did: the chat starts with autoOnly on (SA-371).
+   * What the session log (SessionInfo.autoOnlyState), or this tab's earlier chat, says of refused models and Auto
+   * (SA-371): the chat starts from it. Both facts are kept, so a refusal no Auto turn has followed yet is not lost.
    */
-  autoOnly?: boolean;
-  /** autoOnly went on or off (SA-371): the tab's model picker shows or drops its hint. */
-  onAutoOnly?: (on: boolean) => void;
+  autoOnlyState?: AutoOnlyState;
+  /**
+   * The chat's AutoOnlyState changed (SA-371), with whether the account may allow only Auto now (autoOnly): the tab
+   * keeps both for its model picker's hint and its next chat.
+   */
+  onAutoOnly?: (state: AutoOnlyState, on: boolean) => void;
   spawn: CopilotSpawner;
   onChange: () => void;
   /** Messages taken back unsent (Stop, a process that would not start), for the message box. */
@@ -666,7 +669,8 @@ export class CopilotChat implements SessionChat {
     this.mode = opts.mode;
     this.model = opts.model || undefined;
     this.refused = new Set((opts.refusedModels ?? []).map((m) => m.trim().toLowerCase()).filter(Boolean));
-    this.explicitRefused = this.autoWorked = !!opts.autoOnly;
+    this.explicitRefused = !!opts.autoOnlyState?.explicitRefused;
+    this.autoWorked = !!opts.autoOnlyState?.autoWorked;
     this.clock = opts.clock ?? realClock;
   }
 
@@ -675,16 +679,31 @@ export class CopilotChat implements SessionChat {
    * no other model has, and Auto is not known refused. The model picker says so, and keeps its whole list.
    */
   get autoOnly(): boolean {
-    return this.explicitRefused && this.autoWorked && !this.refused.has('auto');
+    return autoOnlyHolds(this.autoOnlyState, this.refused);
   }
 
-  /** Runs `change` on the autoOnly state, and tells the tab when autoOnly went on or off. */
+  /** The two facts autoOnly is read from (SA-371), as a tab keeps them for its next chat. */
+  get autoOnlyState(): AutoOnlyState {
+    return { explicitRefused: this.explicitRefused, autoWorked: this.autoWorked };
+  }
+
+  /** Runs `change` on the autoOnly state, and tells the tab when either fact or autoOnly changed. */
   private updateAutoOnly(change: () => void): void {
-    const was = this.autoOnly;
+    const was = [this.explicitRefused, this.autoWorked, this.autoOnly];
     change();
-    if (this.autoOnly !== was) {
-      this.opts.onAutoOnly?.(this.autoOnly);
+    const now = [this.explicitRefused, this.autoWorked, this.autoOnly];
+    if (now.some((v, i) => v !== was[i])) {
+      this.opts.onAutoOnly?.(this.autoOnlyState, this.autoOnly);
     }
+  }
+
+  /**
+   * Takes the state from the session log again (SA-371): the log changed after this chat last said its own, so a turn
+   * that ran elsewhere (a terminal resume, say) counts too. Tells the tab nothing, since the tab read it from the log.
+   */
+  syncAutoOnly(state: AutoOnlyState | undefined): void {
+    this.explicitRefused = !!state?.explicitRefused;
+    this.autoWorked = !!state?.autoWorked;
   }
 
   get status(): ChatStatus {

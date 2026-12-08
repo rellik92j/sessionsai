@@ -12,6 +12,33 @@ export type TitleSource = 'custom' | 'ai' | 'prompt' | 'command' | 'none';
 /** Which tool wrote the session log. */
 export type SessionSource = 'claude' | 'copilot-cli' | 'vscode-chat';
 
+/**
+ * GitHub Copilot CLI only (SA-371): two facts about the models a session's account refused, kept apart so that a chat
+ * made again between a refusal and the first Auto turn after it still knows of the refusal.
+ */
+export interface AutoOnlyState {
+  /** A model other than Auto was refused, and no turn has gone through on a model other than Auto since. */
+  explicitRefused: boolean;
+  /** A turn has gone through on Auto since that refusal. */
+  autoWorked: boolean;
+}
+
+/**
+ * Whether the account may allow only Auto (SA-371): a model other than Auto was refused, an Auto turn has gone through
+ * since, no other model has, and Auto is not among the models known refused (`refused`, any case).
+ */
+export function autoOnlyHolds(state: AutoOnlyState | undefined, refused: Iterable<string> | undefined): boolean {
+  if (!state?.explicitRefused || !state.autoWorked) {
+    return false;
+  }
+  for (const m of refused ?? []) {
+    if (m.trim().toLowerCase() === 'auto') {
+      return false;
+    }
+  }
+  return true;
+}
+
 export interface SessionInfo {
   /** Raw session id, as the source's own resume command takes it. */
   id: string;
@@ -60,11 +87,11 @@ export interface SessionInfo {
    */
   refusedModels?: string[];
   /**
-   * GitHub Copilot CLI only: the account may allow only Auto (SA-371). A model other than Auto was refused, a turn
-   * then ran under Auto, no turn ran under another model after the refusal, and Auto is not in refusedModels. Unset
-   * otherwise. Chat here's model picker shows a hint while it holds.
+   * GitHub Copilot CLI only (SA-371): a model other than Auto was refused and no turn ran under one after it, and
+   * whether a turn has run under Auto since. Unset when no such refusal stands. `autoOnlyHolds` reads from it whether
+   * the account may allow only Auto, which Chat here's model picker says.
    */
-  autoOnly?: true;
+  autoOnlyState?: AutoOnlyState;
   /**
    * Claude Code only: the permission mode the session last ran in, as the CLI names it (`default`, `acceptEdits`,
    * `plan`, `auto`, `dontAsk`, `bypassPermissions`, or a name this build does not know), from the `permissionMode` its

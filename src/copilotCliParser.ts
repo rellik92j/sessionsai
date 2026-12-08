@@ -444,8 +444,9 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
   if (refused.size) {
     info.refusedModels = [...refused.values()];
   }
-  if (explicitRefused && autoWorked && !refused.has('auto')) {
-    info.autoOnly = true;
+  // Both facts, kept apart: a chat seeded from them still knows of a refusal that no Auto turn has followed yet.
+  if (explicitRefused) {
+    info.autoOnlyState = { explicitRefused, autoWorked };
   }
 
   info.changedFiles = [...changedFiles];

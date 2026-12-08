@@ -772,7 +772,9 @@
       if (!p) return;
       const html =
         `<div class="menu-label" role="presentation">${esc(p.chip.dataset.role)}</div>` +
-        (p.hint ? `<div class="menu-hint" role="note"><i class="codicon codicon-info"></i><span>${esc(p.hint)}</span></div>` : '') +
+        // A note is no option, so like the label it is presentation inside the listbox; the listbox points at it with
+        // aria-describedby, so a screen reader reads it as the list opens (SA-371).
+        (p.hint ? `<div class="menu-hint" id="chat-pick-hint" role="presentation"><i class="codicon codicon-info" aria-hidden="true"></i><span>${esc(p.hint)}</span></div>` : '') +
         p.entries
           .map((e, i) => {
             const on = e.value === p.value;
@@ -789,6 +791,8 @@
       const focused = pickMenu.contains(document.activeElement) ? document.activeElement.dataset.value : undefined;
       pickHtml = html;
       pickMenu.innerHTML = html;
+      if (p.hint) pickMenu.setAttribute('aria-describedby', 'chat-pick-hint');
+      else pickMenu.removeAttribute('aria-describedby');
       if (focused !== undefined) [...pickMenu.querySelectorAll('button:not([disabled])')].find((b) => b.dataset.value === focused)?.focus();
     }
 
@@ -815,6 +819,7 @@
       pickHtml = '';
       pickMenu.hidden = true;
       pickMenu.innerHTML = '';
+      pickMenu.removeAttribute('aria-describedby');
       p.chip.setAttribute('aria-expanded', 'false');
       if (refocus) p.chip.focus();
     }
