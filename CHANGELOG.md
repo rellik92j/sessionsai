@@ -6,7 +6,7 @@ Numbers in parentheses are the pull requests that made each change. Each version
 
 ## [0.5.0](https://github.com/rellik92j/sessionsai/releases/tag/v0.5.0) - 2026-12-07
 
-The first regular release since 0.4.17. It brings everything from the 0.5.100 to 0.5.104 previews, listed below as one set of changes from 0.4.17.
+The first regular release since 0.4.17. Below is everything that changed since 0.4.17, as one set of changes. It includes all that the 0.5.100 to 0.5.104 pre-releases brought, for anyone who stayed on regular releases.
 
 ### Added
 - **Pre-release versions.** SessionsAI has a pre-release channel. On its page in the Extensions view, select **Switch to Pre-Release Version** to get new features before they reach a regular release, and **Switch to Release Version** to go back. A pre-release's version number ends in 100 or more. (#199)
