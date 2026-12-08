@@ -246,7 +246,13 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
         const skill = id ? skillCalls.get(id) : undefined;
         if (id && skill !== undefined) {
           skillCalls.delete(id);
-          if (ok) {
+          // A successful load reports `toolTelemetry.properties.found: "true"` (seen in 1.0.122). How a skill
+          // name that was not found is reported is unverified: `success: false` + `error` is assumed, and
+          // `found: "false"` is treated as a failure too.
+          const tel = d.toolTelemetry && typeof d.toolTelemetry === 'object' ? d.toolTelemetry : {};
+          const props = tel.properties && typeof tel.properties === 'object' ? tel.properties : {};
+          const found = props.found !== 'false' && props.found !== false;
+          if (ok && found) {
             // The same name as its `skill.invoked` record, so one use is one entry in the set.
             skills.add(skill);
           }

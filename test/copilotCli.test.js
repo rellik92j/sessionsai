@@ -158,7 +158,12 @@ test('facts: a skill counts when the session called it, not when it was only loa
   assert.deepEqual(loadedOnly.skills, []);
 });
 
-// A session with the record shapes Copilot CLI 1.0.122 writes when a skill is used (synthetic text).
+// A session with skill records (synthetic text). Seen in the Copilot CLI 1.0.122 probe: the `skill` tool calls that
+// succeed (call_skill_1, call_skill_2) with their execution_start/complete records, `skill.invoked` with trigger
+// `agent-invoked`, `skill.invoked_ref`, and `skill.context_delivered_ref`. From the 1.0.121 schema only, never seen
+// in a log: the `user-invoked` and `context-load` skill.invoked records, the inline `skill.context_delivered`, and
+// `session.skills_loaded` (ephemeral, so not on disk). Assumed: the failed call call_skill_3 (`success: false` +
+// `error`), since the probe never asked for a skill that does not exist.
 const skillsDir = path.join(__dirname, 'fixtures', 'copilot-cli-skills');
 const skillsEvents = fs.readFileSync(path.join(skillsDir, 'events.jsonl'), 'utf8');
 const skillsSession = () =>
@@ -196,6 +201,20 @@ test('skills: the skill tool call alone counts only once it succeeds', () => {
     'x',
   );
   assert.deepEqual(s.skills, ['ok-skill']);
+  // A call whose telemetry says the skill was not found does not count, even with success: true.
+  const notFound = parseCopilotSession(
+    jsonl(
+      call('a', 'seen-skill'),
+      done('a', { success: true, toolTelemetry: { properties: { found: 'true' } } }),
+      call('b', 'unfound-skill'),
+      done('b', { success: true, toolTelemetry: { properties: { found: 'false' } } }),
+      call('c', 'odd-telemetry'),
+      done('c', { success: true, toolTelemetry: { properties: 'x' } }),
+    ),
+    'f',
+    'x',
+  );
+  assert.deepEqual(notFound.skills, ['seen-skill', 'odd-telemetry']);
   // A tool call and its skill.invoked record are one use.
   const both = parseCopilotSession(jsonl(call('a', 'one'), done('a', { success: true }), ev('skill.invoked', { name: 'one', trigger: 'agent-invoked' })), 'f', 'x');
   assert.deepEqual(both.skills, ['one']);

@@ -82,9 +82,9 @@ Checked on 2026-12-07 against GitHub Copilot CLI 1.0.122 on Windows 11, in a thr
    model, invokedAtTurn }`. `content` is the whole SKILL.md body. A later use of the same body: `skill.invoked_ref`,
    the same fields with `contentId: "sha256:…"` and `contentLength` in place of `content`. Neither carries a
    `toolCallId`.
-5. `skill.context_delivered_ref` `{ interactionId, source: "skill-<name>", contentId, prefix, suffix }` (or
-   `skill.context_delivered` with the text inline): the wrapper text given to the model. The schema says it is not an
-   invocation.
+5. `skill.context_delivered_ref` `{ interactionId, source: "skill-<name>", contentId, prefix, suffix }`: the wrapper
+   text given to the model. Both uses in the probe gave the `_ref` form. *Schema only:* `skill.context_delivered`,
+   the same record with the text inline. The schema says neither is an invocation.
 
 **What was not in the log:** `session.skills_loaded`. The schema marks it `ephemeral: true`, "not persisted to the
 session event log on disk"; it lists the resolved skills (`skills[]: { name, description, source, userInvocable,
@@ -93,17 +93,21 @@ enabled, … }`), so it is the *available* list and only shows on the `--output-
 **`trigger`:** both uses in the probe were `agent-invoked`. In `-p` mode a prompt that starts with `/<skill>` is not a
 slash command: `user.message.content` holds the text as typed and the model calls the `skill` tool. *Schema only:*
 `user-invoked` (a `/name` typed in the interactive CLI, which makes no tool call) and `context-load` (a skill preloaded
-because a custom agent is configured with it). An event may also carry `agentId` (a subagent's) or `checkpoint: true`
-(a replayed copy).
+because a custom agent is configured with it). Also *schema only*, since no event in the probe had either: an event
+may carry `agentId` (a subagent's) or `checkpoint: true` (a replayed copy).
 
 **What `parseCopilotSession` counts for `skill:`:**
 
 - `skill.invoked` and `skill.invoked_ref`, by `data.name`, unless `trigger` is `context-load`: a skill preloaded for
   a custom agent was not chosen for the session's work. A missing `trigger` counts.
 - A tool call named `skill` (the `skill` argument, or `name`), once its `tool.execution_complete` has no
-  `success: false` and no `error`. Copilot CLIs before the `skill.invoked` record (1.0.117 logs had none) still match
-  this way; a skill name that was not found does not. The names go into one set, so a tool call and its
-  `skill.invoked` are one use.
+  `success: false`, no `error`, and no `toolTelemetry.properties.found` of `"false"`. Copilot CLIs before the
+  `skill.invoked` record (1.0.117 logs had none) still match this way. The names go into one set, so a tool call and
+  its `skill.invoked` are one use.
+- *Unverified:* how a skill name that was not found is recorded. The probe never asked for a missing skill, and the
+  1.0.122 skill tool runs in native code. `success: false` + `error` is assumed, and `found: "false"` (the probe's
+  successful loads had `found: "true"`) is treated as a failure too. If the CLI reports a missing skill some other
+  way, with `success: true`, that call still counts.
 - Not `session.skills_loaded`, `skill.context_delivered` or `skill.context_delivered_ref`.
 
 Not seen: a real `user-invoked` or `context-load` record, and a plugin's skill (`pluginName`, `pluginVersion`), whose
