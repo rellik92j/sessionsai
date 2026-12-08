@@ -2,7 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { copilotSkillName, parseCopilotSession, parseCopilotTranscript, readYamlScalars } = require('../out/copilotCliParser');
+const { copilotSkillName, copilotSkillSpellings, parseCopilotSession, parseCopilotTranscript, readYamlScalars } = require('../out/copilotCliParser');
 const { parseSession, MAX_SEARCH_TEXT } = require('../out/sessionParser');
 const { parseQuery, fieldsMatch } = require('../out/query');
 const { patchFiles } = require('../out/tools');
@@ -312,6 +312,85 @@ test('plugin skills: the name filter is session-wide, so a recordless call shari
   assert.deepEqual(r.skills, ['doctor', 'kit:doctor']);
 });
 
+test('copilotSkillSpellings: every name a call may give for a recorded skill, lowercased', () => {
+  assert.deepEqual(copilotSkillSpellings('Tidy-Notes', 'note-kit').sort(), ['note-kit:tidy-notes', 'tidy-notes']);
+  assert.deepEqual(copilotSkillSpellings('fmt-kit:wrap-lines', 'fmt-kit').sort(), ['fmt-kit:wrap-lines', 'wrap-lines']);
+  assert.deepEqual(copilotSkillSpellings('note-kit', 'note-kit'), ['note-kit', 'note-kit:note-kit']);
+  assert.deepEqual(copilotSkillSpellings(' doctor ', undefined), ['doctor']);
+  assert.deepEqual(copilotSkillSpellings('odd-skill', 7), ['odd-skill']);
+  assert.deepEqual(copilotSkillSpellings('  ', 'note-kit'), []);
+});
+
+const pluginTranscript = () => parseCopilotTranscript(fs.readFileSync(path.join(pluginDir, 'events.jsonl'), 'utf8'));
+
+test('plugin skills: the details panel names a skill as skill: does', () => {
+  const { collectInsights } = require('../out/insights');
+  const ins = collectInsights(pluginTranscript());
+  assert.deepEqual(Object.fromEntries(ins.skills.map((s) => [s.name, s.count])), {
+    'note-kit:tidy-notes': 2,
+    'lint-kit:check-style': 1,
+    'fmt-kit:wrap-lines': 1,
+    'note-kit': 1,
+    doctor: 1, // the project skill ...
+    'note-kit:doctor': 1, // ... and the plugin skill with the same short name: two rows, as skill: has them
+    'orphan-skill': 1,
+    'odd-skill': 1,
+    // note-kit:missing-skill failed, so it is not listed.
+  });
+  assert.deepEqual(ins.skills.map((s) => s.name).sort(), [...pluginSession().skills].sort(), 'the panel names equal what skill: finds');
+});
+
+test('plugin skills: the transcript keeps the call as logged, and only skillName differs', () => {
+  const calls = pluginTranscript().flatMap((e) => e.parts).filter((p) => p.kind === 'tool_use' && p.name === 'skill');
+  assert.deepEqual(
+    calls.map((p) => [p.args.skill, p.skillName]),
+    [
+      ['tidy-notes', 'note-kit:tidy-notes'],
+      ['lint-kit:check-style', undefined], // already the full name
+      ['wrap-lines', 'fmt-kit:wrap-lines'],
+      ['note-kit', undefined],
+      ['doctor', undefined], // the project skill's record has no pluginName
+      ['doctor', 'note-kit:doctor'],
+      ['tidy-notes', 'note-kit:tidy-notes'], // paired with the skill.invoked_ref repeat
+      ['orphan-skill', undefined],
+      ['odd-skill', undefined], // a pluginName that is not a string
+      ['note-kit:missing-skill', undefined], // failed: no record, nothing to pair
+    ],
+  );
+  assert.equal(calls[0].hint, 'tidy-notes');
+  assert.match(calls[0].input, /"skill": "tidy-notes"/);
+});
+
+test('plugin skills: a record that cannot be paired renames nothing and breaks nothing', () => {
+  const { collectInsights } = require('../out/insights');
+  const call = (id, skill) => ev('assistant.message', { toolRequests: [{ toolCallId: id, name: 'skill', arguments: { skill } }] });
+  const done = (id, data = { success: true }) => ev('tool.execution_complete', { toolCallId: id, ...data });
+  const invoked = (data, type = 'skill.invoked') => ev(type, { trigger: 'agent-invoked', source: 'plugin', pluginName: 'kit', ...data });
+  const names = (...recs) => collectInsights(parseCopilotTranscript(jsonl(...recs))).skills.map((s) => s.name);
+  // A record with no call before it (a replay, a subagent's), then a call with no record after it.
+  assert.deepEqual(names(invoked({ name: 'a' }), call('x', 'a'), done('x')), ['a']);
+  // A record for another skill.
+  assert.deepEqual(names(call('x', 'a'), done('x'), invoked({ name: 'b' })), ['a']);
+  // A failed call is not paired: the record goes to nothing (the failed call is not listed either).
+  assert.deepEqual(names(call('x', 'a'), done('x', { success: false, error: 'no' }), invoked({ name: 'a' })), []);
+  // A preloaded (context-load) or typed (user-invoked) record is not this call's.
+  assert.deepEqual(names(call('x', 'a'), done('x'), invoked({ name: 'a', trigger: 'context-load' })), ['a']);
+  assert.deepEqual(names(call('x', 'a'), done('x'), invoked({ name: 'a', trigger: 'user-invoked' })), ['a']);
+  // Odd shapes: no name, a name that is not a string, a pluginName that is not a string or is blank.
+  assert.deepEqual(names(call('x', 'a'), done('x'), invoked({ name: 3 }), invoked({})), ['a']);
+  assert.deepEqual(names(call('x', 'a'), done('x'), invoked({ name: 'a', pluginName: { x: 1 } })), ['a']);
+  assert.deepEqual(names(call('x', 'a'), done('x'), invoked({ name: 'a', pluginName: '  ' })), ['a']);
+  // A call is paired once: a second record for the same skill does not rename it again.
+  assert.deepEqual(names(call('x', 'a'), done('x'), invoked({ name: 'a' }), invoked({ name: 'a', pluginName: 'other' })), ['kit:a']);
+  // A record pairs with the latest matching call, so each of two uses takes its own record.
+  assert.deepEqual(
+    names(call('x', 'a'), done('x'), call('y', 'a'), done('y'), invoked({ name: 'a', pluginName: undefined }), invoked({ name: 'a' })).sort(),
+    ['a', 'kit:a'],
+  );
+  // The repeat form, and a record with a different letter case than the call.
+  assert.deepEqual(names(call('x', 'A'), done('x'), invoked({ name: 'a' }, 'skill.invoked_ref')), ['kit:a']);
+});
+
 test('skills: the details panel counts a skill tool call only once it succeeds', () => {
   const { collectInsights } = require('../out/insights');
   // house-notes: two successful calls. missing-skill: success false, so not listed.
@@ -335,6 +414,8 @@ test('skills: the details panel counts a skill tool call only once it succeeds',
     collectInsights(entries).skills.map((s) => s.name),
     ['seen-skill', 'odd-telemetry'],
   );
+  // A non-plugin Copilot session: no call is renamed.
+  assert.ok(parseCopilotTranscript(skillsEvents).flatMap((e) => e.parts).every((p) => p.skillName === undefined));
   // The transcript marks a not-found load as failed, so the panel and the transcript agree.
   const results = Object.fromEntries(entries.flatMap((e) => e.parts).filter((p) => p.kind === 'tool_use').map((p) => [p.args.skill, p.result?.isError]));
   assert.deepEqual(results, { 'seen-skill': false, 'unfound-skill': true, 'odd-telemetry': false, 'unfound-bool-skill': true, 'never-finished': undefined });

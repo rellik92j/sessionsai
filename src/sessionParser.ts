@@ -92,6 +92,12 @@ export type TranscriptPart =
       input: string;
       /** The input's short string fields (paths, commands, skill names…), for the insights sidebar. */
       args?: Record<string, string>;
+      /**
+       * A `skill` call whose log names the skill differently from `args.skill`: the name the `skill:` search filter
+       * counts it under (a Copilot CLI plugin skill as `<plugin>:<skill>`, from its `skill.invoked` record). The
+       * details panel lists the skill under this name; `args`, `hint` and `input` stay as logged.
+       */
+      skillName?: string;
       /** For edit-style tools: the replaced and replacement text. */
       diff?: { before: string; after: string };
       /**

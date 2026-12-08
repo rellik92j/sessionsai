@@ -151,6 +151,18 @@ name for the whole session, not per use. A non-plugin skill seen only as a tool 
 dropped when the same session recorded a plugin skill with that short name. In 1.0.122 every successful use writes a
 record, so this does not happen there; a CLI that skips records would need a second look.
 
+**The details panel (SA-373)** lists a skill under the `skill` call's `args.skill`, which for a plugin skill is the
+short name. To list it under the name `skill:` uses, `parseCopilotTranscript` pairs each `skill.invoked` /
+`skill.invoked_ref` record with a call by position: 1.0.122 writes the record right after its call's
+`tool.execution_complete`, so a record takes the latest successful `skill` call not yet paired whose argument is one of
+the record's spellings (`copilotSkillSpellings`, the same set `skill:` drops a call's name for). When the record has a
+`pluginName`, the call gets `skillName = copilotSkillName(name, pluginName)`, and `collectInsights` reads
+`skillName ?? args.skill`; the call's arguments stay as logged. A record with no `pluginName` still takes its call, so
+a project `doctor` is not renamed by a plugin `doctor` record that follows a later call, and the two are two rows, as
+in `skill:`. `user-invoked` records (no call) and `context-load` records are not paired. The plugin name comes from the
+record only, not from the completion's `restrictedProperties.pluginName`: with no record, `skill:` has the call's name,
+so the panel keeps it too. A CLI that wrote the record before the completion would leave the short name, as before.
+
 Not seen: a plugin skill typed as `/<plugin>:<skill>` in the interactive CLI (`-p` has no slash commands), so the
 `user-invoked` record's `name` for one is unverified; a prefixed `name` is handled either way.
 

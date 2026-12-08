@@ -216,6 +216,8 @@ test('the details panel lists typed skills with Skill-tool ones, and still lists
   const ins = collectInsights(entries);
   const counts = Object.fromEntries(ins.skills.map((s) => [s.name, s.count]));
   assert.deepEqual(counts, { 'ship-change': 2, 'plug:tool-skill': 1, 'review-notes': 1 });
+  // Claude Code logs the name a user types: no call is renamed (that is Copilot CLI's plugin skills).
+  assert.ok(entries.flatMap((e) => e.parts).every((p) => p.skillName === undefined));
   assert.deepEqual(ins.commands.map((c) => c.name).sort(), ['/clear', '/deploy-notes', '/init', '/model', '/plug:tool-skill', '/ship-change']);
 });
 

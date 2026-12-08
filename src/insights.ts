@@ -288,7 +288,8 @@ export function collectInsights(entries: TranscriptEntry[]): SessionInsights {
 
       if (name === 'skill' && p.args?.skill) {
         // Only a load that came back without an error counts: not an unknown skill, a refused call or one still running.
-        const skill = p.args.skill;
+        // A Copilot CLI plugin skill is listed as `<plugin>:<skill>`, the name the `skill:` filter uses.
+        const skill = p.skillName ?? p.args.skill;
         if (p.result && !failed) {
           bump(skills, skill, () => ({ name: skill, count: 0 }));
         }
