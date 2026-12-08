@@ -470,12 +470,31 @@ export const TERMINAL_STUCK_NOTICE = "Claude Code in the terminal hasn't exited.
 /** The terminal's Claude Code exited at once (or failed): the session is back here, and says so. */
 export const terminalExitedNotice = (code: number | undefined): string =>
   `Claude Code in the terminal exited at once${code ? ` (exit code ${code})` : ''}. The session is back in Chat here.`;
+/**
+ * The same notices for a Copilot CLI session (SA-335). Copilot CLI records no busy state, so Back to chat here types
+ * /exit at once; when it has not exited, it may still be replying, and the notice says what to do there.
+ */
+export const COPILOT_TERMINAL_EXITING_NOTICE =
+  'Waiting for GitHub Copilot CLI in the terminal to exit. Chat here is back once it has.';
+export const COPILOT_TERMINAL_STUCK_NOTICE =
+  "GitHub Copilot CLI in the terminal hasn't exited. If it is still replying, let the reply finish or stop it there, then type /exit there yourself, or close the terminal.";
+export const copilotTerminalExitedNotice = (code: number | undefined): string =>
+  `GitHub Copilot CLI in the terminal exited at once${code ? ` (exit code ${code})` : ''}. If it could not start, check the claudeSessions.copilotCommand setting. The session is back in Chat here.`;
+/** The terminal notices' wording for the session's tool: Copilot CLI's, else Claude Code's. */
+const terminalNotices = (session: SessionInfo) =>
+  sourceOf(session) === 'copilot-cli'
+    ? { exiting: COPILOT_TERMINAL_EXITING_NOTICE, stuck: COPILOT_TERMINAL_STUCK_NOTICE, exited: copilotTerminalExitedNotice, back: COPILOT_BACK_TO_CHAT_BUTTON }
+    : { exiting: TERMINAL_EXITING_NOTICE, stuck: TERMINAL_STUCK_NOTICE, exited: terminalExitedNotice, back: BACK_TO_CHAT_BUTTON };
 /** The second button on TERMINAL_OUT_NOTICE: ends the terminal's Claude Code and brings the session back here. */
 const BACK_TO_CHAT_BUTTON: NoticeButton = {
   command: 'backToChat',
   label: 'Back to chat here',
   icon: 'comment-discussion',
   title: 'Exit Claude Code in the terminal and carry on chatting in this tab',
+};
+const COPILOT_BACK_TO_CHAT_BUTTON: NoticeButton = {
+  ...BACK_TO_CHAT_BUTTON,
+  title: 'Exit GitHub Copilot CLI in the terminal and carry on chatting in this tab',
 };
 /** A tab's own notices that say a terminal has (or had) the session: none holds once the session is back here. */
 const TERMINAL_HELD_NOTICES = new Set([REMOTE_TERMINAL_NOTICE, REMOTE_TERMINAL_CLOSED_NOTICE]);
@@ -3094,11 +3113,12 @@ export class TranscriptPanels {
   private tabNotice(tab: TranscriptTab): { text?: string; buttons?: NoticeButton[] } {
     const out = this.terminalOut.get(sessionKey(tab.session));
     if (out && !tab.run) {
+      const notices = terminalNotices(out.session);
       if (out.ended) {
-        return { text: TERMINAL_EXITING_NOTICE };
+        return { text: notices.exiting };
       }
-      const text = out.stuck ? TERMINAL_STUCK_NOTICE : out.exiting === 'exit' ? TERMINAL_EXITING_NOTICE : TERMINAL_OUT_NOTICE;
-      return { text, buttons: out.exiting === 'exit' && !out.stuck ? [SHOW_TERMINAL_BUTTON] : [SHOW_TERMINAL_BUTTON, BACK_TO_CHAT_BUTTON] };
+      const text = out.stuck ? notices.stuck : out.exiting === 'exit' ? notices.exiting : TERMINAL_OUT_NOTICE;
+      return { text, buttons: out.exiting === 'exit' && !out.stuck ? [SHOW_TERMINAL_BUTTON] : [SHOW_TERMINAL_BUTTON, notices.back] };
     }
     const button = noticeButton(tab.notice);
     return { text: tab.notice, buttons: button ? [button] : undefined };
@@ -3566,14 +3586,16 @@ export class TranscriptPanels {
   }
 
   /**
-   * Continue in terminal (SA-218): carries on with a Claude Code session in a terminal, from its tab's ⌃ menu. The
-   * extension ends the chat (asking only while a reply runs) and starts Claude Code as a terminal's own process; the
-   * session is then out until that process ends, and every tab of it says so and offers the way back. A terminal that
-   * already had the session is only brought forward: it was not opened from here, so nothing comes back from it.
+   * Continue in terminal (SA-218): carries on with a Claude Code session in a terminal, from its tab's ⌃ menu; a Copilot
+   * CLI session too (SA-335). The extension ends the chat (asking only while a reply runs) and starts the CLI as a
+   * terminal's own process; the session is then out until that process ends, and every tab of it says so and offers the
+   * way back. A terminal that already had the session is only brought forward: it was not opened from here, so nothing
+   * comes back from it.
    */
   private async continueInTerminal(tab: TranscriptTab): Promise<void> {
     const session = tab.session;
-    if (tab.run || tab.draft || tab.disposed || !isClaude(session) || !this.hooks.continueInTerminal) {
+    const copilot = sourceOf(session) === 'copilot-cli';
+    if (tab.run || tab.draft || tab.disposed || !(isClaude(session) || copilot) || !this.hooks.continueInTerminal) {
       return;
     }
     const key = sessionKey(session);
@@ -3588,8 +3610,11 @@ export class TranscriptPanels {
     }
     // The tab's own picks go with it; a mode does not, as the terminal may be where the user goes to change it.
     // With nothing picked, the model and level the session last ran on, as the pickers show them (SA-312).
+    // A Copilot CLI tab has no model or effort picker yet (SA-334), so its terminal starts with neither.
     const probed: Probed = (m) => this.defaultsProber.answer(m);
-    const overrides = { model: chatModelFlag(tab, probed), effort: chatEffortFlag(tab, seedEffort(tab, shownDefaults(tab, probed))) };
+    const overrides = copilot
+      ? {}
+      : { model: chatModelFlag(tab, probed), effort: chatEffortFlag(tab, seedEffort(tab, shownDefaults(tab, probed))) };
     // With terminalLocation `editor`, the terminal opens as an editor tab beside this one (SA-219), so going between the
     // two is a tab click.
     const started = await this.hooks.continueInTerminal(session, overrides, () => (tab.disposed ? undefined : tab.panel));
@@ -3636,6 +3661,12 @@ export class TranscriptPanels {
     }
     if (out.ended || out.exiting === 'whenDone' || (out.exiting === 'exit' && !out.stuck)) {
       // Already on its way back.
+      return;
+    }
+    if (!isClaude(session)) {
+      // Copilot CLI records no busy state to ask about (SA-335): /exit goes at once, and the stuck notice says what to
+      // do if it was mid-reply and has not exited.
+      this.exitTerminal(out);
       return;
     }
     await this.hooks.live?.refresh();
@@ -3814,7 +3845,7 @@ export class TranscriptPanels {
         t.chatMode = settingsShownMode(t.chatDefaults);
       }
       if (early && t === out.tab) {
-        t.notice = terminalExitedNotice(code);
+        t.notice = terminalNotices(t.session).exited(code);
       } else if (t.notice && TERMINAL_HELD_NOTICES.has(t.notice)) {
         // Set while the session was in the terminal and hidden behind its notice: it no longer holds (Done when: the
         // notice is gone once the session is back).
@@ -5583,8 +5614,8 @@ function composerData(session: SessionInfo, o: HtmlOptions) {
       // in itself (SA-124); Copilot CLI attaches it for its model to open, and cannot take a path with a space (SA-318),
       // so media/mentions.js leaves those out and never quotes.
       mentions: own === 'claude' ? 'claude' : own === 'copilot-cli' ? 'copilot' : undefined,
-      // The ⌃ menu's Continue in terminal (SA-218): a Claude Code session that has started.
-      terminal: (own === 'claude' && !o.draft) || undefined,
+      // The ⌃ menu's Continue in terminal (SA-218, SA-335): a Claude Code or Copilot CLI session that has started.
+      terminal: ((own === 'claude' || own === 'copilot-cli') && !o.draft) || undefined,
       // Who works in the background, and who replies, for the message box's and the chat bar's wording.
       tool: SOURCES[own].label,
       assistant: chatSpeaker(own).name,

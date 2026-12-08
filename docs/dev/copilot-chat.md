@@ -187,3 +187,20 @@ Linux and macOS runners. It has not been checked with the real Copilot CLI on ei
 
 A run killed mid-reply left the log ending at `assistant.turn_start` with no `turn_end`; the next `--resume` of the
 session worked normally.
+
+## Continue in terminal (SA-335)
+
+Continue in terminal starts Copilot CLI as the terminal's own process, `<copilotCommand> --resume <id>` (with `--model`
+only when the tab has a model picked), not typed into a shell as Resume does. Its exit ends the terminal, which is how
+the tab knows the session is free again. On Windows a bare `copilotCommand` is looked up on the PATH as `copilot.exe`,
+then as an npm `copilot.cmd` or `.bat` shim (`src/terminalCommand.ts`), and the full path is given to the terminal. The
+id is checked with `unsafeCopilotSessionId` first, as for Resume.
+
+Copilot CLI keeps no registry of running sessions with a busy or idle state, as Claude Code does. It does write
+`session-state/<id>/inuse.<pid>.lock` while it runs, but that says the session is open, not whether a turn is running.
+So **Back to chat here** types `/exit` at once, with no question. If the process is still up 10 s later, the tab says
+so and tells the user to let the reply finish or stop it in the terminal, then type `/exit` there.
+
+**Unverified (CLI 1.0.122, 2026-12-07):** what Copilot CLI does with `/exit` typed while a turn is running (whether it
+queues it, ignores it, or exits). `copilot help commands` lists `/exit`, and the e2e stand-in exits on it, but it has
+not been tried against a running turn of the real CLI.

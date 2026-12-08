@@ -90,7 +90,7 @@ The ⌃ next to **Send** changes both: this session or a new one, and which tool
 
 The CLIs and VS Code Chat send your message at once. The Claude Code chat can only put it in its input box, so press Enter there.
 
-Once it's sent, the transcript tab closes, as it does after **Resume** (see `claudeSessions.closeTranscriptOnResume`). To move a Claude Code session to a terminal and keep its tab, use **Continue in terminal** in the same menu instead; see [Step out to a terminal and back](chat-here.md#step-out-to-a-terminal-and-back). If the session is already running in one of SessionsAI's terminals, that terminal comes forward and your message is copied to the clipboard to paste there.
+Once it's sent, the transcript tab closes, as it does after **Resume** (see `claudeSessions.closeTranscriptOnResume`). To move a Claude Code or Copilot CLI session to a terminal and keep its tab, use **Continue in terminal** in the same menu instead; see [Step out to a terminal and back](chat-here.md#step-out-to-a-terminal-and-back). If the session is already running in one of SessionsAI's terminals, that terminal comes forward and your message is copied to the clipboard to paste there.
 
 A second message typed and sent before the first has gone isn't queued behind it: it stays in the box, with a note that it wasn't sent, since the tab may close as the first one goes.
 

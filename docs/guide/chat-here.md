@@ -123,20 +123,23 @@ Background subagents or shells that are still running don't stop a rewind. The d
 
 ## Step out to a terminal and back
 
-Some things are easier in Claude Code's own terminal, such as a slash command Chat here doesn't run. To carry on there, open the ⌃ menu next to **Send** and pick **Continue in terminal** (Claude Code sessions only). The chat ends and the session resumes in a terminal, with the model and effort you picked in the tab. If Claude is still replying, you're asked whether to wait for the reply or stop it first. The transcript tab stays open, and anything in the message box stays there, unsent.
+Some things are easier in the CLI's own terminal, such as a slash command Chat here doesn't run. To carry on there, open the ⌃ menu next to **Send** and pick **Continue in terminal**. It's there for Claude Code and GitHub Copilot CLI sessions. The chat ends and the session resumes in a terminal. A Claude Code session gets the model and effort you picked in the tab. A Copilot CLI session starts on Copilot CLI's own model setting. If a reply is still running, you're asked whether to wait for it or stop it first. The transcript tab stays open, and anything in the message box stays there, unsent.
+
+A Copilot CLI session starts with the `claudeSessions.copilotCommand` setting, as **Resume** does. If Copilot CLI can't start, the session comes back to the tab with a note that names that setting.
 
 The terminal opens where `claudeSessions.terminalLocation` says, and takes the keyboard. With `editor`, the default, it is an editor tab in the group beside the transcript, so going between the two is a tab click. With `panel`, it opens in the bottom panel like the other terminals. If you move the terminal somewhere else, such as into the bottom panel or another group, **Show Terminal** and **Back to chat here** still find it. When Claude Code exits there, its tab closes.
 
-While the session is in the terminal, the tab says so and offers **Show Terminal** and **Back to chat here**. You can still type and change the pickers, but a message you send stays in the box until the session is back, so two Claude Code processes never write to it at once. Remote Control is hidden meanwhile; turn it on in the terminal with `/remote-control`, or here once the session is back.
+While the session is in the terminal, the tab says so and offers **Show Terminal** and **Back to chat here**. You can still type and change the pickers, but a message you send stays in the box until the session is back, so two processes never write to it at once. Remote Control (Claude Code only) is hidden meanwhile; turn it on in the terminal with `/remote-control`, or here once the session is back.
 
-**Back to chat here** ends Claude Code in the terminal and brings the session back to the tab:
+**Back to chat here** ends the CLI in the terminal and brings the session back to the tab:
 
 - If Claude Code is idle there, it's sent `/exit`.
-- If it's still working, you're asked whether to exit once the turn is done, or close the terminal now (the turn stops where it is).
+- If Claude Code is still working, you're asked whether to exit once the turn is done, or close the terminal now (the turn stops where it is).
+- Copilot CLI is sent `/exit` straight away, because it doesn't record whether it is busy. If it was still replying and hasn't exited, the tab says so: let the reply finish or stop it in the terminal, then type `/exit` there yourself, or close the terminal.
 
 The session comes back once that process has exited. The tab then picks Chat here and puts the cursor in the message box. Typing `/exit` in the terminal yourself, or closing the terminal, does the same. Your next message carries on the conversation, including what happened in the terminal. The pickers' Claude Code default entries are read again, so a setting changed in the terminal shows. A model or effort you picked in the tab stays picked.
 
-If Claude Code exits in the terminal straight away, or fails to start, the session comes back to the tab with a short note saying so.
+If the CLI exits in the terminal straight away, or fails to start, the session comes back to the tab with a short note saying so.
 
 ## Permission modes and cards
 

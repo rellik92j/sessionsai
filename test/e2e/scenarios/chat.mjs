@@ -1761,6 +1761,39 @@ async function goToTerminal(ctx) {
   return up;
 }
 
+/** A Copilot CLI session's terminal tab, named as Continue in terminal names it (SA-335). */
+const copilotTerminalTab = (ctx) => ctx.page.locator('.tabs-container .tab', { hasText: `GitHub Copilot CLI · ${ctx.title.slice(0, 40)}` }).first();
+
+/** Opens the ⌃ menu next to Send and picks Continue in terminal, checking it is there. */
+async function openToTerminalItem(ctx) {
+  const frame = await transcript(ctx);
+  if (await frame.$eval('#composer-menu', (m) => m.hidden)) await frame.click('#composer-more');
+  assert(
+    (await frame.$eval('#composer-menu [data-to-terminal]', (b) => b.textContent.trim())) === 'Continue in terminal',
+    'the ⌃ menu has no Continue in terminal',
+  );
+  await frame.click('#composer-menu [data-to-terminal]');
+}
+
+/**
+ * Continue in terminal from a Copilot CLI tab between turns (SA-335): returns the terminal stub's `terminal-resume`
+ * event once the stub is up, with the out notice and both its buttons on the page.
+ */
+async function copilotToTerminal(ctx) {
+  const since = (events(ctx.s).at(-1)?.i ?? -1) + 1;
+  await openToTerminalItem(ctx);
+  await waitFor('the terminal to start Copilot CLI', () => events(ctx.s, ctx.id).find((e) => e.event === 'terminal-up' && e.i >= since), 20_000);
+  const resumed = events(ctx.s, ctx.id).find((e) => e.event === 'terminal-resume' && e.i >= since);
+  assert(resumed && resumed.argv.slice(-2).join(' ') === `--resume ${ctx.id}`, `the terminal ran ${JSON.stringify(resumed?.argv)}`);
+  await waitFor('the notice that the session is in a terminal', async () => OUT_NOTICE.test(await tabNoticeText(ctx)), 10_000);
+  const f = await transcript(ctx);
+  assert((await f.$eval(SHOW_BUTTON, (b) => b.textContent.trim())) === 'Show Terminal', 'the notice has no Show Terminal');
+  // media/tooltip.js moves a title to data-tip.
+  const tip = await f.$eval(BACK_BUTTON, (b) => b.getAttribute('data-tip') || b.title);
+  assert(tip === 'Exit GitHub Copilot CLI in the terminal and carry on chatting in this tab', `Back to chat here's tooltip is "${tip}"`);
+  return resumed;
+}
+
 /** Waits for the session to be back in Chat here: the notice gone, the chat bar showing, and the keyboard in the box. */
 async function backInChat(ctx) {
   await waitFor('the notice to go', async () => !(await tabNoticeText(ctx)), 15_000);
@@ -2416,6 +2449,77 @@ const COPILOT_SCENARIOS = [
       assert(!starts(ctx).length, 'a chat turn started anyway');
       await waitFor('the message to stay in the box', async () => (await composerText(ctx)) === text, 5_000);
       await ctx.page.keyboard.press('Escape');
+    },
+  },
+  {
+    // SA-335: Continue in terminal from a Copilot CLI tab between turns: no question, Copilot CLI starts as the
+    // terminal's own process with no model, and Back to chat here sends /exit and brings the session back.
+    name: 'copilot-continue-in-terminal',
+    source: COPILOT,
+    prompt: 'E2E Copilot continue in terminal between turns',
+    async run(ctx) {
+      await withTerminalStayingUp(ctx, async () => {
+        const kept = 'Typed before going to the terminal.';
+        const frame = await openTranscript(ctx);
+        await chatHere(frame);
+        await send(frame, 'Hello before the terminal.');
+        await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+        await waitFor('the turn to be over in the tab', async () => /^Last turn \d/.test(await chatState(ctx)), 10_000);
+        await (await transcript(ctx)).fill('#composer-input', kept);
+        const resumed = await copilotToTerminal(ctx);
+        assert(!resumed.argv.includes('--model'), `a model was passed: ${JSON.stringify(resumed.argv)}`);
+        assert(!(await ctx.page.locator('.monaco-dialog-box').count()), 'a modal asked between turns');
+        assert((await composerText(ctx)) === kept, `the box holds "${await composerText(ctx)}"`);
+        assert((await copilotTerminalTab(ctx).count()) === 1, 'no terminal tab named for GitHub Copilot CLI');
+        // While out, Enter keeps the text in the box and starts no turn.
+        const started = starts(ctx).length;
+        await (await transcript(ctx)).press('#composer-input', 'Enter');
+        await new Promise((r) => setTimeout(r, 1_000));
+        assert((await composerText(ctx)) === kept, `the box holds "${await composerText(ctx)}" after Enter while out`);
+        assert(starts(ctx).length === started, 'a Copilot turn started while the session was in the terminal');
+        // Back: /exit at once, with no question, and Chat here is ready with the text still there.
+        await click(ctx, BACK_BUTTON);
+        await waitEvent(ctx.s, ctx.id, 'terminal-input', (e) => e.text === '/exit', 10_000);
+        await waitEvent(ctx.s, ctx.id, 'terminal-exit', undefined, 10_000);
+        assert(!(await ctx.page.locator('.monaco-dialog-box').count()), 'Back to chat here asked a question');
+        await backInChat(ctx);
+        assert((await composerText(ctx)) === kept, `the box holds "${await composerText(ctx)}" after coming back`);
+        await waitFor('the terminal tab to close once its process exited', async () => (await copilotTerminalTab(ctx).count()) === 0, 5_000);
+        // The next message is a Copilot turn on the same session again.
+        await (await transcript(ctx)).press('#composer-input', 'Enter');
+        await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text === kept, 20_000);
+        await waitFor('the turn after coming back to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 2, 30_000);
+      });
+    },
+  },
+  {
+    // SA-335: during a Copilot reply, Continue in terminal asks to wait or stop; Stop It Now kills the turn first.
+    name: 'copilot-continue-in-terminal-while-replying',
+    source: COPILOT,
+    prompt: 'E2E Copilot continue in terminal while replying',
+    async run(ctx) {
+      await withTerminalStayingUp(ctx, async () => {
+        const frame = await openTranscript(ctx);
+        await chatHere(frame);
+        await send(frame, 'Tell me twelve lines.');
+        await midReply(ctx);
+        const { pid } = starts(ctx)[0];
+        const since = (events(ctx.s).at(-1)?.i ?? -1) + 1;
+        await openToTerminalItem(ctx);
+        const box = await modal(ctx, 'Copilot is still replying');
+        const text = (await box.textContent()) || '';
+        assert(/two GitHub Copilot CLI processes/.test(text), `the modal says: ${text}`);
+        await box.locator('.monaco-button', { hasText: 'Stop It Now' }).click();
+        await waitFor("the turn's process to be gone", () => pidGone(pid), 10_000);
+        await waitFor('the terminal to start Copilot CLI', () => events(ctx.s, ctx.id).find((e) => e.event === 'terminal-up' && e.i >= since), 20_000);
+        const resumed = events(ctx.s, ctx.id).find((e) => e.event === 'terminal-resume' && e.i >= since);
+        assert(resumed.argv.slice(-2).join(' ') === `--resume ${ctx.id}`, `the terminal ran ${JSON.stringify(resumed.argv)}`);
+        assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-end'), 'Stop It Now let the turn finish');
+        await waitFor('the notice that the session is in a terminal', async () => OUT_NOTICE.test(await tabNoticeText(ctx)), 10_000);
+        await click(ctx, BACK_BUTTON);
+        await waitEvent(ctx.s, ctx.id, 'terminal-exit', undefined, 10_000);
+        await backInChat(ctx);
+      });
     },
   },
   {

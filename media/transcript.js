@@ -1343,7 +1343,7 @@
         `<div class="menu-label">In</div>` +
         cfg.targets.map((x) => item(`data-target="${x.id}"`, x.icon, x.label, x.id === target, false)).join('') +
         (t.cli ? `<div class="menu-sep"></div><button role="menuitem" data-pick-model${input.value.trim() ? '' : ' disabled'}><i class="codicon codicon-settings"></i><span>Send with a model and effort…</span></button>` : '') +
-        // Continue in terminal (SA-218, Claude Code): the session carries on in a terminal and comes back here from it.
+        // Continue in terminal (SA-218 Claude Code, SA-335 Copilot CLI): the session carries on in a terminal and comes back here from it.
         // It sends nothing, so what the box holds stays there. While the session is out, it brings that terminal forward.
         (chat && chat.terminal
           ? `${t.cli ? '' : '<div class="menu-sep"></div>'}<button role="menuitem" data-to-terminal title="${esc(

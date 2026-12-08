@@ -5082,6 +5082,189 @@ setInterval(() => {}, 1000);
   }
 });
 
+test('Continue in terminal from a Copilot CLI tab: between turns at once, during a turn after Wait/Stop; Copilot CLI is the terminal process, /exit brings it back, and a failed start names copilotCommand (SA-335)', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-copilot-out-'));
+  const repo = path.join(root, 'repo');
+  const copilotDir = path.join(root, 'copilot');
+  const ID = 'c335c335-1111-4222-8333-944455556666';
+  const UNSAFE = 'c335&calc';
+  // A stand-in for copilot's chat turn: replies at once, or hangs on a "slow" message until killed.
+  const standIn = path.join(root, 'stand-in.js');
+  fs.writeFileSync(
+    standIn,
+    `let input = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (d) => (input += d));
+process.stdin.on('end', () => {
+  const n = Date.now() + '-' + process.pid;
+  const rec = (type, data, id) => JSON.stringify({ type, data, id, timestamp: new Date().toISOString(), parentId: null }) + '\\n';
+  process.stdout.write(rec('user.message', { content: input }, 'u-' + n));
+  process.stdout.write(rec('assistant.message_delta', { messageId: 'm-' + n, deltaContent: 'Stand-in reply ' }, 'd-' + n));
+  if (input.includes('slow')) {
+    setInterval(() => {}, 1000);
+    return;
+  }
+  process.stdout.write(rec('assistant.message', { messageId: 'm-' + n, content: 'Stand-in reply done.', toolRequests: [] }, 'a-' + n));
+  process.stdout.write(JSON.stringify({ type: 'result', sessionId: 'x', exitCode: 0 }) + '\\n');
+  process.exit(0);
+});
+`,
+  );
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const spawned = [];
+  cp.spawn = (exe, args, opts) => {
+    if (exe !== process.execPath || !args.some((a) => String(a).startsWith('--resume='))) {
+      return realSpawn(exe, args, opts);
+    }
+    const child = realSpawn(process.execPath, [standIn, ...args], opts);
+    spawned.push({ args, child });
+    return child;
+  };
+  const alive = (child) => child.exitCode === null && child.signalCode === null;
+  try {
+    fs.mkdirSync(repo);
+    const t0 = new Date(Date.now() - 120_000).toISOString();
+    for (const id of [ID, UNSAFE]) {
+      const dir = path.join(copilotDir, 'session-state', id);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'workspace.yaml'), `id: ${id}\ncwd: ${repo}\nsummary: "Copilot out ${id.slice(-4)}"\n`);
+      const file = path.join(dir, 'events.jsonl');
+      fs.writeFileSync(
+        file,
+        [
+          { type: 'session.start', data: { sessionId: id, version: 1, producer: 'copilot-agent', copilotVersion: '1.0.0', context: { cwd: repo } }, id: 'e-1', timestamp: t0 },
+          { type: 'user.message', data: { content: 'Start the round trip' }, id: 'e-2', timestamp: t0 },
+          { type: 'assistant.message', data: { messageId: 'm0', content: 'Ready.', toolRequests: [] }, id: 'e-3', timestamp: t0 },
+        ]
+          .map((r) => JSON.stringify(r))
+          .join('\n') + '\n',
+      );
+      const old = new Date(Date.now() - 60_000);
+      fs.utimesSync(file, old, old);
+    }
+    const state = {
+      projectsDir: path.join(root, 'claude'),
+      config: { copilotDir, vscodeUserDir: path.join(root, 'none'), copilotCommand: process.execPath, terminalLocation: 'panel' },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    const { vscode } = await activateWithSidebar(state);
+    const warnings = [];
+    let answer;
+    vscode.window.showWarningMessage = async (m, ...items) => (warnings.push(m), typeof answer === 'function' ? answer(m, items) : answer);
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `copilot-cli:${ID}` });
+    const panel = state.panels[0];
+    const posted = (type) => state.panelPosts.filter((m) => m.type === type);
+    const chatSend = async (text) => {
+      state.panelPosts.length = 0;
+      await panel.onMessage({ command: 'chatSend', text, permissionMode: 'read' });
+      return state.panelPosts.find((m) => m.type === 'sent' || m.type === 'sendFailed')?.type;
+    };
+    const lastLive = () => posted('chatLive').at(-1)?.html ?? '';
+    const lastState = () => posted('chatState').at(-1);
+    const turnDone = (n) => waitFor(() => spawned.length >= n && !alive(spawned[n - 1].child) && lastState()?.busy === false, `turn ${n} to end`);
+    const cameBack = async () => {
+      await waitFor(() => posted('backHere').length > 0, 'the tab to come back to Chat here');
+      assert.equal(lastState().terminalOut, false);
+    };
+    // The page offers it in the ⌃ menu: a Copilot CLI session that has started.
+    assert.match(panel.webview.html.replace(/&quot;/g, '"'), /"terminal":true/);
+
+    // Between turns: the chat has no process, so the terminal starts at once with no question. Copilot CLI is the
+    // terminal's own process, resuming the session with no model (the tab has no model picker yet) and no message.
+    assert.equal(await chatSend('hello'), 'sent');
+    await turnDone(1);
+    state.panelPosts.length = 0;
+    await panel.onMessage({ command: 'chatToTerminal' });
+    assert.deepEqual(warnings, [], 'between turns, nothing to ask');
+    assert.equal(state.terminals.length, 1);
+    let t = state.terminals[0];
+    assert.equal(t.shellPath, process.execPath);
+    assert.deepEqual(t.shellArgs, ['--resume', ID]);
+    assert.equal(t.sent, undefined, 'argv, never typed into a shell');
+    assert.equal(t.cwd.toLowerCase(), repo.toLowerCase());
+    assert.equal(t.iconPath?.id, 'copilot', 'the Copilot icon');
+    assert.match(t.name, /^GitHub Copilot CLI · /);
+    assert.equal(t.location, 1, 'terminalLocation panel');
+    assert.equal(lastState().terminalOut, true);
+    assert.deepEqual(posted('sendFailed').concat(posted('sent'), posted('chatRestore')), [], 'the box is left as it is');
+    assert.match(lastLive(), /tab-notice.*This session is open in a terminal\./);
+    assert.match(lastLive(), /data-notice="backToChat"[^>]*title="Exit GitHub Copilot CLI in the terminal/);
+
+    // While out, Chat here refuses: the message stays in the box and no turn starts.
+    assert.equal(await chatSend('while out'), 'sendFailed');
+    assert.deepEqual(warnings, []);
+    assert.equal(spawned.length, 1);
+
+    // Back to chat here: /exit at once (Copilot CLI records no busy state to ask about), then its Enter.
+    state.panelPosts.length = 0;
+    await panel.onMessage({ command: 'backToChat' });
+    assert.deepEqual(warnings, [], 'no busy question');
+    assert.deepEqual(t.typed, ['/exit']);
+    await waitFor(() => t.typed.length === 2, 'the Enter after /exit');
+    assert.match(lastLive(), /Waiting for GitHub Copilot CLI in the terminal to exit/);
+    state.panelPosts.length = 0;
+    state.closeTerminal(t.terminal, { code: 0, reason: 2 });
+    await cameBack();
+    assert.doesNotMatch(lastLive(), /tab-notice/);
+    assert.equal(await chatSend('back here'), 'sent');
+    await turnDone(2);
+
+    // A failed start (exits at once with a code): the session comes back with a note naming the setting.
+    await panel.onMessage({ command: 'chatToTerminal' });
+    t = state.terminals.at(-1);
+    state.panelPosts.length = 0;
+    t.terminal.exitStatus = { code: 1, reason: 2 };
+    await cameBack();
+    assert.match(lastLive(), /GitHub Copilot CLI in the terminal exited at once \(exit code 1\)\. If it could not start, check the claudeSessions\.copilotCommand setting\. The session is back in Chat here\./);
+
+    // During a turn: asked to wait for the reply or stop it. Dismissed starts nothing.
+    assert.equal(await chatSend('slow one'), 'sent');
+    await waitFor(() => spawned.length === 3 && lastState()?.busy, 'the slow turn to start');
+    const before = state.terminals.length;
+    await panel.onMessage({ command: 'chatToTerminal' });
+    assert.match(warnings.pop(), /Copilot is still replying.*two GitHub Copilot CLI processes/);
+    assert.equal(state.terminals.length, before, 'cancelled: no terminal');
+    assert.ok(alive(spawned[2].child), 'and the reply runs on');
+    // Stop It Now: the turn is killed, then the terminal starts.
+    answer = (_m, items) => items.find((i) => i === 'Stop It Now');
+    await panel.onMessage({ command: 'chatToTerminal' });
+    warnings.pop();
+    answer = undefined;
+    await waitFor(() => !alive(spawned[2].child), 'the turn to be killed', 15000);
+    assert.equal(state.terminals.length, before + 1);
+    t = state.terminals.at(-1);
+    assert.deepEqual(t.shellArgs, ['--resume', ID]);
+    assert.equal(lastState().terminalOut, true);
+    t.terminal.exitStatus = { code: 0, reason: 2 };
+    state.panelPosts.length = 0;
+    await panel.onMessage({ command: 'backToChat' });
+    await cameBack();
+
+    // A session id a shell could run as a command is refused, as for Resume, and no terminal starts.
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `copilot-cli:${UNSAFE}` });
+    const unsafePanel = state.panels.at(-1);
+    assert.notEqual(unsafePanel, panel);
+    const terminalsBefore = state.terminals.length;
+    await unsafePanel.onMessage({ command: 'chatToTerminal' });
+    assert.equal(state.terminals.length, terminalsBefore);
+    assert.match(state.errors.pop(), /has characters a shell could run as a command/);
+
+    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
+    assert.deepEqual(warnings, []);
+    assert.deepEqual(state.errors, []);
+  } finally {
+    cp.spawn = realSpawn;
+    await stopStandInsAndRemove(root, spawned.map((s) => s.child));
+  }
+});
+
 test('Chat here: a chat ended mid-reply lets the reply finish; Resume can wait for it or stop it now, and window close interrupts after a grace period', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-chat-'));
   const projectsDir = path.join(root, 'claude');

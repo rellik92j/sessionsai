@@ -22,6 +22,7 @@ import { canResumeIn, CONTINUE_TARGETS, ContinueTarget, isClaude, sessionKey, SO
 import { parseTranscriptFor } from './transcripts';
 import { OverviewPanel } from './overviewPanel';
 import { SidebarView } from './sidebarView';
+import { terminalCommandParts } from './terminalCommand';
 import { keptWarmStatus, keptWarmSummary } from './keepWarmView';
 import { ComposerTarget, registerEditContentProvider, registerGitContentProvider, timeOfDay, TranscriptPanels } from './transcriptPanel';
 
@@ -182,6 +183,19 @@ function claudeCommandParts(): string[] {
 }
 
 /**
+ * The copilotCommand setting as executable + leading arguments, by the same rule as claudeCommandParts; on Windows a
+ * bare name is found on the PATH, an npm `.cmd` shim included (terminalCommandParts), since that is how npm installs
+ * Copilot CLI there.
+ */
+function copilotCommandParts(): string[] {
+  return terminalCommandParts(config().get<string>('copilotCommand', 'copilot'), 'copilot', {
+    platform: process.platform,
+    pathEnv: process.env.PATH ?? process.env.Path ?? '',
+    isFile: (p) => !!statSync(p, { throwIfNoEntry: false })?.isFile(),
+  }, true);
+}
+
+/**
  * The folder a CLI session resumes in, or undefined when it is gone, after warning that resuming may then fail: each
  * CLI looks its sessions up by folder.
  */
@@ -197,18 +211,23 @@ function resumeFolder(session: SessionInfo): string | undefined {
 }
 
 /**
- * A terminal whose own process is Claude Code, started with `args`, in `cwd`, named for the session. `editorLocation`,
- * when given, is which editor group it opens in while `claudeSessions.terminalLocation` is `editor`; with `panel` the
- * terminal opens in the panel all the same.
+ * A terminal whose own process is the session's CLI (Claude Code, or Copilot CLI for Continue in terminal, SA-335),
+ * started with `args`, in `cwd`, named for the session. `editorLocation`, when given, is which editor group it opens in
+ * while `claudeSessions.terminalLocation` is `editor`; with `panel` the terminal opens in the panel all the same.
  */
-function claudeResumeTerminal(
+function resumeTerminal(
   session: SessionInfo,
   cwd: string | undefined,
   args: string[],
   editorLocation?: vscode.TerminalEditorLocationOptions,
 ): vscode.Terminal {
-  const [shellPath, ...shellArgs] = claudeCommandParts();
-  const options = claudeTerminalOptions(`${SOURCES[sourceOf(session)].label} · ${session.title.slice(0, 40)}`, cwd);
+  const claude = isClaude(session);
+  const [shellPath, ...shellArgs] = claude ? claudeCommandParts() : copilotCommandParts();
+  const options = claudeTerminalOptions(
+    `${SOURCES[sourceOf(session)].label} · ${session.title.slice(0, 40)}`,
+    cwd,
+    claude ? undefined : new vscode.ThemeIcon(SOURCES[sourceOf(session)].icon),
+  );
   const inPanel = options.location === vscode.TerminalLocation.Panel;
   return vscode.window.createTerminal({
     ...options,
@@ -676,7 +695,7 @@ export function activate(context: vscode.ExtensionContext): void {
     const name = `${tool} · ${session.title.slice(0, 40)}`;
     let terminal: vscode.Terminal;
     if (isClaude(session)) {
-      terminal = claudeResumeTerminal(session, cwd, claudeResumeArgs(session.id, overrides, message));
+      terminal = resumeTerminal(session, cwd, claudeResumeArgs(session.id, overrides, message));
     } else {
       const quote = (s: string) => `"${s}"`;
       let prompt = message;
@@ -715,18 +734,20 @@ export function activate(context: vscode.ExtensionContext): void {
   };
 
   /**
-   * Continue in terminal, from a Claude Code transcript tab's ⌃ menu (SA-218). Unlike Resume, which types the command
-   * into a shell, Claude Code runs as the terminal's own process: /exit there, or a crash, ends the terminal, which is
-   * how the tab knows the session is free to come back to Chat here. The same checks as Resume, except that ending an
-   * idle chat is not asked about, since ending it is what the user just chose. Resolves to the terminal; to 'shown'
-   * when one already had the session (brought forward instead); or to undefined when refused or cancelled.
+   * Continue in terminal, from a Claude Code (SA-218) or Copilot CLI (SA-335) transcript tab's ⌃ menu. Unlike Resume,
+   * which types the command into a shell, the CLI runs as the terminal's own process: /exit there, or a crash, ends the
+   * terminal, which is how the tab knows the session is free to come back to Chat here. The same checks as Resume,
+   * except that ending an idle chat is not asked about, since ending it is what the user just chose. Resolves to the
+   * terminal; to 'shown' when one already had the session (brought forward instead); or to undefined when refused or
+   * cancelled.
    */
   const continueInTerminal = async (
     session: SessionInfo,
     overrides: Overrides,
     transcript?: () => vscode.WebviewPanel | undefined,
   ): Promise<vscode.Terminal | 'shown' | undefined> => {
-    if (!isClaude(session) || refusesUnsafeId(session)) {
+    const claude = isClaude(session);
+    if ((!claude && sourceOf(session) !== 'copilot-cli') || refusesUnsafeId(session)) {
       return undefined;
     }
     const existing = openTerminal(session);
@@ -737,13 +758,18 @@ export function activate(context: vscode.ExtensionContext): void {
     if (!(await freeFromChat(session, false))) {
       return undefined;
     }
-    if (!(await notLiveElsewhere(session, 'Resume', 'Resuming it in a terminal'))) {
+    // Claude Code's registry says which other processes have the session; Copilot CLI keeps none to ask.
+    if (claude && !(await notLiveElsewhere(session, 'Resume', 'Resuming it in a terminal'))) {
       return undefined;
     }
     const cwd = resumeFolder(session);
+    // Copilot CLI gets the model only when the tab has one picked; it has no effort to pass yet.
+    const args = claude
+      ? claudeResumeArgs(session.id, overrides)
+      : ['--resume', session.id, ...(overrides.model ? ['--model', overrides.model] : [])];
     // Where the transcript is now, after any question above: an editor terminal goes in the group beside it (SA-219);
     // with terminalLocation `panel` it goes in the panel.
-    const terminal = claudeResumeTerminal(session, cwd, claudeResumeArgs(session.id, overrides), besideTranscript(transcript?.()));
+    const terminal = resumeTerminal(session, cwd, args, besideTranscript(transcript?.()));
     sessionTerminals.set(sessionKey(session), terminal);
     terminal.show();
     // A show() made before the new terminal is ready leaves the keyboard in the transcript, whose menu was just used, so
