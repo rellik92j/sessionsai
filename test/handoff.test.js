@@ -11,6 +11,8 @@ const jsonl = (...recs) => recs.map((r) => JSON.stringify(r)).join('\n') + '\n';
 const user = (content, extra = {}) => ({ type: 'user', message: { role: 'user', content }, ...extra });
 const asst = (content, extra = {}) => ({ type: 'assistant', message: { id: 'm', role: 'assistant', content }, ...extra });
 const tool = (name, input) => ({ type: 'tool_use', id: 't', name, input });
+const skillCall = (id, skill) => ({ type: 'tool_use', id, name: 'Skill', input: { skill } });
+const skillResult = (id) => ({ type: 'tool_result', tool_use_id: id, content: 'Launching skill' });
 
 const session = { id: 'sess-1', filePath: 'C:\\logs\\sess-1.jsonl', title: 'Fix login', gitBranch: 'main', prUrl: undefined };
 
@@ -81,9 +83,11 @@ test('skills and MCP servers the session used are collected and listed', () => {
   const f = collectHandoffFacts(
     jsonl(
       user('Ship it'),
-      asst([tool('Skill', { skill: 'ship-change' }), tool('Skill', { skill: 'productivity:update' })]),
+      asst([skillCall('s1', 'ship-change'), skillCall('s2', 'productivity:update')]),
+      user([skillResult('s1'), skillResult('s2')]),
       asst([tool('mcp__claude_ai_Gmail__search_threads', {}), tool('mcp__claude_ai_Gmail__get_thread', {})]),
-      asst([tool('mcp__plugin_github_github__create_pull_request', {}), tool('Skill', { skill: 'ship-change' })]),
+      asst([tool('mcp__plugin_github_github__create_pull_request', {}), skillCall('s3', 'ship-change')]),
+      user([skillResult('s3')]),
       asst([{ type: 'text', text: 'Done.' }]),
     ),
   );
@@ -94,6 +98,38 @@ test('skills and MCP servers the session used are collected and listed', () => {
   assert.doesNotMatch(buildHandoff(session, { ...f, skills: [], mcpServers: [] }, 'C:\\repo'), /## Skills and connectors/);
 });
 
+test('only a Skill call that loaded is listed under Skills used', () => {
+  // ship-change loads; no-such-skill is unknown; guarded-skill is refused by a hook; review-notes fails, then loads;
+  // rejected-skill is turned down by the user; pending-skill has no result yet.
+  const log = fs.readFileSync(path.join(__dirname, 'fixtures', 'claude-code', 'failed-skill.jsonl'), 'utf8');
+  const f = collectHandoffFacts(log);
+  assert.deepEqual(f.skills, ['ship-change', 'review-notes']);
+  const text = buildHandoff(session, f, 'C:\\repo');
+  assert.match(text, /- Skills: ship-change, review-notes\n/);
+
+  // A failed call to a handoff skill is not listed, and a session whose only Skill call failed lists no skills at all.
+  const failed = collectHandoffFacts(
+    jsonl(
+      user('wrap up'),
+      asst([skillCall('h1', 'session-handoff')]),
+      user([{ type: 'tool_result', tool_use_id: 'h1', content: '<tool_use_error>Unknown skill: session-handoff</tool_use_error>', is_error: true }]),
+      asst([skillCall('h2', 'pending-skill')]),
+    ),
+  );
+  assert.deepEqual(failed.skills, []);
+  assert.doesNotMatch(buildHandoff(session, failed, 'C:\\repo'), /## Skills and connectors used/);
+
+  // A Skill call with no id cannot be matched to its result, so it is not listed even when a successful result with no id follows.
+  const noId = collectHandoffFacts(
+    jsonl(
+      user('go'),
+      asst([{ type: 'tool_use', name: 'Skill', input: { skill: 'a' } }]),
+      user([{ type: 'tool_result', content: 'Launching skill' }]),
+    ),
+  );
+  assert.deepEqual(noId.skills, []);
+});
+
 test('skills typed as /name are listed and count as the request; built-in commands are not', () => {
   const load = (name, extra = {}) => user([{ type: 'text', text: `Base directory for this skill: C:\\skills\\${name}\n\n# Skill` }], { isMeta: true, ...extra });
   const command = (name, args = '') =>
@@ -102,6 +138,7 @@ test('skills typed as /name are listed and count as the request; built-in comman
     jsonl(
       user('Fix the bug'),
       asst([tool('Skill', { skill: 'start-change' })]),
+      user([skillResult('t')]),
       load('start-change', { sourceToolUseID: 't' }),
       asst([{ type: 'text', text: 'Fixed.' }]),
       command('effort', 'high'),
