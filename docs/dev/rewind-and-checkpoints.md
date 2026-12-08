@@ -33,7 +33,10 @@ record's. The files go back to how they were **just before that prompt**, so the
 
 **What turns it on: an environment variable, nothing else.** A print-mode process (`-p`, which stream-json is) keeps
 file checkpoints only when started with `CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=1`. That is what the Agent SDK's
-`enableFileCheckpointing` option sets. There is no CLI flag. The `fileCheckpointingEnabled` setting, which an
+`enableFileCheckpointing` option sets (the SDK writes `true`). Claude Code reads the variable as it reads its other
+boolean variables: `1`, `true`, `yes` and `on`, trimmed and in any case, are on, and anything else is off (from the
+`2.1.337` binary). So a user who already exports `true` gets checkpoints in Chat here too, since the value they set is
+kept. There is no CLI flag. The `fileCheckpointingEnabled` setting, which an
 interactive terminal session reads (default on), does not count in print mode: passed through `--settings`, the same
 request still said "File rewinding is not enabled." `CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING`, or a managed policy with
 `fileCheckpointingEnabled: false`, turns it off even with the variable set (from the `2.1.337` binary, not probed).
