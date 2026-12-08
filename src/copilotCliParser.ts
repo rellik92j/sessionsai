@@ -46,6 +46,23 @@ export function refusesModel(text: string, model: string): boolean {
   return named && /\b(not available|unavailable|not supported|not enabled|not allowed)\b/.test(lower);
 }
 
+/**
+ * The name a user types for a Copilot CLI skill: `<plugin>:<skill>` for a plugin's skill (`/<plugin>:<skill>` in the
+ * CLI), just `<plugin>` when the skill has its plugin's name, and the name as it is for any other skill. A `name` that
+ * already starts with `<plugin>:` (any letter case) is not prefixed twice. Copilot CLI 1.0.122 logs a plugin skill's
+ * short name in both `skill.invoked`'s `name` and the `skill` tool call's argument, with `pluginName` beside it.
+ */
+export function copilotSkillName(name: string, pluginName?: unknown): string {
+  const n = name.trim();
+  const plugin = typeof pluginName === 'string' ? pluginName.trim() : '';
+  if (!n || !plugin) {
+    return n;
+  }
+  const prefix = `${plugin.toLowerCase()}:`;
+  const short = n.toLowerCase().startsWith(prefix) ? n.slice(prefix.length).trim() : n;
+  return !short || short.toLowerCase() === plugin.toLowerCase() ? plugin : `${plugin}:${short}`;
+}
+
 /** Top-level `key: value` pairs of a simple YAML file; nested blocks, lists and comments are ignored. */
 export function readYamlScalars(text: string): Record<string, string> {
   const out: Record<string, string> = {};
@@ -142,7 +159,12 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
   const searchParts: string[] = [];
   // The facts the `file:`, `skill:` and `has:` search filters read, by the Claude Code parser's rules.
   const changedFiles = new Set<string>();
+  // Every skill name in first-seen order: record names as `copilotSkillName` gives them, tool-call names as called.
   const skills = new Set<string>();
+  // Names from `skill.invoked` records, and every spelling of a recorded plugin skill (lowercased) to drop a tool
+  // call's name for: the record already counted that use under the name a user types.
+  const recordedSkills = new Set<string>();
+  const pluginSkillAliases = new Set<string>();
   const seenCalls = new Set<string>();
   const commitCalls = new Set<string>();
   const prCalls = new Set<string>();
@@ -386,9 +408,19 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
       // chosen for this session's work, and `session.skills_loaded` (the available list) is never counted.
       case 'skill.invoked':
       case 'skill.invoked_ref': {
+        // A plugin's skill (`pluginName`) counts under `<plugin>:<skill>`; any other skill under its name.
         const name = typeof d.name === 'string' ? d.name.trim() : '';
         if (name && d.trigger !== 'context-load') {
-          skills.add(name);
+          const canonical = copilotSkillName(name, d.pluginName);
+          skills.add(canonical);
+          recordedSkills.add(canonical);
+          const plugin = typeof d.pluginName === 'string' ? d.pluginName.trim() : '';
+          if (plugin) {
+            const short = canonical.toLowerCase() === plugin.toLowerCase() ? plugin : canonical.slice(plugin.length + 1);
+            for (const alias of [name, canonical, short, `${plugin}:${short}`]) {
+              pluginSkillAliases.add(alias.toLowerCase());
+            }
+          }
         }
         break;
       }
@@ -401,7 +433,9 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
   }
 
   info.changedFiles = [...changedFiles];
-  info.skills = [...skills];
+  // A tool call's name for a recorded plugin skill is that same use. A name a record gave (a project skill `doctor`
+  // beside a plugin's `p:doctor`) stays its own skill.
+  info.skills = [...skills].filter((s) => recordedSkills.has(s) || !pluginSkillAliases.has(s.toLowerCase()));
   info.commitCount = commitCount;
 
   if (typeof ws.cwd === 'string') {
