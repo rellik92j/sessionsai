@@ -472,6 +472,8 @@
     const MANAGED = '(managed settings)';
     /** What the pickers add to what the session last ran with, from its log (SA-312). */
     const LAST_USED = '(last used)';
+    /** What a Copilot CLI model picker says when only Auto has gone through after refusals (SA-371). */
+    const AUTO_ONLY = 'Copilot CLI refused the other models picked here, and only Auto has worked, so your account may allow only Auto.';
     /** An effort level as the picker names it: Low, Medium, High, Extra high (Claude Code's `xhigh`), Max. */
     const effortName = (v) => (v === 'xhigh' ? 'Extra high' : v ? v.charAt(0).toUpperCase() + v.slice(1) : v);
     /** What an effort level's tooltip in the list says besides its note. */
@@ -663,7 +665,10 @@
       modelPick.entries = entries;
       modelPick.value = value;
       const shown = (entries.find((e) => e.value === value) || {}).label || 'Default';
+      // SA-371: models were refused and only Auto has gone through since. Said above the list, which keeps every entry.
+      modelPick.hint = s.modelAutoOnly ? AUTO_ONLY : '';
       modelPick.lines = [
+        modelPick.hint,
         s.modelId ? `Copilot CLI in this chat last answered with ${s.modelId}${value === 'auto' ? ', picked by Auto' : ''}.` : '',
         s.modelLastUsed ? 'No model picked, so a chat here starts on the model this session was last set to.' : '',
         s.modelRefused ? `Copilot CLI refused ${s.modelRefused} on this account, so the picker is on ${shown} again.` : '',
@@ -767,6 +772,7 @@
       if (!p) return;
       const html =
         `<div class="menu-label" role="presentation">${esc(p.chip.dataset.role)}</div>` +
+        (p.hint ? `<div class="menu-hint" role="note"><i class="codicon codicon-info"></i><span>${esc(p.hint)}</span></div>` : '') +
         p.entries
           .map((e, i) => {
             const on = e.value === p.value;

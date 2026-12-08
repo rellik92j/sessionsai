@@ -84,6 +84,11 @@ export function copilotTerminalArgs(sessionId: string, model?: string): string[]
 /** Whether a failed turn's error says Copilot CLI refused `model` (the session parser reads refusals in logs too). */
 export { refusesModel };
 
+/** Whether `model` is Copilot CLI's Auto, which picks a model per turn. */
+function isAutoModel(model: string): boolean {
+  return model.trim().toLowerCase() === 'auto';
+}
+
 /**
  * The `--name` Continue in Copilot CLI gives the new session: `Continued: <title>` with the title reduced to characters
  * that are literal inside double quotes in PowerShell, cmd (and an npm .cmd shim's `%*`) and POSIX shells. The title
@@ -558,6 +563,13 @@ export interface CopilotChatOptions {
   onModelRefused?: (refused: string, now: string | undefined) => void;
   /** Models the session log already saw Copilot CLI refuse (SessionInfo.refusedModels): a refusal never goes back to one. */
   refusedModels?: string[];
+  /**
+   * The session log already says the account may allow only Auto (SessionInfo.autoOnly), or this tab's earlier chat
+   * did: the chat starts with autoOnly on (SA-371).
+   */
+  autoOnly?: boolean;
+  /** autoOnly went on or off (SA-371): the tab's model picker shows or drops its hint. */
+  onAutoOnly?: (on: boolean) => void;
   spawn: CopilotSpawner;
   onChange: () => void;
   /** Messages taken back unsent (Stop, a process that would not start), for the message box. */
@@ -645,12 +657,34 @@ export class CopilotChat implements SessionChat {
    * less any a turn went through on since. A refusal never sends the chat back to one of them (SA-368).
    */
   private refused: Set<string>;
+  /** A model other than Auto was refused, and no turn went through on one since (SA-371). */
+  private explicitRefused: boolean;
+  /** An Auto turn went through since that refusal (SA-371). */
+  private autoWorked: boolean;
 
   constructor(private readonly opts: CopilotChatOptions) {
     this.mode = opts.mode;
     this.model = opts.model || undefined;
     this.refused = new Set((opts.refusedModels ?? []).map((m) => m.trim().toLowerCase()).filter(Boolean));
+    this.explicitRefused = this.autoWorked = !!opts.autoOnly;
     this.clock = opts.clock ?? realClock;
+  }
+
+  /**
+   * The account may allow only Auto (SA-371): a model other than Auto was refused, an Auto turn has gone through since,
+   * no other model has, and Auto is not known refused. The model picker says so, and keeps its whole list.
+   */
+  get autoOnly(): boolean {
+    return this.explicitRefused && this.autoWorked && !this.refused.has('auto');
+  }
+
+  /** Runs `change` on the autoOnly state, and tells the tab when autoOnly went on or off. */
+  private updateAutoOnly(change: () => void): void {
+    const was = this.autoOnly;
+    change();
+    if (this.autoOnly !== was) {
+      this.opts.onAutoOnly?.(this.autoOnly);
+    }
   }
 
   get status(): ChatStatus {
@@ -929,7 +963,14 @@ export class CopilotChat implements SessionChat {
       return;
     }
     const known = (m: string | undefined): boolean => !!m && this.refused.has(m.toLowerCase());
-    this.refused.add(refused.toLowerCase());
+    this.updateAutoOnly(() => {
+      this.refused.add(refused.toLowerCase());
+      // SA-371: a model other than Auto refused. The hint waits for an Auto turn to go through after it.
+      if (!isAutoModel(refused)) {
+        this.explicitRefused = true;
+        this.autoWorked = false;
+      }
+    });
     const earlier = this.turnSessionModel && this.turnSessionModel !== refused && isCopilotModel(this.turnSessionModel) ? this.turnSessionModel : undefined;
     // The model the session was on, when it was refused earlier too: no model to go back to.
     const skipped = known(earlier) ? earlier : undefined;
@@ -1074,7 +1115,15 @@ export class CopilotChat implements SessionChat {
       // The account has that model after all (given back, say): it may be gone back to again.
       const ran = this.turnModel ?? this.turnSessionModel;
       if (ran) {
-        this.refused.delete(ran.toLowerCase());
+        this.updateAutoOnly(() => {
+          this.refused.delete(ran.toLowerCase());
+          // SA-371: Auto went through (the hint may show), or another model did (the account allows more than Auto).
+          if (isAutoModel(ran)) {
+            this.autoWorked = true;
+          } else {
+            this.explicitRefused = false;
+          }
+        });
       }
     }
     this.live.endTurn();

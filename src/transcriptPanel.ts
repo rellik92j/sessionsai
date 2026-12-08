@@ -247,6 +247,11 @@ interface TranscriptTab {
   /** Copilot CLI only (SA-334): the model it refused on the last pick that was sent, for the picker's tooltip. */
   chatModelRefused?: string;
   /**
+   * Copilot CLI only (SA-371): this tab's chat says the account may allow only Auto (CopilotChat.autoOnly), or no longer
+   * does. Unset until a chat here says either; the session log's autoOnly stands in until then.
+   */
+  chatAutoOnly?: boolean;
+  /**
    * Copilot CLI only (SA-355): the model ids typed in this tab's picker (Other model…), offered in its list for as long
    * as the tab is open. One Copilot CLI refuses leaves the list.
    */
@@ -2055,6 +2060,7 @@ export class TranscriptPanels {
         // A model or effort picked for one session is not another's.
         tab.chatModel = undefined;
         tab.chatModelRefused = undefined;
+        tab.chatAutoOnly = undefined;
         tab.chatEffort = undefined;
       }
       // A finishing reply the preview tab showed (showEnding) is not the new session's, nor shown in a subagent run. A
@@ -2834,6 +2840,11 @@ export class TranscriptPanels {
               model: chatModelFlag(tab),
               // SA-368: a refusal never sends the chat back to a model the log already saw refused.
               refusedModels: session.refusedModels,
+              // SA-371: whether the account may allow only Auto, as this tab's last chat left it, else as the log says.
+              autoOnly: tab.chatAutoOnly ?? !!session.autoOnly,
+              onAutoOnly: (on) => {
+                tab.chatAutoOnly = on;
+              },
               onModelRefused: (refused, now) => {
                 // The tab's next chat must not start on it either: the pick is the chat's own again.
                 tab.chatModel = now ?? '';
@@ -3251,6 +3262,8 @@ export class TranscriptPanels {
       copilotModels: catalog ? catalog.models.map((id) => ({ id, label: shortModelName(id) || id })) : undefined,
       copilotModelsState: catalog?.state,
       modelRefused: copilot ? tab.chatModelRefused : undefined,
+      // SA-371: the account may allow only Auto, for a hint in the model list and the picker's tooltip.
+      modelAutoOnly: copilot ? (tab.chatAutoOnly ?? !!tab.session.autoOnly) || undefined : undefined,
       // SA-355: the ids typed in this tab (Other model…), which its list keeps offering.
       copilotTyped: copilot ? (tab.chatModelsTyped ?? []) : undefined,
       terminalOut: this.terminalOut.has(sessionKey(tab.session)),

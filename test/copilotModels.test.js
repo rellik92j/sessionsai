@@ -697,6 +697,97 @@ test('a model known to be refused that a turn then goes through on may be gone b
   assert.equal(b.chat.model, 'gpt-example-9');
 });
 
+// SA-371: a chat whose tab hears when the account may allow only Auto.
+const makeAutoChat = (overrides = {}) => {
+  const said = [];
+  const c = makeChat({ onAutoOnly: (on) => said.push(on), ...overrides });
+  return { ...c, said };
+};
+const resumedOn = (model) => ({ type: 'session.resume', data: { selectedModel: model, context: { cwd: 'C:\\work\\demo' } }, id: 'r' });
+
+test('autoOnly: on once an Auto turn goes through after a refusal, off once another model does', () => {
+  const { chat, spawns, said } = makeAutoChat({ model: 'gpt-example-9' });
+  assert.equal(chat.autoOnly, false);
+  chat.send('x');
+  spawns[0].child.say(...lines('copilot-stream', 'model-refused.jsonl'));
+  spawns[0].child.end(1, null);
+  // Refused, but Auto has not gone through yet: no hint.
+  assert.equal(chat.model, 'auto');
+  assert.equal(chat.autoOnly, false);
+  assert.deepEqual(said, []);
+  chat.send('x');
+  ok(spawns[1].child);
+  assert.equal(chat.autoOnly, true);
+  assert.deepEqual(said, [true]);
+  // Another Auto turn keeps it, and says nothing new.
+  chat.send('x');
+  ok(spawns[2].child);
+  assert.equal(chat.autoOnly, true);
+  assert.deepEqual(said, [true]);
+  // A turn that goes through on an explicit model: the account allows more than Auto.
+  chat.setModel('claude-example-4.5');
+  chat.send('x');
+  ok(spawns[3].child);
+  assert.equal(chat.autoOnly, false);
+  assert.deepEqual(said, [true, false]);
+});
+
+test('autoOnly: a Default turn counts by the model session.resume names, and counts for nothing without one', () => {
+  const a = makeAutoChat({ autoOnly: true });
+  assert.equal(a.chat.autoOnly, true);
+  a.chat.send('x');
+  ok(a.spawns[0].child);
+  assert.equal(a.chat.autoOnly, true, 'no model known: unchanged');
+  a.chat.send('x');
+  a.spawns[1].child.say(resumedOn('auto'));
+  ok(a.spawns[1].child);
+  assert.equal(a.chat.autoOnly, true);
+  a.chat.send('x');
+  a.spawns[2].child.say(resumedOn('gpt-example-9'));
+  ok(a.spawns[2].child);
+  assert.equal(a.chat.autoOnly, false);
+  assert.deepEqual(a.said, [false]);
+});
+
+test('autoOnly: the log seeds it; an explicit success, a new refusal, or Auto refused turns it off', () => {
+  // Seeded, then a turn that goes through on an explicit model.
+  const a = makeAutoChat({ model: 'gpt-example-9', autoOnly: true });
+  a.chat.send('x');
+  ok(a.spawns[0].child);
+  assert.equal(a.chat.autoOnly, false);
+  assert.deepEqual(a.said, [false]);
+
+  // Seeded, then another explicit refusal: off until Auto goes through again after it.
+  const b = makeAutoChat({ model: 'gpt-example-9', autoOnly: true });
+  b.chat.send('x');
+  b.spawns[0].child.say(...lines('copilot-stream', 'model-refused.jsonl'));
+  b.spawns[0].child.end(1, null);
+  assert.equal(b.chat.autoOnly, false);
+  b.chat.send('x');
+  ok(b.spawns[1].child);
+  assert.equal(b.chat.autoOnly, true);
+  assert.deepEqual(b.said, [false, true]);
+
+  // Seeded, then Auto refused too: "may allow only Auto" would be wrong.
+  const c = makeAutoChat({ model: 'auto', autoOnly: true, refusedModels: ['gpt-example-9'] });
+  c.chat.send('x');
+  c.spawns[0].child.say(...autoRefusedStream());
+  c.spawns[0].child.end(1, null);
+  assert.equal(c.chat.autoOnly, false);
+  assert.deepEqual(c.said, [false]);
+
+  // Seeded with Auto already known refused: off from the start.
+  assert.equal(makeAutoChat({ autoOnly: true, refusedModels: ['Auto'] }).chat.autoOnly, false);
+
+  // A failure that is no refusal changes nothing.
+  const d = makeAutoChat({ model: 'gpt-example-9', autoOnly: true });
+  d.chat.send('x');
+  d.spawns[0].child.say({ type: 'session.error', data: { message: 'Rate limited.' }, id: 'e' });
+  d.spawns[0].child.end(1, null);
+  assert.equal(d.chat.autoOnly, true);
+  assert.deepEqual(d.said, []);
+});
+
 test('the chat bar: the session model stays marked last used and Default stays pickable while a Copilot chat runs', () => {
   const lastUsed = { model: true, modelDefaultPickable: true, modelDefaultAlways: true };
   const running = { running: true, busy: true, queued: 0, mode: 'read' };
@@ -950,6 +1041,30 @@ test('refusedModels: the models the log saw refused, less any a turn ran under s
   assert.equal(parse([withdrawn[0], JSON.stringify({ type: 'session.error', data: { message: 'Rate limited.' }, id: 'x' })]).refusedModels, undefined);
 });
 
+test('autoOnly: the log saw models refused and only Auto go through after them (SA-371)', () => {
+  const parse = (ls) => parseCopilotSession(ls.join('\n') + '\n', 'f', 'a1b2c3d4-0000-4000-8000-0000000000ed');
+  const refusedLog = lines('copilot-models', 'model-refused-log.jsonl');
+  // Two models refused, then a turn under auto.
+  assert.equal(parse(refusedLog).autoOnly, true);
+  // The same log cut before that last Auto turn: refused, but Auto has not gone through since.
+  assert.equal(parse(refusedLog.slice(0, 19)).autoOnly, undefined);
+  // An explicit model that goes through after the Auto turn.
+  const explicit = [
+    JSON.stringify({ type: 'session.model_change', data: { source: 'startup', newModel: 'gpt-example-8', previousModel: 'auto' }, id: 'ao-1' }),
+    JSON.stringify({ type: 'user.message', data: { content: 'Once more.' }, id: 'ao-2' }),
+  ];
+  assert.equal(parse([...refusedLog, ...explicit]).autoOnly, undefined);
+  // Auto refused after it: not only Auto either.
+  const autoRefused = [
+    JSON.stringify({ type: 'session.resume', data: { selectedModel: 'auto', context: { cwd: 'C:\\work\\demo' } }, id: 'ao-3' }),
+    JSON.stringify({ type: 'session.error', data: { errorType: 'query', message: 'Execution failed: Model "auto" is not available.' }, id: 'ao-4' }),
+  ];
+  assert.equal(parse([...refusedLog, ...autoRefused]).autoOnly, undefined);
+  // A model withdrawn after turns ran under it, and no Auto turn since.
+  assert.equal(parse(lines('copilot-models', 'model-withdrawn-log.jsonl')).autoOnly, undefined);
+  assert.equal(parse(lines('copilot-models', 'model-change.jsonl')).autoOnly, undefined);
+});
+
 test('the existing Copilot CLI fixtures still parse, and give the model they were set to', () => {
   const dir = path.join(fixtures, 'copilot-cli');
   const got = {};
@@ -957,6 +1072,7 @@ test('the existing Copilot CLI fixtures still parse, and give the model they wer
     const s = parseCopilotSession(read('copilot-cli', id, 'events.jsonl'), 'f', id, read('copilot-cli', id, 'workspace.yaml'));
     got[id] = [s.selectedModel, s.model];
     assert.equal(s.refusedModels, undefined, id);
+    assert.equal(s.autoOnly, undefined, id);
   }
   assert.deepEqual(got, {
     '3f2a9c1e-0b7d-4e55-9a41-6c2d8e1f7a10': ['claude-sonnet-4.5', 'claude-sonnet-4.5'],
@@ -997,6 +1113,15 @@ test("a Copilot CLI tab's new chat gets the models the session's log saw refused
     // A session whose log saw none refused gives none.
     panels.tabChat({ session: { id: ID, source: 'copilot-cli' } });
     assert.equal(made[1].refusedModels, undefined);
+    // SA-371: whether the account may allow only Auto comes from the log, and the tab's own value wins over it.
+    assert.equal(made[0].autoOnly, false);
+    const tab = { session: { id: ID, source: 'copilot-cli', autoOnly: true } };
+    assert.equal(panels.tabChat(tab).autoOnly, true);
+    made.at(-1).onAutoOnly(false);
+    assert.equal(tab.chatAutoOnly, false);
+    tab.chat = undefined;
+    assert.equal(panels.tabChat(tab).autoOnly, false);
+    assert.equal(made.at(-1).autoOnly, false);
   } finally {
     copilotChat.CopilotChat = CopilotChat;
   }

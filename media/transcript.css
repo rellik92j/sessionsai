@@ -1806,6 +1806,9 @@ body.reduce-motion-on .chat-typing span { animation: none; opacity: 0.6; }
 .chat-pick-menu .pick-text { flex: 1; min-width: 0; }
 .chat-pick-menu .pick-note, .chat-pick-menu .pick-detail { color: var(--muted); }
 .chat-pick-menu .pick-detail { font-family: var(--vscode-editor-font-family, monospace); font-size: 11.5px; white-space: nowrap; }
+/* A note above the entries (SA-371): wraps, and is no entry, so the arrow keys pass it by. */
+.chat-pick-menu .menu-hint { display: flex; gap: 6px; align-items: flex-start; padding: 2px 8px 6px; font-size: 11.5px; color: var(--muted); white-space: normal; }
+.chat-pick-menu .menu-hint .codicon { flex: none; font-size: 13px; margin-top: 1px; }
 /* One line: a state too long for it ends in an ellipsis, and its tooltip has the whole of it. */
 .chat-state { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-state.busy { color: var(--vscode-foreground); }

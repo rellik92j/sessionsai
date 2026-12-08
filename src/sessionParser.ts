@@ -60,6 +60,12 @@ export interface SessionInfo {
    */
   refusedModels?: string[];
   /**
+   * GitHub Copilot CLI only: the account may allow only Auto (SA-371). A model other than Auto was refused, a turn
+   * then ran under Auto, no turn ran under another model after the refusal, and Auto is not in refusedModels. Unset
+   * otherwise. Chat here's model picker shows a hint while it holds.
+   */
+  autoOnly?: true;
+  /**
    * Claude Code only: the permission mode the session last ran in, as the CLI names it (`default`, `acceptEdits`,
    * `plan`, `auto`, `dontAsk`, `bypassPermissions`, or a name this build does not know), from the `permissionMode` its
    * prompt records carry and its `permission-mode` records (a mode changed mid-session), whichever came last. Unset for
