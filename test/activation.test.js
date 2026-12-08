@@ -5543,7 +5543,7 @@ process.stdin.on('end', () => {
     assert.match(panel.webview.html.replace(/&quot;/g, '"'), /"terminal":true/);
 
     // Between turns: the chat has no process, so the terminal starts at once with no question. Copilot CLI is the
-    // terminal's own process, resuming the session with no model (the tab has no model picker yet) and no message.
+    // terminal's own process, resuming the session with no model (nothing picked, and the session names none) and no message.
     assert.equal(await chatSend('hello'), 'sent');
     await turnDone(1);
     state.panelPosts.length = 0;
@@ -5612,6 +5612,23 @@ process.stdin.on('end', () => {
     state.panelPosts.length = 0;
     await panel.onMessage({ command: 'backToChat' });
     await cameBack();
+
+    // SA-334: the tab's model pick goes with it as `--model <id>`; Default passes none; an id a shell could act on is
+    // never taken by the picker, so the terminal starts on the last safe pick.
+    const toTerminal = async (model) => {
+      await panel.onMessage({ command: 'chatModel', model });
+      await panel.onMessage({ command: 'chatToTerminal' });
+      const out = state.terminals.at(-1);
+      out.terminal.exitStatus = { code: 0, reason: 2 };
+      state.panelPosts.length = 0;
+      await panel.onMessage({ command: 'backToChat' });
+      await cameBack();
+      return out.shellArgs;
+    };
+    assert.deepEqual(await toTerminal('gpt-example-2'), ['--resume', ID, '--model', 'gpt-example-2']);
+    assert.deepEqual(await toTerminal('auto'), ['--resume', ID, '--model', 'auto']);
+    assert.deepEqual(await toTerminal(''), ['--resume', ID], 'Default passes no --model');
+    assert.deepEqual(await toTerminal('x&calc'), ['--resume', ID], 'an unsafe id is not taken, so Default stays');
 
     // A session id a shell could run as a command is refused, as for Resume, and no terminal starts.
     await state.commands['claudeSessions.openTranscript']({ sessionKey: `copilot-cli:${UNSAFE}` });

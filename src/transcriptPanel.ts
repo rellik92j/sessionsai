@@ -3720,11 +3720,15 @@ export class TranscriptPanels {
     }
     // The tab's own picks go with it; a mode does not, as the terminal may be where the user goes to change it.
     // With nothing picked, the model and level the session last ran on, as the pickers show them (SA-312).
-    // A Copilot CLI tab has no model or effort picker yet (SA-334), so its terminal starts with neither.
+    // A Copilot CLI tab passes its model pick, or the session's last selected model (SA-334), and has no effort picker
+    // yet; an id that is not safe on a command line is dropped here and again where the terminal's arguments are built.
     const probed: Probed = (m) => this.defaultsProber.answer(m);
+    const copilotModel = copilot ? chatModelFlag(tab) : undefined;
     const overrides = copilot
-      ? {}
-      : { model: chatModelFlag(tab, probed), effort: chatEffortFlag(tab, seedEffort(tab, shownDefaults(tab, probed))) };
+      ? isCopilotModel(copilotModel)
+        ? { model: copilotModel }
+        : {}
+      :{ model: chatModelFlag(tab, probed), effort: chatEffortFlag(tab, seedEffort(tab, shownDefaults(tab, probed))) };
     // With terminalLocation `editor`, the terminal opens as an editor tab beside this one (SA-219), so going between the
     // two is a tab click.
     const started = await this.hooks.continueInTerminal(session, overrides, () => (tab.disposed ? undefined : tab.panel));
@@ -4604,7 +4608,8 @@ function readCopilotHelpConfig(where: { exe: string; shell?: boolean }): Promise
   return new Promise((resolve, reject) => {
     const args = ['help', 'config'];
     const standIn = e2eEnv(COPILOT_STAND_IN_ENV);
-    const options: SpawnOptions = { cwd: os.tmpdir(), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] };
+    // stderr is not read, so it is not piped: a chatty one could fill the pipe and stall the read until the timeout.
+    const options: SpawnOptions = { cwd: os.tmpdir(), windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] };
     let child: ReturnType<typeof spawn>;
     try {
       child =

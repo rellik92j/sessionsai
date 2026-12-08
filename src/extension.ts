@@ -8,7 +8,7 @@ import { AgentInfo, claudeNewSessionArgs, claudeResumeArgs, claudeStartArgs, lis
 import { EFFORTS, unsafeClaudeSessionId, userSetValue } from './claudeChat';
 import { claudeDefaults, settingsFiles } from './claudeSettings';
 import { e2eEnv, honourE2eEnv } from './e2eEnv';
-import { unsafeCopilotSessionId } from './copilotChat';
+import { copilotTerminalArgs, unsafeCopilotSessionId } from './copilotChat';
 import { formatRelative, isInside } from './format';
 import { buildHandoff, collectHandoffFacts, collectTranscriptFacts } from './handoff';
 import { launchFolder } from './launchFolder';
@@ -763,10 +763,9 @@ export function activate(context: vscode.ExtensionContext): void {
       return undefined;
     }
     const cwd = resumeFolder(session);
-    // Copilot CLI gets the model only when the tab has one picked; it has no effort to pass yet.
-    const args = claude
-      ? claudeResumeArgs(session.id, overrides)
-      : ['--resume', session.id, ...(overrides.model ? ['--model', overrides.model] : [])];
+    // Copilot CLI gets the model only when the tab has one picked, and only an id that is safe on a command line
+    // (copilotTerminalArgs); it has no effort to pass yet.
+    const args = claude ? claudeResumeArgs(session.id, overrides) : copilotTerminalArgs(session.id, overrides.model);
     // Where the transcript is now, after any question above: an editor terminal goes in the group beside it (SA-219);
     // with terminalLocation `panel` it goes in the panel.
     const terminal = resumeTerminal(session, cwd, args, besideTranscript(transcript?.()));

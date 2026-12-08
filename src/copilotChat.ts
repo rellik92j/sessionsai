@@ -54,6 +54,15 @@ export function copilotChatArgs(sessionId: string, mode: CopilotMode, model?: st
 }
 
 /**
+ * The command line of Continue in terminal for a Copilot CLI session (SA-335): `--resume <id>`, then `--model <model>`
+ * when the tab has one picked. An npm .cmd shim runs the terminal's process through cmd.exe too, so a model
+ * isCopilotModel refuses is left out and the terminal starts on Copilot CLI's own model; none (Default) passes none.
+ */
+export function copilotTerminalArgs(sessionId: string, model?: string): string[] {
+  return ['--resume', sessionId, ...(model && isCopilotModel(model) ? ['--model', model] : [])];
+}
+
+/**
  * Whether a failed turn's error says Copilot CLI refused `model`: the text names that model and says it is not
  * available (Copilot CLI 1.0.116 said `Model "<id>" is not available.` for a model the account does not have). Both
  * must hold, so another error that happens to name the model, or a refusal of some other model, is not taken for it.

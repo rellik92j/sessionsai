@@ -6,7 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
 const { EventEmitter } = require('events');
-const { CopilotChat, copilotChatArgs, isCopilotModel, refusesModel, unsafeCopilotModel } = require('../out/copilotChat');
+const { CopilotChat, copilotChatArgs, copilotTerminalArgs, isCopilotModel, refusesModel, unsafeCopilotModel } = require('../out/copilotChat');
 const { CopilotModelCatalog, parseCopilotModels } = require('../out/copilotModels');
 const { parseCopilotSession } = require('../out/copilotCliParser');
 const { chatStateMessage } = require('../out/chatView');
@@ -85,6 +85,16 @@ test('--model=<id> goes last, and only when a model is given; Default passes non
   assert.deepEqual(copilotChatArgs(ID, 'read', 'auto'), [...base, '--model=auto']);
   assert.deepEqual(copilotChatArgs(ID, 'all', 'gpt-6.2-sol'), [...base, '--allow-all-tools', '--model=gpt-6.2-sol']);
   assert.deepEqual(copilotChatArgs(ID, 'read', 'x&calc'), base, 'an unsafe id is never added');
+});
+
+test('Continue in terminal passes the picked model as --model <id>; Default and an unsafe id pass none', () => {
+  assert.deepEqual(copilotTerminalArgs(ID, 'gpt-6.2-sol'), ['--resume', ID, '--model', 'gpt-6.2-sol']);
+  assert.deepEqual(copilotTerminalArgs(ID, 'auto'), ['--resume', ID, '--model', 'auto']);
+  assert.deepEqual(copilotTerminalArgs(ID), ['--resume', ID]);
+  assert.deepEqual(copilotTerminalArgs(ID, ''), ['--resume', ID], 'Default');
+  for (const unsafe of ['x&calc', 'a b', '"x"', '%PATH%', 'a^b', '-x', 'a'.repeat(101)]) {
+    assert.deepEqual(copilotTerminalArgs(ID, unsafe), ['--resume', ID], JSON.stringify(unsafe));
+  }
 });
 
 test('a refusal names the model passed and says it is not available', () => {

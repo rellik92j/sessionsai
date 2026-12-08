@@ -299,8 +299,9 @@ session worked normally.
 
 ## Continue in terminal (SA-335)
 
-Continue in terminal starts Copilot CLI as the terminal's own process, `<copilotCommand> --resume <id>` (with `--model`
-only when the tab has a model picked), not typed into a shell as Resume does. Its exit ends the terminal, which is how
+Continue in terminal starts Copilot CLI as the terminal's own process, `<copilotCommand> --resume <id>` (with `--model <id>`
+only when the tab's model chip is on a model, picked or seeded, and the id passes `isCopilotModel`: an npm shim runs
+the terminal's process through cmd.exe too; `copilotTerminalArgs`), not typed into a shell as Resume does. Its exit ends the terminal, which is how
 the tab knows the session is free again. On Windows a bare `copilotCommand` is looked up on the PATH as `copilot.exe`,
 then as an npm `copilot.cmd` or `.bat` shim (`src/terminalCommand.ts`), and the full path is given to the terminal. The
 id is checked with `unsafeCopilotSessionId` first, as for Resume.

@@ -123,7 +123,7 @@ Background subagents or shells that are still running don't stop a rewind. The d
 
 ## Step out to a terminal and back
 
-Some things are easier in the CLI's own terminal, such as a slash command Chat here doesn't run. To carry on there, open the ⌃ menu next to **Send** and pick **Continue in terminal**. It's there for Claude Code and GitHub Copilot CLI sessions. The chat ends and the session resumes in a terminal. A Claude Code session gets the model and effort you picked in the tab. A Copilot CLI session starts on Copilot CLI's own model setting. If a reply is still running, you're asked whether to wait for it or stop it first. The transcript tab stays open, and anything in the message box stays there, unsent.
+Some things are easier in the CLI's own terminal, such as a slash command Chat here doesn't run. To carry on there, open the ⌃ menu next to **Send** and pick **Continue in terminal**. It's there for Claude Code and GitHub Copilot CLI sessions. The chat ends and the session resumes in a terminal. A Claude Code session gets the model and effort you picked in the tab. A Copilot CLI session gets the model its model picker shows, or starts on Copilot CLI's own model setting when the picker is on Default. If a reply is still running, you're asked whether to wait for it or stop it first. The transcript tab stays open, and anything in the message box stays there, unsent.
 
 A Copilot CLI session starts with the `claudeSessions.copilotCommand` setting, as **Resume** does. If Copilot CLI can't start, the session comes back to the tab with a note that names that setting.
 
