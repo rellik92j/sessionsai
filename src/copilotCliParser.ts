@@ -514,7 +514,9 @@ export function parseCopilotTranscript(text: string): TranscriptEntry[] {
   // The latest prompt, while nothing has answered it yet: a skill the user invokes is loaded before the model runs.
   let openPrompt: TranscriptEntry | undefined;
   // A user-invoked skill logged before its prompt, kept for the next one.
-  let pendingSkill: string | undefined;
+  let pendingSkill: { name: string; spellings: string[] } | undefined;
+  // Every name a `skill` call may give for a prompt's typed skill, lowercased (copilotSkillSpellings).
+  const typedSpellings = new Map<TranscriptEntry, string[]>();
 
   const pushAssistant = (timestamp: string | undefined, parts: TranscriptPart[]) => {
     openPrompt = undefined;
@@ -544,27 +546,11 @@ export function parseCopilotTranscript(text: string): TranscriptEntry[] {
             prompts.add(entry);
             openPrompt = entry;
             if (pendingSkill) {
-              entry.typedSkill = pendingSkill;
+              entry.typedSkill = pendingSkill.name;
+              typedSpellings.set(entry, pendingSkill.spellings);
               pendingSkill = undefined;
             }
           }
-        }
-        break;
-      }
-      // A skill the user invoked (a slash command or a pick in the CLI's UI) is listed with the prompt that invoked
-      // it, so the details panel counts it. Schema only: no log seen so far has a `user-invoked` record from an
-      // interactive session, and the record carries no id that ties it to its prompt, so it goes to the prompt
-      // nothing has answered yet, or the next one. A skill the model loaded is counted from its `skill` tool call.
-      case 'skill.invoked':
-      case 'skill.invoked_ref': {
-        const name = typeof d.name === 'string' ? d.name.trim() : '';
-        if (!name || d.trigger !== 'user-invoked' || r.agentId || r.checkpoint === true) {
-          break;
-        }
-        if (openPrompt) {
-          openPrompt.typedSkill ??= name;
-        } else {
-          pendingSkill ??= name;
         }
         break;
       }
@@ -622,13 +608,35 @@ export function parseCopilotTranscript(text: string): TranscriptEntry[] {
       // execution_complete. The call keeps its arguments as logged; `skillName` is the name the `skill:` filter counts
       // it under. Taking the latest call keeps a project skill `doctor` short when a plugin `doctor` record follows a
       // later `doctor` call. A record with no pluginName still takes its call, so a later plugin record for the same
-      // name with no call of its own renames nothing. A typed /name (`user-invoked`) has no call, and a skill
-      // preloaded for a custom agent (`context-load`) is not this session's choice; a record with no call to pair
-      // (a replay, an unknown order) changes nothing, and the call keeps the name it was logged with.
+      // name with no call of its own renames nothing. A skill preloaded for a custom agent (`context-load`) is not
+      // this session's choice; a record with no call to pair (a replay, an unknown order) changes nothing, and the
+      // call keeps the name it was logged with.
+      //
+      // A skill the user invoked (`user-invoked`: a typed /name, or a pick in the CLI's UI) has no call. It is listed
+      // with the prompt that invoked it, under the name a user types, so the details panel counts it. The record
+      // carries no id that ties it to its prompt, so it goes to the prompt nothing has answered yet, or else the next
+      // one. In a real interactive 1.0.122 session the record comes before its `/name` prompt, after the previous
+      // prompt's answer and after an agent-sourced user.message, so it is held for the `/name` prompt. Not from a
+      // subagent (`agentId`) or a replayed copy (`checkpoint`).
       case 'skill.invoked':
       case 'skill.invoked_ref': {
         const name = typeof d.name === 'string' ? d.name.trim() : '';
-        if (!name || d.trigger === 'context-load' || d.trigger === 'user-invoked') {
+        if (!name || d.trigger === 'context-load') {
+          break;
+        }
+        if (d.trigger === 'user-invoked') {
+          if (r.agentId || r.checkpoint === true) {
+            break;
+          }
+          const typed = { name: copilotSkillName(name, d.pluginName), spellings: copilotSkillSpellings(name, d.pluginName) };
+          if (openPrompt) {
+            if (!typedSpellings.has(openPrompt)) {
+              openPrompt.typedSkill = typed.name;
+              typedSpellings.set(openPrompt, typed.spellings);
+            }
+          } else {
+            pendingSkill ??= typed;
+          }
           break;
         }
         const spellings = copilotSkillSpellings(name, d.pluginName);
@@ -657,19 +665,18 @@ export function parseCopilotTranscript(text: string): TranscriptEntry[] {
     }
   }
 
-  // If the turn also called the `skill` tool for the same skill, that call already counts the use. Names are compared
-  // trimmed and case-insensitively, so a difference in how either record writes the name still counts once.
-  const sameSkill = (a: unknown, b: string) =>
-    typeof a === 'string' && a.trim().toLowerCase() === b.trim().toLowerCase();
-  const callsSkill = (p: TranscriptPart, name: string) =>
-    p.kind === 'tool_use' && p.name.toLowerCase() === 'skill' && sameSkill(p.args?.skill, name);
+  // If the turn also loaded the same skill through a successful `skill` call, that call already counts the use. A
+  // failed call counts nowhere, so it leaves the typed skill in place. The call's name (`skillName ?? args.skill`) is
+  // compared trimmed and case-insensitively with every spelling of the typed skill, plugin prefix or not.
+  const loads = (p: TranscriptPart, spellings: string[]) =>
+    p.kind === 'tool_use' && skillCallLoaded(p) && spellings.includes((p.skillName ?? p.args?.skill ?? '').trim().toLowerCase());
   let typed: TranscriptEntry | undefined;
   for (const e of entries) {
     if (prompts.has(e)) {
-      typed = e.typedSkill ? e : undefined;
+      typed = typedSpellings.has(e) ? e : undefined;
     } else if (typed) {
-      const name = typed.typedSkill!;
-      if (e.parts.some((p) => callsSkill(p, name))) {
+      const spellings = typedSpellings.get(typed)!;
+      if (e.parts.some((p) => loads(p, spellings))) {
         delete typed.typedSkill;
         typed = undefined;
       }

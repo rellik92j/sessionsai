@@ -91,10 +91,11 @@ session event log on disk"; it lists the resolved skills (`skills[]: { name, des
 enabled, … }`), so it is the *available* list and only shows on the `--output-format json` stream.
 
 **`trigger`:** both uses in the probe were `agent-invoked`. In `-p` mode a prompt that starts with `/<skill>` is not a
-slash command: `user.message.content` holds the text as typed and the model calls the `skill` tool. *Schema only:*
-`user-invoked` (a `/name` typed in the interactive CLI, which makes no tool call) and `context-load` (a skill preloaded
-because a custom agent is configured with it). Also *schema only*, since no event in the probe had either: an event
-may carry `agentId` (a subagent's) or `checkpoint: true` (a replayed copy).
+slash command: `user.message.content` holds the text as typed and the model calls the `skill` tool. `user-invoked` (a
+`/name` typed in the interactive CLI, which makes no tool call) was seen later in a real interactive session; see
+"Typed skills" below. *Schema only:* `context-load` (a skill preloaded because a custom agent is configured with it)
+and `checkpoint: true` on an event (a replayed copy). An event may carry `agentId` (a subagent's); the interactive
+session had it on a subagent's records.
 
 **What `parseCopilotSession` counts for `skill:`:**
 
@@ -119,7 +120,7 @@ The details panel (`collectInsights` over `parseCopilotTranscript`) follows the 
 `success: true`, and the panel lists only calls with a result that is not an error. Claude Code's `Skill` calls
 follow it too, in the panel and for `skill:`.
 
-Not seen: a real `user-invoked` or `context-load` record.
+Not seen: a real `context-load` record.
 
 ## Plugin skill records (SA-361)
 
@@ -177,25 +178,44 @@ call keeps its short name, as before.
 Not seen: a plugin skill typed as `/<plugin>:<skill>` in the interactive CLI (`-p` has no slash commands), so the
 `user-invoked` record's `name` for one is unverified; a prefixed `name` is handled either way.
 
-**What `parseCopilotTranscript` does for the details panel (SA-359), schema only:** a model-loaded skill is already
-in the panel's Skills list through its `skill` tool call. A `user-invoked` skill makes no tool call, so the transcript
-sets `typedSkill` on its prompt, the same field Claude Code's typed `/name` sets. The schema's `user-invoked` means
-"explicit user action, such as via a slash command or UI affordance". Neither `skill.invoked` nor `skill.invoked_ref`
-carries an `interactionId`, `turnId` or `toolCallId` (only `invokedAtTurn`, a projected message count), so the match
-is by position and kept narrow:
+## Typed skills (SA-359, SA-364)
+
+Checked on 2026-12-08 against GitHub Copilot CLI 1.0.122 on Windows 11, in a real interactive session where the user
+typed a project skill as `/<name> …` (record keys and order only; no text kept). What the log held:
+
+- The `skill.invoked` record: `{ name, path, content, disableModelInvocation, source: "project", description,
+  trigger: "user-invoked", invokedAtTurn }`. No `pluginName`, `arguments`, `allowedTools`, `toolCallId`,
+  `interactionId`, `turnId`, `agentId` or `checkpoint`.
+- **Order:** the record came *before* the `user.message` whose `content` is the `/<name> …` text, a few records
+  earlier. The prompt before it had already been answered. Between them: a subagent's records (a `task` call's
+  subagent), starting with an agent-sourced `user.message` (`source: "agent-<session id>"`, and the record-level
+  `agentId` the subagent's other records carry too), then `session.resume`, the record, the `task` call's
+  `tool.execution_complete` and `subagent.completed`, and then the prompt.
+- No hidden `user.message` with `source: "skill-<name>"`, and no `skill` tool call for the typed skill.
+
+Not seen: a skill picked through a UI affordance with no prompt behind it, a typed plugin skill, and `skill.invoked_ref`
+for a typed skill (the session typed it once).
+
+**What `parseCopilotTranscript` does for the details panel:** a model-loaded skill is already in the panel's Skills
+list through its `skill` tool call. A `user-invoked` skill makes no tool call, so the transcript sets `typedSkill` on
+its prompt, the same field Claude Code's typed `/name` sets. The schema's `user-invoked` means "explicit user action,
+such as via a slash command or UI affordance". The record carries no id that ties it to its prompt (only
+`invokedAtTurn`, a projected message count), so the match is by position and kept narrow:
 
 - Only `trigger: "user-invoked"` with a non-empty string `name`, and not on an event with `agentId` or
-  `checkpoint: true`.
-- It goes to the latest prompt if nothing has answered it yet, otherwise to the next prompt. One skill per prompt.
+  `checkpoint: true`. The name is the one a user types, `copilotSkillName(name, pluginName)`, as `skill:` has it.
+- It goes to the latest prompt if nothing has answered it yet, otherwise it is held for the next prompt. One skill
+  per prompt. The real order above takes the second path.
 - A prompt is a `user.message` with no `agentId` and no `source`. The schema describes `user.message.source` as
-  "e.g. `skill-pdf` for hidden skill injection" and also lists `agent-<agent-id>` for an inter-agent prompt, so a
-  typed skill may also write such a message with the skill's text. The transcript still shows these as prompts;
-  hiding them is a separate change.
-- If the same turn also has a `skill` tool call for that name (compared trimmed and case-insensitively), the prompt's
-  `typedSkill` is dropped, so one use counts once.
+  "e.g. `skill-pdf` for hidden skill injection" and also lists `agent-<agent-id>` for an inter-agent prompt. The
+  transcript still shows these as messages; hiding them is a separate change.
+- If the same turn (up to the next prompt) also has a successful `skill` call for that skill, the prompt's
+  `typedSkill` is dropped, so one use counts once. The call's name is `skillName ?? args.skill`, compared trimmed and
+  case-insensitively with the typed skill's `copilotSkillSpellings`. A failed call (`skillCallLoaded` is false)
+  counts nowhere, so it leaves the typed skill in place. The real session logged no such call; this is a guard.
 
-If the real shape differs, the panel stays as it was before: the skill is found by `skill:` and is not in Skills.
-Confirming it needs a `/name` typed in an interactive Copilot CLI session, which `-p` cannot produce.
+A held skill with no prompt after it is not listed. A UI pick with no prompt of its own, if the CLI writes one, would
+be attached to the next prompt; the real session had none to check against.
 
 ## Images: not sent (SA-74)
 
