@@ -464,11 +464,40 @@ test('details panel: typed skills in either order, once each, and never from a s
       // After the hidden skill message, past a subagent's, a replayed and a model-loaded record; trimmed; the
       // second user-invoked record for the same prompt is not added.
       ['/tidy-notes now', 'tidy-notes'],
+      // Held past an inter-agent message (`source: "agent-<id>"`, no agentId) to the prompt the user typed.
+      ['/relay-skill go', 'relay-skill'],
     ],
   );
-  // both-ways: the same use also logged a skill tool call, so it counts once, from the call. late-skill: no prompt
-  // came after it.
-  assert.deepEqual(skillCounts(entries), { 'draft-reply': 2, 'tidy-notes': 1, 'both-ways': 1 });
+  // both-ways and case-skill: the same use also logged a skill tool call, so it counts once, from the call (for
+  // case-skill the names differ in case and spaces). late-skill: no prompt came after it.
+  assert.deepEqual(skillCounts(entries), {
+    'draft-reply': 2,
+    'tidy-notes': 1,
+    'both-ways': 1,
+    'relay-skill': 1,
+    'case-skill': 1,
+  });
+});
+
+test('details panel: a Copilot user.message with any source is shown but never takes a typed skill', () => {
+  const typedEvents = fs.readFileSync(path.join(__dirname, 'fixtures', 'copilot-cli-typed-skills', 'events.jsonl'), 'utf8');
+  const entries = parseCopilotTranscript(typedEvents);
+  const relay = entries.find((e) => e.role === 'user' && e.parts[0].text === 'Report back to the lead.');
+  assert.ok(relay, 'the agent-sourced message still shows in the transcript');
+  assert.equal(relay.typedSkill, undefined);
+  for (const e of entries.filter((x) => x.role === 'user' && x.parts[0].text.startsWith('<skill-context'))) {
+    assert.equal(e.typedSkill, undefined);
+  }
+});
+
+test('details panel: a typed Copilot skill and its tool call match trimmed and in any case', () => {
+  const typedEvents = fs.readFileSync(path.join(__dirname, 'fixtures', 'copilot-cli-typed-skills', 'events.jsonl'), 'utf8');
+  const entries = parseCopilotTranscript(typedEvents);
+  const prompt = entries.find((e) => e.role === 'user' && e.parts[0].text === '/Case-Skill go');
+  assert.ok(prompt);
+  // The record says " Case-Skill ", the tool call "case-skill": one use, so the prompt carries no typedSkill.
+  assert.equal(prompt.typedSkill, undefined);
+  assert.equal(skillCounts(entries)['Case-Skill'], undefined);
 });
 
 test('details panel: a Copilot log with no user-invoked record gives the same insights as before', () => {

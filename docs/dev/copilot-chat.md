@@ -187,11 +187,12 @@ is by position and kept narrow:
 - Only `trigger: "user-invoked"` with a non-empty string `name`, and not on an event with `agentId` or
   `checkpoint: true`.
 - It goes to the latest prompt if nothing has answered it yet, otherwise to the next prompt. One skill per prompt.
-- A prompt is a `user.message` without `agentId` whose `source` does not start with `skill-`. The schema describes
-  `user.message.source` as "e.g. `skill-pdf` for hidden skill injection", so a typed skill may also write such a
-  message with the skill's text. The transcript still shows it as a prompt; hiding it is a separate change.
-- If the same turn also has a `skill` tool call for that name, the prompt's `typedSkill` is dropped, so one use
-  counts once.
+- A prompt is a `user.message` with no `agentId` and no `source`. The schema describes `user.message.source` as
+  "e.g. `skill-pdf` for hidden skill injection" and also lists `agent-<agent-id>` for an inter-agent prompt, so a
+  typed skill may also write such a message with the skill's text. The transcript still shows these as prompts;
+  hiding them is a separate change.
+- If the same turn also has a `skill` tool call for that name (compared trimmed and case-insensitively), the prompt's
+  `typedSkill` is dropped, so one use counts once.
 
 If the real shape differs, the panel stays as it was before: the skill is found by `skill:` and is not in Skills.
 Confirming it needs a `/name` typed in an interactive Copilot CLI session, which `-p` cannot produce.

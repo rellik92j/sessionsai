@@ -508,7 +508,8 @@ export function parseCopilotTranscript(text: string): TranscriptEntry[] {
   const toolUses = new Map<string, ToolUsePart>();
   // Successful `skill` calls not yet paired with the `skill.invoked` record that follows them, oldest first.
   const skillCalls: ToolUsePart[] = [];
-  // Prompts the user wrote, as opposed to a hidden skill injection (`user.message` with `source: "skill-<name>"`).
+  // Prompts the user wrote, as opposed to a message the CLI wrote (`user.message` with a `source`, such as a hidden
+  // skill injection's "skill-<name>" or an inter-agent prompt's "agent-<id>").
   const prompts = new Set<TranscriptEntry>();
   // The latest prompt, while nothing has answered it yet: a skill the user invokes is loaded before the model runs.
   let openPrompt: TranscriptEntry | undefined;
@@ -537,8 +538,9 @@ export function parseCopilotTranscript(text: string): TranscriptEntry[] {
         if (content) {
           const entry: TranscriptEntry = { role: 'user', timestamp: ts, parts: [{ kind: 'text', text: content }] };
           entries.push(entry);
-          const hidden = typeof d.source === 'string' && d.source.startsWith('skill-');
-          if (!hidden && !r.agentId) {
+          // Any `source` ("skill-<name>", "agent-<id>", ...) marks a message the CLI wrote, not one the user typed.
+          const written = typeof d.source === 'string' && d.source.trim() !== '';
+          if (!written && !r.agentId) {
             prompts.add(entry);
             openPrompt = entry;
             if (pendingSkill) {
@@ -655,14 +657,19 @@ export function parseCopilotTranscript(text: string): TranscriptEntry[] {
     }
   }
 
-  // If the turn also called the `skill` tool for the same skill, that call already counts the use.
+  // If the turn also called the `skill` tool for the same skill, that call already counts the use. Names are compared
+  // trimmed and case-insensitively, so a difference in how either record writes the name still counts once.
+  const sameSkill = (a: unknown, b: string) =>
+    typeof a === 'string' && a.trim().toLowerCase() === b.trim().toLowerCase();
+  const callsSkill = (p: TranscriptPart, name: string) =>
+    p.kind === 'tool_use' && p.name.toLowerCase() === 'skill' && sameSkill(p.args?.skill, name);
   let typed: TranscriptEntry | undefined;
   for (const e of entries) {
     if (prompts.has(e)) {
       typed = e.typedSkill ? e : undefined;
     } else if (typed) {
-      const name = typed.typedSkill;
-      if (e.parts.some((p) => p.kind === 'tool_use' && p.name.toLowerCase() === 'skill' && p.args?.skill === name)) {
+      const name = typed.typedSkill!;
+      if (e.parts.some((p) => callsSkill(p, name))) {
         delete typed.typedSkill;
         typed = undefined;
       }
