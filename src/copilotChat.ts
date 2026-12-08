@@ -45,11 +45,20 @@ export function unsafeCopilotModel(model: string): string {
 
 /**
  * The validateInput of a box a Copilot CLI model id is typed into: undefined when the trimmed value is empty (an empty
- * box cancels, so it is never an error) or isCopilotModel takes it; otherwise the reason, shown under the box.
+ * box cancels, so it is never an error) or isCopilotModel takes it; otherwise the reason, shown under the box. An id
+ * that is only too long says so on its own, so the user is not sent looking for a bad character.
  */
 export function copilotModelInputError(value: string): string | undefined {
   const v = value.trim();
-  return !v || isCopilotModel(v) ? undefined : 'A model id may only have letters, digits, ".", "_" and "-", must start with a letter or digit, and is at most 100 characters.';
+  // Read before the guard below, which narrows a refused `v` to never.
+  const length = v.length;
+  if (!v || isCopilotModel(v)) {
+    return undefined;
+  }
+  if (length > 100) {
+    return 'A model id is at most 100 characters.';
+  }
+  return 'A model id may only have letters, digits, ".", "_" and "-", and starts with a letter or digit.';
 }
 
 /**
