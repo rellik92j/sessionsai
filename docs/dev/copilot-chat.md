@@ -141,6 +141,11 @@ name, its short name and `<plugin>:<short>`. The parser does the same, so a pref
 A user types a plugin skill as `/<plugin>:<skill>` (just `/<plugin>` when the skill has the plugin's name), and that
 is the name `skill:` holds. Because `skill:` matches part of a name, `skill:<short>` and `skill:<plugin>` find it too.
 
+The records carry no `toolCallId`, so the parser cannot pair a record with its tool call, and it drops a tool call's
+name for the whole session, not per use. A non-plugin skill seen only as a tool call, with no record, is therefore
+dropped when the same session recorded a plugin skill with that short name. In 1.0.122 every successful use writes a
+record, so this does not happen there; a CLI that skips records would need a second look.
+
 Not seen: a plugin skill typed as `/<plugin>:<skill>` in the interactive CLI (`-p` has no slash commands), so the
 `user-invoked` record's `name` for one is unverified; a prefixed `name` is handled either way.
 

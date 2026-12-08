@@ -297,6 +297,21 @@ test('plugin skills: records with no pluginName count exactly as before', () => 
   assert.deepEqual(parseCopilotSession(jsonl(call('a', 'kit:short'), done('a')), 'f', 'x').skills, ['kit:short']);
 });
 
+test('plugin skills: the name filter is session-wide, so a recordless call sharing a plugin skill short name is dropped', () => {
+  // A known limit, pinned so a change to it is deliberate. Records carry no toolCallId, so a call is not paired with
+  // its record. A project skill `doctor` seen only as a tool call (no skill.invoked, which 1.0.122 never does for a
+  // successful use) in a session that recorded the plugin skill `kit:doctor` is taken as that plugin skill's use.
+  const call = (id, skill) => ev('tool.execution_start', { toolCallId: id, toolName: 'skill', arguments: { skill } });
+  const done = (id) => ev('tool.execution_complete', { toolCallId: id, success: true });
+  const pluginUse = ev('skill.invoked', { trigger: 'agent-invoked', source: 'plugin', name: 'doctor', pluginName: 'kit' });
+  const s = parseCopilotSession(jsonl(call('a', 'doctor'), done('a'), pluginUse, call('b', 'doctor'), done('b')), 'f', 'x');
+  assert.deepEqual(s.skills, ['kit:doctor']);
+  // With its own record, the project skill stays its own entry.
+  const projectUse = ev('skill.invoked', { trigger: 'agent-invoked', source: 'project', name: 'doctor' });
+  const r = parseCopilotSession(jsonl(call('a', 'doctor'), done('a'), pluginUse, call('b', 'doctor'), done('b'), projectUse), 'f', 'x');
+  assert.deepEqual(r.skills, ['doctor', 'kit:doctor']);
+});
+
 test('facts: a failed git commit is not counted, a successful one is', () => {
   assert.equal(factsSession().commitCount, 1);
 });

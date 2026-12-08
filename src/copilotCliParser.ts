@@ -434,7 +434,10 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
 
   info.changedFiles = [...changedFiles];
   // A tool call's name for a recorded plugin skill is that same use. A name a record gave (a project skill `doctor`
-  // beside a plugin's `p:doctor`) stays its own skill.
+  // beside a plugin's `p:doctor`) stays its own skill. The filter is session-wide, not per use: the records carry no
+  // toolCallId to pair them with a call. So a non-plugin skill seen only as a tool call, with no record, is dropped
+  // when the session recorded a plugin skill with the same short name. On 1.0.122 every successful use writes a
+  // record, so this does not happen there.
   info.skills = [...skills].filter((s) => recordedSkills.has(s) || !pluginSkillAliases.has(s.toLowerCase()));
   info.commitCount = commitCount;
 
