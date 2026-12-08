@@ -1074,7 +1074,9 @@ export function activate(context: vscode.ExtensionContext): void {
       quote(dir),
       ...(overrides.model ? ['--model', quote(overrides.model)] : []),
       ...(overrides.effort ? ['--reasoning-effort', overrides.effort] : []),
-      // The title comes from session data, so it is cut down to characters no shell acts on (copilotSessionName).
+      // The title comes from session data, so it is cut down to characters no shell acts on (copilotSessionName). It
+      // keeps `/`, which Git Bash rewrites in an argument that looks like a path; the name is safe only because it
+      // always starts with "Continued: " (SESSION_NAME_PREFIX, pinned by a unit test).
       '--name',
       quote(copilotSessionName(title)),
       '-i',

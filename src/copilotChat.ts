@@ -102,6 +102,12 @@ export { refusesModel };
  * emoji leaves no invisible remainder. The name is capped at SESSION_NAME_MAX characters, cut at a word boundary
  * where there is one, so a long rename cannot push the line past cmd's 8191-character limit.
  *
+ * `/` is kept, although Git Bash rewrites an argument that looks like a POSIX path (`"/x"` or `"a=/b"` reaches node as
+ * a Windows path; see copilotMessageNeedsFile). The name is safe from that only because it always starts with the
+ * plain words `Continued: ` (SESSION_NAME_PREFIX), which Git Bash never reads as a path, so `Continued: /x` and
+ * `Continued: a=/b` come through unchanged. A name that could start with the title, or with `/`, `-` or `=`, would
+ * have to drop `/`.
+ *
  * Out of scope: a terminal running a legacy double-byte code page (Shift-JIS, GBK, Big5), where the second byte of a
  * kept letter can be 0x5C (`\`) or 0x60 (a backtick). VS Code terminals are UTF-8, where every byte of a non-ASCII
  * character is 0x80 or above and so can never be a shell character.
@@ -117,8 +123,11 @@ export function copilotSessionName(title: string): string {
     .replace(/[^\p{L}\p{M}\p{N} .,:;\-_()[\]/+=?@'#&]/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
-  return safe ? capSessionName(`Continued: ${safe}`) : 'Continued';
+  return safe ? capSessionName(`${SESSION_NAME_PREFIX}${safe}`) : 'Continued';
 }
+
+/** What every copilotSessionName with a title starts with. It keeps a `/` in the title safe from Git Bash (see there). */
+export const SESSION_NAME_PREFIX = 'Continued: ';
 
 /**
  * The first character of `p` that makes it unsafe to type into a terminal inside double quotes, or undefined when
@@ -172,8 +181,10 @@ export const INLINE_MESSAGE_MAX = 500;
  * character is on an allowlist that no shell acts on inside double quotes, nor cmd.exe on a space-free argument that
  * PowerShell passes bare to an npm .cmd shim. The file carries anything else unchanged.
  *
- * Inline: letters, marks and digits in any script, space, and `. , : ; ? - _ ( ) [ ] / @ # + = ~ '`. Everything else
- * goes through the file, notably `!` (history expansion in interactive bash and zsh, Git Bash included), `\` (an
+ * Inline: letters, marks and digits in any script, space, and `. , : ; ? - _ ( ) [ ] @ # + = ~ '`. Everything else
+ * goes through the file, notably `/` (Git Bash rewrites an argument that looks like a POSIX path before node sees it:
+ * `"/review the diff"` arrives as `C:/Program Files/Git/review the diff`, and `"a=/b"` as `a=B:/`), `!` (history
+ * expansion in interactive bash and zsh, Git Bash included), `\` (an
  * escape in POSIX double quotes, and a trailing one escapes the closing quote), `"` and curly quotes (curly double
  * quotes close a string in PowerShell), `$`, a backtick and `%` (expansion), `& | < > ^` (a second command or a
  * redirect in cmd), tabs, control characters and line breaks. The letters and marks Windows best-fits to a shell
@@ -188,7 +199,7 @@ export function copilotMessageNeedsFile(message: string): boolean {
     return true;
   }
   for (const ch of message) {
-    if (ANSI_BEST_FIT.test(ch) || OEM_BEST_FIT.test(ch) || !/^[\p{L}\p{M}\p{N} .,:;?\-_()[\]/@#+=~']$/u.test(ch)) {
+    if (ANSI_BEST_FIT.test(ch) || OEM_BEST_FIT.test(ch) || !/^[\p{L}\p{M}\p{N} .,:;?\-_()[\]@#+=~']$/u.test(ch)) {
       return true;
     }
   }

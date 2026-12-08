@@ -6,7 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
 const { EventEmitter } = require('events');
-const { CopilotChat, copilotChatArgs, copilotMessageNeedsFile, copilotSessionName, INLINE_MESSAGE_MAX, copilotTerminalArgs, isCopilotModel, refusesModel, unsafeCopilotModel, unsafeHandoffFolder, unsafeShellPath } = require('../out/copilotChat');
+const { CopilotChat, copilotChatArgs, copilotMessageNeedsFile, copilotSessionName, INLINE_MESSAGE_MAX, SESSION_NAME_PREFIX, copilotTerminalArgs, isCopilotModel, refusesModel, unsafeCopilotModel, unsafeHandoffFolder, unsafeShellPath } = require('../out/copilotChat');
 const { CopilotModelCatalog, parseCopilotModels } = require('../out/copilotModels');
 const { parseCopilotSession } = require('../out/copilotCliParser');
 const { chatStateMessage } = require('../out/chatView');
@@ -204,7 +204,7 @@ test('a short Copilot CLI message is typed inline only when every character is o
   const inline = [
     'next please',
     'Fix the parser, then run the tests; ok?',
-    "it's done (mostly) - see src/a.ts [line 3] @alex #12 a+b=c ~ok_x: yes.",
+    "it's done (mostly) - see a.ts [line 3] @alex #12 a+b=c ~ok_x: yes.",
     'Überprüfe café naïve',
     'Владимир データ 中文 ١٢٣',
     'fix,me',
@@ -217,6 +217,8 @@ test('a short Copilot CLI message is typed inline only when every character is o
   }
   const viaFile = [
     'hi!', '!!', 'echo !$', 'a!b',
+    // Git Bash rewrites an argument that looks like a POSIX path, so a `/` anywhere goes through the file.
+    "it's done (mostly) - see src/a.ts [line 3] @alex #12 a+b=c ~ok_x: yes.", '/review the diff', 'a=/b', '/compact',
     'C:\\temp', 'ends with \\', 'a\\\\b',
     'say \u201Cnext\u201D', '\u201Enext\u201C', 'it\u2019s',
     'fix&calc', 'a|b', 'a<b', 'a>b', 'a^b',
@@ -244,6 +246,13 @@ test('Continue in Copilot CLI names the session with only characters no shell ac
   assert.equal(copilotSessionName('Café 日本語 naïve'), 'Continued: Café 日本語 naïve', 'letters in any script are kept');
   assert.equal(copilotSessionName('$`%!'), 'Continued', 'nothing safe left: a bare Continued');
   assert.equal(copilotSessionName(''), 'Continued');
+  // `/` is kept only because the name starts with plain words: Git Bash rewrites "/x" or "a=/b" as a path, but not
+  // "Continued: /x". A change to the prefix must revisit that (see copilotSessionName).
+  assert.equal(SESSION_NAME_PREFIX, 'Continued: ');
+  assert.equal(copilotSessionName('/review src/a.ts a=/b'), 'Continued: /review src/a.ts a=/b');
+  for (const title of ['/x', 'a=/b', '-a/b', '=/b', 'x', '\u{1F680} /x']) {
+    assert.ok(copilotSessionName(title).startsWith('Continued: '), JSON.stringify(title));
+  }
   const risky = ['$(rm -rf ~)', '`whoami`', '%COMSPEC%', '!!', 'a\\b', 'say "hi"', 'x\r\ny', '${HOME}', '„x“', 'a ^& b', 'tab\there', '🚀 launch'];
   for (const title of risky) {
     assert.doesNotMatch(copilotSessionName(title), /[$`%!^|<>"\\\r\n\t“”„‟]/, JSON.stringify(title));
