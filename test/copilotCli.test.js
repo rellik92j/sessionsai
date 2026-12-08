@@ -468,6 +468,41 @@ test('facts: a failed gh pr create, or one with no address in its output, sets n
   assert.equal(other.prUrl, undefined);
 });
 
+test('a call fails on success: false alone, and on an error alone', () => {
+  const { collectInsights } = require('../out/insights');
+  const req = (id, name, args) => ev('assistant.message', { toolRequests: [{ toolCallId: id, name, arguments: args }] });
+  const complete = (id, data) => ev('tool.execution_complete', { toolCallId: id, ...data });
+  const calls = (id, data) => [
+    req(`${id}-s`, 'skill', { skill: `${id}-skill` }),
+    complete(`${id}-s`, data),
+    req(`${id}-c`, 'bash', { command: 'git commit -m "x"' }),
+    complete(`${id}-c`, data),
+    req(`${id}-p`, 'bash', { command: 'gh pr create --fill' }),
+    complete(`${id}-p`, { ...data, result: { content: 'https://github.com/example/demo/pull/7' } }),
+  ];
+  for (const [label, data] of [
+    ['success: false alone', { success: false }],
+    ['an error alone', { error: { message: 'boom' } }],
+  ]) {
+    const log = jsonl(...calls('bad', data));
+    const s = parseCopilotSession(log, 'f', 'x');
+    assert.deepEqual(s.skills ?? [], [], `${label}: the skill is not in skill:`);
+    assert.equal(s.commitCount ?? 0, 0, `${label}: the commit is not counted`);
+    assert.equal(s.prUrl, undefined, `${label}: no pull request`);
+    const entries = parseCopilotTranscript(log);
+    const results = entries.flatMap((e) => e.parts).filter((p) => p.kind === 'tool_use').map((p) => p.result?.isError);
+    assert.deepEqual(results, [true, true, true], `${label}: every call is marked failed in the transcript`);
+    assert.deepEqual(collectInsights(entries).skills, [], `${label}: the skill is not in the details panel`);
+  }
+  // The same calls with success: true and no error all count, so the checks above are not passing by accident.
+  const ok = jsonl(...calls('good', { success: true }));
+  const s = parseCopilotSession(ok, 'f', 'x');
+  assert.deepEqual(s.skills, ['good-skill']);
+  assert.equal(s.commitCount, 1);
+  assert.equal(s.prUrl, 'https://github.com/example/demo/pull/7');
+  assert.deepEqual(collectInsights(parseCopilotTranscript(ok)).skills.map((k) => k.name), ['good-skill']);
+});
+
 test('facts: the search filters match a Copilot CLI session, and their - forms the opposite', () => {
   const s = factsSession();
   const match = (q) => fieldsMatch(parseQuery(q), s);
