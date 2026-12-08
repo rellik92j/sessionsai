@@ -119,8 +119,14 @@ test('only a Skill call that loaded is listed under Skills used', () => {
   assert.deepEqual(failed.skills, []);
   assert.doesNotMatch(buildHandoff(session, failed, 'C:\\repo'), /## Skills and connectors used/);
 
-  // A Skill call with no id can never get a result, so it is not listed either.
-  const noId = collectHandoffFacts(jsonl(user('go'), asst([{ type: 'tool_use', name: 'Skill', input: { skill: 'a' } }])));
+  // A Skill call with no id cannot be matched to its result, so it is not listed even when a successful result with no id follows.
+  const noId = collectHandoffFacts(
+    jsonl(
+      user('go'),
+      asst([{ type: 'tool_use', name: 'Skill', input: { skill: 'a' } }]),
+      user([{ type: 'tool_result', content: 'Launching skill' }]),
+    ),
+  );
   assert.deepEqual(noId.skills, []);
 });
 
