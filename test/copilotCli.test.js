@@ -210,6 +210,8 @@ test('skills: the skill tool call alone counts only once it succeeds', () => {
       done('b', { success: true, toolTelemetry: { properties: { found: 'false' } } }),
       call('c', 'odd-telemetry'),
       done('c', { success: true, toolTelemetry: { properties: 'x' } }),
+      call('d', 'unfound-bool-skill'),
+      done('d', { success: true, toolTelemetry: { properties: { found: false } } }),
     ),
     'f',
     'x',
