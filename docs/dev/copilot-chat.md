@@ -247,24 +247,69 @@ and the tab says why.
 **Where the picker starts.** A session's `model` (what `parseCopilotSession` gave before) is the model that answered,
 which with `auto` is the one Copilot picked (`mai-code-2-flash`, say); passing that back would pin it. The picker starts
 on `selectedModel` instead: the last `session.model_change`'s `newModel`, `auto` included, else `session.start`'s
-`selectedModel`. Logs from 1.0.117 and 1.0.122 write a `session.model_change` (`source: "startup"`, or `cause:
-"initial_resolution"`) at each start, and no `selectedModel` on `session.start`.
+`selectedModel`. The logs read for SA-334 (1.0.117 and 1.0.122) had a `session.model_change` (`source: "startup"`, or
+`cause: "initial_resolution"`) at each start, and no `selectedModel` on `session.start`; a session started in prompt mode
+at 1.0.122 has it on `session.start` instead (SA-357, below). A change to a model Copilot CLI then refused does not
+count (below).
 
-**A refused model.** The Images check (1.0.116) saw `session.error` "Model … is not available" and exit code 1 at once
-for a `--model` the account does not have. A turn that passed `--model=X`, failed, and printed an error (a
-`session.error`, or plain text) that names X and says it is not available counts as refused (`refusesModel`): the
-chat goes back to the model of its last turn that went through (else Default), unless another was picked meanwhile, and
-says so. A message the turn never took goes back to the box as for any failed turn.
+**A refused model.** A turn that passed `--model=X`, failed, and printed an error (a `session.error`, or plain text)
+that names X and says it is not available counts as refused (`refusesModel`). So does a turn that passed no `--model`
+whose error names the model the session is set to (its `session.resume`'s `selectedModel`). Because Copilot CLI keeps a
+refused model as the session's (below), going back to Default would be refused the same way: the chat goes back to the
+model of its last turn that went through (unless that is the model refused now, say one the account has lost since),
+else the model the session was set to before the refused turn (that turn's `session.resume` `selectedModel`), unless
+another was picked meanwhile, and says so. Default only when neither is known,
+and then the notice says to pick another model if the next message is refused too. A message the turn never took goes
+back to the box as for any failed turn. The session parser leaves a refused model out of `selectedModel` (and `model`),
+so a tab opened later does not start on it. It goes back to the setting the session was on just before the refused
+change: an earlier change no turn ran under (a `/model` and a quit, say) still counts, as it would at the end of the log.
+Whether `/model` with no turn writes a `session.model_change` at all is not checked.
 
-**Not verified** (no model calls were made for this item, since each spends the user's premium requests):
+### What a refused model and a plain resume do (SA-357)
 
-- The order of records on a refused `--model`: whether a `user.message` (the message taken) comes before the
-  `session.error`, and whether a `session.model_change` to the refused model reaches the session's log, which would make
-  the next tab start on it. The tab keeps its own pick after a refusal, so only a tab opened later would.
-- Whether `--resume` with no `--model` keeps the session's selected model or takes the `model` setting. The guide says
-  Default leaves it to Copilot CLI, "from its own settings or the session's".
-- That `assistant.message.model` and `session.auto_mode_resolved` appear on stdout as they do in the log; the tooltip's
-  "last answered with" relies on it.
+Checked with one throwaway session against GitHub Copilot CLI 1.0.122 on Windows, 2026-12-08, in prompt mode (`copilot
+[--resume=<id>] --output-format json --stream on [--model=<id>]`, message on stdin, read-only). It cost 2 premium
+requests: a refused model costs none (`result.usage.premiumRequests` does not rise; it is the session's running total,
+not the turn's). The session folders, the temp folder and the run's `~/.copilot/logs/process-*.log` files were deleted
+afterwards; `~/.copilot/session-store.db` still lists the sessions.
+
+The test account's plan had one model (`session.auto_mode_resolved` `availableModels: ["mai-code-2-flash"]`), and
+every explicit `--model` was refused, including `mai-code-2-flash` itself, `mai-code-1.1-flash`, `gpt-6-luna` and
+`gemini-3.8-flash`, which Auto had answered with in earlier sessions. Only `auto` went through. So "refused" here may
+also mean "this plan only allows Auto", which the message does not tell apart.
+
+**A refused `--model` on a resume.** stdout, in order (ephemeral records left out): `session.resume` (its
+`selectedModel` is the session's model before this turn), `session.model_change` `{ previousModel: <before>, newModel:
+X, source: "startup" }`, a second `session.model_change` `{ previousModel: X, newModel: X, reasoningEffort: "medium",
+source: "startup" }` (only the first time X is set), then `session.error` `{ errorType: "query", message: "Execution
+failed: Model \"X\" is not available.", originatingMessageId }`, `assistant.idle` (ephemeral) and `result` with
+`exitCode: 1`; the process exits with 1 and writes nothing to stderr. There is no `user.message`: the message is never
+taken. The log gets the same records with the same ids (not the ephemeral ones), then `session.shutdown`. So **the
+refused model is written to the log as the session's model**, and the next `session.resume` says `selectedModel: X`.
+The wording is the same for an id no catalog has (`gpt-example-9`) and a catalog model the account lacks
+(`claude-haiku-4.5`).
+
+**A refused `--model` on a new session** (no `--resume`): `session.start` with `selectedModel: X` (and no
+`session.model_change`), `session.info`, `session.error` as above, `result` `exitCode: 1`. The session folder is made
+all the same, with no `user.message` in it.
+
+**A resume with no `--model` keeps the session's model**, whatever it is: after a refused `--model=claude-haiku-4.5`,
+a plain `--resume` printed `session.resume` `{ selectedModel: "claude-haiku-4.5" }` and was refused at once with the
+same error, no `session.model_change`. No `model` setting was in `~/.copilot/config.json`, so the setting did not
+come into it; whether a `model` setting overrides the session's on resume is not checked. A resume with `--model=auto`
+then went through: `session.model_change` (`previousModel: "claude-haiku-4.5"`, `newModel: "auto"`), then
+`session.auto_mode_resolved`, `user.message` and the reply.
+
+**What reaches stdout.** On a turn that goes through, stdout carries the log's records with the same ids, so
+`session.auto_mode_resolved` (`chosenModel`) and `assistant.message` (`model`) are there as in the log, on a new
+session and on a resume alike; stdout adds ephemeral records such as `session.tools_updated` `{ model }`,
+`model.call_start` `{ model }` and `model.call_final_result` `{ model }`. In prompt mode at 1.0.122, a new session's
+`session.start` has `selectedModel` (`auto` for `--model=auto`) and no `session.model_change` follows it; the
+`session.model_change` at each start noted above comes from other ways of starting.
+
+**Not checked:** a third paid turn (a plain resume after the `--model=auto` turn, to see the session stay on `auto`)
+was refused by the agent's permission system and not run. That a plain resume keeps the session's model is shown by the
+refused case above.
 
 ## Permissions
 

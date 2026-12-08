@@ -18,6 +18,17 @@ import { PR_URL, fileAccess, filePathOf, isCommitCommand, isPrCreateCommand, isS
 
 type ToolUsePart = Extract<TranscriptPart, { kind: 'tool_use' }>;
 
+/**
+ * Whether an error says Copilot CLI refused `model`: the text names that model and says it is not available (Copilot
+ * CLI 1.0.116 said `Model "<id>" is not available.`, 1.0.122 `Execution failed: Model "<id>" is not available.`, for a
+ * model the account does not have). Both must hold, so another error that happens to name the model, or a refusal of
+ * some other model, is not taken for it.
+ */
+export function refusesModel(text: string, model: string): boolean {
+  const lower = text.toLowerCase();
+  return lower.includes(model.toLowerCase()) && /\b(not available|unavailable|not supported|not enabled|not allowed)\b/.test(lower);
+}
+
 /** Top-level `key: value` pairs of a simple YAML file; nested blocks, lists and comments are ignored. */
 export function readYamlScalars(text: string): Record<string, string> {
   const out: Record<string, string> = {};
@@ -160,6 +171,27 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
     }
   };
 
+  // The model the session was set to (selectedModel), "auto" included: session.start's, else the latest
+  // session.model_change's. A `--model` the account does not have is written all the same, as a change (or, for a new
+  // session, as session.start's selectedModel) followed by a session.error that refuses it and no turn (Copilot CLI
+  // 1.0.122, SA-357). So a setting counts once a turn runs under it, or at the end of the log if nothing refused it;
+  // a refused one is dropped, and `model` goes back to what it was before. The settings no turn has run under yet are
+  // kept in order, so a refusal goes back to the one the session was on just before it: an earlier change no turn ran
+  // under and nothing refused counts, as it would at the end of the log, rather than the last one a turn confirmed.
+  type Pending = { selected: string; modelBefore: string | undefined; prev: Pending | undefined };
+  let pending: Pending | undefined;
+  const propose = (model: string): void => {
+    if (model.trim()) {
+      pending = { selected: model.trim(), modelBefore: info.model, prev: pending };
+    }
+  };
+  const confirm = (): void => {
+    if (pending) {
+      info.selectedModel = pending.selected;
+      pending = undefined;
+    }
+  };
+
   for (const r of records(text)) {
     if (!r || typeof r !== 'object' || typeof r.type !== 'string') {
       continue;
@@ -183,29 +215,39 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
           info.version = d.copilotVersion;
         }
         if (typeof d.selectedModel === 'string') {
+          propose(d.selectedModel);
           info.model = d.selectedModel;
-          if (d.selectedModel.trim()) {
-            info.selectedModel = d.selectedModel.trim();
-          }
         }
         break;
       }
       case 'session.model_change':
+        if (typeof d.newModel === 'string') {
+          propose(d.newModel);
+        }
         // "auto" is resolved per turn; the assistant messages carry the model that answered.
         if (typeof d.newModel === 'string' && d.newModel !== 'auto') {
           info.model = d.newModel;
         }
-        // What the session was set to, "auto" included: the latest change wins over session.start's.
-        if (typeof d.newModel === 'string' && d.newModel.trim()) {
-          info.selectedModel = d.newModel.trim();
+        break;
+      case 'session.error':
+        // A model Copilot CLI refused stays out of both (SA-357): the log records the change to it all the same.
+        // A refusal can follow two changes to the same model (1.0.122 writes a second one for the reasoning effort).
+        while (pending && typeof d.message === 'string' && refusesModel(d.message, pending.selected)) {
+          info.model = pending.modelBefore;
+          pending = pending.prev;
         }
         break;
+      case 'assistant.turn_start':
+        confirm();
+        break;
       case 'session.auto_mode_resolved':
+        confirm();
         if (typeof d.chosenModel === 'string') {
           info.model = d.chosenModel;
         }
         break;
       case 'user.message': {
+        confirm();
         // `content` is what was typed; `transformedContent` adds the CLI's injected context.
         const content = typeof d.content === 'string' ? d.content.trim() : '';
         if (content) {
@@ -217,6 +259,7 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
         break;
       }
       case 'assistant.message': {
+        confirm();
         const content = typeof d.content === 'string' ? d.content.trim() : '';
         const tools = Array.isArray(d.toolRequests) ? d.toolRequests.length : 0;
         if (content || tools) {
@@ -291,6 +334,8 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
       }
     }
   }
+  // A change no turn ran under yet, and no refusal followed: what the session is set to all the same.
+  confirm();
 
   info.changedFiles = [...changedFiles];
   info.skills = [...skills];
