@@ -276,6 +276,23 @@ test('a refusal names the model as a whole id: one that only starts with it is a
   assert.ok(!refusesModel('Model "gpt-5x1" is not available.', 'gpt-5.1'));
 });
 
+test('a refusal in coloured text still names the model', () => {
+  // Colour and other CSI sequences around (or before) the id are taken out before the match.
+  assert.ok(refusesModel('Error: \x1b[31mgpt-5\x1b[0m is not available', 'gpt-5'));
+  assert.ok(refusesModel('\x1b[1;31mModel "gpt-5" is not available.\x1b[0m', 'gpt-5'));
+  assert.ok(refusesModel('Error: \x1b[31mgpt-5\x1b[0m\x1b[2K is not available', 'gpt-5'));
+  assert.ok(!refusesModel('Error: \x1b[31mgpt-5-mini\x1b[0m is not available', 'gpt-5'), 'a longer id, coloured');
+});
+
+test('a refusal phrase that quotes one model refuses that model only, not another the text names', () => {
+  const message = 'Execution failed: Model "y-example" is not available. Try gpt-5.';
+  assert.ok(refusesModel(message, 'y-example'));
+  assert.ok(refusesModel(message, 'Y-Example'), 'case-insensitive');
+  assert.ok(!refusesModel(message, 'gpt-5'), 'only suggested, not refused');
+  // Without that phrase the whole-id search over the text still applies.
+  assert.ok(refusesModel('gpt-5 is unavailable for your plan', 'gpt-5'));
+});
+
 // ---------- the chat, against a fake child process ----------
 
 function makeChat(overrides = {}) {
@@ -719,7 +736,12 @@ test('a refused --model whose id starts with the one turns ran under: the settin
     assert.equal(s.selectedModel, short, long);
     assert.equal(s.model, short, long);
     // And a plain resume refused for the longer id leaves the shorter setting alone.
-    const plain = parse([...ran, { type: 'session.error', data: { errorType: 'query', message: `Execution failed: Model "${long}" is not available.` }, id: 'q4' }]);
+    // As in the real log, the plain resume writes its session.resume record before the error.
+    const plain = parse([
+      ...ran,
+      { type: 'session.resume', data: { selectedModel: short, context: { cwd: 'C:\\work\\demo' } }, id: 'q4' },
+      { type: 'session.error', data: { errorType: 'query', message: `Execution failed: Model "${long}" is not available.` }, id: 'q5' },
+    ]);
     assert.equal(plain.selectedModel, short, `${long}, plain resume`);
   }
 });

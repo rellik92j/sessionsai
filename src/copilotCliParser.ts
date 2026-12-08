@@ -25,13 +25,23 @@ type ToolUsePart = Extract<TranscriptPart, { kind: 'tool_use' }>;
  * some other model, is not taken for it. The model must appear as a whole name, case-insensitive: a refusal of
  * `gpt-5-mini` or `gpt-5.1` does not name `gpt-5` (ids are often prefixes of each other). A sentence's closing `.`
  * after the name still counts as the end of it.
+ *
+ * Terminal colour and other CSI escape sequences are taken out first, so a coloured id in plain error text still reads
+ * as the id. When the text has Copilot CLI's own `Model "<id>" is not available` phrase, only the ids quoted in that
+ * phrase count: `Model "y" is not available. Try gpt-5.` refuses y, not gpt-5. The whole-id search over the text is
+ * the fallback for text without that phrase.
  */
 export function refusesModel(text: string, model: string): boolean {
   if (!model) {
     return false;
   }
-  const lower = text.toLowerCase();
-  const id = model.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const lower = text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '').toLowerCase();
+  const want = model.toLowerCase();
+  const quoted = [...lower.matchAll(/\bmodel\s+"([^"]+)"\s+is\s+not\s+available\b/g)].map((m) => m[1].trim());
+  if (quoted.length) {
+    return quoted.includes(want);
+  }
+  const id = want.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const named = new RegExp(`(?<![\\w.-])${id}(?![\\w-]|\\.[\\w-])`).test(lower);
   return named && /\b(not available|unavailable|not supported|not enabled|not allowed)\b/.test(lower);
 }

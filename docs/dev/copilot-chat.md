@@ -275,7 +275,10 @@ A `--model=X` refused after turns ran under X drops both the change and X the sa
 session log is inferred from SA-357, which saw it on stdout for a plain resume (and saw the refused `--model` records
 reach the log with the same ids); it was not seen in a log. A log without the pair parses exactly as before, so if the
 inference is wrong nothing changes. `refusesModel` matches the model as a whole id, case-insensitive: a refusal of
-`gpt-5-mini` or `gpt-5.1` is no refusal of `gpt-5`, since Copilot model ids are often prefixes of each other. Limits: a
+`gpt-5-mini` or `gpt-5.1` is no refusal of `gpt-5`, since Copilot model ids are often prefixes of each other. It takes
+terminal colour (CSI) sequences out of the text first. When the text has the `Model "<id>" is not available` phrase,
+only the ids quoted in it count, so a refusal that suggests another model by name does not refuse that one; text
+without the phrase falls back to the whole-id search. Limits: a
 model the account gets back later is not picked up until a `session.model_change` names it again, because the parser
 does not read `session.resume`'s `selectedModel`. And the step back to `auto` is taken before anything shows that Auto
 is refused too: a new tab opened then starts on `auto`, and only if a later refusal of `auto` reaches the log does the
