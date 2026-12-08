@@ -92,10 +92,10 @@ export class SkillCalls {
     return this.calls.size;
   }
 
-  /** Remembers a `Skill` call that has an id and names a skill; any other block is ignored. */
+  /** Remembers a `Skill` call that has an id and names a skill (not a blank one); any other block is ignored. */
   call(block: any): void {
     const skill = block?.input?.skill;
-    if (block?.type === 'tool_use' && block.name === 'Skill' && typeof block.id === 'string' && typeof skill === 'string' && skill) {
+    if (block?.type === 'tool_use' && block.name === 'Skill' && typeof block.id === 'string' && typeof skill === 'string' && skill.trim()) {
       this.calls.set(block.id, skill);
     }
   }
@@ -140,7 +140,7 @@ export function copilotCallSucceeded(data: any, isSkill = false): boolean {
  * error. The parsers have already applied their source's rule to `result.isError`.
  */
 export function skillCallLoaded(part: { name: string; args?: Record<string, string>; result?: { isError?: boolean } }): boolean {
-  return part.name.toLowerCase() === 'skill' && !!part.args?.skill && !!part.result && !part.result.isError;
+  return part.name.toLowerCase() === 'skill' && !!part.args?.skill?.trim() && !!part.result && !part.result.isError;
 }
 
 /** `[main 1a2b3c4] Subject` and `[main (root-commit) 1a2b3c4] Subject`, as git commit prints them. */
