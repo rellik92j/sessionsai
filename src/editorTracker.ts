@@ -56,15 +56,21 @@ export class EditorTracker implements vscode.Disposable {
     }
   }
 
-  /** Drops the current snapshot when no tab in any group shows its document any more. */
+  /**
+   * Drops the current snapshot when no tab in any group shows its document any more, and no visible text editor does
+   * either. The visible editors count too because a tab's input may be one we cannot read (a merge editor, or a kind
+   * VS Code adds later), and such a tab must not drop the chip while its editor still shows the file.
+   */
   private dropIfNoTab(): void {
     const doc = this.kept.get(this.current)?.doc;
     if (!doc) {
       return;
     }
     const want = tabKey(doc.uri);
-    const shown = (vscode.window.tabGroups?.all ?? []).some((g) => g.tabs.some((t) => tabUris(t.input).some((u) => tabKey(u) === want)));
-    if (!shown) {
+    const w = vscode.window;
+    const inTab = (w.tabGroups?.all ?? []).some((g) => g.tabs.some((t) => tabUris(t.input).some((u) => tabKey(u) === want)));
+    const inEditor = (w.visibleTextEditors ?? []).some((e) => e.document === doc || tabKey(e.document.uri) === want);
+    if (!inTab && !inEditor) {
       this.drop();
     }
   }

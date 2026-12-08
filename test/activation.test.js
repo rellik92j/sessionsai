@@ -217,7 +217,10 @@ function fakeVscode(state) {
       onDidChangeWorkspaceFolders: () => disposable,
       // A test fires state.closeDocument as if a document had closed (Chat here's editor context, SA-345).
       onDidCloseTextDocument: (state.closeDocument = new EventEmitter()).event,
-      notebookDocuments: [],
+      // The notebooks a test lists in state.notebookDocuments.
+      get notebookDocuments() {
+        return state.notebookDocuments ?? [];
+      },
       // Providers are kept by scheme, so a test can read a virtual document the extension serves.
       registerTextDocumentContentProvider: (scheme, provider) => (((state.contentProviders ??= {})[scheme] = provider), disposable),
       // The open documents a test lists in state.textDocuments.
@@ -249,6 +252,10 @@ function fakeVscode(state) {
         return state.activeTextEditor;
       },
       onDidChangeActiveTextEditor: (state.activeEditor = new EventEmitter()).event,
+      // The text editors a test lists in state.visibleTextEditors.
+      get visibleTextEditors() {
+        return state.visibleTextEditors ?? [];
+      },
       onDidChangeTextEditorSelection: (state.editorSelection = new EventEmitter()).event,
       // `shown` counts show() calls; `sent` is the last sendText and `typed` every one; `terminal` is the object
       // returned, so a test can close it (exitStatus). dispose() closes it as an extension would (no exit code).
@@ -8670,6 +8677,44 @@ setInterval(() => {}, 1000);
     tabsChanged();
     state.editorSelection.fire({ textEditor: editor });
     await waitFor(() => posted('editorContext').at(-1).label === 'src/demo.js:2-3', 'the chip to come back once the file is open again');
+
+    // A tab whose input cannot be read (a merge editor, say) shows no file, but a visible text editor still showing
+    // demo.js keeps the chip; with neither, it clears.
+    groups[0].tabs = [];
+    groups[1].tabs = [{ input: { base: doc.uri } }];
+    state.visibleTextEditors = [{ document: { uri: { scheme: 'file', fsPath: file, path: '/src/demo.js' } } }];
+    tabsChanged();
+    assert.equal(posted('editorContext').at(-1).label, 'src/demo.js:2-3');
+    state.visibleTextEditors = [];
+    tabsChanged();
+    assert.deepEqual(posted('editorContext').at(-1), { type: 'editorContext', id: 0 });
+
+    // A notebook cell: its chip names the notebook and the cell, and it matches the notebook's tab. A notebook diff
+    // tab keeps it; closing the notebook's last tab clears it.
+    const nbFile = path.join(repo, 'nb.ipynb');
+    const nbUri = { scheme: 'file', fsPath: nbFile, path: '/nb.ipynb', toString: () => 'file:///nb.ipynb' };
+    const cellDoc = { uri: { scheme: 'vscode-notebook-cell', fsPath: nbFile, path: '/nb.ipynb', toString: () => 'vscode-notebook-cell:/nb.ipynb#W1' }, getText: () => 'x = 1' };
+    state.notebookDocuments = [
+      {
+        uri: nbUri,
+        getCells: () => [
+          { index: 0, document: { uri: { toString: () => 'vscode-notebook-cell:/nb.ipynb#W0' } } },
+          { index: 1, document: cellDoc },
+        ],
+      },
+    ];
+    const cellEditor = { document: cellDoc, selection: { start: { line: 0, character: 0 }, end: { line: 0, character: 5 }, isEmpty: false } };
+    groups[0].tabs = [{ input: { uri: nbUri } }];
+    groups[1].tabs = [{ input: { original: { scheme: 'git', path: '/nb.ipynb' }, modified: nbUri } }];
+    state.editorSelection.fire({ textEditor: cellEditor });
+    await waitFor(() => posted('editorContext').at(-1).label === 'nb.ipynb (cell 2):1', 'the chip to name the notebook cell');
+    const cellChip = posted('editorContext').at(-1);
+    groups[0].tabs = [];
+    tabsChanged();
+    assert.deepEqual(posted('editorContext').at(-1), cellChip);
+    groups[1].tabs = [];
+    tabsChanged();
+    assert.deepEqual(posted('editorContext').at(-1), { type: 'editorContext', id: 0 });
 
     // The setting off: the chip goes, and a number the page still had sends nothing.
     state.config.chatEditorContext = false;
