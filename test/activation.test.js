@@ -687,7 +687,7 @@ test('bundled extension activates, fills the sidebar, and renders a transcript',
       JSON.parse(/data-composer="([^"]*)"/.exec(html)[1].replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&'));
     const box = composerData(state.panels[0].webview.html);
     assert.equal(box.target, 'here', 'Chat here by default, for a Claude Code session');
-    assert.deepEqual(box.targets.map((t) => [t.id, t.same]), [['here', true], ['claude', true], ['copilot-cli', false], ['vscode-chat', false]]);
+    assert.deepEqual(box.targets.map((t) => [t.id, t.same]), [['here', true], ['claude', true], ['chat-here', false], ['copilot-cli', false], ['vscode-chat', false]]);
     assert.deepEqual(box.chat.modes.map((m) => m.id), ['ask', 'acceptEdits', 'plan', 'auto', 'deny']);
     assert.equal(box.chat.mode, 'ask', '"Ask me" by default');
     assert.match(state.panels[0].webview.html, /id="chat-live"/);
@@ -1484,7 +1484,7 @@ test('Copilot CLI and VS Code Chat sessions: source chips, filters, search, tran
     picks = 0;
     state.pick = (items) => ((tools = items), picks++, items.find((i) => i.value === 'claude-chat'));
     await state.commands['claudeSessions.continueInNewSessionWithModel'](copilotSession);
-    assert.deepEqual(tools.map((i) => i.value), ['copilot-cli', 'claude', 'claude-chat', 'vscode-chat']);
+    assert.deepEqual(tools.map((i) => i.value), ['copilot-cli', 'claude', 'claude-chat', 'chat-here', 'vscode-chat']);
     assert.match(tools[1].label, /Claude Code CLI$/);
     assert.equal(picks, 1);
     assert.equal(state.terminals.length, 0, 'no terminal');
@@ -4446,6 +4446,214 @@ setInterval(() => {}, 1000);
     await waitFor(() => spawned.length === 2, 'the restarted process');
     assert.equal(spawned[1].args[spawned[1].args.indexOf('--resume') + 1], NEW_ID);
     assert.ok(!spawned[1].args.includes('--agent'), spawned[1].args.join(' '));
+    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
+    assert.deepEqual(state.errors, []);
+  } finally {
+    cp.spawn = realSpawn;
+    if (savedConfigDir === undefined) {
+      delete process.env.CLAUDE_CONFIG_DIR;
+    } else {
+      process.env.CLAUDE_CONFIG_DIR = savedConfigDir;
+    }
+    await stopStandInsAndRemove(root, spawned);
+  }
+});
+
+test('Continue in New Session, Chat Here: the picker and the message box open a new Claude Code tab in the session folder that sends the handoff at once; a missing folder, a cancelled step and a closed tab are reported', async () => {
+  const fixtures = path.join(__dirname, 'fixtures', 'claude-agents');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-continue-here-'));
+  const projectsDir = path.join(root, 'claude');
+  const repo = path.join(root, 'repo');
+  const bare = path.join(root, 'bare');
+  const other = path.join(root, 'other');
+  const gone = path.join(root, 'gone');
+  const configDir = path.join(root, 'config');
+  // Each chat process is its own new session, with an id of its own: the n-th one started gets NEW_ID(n).
+  const NEW_ID = (n) => `5c5c5c5c-1111-4222-8333-9444555500${String(n).padStart(2, '0')}`;
+  const logOf = (n) => path.join(projectsDir, 'C--new', `${NEW_ID(n)}.jsonl`);
+  // Writes each prompt and a reply to its session's log, as the new-session stand-ins above do.
+  const standIn = path.join(root, 'stand-in.js');
+  fs.writeFileSync(
+    standIn,
+    `const fs = require('fs');
+const path = require('path');
+const [id, log, cwd] = process.argv.slice(2);
+let buf = '';
+let n = 0;
+const out = (e) => process.stdout.write(JSON.stringify(e) + '\\n');
+process.stdin.on('data', (d) => {
+  buf += d;
+  let i;
+  while ((i = buf.indexOf('\\n')) >= 0) {
+    const line = buf.slice(0, i);
+    buf = buf.slice(i + 1);
+    if (!line.includes('"type":"user"')) continue;
+    const text = JSON.parse(line).message.content;
+    n++;
+    fs.mkdirSync(path.dirname(log), { recursive: true });
+    const at = new Date().toISOString();
+    fs.appendFileSync(log, JSON.stringify({ type: 'user', message: { role: 'user', content: text }, cwd, sessionId: id, uuid: 'cu-' + n + process.pid, timestamp: at }) + '\\n');
+    out({ type: 'system', subtype: 'init', session_id: id, model: 'claude-stand-in', permissionMode: 'default', cwd });
+    out({ type: 'user', message: { role: 'user', content: text }, session_id: id, uuid: 'cu-' + n + process.pid, isReplay: true });
+    fs.appendFileSync(log, JSON.stringify({ type: 'assistant', message: { id: 'cm-' + n + process.pid, role: 'assistant', content: [{ type: 'text', text: 'Summarised.' }] }, cwd, sessionId: id, uuid: 'ca-' + n + process.pid, timestamp: at }) + '\\n');
+    out({ type: 'result', subtype: 'success', is_error: false, result: 'ok', duration_ms: 5, session_id: id });
+  }
+});
+process.stdin.on('end', () => setTimeout(() => process.exit(0), 50));
+setInterval(() => {}, 1000);
+`,
+  );
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const spawned = [];
+  cp.spawn = (exe, args, opts) => {
+    if (exe !== process.execPath || !args.includes('--input-format')) {
+      return realSpawn(exe, args, opts);
+    }
+    const n = spawned.length + 1;
+    const child = realSpawn(process.execPath, [standIn, NEW_ID(n), logOf(n), opts?.cwd ?? ''], opts);
+    spawned.push(Object.assign(child, { args, cwd: opts?.cwd }));
+    return child;
+  };
+  const savedConfigDir = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = configDir;
+  try {
+    fs.cpSync(path.join(fixtures, 'project'), path.join(repo, '.claude', 'agents'), { recursive: true });
+    fs.mkdirSync(bare);
+    fs.mkdirSync(other);
+    const ts = new Date(Date.now() - 120_000).toISOString();
+    const source = (dir, id, cwd, prompt) =>
+      writeSession(path.join(projectsDir, dir), id, [
+        { type: 'user', message: { content: prompt }, cwd, uuid: `${id}-1`, timestamp: ts },
+        { type: 'assistant', message: { id: `${id}-m`, model: 'claude-opus-5-5', content: [{ type: 'text', text: 'Ready when you are.' }] }, cwd, uuid: `${id}-2`, timestamp: ts },
+      ]);
+    source('C--repo', 'here-repo', repo, 'Plan the release');
+    source('C--gone', 'here-gone', gone, 'A folder since deleted');
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none'), claudeCommand: process.execPath, reuseTranscriptTab: false },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+      memento: { 'composerTarget.claude': 'vscode-chat' },
+    };
+    const { vscode } = await activateWithSidebar(state);
+    const warnings = [];
+    vscode.window.showWarningMessage = async (m) => (warnings.push(m), undefined);
+    const folder = (p) => ({ name: path.basename(p), uri: { ...vscode.Uri.file(p), scheme: 'file' } });
+    vscode.workspace.workspaceFolders = [folder(bare)];
+    const inRepo = { sessionKey: 'claude:here-repo' };
+    const inGone = { sessionKey: 'claude:here-gone' };
+    const continueWith = (s) => state.commands['claudeSessions.continueInNewSessionWithModel'](s);
+    const firstPrompt = async (n) => {
+      await waitFor(() => fs.existsSync(logOf(n)) && fs.readFileSync(logOf(n), 'utf8').includes('"type":"assistant"'), `session ${n}'s first turn`);
+      return JSON.parse(fs.readFileSync(logOf(n), 'utf8').split('\n')[0]).message.content;
+    };
+
+    // The picker: Chat here right after the Claude Code CLI (no Claude Code extension here), and it takes no model or
+    // effort step. With agents in the folder, the agent step comes next; cancelling it opens nothing.
+    let tools;
+    const titles = [];
+    state.pick = (items, options) => (titles.push(options.title), (tools ??= items), undefined);
+    assert.equal(await continueWith(inRepo), false);
+    assert.deepEqual(tools.map((i) => i.value), ['claude', 'chat-here', 'copilot-cli', 'vscode-chat']);
+    const row = tools[1];
+    assert.match(row.label, /^\$\(comment\) Chat here$/);
+    assert.equal(row.description, 'SessionsAI tab');
+    assert.match(row.detail, /new Claude Code session in a transcript tab/);
+    titles.length = 0;
+    state.pick = (items, options) => (titles.push(options.title), titles.length === 1 ? items.find((i) => i.value === 'chat-here') : undefined);
+    assert.equal(await continueWith(inRepo), false);
+    assert.deepEqual(titles, ['Continue in New Session: tool', 'Continue in New Session, Chat Here: agent']);
+    assert.equal(state.panels.length, 0, 'no tab for a cancelled agent step');
+    assert.equal(spawned.length, 0);
+
+    // Picked with an agent: a new tab in the session's own folder, whose chat starts at once, as a new session (no
+    // --resume) with the agent, and is sent the handoff; no terminal. The tab then becomes that session's.
+    state.pick = (items) => items.find((i) => i.value === 'chat-here') ?? items.find((i) => i.value === 'planner');
+    assert.equal(await continueWith(inRepo), true);
+    const panel = state.panels.at(-1);
+    await waitFor(() => spawned.length === 1, 'the chat process to start');
+    assert.ok(!spawned[0].args.includes('--resume'), spawned[0].args.join(' '));
+    assert.equal(spawned[0].args[spawned[0].args.indexOf('--agent') + 1], 'planner');
+    assert.equal(spawned[0].cwd, repo);
+    const handoff = await firstPrompt(1);
+    assert.match(handoff, /^I'm continuing work from an earlier Claude Code session \("Plan the release"\)/);
+    assert.match(handoff, /## Your last reply\nReady when you are\./);
+    assert.match(handoff, /wait for my instruction\.$/);
+    await waitFor(() => panel.webview.html.includes(`data-session="claude:${NEW_ID(1)}"`), 'the tab to take the new session');
+    assert.deepEqual(state.terminals, []);
+    assert.equal(state.memento['composerTarget.claude'], 'vscode-chat', "the picker leaves the message box's remembered target alone");
+
+    // A folder that no longer exists: the CLI's warning, and the tab opens in the window's one folder, which has no
+    // agents, so there is no agent step.
+    state.pick = (items) => items.find((i) => i.value === 'chat-here');
+    assert.equal(await continueWith(inGone), true);
+    assert.match(warnings.pop(), /The session's folder no longer exists \(.*gone\)\. The new session starts in the default folder\./);
+    await waitFor(() => spawned.length === 2, 'the second chat process');
+    assert.equal(spawned[1].cwd, bare);
+    assert.ok(!spawned[1].args.includes('--agent'), spawned[1].args.join(' '));
+    assert.match(await firstPrompt(2), /\("A folder since deleted"\)/);
+
+    // With several folders open, the folder is picked; cancelling that opens nothing.
+    vscode.workspace.workspaceFolders = [folder(bare), folder(other)];
+    titles.length = 0;
+    const panelsBefore = state.panels.length;
+    state.pick = (items, options) => (titles.push(options.title), items.find((i) => i.value === 'chat-here'));
+    assert.equal(await continueWith(inGone), false);
+    assert.deepEqual(titles, ['Continue in New Session: tool', 'Continue in New Session, Chat Here: folder']);
+    assert.equal(state.panels.length, panelsBefore);
+    warnings.length = 0;
+    vscode.workspace.workspaceFolders = [folder(bare)];
+
+    // The message box: New Chat here session is a target, after the Claude Code CLI, and is no CLI (no model step).
+    await state.commands['claudeSessions.openTranscript'](inRepo);
+    const box = JSON.parse(/data-composer="([^"]*)"/.exec(state.panels.at(-1).webview.html)[1].replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&'));
+    assert.deepEqual(box.targets.map((t) => t.id), ['here', 'claude', 'chat-here', 'copilot-cli', 'vscode-chat']);
+    assert.deepEqual(box.targets[2], { id: 'chat-here', label: 'New Chat here session', icon: 'comment', same: false, cli: false });
+    // Closed, so the next open of this session draws a new page rather than showing this one.
+    state.panels.at(-1).dispose();
+    // Sending to it asks for the agent (the folder has some), sends the handoff with the message at once, and is
+    // remembered as the box's target; a model pick asked for anyway is not offered.
+    titles.length = 0;
+    state.pick = (items, options) => (titles.push(options.title), items[0]);
+    assert.equal(await state.commands['claudeSessions.sendMessage'](inRepo, 'Now add the tests.', 'chat-here', 'handoff', true), true);
+    assert.deepEqual(titles, ['Continue in New Session, Chat Here: agent']);
+    await waitFor(() => spawned.length === 3, 'the third chat process');
+    assert.ok(!spawned[2].args.includes('--agent'), 'Default is no agent');
+    assert.ok(!spawned[2].args.includes('--model'), spawned[2].args.join(' '));
+    const sent = await firstPrompt(3);
+    assert.match(sent, /^I'm continuing work from an earlier Claude Code session/);
+    assert.match(sent, /Carry on with my next request:\n\nNow add the tests\.$/);
+    assert.equal(state.memento['composerTarget.claude'], 'chat-here');
+    await state.commands['claudeSessions.openTranscript'](inGone);
+    const remembered = JSON.parse(/data-composer="([^"]*)"/.exec(state.panels.at(-1).webview.html)[1].replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&'));
+    assert.equal(remembered.target, 'chat-here', 'the remembered target is the next box default');
+    // A remembered target this build does not know (a later one's) falls back to the default.
+    state.memento['composerTarget.claude'] = 'some-later-target';
+    await state.commands['claudeSessions.openTranscript'](inRepo);
+    const unknown = JSON.parse(/data-composer="([^"]*)"/.exec(state.panels.at(-1).webview.html)[1].replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&'));
+    assert.equal(unknown.target, 'here');
+
+    // The new tab closes before the handoff can be sent: no process, and a warning says so rather than nothing.
+    state.onPanel = (p) => {
+      let html = '';
+      Object.defineProperty(p.webview, 'html', {
+        get: () => html,
+        set: (v) => ((html = v), p.dispose?.()),
+        configurable: true,
+      });
+    };
+    state.pick = (items) => items.find((i) => i.value === 'chat-here') ?? items[0];
+    assert.equal(await continueWith(inRepo), false);
+    delete state.onPanel;
+    assert.equal(spawned.length, 3, 'no process for a closed tab');
+    assert.match(warnings.pop(), /closed before the handoff could be sent/);
+
     await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
     assert.deepEqual(state.errors, []);
   } finally {

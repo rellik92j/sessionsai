@@ -55,9 +55,12 @@ export const SOURCES: Record<SessionSource, SourceInfo> = {
 /** Group label for sessions with no known folder (VS Code chats in an empty window, for example). */
 export const NO_FOLDER = 'No folder';
 
-/** Where a session can be continued: one of the tools, or the Claude Code extension's chat (vs its CLI). */
-export type ContinueTarget = SessionSource | 'claude-chat';
-export const CONTINUE_TARGETS: ContinueTarget[] = [...SOURCE_IDS, 'claude-chat'];
+/**
+ * Where a session can be continued: one of the tools, the Claude Code extension's chat (vs its CLI), or 'chat-here', a
+ * new Claude Code session in one of this extension's own transcript tabs (Chat here), whatever tool the session was in.
+ */
+export type ContinueTarget = SessionSource | 'claude-chat' | 'chat-here';
+export const CONTINUE_TARGETS: ContinueTarget[] = [...SOURCE_IDS, 'claude-chat', 'chat-here'];
 
 /** Whether a message can go to this same session in `target`, rather than to a new one with a handoff. */
 export function canResumeIn(source: SessionSource, target: ContinueTarget): boolean {

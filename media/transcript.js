@@ -389,6 +389,8 @@
         text = t.id === 'claude-chat' ? 'Opens this session in the Claude Code chat, with your message in its input box.' : `Resumes this session in ${t.label} and sends your message.`;
       } else if (t.id === 'claude-chat') {
         text = 'Opens a new Claude Code chat with a handoff of this session and your message in its input box.';
+      } else if (t.id === 'chat-here') {
+        text = 'Starts a new Claude Code session in a tab of its own here, with a handoff of this one, and sends your message.';
       } else {
         text = `Starts a new session in ${t.label} with a handoff of this one, then sends your message.`;
       }

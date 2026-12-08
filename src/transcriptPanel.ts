@@ -1968,11 +1968,28 @@ export class TranscriptPanels {
    * once its `init` names the session and the model has read its log, the tab becomes that session's own (adopt).
    * A tab of its own, never the preview tab, so opening a transcript meanwhile does not take it over.
    * `agent` is the Claude Code agent picked for it, if any (chatArgs passes it as `--agent`).
+   *
+   * With `first` (a handoff, from Continue in New Session), that message is sent at once, by the same path a typed one
+   * takes, so the session starts straight away. Resolves to 'sent' then; to 'unsent' when the send was refused, and the
+   * message is put back in the tab's box; and to 'closed' when the tab closed first. With no `first`, 'unsent'.
    */
-  async openNew(cwd: string, agent?: string): Promise<void> {
+  async openNew(cwd: string, agent?: string, first?: string): Promise<'sent' | 'unsent' | 'closed'> {
     const tab = this.create({ ...draftSession(cwd), agent }, [], false);
     tab.draft = { cwd, agent };
     await this.render(tab);
+    if (first === undefined) {
+      return 'unsent';
+    }
+    // Nobody picked Chat here in a message box for this one, so the boxes' remembered target is left as it was.
+    const message = { text: first };
+    if (!tab.disposed && (await this.chatSend(tab, message, undefined, undefined, false))) {
+      return 'sent';
+    }
+    if (tab.disposed) {
+      return 'closed';
+    }
+    panelPost(tab, { ...restoreMessages([message]), focus: true });
+    return 'unsent';
   }
 
   /**
@@ -2526,9 +2543,16 @@ export class TranscriptPanels {
    *
    * While a chat with the session is still ending (End chat during a reply), the message waits for its process to exit
    * and then starts a new chat. It is `accepted` at once and shown as waiting meanwhile; if the start is then refused,
-   * it goes back to the box. A tab closed meanwhile sends nothing.
+   * it goes back to the box. A tab closed meanwhile sends nothing. `remember` false leaves the message boxes'
+   * remembered target alone (a message the extension sends, not one typed in the box).
    */
-  private async chatSend(tab: TranscriptTab, message: ChatMessage, mode: unknown, accepted: () => void = () => undefined): Promise<boolean> {
+  private async chatSend(
+    tab: TranscriptTab,
+    message: ChatMessage,
+    mode: unknown,
+    accepted: () => void = () => undefined,
+    remember = true,
+  ): Promise<boolean> {
     const session = tab.session;
     // Images go only to Claude Code: the page refuses them for any other session, so this is a second check.
     if (tab.run || !canChatHere(session) || (message.images?.length && !isClaude(session))) {
@@ -2600,7 +2624,9 @@ export class TranscriptPanels {
     if (picked) {
       chat.setMode(tab.chatMode);
     }
-    this.hooks.rememberTarget?.(sourceOf(session), 'here');
+    if (remember) {
+      this.hooks.rememberTarget?.(sourceOf(session), 'here');
+    }
     for (const t of texts) {
       chat.send(t.text, t.images);
     }
@@ -5538,6 +5564,10 @@ function targetInfo(target: ComposerTarget, hasClaudeCode: boolean): { label: st
   if (target === 'claude-chat') {
     return { label: 'Claude Code chat', icon: 'comment-discussion' };
   }
+  if (target === 'chat-here') {
+    // Not "Chat here", which is this session in this tab.
+    return { label: 'New Chat here session', icon: 'comment' };
+  }
   const s = SOURCES[target];
   return { label: target === 'claude' && hasClaudeCode ? 'Claude Code CLI' : s.label, icon: target === 'claude' ? 'terminal' : s.icon };
 }
@@ -5548,7 +5578,8 @@ function targetInfo(target: ComposerTarget, hasClaudeCode: boolean): { label: st
  */
 function composerData(session: SessionInfo, o: HtmlOptions) {
   const own = sourceOf(session);
-  const all: ContinueTarget[] = ['claude', 'claude-chat', 'copilot-cli', 'vscode-chat'];
+  // 'chat-here' is a new Claude Code session in a tab of its own, with a handoff, after the other Claude Code targets.
+  const all: ContinueTarget[] = ['claude', 'claude-chat', 'chat-here', 'copilot-cli', 'vscode-chat'];
   const tools = [own, ...all.filter((t) => t !== own)].filter((t) => t !== 'claude-chat' || o.hasClaudeCode);
   // A new session not started yet can only be chatted with here: there is nothing to resume or hand off elsewhere.
   const targets: ComposerTarget[] = o.chat && o.draft ? ['here'] : o.chat ? ['here', ...tools] : tools;
@@ -5562,7 +5593,7 @@ function composerData(session: SessionInfo, o: HtmlOptions) {
       id,
       ...targetInfo(id, o.hasClaudeCode),
       same: id === 'here' || canResumeIn(own, id),
-      cli: id !== 'claude-chat' && id !== 'vscode-chat' && id !== 'here',
+      cli: id !== 'claude-chat' && id !== 'vscode-chat' && id !== 'here' && id !== 'chat-here',
     })),
     chat: o.chat && {
       mode: o.chat.mode,

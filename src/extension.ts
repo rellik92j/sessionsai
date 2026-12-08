@@ -758,9 +758,9 @@ export function activate(context: vscode.ExtensionContext): void {
   /**
    * Sends what was typed in a transcript's message box: as the next prompt of this same session where its tool can
    * take one, otherwise as the request at the end of a handoff to a new session in `target`. The CLIs send it at once,
-   * as does VS Code Chat; the Claude Code chat can only place it in its input box. `pickModel` asks for a model and
-   * effort first (CLIs only), and an agent for a new Claude Code session. Resolves to true once it has gone, so the
-   * transcript can close.
+   * as does VS Code Chat and a new Chat here tab; the Claude Code chat can only place it in its input box. `pickModel`
+   * asks for a model and effort first (CLIs only), and an agent for a new Claude Code session. Resolves to true once it
+   * has gone, so the transcript can close.
    */
   const sendMessage = async (
     session: SessionInfo,
@@ -779,7 +779,8 @@ export function activate(context: vscode.ExtensionContext): void {
     }
     const resumes = mode === 'same' && canResumeIn(own, target);
     let overrides: Overrides = {};
-    if (pickModel && target !== 'vscode-chat' && target !== 'claude-chat') {
+    // Chat here's tab has its own model and effort pickers; its agent is asked in continueInNewSession.
+    if (pickModel && target !== 'vscode-chat' && target !== 'claude-chat' && target !== 'chat-here') {
       // Claude Code ignores --agent when resuming, so the agent step is only for a new session.
       const picked = await pickOverrides(session, target, 'Send', target === 'claude' && !resumes ? await agentsFor(session) : undefined);
       if (!picked) {
@@ -797,7 +798,9 @@ export function activate(context: vscode.ExtensionContext): void {
   /**
    * Starts a new session in `target` (by default the session's own tool) whose first prompt is a handoff of where this
    * one left off. `overrides` (model, effort; agent for Claude Code) apply to the CLIs; the chats (VS Code Chat, the
-   * Claude Code extension's chat) use their own model pickers.
+   * Claude Code extension's chat) use their own model pickers. 'chat-here' opens a new Claude Code session in a
+   * transcript tab (as New Session, Chat Here does) in the session's folder, or the fallback newChatFolder gives, and
+   * sends it the handoff at once; its agent is asked as newChatAgent asks, unless `overrides` names one.
    */
   const continueInNewSession = async (
     session: SessionInfo,
@@ -814,6 +817,20 @@ export function activate(context: vscode.ExtensionContext): void {
     if (!hasCwd && target !== 'vscode-chat' && target !== 'claude-chat') {
       vscode.window.showWarningMessage(`The session's folder no longer exists (${cwd || 'unknown'}). The new session starts in the default folder.`);
     }
+    // Chat here: a tab needs a folder to start Claude Code in, and the agent it starts as, before anything is read.
+    let chatHere: { cwd: string; agent?: string } | undefined;
+    if (target === 'chat-here') {
+      const title = 'Continue in New Session, Chat Here';
+      const folder = hasCwd ? cwd : await newChatFolder(title);
+      if (!folder) {
+        return false;
+      }
+      const agent = overrides.agent ? { name: overrides.agent } : await newChatAgent(folder, title);
+      if (!agent) {
+        return false;
+      }
+      chatHere = { cwd: folder, agent: agent.name };
+    }
     let log: string;
     try {
       log = await fs.readFile(session.filePath, 'utf8');
@@ -824,11 +841,24 @@ export function activate(context: vscode.ExtensionContext): void {
     const facts = isClaude(session) ? collectHandoffFacts(log) : collectTranscriptFacts(parseTranscriptFor(session, log), cwd || undefined);
     // A handoff saved to a scratchpad may since have been cleaned up.
     facts.handoffNotes = facts.handoffNotes?.filter((n) => /^https?:/.test(n) || statSync(n, { throwIfNoEntry: false })?.isFile());
-    // The Claude Code chat is the same assistant as its CLI, so it gets the same handoff.
-    const tool: SessionSource = target === 'claude-chat' ? 'claude' : target;
+    // The Claude Code chat, and Chat here, are the same assistant as its CLI, so they get the same handoff.
+    const tool: SessionSource = target === 'claude-chat' || target === 'chat-here' ? 'claude' : target;
     const handoff = buildHandoff(session, facts, cwd || undefined, hasCwd ? await gitStatus(cwd) : undefined, tool, request);
     // Continuing a continued session keeps one "Continued: " rather than stacking them.
     const title = session.title.replace(/^(Continued: )+/, '');
+    if (chatHere) {
+      // Sent at once, as the CLIs send theirs: the session starts, and Claude summarises and waits (or takes the request).
+      const sent = await transcripts.openNew(chatHere.cwd, chatHere.agent, handoff);
+      if (sent === 'sent') {
+        return true;
+      }
+      vscode.window.showWarningMessage(
+        sent === 'unsent'
+          ? 'The handoff could not be sent to the new Chat here tab. It is in that tab\'s message box: send it from there.'
+          : 'The new Chat here tab closed before the handoff could be sent, so no session was started.',
+      );
+      return false;
+    }
     if (target === 'vscode-chat') {
       return continueInChat(session, handoff, !!request);
     }
@@ -884,13 +914,11 @@ export function activate(context: vscode.ExtensionContext): void {
    */
   const newChatSession = async (): Promise<boolean> => {
     const title = 'New Claude Code Session, Chat Here';
-    const folders = (vscode.workspace.workspaceFolders ?? []).filter((f) => f.uri.scheme === 'file');
-    const cwd = folders.length === 1 ? folders[0].uri.fsPath : await pickFolder(title);
+    const cwd = await newChatFolder(title);
     if (!cwd) {
       return false;
     }
-    const agents = await agentsIn(cwd);
-    const agent = agents.length ? await pickAgent(agents, `${title}: agent`, 'whatever your Claude Code settings say', false) : {};
+    const agent = await newChatAgent(cwd, title);
     if (!agent) {
       return false;
     }
@@ -1321,7 +1349,8 @@ const IN_INPUT_BOX = 'with the handoff in the input box, to send when you are re
  * Asks which tool the new session runs in, then (for a CLI) its model and effort, and for the Claude Code CLI its agent.
  * Undefined when any step is cancelled.
  * The chats have their own model pickers, so they take no overrides. The Claude Code chat is offered, next to its CLI,
- * when the Claude Code extension is installed. With `keepWarm`, a last entry opens the keep-warm menu instead, and
+ * when the Claude Code extension is installed, and Chat here (a new Claude Code session in a transcript tab) after
+ * them, for a session from any tool. With `keepWarm`, a last entry opens the keep-warm menu instead, and
  * 'keepWarm' says it was picked. With `copy`, the entries of sessionCopyPicks come after the tools, and the command
  * name says which was picked.
  */
@@ -1340,16 +1369,27 @@ async function pickContinuation(
       detail: id === 'vscode-chat' ? `A new chat ${IN_INPUT_BOX}` : id === 'claude' && claudeChat ? 'In a terminal' : undefined,
       value: id,
     };
-    if (id !== 'claude' || !claudeChat) {
+    if (id !== 'claude') {
       return [pick];
     }
     return [
       pick,
+      ...(claudeChat
+        ? [
+            {
+              label: '$(comment-discussion) Claude Code Chat',
+              description: 'VS Code extension',
+              detail: `A new Claude Code tab ${IN_INPUT_BOX}`,
+              value: 'claude-chat' as const,
+            },
+          ]
+        : []),
+      // This extension's own chat, for a session from any tool: always a new Claude Code session, after the others.
       {
-        label: '$(comment-discussion) Claude Code Chat',
-        description: 'VS Code extension',
-        detail: `A new Claude Code tab ${IN_INPUT_BOX}`,
-        value: 'claude-chat',
+        label: '$(comment) Chat here',
+        description: 'SessionsAI tab',
+        detail: 'A new Claude Code session in a transcript tab, sent the handoff at once',
+        value: 'chat-here',
       },
     ];
   });
@@ -1378,7 +1418,8 @@ async function pickContinuation(
     return undefined;
   }
   const target = tool.value;
-  if (target === 'vscode-chat' || target === 'claude-chat') {
+  // The chats have their own model pickers; Chat here's agent step comes in continueInNewSession, after its folder.
+  if (target === 'vscode-chat' || target === 'claude-chat' || target === 'chat-here') {
     return { target, overrides: {} };
   }
   const overrides = await pickOverrides(session, target, title, target === 'claude' ? await agentsFor(session) : undefined);
@@ -1400,6 +1441,24 @@ async function agentsIn(folder: string | undefined): Promise<AgentInfo[]> {
   } catch {
     return [];
   }
+}
+
+/**
+ * The folder a new Chat here session starts in when no other is known: the workspace's when it has one, picked when it
+ * has several, and chosen in a dialog when none is open. Undefined when cancelled.
+ */
+function newChatFolder(title: string): Promise<string | undefined> {
+  const folders = (vscode.workspace.workspaceFolders ?? []).filter((f) => f.uri.scheme === 'file');
+  return folders.length === 1 ? Promise.resolve(folders[0].uri.fsPath) : pickFolder(title);
+}
+
+/**
+ * The Claude Code agent a new Chat here session in `cwd` starts as. Asked only when the folder or the user's agents
+ * folder has agents (Default, the first row, is none); with none, `{}` and no step. Undefined when cancelled.
+ */
+async function newChatAgent(cwd: string, title: string): Promise<{ name?: string } | undefined> {
+  const agents = await agentsIn(cwd);
+  return agents.length ? pickAgent(agents, `${title}: agent`, 'whatever your Claude Code settings say', false) : {};
 }
 
 const OTHER_FOLDER = '\0other-folder';
