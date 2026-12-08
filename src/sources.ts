@@ -106,6 +106,19 @@ export function oneClickContinueTitle(place: 'card' | 'topBar', source: SessionS
 export const ONE_CLICK_SAME_TOOL_HINT =
   "To continue in the session's own tool instead, set claudeSessions.continueInNewSessionTarget to sameTool.";
 
+/**
+ * The warning Continue in New Session shows before it starts a new session in `target` for a session whose folder is
+ * `cwd` (`exists`: whether that folder is there), or undefined for none. The chats (VS Code Chat, the Claude Code
+ * extension) take no folder. Chat here warns only for a folder that is known but gone: a session that never had one (a
+ * VS Code chat from an empty window) opens quietly in the workspace folder, or asks for one.
+ */
+export function continueFolderWarning(cwd: string, exists: boolean, target: ContinueTarget): string | undefined {
+  if (exists || target === 'vscode-chat' || target === 'claude-chat' || (target === 'chat-here' && !cwd)) {
+    return undefined;
+  }
+  return `The session's folder no longer exists (${cwd || 'unknown'}). The new session starts in the default folder.`;
+}
+
 /** A session's source; sessions built without one (by commands' callers, say) are Claude Code's. */
 export const sourceOf = (s: SessionInfo): SessionSource => s.source ?? 'claude';
 

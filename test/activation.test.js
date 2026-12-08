@@ -4544,9 +4544,14 @@ setInterval(() => {}, 1000);
       ]);
     source('C--repo', 'here-repo', repo, 'Plan the release');
     source('C--gone', 'here-gone', gone, 'A folder since deleted');
+    // A VS Code chat from an empty window: a session that never had a folder.
+    const userDir = path.join(root, 'Code', 'User');
+    const emptyWindow = path.join(userDir, 'globalStorage', 'emptyWindowChatSessions');
+    fs.mkdirSync(emptyWindow, { recursive: true });
+    fs.copyFileSync(path.join(__dirname, 'fixtures', 'vscode-chat', '63869299-99f3-491c-89c4-bb361f7147f7.jsonl'), path.join(emptyWindow, '63869299-99f3-491c-89c4-bb361f7147f7.jsonl'));
     const state = {
       projectsDir,
-      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none'), claudeCommand: process.execPath, reuseTranscriptTab: false },
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: userDir, claudeCommand: process.execPath, reuseTranscriptTab: false },
       providers: {},
       commands: {},
       panels: [],
@@ -4706,6 +4711,25 @@ setInterval(() => {}, 1000);
     delete state.config.continueInNewSessionTarget;
     state.changeConfig('continueInNewSessionTarget');
 
+    // A session that never had a folder (the VS Code chat from an empty window): no "folder no longer exists" warning,
+    // from the one-click or the picker's Chat here; the tab opens quietly in the window's one folder. A session whose
+    // folder is known but gone still gets the warning, from the one-click too.
+    const noFolder = { sessionKey: 'vscode-chat:63869299-99f3-491c-89c4-bb361f7147f7' };
+    warnings.length = 0;
+    assert.equal(await state.commands['claudeSessions.continueInNewSession'](noFolder), true);
+    await waitFor(() => spawned.length === 6, 'the no-folder one-click chat process');
+    assert.equal(spawned[5].cwd, bare);
+    assert.match(await firstPrompt(6), /^I'm continuing work from an earlier/);
+    state.pick = (items) => items.find((i) => i.value === 'chat-here');
+    assert.equal(await continueWith(noFolder), true);
+    await waitFor(() => spawned.length === 7, 'the no-folder picked chat process');
+    assert.equal(spawned[6].cwd, bare);
+    assert.deepEqual(warnings, [], 'no folder warning for a session that never had a folder');
+    assert.equal(await state.commands['claudeSessions.continueInNewSession'](inGone), true);
+    await waitFor(() => spawned.length === 8, 'the gone-folder one-click chat process');
+    assert.equal(warnings.length, 1, warnings.join('\n'));
+    assert.match(warnings.pop(), /The session's folder no longer exists \(.*gone\)\. The new session starts in the default folder\./);
+
     // No Claude Code to start: the one-click tab's start error names the setting that takes the one-click back to the
     // session's own tool. A Chat here tab picked by hand has no such line: it was asked for.
     state.config.claudeCommand = path.join(root, 'missing', 'claude.exe');
@@ -4720,7 +4744,7 @@ setInterval(() => {}, 1000);
     await waitFor(() => state.panelPosts.some((m) => m.type === 'chatLive' && /needs the Claude Code executable/.test(m.html)), 'the picked tab start error');
     assert.doesNotMatch(state.panelPosts.filter((m) => m.type === 'chatLive').at(-1).html, hint);
     state.config.claudeCommand = process.execPath;
-    assert.equal(spawned.length, 5);
+    assert.equal(spawned.length, 8);
 
     await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
     assert.deepEqual(state.errors, []);

@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
   CHAT_HERE_CONTINUE_TITLE,
+  continueFolderWarning,
   ONE_CLICK_SAME_TOOL_HINT,
   oneClickContinueSetting,
   oneClickContinueTarget,
@@ -46,4 +47,18 @@ test('the tooltips name Chat here by default, and keep the earlier wording word 
 
 test("a one-click tab that cannot start Claude Code is told the setting's name and value", () => {
   assert.match(ONE_CLICK_SAME_TOOL_HINT, /claudeSessions\.continueInNewSessionTarget to sameTool\.$/);
+});
+
+test('Chat here warns about a folder that is known but gone, and not about a session that never had one', () => {
+  const gone = "The session's folder no longer exists (C:\\gone). The new session starts in the default folder.";
+  // Known but gone: the warning, word for word as before, for Chat here and the CLIs alike.
+  assert.equal(continueFolderWarning('C:\\gone', false, 'chat-here'), gone);
+  assert.equal(continueFolderWarning('C:\\gone', false, 'claude'), gone);
+  assert.equal(continueFolderWarning('C:\\gone', false, 'copilot-cli'), gone);
+  // Never had one (a VS Code chat from an empty window): Chat here says nothing.
+  assert.equal(continueFolderWarning('', false, 'chat-here'), undefined);
+  // A folder that is there, or a chat that takes no folder: nothing.
+  assert.equal(continueFolderWarning('C:\\repo', true, 'chat-here'), undefined);
+  assert.equal(continueFolderWarning('C:\\gone', false, 'vscode-chat'), undefined);
+  assert.equal(continueFolderWarning('', false, 'claude-chat'), undefined);
 });

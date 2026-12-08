@@ -18,7 +18,7 @@ import { NewChatModeItem, newChatModeItems, settingValueFor } from './newChatMod
 import { isEmptyQuery, parseQuery } from './query';
 import { SessionInfo, SessionSource } from './sessionParser';
 import { defaultCopilotDir, defaultProjectsDir, defaultVsCodeUserDirs, SessionStore, SourceRoots, sortTime, writeCustomTitle } from './sessionStore';
-import { canResumeIn, CONTINUE_TARGETS, ContinueTarget, isClaude, oneClickContinueTarget, sessionKey, SOURCE_IDS, SOURCES, sourceOf, toSources } from './sources';
+import { canResumeIn, continueFolderWarning, CONTINUE_TARGETS, ContinueTarget, isClaude, oneClickContinueTarget, sessionKey, SOURCE_IDS, SOURCES, sourceOf, toSources } from './sources';
 import { parseTranscriptFor } from './transcripts';
 import { OverviewPanel } from './overviewPanel';
 import { SidebarView } from './sidebarView';
@@ -848,8 +848,9 @@ export function activate(context: vscode.ExtensionContext): void {
     }
     const cwd = projectPath(session);
     const hasCwd = !!cwd && existsSync(cwd);
-    if (!hasCwd && target !== 'vscode-chat' && target !== 'claude-chat') {
-      vscode.window.showWarningMessage(`The session's folder no longer exists (${cwd || 'unknown'}). The new session starts in the default folder.`);
+    const folderWarning = continueFolderWarning(cwd, hasCwd, target);
+    if (folderWarning) {
+      vscode.window.showWarningMessage(folderWarning);
     }
     // Chat here: a tab needs a folder to start Claude Code in, and the agent it starts as, before anything is read.
     let chatHere: { cwd: string; agent?: string } | undefined;
