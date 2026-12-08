@@ -573,6 +573,11 @@ export interface CopilotChatOptions {
    * keeps both for its model picker's hint and its next chat.
    */
   onAutoOnly?: (state: AutoOnlyState, on: boolean) => void;
+  /**
+   * A turn is about to start its process (SA-371): the tab notes how far its copy of the log went then, so whatever
+   * the chat says of that turn gives way to any log with records written after it started.
+   */
+  onTurnStart?: () => void;
   spawn: CopilotSpawner;
   onChange: () => void;
   /** Messages taken back unsent (Stop, a process that would not start), for the message box. */
@@ -902,6 +907,7 @@ export class CopilotChat implements SessionChat {
     this.turnModel = this.model;
     this.turnErrors = [];
     this.turnSessionModel = undefined;
+    this.opts.onTurnStart?.();
     this.live.mode = this.mode;
     this.live.markSent();
     const args = copilotChatArgs(this.opts.sessionId, this.mode, this.turnModel);

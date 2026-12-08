@@ -738,6 +738,21 @@ test('autoOnly: on once an Auto turn goes through after a refusal, off once anot
   assert.deepEqual(states.at(-1), { explicitRefused: false, autoWorked: true });
 });
 
+test('onTurnStart: the tab hears as each turn starts, before the chat says anything of it (SA-371)', () => {
+  const order = [];
+  const { chat, spawns } = makeChat({
+    model: 'gpt-example-9',
+    onTurnStart: () => order.push(`start ${spawns.length}`),
+    onAutoOnly: (_state, on) => order.push(`said ${on}`),
+  });
+  chat.send('x');
+  spawns[0].child.say(...lines('copilot-stream', 'model-refused.jsonl'));
+  spawns[0].child.end(1, null);
+  chat.send('x');
+  ok(spawns[1].child);
+  assert.deepEqual(order, ['start 0', 'said false', 'start 1', 'said true']);
+});
+
 test('autoOnly: a chat seeded between a refusal and the first Auto turn keeps the refusal (SA-371)', () => {
   const a = makeAutoChat({ autoOnlyState: { explicitRefused: true, autoWorked: false } });
   assert.equal(a.chat.autoOnly, false);
@@ -1239,4 +1254,68 @@ test("a Copilot CLI tab's only-Auto hint: its chat's word stands until the log h
   fresh.session = { id: ID, source: 'copilot-cli', autoOnlyState: BOTH, refusedModels: ['gpt-example-9'], lastTime: 10 };
   assert.equal(sent(fresh), true);
   assert.equal(fresh.chatAutoOnly, undefined);
+});
+
+test("a Copilot CLI tab's only-Auto hint: the chat's word is tied to the log as it was when its turn started (SA-371)", () => {
+  const Module = require('module');
+  const stub = new Proxy(function () {}, { get: (_t, k) => (k === Symbol.toPrimitive ? () => '' : stub), apply: () => stub, construct: () => stub });
+  const originalLoad = Module._load;
+  Module._load = function (request, ...rest) {
+    return request === 'vscode' ? stub : originalLoad.call(this, request, ...rest);
+  };
+  let TranscriptPanels;
+  try {
+    ({ TranscriptPanels } = require(path.join(__dirname, '..', 'out', 'transcriptPanel.js')));
+  } finally {
+    Module._load = originalLoad;
+  }
+  const panels = Object.create(TranscriptPanels.prototype);
+  panels.defaultsProber = { answer: () => undefined };
+  panels.terminalOut = new Map();
+  panels.chatDefaults = () => undefined;
+  panels.rewindState = () => ({ offered: false });
+  panels.copilotModelList = () => ({ models: [], state: 'ready' });
+  const sent = (tab) => panels.chatState(tab, tab.chat?.status).modelAutoOnly;
+  const REFUSED = { explicitRefused: true, autoWorked: false };
+  const BOTH = { explicitRefused: true, autoWorked: true };
+  const session = { id: ID, source: 'copilot-cli', autoOnlyState: REFUSED, refusedModels: ['gpt-example-9'], lastTime: 5000 };
+
+  // The copilot process outlives the 1.5 s reload debounce: the chat's Auto turn starts, an explicit model goes through
+  // in a terminal, and a reload brings that before the chat's process has closed. Then the chat says "on". The log is
+  // newer than the turn's start, so it wins, and the hint stays off.
+  const linger = { session };
+  const chat = panels.tabChat(linger);
+  chat.opts.onTurnStart();
+  linger.session = { ...session, autoOnlyState: undefined, refusedModels: undefined, lastTime: 6000 };
+  chat.opts.onAutoOnly(BOTH, true);
+  assert.equal(sent(linger), undefined);
+  assert.equal(linger.chatAutoOnly, undefined);
+  assert.equal(chat.autoOnly, false);
+  linger.chat = undefined;
+  assert.equal(panels.tabChat(linger).opts.autoOnlyState, undefined);
+
+  // A reload in the middle of the tab's own Auto turn: the log has the turn's first records but not yet the one that
+  // confirms it, so the hint follows the log (off) for a moment. The chat's word is older than that reload, so the log
+  // still decides; once the turn's records land, the log says Auto worked, and the hint is on.
+  const own = { session };
+  const ownChat = panels.tabChat(own);
+  ownChat.opts.onTurnStart();
+  own.session = { ...session, lastTime: 5500 };
+  assert.equal(sent(own), undefined, 'mid-turn, the hint follows the log');
+  ownChat.opts.onAutoOnly(BOTH, true);
+  assert.equal(sent(own), undefined, 'until the turn has landed');
+  own.session = { ...session, autoOnlyState: BOTH, lastTime: 6500 };
+  assert.equal(sent(own), true);
+  own.chat = undefined;
+  assert.deepEqual(panels.tabChat(own).opts.autoOnlyState, BOTH);
+
+  // A turn with no reload in it: the chat's word stands until the log has the turn.
+  const quick = { session };
+  const quickChat = panels.tabChat(quick);
+  quickChat.opts.onTurnStart();
+  quickChat.opts.onAutoOnly(BOTH, true);
+  assert.equal(sent(quick), true);
+  quick.session = { ...session, autoOnlyState: BOTH, lastTime: 5200 };
+  assert.equal(sent(quick), true);
+  assert.equal(quick.chatAutoOnly, undefined);
 });

@@ -248,9 +248,9 @@ interface TranscriptTab {
   chatModelRefused?: string;
   /**
    * Copilot CLI only (SA-371): what this tab's chat last said of refused models and Auto (its AutoOnlyState, and
-   * whether the account may allow only Auto), with the time of the last record the tab's copy of the log had then
-   * (`seen`, its lastTime). Unset until a chat here says something; the log stands in until then, and again from the
-   * first reload that has records after `seen`, which is the one with the chat's own turn in it.
+   * whether the account may allow only Auto), with the time of the last record the tab's copy of the log had when the
+   * turn it said that of started (`seen`, its lastTime). Unset until a chat here says something; the log stands in
+   * until then, and again from the first reload that has records after `seen`, which has the chat's own turn in it.
    */
   chatAutoOnly?: { state: AutoOnlyState; on: boolean; seen?: number };
   /**
@@ -641,10 +641,11 @@ function pickCopilotModel(tab: TranscriptTab, model: unknown): boolean {
 /**
  * SA-371, Copilot CLI only: what a tab goes by for "the account may allow only Auto" (the state its next chat starts
  * from, and whether the picker says so). Its own chat's last word stands until the tab's copy of the log has a record
- * after the last one it had when the chat spoke. That first newer log has the chat's own turn in it, and anything that
- * also ran in the session by then (a turn in a terminal, say), so from then on the log wins: the tab's word is dropped,
- * and a chat the tab still has takes the log's state too. The log's state alone can't tell: a chat's turn and a
- * terminal's together can leave it just as it was before both.
+ * after the last one it had when the turn the chat spoke of started. That newer log has (some of) the chat's own turn
+ * in it, and anything that also ran in the session by then (a turn in a terminal, say), so from then on the log wins:
+ * the tab's word is dropped, and a chat the tab still has takes the log's state too. A reload in the middle of the
+ * chat's turn can make the hint follow the log for a moment; the turn's last records put it right. The log's state
+ * alone can't tell: a chat's turn and a terminal's together can leave it just as it was before both.
  */
 function tabAutoOnly(tab: TranscriptTab): { state?: AutoOnlyState; on: boolean } {
   const own = tab.chatAutoOnly;
@@ -2856,6 +2857,8 @@ export class TranscriptPanels {
       // With nothing picked, the model and level the session last ran on (SA-312), as the pickers show them.
       const probed: Probed = (m) => this.defaultsProber.answer(m);
       const effortSeed = seedEffort(tab, shownDefaults(tab, probed));
+      // SA-371: how far the tab's copy of the log went when the chat's current turn started (none before its first).
+      let turn: { seen?: number } | undefined;
       tab.chat =
         sourceOf(session) === 'copilot-cli'
           ? new CopilotChat({
@@ -2867,8 +2870,13 @@ export class TranscriptPanels {
               refusedModels: session.refusedModels,
               // SA-371: refused models and Auto, as this tab's last chat left them, unless the log has changed since.
               autoOnlyState: tabAutoOnly(tab).state,
+              // Tied to the log as it was when the turn started, not when the chat speaks: a turn that ran elsewhere
+              // and reached a reload while this chat's process was still closing then still counts as newer.
+              onTurnStart: () => {
+                turn = { seen: tab.session.lastTime };
+              },
               onAutoOnly: (state, on) => {
-                tab.chatAutoOnly = { state, on, seen: tab.session.lastTime };
+                tab.chatAutoOnly = { state, on, seen: turn ? turn.seen : tab.session.lastTime };
               },
               onModelRefused: (refused, now) => {
                 // The tab's next chat must not start on it either: the pick is the chat's own again.
