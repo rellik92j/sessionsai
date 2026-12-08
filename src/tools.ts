@@ -56,6 +56,24 @@ export const isShellTool = (name: string) => SHELL_TOOLS.has(name.toLowerCase())
 /** A shell command that runs `git commit`. */
 export const isCommitCommand = (command: string) => /\bgit\b[^|;&\n]*\bcommit\b/.test(command);
 
+/** A GitHub pull request's address, as `gh pr create` prints it. Global: use with `match`/`matchAll`. */
+export const PR_URL = /https:\/\/github\.com\/[^\s/]+\/[^\s/]+\/pull\/\d+/g;
+
+/** A shell command that runs `gh pr create`. */
+export const isPrCreateCommand = (command: string) => /\bgh\s+pr\s+create\b/.test(command);
+
+/**
+ * The files an `apply_patch` patch adds, updates, deletes or moves to, in order (`*** Add File: <path>`,
+ * `*** Update File: <path>`, `*** Delete File: <path>`, `*** Move to: <path>`).
+ */
+export function patchFiles(patch: string): string[] {
+  const files: string[] = [];
+  for (const m of patch.matchAll(/^\*\*\* (?:Add File|Update File|Delete File|Move to): *(.+?) *$/gm)) {
+    files.push(m[1]);
+  }
+  return files;
+}
+
 /** `[main 1a2b3c4] Subject` and `[main (root-commit) 1a2b3c4] Subject`, as git commit prints them. */
 export const COMMIT_LINE = /^\[([^\s\]]+)(?: \([^)]*\))? ([0-9a-f]{7,40})\] (.+)$/gm;
 

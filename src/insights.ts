@@ -3,7 +3,7 @@
 // No VS Code imports here so it can be unit-tested with plain Node.
 
 import { TranscriptEntry, TranscriptPart, TurnStats } from './sessionParser';
-import { COMMIT_LINE, commitSubject, fileAccess, filePathOf, isCommitCommand, isShellTool } from './tools';
+import { COMMIT_LINE, PR_URL, commitSubject, fileAccess, filePathOf, isCommitCommand, isPrCreateCommand, isShellTool } from './tools';
 
 export { commitSubject } from './tools';
 
@@ -73,8 +73,6 @@ export interface SessionInsights {
   prompts: { index: number; text: string; turn?: TurnStats }[];
   failedTools: number;
 }
-
-const PR_URL = /https:\/\/github\.com\/[^\s/]+\/[^\s/]+\/pull\/\d+/g;
 
 function bump<T extends { count: number }>(map: Map<string, T>, key: string, make: () => T): T {
   let v = map.get(key);
@@ -311,7 +309,7 @@ export function collectInsights(entries: TranscriptEntry[]): SessionInsights {
             unresolved.add(subject);
           }
         }
-        if (/\bgh\s+pr\s+create\b/.test(command)) {
+        if (isPrCreateCommand(command)) {
           for (const url of p.result.text.match(PR_URL) ?? []) {
             pullRequests.add(url);
           }

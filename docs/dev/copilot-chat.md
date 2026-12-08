@@ -46,6 +46,29 @@ that the log does not keep. `--stream on` (the default) adds the deltas. What th
 Everything else (`session.mcp_*`, `session.skills_loaded`, `model.call_*`, `session.usage_checkpoint`,
 `assistant.idle`, ...) is skipped, as is any type the chat does not know and any line that is not JSON.
 
+## What the search filters read from the log (SA-337)
+
+`parseCopilotSession` (`src/copilotCliParser.ts`) fills the same facts the Claude Code parser does for `file:`,
+`skill:` and `has:`, from `events.jsonl` (record shapes seen in Copilot CLI 1.0.117 logs):
+
+- **Changed files.** A tool call (from `assistant.message` `toolRequests`, or a `tool.execution_start` not announced
+  there) that `fileAccess` in `src/tools.ts` counts as a write or edit adds its `path`. `apply_patch` takes the patch
+  itself as a string argument, so its files come from the `*** Add File:` / `*** Update File:` / `*** Delete File:` /
+  `*** Move to:` lines (`patchFiles`). A `tool.execution_complete` that changed files lists them in
+  `fileEdits: [{ path, kind }]`, which is added too. As in Claude Code, a request counts whether or not it succeeded.
+- **Commits.** A shell call (`bash`, `powershell`) whose `command` runs `git commit`, counted when its
+  `tool.execution_complete` has no `success: false` and no `error`.
+- **Pull request.** A shell call running `gh pr create` that succeeded: the first `github.com/<owner>/<repo>/pull/<n>`
+  address in its own output (`result.content`, then `result.detailedContent`) sets `prUrl`, `prNumber` and
+  `prRepository`, so the card's badge and **Open Pull Request** work as they do for Claude Code's `pr-link` record. A
+  failed call, or one with no address in its output, sets nothing.
+- **Skills.** Only a tool call named `skill` counts, with the skill named by its `skill` (or `name`) argument, which is
+  Claude Code's rule for its `Skill` tool. **`session.skills_loaded` is ignored, and its shape is unverified:** no local
+  log had one when this was written, and the name suggests it lists the skills that were *available* when the session
+  started, not the ones it used. Counting it could make `skill:x` match every session in a repository that has skill
+  `x`. Whether Copilot CLI calls a skill through a tool named `skill` is unverified as well; if it does not,
+  `skill:` simply never matches a Copilot CLI session (no false matches).
+
 ## Images: not sent (SA-74)
 
 Checked against GitHub Copilot CLI 1.0.116 on 2026-11-29, in a throwaway folder and session. Chat here in a Copilot CLI

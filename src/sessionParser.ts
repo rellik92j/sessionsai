@@ -37,6 +37,7 @@ export interface SessionInfo {
   /** Messages received from other Claude sessions (agent teams). */
   peerMessageCount: number;
   firstPeerMessage?: { from: string; text: string };
+  /** Its pull request: Claude Code's `pr-link` record, or a Copilot CLI `gh pr create` that printed one. */
   prUrl?: string;
   prNumber?: number;
   prRepository?: string;
@@ -59,11 +60,11 @@ export interface SessionInfo {
   searchText: string;
   /** Tokens, cost, context and cache state; undefined when the log records no API usage. */
   usage?: UsageSummary;
-  /** Files its tools wrote or edited, for the `file:` search filter (Claude Code only). */
+  /** Files its tools wrote or edited, for the `file:` search filter (Claude Code and Copilot CLI). */
   changedFiles?: string[];
-  /** Skills it loaded, for the `skill:` search filter (Claude Code only). */
+  /** Skills it invoked, for the `skill:` search filter (Claude Code and Copilot CLI). */
   skills?: string[];
-  /** Successful `git commit` runs, for `has:commits` (Claude Code only). */
+  /** Successful `git commit` runs, for `has:commits` (Claude Code and Copilot CLI). */
   commitCount?: number;
 }
 
