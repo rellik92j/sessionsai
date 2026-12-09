@@ -2422,6 +2422,13 @@ export class ClaudeChat implements SessionChat {
   private closing?: Promise<void>;
   /** Closes stdin and arms the kill timer; waiting for the running turn's result while it is set. */
   private letGo?: () => void;
+  /**
+   * Processes the chat let go of when their exit was not reported KILL_WAIT_MS after the kill (close). They are done
+   * with as if they had exited: their late output and exit touch nothing, so the next message starts a new process.
+   */
+  private abandoned = new WeakSet<ChatChild>();
+  /** The abandoned processes whose exit has not been heard yet: they may still be alive, and are still this chat's (pids). */
+  private lingering = new Set<ChatChild>();
   /** How long the process gets to exit after its stdin closes. */
   private graceMs = CLOSE_GRACE_MS;
   private disposed = false;
@@ -2846,6 +2853,14 @@ export class ClaudeChat implements SessionChat {
   /** The running process's pid, so its entry in Claude Code's registry of live sessions is known to be this chat. */
   get pid(): number | undefined {
     return this.child?.pid;
+  }
+
+  /**
+   * Every pid of this chat's that may be in Claude Code's registry of live sessions: the running process's, and those of
+   * processes it let go of (abandon) whose exit is not heard yet, so a stuck one does not count as open somewhere else.
+   */
+  get pids(): number[] {
+    return [this.child, ...this.lingering].map((c) => c?.pid).filter((p): p is number => typeof p === 'number');
   }
 
   /** A process is up or a turn is pending: the session has a writer. */
@@ -3444,10 +3459,19 @@ export class ClaudeChat implements SessionChat {
     this.stdout = '';
     this.stderrTail = [];
     child.stdin?.on('error', (err) => this.opts.log(`stdin: ${err.message}`));
-    child.stdout?.on('data', (chunk) => this.onStdout(String(chunk)));
+    // A process let go of (close) may still print: its lines are not read, so a late `result` ends no new turn. Not
+    // checked against this.child, since Node can deliver a process's last output after its exit.
+    child.stdout?.on('data', (chunk) => {
+      if (!this.abandoned.has(child)) {
+        this.onStdout(String(chunk));
+      }
+    });
     child.stderr?.on('data', (chunk) => {
       const text = String(chunk);
       this.opts.log(`stderr: ${text.trimEnd()}`);
+      if (this.abandoned.has(child)) {
+        return;
+      }
       const lines = text.split(/\r?\n/).filter((l) => l.trim());
       this.stderrTail = [...this.stderrTail, ...lines].slice(-5);
       if (hookEvents && hookEventsRefused(lines)) {
@@ -3545,8 +3569,16 @@ export class ClaudeChat implements SessionChat {
     }
   }
 
-  private onExit(child: ChatChild, code: number | null, signal: string | null): void {
-    this.opts.log(`Exited: code ${code}${signal ? `, signal ${signal}` : ''}`);
+  /**
+   * The process exited, or (`heard` false) the chat let go of it without hearing its exit (abandon). The exit of a
+   * process let go of earlier is only logged: the chat was done with it then.
+   */
+  private onExit(child: ChatChild, code: number | null, signal: string | null, heard = true): void {
+    if (heard) {
+      const how = `code ${code}${signal ? `, signal ${signal}` : ''}`;
+      this.opts.log(this.abandoned.has(child) ? `Exited after the chat let go of it: ${how}` : `Exited: ${how}`);
+      this.lingering.delete(child);
+    }
     // A process may write to the log as it exits; that is still this chat's own write.
     this.lastActivity = Date.now();
     if (this.child !== child) {
@@ -3916,6 +3948,10 @@ export class ClaudeChat implements SessionChat {
       let timer: ReturnType<typeof setTimeout> | undefined;
       let fallback: ReturnType<typeof setTimeout> | undefined;
       child.on('exit', () => {
+        if (this.abandoned.has(child)) {
+          // Late: the chat let go of it already, and a restart since may have a close of its own under way.
+          return;
+        }
         this.letGo = undefined;
         clearTimeout(timer);
         clearTimeout(fallback);
@@ -3931,7 +3967,7 @@ export class ClaudeChat implements SessionChat {
           }
           // A kill whose exit is never reported must not hold up whoever waits for this (window close above all).
           fallback = setTimeout(() => {
-            this.opts.log('No exit reported after the kill; no longer waiting for it.');
+            this.abandon(child);
             resolve();
           }, KILL_WAIT_MS);
         }, this.graceMs);
@@ -3983,6 +4019,21 @@ export class ClaudeChat implements SessionChat {
     });
     this.opts.onChange();
     return this.closing;
+  }
+
+  /**
+   * A closing process whose exit was not reported KILL_WAIT_MS after the kill: the chat lets go of it as if it had
+   * exited, while `closing` is still set, so it is taken as the expected exit of a restart (no notice). The next message
+   * then starts a new process rather than going to this one, and its late output and exit are not read (SA-380).
+   */
+  private abandon(child: ChatChild): void {
+    this.opts.log('No exit reported after the kill; no longer waiting for it.');
+    if (this.child !== child) {
+      return;
+    }
+    this.abandoned.add(child);
+    this.lingering.add(child);
+    this.onExit(child, null, null, false);
   }
 }
 

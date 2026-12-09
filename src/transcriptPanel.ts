@@ -1392,7 +1392,9 @@ export class TranscriptPanels {
   /** The pids of this extension's own chat processes, whose registry entries are not "somewhere else". */
   chatPids(): number[] {
     const chats = [...this.tabs().flatMap((t) => [t.chat, t.ending]), ...this.closing.keys()];
-    return [...new Set(chats.map((c) => c?.pid).filter((p): p is number => typeof p === 'number'))];
+    // A Claude chat also counts the processes it let go of while they may still be alive (ClaudeChat.pids).
+    const pids = chats.flatMap((c) => (c instanceof ClaudeChat ? c.pids : [c?.pid]));
+    return [...new Set(pids.filter((p): p is number => typeof p === 'number'))];
   }
 
   /** Other Claude Code processes that have the session open, and what each still runs. */
