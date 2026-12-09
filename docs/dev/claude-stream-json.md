@@ -2527,15 +2527,22 @@ a row with no description is better than one with another prompt's. The `initial
 and entries of another shape, are skipped. The details go with the `init` list to the folder's stored list, and an
 event after `init` sends that list again. The `/` menu's probe starts no MCP server, so the stored descriptions stay
 across a probe (`withMcpPrompts`). The e2e stand-in sends one event after its `initialize` reply, as Claude Code does,
-and `slash-menu-skill-added` checks the MCP prompt's row shows its description before and after a probe. A name with a
-`/` is still left out of the menu by `commandsFromInit` (SA-403).
+and `slash-menu-skill-added` checks the MCP prompt's row shows its description before and after a probe.
+
+**An MCP prompt's name may hold a `/` (SA-403).** Since the prompt part is kept as it is, `init` can list
+`mcp__probe_dots__slash/name`. Every other name the chat reads (`slash_commands`, `skills`, `terminal_slash_commands`,
+the `initialize` reply's names and aliases, and the stored lists) keeps the rule `[A-Za-z0-9][\w.:-]{0,79}`, with no
+`/`; a name starting `mcp__` may also hold `/`, at the same length (`MCP_NAME` in `src/slashCommands.ts`). The menu
+lists it under that name, and picking it puts the whole name in the box. Since the `/word` the menu opens for has no
+second `/` (below), a word starting `mcp__` is the exception: typing on past its `/` keeps the menu open.
 
 What the chat does with this (`slashAt` and `insertSlash` in `media/mentions.js`, `slashTyped` in
 `media/transcript.js`):
 
 1. **Where.** The menu opens for the `/word` the cursor is at the end of: a `/` at the start of the box or after
    whitespace, then no whitespace and no second `/` up to the cursor, and whitespace or the end of the
-   box after it. A `/` in a word, a path or a link (`src/a`, `http://`) opens nothing.
+   box after it. A `/` in a word, a path or a link (`src/a`, `http://`) opens nothing. A word starting `mcp__` may
+   hold a second `/`, as an MCP prompt's name can (SA-403).
 2. **What.** At the start of the box, the whole list, as before. Later, the rows Claude Code's `init` marks as skills
    (built-in ones included), and, since SA-194, the commands the `initialize` reply lists without `builtin: true`
    (a folder's, the user's and plugins' own, which Claude loads the same way; see below). None of Chat here's own,

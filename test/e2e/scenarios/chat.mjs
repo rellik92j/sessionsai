@@ -6645,6 +6645,42 @@ const SCENARIOS = [
     },
   },
   {
+    // SA-403: Claude Code keeps an MCP prompt's name as it is, `/` included (`mcp__<server>__lookup/page`); the menu
+    // lists it, typing past its `/` keeps the menu open, and picking puts the whole name in.
+    name: 'slash-menu-mcp-prompt-with-slash',
+    prompt: 'E2E an MCP prompt with a slash in its name',
+    log: unseenFolderLog('mcp-slash', 'E2E an MCP prompt with a slash in its name'),
+    async run(ctx) {
+      const dir = makeUnseenFolder(ctx, 'mcp-slash');
+      writeFileSync(path.join(dir, '.mcp.json'), JSON.stringify({ mcpServers: { 'e2e-docs': { command: 'e2e-none', e2ePrompts: ['summarize', 'lookup/page'] } } }));
+      const name = '/mcp__e2e-docs__lookup/page';
+      const note = 'Synthetic prompt lookup/page of the e2e-docs MCP server';
+      // A turn first: its init lists the folder's MCP prompts, and its commands_changed their descriptions.
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, 'Hello before the / menu.');
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 20_000);
+      const f = await transcript(ctx);
+      await f.click('#composer-input');
+      await ctx.page.keyboard.type('/mcp__e2e-docs__look');
+      await waitFor('the MCP prompt with a / in the open menu', async () => (await slashRow(await transcript(ctx), name))?.note === note, 10_000);
+      assert((await slashRow(await transcript(ctx), '/mcp__e2e-docs__summarize')) === null, 'a prompt that does not match is shown');
+      // Typed on past its `/`, the menu stays open and still shows it.
+      await ctx.page.keyboard.type('up/pa');
+      await waitFor('the row after the / is typed', async () => (await slashOpen(ctx)) && (await slashRow(await transcript(ctx), name))?.note === note, 5_000);
+      // Tab puts the whole name in, as Claude Code lists it, and sends nothing.
+      const since = eventMark(ctx);
+      await ctx.page.keyboard.press('Tab');
+      await waitFor('Tab to pick', async () => (await composerText(ctx)) === `${name} `, 3_000);
+      assert(!(await slashOpen(ctx)), 'the menu stayed open after Tab');
+      assert(!events(ctx.s, ctx.id).some((e) => e.i >= since && e.event === 'turn-start'), 'picking sent something');
+      // Sent, the message starts with the name as typed.
+      await ctx.page.keyboard.press('Enter');
+      await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.i >= since && e.text.trim() === name, 10_000);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.i >= since && e.how === 'completed', 20_000);
+    },
+  },
+  {
     // SA-345: the last editor's file and selected lines go with a Chat here message, shown first as a chip in the box.
     name: 'chat-editor-context',
     prompt: 'E2E the editor context chip',

@@ -63,6 +63,16 @@ export interface SlashCommand {
  * internal ones (`__remote-workflow`) included.
  */
 const NAME = /^[A-Za-z0-9][\w.:-]{0,79}$/;
+/**
+ * An MCP prompt's name (SA-403; doc section 18): `mcp__<server>__<prompt>`, where Claude Code keeps the prompt name as
+ * it is, `/` included (`mcp__probe_dots__slash/name`). The same characters as NAME otherwise, and the same length.
+ */
+const MCP_NAME = /^mcp__[\w.:/-]{1,75}$/;
+
+/** Whether `n` is a name Claude Code lists after a `/`, by NAME or, for an MCP prompt, MCP_NAME. */
+function validName(n: string): boolean {
+  return NAME.test(n) || MCP_NAME.test(n);
+}
 /** At most this many names are kept from one list, so an odd `init` cannot flood the page. */
 const MAX_NAMES = 500;
 
@@ -81,7 +91,7 @@ function names(v: unknown, max = MAX_NAMES): string[] | undefined {
   const out: string[] = [];
   const seen = new Set<string>();
   for (const n of v) {
-    if (typeof n === 'string' && NAME.test(n) && !seen.has(n.toLowerCase())) {
+    if (typeof n === 'string' && validName(n) && !seen.has(n.toLowerCase())) {
       seen.add(n.toLowerCase());
       out.push(n);
       if (out.length >= max) {
@@ -155,7 +165,7 @@ export function detailsFromInitialize(response: unknown): Record<string, Command
   let count = 0;
   for (const c of list) {
     const name = c && typeof c === 'object' ? (c as Record<string, unknown>).name : undefined;
-    if (typeof name !== 'string' || !NAME.test(name) || own(out, name)) {
+    if (typeof name !== 'string' || !validName(name) || own(out, name)) {
       continue;
     }
     const d = detail(c, name, true);

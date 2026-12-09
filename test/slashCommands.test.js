@@ -524,6 +524,32 @@ test('a chat merges each commands_changed into the init’s list: MCP prompts ge
   }
 });
 
+const slashEvents = stream('mcp-prompt-slash-name.jsonl');
+const slashChanged = slashEvents.find((e) => e.type === 'system' && e.subtype === 'commands_changed');
+const slashInit = slashEvents.find((e) => e.type === 'system' && e.subtype === 'init');
+
+test('an MCP prompt whose name has a / is listed as Claude Code names it; no other name may hold one (SA-403)', () => {
+  const r = commandsFromInit(slashInit);
+  // A `/` in a name that is no mcp__ name, at its start, and whitespace in an mcp__ name still drop it.
+  assert.deepEqual(r.commands, ['compact', 'mcp__probe_dots__slash/name', 'mcp__probe_dots__code.word']);
+  const withMcp = withDetails(r, mcpDetailsFromCommandsChanged(slashChanged));
+  const row = slashMenu('claude', withMcp).find((c) => c.name === 'mcp__probe_dots__slash/name');
+  assert.equal(row.description, 'Synthetic probe prompt slash/name');
+  assert.equal(row.kind, 'command');
+  assert.equal(row.midMessage, undefined, 'an MCP prompt runs only at the start of a message');
+  // Through storage and back, with a probe's list in between (which starts no MCP server), it stays.
+  const stored = loadReported(JSON.parse(JSON.stringify(storeReported(undefined, '/work/demo', withMcp))), '/work/demo');
+  assert.deepEqual(stored, withMcp);
+  const probed = withMcpPrompts({ commands: ['compact'], skills: [], terminal: [] }, stored);
+  assert.deepEqual(probed.commands, ['compact', 'mcp__probe_dots__slash/name', 'mcp__probe_dots__code.word']);
+  assert.equal(probed.details['mcp__probe_dots__slash/name'].description, 'Synthetic probe prompt slash/name');
+  // The same rule for every list a name comes in: aliases, initialize replies, and names past 80 characters.
+  assert.deepEqual(detailsFromInitialize({ commands: [{ name: 'mcp__s__a/b', description: 'D', aliases: ['mcp__s__c/d', 'e/f'] }] }), {
+    'mcp__s__a/b': { description: 'D', aliases: ['mcp__s__c/d'], builtin: false },
+  });
+  assert.deepEqual(commandsFromInit({ slash_commands: [`mcp__s__${'a/'.repeat(36)}`, `mcp__s__${'a/'.repeat(37)}`] }).commands, [`mcp__s__${'a/'.repeat(36)}`]);
+});
+
 // ---------- a folder with no list yet (SA-187) ----------
 
 const probeReply = stream('commands-probe.jsonl').find((e) => e.type === 'control_response').response.response;

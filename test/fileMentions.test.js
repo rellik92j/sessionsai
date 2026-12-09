@@ -219,6 +219,19 @@ test('a / opens the / menu at the start of the box or of a later word, never ins
   assert.equal(slashAt('ab /cd', 2), null);
 });
 
+test('an MCP prompt name may hold a /, so a word starting mcp__ keeps the menu open past one (SA-403)', () => {
+  assert.deepEqual(slashAt('/mcp__probe_dots__slash/', 24), { start: 0, query: 'mcp__probe_dots__slash/' });
+  assert.deepEqual(slashAt('/mcp__probe_dots__slash/na', 26), { start: 0, query: 'mcp__probe_dots__slash/na' });
+  assert.deepEqual(slashAt('/MCP__p/x', 9), { start: 0, query: 'MCP__p/x' });
+  // Only there: a path, a second slash, and a word that does not start mcp__ still open nothing.
+  assert.equal(slashAt('/src/a', 6), null);
+  assert.equal(slashAt('/xmcp__a/b', 10), null);
+  assert.equal(slashAt('see a/mcp__x', 12), null);
+  // Picking puts the whole name in, slash and all, in place of the word typed so far.
+  assert.deepEqual(insertSlash('/mcp__probe_dots__sl', 0, 20, 'mcp__probe_dots__slash/name'), { text: '/mcp__probe_dots__slash/name ', cursor: 29 });
+  assert.deepEqual(insertSlash('/mcp__probe_dots__slash/n more', 0, 25, 'mcp__probe_dots__slash/name'), { text: '/mcp__probe_dots__slash/name more', cursor: 29 });
+});
+
 test('picking puts /name and a space in place of the word, keeping the rest of the message', () => {
   assert.deepEqual(insertSlash('/co', 0, 3, 'compact'), { text: '/compact ', cursor: 9 });
   assert.deepEqual(insertSlash('please use /e2', 11, 14, 'e2e-skill'), { text: 'please use /e2e-skill ', cursor: 22 });

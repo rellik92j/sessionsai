@@ -149,14 +149,21 @@ const projectSettings = readSettings(path.join(process.cwd(), '.claude', 'settin
  * scenario that writes `.mcp.json` has any. The `/` menu's probe never lists them: it starts no MCP server
  * (`--strict-mcp-config`), as Claude Code's does not. The `initialize` reply never has them either: Claude Code answers
  * it before the servers connect (SA-326). Only the `commands_changed` event that follows it carries a description,
- * under the display name `<server>:<prompt> (MCP)` (`display`).
+ * under the display name `<server>:<prompt> (MCP)` (`display`). A server's prompt is `summarize`, or, when its entry
+ * has an `e2ePrompts` list (the stand-in's own key), each name in it, kept as it is, `/` included (SA-403).
  */
 const MCP_PROMPTS = args.includes('--strict-mcp-config')
   ? []
-  : Object.keys(readSettings(path.join(process.cwd(), '.mcp.json')).mcpServers ?? {}).map((server) => ({
-      name: `mcp__${server}__summarize`,
-      display: { name: `${server}:summarize (MCP)`, description: `Synthetic prompt of the ${server} MCP server`, argumentHint: '' },
-    }));
+  : Object.entries(readSettings(path.join(process.cwd(), '.mcp.json')).mcpServers ?? {}).flatMap(([server, entry]) =>
+      (Array.isArray(entry?.e2ePrompts) ? entry.e2ePrompts : ['summarize']).map((prompt) => ({
+        name: `mcp__${server}__${prompt}`,
+        display: {
+          name: `${server}:${prompt} (MCP)`,
+          description: prompt === 'summarize' ? `Synthetic prompt of the ${server} MCP server` : `Synthetic prompt ${prompt} of the ${server} MCP server`,
+          argumentHint: '',
+        },
+      })),
+    );
 const userSettings = readSettings(path.join(process.env.CLAUDE_CONFIG_DIR ?? '', 'settings.json'));
 // A `setMode` grant (Allow for this session) changes it for the rest of the process, as Claude Code does.
 let permissionMode = args.includes('--permission-mode')
