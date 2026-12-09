@@ -2042,6 +2042,53 @@ const REWIND_SCENARIOS = [
     },
   },
   {
+    // The latest thing sent is a slash command (SA-332): it has no Rewind button, but Claude Code refuses a rewind from
+    // a later process unless the request names the command's record as the latest prompt seen. Rewinding the prompt
+    // before it, conversation only, from a tab whose chat has ended, names that record and goes through.
+    name: 'rewind-after-slash-command',
+    prompt: 'E2E rewind after a slash command',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      const first = 'Remember the word apple.';
+      const second = 'Remember the word banana.';
+      const command = '/e2e-skill';
+      const turnEnds = () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length;
+      for (const [k, text] of [first, second, command].entries()) {
+        await send(await transcript(ctx), text);
+        await waitFor(`turn ${k + 1} to end`, () => turnEnds() > k, 30_000);
+        await waitFor(`"${text}" in the logged conversation`, () => logged(ctx, text), 30_000);
+        await waitFor('the chat to be idle', async () => /^Ready/.test(await chatState(ctx)), 30_000);
+      }
+      // The `/` menu can stay open over the conversation once the command has gone (SA-332's discovered item); it is
+      // not what this scenario is about, so it is closed before the Rewind button below it is clicked.
+      if (await slashOpen(ctx)) {
+        await (await transcript(ctx)).press('#composer-input', 'Escape');
+        await waitFor('the / menu to close', async () => !(await slashOpen(ctx)), 3_000);
+      }
+      const records = () => logText(ctx.s, ctx.id).split('\n').filter(Boolean).map((l) => JSON.parse(l));
+      const commandRecord = records().find((r) => r.type === 'user' && typeof r.message?.content === 'string' && r.message.content.includes(`<command-name>${command}</command-name>`));
+      assert(commandRecord, `the command is not logged as one: ${logText(ctx.s, ctx.id).slice(-600)}`);
+      const lastSeenOnPage = async () => (await transcript(ctx)).evaluate(() => [...document.querySelectorAll('.msg.user[data-seen]')].pop()?.dataset.seen ?? null);
+      await waitFor('the command to be the latest prompt the page knows', async () => (await lastSeenOnPage()) === commandRecord.uuid, 15_000);
+      assert(!(await rewindShown(ctx, command)), 'the command has a Rewind button');
+      await click(ctx, '#chat-end');
+      await waitEvent(ctx.s, ctx.id, 'exit', undefined, 15_000);
+      const { box, buttons } = await rewindConfirmShown(ctx, second);
+      assert(buttons.includes('Conversation Only'), `the buttons: ${buttons.join(', ')}`);
+      await box.locator('.monaco-button', { hasText: 'Conversation Only' }).first().click();
+      await waitEvent(ctx.s, ctx.id, 'rewind', (e) => e.phase === 'done', 15_000);
+      const conv = events(ctx.s, ctx.id).find((e) => e.event === 'rewind-conversation');
+      assert(conv?.rewound === true && conv.lastSeen === commandRecord.uuid, `the conversation rewind: ${JSON.stringify(conv)}, the command record: ${commandRecord.uuid}`);
+      await waitFor('the second prompt and the command to leave the transcript', async () => {
+        const l = await loggedPrompts(ctx);
+        return l.rewound && !l.prompts.some((p) => p.includes(second) || p.includes(command)) && l.prompts.some((p) => p.includes(first));
+      }, 15_000);
+      await waitFor('the cut prompt back in the box', async () => (await composerText(ctx)) === second, 5_000);
+      await (await transcript(ctx)).fill('#composer-input', '');
+    },
+  },
+  {
     // A prompt with no file checkpoint (made before checkpoints were on): the confirm says why the code can't go back
     // and offers Conversation Only. Cancel changes nothing.
     name: 'rewind-no-checkpoint',

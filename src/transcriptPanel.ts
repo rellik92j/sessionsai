@@ -6180,8 +6180,11 @@ function renderEntry(
     // Rewind (SA-324): on a Claude Code prompt with a record of its own, outside a subagent's run. The page shows it only
     // in a tab that can Chat here, and greys it out with the reason while a rewind cannot go (rewindState).
     const rewind = e.uuid && !speakers ? `<button type="button" class="msg-rewind" data-rewind="${escapeHtml(e.uuid)}" title="${REWIND_TITLE}" aria-label="${REWIND_TITLE}"><i class="codicon codicon-discard"></i></button>` : '';
+    // What Claude Code knows this entry by as the latest prompt seen, which a rewind names (SA-332): a command and a
+    // prompt sent mid-turn have no Rewind button but still count.
+    const seen = e.seen && !speakers ? ` data-seen="${escapeHtml(e.seen)}"` : '';
     return body
-      ? `<div class="msg user" id="msg-${index}"><div class="msg-meta">${rewind}${turnChip(e.turn)}${queued}${escapeHtml(speakers?.user ?? 'You')} ${time(e.timestamp)}</div><div class="bubble">${body}</div></div>`
+      ? `<div class="msg user" id="msg-${index}"${seen}><div class="msg-meta">${rewind}${turnChip(e.turn)}${queued}${escapeHtml(speakers?.user ?? 'You')} ${time(e.timestamp)}</div><div class="bubble">${body}</div></div>`
       : '';
   }
   if (e.role === 'peer') {

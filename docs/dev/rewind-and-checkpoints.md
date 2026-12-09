@@ -238,3 +238,35 @@ Probed on `2.1.337` the same way as above (haiku, a throwaway folder, checkpoint
    ends with no API call, and the log gets `local_command` records with "/rewind isn't available in this
    environment." ([`claude-stream-json.md`](claude-stream-json.md) section 21). Chat here keeps it in the box and
    points at the Rewind button.
+
+### What counts as the latest prompt seen (SA-332)
+
+Probed on `2.1.340` (haiku, a new throwaway folder per run, `--setting-sources project`, `--strict-mcp-config`, hooks
+off, checkpointing on, Chat here's stream-json flags). One process sent "Remember apple", "Remember banana", then the
+case below, and exited. A fresh `--resume` process, with no turn, then sent `rewind_conversation` to the banana prompt.
+
+| Latest thing in the log | `last_seen` = the banana prompt | `last_seen` that works |
+|---|---|---|
+| `/say`, a project prompt command: a non-meta user record of `<command-name>` tags, then a meta record with the command's text | refused, `unseen_later_turn` | the `<command-name>` record's uuid; the next turn knew only apple |
+| `/context`, a local command: a meta caveat record, the `<command-name>` record, a `system` `local_command` record | refused, `unseen_later_turn` | the `<command-name>` record's uuid |
+| A prompt typed during a Bash call and taken into that turn: a `queued_command` attachment, no user record | refused; naming the typed prompt that started the turn (the latest Rewind button) is refused too | the attachment's `source_uuid` (also the replay's uuid and the `remove` queue operation's `commandUuid`) |
+| A line written during a text-only reply, which ran as a turn of its own | refused | its own user record's uuid: it is logged as a plain prompt, with no `queued_command` |
+
+- **The same process refuses too.** With the same three records sent in one process, `rewind_conversation` to banana
+  naming banana as `last_seen` was refused with `unseen_later_turn`; naming the `/say` record rewound. Without any
+  `last_seen`, a prompt the same process sent still rewinds (section 7, item 1).
+- **"Queued, then its own turn" did not occur.** A `queued_command` repeated later by a user record that starts a turn
+  (the shape the parser has handled since 2.1.292) was not seen on 2.1.340: 0 of 35 typed queued prompts across 215
+  local logs. A prompt taken in mid-turn is the common case: 12 of the 215 logs end with one, and 12 end with a slash
+  command (`/compact` among them). All 36 typed `queued_command`s seen (2.1.219 to 2.1.340; cli, sdk-cli and desktop)
+  carry `source_uuid`.
+- **A queued prompt can be a rewind target.** In a fresh process, `rewind_conversation` with both `target_message_uuid`
+  and `last_seen` set to an absorbed prompt's `source_uuid` rewound (`prefillText` was the queued line), and the next
+  turn knew only the prompts before it. Chat here does not offer it yet: such a prompt sits inside the turn it was
+  taken into, and has no Rewind button.
+
+So the transcript gives every user entry the id Claude Code knows it by (`seen`: a prompt's uuid, a command's
+`<command-name>` record's uuid, a queued prompt's `source_uuid`), and the page sends the last one it shows. A prompt
+queued and then repeated by a user record gets that record's uuid as well, and with it a Rewind button. Not probed: a
+task notification that starts its own turn, a terminal `!` command, and a peer message between turns. None of them
+gets a `seen` id.

@@ -552,7 +552,9 @@ function logRecord(rec) {
 // rewind_conversation cuts the conversation at a prompt: the next records are parented on the prompt's parent, and the
 // log gets the `last-prompt` record with `rewound: true` and `cutUuid`. As Claude Code 2.1.337 does, it refuses while a
 // turn runs, and refuses a prompt this process did not send ("stale target") unless the request names the latest prompt
-// the client has seen (`last_seen_user_message_uuid`). Noted as `rewind-files` and `rewind-conversation`.
+// the client has seen (`last_seen_user_message_uuid`). As 2.1.340 does, a `last_seen` that is not the latest prompt,
+// command or prompt taken in mid-turn is refused ("unseen later turn"), in this process too (SA-332). Noted as
+// `rewind-files` and `rewind-conversation`.
 
 // Read as Claude Code 2.1.337 reads its boolean variables: "1", "true", "yes" or "on", trimmed, in any case. The Agent
 // SDK itself sets it to "true", and Chat here keeps a value the user already set, so `true` must count as on (SA-347).
@@ -657,6 +659,30 @@ function promptOf(r) {
   return c.map((b) => (b?.type === 'text' ? b.text : '')).join('');
 }
 
+/** Text Claude Code logs as a user record that the user did not type: not a prompt the client is shown. */
+const NOT_TYPED = /^(<local-command-|<bash-|<task-notification>|<cross-session-message|<agent-message|\[Request interrupted by user|Caveat: The messages below)/;
+
+/**
+ * The id Claude Code 2.1.340 wants as `last_seen_user_message_uuid`: the latest prompt or command on the live chain
+ * (walked back from the leaf, so a rewound-away one does not count), or, when a prompt typed mid-turn was taken into the
+ * running turn after it, that `queued_command`'s `source_uuid` (docs/dev/rewind-and-checkpoints.md section 7).
+ * Undefined when the chain holds neither.
+ */
+function latestSeen(records) {
+  const byUuid = new Map(records.filter((r) => typeof r?.uuid === 'string').map((r) => [r.uuid, r]));
+  const visited = new Set();
+  for (let r = byUuid.get(lastUuid); r && !visited.has(r.uuid); r = byUuid.get(r.parentUuid)) {
+    visited.add(r.uuid);
+    const a = r.type === 'attachment' ? r.attachment : undefined;
+    if (a?.type === 'queued_command' && !a.isMeta && (a.origin == null || a.origin.kind === 'human') && typeof a.source_uuid === 'string') {
+      return a.source_uuid;
+    }
+    const text = promptOf(r);
+    if (text !== undefined && !NOT_TYPED.test(text.trim())) return r.uuid;
+  }
+  return undefined;
+}
+
 function rewindConversation(requestId, target, lastSeen) {
   const reply = (response) => out({ type: 'control_response', response: { subtype: 'success', request_id: requestId, response } });
   const refuse = (reason, error) => {
@@ -676,6 +702,14 @@ function rewindConversation(requestId, target, lastSeen) {
   const at = records.findIndex((r) => r.uuid === target && promptOf(r) !== undefined);
   if (at < 0) return refuse('target_not_found', 'target not found');
   if (!ownPrompts.has(target) && typeof lastSeen !== 'string') return refuse('stale_target', 'stale target');
+  // A `last_seen` that is not the latest prompt is refused in this process too (Claude Code 2.1.340, SA-332).
+  if (typeof lastSeen === 'string') {
+    const latest = latestSeen(records);
+    if (latest !== undefined && latest !== lastSeen) {
+      note('rewind-latest', { latest });
+      return refuse('unseen_later_turn', 'unseen later turn');
+    }
+  }
   const cut = records[at];
   const removed = records.slice(at).filter((r) => promptOf(r) !== undefined && r.uuid).map((r) => r.uuid);
   const prefillText = promptOf(cut);
