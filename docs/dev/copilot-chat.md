@@ -403,7 +403,9 @@ a file attachment whose `mimeType` is an image, or with none whose path ends in 
 `.webp`, and a blob whose `mimeType` is an image. Other attachments (text files, folders, selections) are left out, as
 are a subagent's (`agentId`). The thumbnail reads the bytes from the asset's line, checked by record `id` and
 `assetId`, or from the blob on the prompt's own line. When the log has none, it reads the attached file: an absolute
-path with one of those extensions, at most 20 MB, and starting with a PNG, JPEG, GIF or WebP signature. The webview
+local path (never a UNC or device path such as `\\host\share\…`, `//host/…`, `\\?\…` or `\\.\…`, which could open a
+network connection) with one of those extensions, at most 20 MB, and starting with a PNG, JPEG, GIF or WebP signature.
+It is read through one open handle, at most 20 MB and one byte, so a file that grows meanwhile is refused. The webview
 gets only a `data:` URI, so it needs no file access. The interactive CLI's paste label in `content` is not known; if it
 names the image, the transcript shows it beside the thumbnail.
 

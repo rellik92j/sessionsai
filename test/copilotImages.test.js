@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { parseCopilotTranscript, copilotImageFromLogLine, imageTypeOfPath } = require('../out/copilotCliParser');
-const { fixImageRanges, readLoggedImages, imageFromFile, imageTypeOfBytes } = require('../out/loggedImages');
+const { fixImageRanges, readLoggedImages, imageFromFile, imageTypeOfBytes, isNetworkOrDevicePath } = require('../out/loggedImages');
 
 const fixture = (...p) => path.join(__dirname, 'fixtures', ...p);
 const FILE = fixture('copilot-cli-images', 'events.jsonl');
@@ -164,6 +164,93 @@ test('an image file is read only when it is an absolute path to an image of a dr
   assert.equal(imageTypeOfBytes(Buffer.from('RIFF\0\0\0\0WAVEfmt ')), undefined);
   assert.equal(imageTypeOfBytes(Buffer.from('BM')), undefined);
   assert.deepEqual(['x.PNG', 'x.jpg', 'x.jpeg', 'x.gif', 'x.webp', 'x.bmp', 'x', 'png'].map(imageTypeOfPath), ['image/png', 'image/jpeg', 'image/jpeg', 'image/gif', 'image/webp', undefined, undefined, undefined]);
+});
+
+test('a UNC or device path is never opened, statted or read, and its prompt shows the placeholder', async (t) => {
+  const touched = [];
+  for (const name of ['open', 'stat', 'lstat', 'readFile']) {
+    t.mock.method(fs.promises, name, async (p) => {
+      touched.push(`${name} ${p}`);
+      throw new Error('must not be called');
+    });
+  }
+  const paths = [
+    '\\\\host\\share\\pic.png',
+    '//host/share/pic.png',
+    '\\\\?\\C:\\pics\\pic.png',
+    '\\\\.\\C:\\pics\\pic.png',
+    '//?/C:/pics/pic.png',
+    '//./C:/pics/pic.png',
+    '\\/host/share/pic.png',
+    '\\??\\C:\\pics\\pic.png',
+  ];
+  for (const p of paths) {
+    assert.equal(isNetworkOrDevicePath(p), true, p);
+    assert.equal(await imageFromFile(p), undefined, p);
+  }
+  // Through readLoggedImages as the panel calls it: a path-only Copilot image with a UNC path reads as nothing.
+  const images = paths.map((p, i) => ({ line: 0, offset: 0, length: 0, uuid: 'u', block: i, bytes: 0, copilot: { path: p } }));
+  assert.deepEqual(await readLoggedImages(path.join(os.tmpdir(), 'no-such-log.jsonl'), images, 1000), paths.map(() => undefined));
+  assert.deepEqual(touched, [], 'nothing was opened');
+  // Local absolute paths are not network paths.
+  for (const p of ['C:\\pics\\pic.png', 'C:/pics/pic.png', '/home/u/pic.png', '\\pics\\pic.png']) {
+    assert.equal(isNetworkOrDevicePath(p), false, p);
+  }
+});
+
+test('an image file is read through one handle, at most the cap plus one byte, and refused when larger', async (t) => {
+  const dir = tempDir(t);
+  const png = Buffer.from(PNG, 'base64');
+  // A PNG with more bytes after it, so it is still an image but larger than the cap below.
+  const big = path.join(dir, 'big.png');
+  fs.writeFileSync(big, Buffer.concat([png, Buffer.alloc(64 * 1024, 7)]));
+  const realOpen = fs.promises.open;
+  /** Each read: the size of the buffer it read into, and the bytes it got. */
+  const reads = [];
+  const total = () => reads.reduce((a, r) => a + r.got, 0);
+  let lie = false;
+  t.mock.method(fs.promises, 'readFile', async () => {
+    throw new Error('readFile must not be called');
+  });
+  t.mock.method(fs.promises, 'stat', async () => {
+    throw new Error('stat on the path must not be called');
+  });
+  t.mock.method(fs.promises, 'open', async (...args) => {
+    const h = await realOpen(...args);
+    return {
+      // When `lie` is set, the handle reports the file as the PNG's size, as if it grew after it was opened.
+      stat: async () => {
+        const s = await h.stat();
+        return lie ? Object.assign(Object.create(Object.getPrototypeOf(s)), s, { size: png.length }) : s;
+      },
+      read: async (buf, off, len, pos) => {
+        const r = await h.read(buf, off, len, pos);
+        reads.push({ buf: buf.length, got: r.bytesRead });
+        return r;
+      },
+      close: () => h.close(),
+    };
+  });
+
+  // Larger than the cap when opened: refused before any read.
+  assert.equal(await imageFromFile(big, png.length), undefined, 'over the cap');
+  assert.deepEqual(reads, []);
+
+  // Grew after it was opened: no more than the size it had plus one byte is read, and it is refused.
+  lie = true;
+  assert.equal(await imageFromFile(big, 20 * 1024 * 1024), undefined, 'grew while read');
+  assert.ok(reads.length > 0, 'it was read');
+  assert.equal(total(), png.length + 1, `read ${JSON.stringify(reads)}`);
+  assert.ok(reads.every((r) => r.buf === png.length + 1), `buffers ${JSON.stringify(reads)}`);
+
+  // Within the cap: read whole, as before, into a buffer one byte larger than the file.
+  lie = false;
+  reads.length = 0;
+  const ok = path.join(dir, 'ok.png');
+  fs.writeFileSync(ok, png);
+  assert.equal(await imageFromFile(ok, png.length), PNG_URI);
+  assert.equal(total(), png.length);
+  assert.ok(reads.every((r) => r.buf === png.length + 1), `buffers ${JSON.stringify(reads)}`);
 });
 
 test('invalid UTF-8 before an asset: its range is taken from the bytes, and a path-only image keeps none', async (t) => {

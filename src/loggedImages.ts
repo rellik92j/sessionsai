@@ -3,7 +3,7 @@
 // No VS Code imports here so it can be unit-tested with plain Node.
 
 import { isUtf8 } from 'buffer';
-import { promises as fs } from 'fs';
+import { constants as fsConstants, promises as fs } from 'fs';
 import * as path from 'path';
 import { copilotImageFromLogLine, imageTypeOfPath } from './copilotCliParser';
 import { imageFromLogLine, LoggedImage, TranscriptEntry } from './sessionParser';
@@ -57,26 +57,56 @@ export function imageTypeOfBytes(b: Buffer): string | undefined {
 }
 
 /**
+ * True for a UNC or device path: two separators first (`\\host\share\…`, `//host/share/…`, `\\?\…`, `\\.\…`, in
+ * either slash) or an NT object path (`\??\…`). Opening one can reach the network (an SMB connection that may hang on
+ * an unreachable host) or a device, so an attachment's file is never read from one.
+ */
+export function isNetworkOrDevicePath(file: string): boolean {
+  return /^[\\/]{2}/.test(file) || /^[\\/]\?\?[\\/]/.test(file);
+}
+
+/**
  * A Copilot CLI image attachment's file as a `data:` URI (SA-341), or undefined when it is not there to read: the path
- * is not absolute, does not end in an image extension (.png, .jpg, .jpeg, .gif, .webp), is not a file, is empty or
- * larger than `maxBytes`, or its first bytes are not a PNG, JPEG, GIF or WebP image. The URI's type is the one those
- * bytes say, whatever the extension.
+ * is not absolute, is a UNC or device path (isNetworkOrDevicePath), does not end in an image extension (.png, .jpg,
+ * .jpeg, .gif, .webp), is not a file, is empty or larger than `maxBytes`, or its first bytes are not a PNG, JPEG, GIF
+ * or WebP image. The URI's type is the one those bytes say, whatever the extension.
+ *
+ * The file is read through one handle, at most `maxBytes + 1` bytes (and at most one byte more than its size when
+ * opened), so a file that grows while it is read is refused rather than read whole into memory.
  */
 export async function imageFromFile(file: string, maxBytes = Infinity): Promise<string | undefined> {
-  if (!path.isAbsolute(file) || !imageTypeOfPath(file)) {
+  if (!path.isAbsolute(file) || isNetworkOrDevicePath(file) || !imageTypeOfPath(file)) {
     return undefined;
   }
+  let handle: fs.FileHandle | undefined;
   try {
-    const stat = await fs.stat(file);
+    // O_NONBLOCK (POSIX only) so a FIFO at that path cannot hold the open; it changes nothing for a regular file.
+    handle = await fs.open(file, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0));
+    const stat = await handle.stat();
     if (!stat.isFile() || stat.size <= 0 || stat.size > maxBytes) {
       return undefined;
     }
-    const bytes = await fs.readFile(file);
-    // Checked again: the file may have changed since the stat.
-    const type = bytes.length <= maxBytes ? imageTypeOfBytes(bytes) : undefined;
+    const limit = Math.min(stat.size, maxBytes);
+    const buf = Buffer.alloc(limit + 1);
+    let got = 0;
+    while (got < buf.length) {
+      const { bytesRead } = await handle.read(buf, got, buf.length - got, got);
+      if (bytesRead === 0) {
+        break;
+      }
+      got += bytesRead;
+    }
+    // More than the cap, or more than the file held when opened: it grew while being read.
+    if (got === 0 || got > limit) {
+      return undefined;
+    }
+    const bytes = buf.subarray(0, got);
+    const type = imageTypeOfBytes(bytes);
     return type ? `data:${type};base64,${bytes.toString('base64')}` : undefined;
   } catch {
     return undefined;
+  } finally {
+    await handle?.close().catch(() => undefined);
   }
 }
 

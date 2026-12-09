@@ -26,7 +26,7 @@ Images in your prompts show as thumbnails under the prompt, in the order you sen
 
 An image that can't be shown (one the session log no longer has, or a type other than PNG, JPEG, GIF or WebP) shows as **[image]**. This works for Claude Code and Copilot CLI sessions; VS Code Chat sessions don't show images.
 
-Images attached to a Copilot CLI prompt show the same way. Copilot CLI usually keeps a copy of the image in the session log, and that copy is shown. When the log has no copy (older Copilot CLI versions, or an image Copilot CLI left out), the image file the prompt attached is shown instead, if it is still where it was. If it has been moved or deleted, the prompt shows **[image]**.
+Images attached to a Copilot CLI prompt show the same way. Copilot CLI usually keeps a copy of the image in the session log, and that copy is shown. When the log has no copy (older Copilot CLI versions, or an image Copilot CLI left out), the image file the prompt attached is shown instead, if it is still where it was. If it has been moved or deleted, or is on a network share, the prompt shows **[image]**.
 
 ### Messages sent mid-turn
 
