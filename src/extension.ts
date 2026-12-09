@@ -22,7 +22,7 @@ import {
   unsafeHandoffFolder,
   unsafeShellPath,
 } from './copilotChat';
-import { copilotSessionDir, CopilotSessionOpenError, renameCopilotSession } from './copilotRename';
+import { chatReplyingRenameMessage, chatStepBeforeRename, copilotSessionDir, CopilotSessionOpenError, renameCopilotSession } from './copilotRename';
 import { formatRelative, isInside } from './format';
 import { buildHandoff, collectHandoffFacts, collectTranscriptFacts } from './handoff';
 import { launchFolder } from './launchFolder';
@@ -1190,6 +1190,14 @@ export function activate(context: vscode.ExtensionContext): void {
       vscode.window.showInformationMessage('This Copilot CLI session is in an older format with no workspace.yaml, so it has no name to change.');
       return false;
     }
+    // A Copilot CLI Chat here tab's runtime holds the session until the chat ends (SA-407): idle, it is ended just
+    // before the write; mid-reply, the rename is refused. Checked again after the box, where a message may have gone.
+    const chatStep = () =>
+      copilotDir ? chatStepBeforeRename({ holds: transcripts.chatHolds(session), replying: transcripts.chatReplying(session) }) : 'none';
+    if (chatStep() === 'refuse') {
+      vscode.window.showWarningMessage(chatReplyingRenameMessage(session.title));
+      return false;
+    }
     const name = await vscode.window.showInputBox({
       title: 'Rename Session',
       prompt: `New name for this ${SOURCES[sourceOf(session)].label} session`,
@@ -1200,6 +1208,14 @@ export function activate(context: vscode.ExtensionContext): void {
     });
     if (!name?.trim() || name.trim() === session.title) {
       return false;
+    }
+    const step = chatStep();
+    if (step === 'refuse') {
+      vscode.window.showWarningMessage(chatReplyingRenameMessage(session.title));
+      return false;
+    }
+    if (step === 'end') {
+      await transcripts.endChat(session);
     }
     try {
       if (copilotDir) {

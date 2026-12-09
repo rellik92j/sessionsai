@@ -2910,6 +2910,45 @@ const COPILOT_SCENARIOS = [
     },
   },
   {
+    // SA-407: the tab's runtime holds the session (inuse.<pid>.lock) between turns. Rename Session from the sidebar is
+    // refused, naming the tab, while Copilot replies; once the turn is over it ends the chat, renames, and the tab's
+    // next message starts a new runtime on the renamed session.
+    name: 'copilot-rename-with-idle-chat',
+    source: COPILOT,
+    prompt: 'E2E Copilot rename while its chat tab is open',
+    async run(ctx) {
+      const dir = path.join(ctx.s.copilot, 'session-state', ctx.id);
+      const yaml = path.join(dir, 'workspace.yaml');
+      const locks = () => readdirSync(dir).filter((n) => /^inuse\.\d+\.lock$/.test(n));
+      const NAME = 'Renamed while its tab was open';
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, 'Tell me twelve lines.');
+      await midReply(ctx);
+      await sidebarMenu(ctx, 'Rename Session…');
+      await waitFor('the warning that Copilot is replying in the tab', async () => /replying in the Chat here tab/.test(await toastText(ctx)), 10_000);
+      const box = ctx.page.locator('.quick-input-widget');
+      assert(!(await box.isVisible()), 'the Rename Session box opened mid-reply');
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+      await waitFor('the turn to be over in the tab', async () => LAST_TURN.test(await chatState(ctx)), 10_000);
+      const runtime = starts(ctx)[0].pid;
+      assert(locks().includes(`inuse.${runtime}.lock`), `the runtime holds no lock between turns: ${locks().join(', ')}`);
+      await sidebarMenu(ctx, 'Rename Session…');
+      await waitFor('the Rename Session box', async () => (await box.isVisible()) && ((await box.locator('.quick-input-title').first().innerText()) || '').includes('Rename Session'), 10_000);
+      await box.locator('.quick-input-box input').fill(NAME);
+      await box.locator('.quick-input-box input').press('Enter');
+      await waitEvent(ctx.s, ctx.id, 'exit', (e) => e.pid === runtime, 10_000);
+      await waitFor('the new name in workspace.yaml', () => /^name: "Renamed while its tab was open"$/m.test(readFileSync(yaml, 'utf8')) && /^user_named: true$/m.test(readFileSync(yaml, 'utf8')), 10_000);
+      assert(!/has this session open/.test(await toastText(ctx)), `the rename was refused: ${await toastText(ctx)}`);
+      assert(!(await ctx.page.locator('.monaco-dialog-box').count()), 'a modal asked before renaming');
+      // The tab carries on: its next message starts a new runtime on the same session.
+      await send(await transcript(ctx), 'And twelve more.');
+      await waitFor('the second turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 2, 30_000);
+      const [, again] = starts(ctx);
+      assert(again && again.pid !== runtime && again.args[0] === `--resume=${ctx.id}`, `the next turn ran in ${JSON.stringify(again && { pid: again.pid, args: again.args })}`);
+    },
+  },
+  {
     name: 'copilot-shell-id-refused',
     source: COPILOT,
     prompt: 'E2E Copilot shell id (unused: the scenario works on the seeded session)',

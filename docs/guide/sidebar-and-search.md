@@ -73,7 +73,7 @@ Right-click a project's header for **Open Project Folder in New Window**.
 Rename a Claude Code or GitHub Copilot CLI session from its right-click menu or the pencil in its transcript. **Rename Session…** in the Command Palette asks you to pick one of these sessions first.
 
 - **Claude Code:** it's the same as `/rename` inside Claude Code, so the new name shows up there and in the Claude Code extension too.
-- **GitHub Copilot CLI:** the name is saved where Copilot CLI's own `/rename` saves it, so `copilot --resume <name>` finds the session by its new name. While Copilot CLI has the session open, in a terminal or a [Chat here](chat-here.md#chat-with-a-copilot-cli-session) reply that is still running, the rename is refused, because Copilot CLI would put its own name back. Rename it there with `/rename`, or close it and try again. Sessions from older Copilot CLI versions, saved as a single `.jsonl` file, have no name to change.
+- **GitHub Copilot CLI:** the name is saved where Copilot CLI's own `/rename` saves it, so `copilot --resume <name>` finds the session by its new name. While Copilot CLI has the session open in a terminal, the rename is refused, because Copilot CLI would put its own name back. Rename it there with `/rename`, or close it and try again. If the session is open in a [Chat here](chat-here.md#chat-with-a-copilot-cli-session) tab, the rename ends that chat first and goes ahead; the tab stays open, and your next message there picks the session up again. While Copilot is still replying in the tab, the rename is refused: wait for the reply to finish, or stop it, and rename again. Sessions from older Copilot CLI versions, saved as a single `.jsonl` file, have no name to change.
 
 VS Code Chat sessions can't be renamed here.
 
