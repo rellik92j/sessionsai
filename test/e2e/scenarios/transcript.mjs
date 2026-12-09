@@ -10,7 +10,7 @@
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { assert, checkTooltipAccessibility, checkTooltipFocus, checkTooltipHover, copied, events, frameWith, tooltipDelay, tooltipState, logPath, MARKDOWN_PREVIEW, markdownPreviewOpen, openCommandPalette, openTranscript, resetWorkbench, scrolledWebviews, sidebar, tab, textDiffOriginal, textDiffShows, transcript, waitFor, waitForKeyboard, withEditorAssociations } from '../harness.mjs';
+import { assert, checkTooltipAccessibility, checkTooltipFocus, checkTooltipHover, copied, events, frameWith, tooltipDelay, tooltipState, logPath, loseNextWebviewFocus, MARKDOWN_PREVIEW, markdownPreviewOpen, openCommandPalette, openTranscript, resetWorkbench, scrolledWebviews, sidebar, tab, textDiffOriginal, textDiffShows, transcript, waitFor, waitForKeyboard, withEditorAssociations } from '../harness.mjs';
 
 // ---------- building logs ----------
 
@@ -1851,6 +1851,9 @@ export default {
           });
           // The reset before the scenario left no tab to reuse, so the click opens a new one.
           assert((await ctx.page.locator('.part.editor .tabs-container .tab').count()) === 0, 'the editor area is empty before the click');
+          // The workbench's own focus on the new tab is taken away, as it is lost when it lands before the page has
+          // loaded, so only the extension's re-focus can give the tab the keyboard (SA-276).
+          const focusTaken = await loseNextWebviewFocus(ctx);
           const clicked = Date.now();
           await (await sidebar(ctx)).click(`.card[data-id$=":${ctx.id}"]`);
           await frameWith(ctx.page, `body[data-session*="${ctx.id}"][data-highlight]`, 'the transcript opened from the search');
@@ -1866,6 +1869,12 @@ export default {
           // and a new tab takes the keyboard once its page has loaded: no click into the page first (SA-61). If another
           // window took the OS focus meanwhile, waitForKeyboard takes it back (SA-274).
           await waitForKeyboard(ctx, () => page(ctx), 'the new transcript tab to take the keyboard', clicked);
+          // The focus taken away was the workbench's, before the page loaded, not the extension's re-focus after it.
+          const taken = await focusTaken();
+          const loaded = events(ctx.s).filter((e) => e.event === 'focus-on-load' && e.session === ctx.id && e.t >= clicked).at(0);
+          assert(taken !== null, 'the workbench focused the new tab before its page loaded');
+          assert(loaded?.refocused === true, `the extension focused the tab again once its page loaded: ${JSON.stringify(loaded ?? 'not recorded')}`);
+          assert(taken <= loaded.t, `the focus taken away came before the page loaded (${taken - loaded.t} ms after)`);
           const which = async () => (await text(ctx, '.findbar .find-count'))[0];
           const press = async (key) => (await page(ctx)).press('body', key);
           await press('F3');

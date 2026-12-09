@@ -598,6 +598,35 @@ export async function focusState(ctx, since) {
 }
 
 /**
+ * Makes the workbench's own focus on the next webview tab to open be lost, as it is when it lands before the tab's page
+ * has loaded (SA-276). Call it just before the click that opens the tab. The next time the workbench's focus moves to a
+ * webview other than the one that has it now (the sidebar, after a click in it), its page takes it straight back out,
+ * once, so only the extension's own re-focus on `pageLoaded` can give the new tab the keyboard. Without this the
+ * workbench's focus sometimes lands by itself, and a tab the extension never focused again passed.
+ *
+ * The page polls `document.activeElement` every few ms rather than listening for `focusin`: focus moving from one
+ * webview's iframe to another's fires no focus event in the workbench's page. The workbench focuses the new iframe some
+ * 600 ms before the page loads, so the poll is well in time. It gives up after 10 s. Returns a function that says when
+ * (Date.now(), in ms) the focus was taken away, or null if no webview took it.
+ */
+export async function loseNextWebviewFocus(ctx) {
+  await ctx.page.evaluate(() => {
+    const had = document.activeElement;
+    const state = { at: null };
+    window.__loseNextWebviewFocus = state;
+    const timer = setInterval(() => {
+      const el = document.activeElement;
+      if (!(el instanceof HTMLIFrameElement) || !el.classList.contains('webview') || el === had) return;
+      clearInterval(timer);
+      state.at = Date.now();
+      el.blur();
+    }, 1);
+    setTimeout(() => clearInterval(timer), 10_000);
+  });
+  return () => ctx.page.evaluate(() => window.__loseNextWebviewFocus?.at ?? null);
+}
+
+/**
  * The webview frame whose document has `selector`. VS Code puts each webview in two nested iframes; Playwright lists
  * every frame, so this finds the inner one by what is in it rather than by VS Code's own markup.
  */
