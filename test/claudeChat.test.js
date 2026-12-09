@@ -1009,6 +1009,74 @@ test('Remote Control restart, old exit never reported: the new process turns it 
   assert.equal(chat.status.remote.state, 'on');
 });
 
+test("an abandoned process's pid stays the chat's until its late exit is heard", async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { chat, spawns } = makeChat();
+  chat.send('one');
+  await tick();
+  const old = spawns[0].child;
+  old.pid = 101;
+  old.say(result());
+  await tick();
+  assert.deepEqual(chat.pids, [101]);
+  hang(old);
+  chat.setMode('plan');
+  chat.send('two');
+  await tick();
+  await outwait(t);
+  assert.equal(spawns.length, 2);
+  const fresh = spawns[1].child;
+  fresh.pid = 202;
+  assert.equal(chat.pid, 202, 'the running process is the new one');
+  assert.deepEqual(chat.pids, [202, 101], 'the old one may still be alive, so it is not "open elsewhere"');
+
+  old.emit('exit', null, 'SIGTERM');
+  await tick();
+  assert.deepEqual(chat.pids, [202], 'dropped once its exit is heard');
+  fresh.say(result());
+  await tick();
+  await chat.end();
+  assert.deepEqual(chat.pids, []);
+});
+
+test("an abandoned process's late stderr is logged and changes nothing on the new process", async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  // An executable of its own: a hook-events refusal read from stderr is remembered per executable for the whole run.
+  const { chat, spawns, logs } = makeChat({ launch: () => ({ exe: '/bin/claude-stderr-guard', cwd: '/work/demo' }) });
+  chat.send('one');
+  await tick();
+  const old = spawns[0].child;
+  old.say(result());
+  await tick();
+  hang(old);
+  chat.setMode('plan');
+  chat.send('two');
+  await tick();
+  await outwait(t);
+  assert.equal(spawns.length, 2);
+  const fresh = spawns[1].child;
+
+  // The old process, still alive, prints a hook-events refusal and an error.
+  old.stderr.emit('data', Buffer.from("error: unknown option '--include-hook-events'\nfatal: old one broke\n"));
+  await tick();
+  assert.ok(logs.some((l) => l.startsWith('stderr: ') && l.includes('fatal: old one broke')), 'logged');
+  assert.ok(!chat.live.pieces.some((p) => p.kind === 'notice'));
+
+  // The new process crashes: its notice carries no stderr of the old one's, and it is not taken as a hook-events
+  // refusal (that would restart it without the flag rather than show the crash).
+  fresh.emit('exit', 1, null);
+  await tick();
+  assert.equal(spawns.length, 2, 'no restart without --include-hook-events');
+  const notice = chat.live.pieces.find((p) => p.kind === 'notice');
+  assert.match(notice.text, /stopped in the middle of the turn \(exit code 1\)/);
+  assert.doesNotMatch(notice.text, /old one broke|unknown option/);
+  // Nor is the executable remembered as refusing the flag: the next process still gets it.
+  chat.send('three');
+  await tick();
+  assert.equal(spawns.length, 3);
+  assert.ok(spawns[2].args.includes('--include-hook-events'));
+});
+
 test('errors show in the tab: CLI not found, a spawn failure, a crash', async () => {
   const missing = makeChat({ launch: () => ({ error: 'Claude Code was not found.' }) });
   missing.chat.send('hello');

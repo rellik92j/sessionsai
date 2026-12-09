@@ -2427,6 +2427,8 @@ export class ClaudeChat implements SessionChat {
    * with as if they had exited: their late output and exit touch nothing, so the next message starts a new process.
    */
   private abandoned = new WeakSet<ChatChild>();
+  /** The abandoned processes whose exit has not been heard yet: they may still be alive, and are still this chat's (pids). */
+  private lingering = new Set<ChatChild>();
   /** How long the process gets to exit after its stdin closes. */
   private graceMs = CLOSE_GRACE_MS;
   private disposed = false;
@@ -2851,6 +2853,14 @@ export class ClaudeChat implements SessionChat {
   /** The running process's pid, so its entry in Claude Code's registry of live sessions is known to be this chat. */
   get pid(): number | undefined {
     return this.child?.pid;
+  }
+
+  /**
+   * Every pid of this chat's that may be in Claude Code's registry of live sessions: the running process's, and those of
+   * processes it let go of (abandon) whose exit is not heard yet, so a stuck one does not count as open somewhere else.
+   */
+  get pids(): number[] {
+    return [this.child, ...this.lingering].map((c) => c?.pid).filter((p): p is number => typeof p === 'number');
   }
 
   /** A process is up or a turn is pending: the session has a writer. */
@@ -3567,6 +3577,7 @@ export class ClaudeChat implements SessionChat {
     if (heard) {
       const how = `code ${code}${signal ? `, signal ${signal}` : ''}`;
       this.opts.log(this.abandoned.has(child) ? `Exited after the chat let go of it: ${how}` : `Exited: ${how}`);
+      this.lingering.delete(child);
     }
     // A process may write to the log as it exits; that is still this chat's own write.
     this.lastActivity = Date.now();
@@ -4021,6 +4032,7 @@ export class ClaudeChat implements SessionChat {
       return;
     }
     this.abandoned.add(child);
+    this.lingering.add(child);
     this.onExit(child, null, null, false);
   }
 }
