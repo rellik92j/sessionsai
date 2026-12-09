@@ -1548,6 +1548,17 @@ const chainKind = (r: any): ChainKind => {
   return 'other';
 };
 
+/**
+ * The record a main-thread record follows on from. A compact boundary starts a new chain: its `parentUuid` is null and
+ * its `logicalParentUuid` names the record it continues from, so a rewind to a prompt before it takes it out too.
+ */
+const chainParent = (r: any): string | undefined => {
+  if (typeof r.parentUuid === 'string' && r.parentUuid) {
+    return r.parentUuid;
+  }
+  return r.parentUuid == null && typeof r.logicalParentUuid === 'string' && r.logicalParentUuid ? r.logicalParentUuid : undefined;
+};
+
 /** One stretch of the conversation a rewind took away: how many prompts it held, and whether anything in it shows. */
 interface RewoundGroup {
   prompts: number;
@@ -1585,7 +1596,7 @@ class RewindIndex {
     if (typeof r.uuid !== 'string' || !r.uuid || this.records.has(r.uuid)) {
       return;
     }
-    const parent = typeof r.parentUuid === 'string' && r.parentUuid ? r.parentUuid : undefined;
+    const parent = chainParent(r);
     this.records.set(r.uuid, { parent, at, kind: chainKind(r) });
     if (parent) {
       const list = this.children.get(parent);
@@ -1912,7 +1923,8 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
     }
     const group = rewound && typeof r.uuid === 'string' ? rewound.get(r.uuid) : undefined;
     if (group) {
-      const parentOwner = (typeof r.parentUuid === 'string' ? owners.get(r.parentUuid) : undefined) ?? turn;
+      const parentUuid = chainParent(r);
+      const parentOwner = (parentUuid ? owners.get(parentUuid) : undefined) ?? turn;
       if (group.visible && !group.shown) {
         group.shown = true;
         place({ role: 'system', timestamp: r.timestamp, parts: [{ kind: 'text', text: rewoundText(group.prompts) }] }, parentOwner);
@@ -1920,7 +1932,7 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
       // A cut that starts inside a shown prompt's turn: its requests were made for that prompt, so they count there.
       // From a cut prompt on, they belonged to a turn no longer shown.
       const kind = chainKind(r);
-      if (kind === 'prompt' || kind === 'command' || (typeof r.parentUuid === 'string' && cutTurns.has(r.parentUuid))) {
+      if (kind === 'prompt' || kind === 'command' || (parentUuid && cutTurns.has(parentUuid))) {
         cutTurns.add(r.uuid);
       } else {
         owners.set(r.uuid, parentOwner);
