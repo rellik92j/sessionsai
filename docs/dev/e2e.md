@@ -109,8 +109,11 @@ Windows is where it has been run. The harness has a POSIX terminal stub too, but
   area's `setSetting` waits for the line with the new value, never for a fixed time. A change to
   `workbench.editorAssociations` gets an `editor-associations` line (`values`, the user setting), which
   `withEditorAssociations(ctx, associations, fn)` in `harness.mjs` waits for the same way: it sets the associations,
-  runs `fn`, and removes them again. With `MARKDOWN_PREVIEW` (`*.md` to the markdown preview), it is how a scenario
-  checks that a diff opens as a text diff (`textDiffShows`, `textDiffOriginal`) and not in the preview
+  runs `fn`, and removes them again. Each pickup took 0.3 to 0.9 s in a transcript run beside a sidebar run; the wait
+  allows 30 s, prints a `note:` line for a pickup over 2 s, and on a timeout says what the stub last reported and what
+  settings.json holds. When `fn` fails, its error is the one reported, with a failed removal added to it (SA-401: a
+  removal timing out once hid whether the scenario itself had passed). With `MARKDOWN_PREVIEW` (`*.md` to the
+  markdown preview), it is how a scenario checks that a diff opens as a text diff (`textDiffShows`, `textDiffOriginal`) and not in the preview
   (`markdownPreviewOpen`). Without a title those two read the first diff editor in the window; a scenario that opens
   more than one diff passes the title of the one it just opened, so a diff left open in another group is never read
   instead (see `transcript-open-edit-diff` below).

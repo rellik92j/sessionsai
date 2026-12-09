@@ -1044,11 +1044,23 @@ export async function withTerminalStayingUp(ctx, fn) {
 /** Markdown files open in the markdown preview, as a person can set in `workbench.editorAssociations` (SA-172). */
 export const MARKDOWN_PREVIEW = { '*.md': 'vscode.markdown.preview.editor' };
 
+/** How long `withEditorAssociations` waits for VS Code to report a change it wrote to settings.json. */
+const EDITOR_ASSOCIATIONS_WAIT_MS = 30_000;
+/** A pickup slower than this gets a `note:` line with the time it took. */
+const EDITOR_ASSOCIATIONS_SLOW_MS = 2_000;
+
 /**
  * Runs `fn` with `associations` as the test window's `workbench.editorAssociations` user setting, then removes the
  * setting again, whether `fn` passed or not. Each change returns once VS Code has read it from settings.json: the
  * Claude Code stub reports the setting as VS Code sees it (`editor-associations` events), and this waits for that
  * rather than for a fixed time.
+ *
+ * The change goes from the file through VS Code's file watcher to the configuration service and on to the stub in the
+ * extension host, so a loaded machine slows every step. The wait used to be 10 s, and the removal timed out once in a
+ * transcript run beside a sidebar run (SA-401). It is 30 s now, a pickup over 2 s gets a `note:` line with its time,
+ * and a timeout says what the stub last reported and what settings.json holds. When `fn` itself failed, its error is
+ * the one thrown, with a failed removal added to it, so a removal timing out after a broken scenario no longer hides
+ * why the scenario broke.
  */
 export async function withEditorAssociations(ctx, associations, fn) {
   const file = path.join(ctx.s.userData, 'User', 'settings.json');
@@ -1060,16 +1072,39 @@ export async function withEditorAssociations(ctx, associations, fn) {
     const settings = JSON.parse(readFileSync(file, 'utf8'));
     if (value === undefined) delete settings['workbench.editorAssociations'];
     else settings['workbench.editorAssociations'] = value;
+    const written = Date.now();
     writeFileSync(file, JSON.stringify(settings, null, 2));
     const want = JSON.stringify(value ?? {});
-    await waitFor(`VS Code to pick up workbench.editorAssociations = ${want}`, () => reported().some((e) => e.i > since && JSON.stringify(e.values) === want), 10_000);
+    const what = `VS Code to pick up workbench.editorAssociations = ${want}`;
+    try {
+      await waitFor(what, () => reported().some((e) => e.i > since && JSON.stringify(e.values) === want), EDITOR_ASSOCIATIONS_WAIT_MS);
+    } catch (err) {
+      const last = reported().at(-1);
+      const seen = last ? `${JSON.stringify(last.values)}, ${last.i > since ? `${last.t - written} ms after the write` : 'before the write'}` : 'nothing';
+      let now;
+      try {
+        now = JSON.stringify(JSON.parse(readFileSync(file, 'utf8'))['workbench.editorAssociations'] ?? null);
+      } catch (readErr) {
+        now = `unreadable (${readErr.message})`;
+      }
+      throw new Error(`${err.message}; the stub last reported ${seen}; settings.json now has ${now}`);
+    }
+    const took = (reported().find((e) => e.i > since && JSON.stringify(e.values) === want)?.t ?? Date.now()) - written;
+    if (took > EDITOR_ASSOCIATIONS_SLOW_MS) console.log(`     note: VS Code took ${took} ms to pick up workbench.editorAssociations = ${want}`);
   };
   await set(associations);
+  let result;
   try {
-    return await fn();
-  } finally {
-    await set(undefined);
+    result = await fn();
+  } catch (err) {
+    const failure = err instanceof Error ? err : new Error(String(err));
+    await set(undefined).catch((resetErr) => {
+      failure.message += ` (and removing the editor associations afterwards failed: ${resetErr.message})`;
+    });
+    throw failure;
   }
+  await set(undefined);
+  return result;
 }
 
 /**
