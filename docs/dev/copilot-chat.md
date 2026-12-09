@@ -409,6 +409,58 @@ It is read through one open handle, at most 20 MB and one byte, so a file that g
 gets only a `data:` URI, so it needs no file access. The interactive CLI's paste label in `content` is not known; if it
 names the image, the transcript shows it beside the thumbnail.
 
+## Subagent runs (SA-343)
+
+Checked against GitHub Copilot CLI 1.0.123 on 2026-12-08: one throwaway `-p` session in an empty temp folder (deleted
+afterwards) whose agent started a subagent with the `task` tool, a real 1.0.122 log with a subagent that was
+interrupted, and the `@github/copilot-sdk` 1.0.34 `session-events` typings. Record keys and order only; no text kept.
+`test/fixtures/copilot-cli-subagents` has these shapes with synthetic text and ids.
+
+- **The call.** The `task` tool starts a run: arguments `{ description, prompt, agent_type, name, mode: "sync" |
+  "background" }`. `agent_type` is `general-purpose`, `explore` or a custom agent's name (Claude Code's Agent call
+  names it `subagent_type`); `name` is a short handle the model picks.
+- **The run is in the session's own log.** No file of its own: every record it writes carries a top-level `agentId`
+  (one UUID per run), in the same events.jsonl. The order seen: the main agent's `assistant.message` with the `task`
+  request and its `tool.execution_start`; `subagent.started` `{ toolCallId, agentName, agentDisplayName,
+  agentDescription, agentType, executionMode, model, modelSelectionSource, taskModelSource, resumable }`;
+  `subagent.configured` `{ model, multiTurn, reasoningEffort? }`; the run's prompt as a `user.message` with `agentId` and
+  `source: "agent-<session id>"`; a `system.message`; its own `assistant.turn_start` (`parentToolCallId`),
+  `session.usage_record` (`initiator: "sub-agent"`), `assistant.message`, tool calls and `assistant.turn_end`; then
+  `subagent.completed` `{ toolCallId, agentName, agentDisplayName, model, firstDispatchedModel, totalToolCalls,
+  totalTokens, durationMs, cancelled? }`; then the main agent's `tool.execution_complete` for the `task` call, whose
+  `result.content` is the run's reply and whose `toolTelemetry.restrictedProperties.agent_id` names the run.
+- **The model.** `subagent.started.model` is the one asked for; the run's own requests may run on another (the probe
+  asked for one model and the run answered on another). The run's `assistant.message` and `session.usage_record` carry
+  the one it ran on.
+- **Interrupted.** In the 1.0.122 log, the turn's Stop ended the run with `subagent.completed` `cancelled: true`, and the
+  `task` call returned `success: false` with `error.code: "interrupted"`. The typed-skills fixture, in a 1.0.122
+  interactive order, has the call's result before `subagent.completed`, so the parser takes either order.
+- **Failed** (typings only): `subagent.failed` `{ toolCallId, agentName, agentDisplayName, error, totalToolCalls?,
+  totalTokens?, durationMs? }`.
+- **Not seen yet:** a `mode: "background"` run (the typings have `executionMode`; how its reply reaches the main agent
+  is not known), and a run another run started. The parser handles both from the shapes above: a background run's
+  `task` call returns at once, and the run's card shows its last message once `subagent.completed` comes; a nested run's
+  `subagent.started` names a `task` call made by its parent run.
+
+What SessionsAI does with them (`parseCopilotTranscript`):
+
+- Records with an `agentId` are left out of the main view, so a run's prompt is no longer a user bubble and its messages
+  and tool calls no longer join the main agent's. `parseCopilotSession` does not count a run's prompt as a prompt of the
+  session, nor its model as the session's; search still finds what it said.
+- Each run is a `role: 'subagent'` entry right after the `task` call that started it, as Claude Code's are: its
+  `agentType` as the name (none for `general-purpose`), its description and prompt, and as its reply the call's result,
+  or else the run's last message once it ended. `cancelled` or an interrupted call marks it stopped; `subagent.failed`
+  or a failed call gives "The subagent failed: <error>". A `task` call with no `subagent.*` records gets a card from the
+  call alone, tied to the run its telemetry names when that run's records are in the log.
+- `parseCopilotTranscript(text, { agentId })` is one run's own view for its **Open run** tab: only its records, with its
+  prompt, its messages and tool calls, and the runs it started as cards. `{ progress }` collects each run's tokens, tool
+  calls, current step, model and effort for its Session details row and card.
+- A run counts as running when the log has no end for it and Copilot CLI has the session open (a live
+  `inuse.<pid>.lock`) or this window's Chat here runs it.
+- Chat here's live reply (`CopilotLive.applyCopilot`) skips streamed records with an `agentId`.
+- Stopping one run, or sending one a message, is not offered: a `copilot -p` process per message has no way to reach
+  a running subagent. The run's tab turns its box and **Stop** off and says why.
+
 ## `/clear`: sent as a message, same session (SA-129)
 
 Checked against GitHub Copilot CLI 1.0.117 on 2026-11-29, in a throwaway folder and session, deleted afterwards. The

@@ -293,11 +293,12 @@ export function collectInsights(entries: TranscriptEntry[]): SessionInsights {
           const skill = p.skillName ?? p.args!.skill;
           bump(skills, skill, () => ({ name: skill, count: 0 }));
         }
-      } else if ((name === 'agent' || name === 'task') && (p.args?.description || p.args?.subagent_type)) {
+      } else if ((name === 'agent' || name === 'task') && (p.args?.description || p.args?.subagent_type || p.args?.agent_type)) {
         const agentId = p.id ? runs.get(p.id) : undefined;
         const bg = (!!p.id && background.has(p.id)) || /^Async agent launched\b/.test(p.result?.text ?? '');
         subagents.push({
-          type: p.args?.subagent_type || 'general-purpose',
+          // Claude Code's Agent call names the agent `subagent_type`, Copilot CLI's `task` call `agent_type` (SA-343).
+          type: p.args?.subagent_type || p.args?.agent_type || 'general-purpose',
           description: p.args?.description ?? '',
           ...(p.id ? { callId: p.id } : {}),
           ...(agentId ? { agentId } : {}),

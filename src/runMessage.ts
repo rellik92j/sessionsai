@@ -64,6 +64,16 @@ export function runMessageBlock(s: { finished: boolean; elsewhere: boolean; chat
   return undefined;
 }
 
+/**
+ * Why a GitHub Copilot CLI subagent's box cannot send (SA-343): Chat here runs Copilot CLI one prompt at a time, and
+ * nothing in that can reach a subagent that is running.
+ */
+export const COPILOT_RUN_MESSAGE_REASON =
+  "GitHub Copilot CLI subagents can't be sent a message from here. Copilot CLI takes messages for the main session only.";
+/** Why a GitHub Copilot CLI subagent's Stop is off (SA-343). Stopping the main session's turn stops it along with it. */
+export const COPILOT_RUN_STOP_REASON =
+  "A GitHub Copilot CLI subagent can't be stopped on its own from here. Stopping the main session's turn stops it too.";
+
 /** Why a run's Stop is off: the run has ended. */
 export const STOP_FINISHED_REASON = 'This subagent has finished, so there is nothing to stop.';
 /** Why a run's Stop is off: no chat with its session runs in this window, and only that chat's process can stop it. */

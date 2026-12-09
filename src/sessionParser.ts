@@ -227,7 +227,7 @@ export interface TranscriptEntry {
    * answers (Claude Code only).
    */
   branch?: true;
-  /** On a subagent entry: who ran and what it was asked (Claude Code only). */
+  /** On a subagent entry: who ran and what it was asked (Claude Code, and Copilot CLI since SA-343). */
   subagent?: {
     name?: string;
     description?: string;

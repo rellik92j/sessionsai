@@ -2870,7 +2870,8 @@ test("a Copilot CLI prompt's images (SA-341): thumbnails from the log's assets, 
     assert.ok(!html.includes(PNG), 'no image data in the first render');
     assert.match(html, /img-src [^;]* data:;/);
     const bubbles = [...html.matchAll(/<div class="msg user" id="msg-\d+">[\s\S]*?<div class="bubble">([\s\S]*?)<\/div><\/div><\/div>/g)].map((m) => m[1]);
-    assert.equal(bubbles.length, 6);
+    // Not the subagent's task, which is on its card (SA-343).
+    assert.equal(bubbles.length, 5);
     assert.match(bubbles[1], /Compare @shots\/leaf\.png/);
     assert.ok(bubbles.every((b) => !/\[(image|\d+ images)\]/.test(b)), "the thumbnails take the placeholder text's place");
     const images = () => state.panelPosts.filter((m) => m.type === 'images');

@@ -370,6 +370,11 @@ export class CopilotLive extends LiveChat {
     if (!ev || typeof ev.type !== 'string' || !d) {
       return false;
     }
+    // A subagent's own records (`agentId`) are not the main agent's reply: the transcript shows its run as a card, from
+    // the log (SA-343).
+    if (str(ev.agentId)) {
+      return false;
+    }
     const id = str(ev.id);
     const answered = ev.type === 'assistant.message' ? str(d.model) : ev.type === 'session.auto_mode_resolved' ? str(d.chosenModel) : undefined;
     if (answered?.trim()) {
