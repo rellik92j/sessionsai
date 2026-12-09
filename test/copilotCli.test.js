@@ -560,10 +560,12 @@ test('details panel: typed skills in either order, once each, and never from a s
 test('details panel: the real interactive order attaches a typed Copilot skill to its /name prompt', () => {
   const typedEvents = fs.readFileSync(path.join(__dirname, 'fixtures', 'copilot-cli-typed-skills', 'events.jsonl'), 'utf8');
   const entries = parseCopilotTranscript(typedEvents);
-  const agentMsg = entries.find((e) => e.role === 'user' && e.parts[0].text === 'The survey found three files.');
+  // The subagent's message before the record is on its card, not a prompt of the transcript (SA-343).
+  assert.ok(!entries.some((e) => e.role === 'user' && e.parts[0].text === 'The survey found three files.'));
+  const card = entries.find((e) => e.role === 'subagent' && e.subagent.toolUseId === 'call_task_1');
+  assert.equal(card.subagent.prompt, 'The survey found three files.');
   const prompt = entries.find((e) => e.role === 'user' && e.parts[0].text === '/plan-trip to the coast');
-  assert.ok(agentMsg && prompt);
-  assert.equal(agentMsg.typedSkill, undefined, "not the subagent's message before the record");
+  assert.ok(prompt);
   assert.equal(prompt.typedSkill, 'plan-trip');
   // Not the answered prompt that started the subagent.
   const answered = entries.find((e) => e.role === 'user' && e.parts[0].text === 'Survey the notes folder.');

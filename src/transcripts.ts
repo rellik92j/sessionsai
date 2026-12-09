@@ -5,6 +5,7 @@ import { parseCopilotTranscript } from './copilotCliParser';
 import { RunningTask, trackTasks } from './liveSessions';
 import { parseTranscript, SessionInfo, SubagentRun, TranscriptEntry } from './sessionParser';
 import { sourceOf } from './sources';
+import { SubagentProgress } from './subagentProgress';
 import { parseChatTranscript } from './vscodeChatParser';
 
 /** `subagents`: a Claude Code session's subagent runs (readSubagentRuns), shown where each was started. */
@@ -28,9 +29,13 @@ export function parseTranscriptAndTasks(
   session: SessionInfo,
   text: string,
   subagents: SubagentRun[] = [],
-): { entries: TranscriptEntry[]; tasks?: RunningTask[] } {
+): { entries: TranscriptEntry[]; tasks?: RunningTask[]; copilotRuns?: Map<string, SubagentProgress> } {
   switch (sourceOf(session)) {
-    case 'copilot-cli':
+    case 'copilot-cli': {
+      // A Copilot CLI session's subagent runs are in its own log (SA-343): their progress comes from the same pass.
+      const copilotRuns = new Map<string, SubagentProgress>();
+      return { entries: parseCopilotTranscript(text, { progress: copilotRuns }), copilotRuns };
+    }
     case 'vscode-chat':
       return { entries: parseTranscriptFor(session, text, subagents) };
     default: {

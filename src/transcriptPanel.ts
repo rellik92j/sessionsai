@@ -87,6 +87,8 @@ import {
   renderRunMessage,
   routeRelaysUnsent,
   RUN_ELSEWHERE_REASON,
+  COPILOT_RUN_MESSAGE_REASON,
+  COPILOT_RUN_STOP_REASON,
   RUN_FINISHED_REASON,
   RUN_NO_CHAT_REASON,
   runMessageBlock,
@@ -140,6 +142,8 @@ import { COPILOT_SKILLS_MAX_BYTES, COPILOT_SKILLS_TIMEOUT_MS, CopilotSkillCatalo
 import { skillFolders } from './skillFolders';
 import { debounceWithMaxWait, modelEffortHtml, modelEffortTitle, progressCounts, SubagentProgress, SubagentProgressReader, type ModelEffort } from './subagentProgress';
 import { parseTranscriptAndTasks } from './transcripts';
+import { findCopilotSubagentRun, parseCopilotTranscript } from './copilotCliParser';
+import { copilotSessionDir, copilotSessionHolders } from './copilotRename';
 import { diffBlocks, logSignature } from './transcriptUpdate';
 import {
   canRename,
@@ -302,6 +306,11 @@ interface TranscriptTab {
   subWatcher?: { key: string; disposable: vscode.Disposable };
   /** Reads the subagent logs incrementally, for the rows' counts and current step. */
   progress?: SubagentProgressReader;
+  /**
+   * A Copilot CLI session's (or run's) subagent runs, by agent id, from the last read of its log (SA-343): their records
+   * are in that log, so there are no logs of their own to follow.
+   */
+  copilotRuns?: Map<string, SubagentProgress>;
   /** Each running subagent's current step and tokens, by agent id, as last read, for its row in the notice. */
   runProgress?: Map<string, LiveTaskProgress>;
   /** The side panel's sections as the page last got them. */
@@ -1544,6 +1553,9 @@ export class TranscriptPanels {
    */
   private async subagentProgress(tab: TranscriptTab, insights: SessionInsights): Promise<Map<string, RowProgress> | undefined> {
     const session = tab.session;
+    if (sourceOf(session) === 'copilot-cli') {
+      return this.copilotSubagentProgress(tab, insights);
+    }
     if (!isClaude(session) || !insights.subagents.some((a) => a.agentId)) {
       tab.runProgress = undefined;
       return undefined;
@@ -1584,6 +1596,35 @@ export class TranscriptPanels {
     }
     // The Live notice's steps are the session tab's; a run's tab has no notice.
     tab.runProgress = runProgress.size && !tab.run ? runProgress : undefined;
+    return out;
+  }
+
+  /**
+   * A Copilot CLI session's subagent runs (SA-343), read from its own log with the transcript. Running takes both: the
+   * log has no end for it (no `subagent.completed` or `.failed`, and a foreground run's `task` call has no result), and
+   * a Copilot CLI process has the session open, or this window's Chat here runs it, since a process that died leaves an
+   * unfinished run behind. Nothing here can stop one, and the Live notice does not list them.
+   */
+  private async copilotSubagentProgress(tab: TranscriptTab, insights: SessionInsights): Promise<Map<string, RowProgress> | undefined> {
+    tab.runProgress = undefined;
+    const runs = tab.copilotRuns;
+    if (!runs?.size || !insights.subagents.some((a) => a.agentId)) {
+      return undefined;
+    }
+    const session = tab.session;
+    const chatTab = tab.run ? this.tabs().find((t) => !t.run && !t.disposed && sessionKey(t.session) === sessionKey(session) && (t.chat ?? t.ending)) : tab;
+    let live = !!(chatTab?.chat ?? chatTab?.ending);
+    if (!live && [...runs.values()].some((p) => !p.finished)) {
+      const dir = copilotSessionDir(session.filePath);
+      live = !!dir && (await copilotSessionHolders(dir)).length > 0;
+    }
+    const out = new Map<string, RowProgress>();
+    for (const a of insights.subagents) {
+      const p = a.agentId ? runs.get(a.agentId) : undefined;
+      if (p && !out.has(a.agentId!)) {
+        out.set(a.agentId!, { ...p, running: live && !p.finished });
+      }
+    }
     return out;
   }
 
@@ -2314,7 +2355,12 @@ export class TranscriptPanels {
    * whose log is gone gets a message instead.
    */
   async openSubagent(session: SessionInfo, agentId: string, keepOpen = false): Promise<void> {
-    const run = isClaude(session) ? await findSubagentRun(session.filePath, session.id, agentId) : undefined;
+    const run = isClaude(session)
+      ? await findSubagentRun(session.filePath, session.id, agentId)
+      : sourceOf(session) === 'copilot-cli'
+        ? // A Copilot CLI run's records are in the session's own log (SA-343).
+          findCopilotSubagentRun(await fs.readFile(session.filePath, 'utf8').catch(() => ''), session.filePath, agentId)
+        : undefined;
     if (!run?.file) {
       vscode.window.showInformationMessage("This subagent run's log is no longer on disk, so only what the session recorded of it can be shown.");
       return;
@@ -3777,6 +3823,13 @@ export class TranscriptPanels {
    */
   private async runState(tab: TranscriptTab): Promise<{ send: string; stop: string; stopping: boolean; own?: SubagentProgress }> {
     const run = tab.run;
+    if (run?.agentId && sourceOf(tab.session) === 'copilot-cli') {
+      // Neither a message nor a Stop can reach a Copilot CLI subagent (SA-343); the header's chip is from the log.
+      const own = tab.copilotRuns?.get(run.agentId);
+      return own?.finished
+        ? { send: RUN_FINISHED_REASON, stop: STOP_FINISHED_REASON, stopping: false, own }
+        : { send: COPILOT_RUN_MESSAGE_REASON, stop: COPILOT_RUN_STOP_REASON, stopping: false, ...(own ? { own } : {}) };
+    }
     if (!run?.agentId || !isClaude(tab.session)) {
       return { send: RUN_FINISHED_REASON, stop: STOP_FINISHED_REASON, stopping: false };
     }
@@ -4511,6 +4564,14 @@ export class TranscriptPanels {
       if (draft) {
         entries = [];
         tab.tasks = undefined;
+        tab.copilotRuns = undefined;
+      } else if (run?.file && run.agentId && sourceOf(session) === 'copilot-cli') {
+        // A Copilot CLI run's records are in the session's own log (SA-343): its view is the records with its agent id.
+        const raw = await fs.readFile(run.file);
+        const progress = new Map<string, SubagentProgress>();
+        entries = parseCopilotTranscript(raw.toString('utf8'), { agentId: run.agentId, progress });
+        tab.copilotRuns = progress;
+        tab.tasks = undefined;
       } else if (run?.file) {
         // The run's own log, with the runs it started itself as their cards (SA-295), so a running one can be stopped
         // from here as from the session's view; and what it launched in the background with no word of ending.
@@ -4527,6 +4588,7 @@ export class TranscriptPanels {
         logText = raw.toString('utf8');
         const read = parseTranscriptAndTasks(session, logText, subagents);
         entries = read.entries;
+        tab.copilotRuns = read.copilotRuns;
         fixImageRanges(raw, entries);
         tab.tasks = read.tasks && (await settleWaitingFromDisk(read.tasks, session.filePath, session.id));
       }

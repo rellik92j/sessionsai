@@ -44,7 +44,7 @@ function relocated(dir) {
 
 test("a prompt's image attachments are found in order, by where their bytes are, without the bytes", () => {
   const u = users(TEXT);
-  assert.equal(u.length, 6, 'five prompts with images (one an agent-written message) and a subagent task');
+  assert.equal(u.length, 5, 'five prompts with images (one an agent-written message); a subagent task is on its card (SA-343)');
   const asset = (line, uuid) => ({ ...byteRange(FILE, line), line, uuid });
   // The probe's shape: a file attachment whose bytes are a session.binary_asset logged before the prompt.
   assert.deepEqual(u[0].images, [
@@ -74,8 +74,7 @@ test("a prompt's image attachments are found in order, by where their bytes are,
   // A message the CLI wrote shows its images too; a subagent's task does not.
   assert.equal(u[4].images.length, 1);
   assert.equal(u[4].images[0].line, 1);
-  assert.equal(u[5].images, undefined);
-  assert.deepEqual(u[5].parts, [{ kind: 'text', text: 'Subagent task with an image' }]);
+  assert.ok(!u.some((e) => e.parts[0].text === 'Subagent task with an image'));
   assert.ok(!JSON.stringify(u).includes(PNG), 'no image data in the transcript entries');
 });
 

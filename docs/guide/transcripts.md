@@ -54,6 +54,12 @@ A run's tab has a message box of its own. While the session runs in [Chat here](
 
 While the session runs in Chat here, a running subagent also has a **Stop** button: on its card, on its row in **Session details**, on its line in the notice above the message box, and beside **Send** in its own run's tab. It stops that subagent only, and Claude carries on without it (see [Stopping one subagent](chat-here.md#stopping-one-subagent)). A subagent that was stopped shows a **stopped** label on its card, with **Stopped before it replied.** in place of a reply, and a **Stopped** tag on its row in Session details.
 
+#### Copilot CLI subagents
+
+A [GitHub Copilot CLI](copilot-and-vscode-chat.md) session's subagents show the same way: a card where Copilot started each one, with the prompt it was given, its reply, and the model and effort it ran at, and a row under Subagents in **Session details** with its type, tool calls and tokens. A subagent Copilot started in the background shows its reply on that card once it has finished. One that failed says why in place of a reply. **Open run** opens its whole run in a tab of its own. Its raw-log button opens the session's log, since Copilot CLI keeps a subagent's run in the session's log rather than a file of its own.
+
+While Copilot CLI has the session open, a subagent still at work says **Running** with what it is doing now, as above. A Copilot CLI subagent can't be stopped on its own or sent a message from here: its card has no **Stop**, and its run's message box and **Stop** are turned off and say why. Stopping the main session's turn stops it too.
+
 ### Two processes on one session
 
 If two Claude Code processes write to the same session at once, its log forks into two branches. Each reply stays under the prompt it answers, and a reply that was logged after the other branch went on is marked **other branch**. When the other branch's real answer arrives, the placeholder reply ("No response requested.") that closed that turn is hidden.
