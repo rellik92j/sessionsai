@@ -386,7 +386,34 @@ export async function launch(s, { args = [] } = {}) {
   });
   const page = await app.firstWindow();
   await page.waitForSelector('.monaco-workbench', { timeout: 90_000 });
+  await waitForExtensionHost(s);
   return { app, page };
+}
+
+/** How long a run waits for the extension host to start before its first scenario (see waitForExtensionHost). */
+const EXTENSION_HOST_TIMEOUT_MS = 120_000;
+/** A start slower than this gets a `note:` line, so a run beside another one shows where its time went. */
+const EXTENSION_HOST_NOTE_MS = 10_000;
+
+/**
+ * Waits until the extension host has started and run its startup extensions: the Claude Code stub activates on
+ * `onStartupFinished` and writes a `settings` line first thing. The workbench is drawn well before that, and SessionsAI
+ * activates only when its view opens, so without this the first scenario's own waits (20 s for a sidebar card) also
+ * covered the extension host's start. Two VS Codes starting at once (two e2e runs, from two worktrees) can push that
+ * start past 10 s, when VS Code shows "Extension host did not start in 10 seconds", and the first scenario then failed
+ * on the sidebar's loading skeleton while every later one passed (SA-400). This wait has a limit of its own, and its
+ * error names the slow start rather than a missing card.
+ */
+async function waitForExtensionHost(s) {
+  const started = Date.now();
+  await waitFor(
+    'the extension host to start (the Claude Code stub\'s first "settings" line); VS Code may be starting slowly beside another e2e run or a busy machine',
+    () => events(s).some((e) => e.event === 'settings'),
+    EXTENSION_HOST_TIMEOUT_MS,
+    250,
+  );
+  const took = Date.now() - started;
+  if (took > EXTENSION_HOST_NOTE_MS) console.log(`     note: the extension host took ${(took / 1000).toFixed(1)}s to start`);
 }
 
 /**

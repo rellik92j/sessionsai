@@ -143,6 +143,18 @@ Windows is where it has been run. The harness has a POSIX terminal stub too, but
 - `window.dialogStyle`, `window.titleBarStyle` and `window.menuStyle` are `custom`, so the modals and the sidebar's
   context menu are drawn in the page, where Playwright can see and click them.
 
+## Before the first scenario
+
+`launch` (in `harness.mjs`) waits for the workbench and then for the extension host to start, before the runner
+starts the first scenario. The Claude Code stub activates on `onStartupFinished` and writes a `settings` line first
+thing, so that line shows the extension host is up. The wait allows 120 s and prints a `note:` line when the start
+took over 10 s. Its own error, if it runs out, names a slow extension host start.
+
+Without it, the first scenario's own waits also covered the extension host's start, since SessionsAI activates only
+when its view opens. Two VS Codes starting at once, two runs from two worktrees say, can push that start past 10 s:
+VS Code then shows "Extension host did not start in 10 seconds", and a run's first scenario failed on the sidebar's
+loading skeleton after its 20 s wait for a card, while every later scenario passed (SA-400).
+
 ## Between scenarios
 
 All scenarios share one VS Code window, so before each one the runner calls `resetWorkbench` (in `harness.mjs`): it
