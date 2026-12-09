@@ -5,7 +5,8 @@ winget) on 2026-11-26, with throwaway sessions in a scratch folder.
 
 ## One process per message
 
-Copilot CLI has no long-lived streaming input like Claude Code's stream-json mode, so each message runs:
+Prompt mode has no long-lived streaming input like Claude Code's stream-json mode, so each message runs (two long-lived
+modes do exist; see "Long-lived modes: ACP and the SDK runtime" below):
 
 ```
 copilot --resume=<session id> --output-format json --stream on [allowances]
@@ -642,3 +643,119 @@ so and tells the user to let the reply finish or stop it in the terminal, then t
 **Unverified (CLI 1.0.122, 2026-12-07):** what Copilot CLI does with `/exit` typed while a turn is running (whether it
 queues it, ignores it, or exits). `copilot help commands` lists `/exit`, and the e2e stand-in exits on it, but it has
 not been tried against a running turn of the real CLI.
+
+## Long-lived modes: ACP and the SDK runtime (SA-344)
+
+Chat here's prompt mode (above) cannot ask for approval, take a message into a running turn, or rewind. Copilot CLI has
+two other ways to be driven that keep one process per session and can. Checked against GitHub Copilot CLI 1.0.123 on
+Windows 11, 2026-12-08, in two throwaway folders: four sessions (two with no model call), four or five premium
+requests, model `auto` (which picked `mai-code-2-flash`). The probes were small Node scripts in a temp folder. The
+session folders, the six `~/.copilot/logs/process-*.log` files the runs wrote, the temp folders and the scripts were
+deleted afterwards; `~/.copilot/session-store.db` may still list the sessions.
+
+### The two modes
+
+- **ACP, `copilot --acp`.** Documented (`copilot --help`, `copilot help acp`): an Agent Client Protocol server over
+  stdio, newline-delimited JSON-RPC, meant for editors such as Zed and JetBrains IDEs. `initialize` (protocol version 1)
+  answered `loadSession: true`, `promptCapabilities { image: true, audio: false, embeddedContext: true }`,
+  `sessionCapabilities { close, list }`. `session/new` gave two config options, `mode` (Agent, Plan, Autopilot) and
+  `allow_all` (Manual, Assisted, Allow All; Manual by default), and the slash commands as `available_commands_update`.
+  No model list (as SA-334 found) and no `undo` or `rewind` command among them. `session/load` of an existing session
+  replayed it as `session/update` notifications (`user_message_chunk`, `tool_call`, `tool_call_update` with a `diff`
+  content block, `agent_message_chunk`), then answered with the config options. Copilot treats a client as automation
+  unless `clientCapabilities._meta["github.com/copilot"].interactive` is `true`; the probe sent `true`. A client can
+  also subscribe to `assistant.turn_start`, `assistant.idle` and `session.idle` through the same `_meta` (`events`),
+  which then arrive as `github.com/copilot/sessionEvent` notifications.
+- **The SDK runtime, `copilot --headless --stdio`.** Not in `copilot --help`. It is how `@github/copilot-sdk` (npm,
+  MIT, "TypeScript SDK for programmatic control of GitHub Copilot CLI via JSON-RPC", 1.0.34 at the time) drives the
+  CLI: `RuntimeConnection.forSpawnedStdio({ path })` spawns `copilot --headless --no-auto-update --stdio` and speaks
+  JSON-RPC with `vscode-jsonrpc` framing, protocol version 4 (`SDK_PROTOCOL_VERSION`, which "must match the version
+  expected by the Copilot runtime server"). Every session record reaches the client as a `session.event`
+  notification, the `events.jsonl` shapes plus ephemeral ones. The probe loaded the copy of the SDK that ships inside
+  the CLI install (`<copilot pkg>/<version>/copilot-sdk/index.js`), so SDK and runtime matched. The generated RPC types
+  mark about 2,750 items `@experimental`, including the send mode and the rewind calls used below.
+
+Both write the same `~/.copilot/session-state/<id>/events.jsonl` as prompt mode, so the sidebar and transcript readers
+see these sessions as they see any other. An ACP-made session was resumed by the SDK runtime and loaded again over ACP
+without trouble. Loading a session made in prompt mode was not tried.
+
+### Approval requests
+
+**Both ask, per tool call, and wait for the answer.** The prompt was "Create a file named hello.txt … containing just
+the word hi" in the Manual permission mode.
+
+- **ACP:** a `tool_call` update (`kind: "edit"`, `status: "pending"`, `rawInput` the `apply_patch` text), then an
+  agent-to-client request `session/request_permission` with `toolCall { toolCallId, title: "Create file", kind: "edit",
+  rawInput: { fileName, diff }, locations: [{ path }] }` and `options` `allow_once` ("Allow once"), `allow_always`
+  ("Always allow") and `reject_once` ("Deny"). Answering `{ outcome: { outcome: "selected", optionId: "allow_once" } }`
+  ran the edit; a `tool_call_update` followed with `status: "completed"` and a `diff` block (`path`, `oldText`,
+  `newText`). The log had `permission.requested` and `permission.completed` around the call, as in prompt mode.
+- **SDK runtime:** the session's `permissions.onRequest` handler got `{ kind: "write", toolCallId, intention: "Create
+  file", fileName, diff, newFileContents, canOfferSessionApproval: true, fileEdits: [{ after: { path, content } }] }`
+  and answered `{ kind: "approve-once" }`. The same `permission.requested` / `permission.completed` pair was logged.
+
+So an approval card with the file's diff, as Claude Code tabs have (SA-123), has what it needs in either mode. ACP also
+offers `ask_user` questions as `elicitation/create` form requests when the client advertises `elicitation.form`, and a
+Plan mode through the `mode` option; neither was run here.
+
+### Mid-turn input (Send now)
+
+- **ACP has none.** A second `session/prompt`, sent when the first turn's `tool_call` arrived (before its permission
+  request), **cancelled the running turn**: an `agent_message_chunk` "Info: Operation cancelled by user", and the first
+  `session/prompt` answered `stopReason: "cancelled"`. The log has an `abort` record (`reason: "user_abort"`), no
+  `tool.execution_complete` for the abandoned call, and then the second message as a `user.message` with
+  `delivery: "queued"`, which ran as a new turn: the model did the first task again (it asked for approval again) and
+  answered both. The session's running total was 2 premium requests after that, so the cancelled turn counted. That is
+  Stop-and-send, not Claude Code's Send now (claude-stream-json.md section 1), which hands the message to the running
+  turn at the next tool result.
+- **The SDK runtime has it.** `session.send({ prompt, mode: "immediate" })` ("`immediate` interjects during an
+  in-progress turn"), sent on the turn's `tool.execution_start`, was accepted at once. After the tool finished, the
+  next model call of the same turn (same `interactionId`, no abort) began with a `user.message` with
+  `delivery: "steering"`, and the turn's reply answered both messages. This matches Claude Code's Send now. The
+  ordinary `delivery` values seen were `idle` (sent while nothing ran) and `queued`.
+
+### Rewind and checkpoints
+
+- **ACP has none.** No method in `initialize`'s capabilities, and no `undo` or `rewind` among the commands
+  `session/new` lists, though `copilot help sessions` lists `/undo` (`/rewind`) for the interactive CLI ("Conversation
+  only" or "Conversation + files").
+- **The SDK runtime has it.** `session.history.listRewindPoints` lists each root user turn (`eventId` of its
+  `user.message`, `userMessage`, `timestamp`, `canRestoreFiles`, `fileCount`, `linesAdded`, `linesRemoved`) and
+  `fileChangeTrackingEnabled`. A steering message was listed as a point of its own. `session.history.previewRewind`
+  and `session.history.rewind` take `{ eventId, mode }` with mode `conversation` or `conversation-and-files` (the
+  generated type also names `conversation-only`; 1.0.123 refused it: "expected 'conversation' or
+  'conversation-and-files'").
+  - On a session made without file tracking (the ACP one), the preview said `available: false`, `reason:
+    "file-change-tracking-disabled"`, and a `conversation` rewind to the third point answered `outcome: "success"`,
+    `eventsRemoved: 18`. **`events.jsonl` was truncated in place**: that turn's records, its `session.usage_record`
+    among them, were gone, and a later `session/load` over ACP replayed only the first two prompts. Rewinding again to
+    the removed point failed: "is not a current root user turn". The file the rewound turn wrote stayed.
+  - A session created with `filesystem: { trackFileChanges: true }` listed its turn with `canRestoreFiles: true`; the
+    preview listed the created file (`changeType: "created"`), and a `conversation-and-files` rewind answered
+    `restoredFiles: [<path>]` and deleted the file. The session folder then had a `rewind-file-snapshots` folder.
+    Tracking "cannot reconstruct changes from earlier untracked turns", so it has to be on from a session's first turn.
+    Whether sessions made in prompt mode or in the interactive CLI track file changes was not checked.
+
+Truncation matters to the readers: the log loses records, so a transcript open at the time must reload rather than
+append, and usage from the removed turn's `session.usage_record` is gone, while the next `session.usage_checkpoint`
+still carries the session's running total. The gap fill in "Usage records" above would put that cost back as a gap.
+
+### What moving Chat here would cost
+
+Both modes keep one `copilot` process per tab, as Claude Code tabs do, so the per-message spawn, `--resume`, the
+allowance flags and the `result` line would go, and with them much of `src/copilotChat.ts` (about 1,300 lines). The
+tab would read the session's records from the process instead, which the readers already parse.
+
+- **ACP:** documented and meant for third-party clients, plain newline-delimited JSON-RPC that needs no dependency, and
+  gives approval cards with a diff, questions, and Plan mode. It gives neither Send now (a message sent mid-turn cancels
+  the turn and costs another premium request) nor rewind. Its updates are ACP's own shapes, not the log's, so the tab
+  would map them, or reload the log, which the CLI keeps writing.
+- **SDK runtime:** gives all three. But the flag is undocumented, most of the surface is marked experimental, and the
+  protocol version has to match the CLI's. Using the npm SDK means a runtime dependency that pulls in `koffi` (a native
+  FFI module, for the in-process transport) as well as `vscode-jsonrpc`, `zod` and `lossless-json`, which has to
+  survive the esbuild bundle and may change with each CLI release. Loading the SDK copy inside the user's CLI install,
+  as the probe did, matches versions but depends on an install layout nobody promises. File rewind needs
+  `trackFileChanges` from a session's first turn, so it would work only for sessions the tab itself started.
+
+Not checked: Stop (`session/cancel` over ACP, `session.abort` in the SDK), how either mode behaves while a terminal
+`copilot --resume` holds the same session, a declined permission, and macOS or Linux.
