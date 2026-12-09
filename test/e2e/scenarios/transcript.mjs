@@ -10,7 +10,7 @@
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { assert, checkTooltipAccessibility, checkTooltipFocus, checkTooltipHover, copied, events, frameWith, tooltipDelay, tooltipState, logPath, MARKDOWN_PREVIEW, markdownPreviewOpen, openCommandPalette, openTranscript, resetWorkbench, scrolledWebviews, sidebar, tab, textDiffOriginal, textDiffShows, transcript, waitFor, waitForKeyboard, withEditorAssociations } from '../harness.mjs';
+import { assert, checkTooltipAccessibility, checkTooltipFocus, checkTooltipHover, copied, events, frameWith, tooltipDelay, tooltipState, logPath, loseNextWebviewFocus, MARKDOWN_PREVIEW, markdownPreviewOpen, openCommandPalette, openTranscript, resetWorkbench, scrolledWebviews, sidebar, tab, textDiffOriginal, textDiffShows, transcript, waitFor, waitForKeyboard, withEditorAssociations } from '../harness.mjs';
 
 // ---------- building logs ----------
 
@@ -841,6 +841,40 @@ function editZoomSetting(ctx, value) {
   writeFileSync(settingsFile(ctx), JSON.stringify(settings, null, 2));
 }
 
+/**
+ * Sets transcriptZoom in settings.json by hand and waits for the tab to be at that level, for a scenario that only
+ * needs the page at a given width, not one that checks how the zoom follows the setting. It waits first for VS Code to
+ * report the new value (the Claude Code stub's `settings` events). VS Code writes a setting the extension changes (a
+ * dragged Session details width) into settings.json from its own copy of the file, so a hand edit just before that
+ * write lands is lost (SA-379). A scenario waits for such a write before calling this; an edit VS Code still never
+ * reports is written once more, with a `note:` line, since that is VS Code dropping a change on disk, not the
+ * extension. A tab that still does not take the level fails, naming what VS Code reported and what the extension made
+ * of it (`zoom-setting` events).
+ */
+async function zoomSettingTo(ctx, level, what) {
+  const all = () => events(ctx.s);
+  const since = all().at(-1)?.i ?? -1;
+  const reported = () => all().some((e) => e.i > since && e.event === 'settings' && e.values.transcriptZoom === level);
+  // A level the file already holds is no change, and VS Code reports none.
+  const already = zoomInSettings(ctx) === level;
+  editZoomSetting(ctx, level);
+  const seen = already || await waitFor('VS Code to report the zoom', reported, 5_000).then(
+    () => true,
+    () => false,
+  );
+  if (!seen) {
+    console.log(`     note: VS Code did not report transcriptZoom = ${level} within 5 s of the edit (the file now has ${zoomInSettings(ctx)}); writing it again`);
+    editZoomSetting(ctx, level);
+  }
+  try {
+    await waitZoom(ctx, level / 100, what);
+  } catch (err) {
+    const after = all().filter((e) => e.i > since && (e.event === 'settings' || e.event === 'zoom-setting'));
+    const lines = after.map((e) => (e.event === 'settings' ? `settings transcriptZoom=${e.values.transcriptZoom}` : `zoom-setting ${e.outcome} value=${e.value} zoom=${e.zoom}`));
+    throw new Error(`${err.message}; page zoom ${await zoomOf(ctx).catch(() => '?')}; since the edit: ${lines.join(', ') || 'nothing reported'}`);
+  }
+}
+
 /** Puts the zoom back to 100% for the scenarios after this one, whatever state a failure left it in. */
 async function putZoomBack(ctx) {
   // A write the wheel set off may still be on its way.
@@ -919,19 +953,25 @@ const warmLog = (prompt, tall) => (log) => {
  * Makes the seeded session's last request two minutes old again, as of now. The logs are seeded when the run starts, so
  * in a long run the cache has aged by the time a scenario reads the 30-minute row ("no refresh needed in that time"
  * needs more than 30 minutes left). The menu reads the extension's own copy of the session, not the page, so this waits
- * for the sidebar's card to show the new time before it returns. Call it before opening the transcript.
+ * for the sidebar's card to show this very request's time before it returns. Call it before opening the transcript.
+ *
+ * The wait has to be for this request and not merely a recent one: early in a run the seeded request is recent too, so
+ * such a wait passes before the extension has read the new line. Keep-warm notes the last request when it starts, and a
+ * request it reads after that counts as the next real turn: one that wrote its cache and read none, so the tile says the
+ * turn "did not read its context from the cache" in place of the stop note (SA-267).
  */
 async function freshenWarmLog(ctx) {
   const log = logs.get(ctx.id);
   const from = log.lines.length;
-  log.text((Date.now() - 2 * 60_000 - log.start) / 1000, 'Ready.', {
+  const rec = log.text((Date.now() - 2 * 60_000 - log.start) / 1000, 'Ready.', {
     usage: { input_tokens: 10, output_tokens: 50, cache_read_input_tokens: 0, cache_creation_input_tokens: 120_000, cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 120_000 } },
   });
   log.flush(ctx.s, from);
+  const at = Date.parse(rec.timestamp);
   const side = await sidebar(ctx);
   await waitFor(
     "the sidebar card to show the session's new last request",
-    async () => side.$eval(`.card[data-id$=":${ctx.id}"] time[data-t]`, (t, now) => Number(t.dataset.t) > now - 10 * 60_000, Date.now()).catch(() => false),
+    async () => side.$eval(`.card[data-id$=":${ctx.id}"] time[data-t]`, (t, at) => Number(t.dataset.t) >= at, at).catch(() => false),
     20_000,
   );
 }
@@ -1811,6 +1851,9 @@ export default {
           });
           // The reset before the scenario left no tab to reuse, so the click opens a new one.
           assert((await ctx.page.locator('.part.editor .tabs-container .tab').count()) === 0, 'the editor area is empty before the click');
+          // The workbench's own focus on the new tab is taken away, as it is lost when it lands before the page has
+          // loaded, so only the extension's re-focus can give the tab the keyboard (SA-276).
+          const focusTaken = await loseNextWebviewFocus(ctx);
           const clicked = Date.now();
           await (await sidebar(ctx)).click(`.card[data-id$=":${ctx.id}"]`);
           await frameWith(ctx.page, `body[data-session*="${ctx.id}"][data-highlight]`, 'the transcript opened from the search');
@@ -1826,6 +1869,12 @@ export default {
           // and a new tab takes the keyboard once its page has loaded: no click into the page first (SA-61). If another
           // window took the OS focus meanwhile, waitForKeyboard takes it back (SA-274).
           await waitForKeyboard(ctx, () => page(ctx), 'the new transcript tab to take the keyboard', clicked);
+          // The focus taken away was the workbench's, before the page loaded, not the extension's re-focus after it.
+          const taken = await focusTaken();
+          const loaded = events(ctx.s).filter((e) => e.event === 'focus-on-load' && e.session === ctx.id && e.t >= clicked).at(0);
+          assert(taken !== null, 'the workbench focused the new tab before its page loaded');
+          assert(loaded?.refocused === true, `the extension focused the tab again once its page loaded: ${JSON.stringify(loaded ?? 'not recorded')}`);
+          assert(taken <= loaded.t, `the focus taken away came before the page loaded (${taken - loaded.t} ms after)`);
           const which = async () => (await text(ctx, '.findbar .find-count'))[0];
           const press = async (key) => (await page(ctx)).press('body', key);
           await press('F3');
@@ -1938,8 +1987,7 @@ export default {
           const dockZoom = Math.min(100, Math.floor((width / 900) * 100));
           assert(dockZoom >= 70, `the transcript tab is ${width}px wide, too narrow to dock Session details even at 70%`);
           if (dockZoom < 100) {
-            editZoomSetting(ctx, dockZoom);
-            await waitZoom(ctx, dockZoom / 100);
+            await zoomSettingTo(ctx, dockZoom);
           }
           if (!(await (await page(ctx)).$eval('body', (b) => b.classList.contains('side-open')))) await (await page(ctx)).click('#side-toggle');
           await waitFor('the details panel to open', async () => (await page(ctx)).isVisible('#side-body'));
@@ -1949,6 +1997,8 @@ export default {
             document.querySelectorAll('#side [data-more]').forEach((m) => m.click());
           });
           await waitFor('the panel to scroll', async () => (b = await bars()).sideScrolls);
+          // Just opened, it slides in from the right: measured mid-slide, its left edge is still past the conversation's.
+          await waitFor('the panel to finish sliding in', async () => near((b = await bars()).sideRight, b.width));
 
           // Docked and open: the conversation's bar between the conversation and the panel, the panel's at the right.
           assert(b.docked && b.open && b.pageScrolls, `docked and open, with a conversation that scrolls: ${JSON.stringify(b)}`);
@@ -2076,8 +2126,7 @@ export default {
           // its scrollbar: only the panel's own shows at the right.
           const undockZoom = Math.min(200, Math.ceil((width / 900) * 100) + 10);
           assert(width / (undockZoom / 100) < 900, `the transcript tab is ${width}px wide, too wide to undock Session details even at 200%`);
-          editZoomSetting(ctx, undockZoom);
-          await waitZoom(ctx, undockZoom / 100);
+          await zoomSettingTo(ctx, undockZoom);
           await (await page(ctx)).click('#side-toggle');
           await waitFor('the panel to open over the conversation', async () => {
             b = await bars();
@@ -2131,8 +2180,7 @@ export default {
           const width = await (await page(ctx)).evaluate(() => window.innerWidth);
           const level = Math.round((width / w) * 100);
           assert(level >= 70 && level <= 200, `the transcript tab is ${width}px wide: a ${w}px page needs a zoom of ${level}%`);
-          editZoomSetting(ctx, level);
-          await waitZoom(ctx, level / 100);
+          await zoomSettingTo(ctx, level);
         };
         /** Drags the handle `by` of the page's pixels to the left (wider), or to the right when negative. */
         const dragBy = async (by) => {
@@ -2253,6 +2301,9 @@ export default {
           await dragBy(30);
           await widthIs(maxFor(s.page) - 30, 'and 30 back to the left');
           const chosen = maxFor(s.page) - 30;
+          // The drag's width is written to settings.json by VS Code from its own copy of the file: a zoom edited by
+          // hand before that write lands is lost, and the tab stays at this zoom (SA-379).
+          await waitFor(`${chosen} to be saved before the zoom changes`, async () => near(widthInSettings() ?? 0, chosen), 5_000);
           await zoomTo(1120);
           await widthIs(chosen, 'a wider tab to keep the width dragged in the narrower one');
           await dragBy(450 - chosen);

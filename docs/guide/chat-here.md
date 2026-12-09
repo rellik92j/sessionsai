@@ -123,20 +123,23 @@ Background subagents or shells that are still running don't stop a rewind. The d
 
 ## Step out to a terminal and back
 
-Some things are easier in Claude Code's own terminal, such as a slash command Chat here doesn't run. To carry on there, open the ⌃ menu next to **Send** and pick **Continue in terminal** (Claude Code sessions only). The chat ends and the session resumes in a terminal, with the model and effort you picked in the tab. If Claude is still replying, you're asked whether to wait for the reply or stop it first. The transcript tab stays open, and anything in the message box stays there, unsent.
+Some things are easier in the CLI's own terminal, such as a slash command Chat here doesn't run. To carry on there, open the ⌃ menu next to **Send** and pick **Continue in terminal**. It's there for Claude Code and GitHub Copilot CLI sessions. The chat ends and the session resumes in a terminal. A Claude Code session gets the model and effort you picked in the tab. A Copilot CLI session gets the model its model picker shows, or starts on Copilot CLI's own model setting when the picker is on Default; the effort level picked in the tab doesn't carry over. If a reply is still running, you're asked whether to wait for it or stop it first. The transcript tab stays open, and anything in the message box stays there, unsent.
+
+A Copilot CLI session starts with the `claudeSessions.copilotCommand` setting, as **Resume** does. If Copilot CLI can't start, the session comes back to the tab with a note that names that setting.
 
 The terminal opens where `claudeSessions.terminalLocation` says, and takes the keyboard. With `editor`, the default, it is an editor tab in the group beside the transcript, so going between the two is a tab click. With `panel`, it opens in the bottom panel like the other terminals. If you move the terminal somewhere else, such as into the bottom panel or another group, **Show Terminal** and **Back to chat here** still find it. When Claude Code exits there, its tab closes.
 
-While the session is in the terminal, the tab says so and offers **Show Terminal** and **Back to chat here**. You can still type and change the pickers, but a message you send stays in the box until the session is back, so two Claude Code processes never write to it at once. Remote Control is hidden meanwhile; turn it on in the terminal with `/remote-control`, or here once the session is back.
+While the session is in the terminal, the tab says so and offers **Show Terminal** and **Back to chat here**. You can still type and change the pickers, but a message you send stays in the box until the session is back, so two processes never write to it at once. Remote Control (Claude Code only) is hidden meanwhile; turn it on in the terminal with `/remote-control`, or here once the session is back.
 
-**Back to chat here** ends Claude Code in the terminal and brings the session back to the tab:
+**Back to chat here** ends the CLI in the terminal and brings the session back to the tab:
 
 - If Claude Code is idle there, it's sent `/exit`.
-- If it's still working, you're asked whether to exit once the turn is done, or close the terminal now (the turn stops where it is).
+- If Claude Code is still working, you're asked whether to exit once the turn is done, or close the terminal now (the turn stops where it is).
+- Copilot CLI is sent `/exit` straight away, because it doesn't record whether it is busy. If it was still replying and hasn't exited, the tab says so: let the reply finish or stop it in the terminal, then type `/exit` there yourself, or close the terminal.
 
 The session comes back once that process has exited. The tab then picks Chat here and puts the cursor in the message box. Typing `/exit` in the terminal yourself, or closing the terminal, does the same. Your next message carries on the conversation, including what happened in the terminal. The pickers' Claude Code default entries are read again, so a setting changed in the terminal shows. A model or effort you picked in the tab stays picked.
 
-If Claude Code exits in the terminal straight away, or fails to start, the session comes back to the tab with a short note saying so.
+If the CLI exits in the terminal straight away, or fails to start, the session comes back to the tab with a short note saying so.
 
 ## Permission modes and cards
 
@@ -273,6 +276,18 @@ Some apps copy a picture of what you selected along with its text: cells copied 
 
 To be sure only text goes in, right-click in the message box and choose **Paste as Plain Text**, next to **Cut**, **Copy** and **Paste**. It puts the clipboard's text where your cursor is, replacing any selected text, and never adds an image. This works in a GitHub Copilot CLI tab too.
 
+## The open file and selected lines
+
+In a Claude Code session, Chat here tells Claude which file you have open and which lines you have selected, as Claude Code's own VS Code extension does. A chip above the message box shows what goes with your next message: the file's path and the selected lines, such as `src/app.ts:12-30`, or just `src/app.ts` when nothing is selected. Hover over it for the full path.
+
+- **What is sent.** With lines selected, Claude gets their line numbers and their text, up to 20,000 characters; past that the text is cut, and Claude is told to read the file for the rest. With nothing selected, Claude gets only the file's path. Paths inside the session's folder are relative to it; files elsewhere go by their full path.
+- **Which editor.** The last text editor you used. Clicking into the transcript tab keeps it, so you can select lines, then come back and type. Only the main selection counts when there are several. A notebook cell goes as its notebook's file, with the cell's number. A file you have never saved is sent only when you select lines in it. Other editors, such as the Output panel, leave the last file as it was. Closing the file removes the chip; if it is open in more than one editor group, or in a diff, the chip goes once the last of those tabs closes.
+- **Leaving it out.** The chip's **×** leaves it out of your next message. The chip comes back once you select something else, open another file, or send.
+- **When nothing goes.** A message that starts with `/` (a slash command), and a message with an `@` mention, go without it: Claude Code reads a mentioned file only in a message of text alone. The chip is struck through while what you have typed holds it back, and its tooltip says why.
+- **In the transcript.** Your message's bubble shows the chip under your text. The selected text is not repeated there, and it is left out of the session's title and search. Sessions you ran in Claude Code's own VS Code extension show their file and selection chips the same way.
+
+To turn this off, set `claudeSessions.chatEditorContext` to `false`. GitHub Copilot CLI tabs don't have it.
+
 ## Quote in reply
 
 Select text anywhere in the conversation, or in a reply that is still streaming in, and a **Quote in reply** button shows under it. It puts the passage in the message box as a quote (each line starting with `> `) where your cursor was, with an empty line after it for your answer. Nothing is sent until you press Enter.
@@ -299,7 +314,19 @@ The tab is empty, with the message box on Chat here and the permission picker se
 
 Nothing runs until you send that first message, so closing the tab before then leaves no process and no session behind. The first message starts Claude Code in the background as Chat here does for an existing session. Once Claude Code has started the session, the tab becomes its transcript, named after your first prompt, and the session shows in the sidebar by itself. Until then the tab has no Resume, Continue or Remote Control, since there is no session yet to act on; they appear once it has started.
 
-This is for Claude Code only. **New Claude Code Session…** (+) still starts one in a terminal, with a model, effort and agent of your choice. See [Continuing sessions](continuing-sessions.md#start-a-new-session).
+**New Claude Code Session…** (+) still starts one in a terminal, with a model, effort and agent of your choice. See [Continuing sessions](continuing-sessions.md#start-a-new-session).
+
+### A new GitHub Copilot CLI session
+
+**New Session, Chat Here (GitHub Copilot CLI)**, in the sidebar's **…** menu or the Command Palette, does the same for a brand-new Copilot CLI session. The folder is chosen the same way, and there is no agent step. The tab's tool, model and effort buttons work as in any [Copilot CLI chat](#chat-with-a-copilot-cli-session): what you pick before the first message applies to it.
+
+Nothing runs until you send the first message. That message starts Copilot CLI in the folder with no session to resume, so Copilot CLI makes a new one. Once it has taken your message, the tab becomes that session's transcript, named after your first prompt, and the session shows in the sidebar (when its Copilot CLI chip is on). Every later message continues that session.
+
+If Copilot CLI refuses the first message before taking it (a model your account doesn't have, say), the message goes back to the box and the tab stays a new session, so your next message starts afresh. If Copilot CLI can't be started at all (not installed, say), the tab says why when you send, and your message goes back to the box. The `claudeSessions.copilotCommand` setting says which `copilot` to run.
+
+### Continue a session in a new tab here
+
+To carry a session from any tool (Claude Code, Copilot CLI or VS Code Chat) over to a fresh Claude Code session in a tab like this, pick **Chat here** in **Continue in New Session with Tool or Model…** (a card's right-click menu, or the ⌄ next to **Continue in new session** in a transcript), or **New Chat here session** in the ⌃ menu next to **Send**. The new tab opens in the session's folder and is sent a handoff of where the session left off at once, so the session starts straight away: Claude summarizes and waits, or carries on with the message you typed. As with any send to another tool, the old transcript tab then closes unless you turned `claudeSessions.closeTranscriptOnResume` off. See [In another tool, or with another model](continuing-sessions.md#in-another-tool-or-with-another-model).
 
 ## Claude's to-do list
 
@@ -325,7 +352,7 @@ Hook lines need Claude Code 2.1.89 or later; with an older Claude Code the chat 
 
 ## /clear
 
-`/clear` isn't sent from Chat here. In Claude Code it starts a new session, and the tab would go on showing this one, so `/clear` (and its other names, `/reset` and `/new`) stays in the message box and the tab says why. To start afresh, use **Continue in new session**, from the button on that note or the top bar.
+`/clear` isn't sent from Chat here. In Claude Code it starts a new session, and the tab would go on showing this one, so `/clear` (and its other names, `/reset` and `/new`) stays in the message box and the tab says why. To start afresh, use **Continue in new session**, from the button on that note or the top bar. It opens a new Chat here tab with a handoff of where this one left off (see [Where it opens](continuing-sessions.md#where-it-opens)).
 
 ## Slash commands and skills: the / menu
 
@@ -369,13 +396,34 @@ Images can't be sent to a Copilot CLI session from here: pasting or dropping one
 
 ### What Copilot may do
 
-Copilot CLI cannot ask for approval in this mode, so the permission button in the message box (the only one a Copilot CLI tab has) picks what it may do up front:
+Copilot CLI cannot ask for approval in this mode, so the permission button in the message box picks what it may do up front:
 
 - **Read only** (the default): reading and searching files in the session's folder, nothing else.
 - **Allow edits** (`--allow-tool=write`): file edits too, still no shell commands.
 - **Allow all tools** (`--allow-all-tools`): shell commands too; paths stay limited to the session's folder.
 
 A tool call the mode does not allow is declined, with a note in the tab naming the mode that would let it run. A change applies from the next message.
+
+### Which model Copilot uses
+
+Next to the permission button, a second button picks the model. It starts on the model the session was last set to, marked **(last used)**, or on **Default** if the session's log doesn't say. Its list has:
+
+- **Default**: no model is passed, so Copilot CLI decides, from its own settings or the session's.
+- **Auto**: Copilot picks the model for each turn.
+- The models your Copilot CLI version knows, under short names such as **GPT 6.2 Sol**, with the full name beside each. SessionsAI reads this list from `copilot help config` once per window.
+- **Other model…**: type a model id the list doesn't have, as you would for `copilot --model`, for example a model newer than your Copilot CLI version. The box opens on the current pick, selected, so typing replaces it. It takes only letters, digits, `.`, `_` and `-`, starting with a letter or digit. An id you type stays in the list for that tab, unless Copilot CLI refuses it.
+
+The list is every model that Copilot CLI version knows, and your account may not have them all. If Copilot CLI refuses a model, listed or typed, the tab shows its error and puts your message back in the box. Copilot CLI keeps a refused model as the session's model, so **Default** would be refused too. The button goes back to the model of the chat's last turn that worked, or else to the model the session was on before, and its tooltip names the refused model, so you can send again at once. It never goes back to a model Copilot CLI already refused: with no other model to go back to, it is on **Default** and the tab asks you to pick another model. When Copilot CLI has refused other models on the session and only Auto has worked since, the open list and the button's tooltip say your account may allow only Auto. The list still offers every model, and the note goes away once another model works. If the list can't be read (no `copilot` on the PATH, say), the button offers Default, Auto and the session's own model only. SessionsAI tries to read the list again a minute later, the next time a Copilot CLI tab needs it.
+
+Each message runs its own process, so a change applies from your next message, even while Copilot is replying, and you can go back to **Default** at any time. The pick belongs to the tab and doesn't change your Copilot CLI settings. Hover the button to see which model Copilot answered with last, which is useful with **Auto**.
+
+### Which effort level Copilot uses
+
+A third button, next to the model, picks the reasoning effort: **Default**, **None**, **Minimal**, **Low**, **Medium**, **High**, **Extra high** or **Max**, the levels `copilot --reasoning-effort` takes. **Default** passes no level, so Copilot CLI's own `effortLevel` setting decides, or else the model's own default. A level you pick applies from your next message and stays picked for the tab. It doesn't change your Copilot CLI settings.
+
+The button always starts on **Default**. The level the session's last reply ran at is marked **(last used)** in its list, but isn't picked for you.
+
+Which levels a model takes depends on the model, and **Auto** takes none. While the model button is on **Auto**, the effort button is greyed out and no level is passed; a level you picked before stays and applies again once you pick another model. If Copilot CLI refuses a level, for example because your own Copilot CLI model setting is Auto and the model button is on **Default**, the tab shows its error, puts your message back in the box and sets the effort button back to **Default**, so you can send again at once.
 
 ### What it needs
 

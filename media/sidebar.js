@@ -40,7 +40,7 @@
         <ul>
           ${SEARCH_FILTERS.map(([insert, desc]) => `<li><button data-insert="${insert}"><code>${insert}</code></button><span>${desc}</span></li>`).join('')}
         </ul>
-        <p class="note">file:, skill: and has: are for Claude Code sessions. Start one with - for the opposite: -has:pr.</p>
+        <p class="note">file:, skill: and has: are for Claude Code and Copilot CLI sessions. Start one with - for the opposite: -has:pr.</p>
       </div>
       <div class="controls">
         <div class="segmented" role="radiogroup" aria-label="Group sessions by">
@@ -145,8 +145,11 @@
   // (time to continue in a new session), and the prompt cache while it is still warm (resuming now is cheap).
   function statTags(s, now) {
     const tags = [];
+    // A Copilot CLI session's cost is an estimate from the AI credits its log records, not Claude API prices.
+    const copilot = s.source === 'copilot-cli';
     if (s.cost >= 0.01) {
-      tags.push(`<span class="tag" title="Cost at Claude API prices, subagents included"><i class="codicon codicon-credit-card"></i>${money(s.cost)}</span>`);
+      const about = copilot ? 'Estimated cost, from the AI credits Copilot CLI logged (1 AI credit = $0.01), subagents included' : 'Cost at Claude API prices, subagents included';
+      tags.push(`<span class="tag" title="${about}"><i class="codicon codicon-credit-card"></i>${money(s.cost)}</span>`);
     }
     if (s.context >= CONTEXT_SHOWN) {
       const pct = Math.round(s.context * 100);
@@ -215,7 +218,7 @@
         <div class="meta">${meta}</div>
         <div class="card-actions">
           <button class="icon-btn accent" data-action="resume" title="${esc(info.resumeTitle)} (Ctrl+Enter)"><i class="codicon codicon-${s.source === 'vscode-chat' ? 'chat-sparkle' : 'play'}"></i></button>
-          <button class="icon-btn" data-action="continueInNewSession" title="${s.source === 'vscode-chat' ? 'Continue in a new chat, with a handoff of where this one left off' : 'Continue in a new session: starts the CLI with a handoff of where this one left off'}"><i class="codicon codicon-arrow-circle-right"></i></button>
+          <button class="icon-btn" data-action="continueInNewSession" title="${esc((state.continueTitles || {})[s.source] || 'Continue in a new session, with a handoff of where this one left off')}"><i class="codicon codicon-arrow-circle-right"></i></button>
           ${claude && state.hasClaudeCode ? '<button class="icon-btn" data-action="openInClaudeCode" title="Open in Claude Code chat"><i class="codicon codicon-comment-discussion"></i></button>' : ''}
           <button class="icon-btn" data-action="openTranscript" title="Read transcript (Enter)"><i class="codicon codicon-book"></i></button>
           <button class="icon-btn" data-action="copyId" title="Copy session ID"><i class="codicon codicon-copy"></i></button>

@@ -11,6 +11,8 @@ const jsonl = (...recs) => recs.map((r) => JSON.stringify(r)).join('\n') + '\n';
 const user = (content, extra = {}) => ({ type: 'user', message: { role: 'user', content }, ...extra });
 const asst = (content, extra = {}) => ({ type: 'assistant', message: { id: 'm', role: 'assistant', content }, ...extra });
 const tool = (name, input) => ({ type: 'tool_use', id: 't', name, input });
+const skillCall = (id, skill) => ({ type: 'tool_use', id, name: 'Skill', input: { skill } });
+const skillResult = (id) => ({ type: 'tool_result', tool_use_id: id, content: 'Launching skill' });
 
 const session = { id: 'sess-1', filePath: 'C:\\logs\\sess-1.jsonl', title: 'Fix login', gitBranch: 'main', prUrl: undefined };
 
@@ -81,9 +83,11 @@ test('skills and MCP servers the session used are collected and listed', () => {
   const f = collectHandoffFacts(
     jsonl(
       user('Ship it'),
-      asst([tool('Skill', { skill: 'ship-change' }), tool('Skill', { skill: 'productivity:update' })]),
+      asst([skillCall('s1', 'ship-change'), skillCall('s2', 'productivity:update')]),
+      user([skillResult('s1'), skillResult('s2')]),
       asst([tool('mcp__claude_ai_Gmail__search_threads', {}), tool('mcp__claude_ai_Gmail__get_thread', {})]),
-      asst([tool('mcp__plugin_github_github__create_pull_request', {}), tool('Skill', { skill: 'ship-change' })]),
+      asst([tool('mcp__plugin_github_github__create_pull_request', {}), skillCall('s3', 'ship-change')]),
+      user([skillResult('s3')]),
       asst([{ type: 'text', text: 'Done.' }]),
     ),
   );
@@ -94,6 +98,52 @@ test('skills and MCP servers the session used are collected and listed', () => {
   assert.doesNotMatch(buildHandoff(session, { ...f, skills: [], mcpServers: [] }, 'C:\\repo'), /## Skills and connectors/);
 });
 
+test('only a Skill call that loaded is listed under Skills used', () => {
+  // ship-change loads; no-such-skill is unknown; guarded-skill is refused by a hook; review-notes fails, then loads;
+  // rejected-skill is turned down by the user; pending-skill has no result yet.
+  const log = fs.readFileSync(path.join(__dirname, 'fixtures', 'claude-code', 'failed-skill.jsonl'), 'utf8');
+  const f = collectHandoffFacts(log);
+  assert.deepEqual(f.skills, ['ship-change', 'review-notes']);
+  const text = buildHandoff(session, f, 'C:\\repo');
+  assert.match(text, /- Skills: ship-change, review-notes\n/);
+
+  // A failed call to a handoff skill is not listed, and a session whose only Skill call failed lists no skills at all.
+  const failed = collectHandoffFacts(
+    jsonl(
+      user('wrap up'),
+      asst([skillCall('h1', 'session-handoff')]),
+      user([{ type: 'tool_result', tool_use_id: 'h1', content: '<tool_use_error>Unknown skill: session-handoff</tool_use_error>', is_error: true }]),
+      asst([skillCall('h2', 'pending-skill')]),
+    ),
+  );
+  assert.deepEqual(failed.skills, []);
+  assert.doesNotMatch(buildHandoff(session, failed, 'C:\\repo'), /## Skills and connectors used/);
+
+  // A Skill call with no id cannot be matched to its result, so it is not listed even when a successful result with no id follows.
+  const noId = collectHandoffFacts(
+    jsonl(
+      user('go'),
+      asst([{ type: 'tool_use', name: 'Skill', input: { skill: 'a' } }]),
+      user([{ type: 'tool_result', content: 'Launching skill' }]),
+    ),
+  );
+  assert.deepEqual(noId.skills, []);
+});
+
+test('a Skill call logged as /name is listed without the leading /', () => {
+  // SkillCalls keeps the name as logged (skill: shows "/ship-change"); only the handoff strips the "/".
+  const f = collectHandoffFacts(
+    jsonl(
+      user('Ship it'),
+      asst([skillCall('s1', '/ship-change'), skillCall('s2', 'ship-change')]),
+      user([skillResult('s1'), skillResult('s2')]),
+      asst([{ type: 'text', text: 'Done.' }]),
+    ),
+  );
+  assert.deepEqual(f.skills, ['ship-change'], 'the "/" form and the bare form are one skill');
+  assert.match(buildHandoff(session, f, 'C:\\repo'), /- Skills: ship-change\n/);
+});
+
 test('skills typed as /name are listed and count as the request; built-in commands are not', () => {
   const load = (name, extra = {}) => user([{ type: 'text', text: `Base directory for this skill: C:\\skills\\${name}\n\n# Skill` }], { isMeta: true, ...extra });
   const command = (name, args = '') =>
@@ -102,6 +152,7 @@ test('skills typed as /name are listed and count as the request; built-in comman
     jsonl(
       user('Fix the bug'),
       asst([tool('Skill', { skill: 'start-change' })]),
+      user([skillResult('t')]),
       load('start-change', { sourceToolUseID: 't' }),
       asst([{ type: 'text', text: 'Fixed.' }]),
       command('effort', 'high'),
@@ -232,7 +283,12 @@ test('handoff notes: files and pages written when the user asked for a handoff, 
 test('handoff notes: a handoff skill, Claude-invoked or typed, marks its turn', () => {
   const memory = path.join(os.homedir(), '.claude', 'projects', 'p', 'memory', 'project_lead_handoff.md');
   const invoked = collectHandoffFacts(
-    jsonl(user('wrap up for today'), asst([tool('Skill', { skill: 'session-handoff' })]), asst([tool('Write', { file_path: memory })])),
+    jsonl(
+      user('wrap up for today'),
+      asst([skillCall('h1', 'session-handoff')]),
+      user([skillResult('h1')]),
+      asst([tool('Write', { file_path: memory })]),
+    ),
   );
   assert.deepEqual(invoked.handoffNotes, [memory]);
   const typed = collectHandoffFacts(
@@ -248,6 +304,28 @@ test('handoff notes: a handoff skill, Claude-invoked or typed, marks its turn', 
   assert.doesNotMatch(one, /Other copies/);
   const none = buildHandoff(session, { ...typed, handoffNotes: [] }, 'C:\\repo');
   assert.doesNotMatch(none, /handoff notes|First read/);
+});
+
+test('handoff notes: a handoff skill call that did not load does not mark its turn', () => {
+  const memory = path.join(os.homedir(), '.claude', 'projects', 'p', 'memory', 'project_lead_handoff.md');
+  const write = asst([tool('Write', { file_path: memory })]);
+  const failed = (content) => user([{ type: 'tool_result', tool_use_id: 'h1', content, is_error: true }]);
+  // Unknown skill, refused by a hook, turned down by the user, no result yet, and a call with no id.
+  const cases = {
+    unknown: [asst([skillCall('h1', 'session-handoff')]), failed('<tool_use_error>Unknown skill: session-handoff</tool_use_error>'), write],
+    hook: [asst([skillCall('h1', 'session-handoff')]), failed('PreToolUse:Skill hook error: blocked'), write],
+    rejected: [asst([skillCall('h1', 'session-handoff')]), failed("The user doesn't want to proceed with this tool use."), write],
+    pending: [asst([skillCall('h1', 'session-handoff'), tool('Write', { file_path: memory })])],
+    noId: [asst([{ type: 'tool_use', name: 'Skill', input: { skill: 'session-handoff' } }]), user([{ type: 'tool_result', content: 'Launching skill' }]), write],
+  };
+  for (const [name, recs] of Object.entries(cases)) {
+    assert.deepEqual(collectHandoffFacts(jsonl(user('wrap up for today'), ...recs)).handoffNotes, [], name);
+  }
+  // A failed call followed by one that loads marks the turn from then on.
+  const retried = collectHandoffFacts(
+    jsonl(user('wrap up for today'), ...cases.unknown, asst([skillCall('h2', 'session-handoff')]), user([skillResult('h2')]), write),
+  );
+  assert.deepEqual(retried.handoffNotes, [memory]);
 });
 
 test('shellWrites: redirections, tee, PowerShell cmdlets and copies', () => {

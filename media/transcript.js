@@ -179,6 +179,14 @@
     });
   }
 
+  // The continueInNewSessionTarget setting, changed while the tab is open: the top bar's Continue in new session says
+  // where it goes now. tooltip.js moves a title to data-tip, so either may hold the one shown now.
+  window.addEventListener('message', (e) => {
+    if (e.data?.type !== 'continueTitle' || typeof e.data.title !== 'string') return;
+    const btn = document.querySelector('.topbar-actions [data-cmd="continueInNewSession"]');
+    if (btn && btn.title !== e.data.title && btn.getAttribute('data-tip') !== e.data.title) btn.title = e.data.title;
+  });
+
   // The transcriptLineWidth setting, changed while the tab is open.
   window.addEventListener('message', (e) => {
     if (e.data?.type === 'lineWidth') {
@@ -334,6 +342,41 @@
     const chatBar = document.getElementById('chat-bar');
     // The pickers' toolbar inside the box (SA-213); it shows and hides with the status row above the box.
     const chatPickers = document.getElementById('chat-pickers');
+    // The editor context chip (SA-345, Claude Code's Chat here): the last editor's file and lines, which go with the
+    // next message. `editorCtx` is what the extension last said ({ id, label, title }, or null); × hides it until
+    // the file or selection changes (a new id) or a message is sent.
+    const contextBox = document.getElementById('composer-context');
+    let editorCtx = null;
+    let dismissedCtx = 0;
+    const contextShown = () => !!(contextBox && target === 'here' && editorCtx && editorCtx.id && editorCtx.id !== dismissedCtx);
+    /**
+     * Why the chip's context would not go with what the box holds now, or ''. A slash command takes none. Nor does a
+     * message with an `@` mention: Claude Code reads a mention only in a message of text alone, and the context makes it
+     * a list of blocks (docs/dev/claude-stream-json.md section 22).
+     */
+    const contextHeld = () => {
+      const text = input.value.trim();
+      if (text.startsWith('/')) return 'Not sent with a slash command.';
+      if (/(^|\s)@("[^"\n]+"|[^\s"]+)/.test(text)) return 'Not sent with an @ mention: Claude Code reads the mentioned file only in a message of text alone.';
+      return '';
+    };
+    /** The context goes with a Chat here message now: shown, not dismissed, and not held back by what was typed. */
+    const contextSent = () => contextShown() && !contextHeld();
+    function renderContext() {
+      if (!contextBox) return;
+      const show = contextShown();
+      const held = show ? contextHeld() : '';
+      contextBox.hidden = !show;
+      contextBox.innerHTML = show
+        ? `<span class="composer-context-chip${held ? ' held' : ''}" title="${esc(held || editorCtx.title || '')}"><i class="codicon codicon-file-code" aria-hidden="true"></i><span class="composer-context-label">${esc(editorCtx.label)}</span><button type="button" class="composer-context-dismiss" data-dismiss-context title="Don't send this with the message" aria-label="Don't send ${esc(editorCtx.label)} with the message"><i class="codicon codicon-close" aria-hidden="true"></i></button></span>`
+        : '';
+    }
+    contextBox?.addEventListener('click', (e) => {
+      if (!e.target.closest('button[data-dismiss-context]') || !editorCtx) return;
+      dismissedCtx = editorCtx.id;
+      renderContext();
+      input.focus();
+    });
     const chatMode = document.getElementById('chat-mode');
     const chatModel = document.getElementById('chat-model');
     const chatEffort = document.getElementById('chat-effort');
@@ -389,6 +432,8 @@
         text = t.id === 'claude-chat' ? 'Opens this session in the Claude Code chat, with your message in its input box.' : `Resumes this session in ${t.label} and sends your message.`;
       } else if (t.id === 'claude-chat') {
         text = 'Opens a new Claude Code chat with a handoff of this session and your message in its input box.';
+      } else if (t.id === 'chat-here') {
+        text = 'Starts a new Claude Code session in a tab of its own here, with a handoff of this one, and sends your message.';
       } else {
         text = `Starts a new session in ${t.label} with a handoff of this one, then sends your message.`;
       }
@@ -402,6 +447,7 @@
      * running whatever the target. Hidden, the box is as it is for any other target, the text and Send on one row.
      */
     function renderChat() {
+      renderContext();
       if (!chat || !chatBar) return;
       const s = chatStatus || {};
       syncRewind({ offered: !!s.rewindOffered, why: s.rewindWhy });
@@ -462,10 +508,17 @@
     const MANAGED = '(managed settings)';
     /** What the pickers add to what the session last ran with, from its log (SA-312). */
     const LAST_USED = '(last used)';
-    /** An effort level as the picker names it: Low, Medium, High, Extra high (Claude Code's `xhigh`), Max. */
+    /** What a Copilot CLI model picker says when only Auto has gone through after refusals (SA-371). */
+    const AUTO_ONLY = 'Copilot CLI refused other models on this session and only Auto has worked, so your account may allow only Auto.';
+    /**
+     * An effort level as the picker names it: Low, Medium, High, Extra high (`xhigh`), Max; a Copilot CLI tab also has
+     * None and Minimal (SA-338).
+     */
     const effortName = (v) => (v === 'xhigh' ? 'Extra high' : v ? v.charAt(0).toUpperCase() + v.slice(1) : v);
     /** What an effort level's tooltip in the list says besides its note. */
-    const effortAbout = (v) => (v === 'xhigh' ? "Claude Code's xhigh level" : '');
+    const effortAbout = (v) => (v === 'xhigh' ? `${chat && chat.modelsFor === 'copilot' ? 'Copilot CLI' : 'Claude Code'}'s xhigh level` : '');
+    /** What a Copilot CLI tab's effort chip says while the model picker is on Auto, which takes no level (SA-338). */
+    const AUTO_EFFORT = 'Auto picks its own effort level, so none is passed while the model picker is on Auto.';
     /** Claude Code's effort levels, lowest first, to compare a level with a maxEffortLevel cap (SA-241). */
     const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'];
     const newPicker = (chip, entries, value) => (chip ? { chip, entries, value, lines: [] } : null);
@@ -529,8 +582,8 @@
      */
     renderStripMode = () => {
       const strip = document.querySelector('.strip-stats');
-      // Claude Code only (the effort picker is), as only its log records a mode for the bar to start from.
-      if (!strip || !modePick || !chat.efforts) return;
+      // Claude Code only, as only its log records a mode for the bar to start from.
+      if (!strip || !modePick || chat.modelsFor !== 'claude') return;
       const s = chatStatus || {};
       let el = strip.querySelector(':scope > .mode');
       const set = (name, title) => {
@@ -569,6 +622,10 @@
      */
     function renderModel(s) {
       if (!modelPick) return;
+      if (chat.modelsFor === 'copilot') {
+        renderCopilotModel(s);
+        return;
+      }
       const value = s.model || '';
       if (!modelPick.entries.some((e) => e.value === value)) {
         const label = value ? s.modelLabel || value : 'Default';
@@ -608,12 +665,73 @@
       renderChip(modelPick);
     }
 
+    /** What a model from `copilot help config` says in a Copilot CLI tab's list (SA-334). */
+    const COPILOT_LISTED =
+      'A model this Copilot CLI version knows. Your account may not have it: Copilot CLI then refuses it, and this tab says so.';
+    /** The value of Other model… in a Copilot CLI tab's list (SA-355). No model id starts with ':' (isCopilotModel). */
+    const COPILOT_OTHER = ':other';
+
+    /**
+     * A Copilot CLI tab's model picker (SA-334): Default (no --model, so Copilot CLI decides), Auto (`--model=auto`,
+     * Copilot picks per turn), then the models `copilot help config` lists, by their short names with the id beside.
+     * That list is what this Copilot CLI version knows, not what the account has, which the chip's tooltip says. The
+     * model the session was last set to is marked as last used while nothing is picked, and added when the list lacks
+     * it. Every turn is a process of its own, so any entry, Default included, can be picked at any time.
+     */
+    function renderCopilotModel(s) {
+      const value = s.model || '';
+      const listed = (s.copilotModels || []).filter((m) => m.id !== 'auto');
+      const entries = [
+        { value: '', label: 'Default', title: "No --model: Copilot CLI decides, from its own settings or the session's model" },
+        { value: 'auto', label: 'Auto', title: 'Copilot picks the model for each turn (--model=auto)' },
+        ...listed.map((m) => ({ value: m.id, label: m.label || m.id, detail: m.label && m.label !== m.id ? m.id : '', title: COPILOT_LISTED })),
+      ];
+      // SA-355: ids typed in this tab stay offered, by their ids, until Copilot CLI refuses one.
+      const typed = s.copilotTyped || [];
+      const TYPED = 'A model id typed in this tab. It is not in the list this Copilot CLI version gives';
+      if (value && !entries.some((e) => e.value === value)) {
+        const label = s.modelLabel || value;
+        entries.push({ value, label, detail: label !== value ? value : '', title: typed.includes(value) ? TYPED : "Not in the list this Copilot CLI version gives" });
+      }
+      for (const id of typed) {
+        if (!entries.some((e) => e.value === id)) entries.push({ value: id, label: id, title: TYPED });
+      }
+      for (const e of entries) {
+        e.note = s.modelLastUsed && value && e.value === value ? LAST_USED : '';
+        if (e.note) e.title = 'The model this session was last set to';
+      }
+      // Last, a box to type an id the list lacks, a model newer than this Copilot CLI version, say. It picks nothing
+      // itself: the extension asks for the id.
+      entries.push({ value: COPILOT_OTHER, label: 'Other model…', title: 'Type a model id, as for copilot --model' });
+      modelPick.entries = entries;
+      modelPick.value = value;
+      const shown = (entries.find((e) => e.value === value) || {}).label || 'Default';
+      // SA-371: models were refused and only Auto has gone through since. Said above the list, which keeps every entry.
+      modelPick.hint = s.modelAutoOnly ? AUTO_ONLY : '';
+      modelPick.lines = [
+        modelPick.hint,
+        s.modelId ? `Copilot CLI in this chat last answered with ${s.modelId}${value === 'auto' ? ', picked by Auto' : ''}.` : '',
+        s.modelLastUsed ? 'No model picked, so a chat here starts on the model this session was last set to.' : '',
+        s.modelRefused ? `Copilot CLI refused ${s.modelRefused} on this account, so the picker is on ${shown} again.` : '',
+        s.copilotModelsState === 'loading'
+          ? 'Reading the list of models from Copilot CLI…'
+          : s.copilotModelsState === 'failed'
+            ? "Copilot CLI's list of models could not be read, so only Default, Auto and this session's own model are offered."
+            : '',
+      ];
+      renderChip(modelPick);
+    }
+
     /**
      * The effort picker (Claude Code only): Default (no --effort, so Claude Code's settings decide), then the levels.
      * The level the session's last request ran at, from its log, is marked as last used.
      */
     function renderEffort(s) {
       if (!effortPick) return;
+      if (chat.modelsFor === 'copilot') {
+        renderCopilotEffort(s);
+        return;
+      }
       const used = s.usedEffort || '';
       // Managed settings fix the level for this model (SA-236): they apply above every other level, a pick here
       // included, so the chip shows theirs and the other levels cannot be picked.
@@ -693,12 +811,46 @@
       renderChip(effortPick);
     }
 
+    /**
+     * A Copilot CLI tab's effort picker (SA-338): Default (no --reasoning-effort, so Copilot CLI's effortLevel setting
+     * decides, else the model's own default), then Copilot CLI's levels. It starts on Default, never on the level the
+     * session last ran at, which is only marked as last used: Auto refuses every level. With the model picker on Auto
+     * the chip is greyed out and nothing is passed; a level picked before is kept for when another model is picked.
+     */
+    function renderCopilotEffort(s) {
+      const used = s.usedEffort || '';
+      const auto = (s.model || '') === 'auto';
+      for (const e of effortPick.entries) {
+        if (!e.value) {
+          e.label = 'Default';
+          e.note = '';
+          e.title = "No --reasoning-effort: Copilot CLI's effortLevel setting decides, else the model's own default";
+        } else {
+          const last = e.value === used;
+          e.note = last ? LAST_USED : '';
+          e.title = [effortAbout(e.value), last ? "The level this session's last request ran at" : ''].filter(Boolean).join('. ');
+        }
+      }
+      effortPick.value = s.effort || '';
+      effortPick.lines = [
+        auto ? AUTO_EFFORT : '',
+        auto && effortPick.value ? `${effortName(effortPick.value)} applies again once another model is picked.` : '',
+        !auto && !effortPick.value ? "No level picked, so Copilot CLI's effortLevel setting decides, else the model's own default." : '',
+      ];
+      if (auto && openPick === effortPick) closePicker(false);
+      effortPick.chip.setAttribute('aria-disabled', String(auto));
+      renderChip(effortPick);
+    }
+
     /** The open picker's list: its name, then each entry, the one shown checked; the focus stays on its entry. */
     function renderPickMenu() {
       const p = openPick;
       if (!p) return;
       const html =
         `<div class="menu-label" role="presentation">${esc(p.chip.dataset.role)}</div>` +
+        // A note is no option, so like the label it is presentation inside the listbox; the listbox points at it with
+        // aria-describedby, so a screen reader reads it as the list opens (SA-371).
+        (p.hint ? `<div class="menu-hint" id="chat-pick-hint" role="presentation"><i class="codicon codicon-info" aria-hidden="true"></i><span>${esc(p.hint)}</span></div>` : '') +
         p.entries
           .map((e, i) => {
             const on = e.value === p.value;
@@ -715,6 +867,8 @@
       const focused = pickMenu.contains(document.activeElement) ? document.activeElement.dataset.value : undefined;
       pickHtml = html;
       pickMenu.innerHTML = html;
+      if (p.hint) pickMenu.setAttribute('aria-describedby', 'chat-pick-hint');
+      else pickMenu.removeAttribute('aria-describedby');
       if (focused !== undefined) [...pickMenu.querySelectorAll('button:not([disabled])')].find((b) => b.dataset.value === focused)?.focus();
     }
 
@@ -741,12 +895,18 @@
       pickHtml = '';
       pickMenu.hidden = true;
       pickMenu.innerHTML = '';
+      pickMenu.removeAttribute('aria-describedby');
       p.chip.setAttribute('aria-expanded', 'false');
       if (refocus) p.chip.focus();
     }
 
     /** An entry picked: the chip shows it at once, and the extension applies it as the select's change did. */
     function choose(p, value) {
+      if (p === modelPick && value === COPILOT_OTHER) {
+        // SA-355: the chip stays on what it shows until the extension has the typed id.
+        vscode.postMessage({ command: 'chatModelOther' });
+        return;
+      }
       p.value = value;
       renderChip(p);
       if (p === modePick) {
@@ -764,11 +924,13 @@
     if (pickMenu) {
       for (const p of [modePick, modelPick, effortPick]) {
         if (!p) continue;
-        p.chip.addEventListener('click', () => (openPick === p ? closePicker(true) : openPicker(p)));
+        // A greyed-out chip (aria-disabled, so its tooltip still shows: a Copilot CLI effort chip on Auto) opens nothing.
+        const off = () => p.chip.getAttribute('aria-disabled') === 'true';
+        p.chip.addEventListener('click', () => (openPick === p ? closePicker(true) : off() ? undefined : openPicker(p)));
         p.chip.addEventListener('keydown', (e) => {
           if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
             e.preventDefault();
-            if (openPick !== p) openPicker(p);
+            if (openPick !== p && !off()) openPicker(p);
           }
         });
       }
@@ -857,11 +1019,48 @@
       // A question card being answered is drawn again whenever the chat changes: what was picked and typed stays.
       const kept = askKeep();
       const noted = noteKeep();
-      chatLive.innerHTML = html;
+      patchLive(html);
       askRestore(kept);
       noteRestore(noted);
       syncAskCards();
       if (following) scrollPageTo(pageHeight());
+    }
+
+    /** What the extension last sent for each top-level part of the pending part (a bubble, the notice), by element. */
+    const liveSent = new WeakMap();
+
+    /**
+     * Draws the pending part, replacing only the top-level parts whose HTML changed since the extension last sent them
+     * (SA-377). While a reply streams only its bubble changes, so a queued bubble keeps its elements: a press on its
+     * Edit, Remove or Send now that a streamed line lands in the middle of still reaches the button, and hover and focus
+     * stay. Compared with what was sent, not with the element as it is now, which the page changes (tooltips, buttons
+     * turned off after a press). A part that is kept is never moved, since moving it would lose the press too: parts
+     * before it that went (the prompt, once the log has it) are removed, and new ones are put in around it.
+     */
+    function patchLive(html) {
+      const t = document.createElement('template');
+      t.innerHTML = html;
+      const old = [...chatLive.childNodes];
+      let j = 0;
+      for (const n of [...t.content.childNodes]) {
+        const sent = n.nodeType === Node.ELEMENT_NODE ? n.outerHTML : n.textContent;
+        let k = j;
+        while (k < old.length && liveSent.get(old[k]) !== sent) k++;
+        if (k < old.length) {
+          old.slice(j, k).forEach((o) => o.remove());
+          j = k + 1;
+        } else {
+          liveSent.set(n, sent);
+          chatLive.insertBefore(n, old[j] ?? null);
+        }
+      }
+      old.slice(j).forEach((o) => o.remove());
+    }
+
+    /** The page changed this part of the pending part (turned its buttons off): the next draw replaces it, as sent. */
+    function liveTouched(el) {
+      const part = el && [...chatLive.children].find((c) => c.contains(el));
+      if (part) liveSent.delete(part);
     }
 
     /** The to-do panel: hidden when the extension sends no list, folded to its head line when the user folded it. */
@@ -930,6 +1129,7 @@
       const b = card.querySelector(`button[data-ask="${how}"]`);
       if (!b || b.disabled) return;
       card.querySelectorAll('.perm-actions button, input').forEach((x) => (x.disabled = true));
+      liveTouched(card);
       b.dataset.sent = '1';
       if (how === 'submit') vscode.postMessage({ command: 'chatAnswer', requestId: card.dataset.request, picks: askPicks(card) });
       else vscode.postMessage({ command: 'chatPermission', requestId: card.dataset.request, allow: false });
@@ -993,6 +1193,7 @@
       const note = (i?.value || '').trim();
       if (!b || b.disabled || !note) return;
       card.querySelectorAll('.perm-actions button, .perm-note button, .perm-note input').forEach((x) => (x.disabled = true));
+      liveTouched(card);
       b.dataset.sent = '1';
       vscode.postMessage({ command: 'chatDenyNote', requestId: card.dataset.request, note });
     }
@@ -1012,6 +1213,7 @@
         const b = e.target.closest('button[data-queued]');
         if (!b || b.disabled) return;
         b.closest('.queued-actions')?.querySelectorAll('button').forEach((x) => (x.disabled = true));
+        liveTouched(b);
         vscode.postMessage({ command: 'chatQueued', action: b.dataset.queued, id: Number(b.dataset.id) });
       });
       // Allow / Allow for this session / Always allow / Deny on a permission card. The buttons go inactive at once; the
@@ -1020,6 +1222,7 @@
         const b = e.target.closest('button[data-perm]');
         if (!b || b.disabled) return;
         b.closest('.perm-actions')?.querySelectorAll('button').forEach((x) => (x.disabled = true));
+        liveTouched(b);
         const perm = b.dataset.perm;
         vscode.postMessage({
           command: 'chatPermission',
@@ -1036,7 +1239,10 @@
       chatLive?.addEventListener('click', (e) => {
         const b = e.target.closest('button[data-perm-diff]');
         if (!b || b.disabled) return;
-        if (b.dataset.permDiff === 'allow') b.closest('.chat-permission')?.querySelectorAll('.perm-actions button').forEach((x) => (x.disabled = true));
+        if (b.dataset.permDiff === 'allow') {
+          b.closest('.chat-permission')?.querySelectorAll('.perm-actions button').forEach((x) => (x.disabled = true));
+          liveTouched(b);
+        }
         vscode.postMessage({ command: 'chatDiff', requestId: b.dataset.request, action: b.dataset.permDiff });
       });
       // Deny with note: the button opens the note box; Enter or its Deny sends the deny with the note, Escape or Cancel
@@ -1107,7 +1313,7 @@
         vscode.setState({ ...saved });
         renderTodos(todosHtml);
       });
-      if (chatLive) chatLive.innerHTML = chat.live || '';
+      if (chatLive) patchLive(chat.live || '');
       renderTodos(chat.todos || '');
     }
 
@@ -1325,7 +1531,16 @@
       setMenu(false);
       if (target === 'here') {
         const sent = images.length ? images.map((im) => ({ mediaType: im.mediaType, data: im.data })) : undefined;
-        vscode.postMessage({ command: 'chatSend', text, images: sent, permissionMode: modePick ? modePick.value : undefined, modeSeq: pendingMode ? pendingMode.seq : (chatStatus && chatStatus.modeSeq) || 0 });
+        // The editor context goes by the number of the snapshot its chip shows, so it is the one seen (SA-345). A slash
+        // command or an @ mention takes none (contextHeld); the extension checks that again.
+        vscode.postMessage({
+          command: 'chatSend',
+          text,
+          images: sent,
+          context: contextSent() ? editorCtx.id : undefined,
+          permissionMode: modePick ? modePick.value : undefined,
+          modeSeq: pendingMode ? pendingMode.seq : (chatStatus && chatStatus.modeSeq) || 0,
+        });
         return;
       }
       vscode.postMessage({ command: 'send', text, target, mode: mode(), pickModel: !!pickModel });
@@ -1343,7 +1558,7 @@
         `<div class="menu-label">In</div>` +
         cfg.targets.map((x) => item(`data-target="${x.id}"`, x.icon, x.label, x.id === target, false)).join('') +
         (t.cli ? `<div class="menu-sep"></div><button role="menuitem" data-pick-model${input.value.trim() ? '' : ' disabled'}><i class="codicon codicon-settings"></i><span>Send with a model and effort…</span></button>` : '') +
-        // Continue in terminal (SA-218, Claude Code): the session carries on in a terminal and comes back here from it.
+        // Continue in terminal (SA-218 Claude Code, SA-335 Copilot CLI): the session carries on in a terminal and comes back here from it.
         // It sends nothing, so what the box holds stays there. While the session is out, it brings that terminal forward.
         (chat && chat.terminal
           ? `${t.cli ? '' : '<div class="menu-sep"></div>'}<button role="menuitem" data-to-terminal title="${esc(
@@ -1754,6 +1969,7 @@
       saveDraft();
       renderSlash();
       renderMention();
+      renderContext();
     });
     input.addEventListener('keydown', (e) => {
       if (slashKey(e) || mentionKey(e)) return;
@@ -1784,6 +2000,9 @@
         sending = false;
         pending = null;
         held = false;
+        // A chip dismissed for that message shows again for the next one.
+        dismissedCtx = 0;
+        renderContext();
         saveDraft();
         note('');
         renderImages();
@@ -1811,6 +2030,10 @@
         held = false;
         grow();
         input.focus();
+      } else if (e.data?.type === 'editorContext') {
+        // The last editor's file and lines changed, or the setting was turned off (no id): the chip follows.
+        editorCtx = e.data.id ? { id: e.data.id, label: String(e.data.label || ''), title: String(e.data.title || '') } : null;
+        renderContext();
       } else if (e.data?.type === 'chatLive') {
         renderLive(e.data.html);
         if (typeof e.data.todos === 'string') renderTodos(e.data.todos);

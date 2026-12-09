@@ -739,6 +739,8 @@ const scenarios = [
           for (const want of ['""', '-', 'OR', 'file:', 'skill:', 'has:commits', 'has:pr', 'has:edits']) {
             assert(inserts.includes(want), `the filter help does not offer ${want}`);
           }
+          const note = await frame.$eval('#search-help .note', (el) => el.textContent);
+          assert(/Claude Code and Copilot CLI sessions/.test(note), `the filter help's note does not name both tools: ${note}`);
           await frame.click('#search-help [data-insert="has:pr"]');
           assert((await frame.$eval('#q', (el) => el.value)) === 'has:pr ', 'clicking has:pr does not put it in the search box');
           await expectSeeds(frame, [AUTH], 'the has:pr filter from the help');

@@ -1,16 +1,44 @@
 // Pure parsing of Claude Code session logs (~/.claude/projects/<project>/<sessionId>.jsonl).
 // No VS Code imports here so it can be unit-tested with plain Node.
 
-import { fileAccess, filePathOf, isCommitCommand, isShellTool } from './tools';
+import { fileAccess, filePathOf, isCommitCommand, isShellTool, SkillCalls } from './tools';
 import { UsageCollector, UsageSummary } from './usage';
 import { answerLoggedAsk, ASK_TOOL_NAME, LoggedAsk, loggedAsk } from './loggedQuestions';
 import { LoggedPlan, loggedPlan, PLAN_TOOL_NAME, settleLoggedPlan } from './loggedPlans';
 import { denialNote, isUserDenial } from './denyMessages';
+import { IdeContext, ideContextPlaceholder, splitIdeContext } from './editorContext';
 
 export type TitleSource = 'custom' | 'ai' | 'prompt' | 'command' | 'none';
 
 /** Which tool wrote the session log. */
 export type SessionSource = 'claude' | 'copilot-cli' | 'vscode-chat';
+
+/**
+ * GitHub Copilot CLI only (SA-371): two facts about the models a session's account refused, kept apart so that a chat
+ * made again between a refusal and the first Auto turn after it still knows of the refusal.
+ */
+export interface AutoOnlyState {
+  /** A model other than Auto was refused, and no turn has gone through on a model other than Auto since. */
+  explicitRefused: boolean;
+  /** A turn has gone through on Auto since that refusal. */
+  autoWorked: boolean;
+}
+
+/**
+ * Whether the account may allow only Auto (SA-371): a model other than Auto was refused, an Auto turn has gone through
+ * since, no other model has, and Auto is not among the models known refused (`refused`, any case).
+ */
+export function autoOnlyHolds(state: AutoOnlyState | undefined, refused: Iterable<string> | undefined): boolean {
+  if (!state?.explicitRefused || !state.autoWorked) {
+    return false;
+  }
+  for (const m of refused ?? []) {
+    if (m.trim().toLowerCase() === 'auto') {
+      return false;
+    }
+  }
+  return true;
+}
 
 export interface SessionInfo {
   /** Raw session id, as the source's own resume command takes it. */
@@ -37,6 +65,7 @@ export interface SessionInfo {
   /** Messages received from other Claude sessions (agent teams). */
   peerMessageCount: number;
   firstPeerMessage?: { from: string; text: string };
+  /** Its pull request: Claude Code's `pr-link` record, or a Copilot CLI `gh pr create` that printed one. */
   prUrl?: string;
   prNumber?: number;
   prRepository?: string;
@@ -46,6 +75,24 @@ export interface SessionInfo {
   agent?: string;
   version?: string;
   model?: string;
+  /**
+   * GitHub Copilot CLI only: the model the session was last set to run on, as picked (`auto` included), from its last
+   * `session.model_change` (`newModel`), else `session.start` (`selectedModel`). Not `model`, which is the model that
+   * answered (with `auto`, the one Copilot picked). Chat here's model picker starts on it (SA-334).
+   */
+  selectedModel?: string;
+  /**
+   * GitHub Copilot CLI only: the models its `session.error` records say Copilot CLI refused on this account, less any a
+   * turn ran under after the refusal; unset when there are none. A chat here never goes back to one of them after a
+   * refusal (SA-368).
+   */
+  refusedModels?: string[];
+  /**
+   * GitHub Copilot CLI only (SA-371): a model other than Auto was refused and no turn ran under one after it, and
+   * whether a turn has run under Auto since. Unset when no such refusal stands. `autoOnlyHolds` reads from it whether
+   * the account may allow only Auto, which Chat here's model picker says.
+   */
+  autoOnlyState?: AutoOnlyState;
   /**
    * Claude Code only: the permission mode the session last ran in, as the CLI names it (`default`, `acceptEdits`,
    * `plan`, `auto`, `dontAsk`, `bypassPermissions`, or a name this build does not know), from the `permissionMode` its
@@ -59,11 +106,11 @@ export interface SessionInfo {
   searchText: string;
   /** Tokens, cost, context and cache state; undefined when the log records no API usage. */
   usage?: UsageSummary;
-  /** Files its tools wrote or edited, for the `file:` search filter (Claude Code only). */
+  /** Files its tools wrote or edited, for the `file:` search filter (Claude Code and Copilot CLI). */
   changedFiles?: string[];
-  /** Skills it loaded, for the `skill:` search filter (Claude Code only). */
+  /** Skills it invoked, for the `skill:` search filter (Claude Code and Copilot CLI). */
   skills?: string[];
-  /** Successful `git commit` runs, for `has:commits` (Claude Code only). */
+  /** Successful `git commit` runs, for `has:commits` (Claude Code and Copilot CLI). */
   commitCount?: number;
 }
 
@@ -79,6 +126,12 @@ export type TranscriptPart =
       input: string;
       /** The input's short string fields (paths, commands, skill names…), for the insights sidebar. */
       args?: Record<string, string>;
+      /**
+       * A `skill` call whose log names the skill differently from `args.skill`: the name the `skill:` search filter
+       * counts it under (a Copilot CLI plugin skill as `<plugin>:<skill>`, from its `skill.invoked` record). The
+       * details panel lists the skill under this name; `args`, `hint` and `input` stay as logged.
+       */
+      skillName?: string;
       /** For edit-style tools: the replaced and replacement text. */
       diff?: { before: string; after: string };
       /**
@@ -136,6 +189,8 @@ export interface TurnStats {
   outputTokens: number;
   /** From the prompt to the last reply before the next prompt. */
   durationMs?: number;
+  /** 'copilot': `cost` is estimated from the AI credits Copilot CLI logged, not Claude API prices. */
+  pricing?: 'copilot';
 }
 
 export interface TranscriptEntry {
@@ -143,7 +198,7 @@ export interface TranscriptEntry {
   timestamp?: string;
   /** On a subagent entry: the reply, as text parts. */
   parts: TranscriptPart[];
-  /** On a user prompt: what the reply to it cost (Claude Code only). */
+  /** On a user prompt: what the reply to it cost (Claude Code, and Copilot CLI where its log itemizes requests). */
   turn?: TurnStats;
   /**
    * On a user prompt: typed while Claude was mid-turn and folded into that turn, so it has no cost of its own
@@ -161,6 +216,11 @@ export interface TranscriptEntry {
    * the coordinator (Claude Code only).
    */
   relayed?: true;
+  /**
+   * On a user prompt: the file and lines its IDE context blocks named (Chat here's editor context, or the official
+   * Claude Code extension's), shown as chips under the bubble rather than as text (Claude Code only).
+   */
+  context?: IdeContext[];
   /**
    * On an assistant entry: a reply from another branch of the conversation. Two Claude Code processes wrote to the
    * same session at once, and this reply, logged after the other process's later prompts, is shown under the prompt it
@@ -183,10 +243,17 @@ export interface TranscriptEntry {
     stopped?: true;
   };
   /**
-   * On a user prompt: where each of its images sits in the log, in the order sent (Claude Code only). The bytes stay
-   * in the log; the transcript reads one when its thumbnail comes into view (readLoggedImages).
+   * On a user prompt: where each of its images sits in the log, in the order sent (Claude Code; Copilot CLI since
+   * SA-341, see LoggedImage's `copilot`). The bytes stay in the log; the transcript reads one when its thumbnail comes
+   * into view (readLoggedImages).
    */
   images?: LoggedImage[];
+  /**
+   * On a slash command the user typed: the skill it loaded, by name ("ship-change" for `/ship-change …`), when the
+   * next record is the skill's load (see isTypedSkillLoad). Built-ins such as /clear load none. Copilot CLI sets it
+   * from a `user-invoked` `skill.invoked` record (see parseCopilotTranscript).
+   */
+  typedSkill?: string;
 }
 
 /** Where one image block of a prompt is in the session's log, without its bytes. */
@@ -209,6 +276,25 @@ export interface LoggedImage {
   mediaType: string;
   /** The image's size in bytes, from its base64 length; 0 when the block has no base64 data. */
   bytes: number;
+  /**
+   * A Copilot CLI prompt's image attachment (SA-341), where the fields above mean: `line`, `offset`, `length` and
+   * `uuid` are the line and `id` of the record holding the bytes (a `session.binary_asset`, or the prompt's own
+   * `user.message` for an inline blob), or `length` 0 when the log holds none; `block` is the attachment's index in the
+   * prompt's `attachments`; `bytes` is the logged `byteLength`, or 0 when unknown.
+   */
+  copilot?: CopilotImageSource;
+}
+
+/** Where a Copilot CLI prompt image's bytes are: in the log, at the file the attachment names, or both. */
+export interface CopilotImageSource {
+  /** The prompt's `user.message` line, counted from 0, which with `block` names the thumbnail. */
+  prompt: number;
+  /** The `assetId` of the `session.binary_asset` record at `line` that holds the bytes. */
+  assetId?: string;
+  /** The bytes are in the attachment itself (`type: "blob"` with `data`), on the prompt's own line. */
+  inline?: true;
+  /** The file the attachment named, read when the log does not hold the bytes (an absolute path). */
+  path?: string;
 }
 
 /**
@@ -312,7 +398,7 @@ export const LOGGED_IMAGE_TYPES: readonly string[] = ['image/png', 'image/jpeg',
 const BASE64_DATA = /^[A-Za-z0-9+/]*={0,2}$/;
 
 /** The bytes a base64 string decodes to. */
-function base64Size(data: string): number {
+export function base64Size(data: string): number {
   const pad = data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0;
   return Math.max(0, Math.floor((data.length * 3) / 4) - pad);
 }
@@ -362,7 +448,18 @@ export function imageFromLogLine(lineText: string, image: LoggedImage, maxBytes 
   const source = Array.isArray(content) && content[image.block]?.type === 'image' ? content[image.block].source : undefined;
   const mediaType = source?.media_type;
   const data = source?.data;
-  if (source?.type !== 'base64' || typeof mediaType !== 'string' || !LOGGED_IMAGE_TYPES.includes(mediaType) || typeof data !== 'string') {
+  if (source?.type !== 'base64') {
+    return undefined;
+  }
+  return base64ImageUri(mediaType, data, maxBytes);
+}
+
+/**
+ * A `data:` URI for base64 image data as logged, or undefined when the type is not one the transcript draws, or the
+ * data is empty, not well-formed base64, or decodes to more than `maxBytes`.
+ */
+export function base64ImageUri(mediaType: unknown, data: unknown, maxBytes = Infinity): string | undefined {
+  if (typeof mediaType !== 'string' || !LOGGED_IMAGE_TYPES.includes(mediaType) || typeof data !== 'string') {
     return undefined;
   }
   if (!data || data.length % 4 !== 0 || base64Size(data) > maxBytes || !BASE64_DATA.test(data)) {
@@ -442,8 +539,11 @@ const NOISE_PATTERNS = [
 ];
 
 type Classified =
-  /** `images`: how many image blocks the prompt carries. */
-  | { kind: 'prompt'; text: string; images?: number }
+  /**
+   * `images`: how many image blocks the prompt carries. `context`: the file and lines its IDE context blocks named
+   * (editorContext.ts), which are not in `text`.
+   */
+  | { kind: 'prompt'; text: string; images?: number; context?: IdeContext[] }
   | { kind: 'command'; text: string }
   | { kind: 'noise' };
 
@@ -462,29 +562,40 @@ export function marksImages(text: string): boolean {
 
 /**
  * Classifies a user message's content as a real prompt, a slash command, or noise. A prompt of images alone is a
- * prompt whose text is the images' placeholder.
+ * prompt whose text is the images' placeholder. The IDE context blocks the official Claude Code extension and Chat here
+ * send (`<ide_selection>`, `<ide_opened_file>`, as whole text blocks) are not the prompt's text: they come back as
+ * `context`. A prompt of those blocks alone is one whose text names what they hold, as for images.
  */
 export function classifyUserContent(content: unknown): Classified {
   let raw: string;
   let images = 0;
+  let context: IdeContext[] = [];
   if (typeof content === 'string') {
     raw = content;
   } else if (Array.isArray(content)) {
     if (content.some((p) => p && p.type === 'tool_result')) {
       return { kind: 'noise' };
     }
-    raw = content
+    const split = splitIdeContext(content);
+    context = split.context;
+    const blocks = split.rest as any[];
+    raw = blocks
       .filter((p) => p && p.type === 'text' && typeof p.text === 'string')
       .map((p) => p.text as string)
       .join('\n');
-    images = content.filter((p) => p && p.type === 'image').length;
+    images = blocks.filter((p) => p && p.type === 'image').length;
   } else {
     return { kind: 'noise' };
   }
 
   const text = raw.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim();
+  const withContext = (c: Classified): Classified => (c.kind === 'prompt' && context.length ? { ...c, context } : c);
   if (!text) {
-    return images ? { kind: 'prompt', text: imagesLabel(images), images } : { kind: 'noise' };
+    return images
+      ? withContext({ kind: 'prompt', text: imagesLabel(images), images })
+      : context.length
+        ? { kind: 'prompt', text: ideContextPlaceholder(context), context }
+        : { kind: 'noise' };
   }
 
   if (text.startsWith('<command-name>') || text.startsWith('<command-message>')) {
@@ -497,7 +608,31 @@ export function classifyUserContent(content: unknown): Classified {
   if (NOISE_PATTERNS.some((re) => re.test(text))) {
     return { kind: 'noise' };
   }
-  return images ? { kind: 'prompt', text, images } : { kind: 'prompt', text };
+  return withContext(images ? { kind: 'prompt', text, images } : { kind: 'prompt', text });
+}
+
+const SKILL_LOAD = /^Base directory for this skill:/;
+
+/**
+ * True for the record Claude Code writes when the user types a skill as `/name`: logged right after the command's own
+ * record, it is a `user` record with `isMeta` (and `turnCompanion`) and no `sourceToolUseID`, whose first text starts
+ * "Base directory for this skill:". A skill Claude loads with the Skill tool writes the same text but carries the
+ * call's `sourceToolUseID`, and a built-in command (/clear, /model, /init) or a bundled skill writes no such line.
+ * Seen on Claude Code 2.1.290 to 2.1.330; see docs/dev/claude-stream-json.md.
+ */
+export function isTypedSkillLoad(r: any): boolean {
+  if (r?.type !== 'user' || !r.isMeta || r.sourceToolUseID) {
+    return false;
+  }
+  const content = r.message?.content;
+  const first = Array.isArray(content) ? content.find((p) => p?.type === 'text') : undefined;
+  const text = typeof content === 'string' ? content : typeof first?.text === 'string' ? first.text : '';
+  return SKILL_LOAD.test(text);
+}
+
+/** The skill a typed command names: "ship-change" for "/ship-change looks good". */
+export function commandSkillName(command: string): string {
+  return command.split(/\s/)[0].replace(/^\//, '');
 }
 
 const PEER_MESSAGE = /<cross-session-message\b([^>]*)>([\s\S]*?)(?:<\/cross-session-message>|$)/;
@@ -710,7 +845,7 @@ export function parseQueuedPrompt(r: any): string | undefined {
  * parseQueuedPrompt's prompt, with how many images it carries. A line written to stream-json with image blocks is
  * logged with `prompt` as that block list, text and images, not as a string (Claude Code 2.1.332, SA-143).
  */
-function queuedPrompt(r: any): { text: string; images?: number } | undefined {
+function queuedPrompt(r: any): { text: string; images?: number; context?: IdeContext[] } | undefined {
   const a = r?.type === 'attachment' && !r.isMeta ? r.attachment : undefined;
   if (!a || a.type !== 'queued_command' || a.commandMode !== 'prompt' || a.isMeta || (typeof a.prompt !== 'string' && !Array.isArray(a.prompt))) {
     return undefined;
@@ -837,9 +972,13 @@ export function parseSession(
   const assistantIds = new Set<string>();
   const changedFiles = new Set<string>();
   const skills = new Set<string>();
+  /** A slash command the user typed, until the next user or assistant record says whether it loaded a skill. */
+  let pendingCommand: string | undefined;
   /** Ids of `git commit` tool calls, counted once their result comes back without an error. */
   const commitCalls = new Set<string>();
   let commitCount = 0;
+  /** Skill tool calls, counted once their result comes back without an error. */
+  const skillCalls = new SkillCalls();
   const usage = new UsageCollector();
   /** Hand-backs already added to the search text, by delivery. */
   const handbacks = new HandbackDeliveries();
@@ -959,6 +1098,9 @@ export function parseSession(
       }
       continue;
     }
+    // A typed skill is a command whose very next user or assistant record is the skill's load.
+    const command = pendingCommand;
+    pendingCommand = undefined;
     if (!info.cwd && typeof r.cwd === 'string') {
       info.cwd = r.cwd;
     }
@@ -1006,9 +1148,7 @@ export function parseSession(
             if (file) {
               changedFiles.add(file);
             }
-            if (name === 'Skill' && typeof p.input.skill === 'string') {
-              skills.add(p.input.skill);
-            }
+            skillCalls.call(p);
             if (isShellTool(name) && typeof p.input.command === 'string' && isCommitCommand(p.input.command) && typeof p.id === 'string') {
               commitCalls.add(p.id);
             }
@@ -1018,14 +1158,26 @@ export function parseSession(
       continue;
     }
 
-    if (commitCalls.size && Array.isArray(r.message?.content)) {
+    if ((commitCalls.size || skillCalls.size) && Array.isArray(r.message?.content)) {
       for (const p of r.message.content) {
-        if (p?.type === 'tool_result' && commitCalls.delete(p.tool_use_id) && !p.is_error) {
+        if (p?.type !== 'tool_result') {
+          continue;
+        }
+        if (commitCalls.delete(p.tool_use_id) && !p.is_error) {
           commitCount++;
+        }
+        // A skill counts once it loaded: not an unknown one, a call a hook or the user refused, or one still running.
+        const skill = skillCalls.result(p);
+        if (skill !== undefined) {
+          skills.add(skill);
         }
       }
     }
     if (r.isMeta) {
+      if (command && isTypedSkillLoad(r)) {
+        skills.add(commandSkillName(command));
+        continue;
+      }
       const handback = parseAgentMessage(r);
       if (handback) {
         if (!handbacks.isRepeat(handback)) {
@@ -1049,6 +1201,7 @@ export function parseSession(
       }
     } else if (c.kind === 'command') {
       firstCommand ??= c.text;
+      pendingCommand = c.text;
     }
     if (c.kind !== 'noise') {
       queuedPrompts.clear();
@@ -1643,6 +1796,8 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
   const cutTurns = new Set<string>();
   /** Prompts queued mid-turn since the last typed prompt, so a user record repeating one shows once. */
   let queuedEntries: TranscriptEntry[] = [];
+  /** A slash command's entry, until the next user or assistant record says whether it loaded a skill. */
+  let pendingCommand: { entry: TranscriptEntry; text: string } | undefined;
   /**
    * Shows an entry for a turn: at the end when it is the latest turn, as before; otherwise right after what is already
    * shown for that turn (before the next prompt), so an answer from the other branch sits under its own question.
@@ -1749,6 +1904,11 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
     index?.add(r);
     if (!r || typeof r !== 'object' || (r.isSidechain && !options.sidechain)) {
       continue;
+    }
+    // A typed skill is a command whose very next user or assistant record is the skill's load.
+    const command = pendingCommand;
+    if (r.type === 'user' || r.type === 'assistant') {
+      pendingCommand = undefined;
     }
     const group = rewound && typeof r.uuid === 'string' ? rewound.get(r.uuid) : undefined;
     if (group) {
@@ -1925,6 +2085,9 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
           parts.push({ kind: 'text', text: imagesLabel(queued.images) });
         }
         const entry: TranscriptEntry = { role: 'user', timestamp: r.timestamp ?? r.attachment?.timestamp, parts, queued: true };
+        if (queued.context) {
+          entry.context = queued.context;
+        }
         if (queued.images) {
           const where = () => {
             const offset = byteAt(lineStart);
@@ -1945,6 +2108,10 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
       continue;
     }
     if (r.isMeta && !(options.sidechain && isCoordinatorMessage(r))) {
+      if (command && isTypedSkillLoad(r)) {
+        command.entry.typedSkill = commandSkillName(command.text);
+        continue;
+      }
       const peer = parsePeerRecord(r);
       const entry = peer ? peerEntry(peer, r.timestamp) : undefined;
       if (entry) {
@@ -2026,9 +2193,15 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
     }
     const entry: TranscriptEntry = repeated ?? { role: 'user', timestamp: r.timestamp, parts };
     if (!repeated) {
+      if (c.kind === 'prompt' && c.context) {
+        entry.context = c.context;
+      }
       entries.push(entry);
       if (c.kind === 'prompt' && typeof r.uuid === 'string' && r.uuid && !r.isSidechain && !r.isMeta) {
         entry.uuid = r.uuid;
+      }
+      if (c.kind === 'command') {
+        pendingCommand = { entry, text: c.text };
       }
     }
     // Where the images are, so the transcript can draw them when they come into view.

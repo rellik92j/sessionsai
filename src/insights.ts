@@ -3,7 +3,7 @@
 // No VS Code imports here so it can be unit-tested with plain Node.
 
 import { TranscriptEntry, TranscriptPart, TurnStats } from './sessionParser';
-import { COMMIT_LINE, commitSubject, fileAccess, filePathOf, isCommitCommand, isShellTool } from './tools';
+import { COMMIT_LINE, PR_URL, commitSubject, fileAccess, filePathOf, isCommitCommand, isPrCreateCommand, isShellTool, skillCallLoaded } from './tools';
 
 export { commitSubject } from './tools';
 
@@ -55,7 +55,10 @@ export interface SessionInsights {
   pullRequests: string[];
   /** The todo list as the session last left it. */
   todos: Todo[];
-  /** Skills Claude loaded with the Skill tool, with how often. */
+  /**
+   * Skills loaded successfully with the Skill tool (a call with an error result, or none yet, is left out) or typed by
+   * the user as /name (Claude Code and Copilot CLI), with how often.
+   */
   skills: { name: string; count: number }[];
   /** Slash commands typed as prompts ("/model", "/start-change …"), by name. */
   commands: { name: string; count: number }[];
@@ -73,8 +76,6 @@ export interface SessionInsights {
   prompts: { index: number; text: string; turn?: TurnStats }[];
   failedTools: number;
 }
-
-const PR_URL = /https:\/\/github\.com\/[^\s/]+\/[^\s/]+\/pull\/\d+/g;
 
 function bump<T extends { count: number }>(map: Map<string, T>, key: string, make: () => T): T {
   let v = map.get(key);
@@ -238,6 +239,11 @@ export function collectInsights(entries: TranscriptEntry[]): SessionInsights {
       if (cmd) {
         bump(commands, cmd[1], () => ({ name: `/${cmd[1]}`, count: 0 }));
       }
+      // A skill the user typed as /name counts as a skill too, as well as a command.
+      const typed = e.typedSkill;
+      if (typed) {
+        bump(skills, typed, () => ({ name: typed, count: 0 }));
+      }
       if (text) {
         prompts.push({ index, text, turn: e.turn });
       }
@@ -280,9 +286,13 @@ export function collectInsights(entries: TranscriptEntry[]): SessionInsights {
         }
       }
 
-      if (name === 'skill' && p.args?.skill) {
-        const skill = p.args.skill;
-        bump(skills, skill, () => ({ name: skill, count: 0 }));
+      if (name === 'skill') {
+        // Only a load that came back without an error counts: not an unknown skill, a refused call or one still running.
+        // A Copilot CLI plugin skill is listed as `<plugin>:<skill>`, the name the `skill:` filter uses.
+        if (skillCallLoaded(p)) {
+          const skill = p.skillName ?? p.args!.skill;
+          bump(skills, skill, () => ({ name: skill, count: 0 }));
+        }
       } else if ((name === 'agent' || name === 'task') && (p.args?.description || p.args?.subagent_type)) {
         const agentId = p.id ? runs.get(p.id) : undefined;
         const bg = (!!p.id && background.has(p.id)) || /^Async agent launched\b/.test(p.result?.text ?? '');
@@ -311,7 +321,7 @@ export function collectInsights(entries: TranscriptEntry[]): SessionInsights {
             unresolved.add(subject);
           }
         }
-        if (/\bgh\s+pr\s+create\b/.test(command)) {
+        if (isPrCreateCommand(command)) {
           for (const url of p.result.text.match(PR_URL) ?? []) {
             pullRequests.add(url);
           }

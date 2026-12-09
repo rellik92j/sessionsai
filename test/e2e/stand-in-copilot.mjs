@@ -9,6 +9,16 @@
 // exactly as it came on stdin), `tool` (a call and whether it was allowed), `turn-end`, `exit`. Stop kills the process,
 // so a stopped turn has no `turn-end` and no `exit`; its pid is gone.
 //
+// `help config` prints a short list of models (SA-334), and `--model=e2e-refused`, or the unlisted e2e-typed-refused
+// (SA-355), fails as a model the account does not have, before the message is taken. As with Copilot CLI, the session
+// stays set to it, so a later turn with no --model fails too (SA-357); a turn that passes --model writes a
+// session.model_change to the log. A `--reasoning-effort=` on a turn that runs on Auto (SA-338) fails the same way,
+// with Copilot CLI's plain-text refusal on stderr, noting `effort-refused`.
+//
+// With no `--resume=` (New Session, Chat Here, SA-336) it starts a new session, as Copilot CLI 1.0.123 does in prompt
+// mode: a new id, its session-state folder, and a `session.start` naming it (with `selectedModel`, the --model passed
+// or auto) in place of `session.resume`; the `result` line names it too. A refused --model still makes the session.
+//
 // Scripts, picked by a word in the message:
 //   "hold"         holds the message HOLD_MS before taking it (no user.message yet), noting `holding` once it waits,
 //                  as a copilot still starting up has not taken its message; then plays the slow reply
@@ -17,7 +27,7 @@
 //                  then the slow reply
 //   anything else  a slow reply: REPLY_LINES lines, one every LINE_MS
 
-import { appendFileSync, existsSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 
@@ -25,9 +35,21 @@ const REPLY_LINES = 12;
 const LINE_MS = 450;
 const HOLD_MS = 30_000;
 const MODEL = 'copilot-stand-in';
+/** What `help config` lists under `model`. */
+const HELP_MODELS = ['e2e-model-one', 'e2e-model-two', 'e2e-refused'];
+/**
+ * The `--model`s this "account" does not have: the turn fails at once, as Copilot CLI's did (docs/dev/copilot-chat.md).
+ * e2e-typed-refused is not in HELP_MODELS: it is typed in the picker's Other model… box (SA-355).
+ */
+const REFUSED_MODELS = ['e2e-refused', 'e2e-typed-refused'];
+/** What a session with no model recorded is set to, as Copilot CLI's own default (`auto` on the test account). */
+const DEFAULT_MODEL = 'auto';
 
 const args = process.argv.slice(2);
-const sessionId = (args.find((a) => a.startsWith('--resume=')) ?? '').slice('--resume='.length);
+const resumed = (args.find((a) => a.startsWith('--resume=')) ?? '').slice('--resume='.length);
+/** A turn with no --resume starts a new session (SA-336). */
+const newSession = !resumed && args.includes('--output-format') && args[0] !== 'help';
+const sessionId = resumed || (newSession ? randomUUID() : '');
 const eventsFile = process.env.SESSIONSAI_E2E_EVENTS;
 const logFile = path.join(process.env.COPILOT_HOME ?? '', 'session-state', sessionId, 'events.jsonl');
 const writesAllowed = args.includes('--allow-all-tools') || args.includes('--allow-tool=write');
@@ -38,8 +60,32 @@ function note(event, extra = {}) {
   }
 }
 
-note('start', { args });
-if (!sessionId || !existsSync(logFile) || !args.includes('--output-format')) {
+// `copilot help config` (SA-334): the model picker's list, under the `model` setting as Copilot CLI prints it. The text
+// is a short synthetic one; only the shape is Copilot CLI's.
+if (args[0] === 'help' && args[1] === 'config') {
+  note('help', { args });
+  process.stdout.write(
+    [
+      'Configuration Settings:',
+      '',
+      '  `logLevel`: log level for CLI; defaults to "default".',
+      '',
+      '  `model`: AI model to use for Copilot CLI; can be changed with /model command or --model flag option.',
+      ...HELP_MODELS.map((m) => `    - "${m}"`),
+      '',
+      '  `contextTier`: context window tier for tiered-pricing models (e.g., "default" or "long_context").',
+      '',
+    ].join('\n'),
+  );
+  process.exit(0);
+}
+
+note('start', { args, ...(newSession ? { newSession: true } : {}) });
+if (newSession) {
+  mkdirSync(path.dirname(logFile), { recursive: true });
+  writeFileSync(path.join(path.dirname(logFile), 'workspace.yaml'), `id: ${sessionId}\ncwd: ${process.cwd()}\n`);
+}
+if (!sessionId || (!newSession && !existsSync(logFile)) || !args.includes('--output-format')) {
   process.stdout.write(`Error: No session, task, or name matched '${sessionId}'.\n`);
   note('refused', { args });
   process.exit(1);
@@ -107,6 +153,81 @@ function editCall(turnId, interactionId, originatingMessageId) {
   note('tool', { name: 'apply_patch', allowed: writesAllowed });
 }
 
+/**
+ * The model the session is set to: the log's last session.model_change, else session.start's selectedModel, else
+ * DEFAULT_MODEL. Copilot CLI 1.0.122 puts it in session.resume's `selectedModel`, and a turn with no --model runs on it.
+ */
+function sessionModel() {
+  if (!existsSync(logFile)) {
+    return DEFAULT_MODEL;
+  }
+  let selected;
+  for (const line of readFileSync(logFile, 'utf8').split('\n')) {
+    try {
+      const r = JSON.parse(line);
+      if (r.type === 'session.model_change' && r.data?.newModel) {
+        selected = r.data.newModel;
+      } else if (r.type === 'session.start' && r.data?.selectedModel) {
+        selected = r.data.selectedModel;
+      }
+    } catch {
+      // Not a record.
+    }
+  }
+  return selected ?? DEFAULT_MODEL;
+}
+
+// The model this turn runs on: the --model passed, which Copilot CLI writes to the log as a session.model_change
+// (source "startup") at once, before it knows whether the account has it; else the session's own.
+const model = (args.find((a) => a.startsWith('--model=')) ?? '').slice('--model='.length);
+const before = sessionModel();
+const resume = () =>
+  emit('session.resume', { resumeTime: new Date().toISOString(), selectedModel: before, context: { cwd: process.cwd() }, alreadyInUse: false, sessionWasActive: false });
+const modelChange = () => {
+  if (model && model !== before) {
+    emit('session.model_change', { previousModel: before, newModel: model, source: 'startup' });
+  }
+};
+// How a turn opens: a new session's session.start (its model is the --model passed, with no model_change after it),
+// else a resume and the change to a --model passed.
+const opening = () => {
+  if (newSession) {
+    emit('session.start', {
+      sessionId,
+      version: 1,
+      producer: 'copilot-agent',
+      copilotVersion: '0.0.0-stand-in',
+      startTime: new Date().toISOString(),
+      selectedModel: model || DEFAULT_MODEL,
+      context: { cwd: process.cwd() },
+      alreadyInUse: false,
+    });
+  } else {
+    resume();
+    modelChange();
+  }
+};
+
+// A model the account does not have, as Copilot CLI 1.0.122 does it (docs/dev/copilot-chat.md, SA-357): the change to it
+// is written all the same, then a `session.error` naming it, exit code 1, and the message never taken (no
+// user.message). The session stays set to it, so a later turn with no --model is refused the same way.
+if (REFUSED_MODELS.includes(model || before)) {
+  opening();
+  emit('session.error', { errorType: 'query', message: `Execution failed: Model "${model || before}" is not available.` });
+  note('model-refused', { model: model || before, passed: !!model });
+  process.exit(1);
+}
+
+// A reasoning effort on Auto, which takes none (SA-338): Copilot CLI 1.0.123 opens the session, then prints the refusal
+// as plain text on stderr and exits 1, before the message is taken. The text is Copilot CLI's wording.
+const effort = (args.find((a) => a.startsWith('--reasoning-effort=')) ?? '').slice('--reasoning-effort='.length);
+if (effort && (model || before) === 'auto') {
+  opening();
+  note('effort-refused', { effort, model: model || before });
+  process.stderr.write(`Error: Model "auto" does not support reasoning effort configuration (requested: "${effort}").\n`, () => process.exit(1));
+  await new Promise(() => undefined);
+}
+
 let input = '';
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', (d) => (input += d));
@@ -117,7 +238,7 @@ process.stdin.on('end', async () => {
   }
   note('turn-start', { text: input });
   const interactionId = randomUUID();
-  emit('session.resume', { resumeTime: new Date().toISOString(), context: { cwd: process.cwd() }, alreadyInUse: false, sessionWasActive: false });
+  opening();
   const messageId = randomUUID();
   emit('user.message', { content: input, transformedContent: input, messageId, delivery: 'idle', interactionId, turnId: '0' });
   emit('assistant.turn_start', { turnId: '0', interactionId, agentMode: 'interactive' });

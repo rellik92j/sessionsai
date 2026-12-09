@@ -5,7 +5,8 @@ winget) on 2026-11-26, with throwaway sessions in a scratch folder.
 
 ## One process per message
 
-Copilot CLI has no long-lived streaming input like Claude Code's stream-json mode, so each message runs:
+Prompt mode has no long-lived streaming input like Claude Code's stream-json mode, so each message runs (two long-lived
+modes do exist; see "Long-lived modes: ACP and the SDK runtime" below):
 
 ```
 copilot --resume=<session id> --output-format json --stream on [allowances]
@@ -26,6 +27,52 @@ in the session's folder, with the message written to its stdin and stdin then cl
 - An unknown session id exits with code 1 and prints `Error: No session, task, or name matched '<id>'.` as plain text,
   not JSON.
 
+## A new session (SA-336)
+
+**New Session, Chat Here (GitHub Copilot CLI)** opens a tab with no session (a stand-in `copilot-cli:new-…` key) and
+starts nothing until the first message. That message runs the same command with no `--resume`:
+
+```
+copilot --output-format json --stream on [allowances] [--model=<id>]
+```
+
+Checked against GitHub Copilot CLI 1.0.123 on Windows, 2026-12-08, in a throwaway folder, with two turns (2 premium
+requests): the first as above with `--model=auto` and the prompt on stdin, the second with `--resume=<id>` of the id
+the first named.
+
+- **The first line names the session.** stdout began with `session.start`, whose `data.sessionId` was the new
+  session's folder name under `session-state/`, and the log's own first record was the same `session.start`. It also
+  had `selectedModel` (`auto`), `copilotVersion`, `startTime` and `context`. Then came `session.info`,
+  `session.auto_mode_resolved`, `instruction.update` and `user.message`, as on a resume, and the `result` line at the
+  end named the same `sessionId`.
+- **The resume appended to it.** The second turn's stdout had `session.resume`, its `result` named the same id, its
+  reply showed it had the first turn's context, and the log then held both `user.message` records. No second session
+  folder was made.
+- **A refused `--model` still makes a session** (SA-357, above): `session.start` with the refused model, then
+  `session.error` and exit code 1, and no `user.message`.
+
+So the chat (`CopilotChat`, with no `sessionId`) takes the id from `session.start`, or else from the `result` line,
+checks it with `unsafeCopilotSessionId`, and binds it **only once the session has taken the message** (`user.message`
+seen). From then on every turn passes `--resume=<id>`, and the tab takes the session from the model (`adopt`, as for
+a new Claude Code session). A first turn refused before the message is taken binds nothing, and the next message
+starts afresh: resuming that empty session would keep the refused model as its model and be refused again. The empty
+session folder such a turn leaves is hidden like any session with no prompts or replies. An id that
+fails `unsafeCopilotSessionId` is not taken; the tab says why, and the next message starts afresh too.
+
+A first turn stopped with Stop can take the message late: its kill's exit goes unheard for `KILL_WAIT_MS`, the chat
+stops waiting for it, and the process then prints `user.message` (more likely on macOS and Linux, where SIGTERM has a
+grace period). If no later turn has started by then, the chat binds that turn's session as it would have on time
+(`session.start`'s id, else its `result` line's, through the same check), so the next message resumes it rather than
+starting a second session. The same holds for a stopped first turn that took the message in time but had not named
+its session when the chat stopped waiting (no `session.start`): its `result` line, read late or at its exit, binds the
+tab. Once a later turn has started, it started a session of its own, and the stopped one's is left alone.
+
+The tab finds the new session among every loaded session, not only those the sidebar's source chips show, so it takes
+the session even with the Copilot CLI chip off; the sidebar then just doesn't list it.
+
+Left behind by the check: the session folder, the run's two `~/.copilot/logs/process-*.log` files and the throwaway
+folder were deleted afterwards; `~/.copilot/session-store.db` (binary) may still list the session.
+
 ## The JSON output
 
 `--output-format json` writes one JSON object per line: the session's own event records (the shapes `events.jsonl`
@@ -40,11 +87,280 @@ that the log does not keep. `--stream on` (the default) adds the deltas. What th
 | `assistant.tool_call_delta` (ephemeral) | A tool call while its input streams, by `toolCallId`. |
 | `assistant.message` | The finished text and `toolRequests`; its `id` is in the log. `arguments` is an object, or a string for a custom tool such as `apply_patch`. |
 | `tool.execution_start`, `tool.execution_complete` | The call's state: `success`, or `error.code` `"denied"` when it needed approval. |
-| `session.error` | Shown as an error. |
+| `session.error` | Shown as an error. One that names the turn's `--model` as not available puts the model picker back (below). |
 | `result` | Last line: `sessionId`, `exitCode`, and usage totals that are running totals for the session, not this turn. |
 
 Everything else (`session.mcp_*`, `session.skills_loaded`, `model.call_*`, `session.usage_checkpoint`,
-`assistant.idle`, ...) is skipped, as is any type the chat does not know and any line that is not JSON.
+`assistant.idle`, ...) is skipped, as is any type the chat does not know and any line that is not JSON. The usage the
+log records is read from `events.jsonl` afterwards, as for any session (next section).
+
+## Usage records (SA-340)
+
+`src/copilotUsage.ts` reads a session's tokens and an estimated cost from three record types in `events.jsonl`.
+`parseCopilotSession` gives the result as `info.usage` (a `UsageSummary` with `pricing: 'copilot'`), and
+`parseCopilotTranscript` sets each typed prompt's `turn`. Checked on the eight local sessions (keys and numbers only)
+from Copilot CLI 1.0.92, 1.0.93 and 1.0.122, with 1.0.123 on the PATH, against GitHub's models-and-pricing docs.
+
+| Log | `session.usage_record` | `session.usage_checkpoint` | `session.shutdown` |
+|---|---|---|---|
+| 1.0.92 | none | yes | totals at the top level: `totalPremiumRequests`, `totalNanoAiu`, `tokenDetails`, `modelMetrics`, `currentModel`, `currentTokens` |
+| started on 1.0.93, resumed later | yes, but none in the first segment | yes | the same, plus `accountingSnapshot` after the first segment |
+| 1.0.122 | yes, the main agent's and subagents' | yes | the same, with `accountingSnapshot` |
+
+**`session.usage_record`**, one per API request, under `data.usage`:
+
+- `model`, `initiator` (`user`, `agent`, `sub-agent`), `interactionType` (`conversation-agent`, `conversation-subagent`).
+  A subagent's request also has `agentId` on the record and its own `accounting.sourceSessionId`. Subagents have no
+  `session-state` folder of their own, so nothing is counted in two sessions.
+- `inputTokens` is the whole prompt, cache reads and writes included. Uncached input is `inputTokens - cacheReadTokens -
+  cacheWriteTokens`, which equals the `input` row of `tokenDetails`. `outputTokens`, `reasoningTokens`.
+- `copilotUsage.totalNanoAiu`: what the request cost in nano AI credits (1e9 per AI credit). GitHub prices an AI credit
+  at $0.01, so dollars are `nanoAiu / 1e11`. `copilotUsage.tokenDetails[]` has one row per token type (`input`,
+  `cache_read`, `cache_write`, `output`) with `tokenCount` and the rate (`costPerBatch` nanoAiu per `batchSize` tokens);
+  the rows add up to `totalNanoAiu`. Two requests were checked against the published per-token rates and matched exactly.
+- `cost` is the premium-request multiplier, not money: 1 on every request seen, the agent's and subagents' included.
+  Premium requests are the sum of `cost` over `initiator: "user"` requests, which matches `totalPremiumRequests`.
+- `maxPromptTokens`, the model's prompt limit (the Context tile's limit). `cacheExpiresAt`, about the send time plus
+  the cache's lifetime; absent on a request that used no cache, and on the subagent requests seen.
+- `reasoningEffort`, `duration`, `accounting { sourceSessionId, sequence, usageId }`.
+
+The logged rate is not always what GitHub bills: one model was logged at its list rate while the docs gave a
+promotional rate, and the docs' discounts for Auto and Fusion are not in the figure. So the figure is shown as
+**Estimated cost**, with a note that plan allowances, promotional prices and discounts are not taken off.
+
+**`session.usage_checkpoint`**: `totalNanoAiu` and `totalPremiumRequests`, running totals for the whole session across
+resumes, and `modelCacheState[] { modelId, cacheExpiresAt, cacheTtlSeconds }` (1800 seconds on every log seen). On the
+1.0.122 session the records' nanoAiu, subagents included, add up exactly to the last checkpoint. On the session started
+on 1.0.93, the checkpoint is above the records by exactly the first segment's checkpoint.
+
+**`session.shutdown`**: the same running totals, plus `tokenDetails { input, cache_read, cache_write, output }` and
+`modelMetrics` per model (`requests { count, cost }`, `totalNanoAiu`). On 1.0.93 and later these grow across resumes.
+
+How they are combined:
+
+- Records are counted once, keyed by `accounting.sourceSessionId` and `sequence`, else `usageId`, else the record `id`.
+  No record seen was repeated or carried `checkpoint: true`; the key is there in case one is.
+- A checkpoint or shutdown total above what the records so far add up to is a stretch of the log with no records (a
+  1.0.92 log, or a 1.0.93 first segment): the difference is added as a gap. Credits from the checkpoint or shutdown,
+  tokens from the shutdown's `tokenDetails`, requests from `modelMetrics`. A gap's cost goes on the model the checkpoint
+  names, or the one whose `modelMetrics` total is furthest above what it has counted, and shows as **Not split by type**
+  in the breakdown. A total below what is counted adds nothing, so nothing counts twice.
+- **Risk:** no 1.0.92 log on this machine was resumed, so it is not known whether a 1.0.92 shutdown's totals are for the
+  session or for one segment. If they are per segment, a resumed 1.0.92 session undercounts (each later segment's total
+  sits below what is already counted). It never double counts.
+- **Order:** the gap fill assumes a checkpoint comes after the per-request records it totals, as in every log checked
+  (on the 1.0.122 and 1.0.93 sessions, the records up to each checkpoint add up to it, less the first segment's gap). If
+  a future CLI wrote the checkpoint first, the request it already includes would be added as a gap at the checkpoint and
+  then again from its own record, so it would count twice.
+- A log with no records, and totals of zero or none, has no usage: the session shows no figures rather than $0.
+- Per prompt: the main agent's requests from a typed prompt to the next one, with the time from the prompt to the last
+  main `assistant.message` or `assistant.turn_end`. Subagent requests are left out, as for Claude Code. A prompt whose
+  requests fall in a gap gets no figure.
+- Context: the last main request's `inputTokens` against its `maxPromptTokens`. Cache: the later of that request's
+  `cacheExpiresAt` and the checkpoint's `modelCacheState` for its model, less the TTL, gives the last-request time.
+- Not used: `aiCreditsStatus`, `currentTokens`, `systemTokens`, `conversationTokens`, `toolDefinitionsTokens`,
+  `codeChanges`, `accountingSnapshot`, `promptCacheBreakState`.
+- The chat's `result` line carries the session's running `usage.premiumRequests`; the chat does not read it for figures.
+
+What a Copilot CLI session's usage does not change: the Claude API month spend (`monthly` is empty, and `monthSpend`
+counts Claude Code sessions only), keep-warm (Claude Code only), the message box's handoff suggestion (`composerData`
+reads context and cache for Claude Code sessions only), and the 1M model pick (`peakContext` is not set).
+
+## What the search filters read from the log (SA-337)
+
+`parseCopilotSession` (`src/copilotCliParser.ts`) fills the same facts the Claude Code parser does for `file:`,
+`skill:` and `has:`, from `events.jsonl` (record shapes seen in Copilot CLI 1.0.117 logs):
+
+- **Changed files.** A tool call (from `assistant.message` `toolRequests`, or a `tool.execution_start` not announced
+  there) that `fileAccess` in `src/tools.ts` counts as a write or edit adds its `path`. `apply_patch` takes the patch
+  itself as a string argument, so its files come from the `*** Add File:` / `*** Update File:` / `*** Delete File:` /
+  `*** Move to:` lines (`patchFiles`). A `tool.execution_complete` that changed files lists them in
+  `fileEdits: [{ path, kind }]`, which is added too. As in Claude Code, a request counts whether or not it succeeded.
+- **Commits.** A shell call (`bash`, `powershell`) whose `command` runs `git commit`, counted when its
+  `tool.execution_complete` has no `success: false` and no `error`.
+- **Pull request.** A shell call running `gh pr create` that succeeded: the first `github.com/<owner>/<repo>/pull/<n>`
+  address in its own output (`result.content`, then `result.detailedContent`) sets `prUrl`, `prNumber` and
+  `prRepository`, so the card's badge and **Open Pull Request** work as they do for Claude Code's `pr-link` record. A
+  failed call, or one with no address in its output, sets nothing.
+- **Skills.** A skill the session *used*, never one it only had available. See the next section for the records.
+
+## Skill records (SA-354)
+
+Checked on 2026-12-07 against GitHub Copilot CLI 1.0.122 on Windows 11, in a throwaway folder with one project skill
+(`.github/skills/<name>/SKILL.md`), default model (`auto`), two prompts in one session (`-p`, then `--resume … -p`),
+`--allow-all-tools`. The field lists below come from that log; the parts marked *schema only* come from the
+`schemas/session-events.schema.json` and `copilot-sdk/generated/session-events.d.ts` shipped in the 1.0.121 package.
+
+**What the log held, in order, for each use:**
+
+1. `assistant.message` with a `toolRequests` entry `{ toolCallId, name: "skill", arguments: { skill: "<name>" } }`.
+2. `tool.execution_start` `{ toolCallId, toolName: "skill", arguments: { skill }, turnId, model }`.
+3. `tool.execution_complete` `{ toolCallId, success: true, result: { content: "Skill \"<name>\" loaded successfully. …" },
+   toolTelemetry: { properties: { skillSource, found: "true", skillNameHash }, restrictedProperties: { skillName },
+   metrics: { skillContentLength, … } }, … }`.
+4. The first use in the session: `skill.invoked` `{ name, path, content, allowedTools, source, description, trigger,
+   model, invokedAtTurn }`. `content` is the whole SKILL.md body. A later use of the same body: `skill.invoked_ref`,
+   the same fields with `contentId: "sha256:…"` and `contentLength` in place of `content`. Neither carries a
+   `toolCallId`.
+5. `skill.context_delivered_ref` `{ interactionId, source: "skill-<name>", contentId, prefix, suffix }`: the wrapper
+   text given to the model. Both uses in the probe gave the `_ref` form. *Schema only:* `skill.context_delivered`,
+   the same record with the text inline. The schema says neither is an invocation.
+
+**What was not in the log:** `session.skills_loaded`. The schema marks it `ephemeral: true`, "not persisted to the
+session event log on disk"; it lists the resolved skills (`skills[]: { name, description, source, userInvocable,
+enabled, … }`), so it is the *available* list and only shows on the `--output-format json` stream.
+
+**`trigger`:** both uses in the probe were `agent-invoked`. In `-p` mode a prompt that starts with `/<skill>` is not a
+slash command: `user.message.content` holds the text as typed and the model calls the `skill` tool. `user-invoked` (a
+`/name` typed in the interactive CLI, which makes no tool call) was seen later in a real interactive session; see
+"Typed skills" below. *Schema only:* `context-load` (a skill preloaded because a custom agent is configured with it)
+and `checkpoint: true` on an event (a replayed copy). An event may carry `agentId` (a subagent's); the interactive
+session had it on a subagent's records.
+
+**What `parseCopilotSession` counts for `skill:`:**
+
+- `skill.invoked` and `skill.invoked_ref`, by `data.name`, unless `trigger` is `context-load`: a skill preloaded for
+  a custom agent was not chosen for the session's work. A missing `trigger` counts.
+- A tool call named `skill`, by its `arguments.skill` only, once its `tool.execution_complete` has no
+  `success: false`, no `error`, and no `toolTelemetry.properties.found` of `"false"`. Copilot CLIs before the
+  `skill.invoked` record (1.0.117 logs had none) still match this way. The names go into one set, so a tool call and
+  its `skill.invoked` are one use. A call with a blank `skill` counts nowhere, even with a `name` beside it (SA-376):
+  no real log has a `skill` call that names its skill by `name` alone, so that shape needs a real log before either
+  `skill:` or the details panel reads it.
+- A plugin's skill (a record with a string `pluginName`) counts under the name a user types: `<plugin>:<skill>`, or
+  just `<plugin>` when the skill has its plugin's name. A tool call's name for it (the short name, `<plugin>:<skill>`,
+  or the record's own `name`, any letter case) is the same use and is not counted again. A record with no
+  `pluginName`, or one that is not a string, counts by `name` as before. See the next section.
+- *Unverified:* how a skill name that was not found is recorded. The probe never asked for a missing skill, and the
+  1.0.122 skill tool runs in native code. `success: false` + `error` is assumed, and `found: "false"` (the probe's
+  successful loads had `found: "true"`) is treated as a failure too. If the CLI reports a missing skill some other
+  way, with `success: true`, that call still counts.
+- Not `session.skills_loaded`, `skill.context_delivered` or `skill.context_delivered_ref`.
+
+The details panel (`collectInsights` over `parseCopilotTranscript`) follows the same rule for `skill` tool calls
+(SA-370): `parseCopilotTranscript` marks a `skill` call whose `found` is `"false"` (or `false`) as an error even with
+`success: true`, and the panel lists only calls with a result that is not an error. Claude Code's `Skill` calls
+follow it too, in the panel and for `skill:`.
+
+Not seen: a real `context-load` record.
+
+## Plugin skill records (SA-361)
+
+Checked on 2026-12-08 against GitHub Copilot CLI 1.0.122 on Windows 11, in a throwaway folder with a local plugin
+loaded with `--plugin-dir` (nothing installed). The plugin's `plugin.json` was `{ name, description, version,
+skills: "skills" }`, with two skills under `skills/<folder>/SKILL.md`: one with its own name, and one with the
+plugin's name. Model `auto`, two prompts in one session (`-p`, then `--resume … -p`), `--allow-all-tools`.
+
+**What the log held**, per use, is the same five records as a project skill, with these differences:
+
+- `skill.invoked`: `name` is the skill's **short** name (its frontmatter `name`), with no plugin prefix. `source` is
+  `"plugin"`, and `pluginName` and `pluginVersion` (from `plugin.json`) sit beside it. `path` is the SKILL.md under
+  the plugin folder.
+- The `skill` tool call's argument is the short name too (`arguments: { skill: "<short>" }`). The skill list the model
+  is shown (`<available_skills>` in the system message) gives plugin skills by their short names, so that is what it
+  copies.
+- `tool.execution_complete`: `toolTelemetry.properties.skillSource: "plugin"`, and
+  `restrictedProperties: { skillName: "<short>", pluginName, pluginVersion }`.
+- A skill with the plugin's name was logged the same way: `name` and the argument were both the plugin's name.
+
+So in 1.0.122 the tool call and the record agree. The CLI's own code (the `/skills` dashboard in `cli-main.js`) still
+allows a plugin skill's `name` or command name to carry the `<plugin>:` prefix, and matches a skill under any of its
+name, its short name and `<plugin>:<short>`. The parser does the same, so a prefix on either side still counts once.
+A user types a plugin skill as `/<plugin>:<skill>` (just `/<plugin>` when the skill has the plugin's name), and that
+is the name `skill:` holds. Because `skill:` matches part of a name, `skill:<short>` and `skill:<plugin>` find it too.
+
+The records carry no `toolCallId`, so the parser cannot pair a record with its tool call, and it drops a tool call's
+name for the whole session, not per use. A non-plugin skill seen only as a tool call, with no record, is therefore
+dropped when the same session recorded a plugin skill with that short name. In 1.0.122 every successful use writes a
+record, so this does not happen there; a CLI that skips records would need a second look.
+
+**The details panel (SA-373)** lists a skill under the `skill` call's `args.skill`, which for a plugin skill is the
+short name. To list it under the name `skill:` uses, `parseCopilotTranscript` pairs each `skill.invoked` /
+`skill.invoked_ref` record with a call by position: 1.0.122 writes the record right after its call's
+`tool.execution_complete`, so a record takes the latest successful `skill` call not yet paired whose argument is one of
+the record's spellings (`copilotSkillSpellings`, the same set `skill:` drops a call's name for). When the record has a
+`pluginName`, the call gets `skillName = copilotSkillName(name, pluginName)`, and `collectInsights` reads
+`skillName ?? args.skill`; the call's arguments stay as logged. Two rules decide which call a record takes:
+
+- **The latest matching call, not the oldest.** This is what keeps the project `doctor` and the plugin
+  `note-kit:doctor` apart in the plugin fixture: the plugin `doctor` record follows the second `doctor` call, so it
+  renames that call, and the first stays `doctor`. The two are two rows, as in `skill:`. The choice also matters when
+  an earlier same-name call has no record of its own (a 1.0.117-style log, or a dropped record): the record still
+  renames its own call, not the earlier one.
+- **A record with no `pluginName` still takes its call.** In the fixture each record already follows its own call, so
+  this rule changes nothing there. It matters when a project skill's call and record are followed by a plugin record
+  for the same name with no call of its own: that record then finds no call left and renames nothing, instead of
+  renaming the project call.
+
+`user-invoked` records (no call) and `context-load` records are not paired. The plugin name comes from the record only,
+not from the completion's `restrictedProperties.pluginName`: with no record, `skill:` has the call's name, so the panel
+keeps it too. With a CLI that writes the record before its call completes, the record finds no call to pair and the
+call keeps its short name, as before.
+
+Not seen: a plugin skill typed as `/<plugin>:<skill>` in the interactive CLI (`-p` has no slash commands), so the
+`user-invoked` record's `name` for one is unverified; a prefixed `name` is handled either way.
+
+## Typed skills (SA-359, SA-364)
+
+Checked on 2026-12-08 against GitHub Copilot CLI 1.0.122 on Windows 11, in a real interactive session where the user
+typed a project skill as `/<name> …` (record keys and order only; no text kept). What the log held:
+
+- The `skill.invoked` record: `{ name, path, content, disableModelInvocation, source: "project", description,
+  trigger: "user-invoked", invokedAtTurn }`. No `pluginName`, `arguments`, `allowedTools`, `toolCallId`,
+  `interactionId`, `turnId`, `agentId` or `checkpoint`.
+- **Order:** the record came *before* the `user.message` whose `content` is the `/<name> …` text, a few records
+  earlier. The prompt before it had already been answered. Between them: a subagent's records (a `task` call's
+  subagent), starting with an agent-sourced `user.message` (`source: "agent-<session id>"`, and the record-level
+  `agentId` the subagent's other records carry too), then `session.resume`, the record, the `task` call's
+  `tool.execution_complete` and `subagent.completed`, and then the prompt.
+- No hidden `user.message` with `source: "skill-<name>"`, and no `skill` tool call for the typed skill.
+
+Not seen: a skill picked through a UI affordance with no prompt behind it, a typed plugin skill, and `skill.invoked_ref`
+for a typed skill (the session typed it once).
+
+**What `parseCopilotTranscript` does for the details panel:** a model-loaded skill is already in the panel's Skills
+list through its `skill` tool call. A `user-invoked` skill makes no tool call, so the transcript sets `typedSkill` on
+its prompt, the same field Claude Code's typed `/name` sets. The schema's `user-invoked` means "explicit user action,
+such as via a slash command or UI affordance". The record carries no id that ties it to its prompt (only
+`invokedAtTurn`, a projected message count), so the match is by position and kept narrow:
+
+- Only `trigger: "user-invoked"` with a non-empty string `name`, and not on an event with `agentId` or
+  `checkpoint: true`. The name is the one a user types, `copilotSkillName(name, pluginName)`, as `skill:` has it.
+- It goes to the latest prompt if nothing has answered it yet, otherwise it is held for the next prompt. One skill
+  per prompt. The real order above takes the second path.
+- A prompt is a `user.message` with no `agentId` and no `source`. The schema describes `user.message.source` as
+  "e.g. `skill-pdf` for hidden skill injection" and also lists `agent-<agent-id>` for an inter-agent prompt. A
+  `skill-` one is not shown at all (see the next section); an `agent-` one still shows as a message.
+- If the same turn (up to the next prompt) also has a successful `skill` call for that skill, the prompt's
+  `typedSkill` is dropped, so one use counts once. The call's name is `skillName ?? args.skill`, compared trimmed and
+  case-insensitively with the typed skill's `copilotSkillSpellings`. A failed call (`skillCallLoaded` is false)
+  counts nowhere, so it leaves the typed skill in place. The real session logged no such call; this is a guard.
+
+A held skill with no prompt after it is not listed. A UI pick with no prompt of its own, if the CLI writes one, would
+be attached to the next prompt; the real session had none to check against.
+
+## Hidden skill injections: not shown (SA-363)
+
+**Schema only.** The 1.0.122 session-events schema says `user.message.source` is the "Origin of this message, used for
+timeline filtering and attribution (e.g., `skill-pdf` for hidden skill injection or `agent-<agent-id>` for an
+inter-agent prompt)". No log seen so far has a `user.message` with a `skill-` source; the real typed-skill session
+above had none.
+
+If one turns up, its `content` is the skill's text, which the user never typed. `isHiddenSkillMessage` in
+`copilotCliParser.ts` (a `source` that starts with `skill-`, trimmed) keeps it out of everything a prompt feeds:
+
+- `parseCopilotSession`: not in `promptCount`, `firstPrompt`/`lastPrompt` (so not the title when workspace.yaml has
+  no name or summary), or the search text.
+- `parseCopilotTranscript`: no entry at all, not even a system note. So it is not in the details panel's prompts,
+  the transcript panel's prompt count, a handoff, or per-prompt usage, and it never takes a typed skill. The skill is
+  still listed with the prompt that typed it (`typedSkill`, above), as Claude Code's typed `/name` is: its own
+  injected "Base directory for this skill:" record is dropped the same way.
+- `CopilotLive.applyCopilot`: it never takes the running bubble's id, whatever order it comes in.
+
+Every other `source` is left as it was: `session-memory-rollover` has empty `content` and was never shown, and an
+`agent-<id>` message is real text sent to the session, so it still shows and still counts as a prompt in the session
+facts. A CLI that tagged the typed `/name …` line itself with a `skill-` source would lose that prompt; check this
+again if a log ever shows a `skill-` source on a `user.message`.
 
 ## Images: not sent (SA-74)
 
@@ -65,6 +381,33 @@ session refuses a pasted or dropped image with a note in the box, and sends noth
 
 Sending them would also need the image written to a file first, which the chat does not do today. Until a run with a
 model that takes images shows it working, the box says plainly that only Claude Code sessions take images.
+
+## Images in the log (SA-341)
+
+Checked against GitHub Copilot CLI 1.0.123 on 2026-12-08, in a throwaway folder and session, deleted afterwards: a
+100-byte PNG sent with `--attachment`, the prompt on stdin, `--output-format json`. The bundled
+`schemas/session-events.schema.json` of 1.0.93 through 1.0.123 has the same fields.
+
+- **The bytes are in the log.** Before the prompt, a `session.binary_asset` record:
+  `data: { assetId: "sha256:…", type: "image", mimeType: "image/png", byteLength, data: "<base64>" }`.
+- **The attachment points at it.** The `user.message` has
+  `attachments: [{ type: "file", path, displayName, assetId, mimeType, byteLength }]`. The schema says `assetId`,
+  `mimeType` and `byteLength` are set "when the file's bytes are interned to an asset (post-resize for images)", and
+  `omittedReason` (`too_large`, `asset_unavailable`, `unsupported_format`) when they are not. SA-74's 1.0.116 record had
+  only `type`, `path` and `displayName`.
+- **A blob attachment** (`type: "blob"`, `mimeType`, inline `data` or an `assetId`) is in the schema, likely for a
+  pasted image. No log seen so far has one.
+
+The transcript (`parseCopilotTranscript`, `copilotPromptImages`) keeps a prompt's image attachments on `entry.images`:
+a file attachment whose `mimeType` is an image, or with none whose path ends in `.png`, `.jpg`, `.jpeg`, `.gif` or
+`.webp`, and a blob whose `mimeType` is an image. Other attachments (text files, folders, selections) are left out, as
+are a subagent's (`agentId`). The thumbnail reads the bytes from the asset's line, checked by record `id` and
+`assetId`, or from the blob on the prompt's own line. When the log has none, it reads the attached file: an absolute
+local path (never a UNC or device path such as `\\host\share\…`, `//host/…`, `\\?\…` or `\\.\…`, which could open a
+network connection) with one of those extensions, at most 20 MB, and starting with a PNG, JPEG, GIF or WebP signature.
+It is read through one open handle, at most 20 MB and one byte, so a file that grows meanwhile is refused. The webview
+gets only a `data:` URI, so it needs no file access. The interactive CLI's paste label in `content` is not known; if it
+names the image, the transcript shows it beside the thumbnail.
 
 ## `/clear`: sent as a message, same session (SA-129)
 
@@ -155,6 +498,185 @@ So an `@` menu in Copilot CLI tabs could insert `@path ` for any path without wh
 reference the model then opens. A path with a space in it cannot be mentioned at all. The user chose to offer the menu
 without those paths (SA-318, top of this section).
 
+## Picking the model (SA-334)
+
+Checked against GitHub Copilot CLI 1.0.117 (plan step) and 1.0.122 (build) on Windows, 2026-12-07, with no model call:
+only `--help`, `help config` and, at 1.0.117, an ACP `initialize` and `session/new` whose two empty session folders were
+deleted. Nothing was left under `~/.copilot`: `help config` writes no log and no session.
+
+**Where the list comes from.** Copilot CLI has no command or flag that lists the models an account can use. `--model
+<model>` takes any id ("use 'auto' to let Copilot pick automatically"). `copilot help config` lists the values its `model`
+setting takes, one `- "<id>"` line each under the line that starts `` `model`: `` (32 ids at 1.0.117, 35 at 1.0.122:
+claude-\*, gpt-\*, mai-code-\*, gemini-\*, grok-\*, kimi-\*). That is the catalog of the CLI build, **not** what the
+account has: the Images check above had `claude-haiku-4.5` and others from it refused on the test account. ACP
+`session/new` offers only `mode` and `allow_all` config options, and `~/.copilot` caches no model list. So the picker
+offers Default (no `--model`), Auto (`--model=auto`) and that catalog, and says the account may not have every entry.
+`src/copilotModels.ts` reads it once per window per copilot executable, keeps only ids `isCopilotModel` takes, and falls
+back to Default, Auto and the session's own model when the read fails or finds no list. A list that was read is kept for
+the window. A failed read is kept for 60 s (`COPILOT_MODELS_RETRY_MS`); the first request for the list after that reads
+it once more, with the fallback still shown, so a slow first start of copilot recovers without a window reload.
+
+**The id on the command line.** A turn may run through cmd.exe (an npm `.cmd` shim), so `--model=<id>` is passed only
+for ids of letters, digits, `.`, `_` and `-` (`isCopilotModel`). A turn whose model fails that check starts no process,
+and the tab says why.
+
+**Where the picker starts.** A session's `model` (what `parseCopilotSession` gave before) is the model that answered,
+which with `auto` is the one Copilot picked (`mai-code-2-flash`, say); passing that back would pin it. The picker starts
+on `selectedModel` instead: the last `session.model_change`'s `newModel`, `auto` included, else `session.start`'s
+`selectedModel`. The logs read for SA-334 (1.0.117 and 1.0.122) had a `session.model_change` (`source: "startup"`, or
+`cause: "initial_resolution"`) at each start, and no `selectedModel` on `session.start`; a session started in prompt mode
+at 1.0.122 has it on `session.start` instead (SA-357, below). A change to a model Copilot CLI then refused does not
+count (below).
+
+**A refused model.** A turn that passed `--model=X`, failed, and printed an error (a `session.error`, or plain text)
+that names X and says it is not available counts as refused (`refusesModel`). So does a turn that passed no `--model`
+whose error names the model the session is set to (its `session.resume`'s `selectedModel`). Because Copilot CLI keeps a
+refused model as the session's (below), going back to Default would be refused the same way: the chat goes back to the
+model of its last turn that went through (unless that is the model refused now, say one the account has lost since),
+else the model the session was set to before the refused turn (that turn's `session.resume` `selectedModel`), unless
+another was picked meanwhile, and says so. Default only when neither is known,
+and then the notice says to pick another model if the next message is refused too. A message the turn never took goes
+back to the box as for any failed turn. The session parser leaves a refused model out of `selectedModel` (and `model`),
+so a tab opened later does not start on it. It goes back to the setting the session was on just before the refused
+change: an earlier change no turn ran under (a `/model` and a quit, say) still counts, as it would at the end of the log.
+Whether `/model` with no turn writes a `session.model_change` at all is not checked.
+
+**A model the account has lost since (SA-367).** A model a turn ran under can be refused later. A resume with no
+`--model` then writes no `session.model_change`, only `session.resume` `{ selectedModel: X }` and the refusing
+`session.error` (below). When such an error refuses the setting a turn already ran under, and no unconfirmed change is
+left to blame, the parser goes back one step in the chain of settings turns ran under (all of X's places in it go), or
+to `auto` if the session never ran on anything else; `model` stays the model that last answered. If the setting
+refused is `auto` itself and nothing else ran, the setting is left unset (Default), since `auto` would be refused again.
+A `--model=X` refused after turns ran under X drops both the change and X the same way. That this pair reaches the
+session log is inferred from SA-357, which saw it on stdout for a plain resume (and saw the refused `--model` records
+reach the log with the same ids); it was not seen in a log. A log without the pair parses exactly as before, so if the
+inference is wrong nothing changes. `refusesModel` matches the model as a whole id, case-insensitive: a refusal of
+`gpt-5-mini` or `gpt-5.1` is no refusal of `gpt-5`, since Copilot model ids are often prefixes of each other. It takes
+terminal colour (CSI) sequences out of the text first. When the text has the `Model "<id>" is not available` phrase,
+only the ids quoted in it count, so a refusal that suggests another model by name does not refuse that one; text
+without the phrase falls back to the whole-id search. Limits: a
+model the account gets back later is not picked up until a `session.model_change` names it again, because
+`selectedModel` does not follow `session.resume`'s `selectedModel`. And the step back to `auto` is taken before anything
+shows that Auto is refused too: a new tab opened then starts on `auto`, and only if a later refusal of `auto` reaches the
+log does the setting go to unset as above (until then the chat's own refused-model path handles it).
+
+**Never back to a model known to be refused (SA-368).** If Auto is refused too, the `--model=auto` turn's
+`session.resume` says the session is on X, the model refused before, and going back to X would only be refused again.
+So the chat keeps the models it knows are refused: those the log's `session.error` records refused (the parser's
+`refusedModels`, checked against each unconfirmed change, the setting, and the last `session.resume` `selectedModel`;
+the tab passes them to the chat), and each one the chat itself sees refused. A model leaves the set once a turn goes
+through on it, in the log or in the chat, so a model the account gets back is usable again. After a refusal the chat goes
+back neither to its last good turn's model nor to the session's earlier model when that one is in the set; with neither
+left it goes to Default, and the notice names the model refused earlier and asks for another pick, without the "if the
+next message is refused too" hedge (the session now keeps the model just refused). The rule applies to any refused
+model, not only `auto`.
+
+**A hint when only Auto works (SA-371).** SA-357's test account allowed only Auto. The model picker says the account
+may allow only Auto (a note row above the list, which the listbox names in `aria-describedby`, and a tooltip line; the
+list itself is unchanged) while three things hold: a model other than `auto` was refused, a turn has gone through on
+`auto` since, and no turn has gone through on another model since. Auto known refused turns it off.
+
+The state is two facts kept apart, `AutoOnlyState` (`explicitRefused`: a refusal stands; `autoWorked`: an Auto turn
+went through since), and `autoOnlyHolds` reads the hint from them and the refused models. Keeping them apart means a
+chat made again between a refusal and the first Auto turn still knows of the refusal. The chat keeps them (a turn's
+model is its `--model`, else its `session.resume` `selectedModel`; a Default turn with neither counts for nothing) and
+tells the tab through `onAutoOnly` whenever either changes. The parser gives `SessionInfo.autoOnlyState` by the same
+rule over the log, where a turn is a `confirm` on the session's model, so a tab opened later on such a session shows
+the hint at once. That a refusal reaches the log was observed, not inferred: SA-357's run with 1.0.122 (below) saw a
+refused `--model` turn's records reach the log with the same ids as on stdout.
+
+Which side wins: the tab keeps its chat's last word with the time of the last record its copy of the log had when the
+turn the chat spoke of started (`lastTime`, noted from the chat's `onTurnStart`). The chat's word stands until a
+reload brings a record after that time. Such a reload has (some of) the chat's own turn in it, and anything else that
+ran on the session by then (a turn in a terminal resume, say), so from then on the newer log wins: the tab drops its
+word, a chat it still has takes the log's state (`syncAutoOnly`), and its next chat starts from the log. Taking the
+time at the turn's start, not when the chat speaks, matters because the chat speaks only once its process has closed,
+and the log reload is a 1.5 s trailing debounce: a terminal's turn that reached a reload while the process was still
+closing would otherwise count as older than the chat's word. A reload in the middle of the chat's own turn can make
+the hint follow the log for a moment; the turn's last records put it right. Comparing the log's state instead would
+miss a chat's turn and a terminal's that land before one reload and leave the state as it was before both. The tab's
+word is also dropped when the tab shows another session.
+
+### What a refused model and a plain resume do (SA-357)
+
+Checked with one throwaway session against GitHub Copilot CLI 1.0.122 on Windows, 2026-12-08, in prompt mode (`copilot
+[--resume=<id>] --output-format json --stream on [--model=<id>]`, message on stdin, read-only). It cost 2 premium
+requests: a refused model costs none (`result.usage.premiumRequests` does not rise; it is the session's running total,
+not the turn's). The session folders, the temp folder and the run's `~/.copilot/logs/process-*.log` files were deleted
+afterwards; `~/.copilot/session-store.db` still lists the sessions.
+
+The test account's plan had one model (`session.auto_mode_resolved` `availableModels: ["mai-code-2-flash"]`), and
+every explicit `--model` was refused, including `mai-code-2-flash` itself, `mai-code-1.1-flash`, `gpt-6-luna` and
+`gemini-3.8-flash`, which Auto had answered with in earlier sessions. Only `auto` went through. So "refused" here may
+also mean "this plan only allows Auto", which the message does not tell apart.
+
+**A refused `--model` on a resume.** stdout, in order (ephemeral records left out): `session.resume` (its
+`selectedModel` is the session's model before this turn), `session.model_change` `{ previousModel: <before>, newModel:
+X, source: "startup" }`, a second `session.model_change` `{ previousModel: X, newModel: X, reasoningEffort: "medium",
+source: "startup" }` (only the first time X is set), then `session.error` `{ errorType: "query", message: "Execution
+failed: Model \"X\" is not available.", originatingMessageId }`, `assistant.idle` (ephemeral) and `result` with
+`exitCode: 1`; the process exits with 1 and writes nothing to stderr. There is no `user.message`: the message is never
+taken. The log gets the same records with the same ids (not the ephemeral ones), then `session.shutdown`. So **the
+refused model is written to the log as the session's model**, and the next `session.resume` says `selectedModel: X`.
+The wording is the same for an id no catalog has (`gpt-example-9`) and a catalog model the account lacks
+(`claude-haiku-4.5`).
+
+**A refused `--model` on a new session** (no `--resume`): `session.start` with `selectedModel: X` (and no
+`session.model_change`), `session.info`, `session.error` as above, `result` `exitCode: 1`. The session folder is made
+all the same, with no `user.message` in it.
+
+**A resume with no `--model` keeps the session's model**, whatever it is: after a refused `--model=claude-haiku-4.5`,
+a plain `--resume` printed `session.resume` `{ selectedModel: "claude-haiku-4.5" }` and was refused at once with the
+same error, no `session.model_change`. No `model` setting was in `~/.copilot/config.json`, so the setting did not
+come into it; whether a `model` setting overrides the session's on resume is not checked. A resume with `--model=auto`
+then went through: `session.model_change` (`previousModel: "claude-haiku-4.5"`, `newModel: "auto"`), then
+`session.auto_mode_resolved`, `user.message` and the reply.
+
+**What reaches stdout.** On a turn that goes through, stdout carries the log's records with the same ids, so
+`session.auto_mode_resolved` (`chosenModel`) and `assistant.message` (`model`) are there as in the log, on a new
+session and on a resume alike; stdout adds ephemeral records such as `session.tools_updated` `{ model }`,
+`model.call_start` `{ model }` and `model.call_final_result` `{ model }`. In prompt mode at 1.0.122, a new session's
+`session.start` has `selectedModel` (`auto` for `--model=auto`) and no `session.model_change` follows it; the
+`session.model_change` at each start noted above comes from other ways of starting.
+
+**Not checked:** a third paid turn (a plain resume after the `--model=auto` turn, to see the session stay on `auto`)
+was refused by the agent's permission system and not run. That a plain resume keeps the session's model is shown by the
+refused case above.
+
+## Picking the reasoning effort (SA-338)
+
+Checked against GitHub Copilot CLI 1.0.123 on Windows, 2026-12-08.
+
+**The flag.** `--reasoning-effort <level>` takes `none`, `minimal`, `low`, `medium`, `high`, `xhigh` and `max`;
+`copilot --help` says the supported levels depend on the model. The `=` form parses. A value outside the list is
+refused by the argument parser before anything starts (plain text, `invalid value 'x' for '--reasoning-effort
+<level>'`). `copilot help config` lists a setting `effortLevel` with the same levels; unset, a model runs at its own
+default, "medium for most models". The interactive `/model` picker steps through each model's levels, but nothing
+lists which levels a model has: not `help config`, not `help providers`, not ACP `session/new` (its config options are
+still only `mode` and `allow_all`), and nothing cached under `~/.copilot`.
+
+**Auto refuses every level.** `--model=auto --reasoning-effort=low` on a new session: stdout gets `session.start`
+(`selectedModel: "auto"`), then stderr plain text
+`Error: Model "auto" does not support reasoning effort configuration (requested: "low").`, exit code 1, and no
+`user.message`: the message is not taken. The same refusal on a `--resume` was not probed; it is expected to match.
+
+**Not checked.** The test account refuses every explicit model (as in SA-357), and the model check comes first
+(`gpt-6.2-sol` with `low` gives the `session.error` "Model ... is not available"). So which explicit models take which
+levels, and how a level a model lacks is reported, could not be checked. The chat assumes the same wording.
+
+**The logs already carry the level:** `session.model_change.reasoningEffort` and the usage records' `reasoningEffort`
+(`usage.effort`, see Usage records).
+
+**What the tab does.** An effort chip beside the model chip offers Default and the seven levels. A level goes as
+`--reasoning-effort=<level>` after `--model` (copilotChatArgs), from the next message; Default passes nothing, and a
+turn with `--model=auto` passes nothing whatever is picked (the chip is greyed out while the model chip is on Auto, and
+keeps the level for when another model is picked). Unlike a Claude Code tab, the chip starts on Default, never on the
+level the session last ran at, which is only marked **(last used)** in its list: with Auto as the user's own Copilot
+model, inheriting the level would make every turn fail. A failed turn whose error says the model "does not support
+reasoning effort" (stdout `session.error` or plain stderr, CSI sequences taken out) puts the chat back on Default
+effort, returns the message to the box, and says so in the tab; that covers a Default-model turn on an account whose
+own model is Auto. Continue in terminal does not pass the level (SA-388).
+
 ## Permissions
 
 In this mode Copilot CLI cannot ask. A tool call no rule allows is declined at once: the log records
@@ -187,3 +709,176 @@ Linux and macOS runners. It has not been checked with the real Copilot CLI on ei
 
 A run killed mid-reply left the log ending at `assistant.turn_start` with no `turn_end`; the next `--resume` of the
 session worked normally.
+
+## Continue in terminal (SA-335)
+
+Continue in terminal starts Copilot CLI as the terminal's own process, `<copilotCommand> --resume <id>` (with `--model <id>`
+only when the tab's model chip is on a model, picked or seeded, and the id passes `isCopilotModel`: an npm shim runs
+the terminal's process through cmd.exe too; `copilotTerminalArgs`), not typed into a shell as Resume does. Its exit ends the terminal, which is how
+the tab knows the session is free again. On Windows a bare `copilotCommand` is looked up on the PATH as `copilot.exe`,
+then as an npm `copilot.cmd` or `.bat` shim (`src/terminalCommand.ts`), and the full path is given to the terminal. The
+id is checked with `unsafeCopilotSessionId` first, as for Resume.
+
+Copilot CLI keeps no registry of running sessions with a busy or idle state, as Claude Code does. It does write
+`session-state/<id>/inuse.<pid>.lock` while it runs, but that says the session is open, not whether a turn is running.
+So **Back to chat here** types `/exit` at once, with no question. If the process is still up 10 s later, the tab says
+so and tells the user to let the reply finish or stop it in the terminal, then type `/exit` there.
+
+**Unverified (CLI 1.0.122, 2026-12-07):** what Copilot CLI does with `/exit` typed while a turn is running (whether it
+queues it, ignores it, or exits). `copilot help commands` lists `/exit`, and the e2e stand-in exits on it, but it has
+not been tried against a running turn of the real CLI.
+
+## Long-lived modes: ACP and the SDK runtime (SA-344)
+
+Chat here's prompt mode (above) cannot ask for approval, take a message into a running turn, or rewind. Copilot CLI has
+two other ways to be driven that keep one process per session and can. Checked against GitHub Copilot CLI 1.0.123 on
+Windows 11, 2026-12-08, in two throwaway folders: four sessions (two with no model call), four or five premium
+requests, model `auto` (which picked `mai-code-2-flash`). The probes were small Node scripts in a temp folder. The
+session folders, the six `~/.copilot/logs/process-*.log` files the runs wrote, the temp folders and the scripts were
+deleted afterwards; `~/.copilot/session-store.db` may still list the sessions.
+
+### The two modes
+
+- **ACP, `copilot --acp`.** Documented (`copilot --help`, `copilot help acp`): an Agent Client Protocol server over
+  stdio, newline-delimited JSON-RPC, meant for editors such as Zed and JetBrains IDEs. `initialize` (protocol version 1)
+  answered `loadSession: true`, `promptCapabilities { image: true, audio: false, embeddedContext: true }`,
+  `sessionCapabilities { close, list }`. `session/new` gave two config options, `mode` (Agent, Plan, Autopilot) and
+  `allow_all` (Manual, Assisted, Allow All; Manual by default), and the slash commands as `available_commands_update`.
+  No model list (as SA-334 found) and no `undo` or `rewind` command among them. `session/load` of an existing session
+  replayed it as `session/update` notifications (`user_message_chunk`, `tool_call`, `tool_call_update` with a `diff`
+  content block, `agent_message_chunk`), then answered with the config options. Copilot treats a client as automation
+  unless `clientCapabilities._meta["github.com/copilot"].interactive` is `true`; the probe sent `true`. A client can
+  also subscribe to `assistant.turn_start`, `assistant.idle` and `session.idle` through the same `_meta` (`events`),
+  which then arrive as `github.com/copilot/sessionEvent` notifications.
+- **The SDK runtime, `copilot --headless --stdio`.** Not in `copilot --help`. It is how `@github/copilot-sdk` (npm,
+  MIT, "TypeScript SDK for programmatic control of GitHub Copilot CLI via JSON-RPC", 1.0.34 at the time) drives the
+  CLI: `RuntimeConnection.forSpawnedStdio({ path })` spawns `copilot --headless --no-auto-update --stdio` and speaks
+  JSON-RPC with `vscode-jsonrpc` framing, protocol version 4 (`SDK_PROTOCOL_VERSION`, which "must match the version
+  expected by the Copilot runtime server"). Every session record reaches the client as a `session.event`
+  notification, the `events.jsonl` shapes plus ephemeral ones. The probe loaded the copy of the SDK that ships inside
+  the CLI install (`<copilot pkg>/<version>/copilot-sdk/index.js`), so SDK and runtime matched. The generated RPC types
+  mark about 2,750 items `@experimental`, including the send mode and the rewind calls used below.
+
+Both write the same `~/.copilot/session-state/<id>/events.jsonl` as prompt mode, so the sidebar and transcript readers
+see these sessions as they see any other. An ACP-made session was resumed by the SDK runtime and loaded again over ACP
+without trouble. Loading a session made in prompt mode was not tried.
+
+### Approval requests
+
+**Both ask, per tool call, and wait for the answer.** The prompt was "Create a file named hello.txt … containing just
+the word hi" in the Manual permission mode.
+
+- **ACP:** a `tool_call` update (`kind: "edit"`, `status: "pending"`, `rawInput` the `apply_patch` text), then an
+  agent-to-client request `session/request_permission` with `toolCall { toolCallId, title: "Create file", kind: "edit",
+  rawInput: { fileName, diff }, locations: [{ path }] }` and `options` `allow_once` ("Allow once"), `allow_always`
+  ("Always allow") and `reject_once` ("Deny"). Answering `{ outcome: { outcome: "selected", optionId: "allow_once" } }`
+  ran the edit; a `tool_call_update` followed with `status: "completed"` and a `diff` block (`path`, `oldText`,
+  `newText`). The log had `permission.requested` and `permission.completed` around the call, as in prompt mode.
+- **SDK runtime:** the session's `permissions.onRequest` handler got `{ kind: "write", toolCallId, intention: "Create
+  file", fileName, diff, newFileContents, canOfferSessionApproval: true, fileEdits: [{ after: { path, content } }] }`
+  and answered `{ kind: "approve-once" }`. The same `permission.requested` / `permission.completed` pair was logged.
+
+So an approval card with the file's diff, as Claude Code tabs have (SA-123), has what it needs in either mode. ACP also
+offers `ask_user` questions as `elicitation/create` form requests when the client advertises `elicitation.form`, and a
+Plan mode through the `mode` option; neither was run here.
+
+### Mid-turn input (Send now)
+
+- **ACP has none.** A second `session/prompt`, sent when the first turn's `tool_call` arrived (before its permission
+  request), **cancelled the running turn**: an `agent_message_chunk` "Info: Operation cancelled by user", and the first
+  `session/prompt` answered `stopReason: "cancelled"`. The log has an `abort` record (`reason: "user_abort"`), no
+  `tool.execution_complete` for the abandoned call, and then the second message as a `user.message` with
+  `delivery: "queued"`, which ran as a new turn: the model did the first task again (it asked for approval again) and
+  answered both. The session's running total was 2 premium requests after that, so the cancelled turn counted. That is
+  Stop-and-send, not Claude Code's Send now (claude-stream-json.md section 1), which hands the message to the running
+  turn at the next tool result.
+- **The SDK runtime has it.** `session.send({ prompt, mode: "immediate" })` ("`immediate` interjects during an
+  in-progress turn"), sent on the turn's `tool.execution_start`, was accepted at once. After the tool finished, the
+  next model call of the same turn (same `interactionId`, no abort) began with a `user.message` with
+  `delivery: "steering"`, and the turn's reply answered both messages. This matches Claude Code's Send now. The
+  ordinary `delivery` values seen were `idle` (sent while nothing ran) and `queued`.
+
+### Rewind and checkpoints
+
+- **ACP has none.** No method in `initialize`'s capabilities, and no `undo` or `rewind` among the commands
+  `session/new` lists, though `copilot help sessions` lists `/undo` (`/rewind`) for the interactive CLI ("Conversation
+  only" or "Conversation + files").
+- **The SDK runtime has it.** `session.history.listRewindPoints` lists each root user turn (`eventId` of its
+  `user.message`, `userMessage`, `timestamp`, `canRestoreFiles`, `fileCount`, `linesAdded`, `linesRemoved`) and
+  `fileChangeTrackingEnabled`. A steering message was listed as a point of its own. `session.history.previewRewind`
+  and `session.history.rewind` take `{ eventId, mode }` with mode `conversation` or `conversation-and-files` (the
+  generated type also names `conversation-only`; 1.0.123 refused it: "expected 'conversation' or
+  'conversation-and-files'").
+  - On a session made without file tracking (the ACP one), the preview said `available: false`, `reason:
+    "file-change-tracking-disabled"`, and a `conversation` rewind to the third point answered `outcome: "success"`,
+    `eventsRemoved: 18`. **`events.jsonl` was truncated in place**: that turn's records, its `session.usage_record`
+    among them, were gone, and a later `session/load` over ACP replayed only the first two prompts. Rewinding again to
+    the removed point failed: "is not a current root user turn". The file the rewound turn wrote stayed.
+  - A session created with `filesystem: { trackFileChanges: true }` listed its turn with `canRestoreFiles: true`; the
+    preview listed the created file (`changeType: "created"`), and a `conversation-and-files` rewind answered
+    `restoredFiles: [<path>]` and deleted the file. The session folder then had a `rewind-file-snapshots` folder.
+    Tracking "cannot reconstruct changes from earlier untracked turns", so it has to be on from a session's first turn.
+    Whether sessions made in prompt mode or in the interactive CLI track file changes was not checked.
+
+Truncation matters to the readers: the log loses records, so a transcript open at the time must reload rather than
+append, and usage from the removed turn's `session.usage_record` is gone, while the next `session.usage_checkpoint`
+still carries the session's running total. The gap fill in "Usage records" above would put that cost back as a gap.
+
+### What moving Chat here would cost
+
+Both modes keep one `copilot` process per tab, as Claude Code tabs do, so the per-message spawn, `--resume`, the
+allowance flags and the `result` line would go, and with them much of `src/copilotChat.ts` (about 1,300 lines). The
+tab would read the session's records from the process instead, which the readers already parse.
+
+- **ACP:** documented and meant for third-party clients, plain newline-delimited JSON-RPC that needs no dependency, and
+  gives approval cards with a diff, questions, and Plan mode. It gives neither Send now (a message sent mid-turn cancels
+  the turn and costs another premium request) nor rewind. Its updates are ACP's own shapes, not the log's, so the tab
+  would map them, or reload the log, which the CLI keeps writing.
+- **SDK runtime:** gives all three. But the flag is undocumented, most of the surface is marked experimental, and the
+  protocol version has to match the CLI's. Using the npm SDK means a runtime dependency that pulls in `koffi` (a native
+  FFI module, for the in-process transport) as well as `vscode-jsonrpc`, `zod` and `lossless-json`, which has to
+  survive the esbuild bundle and may change with each CLI release. Loading the SDK copy inside the user's CLI install,
+  as the probe did, matches versions but depends on an install layout nobody promises. File rewind needs
+  `trackFileChanges` from a session's first turn, so it would work only for sessions the tab itself started.
+
+Not checked: Stop (`session/cancel` over ACP, `session.abort` in the SDK), how either mode behaves while a terminal
+`copilot --resume` holds the same session, a declined permission, and macOS or Linux.
+
+## Rename (SA-342)
+
+**Checked 2026-12-08 with Copilot CLI 1.0.123 on Windows**, with `--model auto`: one throwaway session in a temp
+folder, three `-p` runs, then the session folder deleted.
+
+What Copilot CLI offers:
+
+- No rename from outside a session. `copilot sessions` has only `import`. `/rename` ("Rename the current session, or
+  auto-generate a name") works only in an interactive session, and `-p` runs no slash commands, so `-p "/rename x"`
+  would only send that text to the model. `-n/--name` names a new session only.
+- The name lives only in `session-state/<id>/workspace.yaml`: `name:` and `user_named: true` for a name the user gave
+  (`false` for one Copilot CLI generated). No event in `events.jsonl` records a rename, and `session-store.db`'s
+  `sessions` table has no name column.
+- While a `copilot` process has the session open it holds `session-state/<id>/inuse.<pid>.lock` (and an
+  `inuse.<pid>.hold` beside it). Both were gone once each `-p` run ended.
+
+What the check showed:
+
+- A name written by `renameCopilotSession` (`name: "sa342 probe: renamed #2 \"q\""`, a YAML double-quoted string)
+  survived `--resume=<id> -p`, and `--resume "<that name>" -p` found the same session. So Copilot CLI reads the
+  double-quoted form.
+- In `-p` runs Copilot CLI did not rewrite `workspace.yaml` (its `updated_at` stayed the same through all three runs),
+  so a hand edit made during a run survived it. An interactive session was not tried in this check; one updates the file's
+  `updated_at` as it goes (seen while planning this), so it keeps its own copy of the name and could write it back.
+
+So Rename Session (`src/copilotRename.ts`):
+
+- refuses while any `inuse.<pid>.lock` in the session folder names a live process (`process.kill(pid, 0)`; a lock
+  left by a crash names a dead one and is ignored), and says to use `/rename` in Copilot CLI. That covers a terminal
+  Resume, Continue in terminal and a Chat here turn in flight. The check runs again just before the write.
+- rewrites only the `name` line (with any indented continuation lines of a block or multi-line value) and
+  `user_named`, adding either one at the end if it is missing, and leaves every other line, their order and line
+  endings alone;
+- writes a temp file in the same folder and renames it over `workspace.yaml`, so no reader sees half a file;
+- does nothing for an older flat session (`session-state/<id>.jsonl`), which has no `workspace.yaml`.
+
+Not covered: Copilot CLI starting on the session in the few milliseconds between the last lock check and the rename.
+The worst case is that Copilot CLI writes its old name back later; nothing else is lost.

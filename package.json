@@ -2,7 +2,7 @@
   "name": "sessionsai",
   "displayName": "SessionsAI — Claude Code, Copilot, & VS Code Chat Manager",
   "description": "Browse, search, read and resume your Claude Code, GitHub Copilot CLI and VS Code Chat sessions from the VS Code sidebar.",
-  "version": "0.5.0",
+  "version": "0.6.100",
   "publisher": "rellik92j",
   "icon": "media/icon.png",
   "license": "MIT",
@@ -103,6 +103,11 @@
         "title": "New Session, Chat Here (Claude Code)",
         "category": "SessionsAI",
         "icon": "$(comment)"
+      },
+      {
+        "command": "claudeSessions.newCopilotChatSession",
+        "title": "New Session, Chat Here (GitHub Copilot CLI)",
+        "category": "SessionsAI"
       },
       {
         "command": "claudeSessions.openInClaudeCode",
@@ -277,6 +282,11 @@
           "group": "navigation@4"
         },
         {
+          "command": "claudeSessions.newCopilotChatSession",
+          "when": "view == claudeSessions.list",
+          "group": "0_new@1"
+        },
+        {
           "command": "claudeSessions.groupByProject",
           "when": "view == claudeSessions.list",
           "group": "1_group@1"
@@ -445,7 +455,7 @@
         },
         {
           "command": "claudeSessions.rename",
-          "when": "webviewId == 'claudeSessions.list' && webviewSection == 'session' && sessionSource == 'claude'",
+          "when": "webviewId == 'claudeSessions.list' && webviewSection == 'session' && sessionSource != 'vscode-chat'",
           "group": "2_other@0"
         },
         {
@@ -603,6 +613,11 @@
           "default": true,
           "markdownDescription": "Show a notification when a **Chat here** reply finishes, or when a permission, plan or question card is waiting for you, while its transcript tab is not the active tab of a focused window. The notification's **Show** button brings the tab back. A turn you stopped yourself is not notified."
         },
+        "claudeSessions.chatEditorContext": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Send the open file and the selected lines with a **Chat here** message in a Claude Code session, as Claude Code's own VS Code integration does. A chip above the message box shows what goes, and its **×** leaves it out of the next message. What is sent: the file's path, and for a selection its line numbers and its text, up to 20,000 characters. Nothing is sent with a slash command or a message with an `@` mention."
+        },
         "claudeSessions.apiSpendLimitUsd": {
           "type": "number",
           "default": 0,
@@ -680,6 +695,19 @@
           "type": "boolean",
           "default": true,
           "description": "Close a transcript tab when you resume the session, continue it in a new session, or open it in Claude Code chat from that tab, so the session takes its place."
+        },
+        "claudeSessions.continueInNewSessionTarget": {
+          "type": "string",
+          "enum": [
+            "chatHere",
+            "sameTool"
+          ],
+          "enumDescriptions": [
+            "A new Claude Code session in a Chat here tab, whatever tool the session was in.",
+            "A new session in the session's own tool: the Claude Code CLI, the GitHub Copilot CLI or VS Code Chat."
+          ],
+          "default": "chatHere",
+          "markdownDescription": "Where the one-click **Continue in New Session** starts the new session, with a handoff of where this one left off: the transcript's top-bar button, the sidebar card's button and its right-click menu, and the button under the `/clear` note. **Continue in New Session with Tool or Model…** and the message box's Send menu let you pick the tool each time, and are not affected. `sameTool` is how the one-click worked before Chat here was the default."
         },
         "claudeSessions.hideEmptySessions": {
           "type": "boolean",

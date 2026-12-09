@@ -1,0 +1,2 @@
+{"type":"session.start","data":{"providerRouting":{"capiEnabled":true,"defaultProvider":null,"registeredModel":null,"withdrawnModelIds":[]},"sessionId":"c0c0c0c0-0000-4000-8000-0000000000e1","version":1,"producer":"copilot-agent","copilotVersion":"1.0.123","startTime":"2026-12-08T11:00:00.000Z","selectedModel":"auto","contextTier":null,"context":{"cwd":"C:\\work\\demo"},"alreadyInUse":false,"remoteSteerable":false},"id":"er-0001","timestamp":"2026-12-08T11:00:00.010Z","parentId":null}
+Error: Model "auto" does not support reasoning effort configuration (requested: "low").

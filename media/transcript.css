@@ -468,6 +468,22 @@ body.rewind-on .msg-rewind[aria-disabled="true"]:focus-visible { opacity: 0.35; 
 /* A prompt's images: thumbnails whose bytes the page asks for as they come into view; a click opens one full size. */
 .prompt-images { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
 .prompt-images:first-child { margin-top: 0; }
+/* The editor context a prompt went with (SA-345): chips under its text, in place of the blocks Claude got. */
+.prompt-context { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.prompt-context:first-child { margin-top: 0; }
+.prompt-context-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 0 8px;
+  border-radius: 10px;
+  border: 1px solid var(--hairline);
+  font-size: 12px;
+  color: var(--muted);
+}
+.prompt-context-chip .codicon { font-size: 12px; flex: none; }
+.prompt-context-chip > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .prompt-image {
   width: 120px;
   height: 90px;
@@ -1338,6 +1354,44 @@ body.has-composer .fab { bottom: calc(var(--composer-h, 110px) + 12px); }
 }
 .chat-images { display: flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); }
 .chat-images .codicon { font-size: 12px; }
+
+/* The editor context that goes with the next Chat here message (SA-345): one chip, the file and its lines, with ×. */
+.composer-context { display: flex; margin: 0 0 8px; min-width: 0; }
+.composer-context[hidden] { display: none; }
+.composer-context-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 1px 2px 1px 8px;
+  border-radius: 10px;
+  border: 1px solid var(--vscode-input-border, var(--hairline));
+  background: var(--subtle);
+  font-size: 12px;
+  color: var(--muted);
+}
+.composer-context-chip .codicon { font-size: 12px; flex: none; }
+/* What was typed keeps the context back (a slash command, an @ mention): struck through, and the tooltip says why. */
+.composer-context-chip.held { opacity: 0.6; }
+.composer-context-chip.held .composer-context-label { text-decoration: line-through; }
+.composer-context-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.composer-context-dismiss {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+.composer-context-dismiss:hover { background: var(--vscode-toolbar-hoverBackground, var(--hairline)); color: var(--vscode-foreground); }
+.composer-context-dismiss:focus-visible { outline: 1px solid var(--vscode-focusBorder); }
 .composer-box textarea {
   flex: 1;
   min-width: 0;
@@ -1796,6 +1850,9 @@ body.reduce-motion-on .chat-typing span { animation: none; opacity: 0.6; }
 .chat-pick:hover { background: var(--vscode-toolbar-hoverBackground, var(--subtle-2)); }
 .chat-pick:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 1px; }
 .chat-pick[aria-expanded='true'] { background: var(--vscode-toolbar-activeBackground, var(--subtle-2)); }
+/* Greyed out, its tooltip still shown (SA-338: a Copilot CLI effort chip while the model is Auto). */
+.chat-pick[aria-disabled='true'] { opacity: 0.5; cursor: default; }
+.chat-pick[aria-disabled='true']:hover { background: var(--vscode-dropdown-background, var(--subtle)); }
 .chat-pick .codicon { font-size: 13px; }
 .chat-pick .chat-pick-caret { font-size: 11px; opacity: 0.8; }
 /* Short names are readable in full; only a very long one (a model name no rule knows) ends in an ellipsis. */
@@ -1806,6 +1863,9 @@ body.reduce-motion-on .chat-typing span { animation: none; opacity: 0.6; }
 .chat-pick-menu .pick-text { flex: 1; min-width: 0; }
 .chat-pick-menu .pick-note, .chat-pick-menu .pick-detail { color: var(--muted); }
 .chat-pick-menu .pick-detail { font-family: var(--vscode-editor-font-family, monospace); font-size: 11.5px; white-space: nowrap; }
+/* A note above the entries (SA-371): wraps, and is no entry, so the arrow keys pass it by. */
+.chat-pick-menu .menu-hint { display: flex; gap: 6px; align-items: flex-start; padding: 2px 8px 6px; font-size: 11.5px; color: var(--muted); white-space: normal; }
+.chat-pick-menu .menu-hint .codicon { flex: none; font-size: 13px; margin-top: 1px; }
 /* One line: a state too long for it ends in an ellipsis, and its tooltip has the whole of it. */
 .chat-state { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-state.busy { color: var(--vscode-foreground); }

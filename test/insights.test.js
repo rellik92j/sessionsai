@@ -164,6 +164,7 @@ test('parseSession records changed files, skills and successful commits for sear
     call('t1', 'Edit', { file_path: 'C:\\repo\\src\\auth.ts', old_string: 'a', new_string: 'b' }),
     call('t2', 'Read', { file_path: 'C:\\repo\\README.md' }),
     call('t3', 'Skill', { skill: 'ship-change' }),
+    result('t3', 'Launching skill: ship-change'),
     call('t4', 'Bash', { command: 'git commit -q -m "x"' }),
     result('t4', ''),
     call('t5', 'Bash', { command: 'git commit -m "y"' }),
@@ -173,6 +174,85 @@ test('parseSession records changed files, skills and successful commits for sear
   assert.deepEqual(s.changedFiles, ['C:\\repo\\src\\auth.ts']);
   assert.deepEqual(s.skills, ['ship-change']);
   assert.equal(s.commitCount, 1);
+});
+
+const typedSkillsLog = () => fs.readFileSync(path.join(__dirname, 'fixtures', 'claude-code', 'typed-skills.jsonl'), 'utf8');
+
+test('parseSession counts a skill the user typed as /name, but not a built-in command', () => {
+  const s = parseSession(typedSkillsLog(), 'f', 'p', 'id');
+  // Typed /ship-change (then loaded again with the Skill tool: once), typed /plug:tool-skill, Skill-tool review-notes.
+  // Not /model or /clear (no load), /init (its meta text is no skill load), /deploy-notes (a prompt came next), nor
+  // the stray load no command came before.
+  assert.deepEqual(s.skills, ['ship-change', 'plug:tool-skill', 'review-notes']);
+  const { parseQuery, fieldsMatch } = require('../out/query');
+  const ok = (q) => fieldsMatch(parseQuery(q), s);
+  assert.ok(ok('skill:ship-change'));
+  assert.ok(ok('skill:tool-skill'));
+  assert.ok(!ok('-skill:ship'));
+  for (const q of ['skill:clear', 'skill:model', 'skill:init', 'skill:deploy', 'skill:stray']) {
+    assert.ok(!ok(q), q);
+  }
+});
+
+test('a typed skill counts only when its load comes right after the command', () => {
+  const cmd = (name) => user(`<command-message>${name}</command-message>\n<command-name>/${name}</command-name>`);
+  const load = (name, extra = {}) => ({ ...user([{ type: 'text', text: `Base directory for this skill: C:\\repo\\.claude\\skills\\${name}\n\n# ${name}` }]), isMeta: true, ...extra });
+  const skillsOf = (...recs) => parseSession(jsonl(...recs), 'f', 'p', 'id').skills;
+  assert.deepEqual(skillsOf(cmd('a'), load('a')), ['a']);
+  // A Skill-tool load carries its call's id: it is no typed skill.
+  assert.deepEqual(skillsOf(cmd('a'), load('a', { sourceToolUseID: 'toolu_x' })), []);
+  // A reply between the two: the command loaded nothing.
+  assert.deepEqual(skillsOf(cmd('a'), { type: 'assistant', message: { id: 'm1', role: 'assistant', content: [{ type: 'text', text: 'ok' }] } }, load('a')), []);
+  // Not meta: a prompt that happens to start with the same words.
+  assert.deepEqual(skillsOf(cmd('a'), user('Base directory for this skill: x')), []);
+});
+
+test('the details panel lists typed skills with Skill-tool ones, and still lists every command', () => {
+  const entries = parseTranscript(typedSkillsLog());
+  assert.deepEqual(
+    entries.filter((e) => e.typedSkill).map((e) => e.typedSkill),
+    ['ship-change', 'plug:tool-skill'],
+  );
+  const ins = collectInsights(entries);
+  const counts = Object.fromEntries(ins.skills.map((s) => [s.name, s.count]));
+  assert.deepEqual(counts, { 'ship-change': 2, 'plug:tool-skill': 1, 'review-notes': 1 });
+  // Claude Code logs the name a user types: no call is renamed (that is Copilot CLI's plugin skills).
+  assert.ok(entries.flatMap((e) => e.parts).every((p) => p.skillName === undefined));
+  assert.deepEqual(ins.commands.map((c) => c.name).sort(), ['/clear', '/deploy-notes', '/init', '/model', '/plug:tool-skill', '/ship-change']);
+});
+
+const failedSkillLog = () => fs.readFileSync(path.join(__dirname, 'fixtures', 'claude-code', 'failed-skill.jsonl'), 'utf8');
+
+test('only a Skill call that loaded counts, in the details panel and for skill:', () => {
+  // ship-change loads; no-such-skill is unknown; guarded-skill is refused by a hook; review-notes fails, then loads;
+  // rejected-skill is turned down by the user; pending-skill has no result yet.
+  const entries = parseTranscript(failedSkillLog());
+  const declined = entries.flatMap((e) => e.parts).filter((p) => p.kind === 'tool_use' && p.result?.declined);
+  assert.deepEqual(declined.map((p) => [p.args.skill, p.result.declinedBy]), [['guarded-skill', 'hook'], ['rejected-skill', 'user']]);
+  const ins = collectInsights(entries);
+  assert.deepEqual(ins.skills, [
+    { name: 'ship-change', count: 1 },
+    { name: 'review-notes', count: 1 },
+  ]);
+  const s = parseSession(failedSkillLog(), 'f', 'p', 'id');
+  assert.deepEqual(s.skills, ['ship-change', 'review-notes']);
+  const { parseQuery, fieldsMatch } = require('../out/query');
+  const ok = (q) => fieldsMatch(parseQuery(q), s);
+  assert.ok(ok('skill:ship-change'));
+  assert.ok(ok('skill:review-notes'));
+  for (const q of ['skill:no-such', 'skill:guarded', 'skill:rejected', 'skill:pending']) {
+    assert.ok(!ok(q), q);
+    assert.ok(ok(`-${q}`), `-${q}`);
+  }
+});
+
+test('a Skill call with no id or no result is not counted', () => {
+  const skillsOf = (...recs) => parseSession(jsonl(...recs), 'f', 'p', 'id').skills;
+  const noId = { type: 'assistant', message: { id: 'm-x', role: 'assistant', content: [{ type: 'tool_use', name: 'Skill', input: { skill: 'a' } }] } };
+  assert.deepEqual(skillsOf(user('go'), noId), []);
+  assert.deepEqual(skillsOf(user('go'), call('t1', 'Skill', { skill: 'a' })), []);
+  assert.deepEqual(skillsOf(user('go'), call('t1', 'Skill', { skill: 'a' }), result('t1', 'Launching skill: a')), ['a']);
+  assert.deepEqual(collectInsights(parseTranscript(jsonl(user('go'), call('t1', 'Skill', { skill: 'a' })))).skills, []);
 });
 
 test('file:, skill: and has: search filters', () => {

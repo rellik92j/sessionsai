@@ -26,12 +26,14 @@ Every SessionsAI setting starts with `claudeSessions.`. Open them with **Setting
 | `claudeSessions.claudeCommand` | `claude` | Command used to launch Claude Code when resuming or continuing. Chat here needs the `claude` executable itself, not an npm `.cmd` shim. |
 | `claudeSessions.copilotCommand` | `copilot` | Command used to launch GitHub Copilot CLI, both when resuming or continuing in a terminal and for Chat here. |
 | `claudeSessions.terminalLocation` | `editor` | Open CLI terminals as an `editor` tab or in the bottom `panel`. With `editor`, **Continue in terminal** opens its tab in the group beside the transcript. |
+| `claudeSessions.continueInNewSessionTarget` | `chatHere` | Where the one-click **Continue in New Session** starts the new session: `chatHere` (a new Claude Code session in a Chat here tab) or `sameTool` (the session's own tool, as in earlier versions). **Continue in New Session with Tool or Model…** always asks. See [Where it opens](continuing-sessions.md#where-it-opens). |
 
 ## Chat here
 
 | Setting | Default | Description |
 | --- | --- | --- |
 | `claudeSessions.chatPermissionMode` | `claudeCode` | The permission mode Chat here starts a Claude Code chat in. `claudeCode`, the default, uses the mode your Claude Code settings give (`permissions.defaultMode`, or Ask me when none sets one), marked **(Claude Code default)** in the picker's list and tooltip; see [Permission modes and cards](chat-here.md#permission-modes-and-cards). The default used to be `ask`. Any other value starts every chat in that mode, whatever your Claude Code settings say: `ask` (Ask me), `acceptEdits`, `plan`, `auto` or `deny` (Decline prompts). It applies to chats started after you change it; the picker still changes the mode of a running chat. A session that has run before starts in the mode it was last in instead (see [Where the pickers start](chat-here.md#where-the-pickers-start)), so this decides for new sessions and for sessions with no recorded mode. **Permission Mode for New Chats…** in the sidebar's `…` menu sets it too. |
+| `claudeSessions.chatEditorContext` | `true` | Send the open file and the selected lines with a Chat here message in a Claude Code session, shown first as a chip above the message box whose **×** leaves it out of the next message. What is sent: the file's path, and for a selection its line numbers and text, up to 20,000 characters. Nothing goes with a slash command or an `@` mention. See [The open file and selected lines](chat-here.md#the-open-file-and-selected-lines). |
 | `claudeSessions.chatNotifications` | `true` | Notify when a Chat here reply finishes or a permission, plan or question card is waiting, while its transcript tab isn't the active tab of a focused window. The notification's **Show** button brings the tab back. |
 
 ## Keep warm

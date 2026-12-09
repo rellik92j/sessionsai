@@ -1,17 +1,19 @@
 // The other-tools area: README's "GitHub Copilot CLI and VS Code Chat sessions too". A Copilot CLI session and a VS Code
 // Chat session in the sidebar with their tool marked, read in the transcript view, found by search, and what Resume,
-// Continue and Chat here offer for them (and do not). The chat itself is the `chat` area's; here it is only checked to
-// be offered. See docs/dev/e2e.md for how to add a scenario.
+// Continue and Chat here offer for them (and do not); and a second Copilot CLI session whose log records its usage, for
+// the estimated cost. The chat itself is the `chat` area's; here it is only checked to be offered. See docs/dev/e2e.md
+// for how to add a scenario.
 //
 // The two sessions are synthetic, in the record shapes of test/fixtures/copilot-cli and test/fixtures/vscode-chat, and
 // written by `seed` into the sandbox before VS Code starts. They show beside every other area's sessions, so the
 // scenarios find theirs by id (and by the word "otools" in their titles) and ignore every other card. Each puts back
 // what it changed (source chips, search box, tabs).
 
-import { mkdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { assert, clickCardAction, clickMenuItem, copied, events, frameWith, isExtensionTrace, logPath, selectText, waitFor, sidebar } from '../harness.mjs';
+import { CHAT_HERE_CONTINUE_TIP, withSetting } from './resume.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const DAY = 24 * 3600 * 1000;
@@ -111,14 +113,165 @@ function writeVsCodeChat(s, folder) {
   utimesSync(file, new Date(t(105)), new Date(t(105)));
 }
 
-/** Writes both sessions into the sandbox. Run by the runner once, before VS Code starts. */
+// A Copilot CLI session whose log records what each request used and cost (SA-340), in the record shapes of
+// test/fixtures/copilot-cli-usage. Its title and text avoid "otools", so the scenarios above that search for that word
+// still find their two sessions alone.
+const USAGE = 'e2e0070a-0000-4000-8000-000000000003';
+const USAGE_TITLE = 'Ousage Copilot estimate check';
+const USAGE_PROMPTS = ['Ousage first question about the parser', 'Ousage now split the reader in two'];
+/** Copilot's logged rates for the model, in nano AI credits per million tokens: $3, $0.30, $3.75 and $15. */
+const USAGE_RATES = { input: 3e11, cache_read: 3e10, cache_write: 3.75e11, output: 1.5e12 };
+/** The requests: [second, initiator, prompt tokens, cache reads, cache writes, output, subagent]. */
+const USAGE_CALLS = [
+  [10, 'user', 120_000, 100_000, 0, 2_000, false],
+  [70, 'user', 150_000, 140_000, 0, 4_000, false],
+  [80, 'sub-agent', 50_005, 0, 50_000, 1_000, true],
+  [95, 'agent', 160_000, 150_000, 0, 1_000, false],
+];
+const usageNano = ([, , input, read, write, output]) =>
+  ((input - read - write) * USAGE_RATES.input + read * USAGE_RATES.cache_read + write * USAGE_RATES.cache_write + output * USAGE_RATES.output) / 1e6;
+/** What the header should show: dollars are nano AI credits / 1e11. */
+const USAGE_USD = USAGE_CALLS.reduce((n, c) => n + usageNano(c), 0) / 1e11;
+const USAGE_SUB_USD = usageNano(USAGE_CALLS[2]) / 1e11;
+/** Per prompt, the main agent's requests only: the first prompt's one, then the second's two (the subagent's left out). */
+const USAGE_TURN_USD = [usageNano(USAGE_CALLS[0]) / 1e11, (usageNano(USAGE_CALLS[1]) + usageNano(USAGE_CALLS[3])) / 1e11];
+
+function writeCopilotUsage(s, folder) {
+  const dir = path.join(s.copilot, 'session-state', USAGE);
+  mkdirSync(dir, { recursive: true });
+  const start = NOW - DAY;
+  const at = (sec) => new Date(start + sec * 1000).toISOString();
+  let n = 0;
+  const rec = (sec, type, data, extra = {}) => ({ type, data, id: `ou${String(++n).padStart(4, '0')}`, timestamp: at(sec), ...extra });
+  let seq = 0;
+  const call = ([sec, initiator, input, read, write, output, sub]) => {
+    const counts = { input: input - read - write, cache_read: read, cache_write: write, output };
+    const tokenDetails = Object.entries(counts).map(([tokenType, tokenCount]) => ({ batchSize: 1_000_000, costPerBatch: USAGE_RATES[tokenType], tokenCount, tokenType, model: 'claude-sonnet-4.5' }));
+    const usage = {
+      accounting: { sourceSessionId: sub ? 'ousage-sub' : USAGE, sequence: sub ? 1 : ++seq, usageId: `ousage-${sec}` },
+      model: 'claude-sonnet-4.5',
+      initiator,
+      aiCreditsStatus: 'complete',
+      copilotUsage: { tokenDetails, totalNanoAiu: usageNano([sec, initiator, input, read, write, output]) },
+      cost: 1,
+      duration: 3000,
+      inputTokens: input,
+      outputTokens: output,
+      cacheReadTokens: read,
+      cacheWriteTokens: write,
+      interactionType: sub ? 'conversation-subagent' : 'conversation-agent',
+      maxPromptTokens: 168_000,
+      ...(sub ? {} : { cacheExpiresAt: at(sec + 1800), reasoningEffort: 'medium' }),
+    };
+    return rec(sec, 'session.usage_record', { apiCallIdFromUsageId: true, usage }, sub ? { agentId: 'ousage-agent' } : {});
+  };
+  const total = USAGE_CALLS.reduce((t, c) => t + usageNano(c), 0);
+  const records = [
+    rec(0, 'session.start', { sessionId: USAGE, version: 1, producer: 'copilot-agent', copilotVersion: '1.0.122', selectedModel: 'claude-sonnet-4.5', context: { cwd: folder } }),
+    rec(5, 'user.message', { content: USAGE_PROMPTS[0] }),
+    rec(10, 'assistant.message', { messageId: 'm1', content: 'The parser reads one line at a time.', toolRequests: [] }),
+    call(USAGE_CALLS[0]),
+    rec(20, 'assistant.turn_end', { turnId: '0' }),
+    rec(60, 'user.message', { content: USAGE_PROMPTS[1] }),
+    rec(70, 'assistant.message', { messageId: 'm2', content: '', toolRequests: [{ toolCallId: 'call_t', name: 'task', arguments: { prompt: 'Read the reader' }, type: 'function' }] }),
+    call(USAGE_CALLS[1]),
+    rec(75, 'user.message', { content: 'Read the reader', source: 'agent-ousage-agent' }, { agentId: 'ousage-agent' }),
+    rec(80, 'assistant.message', { messageId: 's1', content: 'Read it.', toolRequests: [] }, { agentId: 'ousage-agent' }),
+    call(USAGE_CALLS[2]),
+    rec(90, 'tool.execution_complete', { toolCallId: 'call_t', success: true, result: { content: 'Read it.' } }),
+    rec(95, 'assistant.message', { messageId: 'm3', content: 'Split into a reader and a writer.', toolRequests: [] }),
+    call(USAGE_CALLS[3]),
+    rec(101, 'assistant.turn_end', { turnId: '1' }),
+    rec(102, 'session.usage_checkpoint', { totalNanoAiu: total, totalPremiumRequests: 2, modelCacheState: [{ modelId: 'claude-sonnet-4.5', cacheExpiresAt: at(1895), cacheTtlSeconds: 1800 }] }),
+  ];
+  const file = path.join(dir, 'events.jsonl');
+  writeFileSync(file, records.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  writeFileSync(path.join(dir, 'workspace.yaml'), [`id: ${USAGE}`, `cwd: ${folder}`, `summary: "${USAGE_TITLE}"`, `created_at: ${at(0)}`, `updated_at: ${at(102)}`, ''].join('\n'));
+  utimesSync(file, new Date(start + 102_000), new Date(start + 102_000));
+}
+
+// A Copilot CLI session to rename (SA-342), apart from the one above so the other scenarios keep its title. Its title
+// and the names it is given avoid "otools", so searches for that word still find their two sessions alone.
+const RENAME = 'e2e0070a-0000-4000-8000-000000000004';
+const RENAME_TITLE = 'Orename Copilot session to rename';
+const renameYaml = (s) => path.join(s.copilot, 'session-state', RENAME, 'workspace.yaml');
+
+function writeCopilotRename(s, folder) {
+  const dir = path.join(s.copilot, 'session-state', RENAME);
+  mkdirSync(dir, { recursive: true });
+  const start = NOW - 4 * DAY;
+  const at = (sec) => new Date(start + sec * 1000).toISOString();
+  const records = [
+    { type: 'session.start', data: { sessionId: RENAME, version: 1, producer: 'copilot-agent', copilotVersion: '1.0.123', context: { cwd: folder } }, id: 'or0001', timestamp: at(0) },
+    { type: 'user.message', data: { content: 'Orename list the open issues', attachments: [] }, id: 'or0002', timestamp: at(5) },
+    { type: 'assistant.message', data: { messageId: 'm1', content: 'There are two open issues.', toolRequests: [] }, id: 'or0003', timestamp: at(9) },
+  ];
+  const file = path.join(dir, 'events.jsonl');
+  writeFileSync(file, records.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  // As Copilot CLI writes it for a session it named itself: a generated name, user_named false.
+  writeFileSync(
+    renameYaml(s),
+    [`id: ${RENAME}`, `cwd: ${folder}`, 'client_name: github/cli', `name: ${RENAME_TITLE}`, 'user_named: false', 'summary_count: 0', `created_at: ${at(0)}`, `updated_at: ${at(9)}`, ''].join('\n'),
+  );
+  utimesSync(file, new Date(start + 9_000), new Date(start + 9_000));
+}
+
+// A Copilot CLI session whose prompts carry images (SA-341), in the record shapes of test/fixtures/copilot-cli-images:
+// one whose bytes the log holds as a session.binary_asset, one only its file holds (in the session's folder), and one
+// whose file is gone. Its title and text avoid "otools" and "ousage", so the searches above still find theirs alone.
+const IMAGES = 'e2e0070a-0000-4000-8000-000000000005';
+const IMAGES_TITLE = 'Oimages Copilot picture check';
+const IMAGES_PROMPTS = ['Oimages what is in this picture?', 'Oimages compare these two'];
+/** A 2x2 PNG. */
+const IMAGES_PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGNgYPj//w4DA4QCACVmBbUcEHyUAAAAAElFTkSuQmCC';
+
+function writeCopilotImages(s, folder) {
+  const dir = path.join(s.copilot, 'session-state', IMAGES);
+  mkdirSync(dir, { recursive: true });
+  const start = NOW - DAY - 3600 * 1000;
+  const at = (sec) => new Date(start + sec * 1000).toISOString();
+  let n = 0;
+  const rec = (sec, type, data) => ({ type, data, id: `oi${String(++n).padStart(4, '0')}`, timestamp: at(sec) });
+  const bytes = Buffer.from(IMAGES_PNG, 'base64').length;
+  const assetId = 'sha256:e2e0000000000000000000000000000000000000000000000000000000000001';
+  writeFileSync(path.join(folder, 'leaf.png'), Buffer.from(IMAGES_PNG, 'base64'));
+  const records = [
+    rec(0, 'session.start', { sessionId: IMAGES, version: 1, producer: 'copilot-agent', copilotVersion: '1.0.123', selectedModel: 'claude-sonnet-4.5', context: { cwd: folder } }),
+    rec(4, 'session.binary_asset', { assetId, type: 'image', mimeType: 'image/png', byteLength: bytes, data: IMAGES_PNG }),
+    rec(5, 'user.message', { content: IMAGES_PROMPTS[0], attachments: [{ type: 'file', path: path.join(folder, 'sky.png'), displayName: 'sky.png', assetId, mimeType: 'image/png', byteLength: bytes }] }),
+    rec(10, 'assistant.message', { messageId: 'm1', content: 'A small square.', toolRequests: [] }),
+    rec(60, 'user.message', {
+      content: IMAGES_PROMPTS[1],
+      attachments: [
+        { type: 'file', path: path.join(folder, 'leaf.png'), displayName: 'leaf.png' },
+        { type: 'file', path: path.join(folder, 'gone.png'), displayName: 'gone.png' },
+      ],
+    }),
+    rec(70, 'assistant.message', { messageId: 'm2', content: 'Only one of them is there.', toolRequests: [] }),
+  ];
+  const file = path.join(dir, 'events.jsonl');
+  writeFileSync(file, records.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  writeFileSync(path.join(dir, 'workspace.yaml'), [`id: ${IMAGES}`, `cwd: ${folder}`, `summary: "${IMAGES_TITLE}"`, `created_at: ${at(0)}`, `updated_at: ${at(70)}`, ''].join('\n'));
+  utimesSync(file, new Date(start + 70_000), new Date(start + 70_000));
+}
+
+/** Writes the sessions into the sandbox. Run by the runner once, before VS Code starts. */
 function seed(s) {
   const cli = path.join(s.dir, 'work', 'otools-cli');
   const chat = path.join(s.dir, 'work', 'otools-chat');
+  const usage = path.join(s.dir, 'work', 'ousage-cli');
+  const rename = path.join(s.dir, 'work', 'orename-cli');
+  const images = path.join(s.dir, 'work', 'oimages-cli');
   mkdirSync(cli, { recursive: true });
   mkdirSync(chat, { recursive: true });
+  mkdirSync(usage, { recursive: true });
+  mkdirSync(rename, { recursive: true });
+  mkdirSync(images, { recursive: true });
   writeCopilot(s, cli);
   writeVsCodeChat(s, chat);
+  writeCopilotUsage(s, usage);
+  writeCopilotRename(s, rename);
+  writeCopilotImages(s, images);
 }
 
 // ---------- steps ----------
@@ -234,6 +387,7 @@ async function cardMenu(ctx, side, id, label) {
 }
 
 const text = async (frame, selector) => frame.$$eval(selector, (els) => els.map((e) => (e.textContent || '').replace(/\s+/g, ' ').trim()));
+const clean = (t) => (t || '').replace(/\s+/g, ' ').trim();
 const toastText = (ctx) => ctx.page.locator('.notifications-toasts .notification-toast').allTextContents().then((t) => t.join('\n'));
 const has = async (frame, selector) => (await frame.$(selector)) !== null;
 
@@ -273,9 +427,13 @@ const scenarios = [
         await cli.hover();
         assert((await cli.locator('[data-action="resume"]').getAttribute('data-tip')).startsWith('Resume this session with the GitHub Copilot CLI'), 'the Copilot CLI card does not offer Resume');
         assert(await cli.locator('[data-action="continueInNewSession"]').isVisible(), 'the Copilot CLI card does not offer Continue');
+        // Continue goes to a new Chat here tab by default (continueInNewSessionTarget), from either tool, and says so.
+        const cliTip = await cli.locator('[data-action="continueInNewSession"]').getAttribute('data-tip');
+        assert(cliTip === CHAT_HERE_CONTINUE_TIP, `the Copilot CLI card's Continue reads "${cliTip}"`);
         await chat.hover();
         assert((await chat.locator('[data-action="resume"]').getAttribute('data-tip')).startsWith('Open this conversation in VS Code Chat'), 'the VS Code Chat card does not offer Open in Chat');
-        assert(/new chat/i.test(await chat.locator('[data-action="continueInNewSession"]').getAttribute('data-tip')), 'the VS Code Chat card does not offer a new chat');
+        const chatTip = await chat.locator('[data-action="continueInNewSession"]').getAttribute('data-tip');
+        assert(chatTip === CHAT_HERE_CONTINUE_TIP, `the VS Code Chat card's Continue reads "${chatTip}"`);
         for (const card of [cli, chat]) assert((await card.locator('[data-action="openInClaudeCode"]').count()) === 0, 'a card that is not a Claude Code session offers Open in Claude Code chat');
       });
     },
@@ -295,11 +453,13 @@ const scenarios = [
           assert(cli.includes(want), `the Copilot CLI menu does not offer ${want} (${cli.join(' | ')})`);
           assert(chat.includes(want), `the VS Code Chat menu does not offer ${want} (${chat.join(' | ')})`);
         }
-        // Copilot CLI has a command to resume with; a chat has none. Neither can be renamed here or opened in Claude Code.
+        // Copilot CLI has a command to resume with and a name to change; a chat has neither. Neither opens in Claude Code.
         assert(cli.includes('Copy Resume Command'), `the Copilot CLI menu does not offer Copy Resume Command (${cli.join(' | ')})`);
         assert(!chat.includes('Copy Resume Command'), 'the VS Code Chat menu offers Copy Resume Command, though a chat has no command');
+        assert(cli.includes('Rename Session…'), `the Copilot CLI menu does not offer Rename Session… (${cli.join(' | ')})`);
+        assert(!chat.includes('Rename Session…'), 'the VS Code Chat menu offers Rename Session…');
         for (const [name, menu] of [['Copilot CLI', cli], ['VS Code Chat', chat]]) {
-          for (const not of ['Rename Session…', 'Open in Claude Code Chat']) assert(!menu.includes(not), `the ${name} menu offers ${not}`);
+          assert(!menu.includes('Open in Claude Code Chat'), `the ${name} menu offers Open in Claude Code Chat`);
         }
       });
     },
@@ -332,11 +492,164 @@ const scenarios = [
           await frame.click('details.tool.failed summary');
           await waitFor('the failed call to open', () => frame.$eval('details.tool.failed', (d) => d.open));
           assert((await text(frame, 'details.tool.failed .tool-body'))[0].includes('exit code 1'), 'the failed call does not show its error');
-          // The page is a Copilot CLI session's: its own Resume, and no Claude Code buttons.
+          // The page is a Copilot CLI session's: its own Resume, Rename, and no Claude Code chat button.
           assert((await frame.getAttribute('[data-cmd="resume"]', 'data-tip')).includes('GitHub Copilot CLI'), 'Resume is not for the GitHub Copilot CLI');
-          for (const cmd of ['rename', 'openInClaudeCode']) assert(!(await has(frame, `[data-cmd="${cmd}"]`)), `the page offers ${cmd}`);
+          assert(await has(frame, '[data-cmd="rename"]'), 'the page does not offer rename');
+          assert(!(await has(frame, '[data-cmd="openInClaudeCode"]')), 'the page offers openInClaudeCode');
         } finally {
           await closeTab(ctx.page, COPILOT_TITLE);
+        }
+      });
+    },
+  },
+  {
+    // SA-342: Rename Session for a Copilot CLI session, from the transcript's pencil and from the card's menu. The name
+    // goes into its workspace.yaml, the sidebar and the tab show it, and it is still there after a refresh. While
+    // Copilot CLI has the session open (a live inuse.<pid>.lock), the rename is refused and nothing is written.
+    name: 'other-tools-copilot-rename',
+    prompt: 'E2E other tools copilot rename',
+    async run(ctx) {
+      const yaml = renameYaml(ctx.s);
+      const lock = path.join(path.dirname(yaml), `inuse.${process.pid}.lock`);
+      const byPencil = 'Orename by pencil: part #2';
+      const byMenu = 'Orename from the menu';
+      const cardTitle = (side) => side.locator(`${cardSel(RENAME)} .title`).textContent().then(clean);
+      const box = ctx.page.locator('.quick-input-widget');
+      /** Types `name` into the Rename Session box and presses Enter. */
+      const renameTo = async (name) => {
+        await waitFor('the Rename Session box', async () => (await box.isVisible()) && ((await box.locator('.quick-input-title').first().innerText()) || '').includes('Rename Session'), 10_000);
+        assert((await box.innerText()).includes('New name for this GitHub Copilot CLI session'), `the box reads ${await box.innerText()}`);
+        await box.locator('.quick-input-box input').fill(name);
+        await ctx.page.keyboard.press('Enter');
+        await waitFor('the Rename Session box to close', async () => !(await box.isVisible()), 10_000);
+      };
+      await withEveryTool(ctx, async (side) => {
+        await searchShows(side, 'source:copilot orename', [RENAME]);
+        assert((await cardTitle(side)) === RENAME_TITLE, `the card reads ${await cardTitle(side)}`);
+        // From the transcript's pencil: the card and the tab take the new name.
+        const frame = await open(ctx, side, RENAME, RENAME_TITLE);
+        try {
+          await frame.click('.topbar [data-cmd="rename"]');
+          await renameTo(byPencil);
+          await waitFor('the card to show the new name', async () => (await cardTitle(side)) === byPencil, 10_000);
+          await waitFor('the tab to show the new name', async () => (await tabsWith(ctx.page, byPencil).count()) > 0, 10_000);
+        } finally {
+          await closeTab(ctx.page, byPencil).catch(() => closeTab(ctx.page, RENAME_TITLE));
+        }
+        let written = readFileSync(yaml, 'utf8');
+        assert(/^name: "Orename by pencil: part #2"$/m.test(written) && /^user_named: true$/m.test(written), `workspace.yaml reads ${written}`);
+        // From the card's menu, then a refresh: the name is read back from the file.
+        await cardMenu(ctx, side, RENAME, 'Rename Session…');
+        await renameTo(byMenu);
+        await waitFor('the card to show the menu name', async () => (await cardTitle(side)) === byMenu, 10_000);
+        await side.click('#refresh');
+        await sleep(1_000);
+        await expectCards(side, [RENAME], 'after a refresh');
+        assert((await cardTitle(side)) === byMenu, `after a refresh the card reads ${await cardTitle(side)}`);
+        // Open in Copilot CLI (this runner's process stands in for it): refused, with a reason, and the file untouched.
+        written = readFileSync(yaml, 'utf8');
+        writeFileSync(lock, '');
+        try {
+          await cardMenu(ctx, side, RENAME, 'Rename Session…');
+          await renameTo('Orename never written');
+          await waitFor('the refusal to show', async () => (await toastText(ctx)).includes('Copilot CLI has this session open'), 10_000);
+          assert((await toastText(ctx)).includes('/rename'), `the refusal reads ${await toastText(ctx)}`);
+          assert(readFileSync(yaml, 'utf8') === written, 'workspace.yaml changed while the session was open');
+          assert((await cardTitle(side)) === byMenu, `the card reads ${await cardTitle(side)} after the refusal`);
+        } finally {
+          rmSync(lock, { force: true });
+        }
+      });
+    },
+  },
+  {
+    // SA-341: a Copilot CLI prompt's images as thumbnails, from the log's asset or the attachment's file, and the
+    // placeholder for one whose file is gone.
+    name: 'other-tools-copilot-prompt-images',
+    prompt: 'E2E other tools copilot prompt images',
+    async run(ctx) {
+      await withEveryTool(ctx, async (side) => {
+        await searchShows(side, 'source:copilot oimages', [IMAGES]);
+        const frame = await open(ctx, side, IMAGES, IMAGES_TITLE);
+        try {
+          await waitFor('the conversation to show', async () => (await frame.$$('.msg.user')).length === 2);
+          // The text alone, with no "[image]" placeholder beside it: the thumbnails take its place.
+          const users = await text(frame, '.msg.user .bubble > .md');
+          assert(users.join('|') === IMAGES_PROMPTS.join('|'), `the prompts read ${JSON.stringify(users)}`);
+          /** Each thumbnail as the page shows it: its src once loaded, "" while not, "[image]" once it fell back. */
+          const shown = async () =>
+            frame.$$eval('.msg.user .prompt-images', (rows) =>
+              rows.map((row) => [...row.children].map((el) => (el.matches('.prompt-image-missing') ? el.textContent : el.querySelector('img')?.getAttribute('src') || ''))),
+            );
+          const src = `data:image/png;base64,${IMAGES_PNG}`;
+          const want = JSON.stringify([[src], [src, '[image]']]);
+          try {
+            await waitFor('the thumbnails to load', async () => JSON.stringify(await shown()) === want, 10_000);
+          } catch (err) {
+            throw new Error(`${err.message}. Showing: ${JSON.stringify(await shown()).replaceAll(IMAGES_PNG, '<png>')}`);
+          }
+          // A click opens the one read from its file full size; Escape closes it.
+          await frame.locator('.msg.user .prompt-images').nth(1).locator('.prompt-image.loaded').click();
+          await waitFor('the image full size', async () => (await frame.evaluate(() => document.querySelector('.image-overlay img')?.getAttribute('src'))) === src, 5_000);
+          await frame.press('.image-overlay', 'Escape');
+          await waitFor('Escape to close it', async () => (await frame.$$('.image-overlay')).length === 0, 5_000);
+        } finally {
+          await closeTab(ctx.page, IMAGES_TITLE);
+        }
+      });
+    },
+  },
+  {
+    // SA-340: a Copilot CLI session's tokens and estimated cost, from the AI credits its log records.
+    name: 'other-tools-copilot-usage-header',
+    prompt: 'E2E other tools copilot usage header',
+    async run(ctx) {
+      const usd = (v) => `$${v.toFixed(2)}`;
+      await withEveryTool(ctx, async (side) => {
+        await searchShows(side, 'source:copilot ousage', [USAGE]);
+        // The card's cost tag says it is an estimate.
+        const tag = side.locator(`${cardSel(USAGE)} .tag`, { has: side.locator('.codicon-credit-card') });
+        assert(clean(await tag.textContent()) === usd(USAGE_USD), `the card's cost reads ${await tag.textContent()}`);
+        assert((await tag.getAttribute('data-tip')).startsWith('Estimated cost, from the AI credits Copilot CLI logged'), `the card's cost tag says ${await tag.getAttribute('data-tip')}`);
+        const frame = await open(ctx, side, USAGE, USAGE_TITLE);
+        try {
+          await waitFor('the usage tiles to show', async () => (await frame.$$('.hero .stat')).length >= 3);
+          const tiles = await frame.$$eval('.hero .stat', (els) =>
+            els.map((e) => ({
+              label: (e.querySelector('.stat-label')?.textContent || '').replace(/\s+/g, ' ').trim(),
+              value: (e.querySelector('.stat-value')?.textContent || '').replace(/\s+/g, ' ').trim(),
+              sub: (e.querySelector('.stat-sub')?.textContent || '').replace(/\s+/g, ' ').trim(),
+            })),
+          );
+          const byLabel = Object.fromEntries(tiles.map((t) => [t.label, t]));
+          assert(!byLabel['Cost at API prices'], 'the cost is labelled at Claude API prices');
+          const cost = byLabel['Estimated cost'];
+          assert(cost, `no Estimated cost tile: ${JSON.stringify(tiles)}`);
+          assert(cost.value === usd(USAGE_USD), `the estimate reads ${cost.value}, not ${usd(USAGE_USD)}`);
+          const credits = (USAGE_USD * 100).toFixed(2);
+          const sub = `${credits} AI credits · 4 requests · 2 premium requests · ${usd(USAGE_SUB_USD)} subagents`;
+          assert(cost.sub === sub, `under the estimate: "${cost.sub}", not "${sub}"`);
+          assert(byLabel.Tokens?.value === '480k in · 8k out', `the Tokens tile reads ${byLabel.Tokens?.value}`);
+          assert(byLabel.Context?.value === '160k / 168k', `the Context tile reads ${byLabel.Context?.value}`);
+          assert(/30-minute cache/.test(byLabel['Prompt cache']?.sub ?? ''), `the cache tile reads ${byLabel['Prompt cache']?.sub}`);
+          // The breakdown: Copilot's token types, and the note that this is not a bill.
+          await frame.click('details.cost-breakdown summary');
+          await waitFor('the breakdown to open', () => frame.$eval('details.cost-breakdown', (d) => d.open));
+          const rows = await text(frame, 'details.cost-breakdown tbody td:first-child');
+          assert(rows.join('|') === 'Input|Cache writes|Cache reads|Output', `the breakdown's rows read ${rows.join('|')}`);
+          assert(clean(await frame.textContent('details.cost-breakdown tfoot')).endsWith(usd(USAGE_USD)), 'the breakdown total is not the estimate');
+          const note = clean(await frame.textContent('details.cost-breakdown .note'));
+          assert(note.includes('1 AI credit = $0.01') && note.includes('this is not your bill'), `the note reads ${note}`);
+          // Each prompt's cost and time: the main agent's requests only.
+          const chips = await text(frame, '.msg.user .turn-chip');
+          const want = [`${usd(USAGE_TURN_USD[0])} · 15s`, `${usd(USAGE_TURN_USD[1])} · 41s`];
+          assert(chips.join('|') === want.join('|'), `the prompts' chips read ${chips.join('|')}, not ${want.join('|')}`);
+          const tip = await frame.getAttribute('.msg.user .turn-chip', 'data-tip');
+          assert(tip.includes('Subagents not included') && tip.includes('Estimated from the AI credits Copilot CLI logged'), `the chip's tooltip reads ${tip}`);
+          // No keep-warm: that refreshes Claude Code's cache only.
+          assert(!(await has(frame, '[data-keep-warm]')), 'the cache tile offers keep-warm');
+        } finally {
+          await closeTab(ctx.page, USAGE_TITLE);
         }
       });
     },
@@ -366,7 +679,8 @@ const scenarios = [
           assert((await text(frame, 'details.tool .tool-body'))[0].includes('export function login() {}'), 'the tool call does not show its output');
           // Open in Chat is this tool's Resume.
           assert((await frame.textContent('[data-cmd="resume"] span')).trim() === 'Open in Chat', 'Resume is not worded Open in Chat');
-          assert(/new chat/i.test(await frame.getAttribute('[data-cmd="continueInNewSession"]', 'data-tip')), 'Continue is not a new chat');
+          const continueTip = await frame.getAttribute('[data-cmd="continueInNewSession"]', 'data-tip');
+          assert(continueTip === CHAT_HERE_CONTINUE_TIP, `Continue does not say it opens a Chat here tab: "${continueTip}"`);
           for (const cmd of ['rename', 'openInClaudeCode']) assert(!(await has(frame, `[data-cmd="${cmd}"]`)), `the page offers ${cmd}`);
         } finally {
           await closeTab(ctx.page, VSCHAT_TITLE);
@@ -423,7 +737,9 @@ const scenarios = [
     name: 'other-tools-copilot-continue',
     prompt: 'E2E other tools copilot continue',
     async run(ctx) {
-      await withEveryTool(ctx, async (side) => {
+      // With continueInNewSessionTarget sameTool, the one-click continues a Copilot CLI session in the Copilot CLI (by
+      // default it goes to Chat here, which the resume area covers).
+      await withSetting(ctx, 'continueInNewSessionTarget', 'sameTool', () => withEveryTool(ctx, async (side) => {
         await searchShows(side, 'source:copilot otools', [COPILOT]);
         const before = events(ctx.s).filter((e) => e.event === 'terminal-resume').length;
         await cardMenu(ctx, side, COPILOT, 'Continue in New Session');
@@ -442,7 +758,7 @@ const scenarios = [
         const handoff = readFileSync(file, 'utf8');
         for (const want of [FIRST_PROMPT, SECOND_PROMPT]) assert(handoff.includes(want), `the handoff does not carry the prompt "${want}"`);
         assert(call.argv.includes('--add-dir'), 'the new session is not given access to the handoff folder');
-      });
+      }));
     },
   },
   {
@@ -490,11 +806,11 @@ const scenarios = [
           await frame.click('#composer-more');
           return { ids, same, checked };
         };
-        // A Copilot CLI session offers Chat here, first and chosen, beside the tools it can be continued in.
+        // A Copilot CLI session offers Chat here, first and chosen, beside the tools it can be continued in, including a new Chat here session.
         let frame = await open(ctx, side, COPILOT, COPILOT_TITLE);
         try {
           const cli = await targets(frame);
-          assert(cli.ids.join() === 'here,copilot-cli,claude,claude-chat,vscode-chat', `a Copilot CLI session offers ${cli.ids.join()}`);
+          assert(cli.ids.join() === 'here,copilot-cli,claude,claude-chat,chat-here,vscode-chat', `a Copilot CLI session offers ${cli.ids.join()}`);
           assert(cli.checked === 'here' && cli.same, 'Chat here is not the default for a Copilot CLI session');
           assert(await has(frame, '#chat-bar'), 'the Copilot CLI transcript has no chat bar to show');
         } finally {

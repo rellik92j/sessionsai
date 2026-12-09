@@ -88,7 +88,7 @@ To install SessionsAI:
 
 VS Code keeps it up to date on its own. To try new features early, switch to the [pre-release version](docs/guide/pre-release-versions.md).
 
-If you installed an earlier version from a `.vsix` file, uninstall that one first. It was published as `local.claude-sessions`, so VS Code treats it as a different extension and won't update it.
+If you installed an earlier version from a `.vsix` file, uninstall that one first. It was published as `local.claude-sessions`, which VS Code won't update.
 
 Each release's `.vsix` is also on the [Releases page](https://github.com/rellik92j/sessionsai/releases/latest), for installing with **Install from VSIX…** in the Extensions view's `…` menu.
 
@@ -100,8 +100,8 @@ SessionsAI itself sends nothing over the network. The tools it starts for you do
 
 SessionsAI writes only these files:
 
-- **Rename** appends one line to the session's log, exactly as Claude Code's `/rename` does.
-- A handoff or a long message for GitHub Copilot CLI goes in a file in the `claude-sessions-handoffs` folder of your temp folder, for Copilot to read.
+- **Rename** appends one line to a Claude Code session's log, as `/rename` does, or sets a GitHub Copilot CLI session's name in its `workspace.yaml`.
+- A handoff or long message for GitHub Copilot CLI goes in a file under `claude-sessions-handoffs` in your temp folder, for Copilot to read.
 - **Always allow in settings.local.json** on a permission card has Claude Code save that rule to the project's `.claude/settings.local.json`.
 
 ## Keyboard shortcuts

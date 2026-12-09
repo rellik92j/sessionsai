@@ -94,8 +94,11 @@ export interface TokenCounts {
 export interface UsageSummary {
   /** Tokens across the whole session, subagents included. */
   tokens: TokenCounts;
-  /** What those tokens would cost at Claude API prices, by category (USD). */
-  costs: TokenCounts & { webSearch: number };
+  /**
+   * What those tokens would cost at Claude API prices, by category (USD). For Copilot CLI (`pricing: 'copilot'`), the
+   * logged AI credits by category, cache writes in `cacheWrite5m`, and `unsplit` for what the log does not split.
+   */
+  costs: TokenCounts & { webSearch: number; unsplit?: number };
   cost: number;
   /** Part of `cost` spent by subagents. */
   subagentCost: number;
@@ -130,6 +133,15 @@ export interface UsageSummary {
    * left out, as from `daily`.
    */
   monthly: Record<string, number>;
+  /**
+   * 'copilot': a Copilot CLI session's figures (copilotUsage.ts). Its cost is an estimate from the AI credits Copilot
+   * CLI logged (1 credit = $0.01), not Claude API prices; absent for Claude Code.
+   */
+  pricing?: 'copilot';
+  /** Copilot CLI only: the AI credits the log records, subagents included. */
+  credits?: number;
+  /** Copilot CLI only: premium requests, a count that is never priced. */
+  premiumRequests?: number;
 }
 
 interface Request {

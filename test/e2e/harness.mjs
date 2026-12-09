@@ -213,6 +213,9 @@ export function makeSandbox(sessions) {
     'claudeSessions.copilotCommand': s.terminalStub,
     // The transcript's Resume and Open in chat buttons keep the tab open, so a scenario can see what is left in it.
     'claudeSessions.closeTranscriptOnResume': false,
+    // Chat here's editor context (SA-345) is off, so a file or diff an earlier scenario opened never adds a block to a
+    // later scenario's message. `chat-editor-context` turns it on for itself.
+    'claudeSessions.chatEditorContext': false,
   };
   mkdirSync(path.join(s.userData, 'User'), { recursive: true });
   writeFileSync(path.join(s.userData, 'User', 'settings.json'), JSON.stringify(settings, null, 2));
@@ -595,6 +598,35 @@ export async function focusState(ctx, since) {
 }
 
 /**
+ * Makes the workbench's own focus on the next webview tab to open be lost, as it is when it lands before the tab's page
+ * has loaded (SA-276). Call it just before the click that opens the tab. The next time the workbench's focus moves to a
+ * webview other than the one that has it now (the sidebar, after a click in it), its page takes it straight back out,
+ * once, so only the extension's own re-focus on `pageLoaded` can give the new tab the keyboard. Without this the
+ * workbench's focus sometimes lands by itself, and a tab the extension never focused again passed.
+ *
+ * The page polls `document.activeElement` every few ms rather than listening for `focusin`: focus moving from one
+ * webview's iframe to another's fires no focus event in the workbench's page. The workbench focuses the new iframe some
+ * 600 ms before the page loads, so the poll is well in time. It gives up after 10 s. Returns a function that says when
+ * (Date.now(), in ms) the focus was taken away, or null if no webview took it.
+ */
+export async function loseNextWebviewFocus(ctx) {
+  await ctx.page.evaluate(() => {
+    const had = document.activeElement;
+    const state = { at: null };
+    window.__loseNextWebviewFocus = state;
+    const timer = setInterval(() => {
+      const el = document.activeElement;
+      if (!(el instanceof HTMLIFrameElement) || !el.classList.contains('webview') || el === had) return;
+      clearInterval(timer);
+      state.at = Date.now();
+      el.blur();
+    }, 1);
+    setTimeout(() => clearInterval(timer), 10_000);
+  });
+  return () => ctx.page.evaluate(() => window.__loseNextWebviewFocus?.at ?? null);
+}
+
+/**
  * The webview frame whose document has `selector`. VS Code puts each webview in two nested iframes; Playwright lists
  * every frame, so this finds the inner one by what is in it rather than by VS Code's own markup.
  */
@@ -907,6 +939,32 @@ export const pickModeAndSendAtOnce = (frame, value, text) =>
 export async function send(frame, text) {
   await frame.fill('#composer-input', text);
   await frame.press('#composer-input', 'Enter');
+}
+
+/**
+ * Sends `text` from the session's message box, as `send` does, and checks that the extension got it: its `chat-send`
+ * line (docs/dev/e2e.md) comes within 10 s. Returns the frame it was sent from.
+ *
+ * Once, as the first scenario of a run, `permission-allow`'s first message never reached the stand-in: the transcript
+ * showed the chat bar up, an empty box and no bubble for the message, which is how a page drawn anew looks, and the
+ * stand-in recorded nothing (SA-250; not reproduced since, so the cause is not known). When no `chat-send` comes, the extension never had the message, so typing it
+ * again cannot send it twice: it is sent once more from the page now in front, with a `note:` line that says whether
+ * the first page was replaced (its frame detached), what its box held, and the workbench's state. A message the
+ * extension did get is never sent again.
+ */
+export async function sendChecked(ctx, text) {
+  const since = events(ctx.s).at(-1)?.i ?? -1;
+  const got = () => events(ctx.s, ctx.id).some((e) => e.i > since && e.event === 'chat-send');
+  for (let attempt = 1; ; attempt++) {
+    const frame = await transcript(ctx);
+    await send(frame, text);
+    if (await waitFor('the extension to get the message', got, 10_000, 100).catch(() => false)) return frame;
+    const detached = frame.isDetached();
+    const box = detached ? null : await frame.$eval('#composer-input', (el) => el.value).catch((err) => `unreadable: ${err.message.slice(0, 80)}`);
+    const where = `first page replaced: ${detached}; its box: ${JSON.stringify(box)}; the workbench: ${JSON.stringify(await workbenchState(ctx.page))}`;
+    if (attempt === 2) throw new Error(`The extension never got the message "${text}", sent twice (${where})`);
+    console.log(`     note: the extension never got the message "${text}" (${where}); sending it again`);
+  }
 }
 
 /**

@@ -16,7 +16,7 @@ Click a session in the sidebar to open its transcript. Your prompts are on the r
   - Both sides of that diff come from the session's log, so it opens without git, and for a file that has since moved, been deleted, or was never in a repository. They are read-only, keep the file's syntax highlighting, and close without asking to save. The diff is always a text diff, even for a file type you have set to open in another editor, such as Markdown files in the preview, and shows inline or side by side as your **Diff Editor: Render Side By Side** setting says.
 - If you changed a Claude Code edit or new file before allowing it (with [Edit, then allow](chat-here.md#see-and-change-a-file-edit-before-you-allow-it), or in the Claude Code extension's own diff), its row shows what was actually written, not what Claude proposed. The row is marked **edited by you**, and opened it says "You changed Claude's proposal before allowing it. This is what ran." The session's own edits of that file, from [Session details](#session-details), show what ran too, and when they open as a list of edits, the same note.
 - Hide tool calls to read just the conversation, or jump straight to the latest message.
-- Each prompt shows what Claude's reply to it cost at API prices and how long it took, beside the prompt and in the Session details prompt list, with a bar against the costliest one.
+- Each prompt shows what Claude's reply to it cost at API prices and how long it took, beside the prompt and in the Session details prompt list, with a bar against the costliest one. A Copilot CLI prompt shows its [estimated cost](usage-and-cost.md#copilot-cli-sessions) the same way.
 - Claude's thinking blocks are hidden unless you turn on `claudeSessions.showThinking`.
 - `claudeSessions.transcriptLineWidth` sets how wide text gets: `full` (the whole column), `comfortable` (about 95 characters) or `narrow` (about 75). Code and tool output always use the full column.
 
@@ -24,7 +24,9 @@ Click a session in the sidebar to open its transcript. Your prompts are on the r
 
 Images in your prompts show as thumbnails under the prompt, in the order you sent them, whether you sent them with [Chat here](chat-here.md#images) or pasted them into `claude` in a terminal. Click a thumbnail to open the image full size; press Escape or click to close it. Thumbnails load as you scroll to them, so a session full of screenshots still opens quickly.
 
-An image that can't be shown (one the session log no longer has, or a type other than PNG, JPEG, GIF or WebP) shows as **[image]**. This works for Claude Code sessions; Copilot CLI and VS Code Chat sessions don't show images.
+An image that can't be shown (one the session log no longer has, or a type other than PNG, JPEG, GIF or WebP) shows as **[image]**. This works for Claude Code and Copilot CLI sessions; VS Code Chat sessions don't show images.
+
+Images attached to a Copilot CLI prompt show the same way. Copilot CLI usually keeps a copy of the image in the session log, and that copy is shown. When the log has no copy (older Copilot CLI versions, or an image Copilot CLI left out), the image file the prompt attached is shown instead, if it is still where it was. If it has been moved or deleted, or is on a network share, the prompt shows **[image]**.
 
 ### Messages sent mid-turn
 
@@ -70,7 +72,7 @@ The **Session details** panel (the sidebar button at the top right) lists what t
 - commits (click one to see its changes);
 - pull requests;
 - its to-do list as it left it;
-- skills and slash commands;
+- skills and slash commands (a skill counts once it loaded, so one that failed to load or was refused isn't listed; a Copilot CLI plugin's skill is named `<plugin>:<skill>`, as in the `skill:` filter);
 - subagents;
 - MCP servers;
 - web lookups;
@@ -108,7 +110,7 @@ Click a skill to find the other sessions that used it.
 
 Besides **Resume**, **Continue in new session** and its ⌄ menu (see [Continuing sessions](continuing-sessions.md)), and **Open in chat** for a Claude Code session when the Claude Code extension is installed, the top bar has:
 
-- the pencil, to [rename](sidebar-and-search.md#rename-a-session) a Claude Code session;
+- the pencil, to [rename](sidebar-and-search.md#rename-a-session) a Claude Code or Copilot CLI session;
 - **Reload**;
 - a button to copy the session ID;
 - a button to open the raw session log;

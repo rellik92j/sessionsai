@@ -1,0 +1,24 @@
+Configuration Settings:
+
+  `banner`: frequency of showing animated banner; defaults to "once".
+    - "always": display it every time
+    - "never": disable it
+    - "once": display it the first time
+
+  `logLevel`: log level for CLI; defaults to "default". Set to "all" for debug logging.
+    - Change it in the /settings dialog or by editing settings.json
+    - For one run, pass --log-level
+
+  `model`: AI model to use for Copilot CLI, including custom and local models; can be changed with /model command or --model flag option. Refer to `copilot help providers`.
+    - "claude-example-5.5"
+    - "gpt-example-6.2-sol"
+    - "gpt-example-6.2-sol"
+    - "mai-example-2-flash"
+    - "bad model; rm -rf"
+    - "gemini-example-4"
+
+  `contextTier`: context window tier for tiered-pricing models (e.g., "default" or "long_context").
+    - When unset, a model starts on the tier its catalog entry prefers, else "default"
+    - "not-a-model-either"
+
+  `planModel`: AI model to use for plan mode. Falls back to the session model when unset.

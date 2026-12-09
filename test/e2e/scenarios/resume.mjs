@@ -14,7 +14,7 @@
 
 import { mkdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { assert, clickCardAction, click, events, openCommandPalette, openTranscript, projectDirName, sidebar, sidebarMenu, transcript, waitFor } from '../harness.mjs';
+import { assert, clickCardAction, click, events, frameWith, openCommandPalette, openTranscript, projectDirName, sidebar, sidebarMenu, transcript, waitFor } from '../harness.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -128,6 +128,60 @@ function assertContinued(ctx, ev, flags) {
 
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
+/**
+ * Continue in a new Chat here tab: the stand-in claude's first turn since `since` whose message is a handoff, the
+ * `start` record of the process that took it (a new session: no --resume), and the new tab's page once it has taken
+ * that session (its log read, so the handoff shows as the first prompt). No terminal or Claude Code chat opened.
+ */
+async function chatHereSince(ctx, since) {
+  const turn = await waitFor(
+    'the stand-in to be sent a handoff',
+    () => events(ctx.s).find((e) => e.i >= since && e.event === 'turn-start' && String(e.text).startsWith("I'm continuing work")),
+    30_000,
+  );
+  assertHandoff(ctx, turn.text);
+  const start = events(ctx.s).find((e) => e.i >= since && e.event === 'start' && e.session === turn.session);
+  assert(start && !start.args.includes('--resume'), `the handoff went to a resumed session: ${JSON.stringify(start?.args)}`);
+  const frame = await frameWith(ctx.page, `body[data-session="claude:${turn.session}"]`, 'the new Chat here tab, with its session', 30_000);
+  await waitFor('the handoff as the tab\'s first prompt', async () => ((await frame.locator('body').innerText()) || '').includes("I'm continuing work from an earlier"), 15_000);
+  const opened = events(ctx.s).filter((e) => (e.event === 'terminal-resume' || e.event === 'claude-code-open') && e.i >= since);
+  assert(!opened.length, `a terminal or the Claude Code chat opened as well: ${JSON.stringify(opened)}`);
+  return { turn, start, frame };
+}
+
+/** The one-click Continue's tooltip while it goes to Chat here (continueInNewSessionTarget unset, its default). */
+export const CHAT_HERE_CONTINUE_TIP = 'Continue in a new Chat here tab, with a handoff of where this one left off';
+
+/**
+ * Runs `fn` with `value` as the `claudeSessions.<key>` user setting, then removes it again, whether `fn` passed or not.
+ * Each change returns once VS Code has read it from settings.json: the Claude Code stub reports the settings as VS Code
+ * sees them (`settings` events), and this waits for one with the new value rather than for a fixed time.
+ */
+export async function withSetting(ctx, key, value, fn) {
+  const file = path.join(ctx.s.userData, 'User', 'settings.json');
+  const seen = () => events(ctx.s).filter((e) => e.event === 'settings');
+  const set = async (v) => {
+    await waitFor('the Claude Code stub to report the settings', () => seen().length, 20_000);
+    const holds = (e) => JSON.stringify(e.values[key]) === JSON.stringify(v);
+    if (holds(seen().at(-1))) return;
+    const since = seen().at(-1).i;
+    const settings = JSON.parse(readFileSync(file, 'utf8'));
+    if (v === undefined) delete settings[`claudeSessions.${key}`];
+    else settings[`claudeSessions.${key}`] = v;
+    writeFileSync(file, JSON.stringify(settings, null, 2));
+    await waitFor(`VS Code to pick up ${key} = ${JSON.stringify(v)}`, () => seen().some((e) => e.i > since && holds(e)), 10_000);
+  };
+  await set(value);
+  try {
+    return await fn();
+  } finally {
+    await set(undefined);
+  }
+}
+
+/** The session's own transcript tab, not the new Chat here tab, whose title ("Continued: <title>") names it too. */
+const sourceTab = (ctx) => transcriptTab(ctx).filter({ hasNotText: 'Continued: ' });
+
 // The quick picks and input boxes the pickers are drawn in, in the workbench page.
 
 const widget = (ctx) => ctx.page.locator('.quick-input-widget');
@@ -175,6 +229,22 @@ async function typeIn(ctx, title, text) {
   await ctx.page.keyboard.press('Enter');
 }
 
+/**
+ * In the input box titled `title`, types `text`, waits for the box's validation message to contain `message`, presses
+ * Enter, and checks the box is still open: a value that fails validateInput is never taken.
+ */
+async function typeRefused(ctx, title, text, message) {
+  await atStep(ctx, title, 'input');
+  await widget(ctx).locator('.quick-input-box input').fill(text);
+  const shown = widget(ctx).locator('.quick-input-message');
+  await waitFor(`the box to say "${message}"`, async () => ((await shown.isVisible()) ? await shown.innerText() : '').includes(message), 10_000, 150);
+  await ctx.page.keyboard.press('Enter');
+  await sleep(500);
+  await atStep(ctx, title, 'input');
+  const typed = await widget(ctx).locator('.quick-input-box input').inputValue();
+  assert(typed === text, `the box no longer holds ${JSON.stringify(text)} after Enter: ${JSON.stringify(typed)}`);
+}
+
 /** Cancels the open picker or input box with Escape and waits for it to close. */
 async function cancelStep(ctx) {
   await ctx.page.keyboard.press('Escape');
@@ -210,6 +280,19 @@ async function cardButton(ctx, action) {
     25_000,
     300,
   );
+}
+
+/** The tooltip of one of the session card's quick-action buttons (tooltip.js keeps it in data-tip once it takes it). */
+async function cardTip(ctx, action) {
+  const side = await sidebar(ctx);
+  const button = side.locator(`.card[data-id$=":${ctx.id}"] [data-action="${action}"]`).first();
+  return (await button.getAttribute('data-tip')) ?? (await button.getAttribute('title'));
+}
+
+/** The tooltip of the transcript top bar's Continue in new session. */
+async function topBarTip(frame) {
+  const button = frame.locator('.topbar-actions [data-cmd="continueInNewSession"]').first();
+  return (await button.getAttribute('data-tip')) ?? (await button.getAttribute('title'));
 }
 
 /** The sidebar's + (New Claude Code Session…) in its title bar. */
@@ -386,32 +469,61 @@ export default {
     },
 
     // ---------- Continue in New Session ----------
+    // The one-click goes to a new Chat here tab by default (continueInNewSessionTarget), with no step at all; the
+    // sandbox has no agents on disk here, but the one-click never asks for one anyway.
     {
       name: 'continue-sidebar-menu',
       prompt: 'E2E continue from the sidebar menu',
       async run(ctx) {
         const since = mark(ctx);
         await sidebarMenu(ctx, 'Continue in New Session');
-        assertContinued(ctx, await terminalSince(ctx, since), []);
+        const { start } = await chatHereSince(ctx, since);
+        assert(!start.args.includes('--agent'), `the one-click started an agent: ${JSON.stringify(start.args)}`);
       },
     },
     {
       name: 'continue-card-button',
       prompt: 'E2E continue from the card button',
-      async run(ctx) {
+      run: withAgents(async (ctx) => {
+        const tip = await cardTip(ctx, 'continueInNewSession');
+        assert(tip === CHAT_HERE_CONTINUE_TIP, `the card's Continue tooltip reads "${tip}"`);
         const since = mark(ctx);
         await cardButton(ctx, 'continueInNewSession');
-        assertContinued(ctx, await terminalSince(ctx, since), []);
-      },
+        // Agents on disk, and still no agent step: one click is the whole of it.
+        const { start } = await chatHereSince(ctx, since);
+        assert(!start.args.includes('--agent'), `the one-click started an agent: ${JSON.stringify(start.args)}`);
+        assert(!(await widget(ctx).isVisible()), 'a picker opened for the one-click');
+      }),
     },
     {
       name: 'continue-topbar',
       prompt: 'E2E continue from the transcript top bar',
       async run(ctx) {
-        await openTranscript(ctx);
+        const frame = await openTranscript(ctx);
+        const tip = await topBarTip(frame);
+        assert(tip === CHAT_HERE_CONTINUE_TIP, `the top bar's Continue tooltip reads "${tip}"`);
         const since = mark(ctx);
         await click(ctx, '[data-cmd="continueInNewSession"]');
-        assertContinued(ctx, await terminalSince(ctx, since), []);
+        await chatHereSince(ctx, since);
+      },
+    },
+    {
+      name: 'continue-same-tool-setting',
+      prompt: 'E2E continue in the same tool by setting',
+      async run(ctx) {
+        // continueInNewSessionTarget sameTool: the one-click is the session's own CLI again, and the tooltips say so,
+        // in an open transcript too, without reopening it.
+        const frame = await openTranscript(ctx);
+        await withSetting(ctx, 'continueInNewSessionTarget', 'sameTool', async () => {
+          const cli = 'Continue in a new session: starts the CLI with a handoff of where this one left off';
+          await waitFor('the card tooltip to follow the setting', async () => (await cardTip(ctx, 'continueInNewSession')) === cli, 10_000);
+          const top = 'Start a new Claude Code session with a handoff of where this one left off';
+          await waitFor('the top bar tooltip to follow the setting', async () => (await topBarTip(frame)) === top, 10_000);
+          const since = mark(ctx);
+          await cardButton(ctx, 'continueInNewSession');
+          assertContinued(ctx, await terminalSince(ctx, since), []);
+        });
+        await waitFor('the top bar tooltip to go back to Chat here', async () => (await topBarTip(frame)) === CHAT_HERE_CONTINUE_TIP, 10_000);
       },
     },
 
@@ -423,7 +535,7 @@ export default {
         const since = mark(ctx);
         await sidebarMenu(ctx, 'Continue in New Session with Tool or Model');
         await atStep(ctx, `${CONTINUE_TITLE}: tool`);
-        assertRows(await rowLabels(ctx), ['Claude Code CLI', 'Claude Code Chat', 'GitHub Copilot CLI', 'VS Code Chat'], 'the tool picker');
+        assertRows(await rowLabels(ctx), ['Claude Code CLI', 'Claude Code Chat', 'Chat here', 'GitHub Copilot CLI', 'VS Code Chat'], 'the tool picker');
         await choose(ctx, `${CONTINUE_TITLE}: tool`, 'Claude Code CLI');
         await atStep(ctx, `${CONTINUE_TITLE} (1/3): model`);
         assertRows(await rowLabels(ctx), ['Default', 'Opus', 'Sonnet', 'Haiku', 'Fable', 'claude-stand-in', 'Other model…'], 'the model picker');
@@ -521,6 +633,8 @@ export default {
         const models = await rowLabels(ctx);
         assert(!models.includes('Opus'), `Copilot CLI's model picker offers Claude aliases: ${JSON.stringify(models)}`);
         await choose(ctx, `${CONTINUE_TITLE} (1/2): model`, 'Other model…');
+        // An id with shell syntax is refused in the box itself (SA-362): Enter does not take it.
+        await typeRefused(ctx, CONTINUE_TITLE, 'x&calc', 'A model id may only have letters, digits');
         await typeIn(ctx, CONTINUE_TITLE, 'gpt-e2e');
         await choose(ctx, `${CONTINUE_TITLE} (2/2): effort`, 'High');
         const ev = await terminalSince(ctx, since);
@@ -533,6 +647,45 @@ export default {
         assert(file, `the prompt does not point at a handoff file: ${argv[argv.indexOf('-i') + 1]}`);
         assertHandoff(ctx, readFileSync(file, 'utf8'));
         assertInWorkFolder(ctx, ev);
+      },
+    },
+    {
+      name: 'continue-chat-here-sidebar-menu',
+      prompt: 'E2E continue in a new Chat here tab from the sidebar menu',
+      run: withAgents(async (ctx) => {
+        const since = mark(ctx);
+        await sidebarMenu(ctx, 'Continue in New Session with Tool or Model');
+        // Chat here has no model or effort step (its tab has its own pickers); with agents found, it asks for one.
+        await choose(ctx, `${CONTINUE_TITLE}: tool`, 'Chat here');
+        await atStep(ctx, `${CONTINUE_TITLE}, Chat Here: agent`);
+        assertRows(await rowLabels(ctx), ['Default (no agent)', 'e2e-reviewer', 'e2e-planner'], 'the agent picker');
+        await choose(ctx, `${CONTINUE_TITLE}, Chat Here: agent`, 'e2e-reviewer');
+        const { start } = await chatHereSince(ctx, since);
+        assert(start.args[start.args.indexOf('--agent') + 1] === 'e2e-reviewer', `the new session did not start as e2e-reviewer: ${JSON.stringify(start.args)}`);
+      }),
+    },
+    {
+      name: 'continue-chat-here-topbar-chevron',
+      prompt: 'E2E continue in a new Chat here tab from the top bar',
+      async run(ctx) {
+        await openTranscript(ctx);
+        const since = mark(ctx);
+        await click(ctx, '[data-cmd="continueInNewSessionWithModel"]');
+        // No agents on disk here, so picking the tool is the only step.
+        await choose(ctx, `${CONTINUE_TITLE}: tool`, 'Chat here');
+        const { turn, start } = await chatHereSince(ctx, since);
+        assert(turn.text.trimEnd().endsWith('then wait for my instruction.'), `the handoff does not ask Claude to summarise and wait: ...${turn.text.slice(-120)}`);
+        // Named as the terminal path names its session (SA-353): --name on the first process, and the tab and the
+        // sidebar row read the name.
+        const name = `Continued: ${ctx.title}`;
+        assert(start.args[start.args.indexOf('--name') + 1] === name, `the new session was not named "${name}": ${JSON.stringify(start.args)}`);
+        const newTab = ctx.page.locator('.tabs-container .tab', { hasText: name });
+        await waitFor(`the new tab to be titled "${name}"`, async () => (await newTab.count()) === 1, 15_000);
+        const side = await sidebar(ctx);
+        const row = side.locator(`.card[data-id$=":${turn.session}"] .title`);
+        await waitFor(`the sidebar row to read "${name}"`, async () => (await row.count()) > 0 && (await row.first().textContent()).trim() === name, 15_000);
+        // closeTranscriptOnResume is off in the sandbox, so the session's own tab is still there.
+        assert((await sourceTab(ctx).count()) > 0, 'the transcript tab closed although closeTranscriptOnResume is off');
       },
     },
 
@@ -653,6 +806,33 @@ export default {
         await (await transcript(ctx)).click('#composer-send');
         const ev = await terminalSince(ctx, since);
         assert(same(ev.argv, ['--resume', ctx.id, text]), `the terminal ran ${JSON.stringify(ev.argv)}`);
+      },
+    },
+
+    {
+      name: 'send-to-chat-here-new-tab',
+      prompt: 'E2E send to a new Chat here session',
+      async run(ctx) {
+        const frame = await openTranscript(ctx);
+        const text = 'Pick this up in a tab of its own.';
+        const since = mark(ctx);
+        // A new session only: the box's menu has no "This session" for it.
+        await routeTo(frame, text, 'chat-here');
+        await frame.click('#composer-send');
+        const { turn } = await chatHereSince(ctx, since);
+        // The message is the request at the end of the handoff, sent at once.
+        assert(turn.text.trimEnd().endsWith(text), `the handoff does not end with the message: ...${turn.text.slice(-120)}`);
+        await waitFor('the message box to empty', async () => (await (await transcript(ctx)).inputValue('#composer-input')) === '', 10_000);
+        // The box remembers New Chat here session. Leave it on the CLI, which counts as no choice for a session that can
+        // chat here, so later transcripts start on Chat here as they did.
+        const back = 'Back to the terminal.';
+        // The new tab opened in front of this one.
+        await sourceTab(ctx).first().click();
+        const at = mark(ctx);
+        await routeTo(await transcript(ctx), back, 'claude', 'same');
+        await (await transcript(ctx)).click('#composer-send');
+        const ev = await terminalSince(ctx, at);
+        assert(same(ev.argv, ['--resume', ctx.id, back]), `the terminal ran ${JSON.stringify(ev.argv)}`);
       },
     },
 

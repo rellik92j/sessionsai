@@ -1,5 +1,6 @@
 // What a tool call does, by tool name across Claude Code, GitHub Copilot CLI and VS Code Chat: which ones change or
-// read files, run shell commands or commit. Shared by the session parser (for search filters) and the insights panel.
+// read files, run shell commands or commit, and when a skill call counts as used. Shared by the parsers (for search
+// filters), the handoff and the insights panel.
 // No imports, so it can be used from anywhere and unit-tested with plain Node.
 
 const WRITE_TOOLS = new Set(['write', 'create', 'create_file', 'copilot_createfile']);
@@ -55,6 +56,92 @@ export const isShellTool = (name: string) => SHELL_TOOLS.has(name.toLowerCase())
 
 /** A shell command that runs `git commit`. */
 export const isCommitCommand = (command: string) => /\bgit\b[^|;&\n]*\bcommit\b/.test(command);
+
+/** A GitHub pull request's address, as `gh pr create` prints it. Global: use with `match`/`matchAll`. */
+export const PR_URL = /https:\/\/github\.com\/[^\s/]+\/[^\s/]+\/pull\/\d+/g;
+
+/** A shell command that runs `gh pr create`. */
+export const isPrCreateCommand = (command: string) => /\bgh\s+pr\s+create\b/.test(command);
+
+/**
+ * The files an `apply_patch` patch adds, updates, deletes or moves to, in order (`*** Add File: <path>`,
+ * `*** Update File: <path>`, `*** Delete File: <path>`, `*** Move to: <path>`).
+ */
+export function patchFiles(patch: string): string[] {
+  const files: string[] = [];
+  for (const m of patch.matchAll(/^\*\*\* (?:Add File|Update File|Delete File|Move to): *(.+?) *$/gm)) {
+    files.push(m[1]);
+  }
+  return files;
+}
+
+// When a skill tool call counts as used: it has an id, its result came back, and that result is not an error. A call
+// for an unknown skill, one a hook or the user refused, and one still running are left out, and so is a call that
+// names no skill. One helper per shape the call is read in.
+
+/**
+ * Claude Code `Skill` tool calls in a raw log, paired with their `tool_result` blocks by id. Feed it every `tool_use`
+ * block with `call` and every `tool_result` block with `result`; `result` gives the skill's name, as logged, when that
+ * call loaded it.
+ */
+export class SkillCalls {
+  private readonly calls = new Map<string, string>();
+
+  /** Calls still waiting for their result. */
+  get size(): number {
+    return this.calls.size;
+  }
+
+  /** Remembers a `Skill` call that has an id and names a skill (not a blank one); any other block is ignored. */
+  call(block: any): void {
+    const skill = block?.input?.skill;
+    if (block?.type === 'tool_use' && block.name === 'Skill' && typeof block.id === 'string' && typeof skill === 'string' && skill.trim()) {
+      this.calls.set(block.id, skill);
+    }
+  }
+
+  /**
+   * The skill a remembered call loaded, when `block` is that call's result and not an error. The call is forgotten
+   * either way; a result for any other call gives undefined.
+   */
+  result(block: any): string | undefined {
+    if (block?.type !== 'tool_result') {
+      return undefined;
+    }
+    const skill = this.calls.get(block.tool_use_id);
+    if (skill === undefined) {
+      return undefined;
+    }
+    this.calls.delete(block.tool_use_id);
+    return block.is_error ? undefined : skill;
+  }
+}
+
+/**
+ * Whether a Copilot CLI `tool.execution_complete` record's call succeeded: not `success: false` and no `error`. For a
+ * `skill` call, also not `toolTelemetry.properties.found: "false"`, whatever `success` says. A successful load
+ * reports `found: "true"` (seen in 1.0.122); how a name that was not found is reported is unverified, so both
+ * `success: false` + `error` and `found: "false"` count as failures.
+ */
+export function copilotCallSucceeded(data: any, isSkill = false): boolean {
+  if (data?.success === false || data?.error) {
+    return false;
+  }
+  if (!isSkill) {
+    return true;
+  }
+  const tel = data.toolTelemetry && typeof data.toolTelemetry === 'object' ? data.toolTelemetry : {};
+  const props = tel.properties && typeof tel.properties === 'object' ? tel.properties : {};
+  return props.found !== 'false' && props.found !== false;
+}
+
+/**
+ * A parsed `skill` tool call (any source, any letter case) that names a skill and whose result came back without an
+ * error. The parsers have already applied their source's rule to `result.isError`.
+ */
+export function skillCallLoaded(part: { name: string; args?: Record<string, string>; result?: { isError?: boolean } }): boolean {
+  return part.name.toLowerCase() === 'skill' && !!part.args?.skill?.trim() && !!part.result && !part.result.isError;
+}
 
 /** `[main 1a2b3c4] Subject` and `[main (root-commit) 1a2b3c4] Subject`, as git commit prints them. */
 export const COMMIT_LINE = /^\[([^\s\]]+)(?: \([^)]*\))? ([0-9a-f]{7,40})\] (.+)$/gm;

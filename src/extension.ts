@@ -8,7 +8,18 @@ import { AgentInfo, claudeNewSessionArgs, claudeResumeArgs, claudeStartArgs, lis
 import { EFFORTS, unsafeClaudeSessionId, userSetValue } from './claudeChat';
 import { claudeDefaults, settingsFiles } from './claudeSettings';
 import { e2eEnv, honourE2eEnv } from './e2eEnv';
-import { unsafeCopilotSessionId } from './copilotChat';
+import {
+  copilotMessageNeedsFile,
+  copilotModelInputError,
+  copilotSessionName,
+  copilotTerminalArgs,
+  isCopilotModel,
+  unsafeCopilotModel,
+  unsafeCopilotSessionId,
+  unsafeHandoffFolder,
+  unsafeShellPath,
+} from './copilotChat';
+import { copilotSessionDir, CopilotSessionOpenError, renameCopilotSession } from './copilotRename';
 import { formatRelative, isInside } from './format';
 import { buildHandoff, collectHandoffFacts, collectTranscriptFacts } from './handoff';
 import { launchFolder } from './launchFolder';
@@ -18,10 +29,11 @@ import { NewChatModeItem, newChatModeItems, settingValueFor } from './newChatMod
 import { isEmptyQuery, parseQuery } from './query';
 import { SessionInfo, SessionSource } from './sessionParser';
 import { defaultCopilotDir, defaultProjectsDir, defaultVsCodeUserDirs, SessionStore, SourceRoots, sortTime, writeCustomTitle } from './sessionStore';
-import { canResumeIn, CONTINUE_TARGETS, ContinueTarget, isClaude, sessionKey, SOURCE_IDS, SOURCES, sourceOf, toSources } from './sources';
+import { canRename, canResumeIn, continueFolderWarning, CONTINUE_TARGETS, ContinueTarget, isClaude, oneClickContinueTarget, sessionKey, SOURCE_IDS, SOURCES, sourceOf, toSources } from './sources';
 import { parseTranscriptFor } from './transcripts';
 import { OverviewPanel } from './overviewPanel';
 import { SidebarView } from './sidebarView';
+import { terminalCommandParts } from './terminalCommand';
 import { keptWarmStatus, keptWarmSummary } from './keepWarmView';
 import { ComposerTarget, registerEditContentProvider, registerGitContentProvider, timeOfDay, TranscriptPanels } from './transcriptPanel';
 
@@ -116,6 +128,34 @@ function refusesUnsafeId(session: SessionInfo): boolean {
   return !!unsafe;
 }
 
+/**
+ * True, after saying why, when `model` is a Copilot CLI model id isCopilotModel refuses. Resume with a message and
+ * Continue in Copilot CLI type the model into a shell, so such an id is never sent and nothing starts. No model
+ * (Default) is never refused.
+ */
+function refusesUnsafeCopilotModel(model: string | undefined): boolean {
+  if (!model || isCopilotModel(model)) {
+    return false;
+  }
+  vscode.window.showErrorMessage(unsafeCopilotModel(model));
+  return true;
+}
+
+/**
+ * The folder Continue in Copilot CLI and Resume with a message put a file in, for the line typed into a shell to name;
+ * or undefined, after saying why, when its path has a character a shell could act on (unsafeShellPath). Nothing is
+ * written, read or started then: there is no fallback folder, since any other one sits under the same profile.
+ */
+function copilotHandoffDir(): string | undefined {
+  const dir = path.join(os.tmpdir(), 'claude-sessions-handoffs');
+  const unsafe = unsafeShellPath(dir);
+  if (unsafe !== undefined) {
+    vscode.window.showErrorMessage(unsafeHandoffFolder(dir, unsafe));
+    return undefined;
+  }
+  return dir;
+}
+
 /** True when the session's log is still on disk; otherwise false, after saying so. Copy Log Path and Reveal Log use it. */
 function logExists(session: SessionInfo): boolean {
   if (session.filePath && existsSync(session.filePath)) {
@@ -182,6 +222,19 @@ function claudeCommandParts(): string[] {
 }
 
 /**
+ * The copilotCommand setting as executable + leading arguments, by the same rule as claudeCommandParts; on Windows a
+ * bare name is found on the PATH, an npm `.cmd` shim included (terminalCommandParts), since that is how npm installs
+ * Copilot CLI there.
+ */
+function copilotCommandParts(): string[] {
+  return terminalCommandParts(config().get<string>('copilotCommand', 'copilot'), 'copilot', {
+    platform: process.platform,
+    pathEnv: process.env.PATH ?? process.env.Path ?? '',
+    isFile: (p) => !!statSync(p, { throwIfNoEntry: false })?.isFile(),
+  }, true);
+}
+
+/**
  * The folder a CLI session resumes in, or undefined when it is gone, after warning that resuming may then fail: each
  * CLI looks its sessions up by folder.
  */
@@ -197,18 +250,23 @@ function resumeFolder(session: SessionInfo): string | undefined {
 }
 
 /**
- * A terminal whose own process is Claude Code, started with `args`, in `cwd`, named for the session. `editorLocation`,
- * when given, is which editor group it opens in while `claudeSessions.terminalLocation` is `editor`; with `panel` the
- * terminal opens in the panel all the same.
+ * A terminal whose own process is the session's CLI (Claude Code, or Copilot CLI for Continue in terminal, SA-335),
+ * started with `args`, in `cwd`, named for the session. `editorLocation`, when given, is which editor group it opens in
+ * while `claudeSessions.terminalLocation` is `editor`; with `panel` the terminal opens in the panel all the same.
  */
-function claudeResumeTerminal(
+function resumeTerminal(
   session: SessionInfo,
   cwd: string | undefined,
   args: string[],
   editorLocation?: vscode.TerminalEditorLocationOptions,
 ): vscode.Terminal {
-  const [shellPath, ...shellArgs] = claudeCommandParts();
-  const options = claudeTerminalOptions(`${SOURCES[sourceOf(session)].label} · ${session.title.slice(0, 40)}`, cwd);
+  const claude = isClaude(session);
+  const [shellPath, ...shellArgs] = claude ? claudeCommandParts() : copilotCommandParts();
+  const options = claudeTerminalOptions(
+    `${SOURCES[sourceOf(session)].label} · ${session.title.slice(0, 40)}`,
+    cwd,
+    claude ? undefined : new vscode.ThemeIcon(SOURCES[sourceOf(session)].icon),
+  );
   const inPanel = options.location === vscode.TerminalLocation.Panel;
   return vscode.window.createTerminal({
     ...options,
@@ -542,6 +600,13 @@ export function activate(context: vscode.ExtensionContext): void {
       if (e.affectsConfiguration(`${CONFIG}.transcriptZoom`)) {
         transcripts.applyZoomSetting();
       }
+      // The sidebar's cards follow through refreshView below, as for any setting.
+      if (e.affectsConfiguration(`${CONFIG}.continueInNewSessionTarget`)) {
+        transcripts.applyContinueTarget();
+      }
+      if (e.affectsConfiguration(`${CONFIG}.chatEditorContext`)) {
+        transcripts.applyEditorContextSetting();
+      }
       if (e.affectsConfiguration(`${CONFIG}.sources`)) {
         applySources();
       }
@@ -660,13 +725,39 @@ export function activate(context: vscode.ExtensionContext): void {
     if (refusesUnsafeId(session)) {
       return false;
     }
+    // Copilot CLI's model is typed into a shell: an unsafe one ends no chat and asks nothing.
+    if (!isClaude(session) && refusesUnsafeCopilotModel(overrides.model)) {
+      return false;
+    }
+    // A Copilot CLI message with any character a shell could act on (copilotMessageNeedsFile) goes in a file, whose
+    // folder is typed into the shell too: a temp folder a shell would act on is refused here, before any chat ends. A
+    // short plain message needs no folder, and neither does one for a session whose terminal is still open: resume()
+    // puts that on the clipboard.
+    const key = sessionKey(session);
+    const isOpen = () => {
+      const t = sessionTerminals.get(key);
+      return !!t && t.exitStatus === undefined;
+    };
+    const needsFile = !isClaude(session) && copilotMessageNeedsFile(message);
+    let messageDir: string | undefined;
+    if (needsFile && !isOpen()) {
+      messageDir = copilotHandoffDir();
+      if (!messageDir) {
+        return false;
+      }
+    }
     if (!(await freeFromChat(session))) {
       return false;
     }
-    const key = sessionKey(session);
-    const existing = sessionTerminals.get(key);
-    if (existing && existing.exitStatus === undefined) {
+    if (isOpen()) {
       return resume(session, message);
+    }
+    // The terminal that was open above closed while freeFromChat asked: the folder has not been checked yet.
+    if (needsFile && !messageDir) {
+      messageDir = copilotHandoffDir();
+      if (!messageDir) {
+        return false;
+      }
     }
     if (!liveChecked && !(await notLiveElsewhere(session, 'Send', 'Sending your message to it from here'))) {
       return false;
@@ -676,13 +767,13 @@ export function activate(context: vscode.ExtensionContext): void {
     const name = `${tool} · ${session.title.slice(0, 40)}`;
     let terminal: vscode.Terminal;
     if (isClaude(session)) {
-      terminal = claudeResumeTerminal(session, cwd, claudeResumeArgs(session.id, overrides, message));
+      terminal = resumeTerminal(session, cwd, claudeResumeArgs(session.id, overrides, message));
     } else {
       const quote = (s: string) => `"${s}"`;
       let prompt = message;
       const extra: string[] = [];
-      if (/["\r\n%`$]/.test(message) || message.length > 500) {
-        const dir = path.join(os.tmpdir(), 'claude-sessions-handoffs');
+      if (messageDir) {
+        const dir = messageDir;
         const file = path.join(dir, `message-${Date.now()}.md`);
         try {
           await fs.mkdir(dir, { recursive: true });
@@ -715,18 +806,20 @@ export function activate(context: vscode.ExtensionContext): void {
   };
 
   /**
-   * Continue in terminal, from a Claude Code transcript tab's ⌃ menu (SA-218). Unlike Resume, which types the command
-   * into a shell, Claude Code runs as the terminal's own process: /exit there, or a crash, ends the terminal, which is
-   * how the tab knows the session is free to come back to Chat here. The same checks as Resume, except that ending an
-   * idle chat is not asked about, since ending it is what the user just chose. Resolves to the terminal; to 'shown'
-   * when one already had the session (brought forward instead); or to undefined when refused or cancelled.
+   * Continue in terminal, from a Claude Code (SA-218) or Copilot CLI (SA-335) transcript tab's ⌃ menu. Unlike Resume,
+   * which types the command into a shell, the CLI runs as the terminal's own process: /exit there, or a crash, ends the
+   * terminal, which is how the tab knows the session is free to come back to Chat here. The same checks as Resume,
+   * except that ending an idle chat is not asked about, since ending it is what the user just chose. Resolves to the
+   * terminal; to 'shown' when one already had the session (brought forward instead); or to undefined when refused or
+   * cancelled.
    */
   const continueInTerminal = async (
     session: SessionInfo,
     overrides: Overrides,
     transcript?: () => vscode.WebviewPanel | undefined,
   ): Promise<vscode.Terminal | 'shown' | undefined> => {
-    if (!isClaude(session) || refusesUnsafeId(session)) {
+    const claude = isClaude(session);
+    if ((!claude && sourceOf(session) !== 'copilot-cli') || refusesUnsafeId(session)) {
       return undefined;
     }
     const existing = openTerminal(session);
@@ -737,13 +830,17 @@ export function activate(context: vscode.ExtensionContext): void {
     if (!(await freeFromChat(session, false))) {
       return undefined;
     }
-    if (!(await notLiveElsewhere(session, 'Resume', 'Resuming it in a terminal'))) {
+    // Claude Code's registry says which other processes have the session; Copilot CLI keeps none to ask.
+    if (claude && !(await notLiveElsewhere(session, 'Resume', 'Resuming it in a terminal'))) {
       return undefined;
     }
     const cwd = resumeFolder(session);
+    // Copilot CLI gets the model only when the tab has one picked, and only an id that is safe on a command line
+    // (copilotTerminalArgs); it has no effort to pass yet.
+    const args = claude ? claudeResumeArgs(session.id, overrides) : copilotTerminalArgs(session.id, overrides.model);
     // Where the transcript is now, after any question above: an editor terminal goes in the group beside it (SA-219);
     // with terminalLocation `panel` it goes in the panel.
-    const terminal = claudeResumeTerminal(session, cwd, claudeResumeArgs(session.id, overrides), besideTranscript(transcript?.()));
+    const terminal = resumeTerminal(session, cwd, args, besideTranscript(transcript?.()));
     sessionTerminals.set(sessionKey(session), terminal);
     terminal.show();
     // A show() made before the new terminal is ready leaves the keyboard in the transcript, whose menu was just used, so
@@ -758,9 +855,9 @@ export function activate(context: vscode.ExtensionContext): void {
   /**
    * Sends what was typed in a transcript's message box: as the next prompt of this same session where its tool can
    * take one, otherwise as the request at the end of a handoff to a new session in `target`. The CLIs send it at once,
-   * as does VS Code Chat; the Claude Code chat can only place it in its input box. `pickModel` asks for a model and
-   * effort first (CLIs only), and an agent for a new Claude Code session. Resolves to true once it has gone, so the
-   * transcript can close.
+   * as does VS Code Chat and a new Chat here tab; the Claude Code chat can only place it in its input box. `pickModel`
+   * asks for a model and effort first (CLIs only), and an agent for a new Claude Code session. Resolves to true once it
+   * has gone, so the transcript can close.
    */
   const sendMessage = async (
     session: SessionInfo,
@@ -779,7 +876,8 @@ export function activate(context: vscode.ExtensionContext): void {
     }
     const resumes = mode === 'same' && canResumeIn(own, target);
     let overrides: Overrides = {};
-    if (pickModel && target !== 'vscode-chat' && target !== 'claude-chat') {
+    // Chat here's tab has its own model and effort pickers; its agent is asked in continueInNewSession.
+    if (pickModel && target !== 'vscode-chat' && target !== 'claude-chat' && target !== 'chat-here') {
       // Claude Code ignores --agent when resuming, so the agent step is only for a new session.
       const picked = await pickOverrides(session, target, 'Send', target === 'claude' && !resumes ? await agentsFor(session) : undefined);
       if (!picked) {
@@ -797,22 +895,55 @@ export function activate(context: vscode.ExtensionContext): void {
   /**
    * Starts a new session in `target` (by default the session's own tool) whose first prompt is a handoff of where this
    * one left off. `overrides` (model, effort; agent for Claude Code) apply to the CLIs; the chats (VS Code Chat, the
-   * Claude Code extension's chat) use their own model pickers.
+   * Claude Code extension's chat) use their own model pickers. 'chat-here' opens a new Claude Code session in a
+   * transcript tab (as New Session, Chat Here does) in the session's folder, or the fallback newChatFolder gives, and
+   * sends it the handoff at once; its agent is asked as newChatAgent asks, unless `overrides` names one.
+   * `oneClick`: the one-click Continue in New Session, which stays one click: no agent step (no `--agent`, as its
+   * terminal never had one), and a Chat here tab that cannot start Claude Code names the setting that sends it back to
+   * the session's own tool.
    */
   const continueInNewSession = async (
     session: SessionInfo,
     overrides: Overrides = {},
     target: ContinueTarget = sourceOf(session),
     request?: string,
+    oneClick = false,
   ): Promise<boolean> => {
     if (target === 'claude-chat' && !hasClaudeCode()) {
       vscode.window.showErrorMessage('The Claude Code extension (anthropic.claude-code) is not installed.');
       return false;
     }
+    // Before the folder warning and the log read, so an unsafe model reads nothing and writes no handoff.
+    if (target === 'copilot-cli' && refusesUnsafeCopilotModel(overrides.model)) {
+      return false;
+    }
+    // The handoff's folder is typed into a shell as well, so a temp folder a shell would act on is refused just as early.
+    let copilotDir: string | undefined;
+    if (target === 'copilot-cli') {
+      copilotDir = copilotHandoffDir();
+      if (!copilotDir) {
+        return false;
+      }
+    }
     const cwd = projectPath(session);
     const hasCwd = !!cwd && existsSync(cwd);
-    if (!hasCwd && target !== 'vscode-chat' && target !== 'claude-chat') {
-      vscode.window.showWarningMessage(`The session's folder no longer exists (${cwd || 'unknown'}). The new session starts in the default folder.`);
+    const folderWarning = continueFolderWarning(cwd, hasCwd, target);
+    if (folderWarning) {
+      vscode.window.showWarningMessage(folderWarning);
+    }
+    // Chat here: a tab needs a folder to start Claude Code in, and the agent it starts as, before anything is read.
+    let chatHere: { cwd: string; agent?: string } | undefined;
+    if (target === 'chat-here') {
+      const title = 'Continue in New Session, Chat Here';
+      const folder = hasCwd ? cwd : await newChatFolder(title);
+      if (!folder) {
+        return false;
+      }
+      const agent = overrides.agent || oneClick ? { name: overrides.agent } : await newChatAgent(folder, title);
+      if (!agent) {
+        return false;
+      }
+      chatHere = { cwd: folder, agent: agent.name };
     }
     let log: string;
     try {
@@ -824,11 +955,25 @@ export function activate(context: vscode.ExtensionContext): void {
     const facts = isClaude(session) ? collectHandoffFacts(log) : collectTranscriptFacts(parseTranscriptFor(session, log), cwd || undefined);
     // A handoff saved to a scratchpad may since have been cleaned up.
     facts.handoffNotes = facts.handoffNotes?.filter((n) => /^https?:/.test(n) || statSync(n, { throwIfNoEntry: false })?.isFile());
-    // The Claude Code chat is the same assistant as its CLI, so it gets the same handoff.
-    const tool: SessionSource = target === 'claude-chat' ? 'claude' : target;
+    // The Claude Code chat, and Chat here, are the same assistant as its CLI, so they get the same handoff.
+    const tool: SessionSource = target === 'claude-chat' || target === 'chat-here' ? 'claude' : target;
     const handoff = buildHandoff(session, facts, cwd || undefined, hasCwd ? await gitStatus(cwd) : undefined, tool, request);
     // Continuing a continued session keeps one "Continued: " rather than stacking them.
     const title = session.title.replace(/^(Continued: )+/, '');
+    if (chatHere) {
+      // Sent at once, as the CLIs send theirs: the session starts, and Claude summarises and waits (or takes the request).
+      // Named as the terminal path names its session (claudeNewSessionArgs): one "Continued: " prefix.
+      const sent = await transcripts.openNew(chatHere.cwd, chatHere.agent, handoff, oneClick, `Continued: ${title}`);
+      if (sent === 'sent') {
+        return true;
+      }
+      vscode.window.showWarningMessage(
+        sent === 'unsent'
+          ? 'The handoff could not be sent to the new Chat here tab. It is in that tab\'s message box: send it from there.'
+          : 'The new Chat here tab closed before the handoff could be sent, so no session was started.',
+      );
+      return false;
+    }
     if (target === 'vscode-chat') {
       return continueInChat(session, handoff, !!request);
     }
@@ -836,7 +981,11 @@ export function activate(context: vscode.ExtensionContext): void {
       return continueInClaudeChat(session, handoff);
     }
     if (target === 'copilot-cli') {
-      return continueInCopilot(handoff, title, hasCwd ? cwd : undefined, overrides);
+      // The folder was checked above. Without one, stop here: falling through would start Claude Code instead.
+      if (!copilotDir) {
+        return false;
+      }
+      return continueInCopilot(handoff, title, hasCwd ? cwd : undefined, overrides, copilotDir);
     }
     const [shellPath, ...shellArgs] = claudeCommandParts();
     // The CLI is the terminal's process rather than a command typed into a shell, so the multi-line handoff arrives
@@ -878,19 +1027,17 @@ export function activate(context: vscode.ExtensionContext): void {
   /**
    * New Session (Chat Here): a Claude Code session started in a transcript tab rather than a terminal. The folder is
    * the workspace's when it has one, picked when it has several, and chosen in a dialog when none is open. The tab
-   * starts nothing until its first message (TranscriptPanels.openNew). Copilot CLI is not offered: the command and
-   * its button say Claude Code. When the folder or the user's agents folder has Claude Code agents, the agent the
+   * starts nothing until its first message (TranscriptPanels.openNew). A Copilot CLI one has its own command
+   * (newCopilotChatSession). When the folder or the user's agents folder has Claude Code agents, the agent the
    * session starts as is picked next (Default is none); with none, there is no such step. True when a tab opened.
    */
   const newChatSession = async (): Promise<boolean> => {
     const title = 'New Claude Code Session, Chat Here';
-    const folders = (vscode.workspace.workspaceFolders ?? []).filter((f) => f.uri.scheme === 'file');
-    const cwd = folders.length === 1 ? folders[0].uri.fsPath : await pickFolder(title);
+    const cwd = await newChatFolder(title);
     if (!cwd) {
       return false;
     }
-    const agents = await agentsIn(cwd);
-    const agent = agents.length ? await pickAgent(agents, `${title}: agent`, 'whatever your Claude Code settings say', false) : {};
+    const agent = await newChatAgent(cwd, title);
     if (!agent) {
       return false;
     }
@@ -899,11 +1046,35 @@ export function activate(context: vscode.ExtensionContext): void {
   };
 
   /**
-   * Copilot CLI is often a .bat or .ps1 shim on Windows, which would split a multi-line argument, so the handoff goes
-   * in a file the CLI is given access to, and the one-line prompt typed into the shell points at it.
+   * New Session, Chat Here (GitHub Copilot CLI), SA-336: the same as newChatSession for a Copilot CLI session, with the
+   * same folder step and no agent step. The tab starts nothing until its first message, which runs Copilot CLI with no
+   * `--resume`; a Copilot CLI that cannot be started says so then, in the tab. True when a tab opened.
    */
-  const continueInCopilot = async (handoff: string, title: string, cwd: string | undefined, overrides: Overrides): Promise<boolean> => {
-    const dir = path.join(os.tmpdir(), 'claude-sessions-handoffs');
+  const newCopilotChatSession = async (): Promise<boolean> => {
+    const cwd = await newChatFolder('New GitHub Copilot CLI Session, Chat Here');
+    if (!cwd) {
+      return false;
+    }
+    await transcripts.openNew(cwd, undefined, undefined, false, undefined, 'copilot-cli');
+    return true;
+  };
+
+  /**
+   * Copilot CLI is often a .bat or .ps1 shim on Windows, which would split a multi-line argument, so the handoff goes
+   * in a file the CLI is given access to, and the one-line prompt typed into the shell points at it. `dir` is the folder
+   * copilotHandoffDir already checked: the caller checks it before any log is read, so this takes no unchecked one.
+   */
+  const continueInCopilot = async (
+    handoff: string,
+    title: string,
+    cwd: string | undefined,
+    overrides: Overrides,
+    dir: string,
+  ): Promise<boolean> => {
+    // continueInNewSession checks first; this guards any other caller, since the model is typed into a shell.
+    if (refusesUnsafeCopilotModel(overrides.model)) {
+      return false;
+    }
     const file = path.join(dir, `handoff-${Date.now()}.md`);
     try {
       await fs.mkdir(dir, { recursive: true });
@@ -912,16 +1083,20 @@ export function activate(context: vscode.ExtensionContext): void {
       vscode.window.showErrorMessage(`Could not write the handoff: ${(err as Error).message}`);
       return false;
     }
-    // Double quotes are the one quoting PowerShell, cmd and POSIX shells share; values never contain them.
-    const quote = (s: string) => `"${s.replace(/"/g, "'")}"`;
+    // Double quotes are the one quoting PowerShell, cmd and POSIX shells share. No value can hold one: the folder passed
+    // unsafeShellPath, a model id is letters, digits, . _ -, and copilotSessionName keeps no quote.
+    const quote = (s: string) => `"${s}"`;
     const command = config().get<string>('copilotCommand', 'copilot') || 'copilot';
     const args = [
       '--add-dir',
       quote(dir),
       ...(overrides.model ? ['--model', quote(overrides.model)] : []),
       ...(overrides.effort ? ['--reasoning-effort', overrides.effort] : []),
+      // The title comes from session data, so it is cut down to characters no shell acts on (copilotSessionName). It
+      // keeps `/`, which Git Bash rewrites in an argument that looks like a path; the name is safe only because it
+      // always starts with "Continued: " (SESSION_NAME_PREFIX, pinned by a unit test).
       '--name',
-      quote(`Continued: ${title}`),
+      quote(copilotSessionName(title)),
       '-i',
       quote(`Read the handoff in ${file}: it describes where an earlier session left off. Then do what its last paragraph asks.`),
     ];
@@ -1000,11 +1175,21 @@ export function activate(context: vscode.ExtensionContext): void {
     return true;
   };
 
-  /** Asks for a new name and writes it to the log. Resolves to true once renamed and the list reloaded. */
+  /**
+   * Asks for a new name and writes it where the session's tool keeps it: a Claude Code session's log, or a Copilot CLI
+   * session's workspace.yaml (src/copilotRename.ts). Resolves to true once renamed and the list reloaded.
+   */
   const rename = async (session: SessionInfo): Promise<boolean> => {
+    const copilot = sourceOf(session) === 'copilot-cli';
+    // An older flat Copilot CLI log has no workspace.yaml, so nowhere for a name.
+    const copilotDir = copilot ? copilotSessionDir(session.filePath) : undefined;
+    if (copilot && !copilotDir) {
+      vscode.window.showInformationMessage('This Copilot CLI session is in an older format with no workspace.yaml, so it has no name to change.');
+      return false;
+    }
     const name = await vscode.window.showInputBox({
       title: 'Rename Session',
-      prompt: 'New name for this Claude Code session',
+      prompt: `New name for this ${SOURCES[sourceOf(session)].label} session`,
       value: session.titleSource === 'custom' || session.titleSource === 'ai' ? session.title : '',
       valueSelection: [0, session.title.length],
       placeHolder: session.title,
@@ -1014,14 +1199,23 @@ export function activate(context: vscode.ExtensionContext): void {
       return false;
     }
     try {
-      await writeCustomTitle(session.filePath, session.id, name);
+      if (copilotDir) {
+        await renameCopilotSession(copilotDir, name);
+      } else {
+        await writeCustomTitle(session.filePath, session.id, name);
+      }
     } catch (err) {
-      vscode.window.showErrorMessage(`Could not rename the session: ${(err as Error).message}`);
+      // An open Copilot CLI would write its own copy of the name back, so the rename is refused rather than lost.
+      if (err instanceof CopilotSessionOpenError) {
+        vscode.window.showWarningMessage(err.message);
+      } else {
+        vscode.window.showErrorMessage(`Could not rename the session: ${(err as Error).message}`);
+      }
       return false;
     }
     await model.reload();
     // A running Claude Code keeps its own copy of the name and writes it back to the log now and then.
-    if (Date.now() - sortTime(session) < LIVE_MS) {
+    if (!copilot && Date.now() - sortTime(session) < LIVE_MS) {
       vscode.window.showWarningMessage(
         'Renamed. This session looks active: if Claude Code still has it open, it may write its old name back. Use /rename inside that session to make it stick.',
       );
@@ -1219,7 +1413,12 @@ export function activate(context: vscode.ExtensionContext): void {
       const s = toSession(arg);
       return !!s && typeof text === 'string' && sendMessage(s, text, target as ContinueTarget, mode === 'same' ? 'same' : 'handoff', pickModel === true);
     }),
-    vscode.commands.registerCommand('claudeSessions.continueInNewSession', withSession((s) => continueInNewSession(s))),
+    // The one-click (top bar, sidebar card and right-click, the /clear note): Chat here, or the session's own tool, as
+    // the continueInNewSessionTarget setting says.
+    vscode.commands.registerCommand(
+      'claudeSessions.continueInNewSession',
+      withSession((s) => continueInNewSession(s, {}, oneClickContinueTarget(sourceOf(s), config().get('continueInNewSessionTarget')), undefined, true)),
+    ),
     // From a transcript's ⌄ (`from` is 'transcript'), the picker also offers keep-warm, for a Claude Code session whose
     // cache can still be kept warm, and Copy Resume Command, Copy Log Path and Reveal Log.
     vscode.commands.registerCommand('claudeSessions.continueInNewSessionWithModel', (arg: unknown, from?: unknown) =>
@@ -1238,8 +1437,17 @@ export function activate(context: vscode.ExtensionContext): void {
     ),
     vscode.commands.registerCommand('claudeSessions.newClaudeSession', () => newClaudeSession()),
     vscode.commands.registerCommand('claudeSessions.newChatSession', () => newChatSession()),
+    vscode.commands.registerCommand('claudeSessions.newCopilotChatSession', () => newCopilotChatSession()),
     vscode.commands.registerCommand('claudeSessions.openInClaudeCode', withClaudeSession('Open in Claude Code Chat', openInClaudeCode)),
-    vscode.commands.registerCommand('claudeSessions.rename', withClaudeSession('Rename', rename)),
+    // Claude Code and Copilot CLI sessions; the picker lists only those, and a VS Code chat is refused.
+    vscode.commands.registerCommand('claudeSessions.rename', (arg: unknown) => {
+      const s = toSession(arg);
+      if (s && !canRename(s)) {
+        vscode.window.showInformationMessage('Rename works only for Claude Code and Copilot CLI sessions.');
+        return;
+      }
+      return s ? rename(s) : pickSession(model, canRename, 'Select a Claude Code or Copilot CLI session to rename').then((picked) => picked && rename(picked));
+    }),
     // Optional arguments: search words to highlight in the transcript, and true to open it in its own tab
     // rather than the shared preview tab.
     vscode.commands.registerCommand('claudeSessions.openTranscript', (arg: unknown, highlight?: unknown, keepOpen?: unknown) =>
@@ -1321,7 +1529,8 @@ const IN_INPUT_BOX = 'with the handoff in the input box, to send when you are re
  * Asks which tool the new session runs in, then (for a CLI) its model and effort, and for the Claude Code CLI its agent.
  * Undefined when any step is cancelled.
  * The chats have their own model pickers, so they take no overrides. The Claude Code chat is offered, next to its CLI,
- * when the Claude Code extension is installed. With `keepWarm`, a last entry opens the keep-warm menu instead, and
+ * when the Claude Code extension is installed, and Chat here (a new Claude Code session in a transcript tab) after
+ * them, for a session from any tool. With `keepWarm`, a last entry opens the keep-warm menu instead, and
  * 'keepWarm' says it was picked. With `copy`, the entries of sessionCopyPicks come after the tools, and the command
  * name says which was picked.
  */
@@ -1340,16 +1549,27 @@ async function pickContinuation(
       detail: id === 'vscode-chat' ? `A new chat ${IN_INPUT_BOX}` : id === 'claude' && claudeChat ? 'In a terminal' : undefined,
       value: id,
     };
-    if (id !== 'claude' || !claudeChat) {
+    if (id !== 'claude') {
       return [pick];
     }
     return [
       pick,
+      ...(claudeChat
+        ? [
+            {
+              label: '$(comment-discussion) Claude Code Chat',
+              description: 'VS Code extension',
+              detail: `A new Claude Code tab ${IN_INPUT_BOX}`,
+              value: 'claude-chat' as const,
+            },
+          ]
+        : []),
+      // This extension's own chat, for a session from any tool: always a new Claude Code session, after the others.
       {
-        label: '$(comment-discussion) Claude Code Chat',
-        description: 'VS Code extension',
-        detail: `A new Claude Code tab ${IN_INPUT_BOX}`,
-        value: 'claude-chat',
+        label: '$(comment) Chat here',
+        description: 'SessionsAI tab',
+        detail: 'A new Claude Code session in a transcript tab, sent the handoff at once',
+        value: 'chat-here',
       },
     ];
   });
@@ -1378,7 +1598,8 @@ async function pickContinuation(
     return undefined;
   }
   const target = tool.value;
-  if (target === 'vscode-chat' || target === 'claude-chat') {
+  // The chats have their own model pickers; Chat here's agent step comes in continueInNewSession, after its folder.
+  if (target === 'vscode-chat' || target === 'claude-chat' || target === 'chat-here') {
     return { target, overrides: {} };
   }
   const overrides = await pickOverrides(session, target, title, target === 'claude' ? await agentsFor(session) : undefined);
@@ -1400,6 +1621,24 @@ async function agentsIn(folder: string | undefined): Promise<AgentInfo[]> {
   } catch {
     return [];
   }
+}
+
+/**
+ * The folder a new Chat here session starts in when no other is known: the workspace's when it has one, picked when it
+ * has several, and chosen in a dialog when none is open. Undefined when cancelled.
+ */
+function newChatFolder(title: string): Promise<string | undefined> {
+  const folders = (vscode.workspace.workspaceFolders ?? []).filter((f) => f.uri.scheme === 'file');
+  return folders.length === 1 ? Promise.resolve(folders[0].uri.fsPath) : pickFolder(title);
+}
+
+/**
+ * The Claude Code agent a new Chat here session in `cwd` starts as. Asked only when the folder or the user's agents
+ * folder has agents (Default, the first row, is none); with none, `{}` and no step. Undefined when cancelled.
+ */
+async function newChatAgent(cwd: string, title: string): Promise<{ name?: string } | undefined> {
+  const agents = await agentsIn(cwd);
+  return agents.length ? pickAgent(agents, `${title}: agent`, 'whatever your Claude Code settings say', false) : {};
 }
 
 const OTHER_FOLDER = '\0other-folder';
@@ -1461,7 +1700,10 @@ async function pickOverrides(
           { label: 'Fable', description: 'fable · latest Fable', value: 'fable' },
         ]
       : []),
-    ...(session?.model && sourceOf(session) === target ? [{ label: session.model, description: usedHere, value: session.model }] : []),
+    // Copilot CLI's model is typed into a shell, so a session model isCopilotModel refuses is not offered.
+    ...(session?.model && sourceOf(session) === target && (claude || isCopilotModel(session.model))
+      ? [{ label: session.model, description: usedHere, value: session.model }]
+      : []),
     { label: '$(edit) Other model…', description: 'enter a model name', value: OTHER_MODEL },
   ];
   const model = await vscode.window.showQuickPick(models, { title: `${title} (1/${steps}): model`, placeHolder: 'Model for the new session' });
@@ -1475,6 +1717,8 @@ async function pickOverrides(
         title,
         prompt: claude ? 'Model alias or full name, as for claude --model' : 'Model name, as for copilot --model',
         placeHolder: claude ? 'claude-opus-5-5' : 'gpt-5.4',
+        // Claude Code gets its model as an argument, not typed into a shell, so only Copilot CLI's is checked.
+        ...(claude ? {} : { validateInput: copilotModelInputError }),
       })
     )?.trim();
     if (!modelValue) {
@@ -1559,13 +1803,17 @@ function toPicks(sessions: SessionInfo[]): SessionPick[] {
   }));
 }
 
-async function pickSession(model: SessionModel, filter?: (s: SessionInfo) => boolean): Promise<SessionInfo | undefined> {
+async function pickSession(
+  model: SessionModel,
+  filter?: (s: SessionInfo) => boolean,
+  placeHolder = filter ? 'Select a Claude Code session' : 'Select a session',
+): Promise<SessionInfo | undefined> {
   if (!model.allSessions.length) {
     await model.reload();
   }
   const sessions = model.visibleSessions();
   const picked = await vscode.window.showQuickPick(toPicks(filter ? sessions.filter(filter) : sessions), {
-    placeHolder: filter ? 'Select a Claude Code session' : 'Select a session',
+    placeHolder,
     matchOnDescription: true,
     matchOnDetail: true,
   });

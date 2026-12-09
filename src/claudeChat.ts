@@ -6,6 +6,7 @@ import * as path from 'path';
 import { ASK_SKIP_MESSAGE, DENY_MESSAGE, denyNoteMessage, ENDED_DENY_MESSAGE, MAX_DENY_NOTE_CHARS, ownDenyMessage, PLAN_DENY_MESSAGE, STOP_DENY_MESSAGE, USER_DENY_MESSAGE } from './denyMessages';
 import { KEPT_MESSAGE, type EditedAnswer } from './proposedEdit';
 import { toolHint } from './sessionParser';
+import { splitIdeContext } from './editorContext';
 import { CommandDetail, commandsFromInit, detailsFromInitialize, initializeLine, ReportedCommands, withDetails } from './slashCommands';
 import { accountFromInitialize, accountFromInitKeySource, BillingInfo, billingFrom, LoginAccount, noApiKeyInUse } from './loginBilling';
 import { limitsFromRateLimitEvent, limitsFromUsageReply, UsageLimits, usageRequestLine } from './usageLimits';
@@ -284,8 +285,19 @@ export function resetHookEventsSupport(): void {
  * `effort`, when the user picked one, is passed as `--effort` for both, as `model` is: a resumed process does not keep
  * the level an earlier one ran at (doc section 16a). No `mode` leaves out --permission-mode, so Claude Code's own
  * settings decide it (FOLLOW_CLAUDE_CODE).
+ * `name` (a continued session's "Continued: <title>") is passed as `--name` for a new session only, as `agent` is:
+ * Claude Code honours it in print mode, writing it to the log as the session's custom title, and a later `--resume`
+ * without it keeps that title (docs/dev/claude-stream-json.md section 15a).
  */
-export function chatArgs(sessionId: string | undefined, mode: PermissionMode | undefined, model?: string, agent?: string, hookEvents = true, effort?: string): string[] {
+export function chatArgs(
+  sessionId: string | undefined,
+  mode: PermissionMode | undefined,
+  model?: string,
+  agent?: string,
+  hookEvents = true,
+  effort?: string,
+  name?: string,
+): string[] {
   return [
     '-p',
     ...(sessionId === undefined ? [] : ['--resume', sessionId]),
@@ -305,6 +317,7 @@ export function chatArgs(sessionId: string | undefined, mode: PermissionMode | u
     ...(model ? ['--model', model] : []),
     ...(effort ? ['--effort', effort] : []),
     ...(agent && sessionId === undefined ? ['--agent', agent] : []),
+    ...(name && sessionId === undefined ? ['--name', name] : []),
   ];
 }
 
@@ -347,6 +360,19 @@ export interface ChatMessage {
    * Taken back unsent, it goes back to the run's own view (onRelayUnsent), never into the main message box.
    */
   relay?: { agentId: string; text: string };
+  /**
+   * The editor context that goes with it (SA-345): Claude Code's `<ide_selection>` / `<ide_opened_file>` text blocks,
+   * written after the text (userLine), and the chip that names them on its bubble. Taken back unsent, it is dropped:
+   * the message box shows the editor as it is then.
+   */
+  context?: string[];
+  contextLabel?: string;
+}
+
+/** The editor context a message is sent with: its text blocks, and its chip's label. */
+export interface SentContext {
+  blocks: string[];
+  label: string;
 }
 
 /**
@@ -428,15 +454,18 @@ export function chatImages(raw: unknown): ChatImage[] | string {
  * One user turn, as a stdin line. With images, `content` is a list of blocks: the text, then one `image` block per
  * image (doc section 12). Without, it is the plain string, as before. `composed`: SessionsAI wrote the text, not the
  * user, so the line carries `client_composed: true` and Claude Code runs no slash command and expands no `@path` in it
- * (doc section 1b).
+ * (doc section 1b). `context`: the editor context's text blocks (SA-345, doc section 22), after the text and before
+ * the images, so the content is a list of blocks with them too.
  */
-export function userLine(text: string, images: readonly ChatImage[] = [], composed = false): string {
-  const content = images.length
-    ? [
-        ...(text ? [{ type: 'text', text }] : []),
-        ...images.map((i) => ({ type: 'image', source: { type: 'base64', media_type: i.mediaType, data: i.data } })),
-      ]
-    : text;
+export function userLine(text: string, images: readonly ChatImage[] = [], composed = false, context: readonly string[] = []): string {
+  const content =
+    images.length || context.length
+      ? [
+          ...(text ? [{ type: 'text', text }] : []),
+          ...context.map((c) => ({ type: 'text', text: c })),
+          ...images.map((i) => ({ type: 'image', source: { type: 'base64', media_type: i.mediaType, data: i.data } })),
+        ]
+      : text;
   return JSON.stringify({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null, session_id: '', ...(composed ? { client_composed: true } : {}) }) + '\n';
 }
 
@@ -899,6 +928,8 @@ export type LivePiece =
       id: number;
       text: string;
       images?: number;
+      /** The chip label of the editor context sent with it (SA-345). */
+      context?: string;
       uuid?: string;
       queued?: boolean;
       /**
@@ -1175,12 +1206,21 @@ const CLAIM_MAX_LINES = 2_000;
 /** The most texts of Send now messages taken as answered (settleEarly) kept for a late replay. */
 const MAX_SETTLED = 8;
 
-/** A user message's text: a string, or its text blocks joined, leaving out its images. */
+/**
+ * A user message's text: a string, or its text blocks joined, leaving out its images and its editor context blocks
+ * (SA-345), so a message sent with context matches its bubble's typed text.
+ */
 function promptText(content: unknown): string {
   if (typeof content === 'string') {
     return content;
   }
-  return Array.isArray(content) ? content.map((b) => obj(b)).map((b) => (b?.type === 'text' ? str(b.text) ?? '' : '')).join('') : '';
+  const rest = splitIdeContext(content).rest;
+  return Array.isArray(rest) ? rest.map((b) => obj(b)).map((b) => (b?.type === 'text' ? str(b.text) ?? '' : '')).join('') : '';
+}
+
+/** The stdin line for a message: its text, editor context and images. */
+function messageLine(m: ChatMessage): string {
+  return userLine(m.text, m.images, m.composed, m.context);
 }
 
 /**
@@ -1365,12 +1405,12 @@ export class LiveChat {
     return denyLine(card.requestId, message);
   }
 
-  addUser(text: string, queued: boolean, images = 0): void {
+  addUser(text: string, queued: boolean, images = 0, context?: string): void {
     // A new turn clears errors and notes from earlier ones; one queued behind a running turn leaves that turn's alone.
     if (!queued) {
       this.pieces = this.pieces.filter((p) => p.kind !== 'notice' && !(p.kind === 'permission' && p.state !== 'pending'));
     }
-    this.pieces.push({ kind: 'user', id: this.nextId++, text, images: images || undefined, queued: queued || undefined, sentAt: queued ? undefined : Date.now() });
+    this.pieces.push({ kind: 'user', id: this.nextId++, text, images: images || undefined, context: context || undefined, queued: queued || undefined, sentAt: queued ? undefined : Date.now() });
   }
 
   /**
@@ -2135,6 +2175,8 @@ export interface ChatOptions {
   effort?: string;
   /** The Claude Code agent a new session starts as: `--agent` on its first process only (chatArgs). */
   agent?: string;
+  /** The name a new session starts with: `--name` on its first process only (chatArgs). Continue in New Session's. */
+  name?: string;
   spawn: Spawner;
   /**
    * Start each process with FILE_CHECKPOINT_ENV, so its edits can be rewound later. On unless false: the chat wants it,
@@ -2254,8 +2296,11 @@ export interface SessionChat {
   readonly active: boolean;
   /** When this chat last heard from its process; its own writes to the log are not another writer's. */
   readonly lastActivity: number;
-  /** `images` go with the message; only a CLI that takes them (Claude Code) is given any. */
-  send(text: string, images?: ChatImage[]): void;
+  /**
+   * `images` go with the message; only a CLI that takes them (Claude Code) is given any. So does `context`, the editor
+   * context's blocks (SA-345).
+   */
+  send(text: string, images?: ChatImage[], context?: SentContext): void;
   /**
    * The user's answer to a permission card, `scope` `session` (or `true`) for "Allow for this session" and `project` for
    * "Always allow"; false when nothing was waiting on it. A plan card is approved into `planMode` (SA-186), Ask me when
@@ -2377,6 +2422,13 @@ export class ClaudeChat implements SessionChat {
   private closing?: Promise<void>;
   /** Closes stdin and arms the kill timer; waiting for the running turn's result while it is set. */
   private letGo?: () => void;
+  /**
+   * Processes the chat let go of when their exit was not reported KILL_WAIT_MS after the kill (close). They are done
+   * with as if they had exited: their late output and exit touch nothing, so the next message starts a new process.
+   */
+  private abandoned = new WeakSet<ChatChild>();
+  /** The abandoned processes whose exit has not been heard yet: they may still be alive, and are still this chat's (pids). */
+  private lingering = new Set<ChatChild>();
   /** How long the process gets to exit after its stdin closes. */
   private graceMs = CLOSE_GRACE_MS;
   private disposed = false;
@@ -2803,17 +2855,26 @@ export class ClaudeChat implements SessionChat {
     return this.child?.pid;
   }
 
+  /**
+   * Every pid of this chat's that may be in Claude Code's registry of live sessions: the running process's, and those of
+   * processes it let go of (abandon) whose exit is not heard yet, so a stuck one does not count as open somewhere else.
+   */
+  get pids(): number[] {
+    return [this.child, ...this.lingering].map((c) => c?.pid).filter((p): p is number => typeof p === 'number');
+  }
+
   /** A process is up or a turn is pending: the session has a writer. */
   get active(): boolean {
     return !!this.child || this.busy || this.queue.length > 0;
   }
 
-  send(text: string, images: ChatImage[] = []): void {
+  send(text: string, images: ChatImage[] = [], context?: SentContext): void {
     if (this.disposed || (!text.trim() && !images.length)) {
       return;
     }
-    this.live.addUser(text, this.busy || this.queue.length > 0 || !!this.closing, images.length);
-    this.queue.push(images.length ? { text, images } : { text });
+    const withContext = context?.blocks.length ? context : undefined;
+    this.live.addUser(text, this.busy || this.queue.length > 0 || !!this.closing, images.length, withContext?.label);
+    this.queue.push({ text, ...(images.length ? { images } : {}), ...(withContext ? { context: withContext.blocks, contextLabel: withContext.label } : {}) });
     this.opts.onChange();
     void this.pump();
   }
@@ -3206,7 +3267,7 @@ export class ClaudeChat implements SessionChat {
     const [message] = this.queue.splice(at, 1);
     this.early.set(id, message);
     this.opts.log(`Send now: a queued message went to the running turn (${this.queue.length} still queued).`);
-    this.write(userLine(message.text, message.images, message.composed));
+    this.write(messageLine(message));
     this.opts.onChange();
     return true;
   }
@@ -3353,7 +3414,7 @@ export class ClaudeChat implements SessionChat {
     this.heard = false;
     this.requests = new Map();
     this.live.markSent();
-    this.write(userLine(message.text, message.images, message.composed));
+    this.write(messageLine(message));
     this.opts.onChange();
   }
 
@@ -3367,7 +3428,7 @@ export class ClaudeChat implements SessionChat {
     const exe = where.exe;
     const hookEvents = !noHookEvents.has(exe);
     const args = [
-      ...chatArgs(this.sessionId, this.following ? undefined : this.mode, this.pickedModel, this.opts.agent, hookEvents, this.pickedEffort),
+      ...chatArgs(this.sessionId, this.following ? undefined : this.mode, this.pickedModel, this.opts.agent, hookEvents, this.pickedEffort, this.opts.name),
       ...(this.opts.extraArgs ?? []),
     ];
     this.hookEventsRefused = false;
@@ -3398,10 +3459,19 @@ export class ClaudeChat implements SessionChat {
     this.stdout = '';
     this.stderrTail = [];
     child.stdin?.on('error', (err) => this.opts.log(`stdin: ${err.message}`));
-    child.stdout?.on('data', (chunk) => this.onStdout(String(chunk)));
+    // A process let go of (close) may still print: its lines are not read, so a late `result` ends no new turn. Not
+    // checked against this.child, since Node can deliver a process's last output after its exit.
+    child.stdout?.on('data', (chunk) => {
+      if (!this.abandoned.has(child)) {
+        this.onStdout(String(chunk));
+      }
+    });
     child.stderr?.on('data', (chunk) => {
       const text = String(chunk);
       this.opts.log(`stderr: ${text.trimEnd()}`);
+      if (this.abandoned.has(child)) {
+        return;
+      }
       const lines = text.split(/\r?\n/).filter((l) => l.trim());
       this.stderrTail = [...this.stderrTail, ...lines].slice(-5);
       if (hookEvents && hookEventsRefused(lines)) {
@@ -3499,8 +3569,16 @@ export class ClaudeChat implements SessionChat {
     }
   }
 
-  private onExit(child: ChatChild, code: number | null, signal: string | null): void {
-    this.opts.log(`Exited: code ${code}${signal ? `, signal ${signal}` : ''}`);
+  /**
+   * The process exited, or (`heard` false) the chat let go of it without hearing its exit (abandon). The exit of a
+   * process let go of earlier is only logged: the chat was done with it then.
+   */
+  private onExit(child: ChatChild, code: number | null, signal: string | null, heard = true): void {
+    if (heard) {
+      const how = `code ${code}${signal ? `, signal ${signal}` : ''}`;
+      this.opts.log(this.abandoned.has(child) ? `Exited after the chat let go of it: ${how}` : `Exited: ${how}`);
+      this.lingering.delete(child);
+    }
     // A process may write to the log as it exits; that is still this chat's own write.
     this.lastActivity = Date.now();
     if (this.child !== child) {
@@ -3582,7 +3660,7 @@ export class ClaudeChat implements SessionChat {
       return true;
     }
     if (resend) {
-      this.write(userLine(resend.text, resend.images, resend.composed));
+      this.write(messageLine(resend));
     }
     if (remote) {
       this.remoteWanted = true;
@@ -3870,6 +3948,10 @@ export class ClaudeChat implements SessionChat {
       let timer: ReturnType<typeof setTimeout> | undefined;
       let fallback: ReturnType<typeof setTimeout> | undefined;
       child.on('exit', () => {
+        if (this.abandoned.has(child)) {
+          // Late: the chat let go of it already, and a restart since may have a close of its own under way.
+          return;
+        }
         this.letGo = undefined;
         clearTimeout(timer);
         clearTimeout(fallback);
@@ -3885,7 +3967,7 @@ export class ClaudeChat implements SessionChat {
           }
           // A kill whose exit is never reported must not hold up whoever waits for this (window close above all).
           fallback = setTimeout(() => {
-            this.opts.log('No exit reported after the kill; no longer waiting for it.');
+            this.abandon(child);
             resolve();
           }, KILL_WAIT_MS);
         }, this.graceMs);
@@ -3937,6 +4019,21 @@ export class ClaudeChat implements SessionChat {
     });
     this.opts.onChange();
     return this.closing;
+  }
+
+  /**
+   * A closing process whose exit was not reported KILL_WAIT_MS after the kill: the chat lets go of it as if it had
+   * exited, while `closing` is still set, so it is taken as the expected exit of a restart (no notice). The next message
+   * then starts a new process rather than going to this one, and its late output and exit are not read (SA-380).
+   */
+  private abandon(child: ChatChild): void {
+    this.opts.log('No exit reported after the kill; no longer waiting for it.');
+    if (this.child !== child) {
+      return;
+    }
+    this.abandoned.add(child);
+    this.lingering.add(child);
+    this.onExit(child, null, null, false);
   }
 }
 

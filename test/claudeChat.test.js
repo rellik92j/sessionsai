@@ -103,6 +103,33 @@ test('an agent is passed as --agent to a new session only: a resumed one keeps t
   assert.ok(!chatArgs(undefined, 'ask').includes('--agent'));
 });
 
+test('a name is passed as --name to a new session only (a continued one); a plain new session and a resumed one get none', () => {
+  // A session continued in Chat here: the args its first process starts with, pinned whole.
+  assert.deepEqual(chatArgs(undefined, 'ask', undefined, 'planner', true, undefined, 'Continued: Plan the release'), [
+    '-p',
+    '--input-format',
+    'stream-json',
+    '--output-format',
+    'stream-json',
+    '--include-partial-messages',
+    '--verbose',
+    '--replay-user-messages',
+    '--include-hook-events',
+    '--permission-prompt-tool',
+    'stdio',
+    '--permission-mode',
+    'default',
+    '--agent',
+    'planner',
+    '--name',
+    'Continued: Plan the release',
+  ]);
+  // New Session, Chat Here: the same with no --agent and no --name.
+  assert.deepEqual(chatArgs(undefined, 'ask'), chatArgs(undefined, 'ask', undefined, 'planner', true, undefined, 'Continued: Plan the release').slice(0, -4));
+  // A later process resumes the session, which keeps the name it was logged with.
+  assert.ok(!chatArgs('sess-0001', 'ask', undefined, undefined, true, undefined, 'Continued: Plan the release').includes('--name'));
+});
+
 test('a prompt logged before its replay leaves the pending part at that log read, and its replay then names no other bubble', () => {
   const live = new LiveChat();
   const rec = (uuid, content, at, extra = {}) => JSON.stringify({ type: 'user', message: { role: 'user', content }, uuid, timestamp: new Date(at).toISOString(), ...extra });
@@ -601,6 +628,26 @@ test('a new session: nothing starts before the first message, which starts claud
   await chat.end(50);
 });
 
+test('a new chat passes its name to its first process only; the restart that resumes it does not', async () => {
+  const { chat, spawns } = makeChat({ sessionId: undefined, mode: 'acceptEdits', name: 'Continued: Plan the release' });
+  chat.send('Say ok.');
+  await tick();
+  assert.deepEqual(spawns[0].args, chatArgs(undefined, 'acceptEdits', undefined, undefined, true, undefined, 'Continued: Plan the release'));
+  spawns[0].child.say(...newSessionStream);
+  await tick();
+  chat.setMode('plan');
+  await tick();
+  await tick();
+  chat.send('next');
+  await tick();
+  await tick();
+  assert.equal(spawns.length, 2);
+  assert.deepEqual(spawns[1].args, chatArgs(NEW_ID, 'plan'));
+  spawns[1].child.say(result());
+  await tick();
+  await chat.end(50);
+});
+
 test('a new session whose first init names no usable id keeps starting new ones, and is never told an unsafe id', async () => {
   const ids = [];
   const { chat, spawns } = makeChat({ sessionId: undefined, onSessionId: (id) => ids.push(id) });
@@ -827,6 +874,207 @@ test('window close: a running turn gets a grace period, then the interrupt; a pr
   assert.equal(stuck.killed, true);
   assert.ok(Date.now() - started < 5000);
   assert.ok(c.logs.some((l) => /No exit reported after the kill/.test(l)));
+  // Its exit, reported after all, is only logged: nothing shows in the closed tab, nothing comes back.
+  stuck.emit('exit', null, 'SIGTERM');
+  await tick();
+  assert.ok(!c.chat.live.pieces.some((p) => p.kind === 'notice'));
+  assert.deepEqual(c.unsent, []);
+  assert.ok(c.logs.some((l) => /Exited after the chat let go of it/.test(l)));
+});
+
+// SA-380: a closing process whose exit is not reported after the kill is let go of, so a restart still happens.
+
+/** A process that ignores both its stdin closing and the kill: its exit is reported only when the test emits it. */
+function hang(child) {
+  child.exitOnEnd = false;
+  child.kill = () => (child.killed = true);
+}
+
+/** Runs out the close's grace period, then the wait after the kill (mocked setTimeout). */
+async function outwait(t) {
+  t.mock.timers.tick(3000);
+  await tick();
+  t.mock.timers.tick(1000);
+  await tick();
+  await tick();
+}
+
+test('Default restart, old exit never reported: the waiting message starts a new process, and the late exit and output touch nothing', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { chat, spawns, unsent, logs } = makeChat();
+  chat.send('hi');
+  await tick();
+  const old = spawns[0].child;
+  old.say(result());
+  await tick();
+  chat.setEffort('high');
+  old.say(effortReply(true, effortRequests(old)[0].request_id));
+  hang(old);
+  chat.setEffort(undefined);
+  assert.ok(old.ended, 'Default restarts it: stdin closed');
+  chat.send('again');
+  await tick();
+  assert.equal(spawns.length, 1, 'the message waits for the old process to go');
+
+  await outwait(t);
+  assert.equal(old.killed, true);
+  assert.equal(spawns.length, 2, 'a new process starts once the chat stops waiting for the old one');
+  const fresh = spawns[1].child;
+  assert.ok(!spawns[1].args.includes('--effort'));
+  assert.deepEqual(fresh.users(), ['again'], 'the message goes to the new process');
+  assert.deepEqual(old.users(), ['hi'], 'not to the old one');
+  assert.equal(chat.status.running, true);
+  assert.equal(chat.status.busy, true);
+  assert.ok(logs.some((l) => /No exit reported after the kill/.test(l)));
+
+  // The old process still prints a result: it does not end the new process's turn.
+  old.say(result());
+  await tick();
+  assert.equal(chat.status.busy, true, "the old process's late result is not read");
+  // Its exit comes at last: no notice, nothing back in the box, the new process still current.
+  old.emit('exit', 0, null);
+  await tick();
+  assert.ok(!chat.live.pieces.some((p) => p.kind === 'notice'), JSON.stringify(chat.live.pieces.filter((p) => p.kind === 'notice')));
+  assert.deepEqual(unsent, []);
+  assert.equal(chat.status.running, true);
+  assert.equal(chat.status.busy, true);
+  assert.ok(logs.some((l) => /^Exited after the chat let go of it: code 0$/.test(l)));
+
+  fresh.say(result());
+  await tick();
+  assert.equal(chat.status.busy, false);
+  chat.send('third');
+  await tick();
+  assert.deepEqual(fresh.users(), ['again', 'third']);
+  assert.equal(spawns.length, 2);
+});
+
+test('mode-change restart, old exit never reported: the next message starts a new process; a late exit leaves its End chat alone', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { chat, spawns, unsent } = makeChat();
+  chat.send('one');
+  await tick();
+  const old = spawns[0].child;
+  old.say(result());
+  await tick();
+  hang(old);
+  chat.setMode('plan');
+  assert.ok(old.ended);
+  chat.send('two');
+  await tick();
+  await outwait(t);
+  assert.equal(spawns.length, 2);
+  const fresh = spawns[1].child;
+  assert.equal(spawns[1].args[spawns[1].args.indexOf('--permission-mode') + 1], 'plan');
+  assert.deepEqual(fresh.users(), ['two']);
+  assert.deepEqual(old.users(), ['one']);
+
+  // End chat while the new turn runs waits for its result; the old exit arriving meanwhile does not cancel that.
+  const done = chat.end();
+  old.emit('exit', null, 'SIGTERM');
+  await tick();
+  assert.equal(fresh.ended, false);
+  fresh.say(result());
+  await tick();
+  assert.equal(fresh.ended, true, "stdin closes after the new process's result");
+  await done;
+  assert.ok(!chat.live.pieces.some((p) => p.kind === 'notice'));
+  assert.deepEqual(unsent, []);
+});
+
+test('Remote Control restart, old exit never reported: the new process turns it on again and the late exit says nothing', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { chat, spawns } = makeChat();
+  chat.setRemoteControl(true);
+  const old = spawns[0].child;
+  old.say(withRequestId(rcFixture[2], remoteRequests(old)[0].request_id));
+  assert.equal(chat.status.remote.state, 'on');
+  hang(old);
+  chat.setMode('acceptEdits');
+  const off = remoteRequests(old).at(-1);
+  assert.equal(off.request.enabled, false);
+  old.say(withRequestId(rcFixture[12], off.request_id));
+  assert.ok(old.ended);
+  await outwait(t);
+  assert.equal(spawns.length, 2, 'the new process starts at once, not at the next message');
+  const fresh = spawns[1].child;
+  assert.deepEqual(remoteRequests(fresh).map((c) => c.request.enabled), [true]);
+  assert.equal(chat.status.remote.state, 'starting');
+
+  old.emit('exit', null, 'SIGTERM');
+  await tick();
+  assert.equal(chat.status.remote.state, 'starting');
+  assert.ok(!chat.live.pieces.some((p) => p.kind === 'notice'), 'no "Remote Control is off" notice');
+  fresh.say(withRequestId(rcFixture[2], remoteRequests(fresh)[0].request_id));
+  assert.equal(chat.status.remote.state, 'on');
+});
+
+test("an abandoned process's pid stays the chat's until its late exit is heard", async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { chat, spawns } = makeChat();
+  chat.send('one');
+  await tick();
+  const old = spawns[0].child;
+  old.pid = 101;
+  old.say(result());
+  await tick();
+  assert.deepEqual(chat.pids, [101]);
+  hang(old);
+  chat.setMode('plan');
+  chat.send('two');
+  await tick();
+  await outwait(t);
+  assert.equal(spawns.length, 2);
+  const fresh = spawns[1].child;
+  fresh.pid = 202;
+  assert.equal(chat.pid, 202, 'the running process is the new one');
+  assert.deepEqual(chat.pids, [202, 101], 'the old one may still be alive, so it is not "open elsewhere"');
+
+  old.emit('exit', null, 'SIGTERM');
+  await tick();
+  assert.deepEqual(chat.pids, [202], 'dropped once its exit is heard');
+  fresh.say(result());
+  await tick();
+  await chat.end();
+  assert.deepEqual(chat.pids, []);
+});
+
+test("an abandoned process's late stderr is logged and changes nothing on the new process", async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  // An executable of its own: a hook-events refusal read from stderr is remembered per executable for the whole run.
+  const { chat, spawns, logs } = makeChat({ launch: () => ({ exe: '/bin/claude-stderr-guard', cwd: '/work/demo' }) });
+  chat.send('one');
+  await tick();
+  const old = spawns[0].child;
+  old.say(result());
+  await tick();
+  hang(old);
+  chat.setMode('plan');
+  chat.send('two');
+  await tick();
+  await outwait(t);
+  assert.equal(spawns.length, 2);
+  const fresh = spawns[1].child;
+
+  // The old process, still alive, prints a hook-events refusal and an error.
+  old.stderr.emit('data', Buffer.from("error: unknown option '--include-hook-events'\nfatal: old one broke\n"));
+  await tick();
+  assert.ok(logs.some((l) => l.startsWith('stderr: ') && l.includes('fatal: old one broke')), 'logged');
+  assert.ok(!chat.live.pieces.some((p) => p.kind === 'notice'));
+
+  // The new process crashes: its notice carries no stderr of the old one's, and it is not taken as a hook-events
+  // refusal (that would restart it without the flag rather than show the crash).
+  fresh.emit('exit', 1, null);
+  await tick();
+  assert.equal(spawns.length, 2, 'no restart without --include-hook-events');
+  const notice = chat.live.pieces.find((p) => p.kind === 'notice');
+  assert.match(notice.text, /stopped in the middle of the turn \(exit code 1\)/);
+  assert.doesNotMatch(notice.text, /old one broke|unknown option/);
+  // Nor is the executable remembered as refusing the flag: the next process still gets it.
+  chat.send('three');
+  await tick();
+  assert.equal(spawns.length, 3);
+  assert.ok(spawns[2].args.includes('--include-hook-events'));
 });
 
 test('errors show in the tab: CLI not found, a spawn failure, a crash', async () => {

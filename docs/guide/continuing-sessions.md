@@ -23,10 +23,19 @@ The handoff includes:
 - your last request and Claude's last reply;
 - the files it edited and read;
 - any open to-dos;
+- the MCP servers it used and, for a Claude Code session, the skills it loaded (a skill that failed to load, or was refused, isn't listed);
 - the current `git status`;
 - the path to the old transcript.
 
 If you asked the old session to write a handoff (for example "save a handoff.md for this session", or a handoff skill), the new prompt opens with where it was saved, including any copies, and tells Claude to read it first. Claude is asked to summarize and wait for your instruction before changing anything.
+
+A new Claude Code session, in a Chat here tab or the CLI, is named **Continued:** followed by the old session's title, and the sidebar and its tab show that name. Continuing a session that was itself continued keeps one "Continued:".
+
+### Where it opens
+
+By default, **Continue in New Session** opens the new session in a [Chat here](chat-here.md) tab, whatever tool the old session was in. The tab opens in the session's folder and is sent the handoff at once, so the new Claude Code session starts straight away. It takes one click: there's no agent step, so the new session starts with no agent. To pick one, use [**Continue in New Session with Tool or Model…**](#in-another-tool-or-with-another-model). This applies to the button on a card and in a transcript's top bar, the card's right-click menu, and the button on the note `/clear` shows in [Chat here](chat-here.md#clear).
+
+To have it continue in the session's own tool instead, as earlier versions did, set `claudeSessions.continueInNewSessionTarget` to `sameTool`. A Claude Code session then continues in the Claude Code CLI in a terminal, a Copilot CLI session in the Copilot CLI, and a VS Code chat in a new VS Code chat. The buttons' tooltips say which one they open. If the tab can't start the Claude Code executable from here, because it isn't found, `claudeSessions.claudeCommand` isn't an executable, or, on Windows, only an npm `.cmd` script is installed, its error names this setting. Other start errors, such as a folder that no longer exists, don't.
 
 ### In another tool, or with another model
 
@@ -34,10 +43,15 @@ If you asked the old session to write a handoff (for example "save a handoff.md 
 
 - the Claude Code CLI;
 - Claude Code Chat (the Claude Code extension's chat tab, offered when that extension is installed);
+- Chat here (a new Claude Code session in a SessionsAI tab, for a session from any tool);
 - GitHub Copilot CLI;
 - VS Code Chat.
 
-For a CLI it then asks which model and effort level to use, instead of that CLI's settings. The two chats open with the handoff in the input box, so you can pick a model there and press Enter. This also lets you move work between tools, for example from a Copilot chat to Claude Code.
+For a CLI it then asks which model and effort level to use, instead of that CLI's settings. A model name you type for GitHub Copilot CLI, here or in **Send with a model and effort…**, may only have letters, digits, `.`, `_` and `-`, up to 100 characters, since it is typed into a terminal; the box tells you when it has anything else. The two chats open with the handoff in the input box, so you can pick a model there and press Enter. This also lets you move work between tools, for example from a Copilot chat to Claude Code.
+
+GitHub Copilot CLI gets the handoff in a file in your temporary folder, and the line typed into its terminal names that folder. So does a message you send to a Copilot CLI session when it is long or has any character a shell could act on, such as quotes, `/`, `!`, `\`, `$`, `%`, `&` or a line break (only letters, digits, spaces and `. , : ; ? - _ ( ) [ ] @ # + = ~ '` go on the line itself), unless the session is still open in a terminal, where the message goes to the clipboard instead. If the temporary folder's path has a character a shell could act on, such as `$`, `%`, `!` or `&`, nothing starts and an error names the character. The folder comes from the `TEMP` and `TMP` environment variables (`TMPDIR` on macOS and Linux); pointing them at a folder whose path has only letters, digits, spaces and `. - _ ( )` fixes it.
+
+**Chat here** opens a new tab, as [New Session, Chat Here](chat-here.md#start-a-new-session-here) does, and sends it the handoff at once: the new session starts, and Claude summarizes and waits. It runs in the session's folder. If that folder no longer exists, you get the same warning as for the CLI, and the tab uses your workspace folder (or asks for one when several or none are open). A session that never had a folder, such as a VS Code chat from a window with no folder open, gets no warning: the tab just uses your workspace folder, or asks. If the folder or your `~/.claude/agents/` has agents, it asks which one to start as first. There's no model or effort step, because the tab has its own pickers. Cancelling any step opens nothing.
 
 Find it in a card's right-click menu, or click the ⌄ next to **Continue in new session** in a transcript. In a transcript, that menu also has the [copy and reveal entries](#copy-the-resume-command-or-the-log) and, for a Claude Code session whose cache is still warm, [**Keep prompt cache warm…**](usage-and-cost.md#keep-the-prompt-cache-warm).
 
@@ -84,13 +98,15 @@ For a Claude Code or Copilot CLI session, the box starts on **Chat here**, which
 
 ### The Send menu
 
-The ⌃ next to **Send** changes both: this session or a new one, and which tool (Chat here, the Claude Code CLI, the Claude Code chat, GitHub Copilot CLI or VS Code Chat). **Send with a model and effort…** asks for those first, for the CLIs. The tool you pick is remembered for that kind of session.
+The ⌃ next to **Send** changes both: this session or a new one, and which tool (Chat here, the Claude Code CLI, the Claude Code chat, New Chat here session, GitHub Copilot CLI or VS Code Chat). **Send with a model and effort…** asks for those first, for the CLIs. The tool you pick is remembered for that kind of session.
+
+**New Chat here session** is always a new Claude Code session with a handoff, in a tab of its own, whichever tool the session came from. Use **Chat here** to carry on in this same session.
 
 ### What happens when you send
 
-The CLIs and VS Code Chat send your message at once. The Claude Code chat can only put it in its input box, so press Enter there.
+The CLIs, VS Code Chat and a new Chat here session send your message at once. The Claude Code chat can only put it in its input box, so press Enter there.
 
-Once it's sent, the transcript tab closes, as it does after **Resume** (see `claudeSessions.closeTranscriptOnResume`). To move a Claude Code session to a terminal and keep its tab, use **Continue in terminal** in the same menu instead; see [Step out to a terminal and back](chat-here.md#step-out-to-a-terminal-and-back). If the session is already running in one of SessionsAI's terminals, that terminal comes forward and your message is copied to the clipboard to paste there.
+Once it's sent, the transcript tab closes, as it does after **Resume** (see `claudeSessions.closeTranscriptOnResume`). To move a Claude Code or Copilot CLI session to a terminal and keep its tab, use **Continue in terminal** in the same menu instead; see [Step out to a terminal and back](chat-here.md#step-out-to-a-terminal-and-back). If the session is already running in one of SessionsAI's terminals, that terminal comes forward and your message is copied to the clipboard to paste there.
 
 A second message typed and sent before the first has gone isn't queued behind it: it stays in the box, with a note that it wasn't sent, since the tab may close as the first one goes.
 

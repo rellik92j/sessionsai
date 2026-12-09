@@ -1708,6 +1708,35 @@ wait for before it, and the log is already on disk when it comes.
 6. **Copilot CLI** is not offered: the command says Claude Code. **New Claude Code Session…** (a terminal, with a model,
    effort and agent) is unchanged.
 
+## 15a. A new session's name: `--name`
+
+Finding for SA-353, tested on 2026-12-08 against `2.1.339`, `haiku`, in a throwaway folder whose session log was
+deleted afterwards.
+
+**`--name` is honoured in print mode.** `claude -p --input-format stream-json --output-format stream-json --verbose
+--model haiku --name "Continued: Probe title" --max-turns 1`, with one stream-json user line on stdin, wrote the name
+as the log's very first records:
+
+```json
+{"type":"custom-title","customTitle":"Continued: Probe title","sessionId":"<new-session-id>"}
+{"type":"agent-name","agentName":"Continued: Probe title","sessionId":"<new-session-id>"}
+```
+
+The same pair was written three more times during the turn (four pairs in all). Nothing about the name appeared on
+stdout.
+
+**A later `--resume` without `--name` keeps it.** `claude -p --resume <id> …` with no `--name`, as every later process
+of a chat runs, wrote no new `custom-title` or `agent-name`, so the log's last `custom-title` was still the name.
+
+### What the chat does with this (SA-353)
+
+**Continue in New Session → Chat here** passes `--name "Continued: <title>"` to the new session's first process only
+(`chatArgs`'s `name`, like `--agent`), the same name the terminal path gives with `claudeNewSessionArgs`. A title that
+already starts with "Continued: " keeps one prefix. The draft tab is titled with that name from the moment it opens,
+and after adopt the title comes from the log's `custom-title`, so it stays the same. **New Session, Chat Here** passes
+no name. Rename (`writeCustomTitle`) is no substitute while the chat is live: a running Claude Code writes its own name
+back.
+
 ## 16. The model: `--model`, `init`, and the `set_model` control request
 
 Finding for SA-119, tested on 2026-11-29 against the same `2.1.332`, the native `claude.exe` on Windows 11, with the
@@ -2456,6 +2485,36 @@ What the chat does with this (`slashAt` and `insertSlash` in `media/mentions.js`
    line break the space goes in, so the cursor stays on that line), keeps the rest of the message, and leaves the cursor after it. Escape closes the menu for that word; Enter on a name typed out in
    full, or with the menu closed, sends.
 
+### A typed skill in the session log (SA-358)
+
+Read on 2026-12-07 from the local Claude Code logs (record types, keys and tag order only, no text): 8 skills typed as
+`/name` at the start of a prompt, on CLI `2.1.290` to `2.1.330`, all of the same shape.
+
+1. The command's own record: `type: "user"`, not meta, string content holding the tags message-first,
+   `<command-message>name</command-message>\n<command-name>/name</command-name>`, then `\n<command-args>…</command-args>`
+   when there are arguments. A plugin's skill is `/plugin:skill`.
+2. **The very next record** is the skill's load: `type: "user"`, `isMeta: true`, `turnCompanion: true`, **no**
+   `sourceToolUseID`, and content `[{type: "text"}]` whose text starts `Base directory for this skill:`. Its other keys
+   are the usual ones (cwd, entrypoint, gitBranch, isSidechain, message, parentUuid, promptId, sessionId, slug,
+   timestamp, type, userType, uuid, version). Nothing came between the two in any sample.
+
+What is not a typed skill:
+
+- A **Skill-tool load** writes the same `Base directory` text, but its record carries the call's `sourceToolUseID`. The
+  `Skill` tool_use already counts it.
+- **Built-in commands** (`/model`, `/clear`, `/effort`, `/compact`, `/config` and others) write the tags name-first and
+  are followed by a `<local-command-stdout>` record, a `system` record or a meta caveat, never by a load.
+- **Built-in prompt commands and bundled skills** (`/init`, `/fewer-permission-prompts`, `/simplify`) are followed by
+  a meta `turnCompanion` text record, but with no `Base directory` line, since they have no folder. Nothing in the log
+  tells a bundled skill from `/init`, so neither counts.
+- A typed **folder command** (`.claude/commands/x.md`) or **MCP prompt** writes no `Base directory` line either, and is
+  not counted, though the Skill tool counts a command Claude loads itself (SA-188 above).
+
+`isTypedSkillLoad` and `commandSkillName` in `src/sessionParser.ts` hold this rule. `parseSession` adds a typed skill to
+`skills` (the `skill:` filter), `buildTranscript` sets `typedSkill` on the command's entry (the details panel's Skills
+list, through `collectInsights`), and `collectHandoffFacts` puts it on the handoff's Skills line. A newer CLI that logs
+the load differently would simply not count, as before.
+
 ## 19. `@path` mentions in a user turn
 
 Finding for SA-124, tested on 2026-11-30 against the same `2.1.332`, the native `claude.exe` on Windows 11, `haiku`,
@@ -2567,3 +2626,55 @@ run for the confirm, then `rewind_conversation`, then `rewind_files` without `dr
 "reason":"stale_target"}`) unless the request also names the latest prompt the client has shown, as
 `last_seen_user_message_uuid`. Chat here always sends it. With it, the request works in a process just started with
 `--resume` and no turn yet. Section 7 of the note has the probes.
+
+## 22. The open file and selected lines: `<ide_selection>` and `<ide_opened_file>` (SA-345)
+
+Findings for SA-345, read from the native `claude.exe` `2.1.337` and checked with two real-CLI probes (`haiku`, a
+throwaway folder, the session logs and the folder deleted afterwards): one on `2.1.337` (the plan step) and one on
+`2.1.339` (the `@path` check below).
+
+**Two ways Claude Code learns about the editor.** In a terminal connected to an IDE (`/ide`), the IDE's MCP server sends
+`selection_changed` notifications (`{selection: {start, end}, text, filePath}`), and the interactive UI turns the latest
+one into meta attachments of type `selected_lines_in_ide` and `opened_file_in_ide` on the next prompt. In `-p` mode that
+pipeline does not run: `--ide` connects only when exactly one IDE is found, and the selection hook belongs to the
+interactive UI. The official VS Code extension's chat panel goes the other way, over stream-json: it adds the context to
+the user message as **whole text blocks**:
+
+```json
+{"type":"user","message":{"role":"user","content":[
+  {"type":"text","text":"What does this do?"},
+  {"type":"text","text":"<ide_selection>The user selected the lines 12 to 14 from src/app.ts:\n<the lines' text>\n\nThis may or may not be related to the current task.</ide_selection>"}
+]},"parent_tool_use_id":null,"session_id":""}
+```
+
+With nothing selected, the block is `<ide_opened_file>The user opened the file <path> in the IDE. This may or may not
+be related to the current task.</ide_opened_file>`. Claude Code knows these blocks: it filters whole blocks with these
+tags (and `<terminal …>`) out of what the user typed, and its display collapses them. In the probe the model used the
+block (it named the file and line), the `isReplay` echo and the user record kept both blocks as sent, and `last-prompt`
+held only the typed text.
+
+**`@path` is not expanded in a message of blocks.** Section 19's expansion (an `attachment` record of type `file` and a
+synthetic Read before the turn) happens for a message whose `content` is a string. Sent as blocks (the typed text with
+`@notes.txt`, then an `<ide_selection>` block), no `file` attachment was logged, and Claude opened the file itself with
+a Read call. So Chat here sends no context with a message that has an `@` mention, and none with a slash command.
+
+### What Chat here does with this
+
+1. **Snapshot.** `EditorTracker` (`src/editorTracker.ts`) follows the last text editor: `onDidChangeActiveTextEditor`
+   (an `undefined`, a webview taking focus, keeps the last one; so does an editor with no file, such as Output) and
+   `onDidChangeTextEditorSelection`, settled for 150 ms. `onDidCloseTextDocument` clears it. Each change gets a number,
+   and the last 8 snapshots are kept by number. It runs only while `claudeSessions.chatEditorContext` is on.
+2. **Chip.** Each Claude Code Chat here tab is posted `{type: 'editorContext', id, label, title}` (`id: 0` for none),
+   with the label relative to that session's folder (`contextLabel` and `sessionPath` in `src/editorContext.ts`). The
+   page shows it in `#composer-context` for the `here` target only, greys it out for a `/` or `@` message, and its ×
+   hides it until the number changes or a message is sent.
+3. **Send.** The page's `chatSend` carries `context: <id>` when the chip shows and nothing holds it back. The extension
+   turns that snapshot into the block texts (`contextBlocks`): the selection's text is cut at 20,000 characters with a
+   note, a selection ending at column 0 ends on the line before, a notebook cell is `<notebook> (cell N)`, and an
+   untitled document is `Untitled-1 (unsaved)` and goes only with a selection. `userLine` writes them after the text and
+   before any images. A queued message keeps them; one taken back to the box (Edit, Stop) drops them.
+4. **Reading them back.** `splitIdeContext` takes whole blocks with these two tags, in either order, out of a user
+   message's content; `classifyUserContent` returns them as `context`, so a prompt's text, the session title, search
+   text and handoffs leave them out, and the transcript shows them as chips. A message of blocks alone is a prompt whose
+   text names them (`[src/app.ts:7]`), never noise. A block with other wording, or a tag inside other text, stays text.
+   `promptText` in `claudeChat.ts` leaves them out too, so a bubble's replay and log record match its typed text.

@@ -424,12 +424,24 @@ function renderPiece(p: LivePiece, activeRequest?: string, cardDiff?: (requestId
 }
 
 /** A pending message's bubble: its text, and a line saying how many images go with it (not the images themselves). */
-function userBody(text: string, images = 0): string {
+function userBody(text: string, images = 0, context?: string): string {
   const md = text.trim() ? `<div class="md">${renderMarkdown(text, 'user')}</div>` : '';
   const chip = images
     ? `<div class="chat-images"><i class="codicon codicon-file-media"></i>${images === 1 ? '1 image' : `${images} images`}</div>`
     : '';
-  return md + chip;
+  return md + chip + (context ? contextChips([{ label: context, title: 'Sent with the message: the open file, and the selected lines if any' }]) : '');
+}
+
+/**
+ * The chips under a user bubble for the editor context that went with it (SA-345): the file and its selected lines, in
+ * place of the `<ide_selection>` / `<ide_opened_file>` text Claude got.
+ */
+export function contextChips(chips: readonly { label: string; title: string }[]): string {
+  return chips.length
+    ? `<div class="prompt-context">${chips
+        .map((c) => `<span class="prompt-context-chip" title="${escapeHtml(c.title)}"><i class="codicon codicon-file-code" aria-hidden="true"></i><span>${escapeHtml(c.label)}</span></span>`)
+        .join('')}</div>`
+    : '';
 }
 
 /** Send now's tooltip: when the message reaches Claude (doc section 1), and that it cannot be taken back. */
@@ -487,7 +499,7 @@ export function renderLive(
         : p.early && !p.uuid
           ? `<span class="pill sent-now" title="${escapeHtml(SENT_NOW_TITLE)}"><i class="codicon codicon-send"></i>sent, reaches Claude after the running tool</span>`
           : '';
-      out.push(`<div class="msg user chat-pending${p.queued ? ' queued' : p.early && !p.uuid ? ' sent-now' : ''}"><div class="msg-meta">${pill}You</div><div class="bubble">${userBody(p.text, p.images)}</div></div>`);
+      out.push(`<div class="msg user chat-pending${p.queued ? ' queued' : p.early && !p.uuid ? ' sent-now' : ''}"><div class="msg-meta">${pill}You</div><div class="bubble">${userBody(p.text, p.images, p.context)}</div></div>`);
     } else {
       reply.push(renderPiece(p, active, cardDiff));
     }
@@ -500,7 +512,7 @@ export function renderLive(
   for (const w of waiting) {
     const m = typeof w === 'string' ? { text: w } : w;
     out.push(
-      `<div class="msg user chat-pending waiting"><div class="msg-meta"><span class="pill" title="Sent once the ended chat has finished its reply and stopped; it starts a new chat"><i class="codicon codicon-watch"></i>waits for the previous reply to finish</span>You</div><div class="bubble">${userBody(m.text, m.images?.length)}</div></div>`,
+      `<div class="msg user chat-pending waiting"><div class="msg-meta"><span class="pill" title="Sent once the ended chat has finished its reply and stopped; it starts a new chat"><i class="codicon codicon-watch"></i>waits for the previous reply to finish</span>You</div><div class="bubble">${userBody(m.text, m.images?.length, m.contextLabel)}</div></div>`,
     );
   }
   if (notice) {
@@ -637,7 +649,7 @@ export function chatStateMessage(
     modelOwn?: { model?: string };
   },
   modeSeq = 0,
-  lastUsed?: { mode?: boolean; modeUnoffered?: string; model?: boolean; effort?: boolean; modelDefaultPickable?: boolean },
+  lastUsed?: { mode?: boolean; modeUnoffered?: string; model?: boolean; effort?: boolean; modelDefaultPickable?: boolean; modelDefaultAlways?: boolean },
 ) {
   // SA-266: with no settings level for the model, the level Claude Code reported as the model's own default.
   const own = !defaults?.effort ? defaults?.effortOwn : undefined;
@@ -702,7 +714,8 @@ export function chatStateMessage(
     model: shownModel,
     modelLabel: shownModel ? shortModelName(shownModel) : undefined,
     modelId: status?.modelId,
-    // Claude Code only: the effort picker's value ('' for Default), and the level to mark as the session's last.
+    // The effort picker's value ('' for Default), and the level to mark as the session's last (Claude Code, and Copilot
+    // CLI since SA-338).
     effort: effort?.picked ?? '',
     usedEffort: effort?.used,
     // SA-312: with nothing picked and no chat, the pickers start on what the session last ran with, from its log: each
@@ -710,9 +723,11 @@ export function chatStateMessage(
     // Chat here does not offer it. `modelDefaultPickable`: Default can be picked over the session's model (no chat yet).
     modeLastUsed: !status && !!lastUsed?.mode,
     modeUnoffered: !status ? lastUsed?.modeUnoffered : undefined,
-    modelLastUsed: !status && !!lastUsed?.model,
+    // SA-334: a Copilot CLI tab's chat starts a process per turn, so its model stays marked as last used, and Default
+    // stays pickable, while a chat runs too (`modelDefaultAlways`).
+    modelLastUsed: (!status || !!lastUsed?.modelDefaultAlways) && !!lastUsed?.model,
     effortLastUsed: !status && !!lastUsed?.effort,
-    modelDefaultPickable: !status && !!lastUsed?.modelDefaultPickable,
+    modelDefaultPickable: (!status || !!lastUsed?.modelDefaultAlways) && !!lastUsed?.modelDefaultPickable,
     last,
     // Remote Control (Claude Code only): off, turning on, or on with the link to show.
     remote:

@@ -6,7 +6,7 @@ import { GroupBy, projectName, projectPath, SessionModel } from './model';
 import { parseQuery } from './query';
 import { SessionInfo } from './sessionParser';
 import { sortTime } from './sessionStore';
-import { sessionKey, SessionSource, SOURCE_IDS, SOURCES, sourceOf, toSources } from './sources';
+import { oneClickContinueTitle, sessionKey, SessionSource, SOURCE_IDS, SOURCES, sourceOf, toSources } from './sources';
 import { hoverDelayAttr } from './tooltips';
 import { reduceMotionClass, reduceMotionSetting } from './motion';
 import type { KeepWarmCard } from './transcriptPanel';
@@ -30,7 +30,7 @@ export interface CardData {
   model?: string;
   prNumber?: number;
   prRepository?: string;
-  /** Cost at Claude API prices (USD). */
+  /** Cost at Claude API prices (USD); for Copilot CLI, the estimate from its logged AI credits. */
   cost?: number;
   /** Context window fill at the last request, 0–1. */
   context?: number;
@@ -206,6 +206,10 @@ export class SidebarView implements vscode.WebviewViewProvider {
       hiddenBySource,
       sources,
       sourceInfo: Object.fromEntries(SOURCE_IDS.map((id) => [id, SOURCES[id]])),
+      // The card's Continue in new session tooltip, by source: where the one-click goes, as the setting says.
+      continueTitles: Object.fromEntries(
+        SOURCE_IDS.map((id) => [id, oneClickContinueTitle('card', id, vscode.workspace.getConfiguration('claudeSessions').get('continueInNewSessionTarget'))]),
+      ),
       total,
       groups,
     });

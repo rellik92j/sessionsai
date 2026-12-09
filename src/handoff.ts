@@ -4,8 +4,9 @@
 import * as os from 'os';
 import * as path from 'path';
 import { isInside } from './format';
-import { classifyUserContent, records, SessionInfo, TranscriptEntry } from './sessionParser';
+import { classifyUserContent, commandSkillName, isTypedSkillLoad, records, SessionInfo, TranscriptEntry } from './sessionParser';
 import { SessionSource, SOURCES, sourceOf } from './sources';
+import { SkillCalls } from './tools';
 
 export interface HandoffFacts {
   lastPrompt?: string;
@@ -20,7 +21,10 @@ export interface HandoffFacts {
   read: string[];
   /** Unfinished items from the latest TodoWrite, if the session used one. */
   todos: { content: string; status: string }[];
-  /** Skills Claude invoked or the user typed as /name (plugin skills as "plugin:skill"), in first-use order. */
+  /**
+   * Skills Claude loaded with the Skill tool (a call with an error result, or none yet, is left out) or the user typed
+   * as /name (plugin skills as "plugin:skill"), in first-use order.
+   */
   skills: string[];
   /** MCP servers (connectors, plugin servers) whose tools the session called, as their tool prefix "mcp__<server>". */
   mcpServers: string[];
@@ -38,9 +42,6 @@ const MIN_FINAL_REPLY = 200;
 
 /** A last prompt shorter than this gets the prompt before it too. */
 const SHORT_PROMPT = 300;
-
-/** How Claude Code opens the message that loads a skill, whether Claude invoked it or the user typed /name. */
-const SKILL_LOAD = /^Base directory for this skill:/;
 
 /**
  * A prompt asking for a handoff to be written: "create and save a handoff.md for this session", "write a hand-off
@@ -119,7 +120,7 @@ function firstUrl(text: string): string | undefined {
 }
 
 /**
- * Follows a handoff the user asked for. A turn whose prompt asks for one, or that runs a handoff skill, is a handoff
+ * Follows a handoff the user asked for. A turn whose prompt asks for one, or that loads a handoff skill, is a handoff
  * turn: the notes files it writes and the pages it publishes are the handoff. Later copies (the same file name) count
  * too wherever they go, since a handoff is often saved in more than one place.
  */
@@ -199,14 +200,16 @@ export function collectHandoffFacts(text: string): HandoffFacts {
   const handoff = new HandoffTracker();
   // Publish calls made in a handoff turn, waiting for the result that names their URL.
   const publishes = new Set<string>();
+  // Skill tool calls, listed once their result comes back without an error.
+  const skillCalls = new SkillCalls();
   for (const r of records(text)) {
     if (!r || typeof r !== 'object' || r.isSidechain || r.isCompactSummary) {
       continue;
     }
     const content = r.message?.content;
     if (r.isMeta) {
-      if (command && r.type === 'user' && !r.sourceToolUseID && SKILL_LOAD.test(contentText(content))) {
-        skills.add(command.split(/\s/)[0].replace(/^\//, ''));
+      if (command && isTypedSkillLoad(r)) {
+        skills.add(commandSkillName(command));
         newPrompt(command);
         handoff.prompt(command);
         handoff.skill(command.split(/\s/)[0]);
@@ -222,6 +225,14 @@ export function collectHandoffFacts(text: string): HandoffFacts {
         handoff.prompt(c.text);
       }
       for (const p of Array.isArray(content) ? content : []) {
+        // A skill is listed once it loaded: not an unknown one, a call a hook or the user refused, or one still running.
+        const loaded = skillCalls.result(p);
+        if (loaded !== undefined) {
+          const skill = loaded.replace(/^\//, '');
+          skills.add(skill);
+          // Only a handoff skill that loaded makes this a handoff turn, by the same rule as the list above.
+          handoff.skill(skill);
+        }
         if (p?.type === 'tool_result' && publishes.delete(p.tool_use_id)) {
           const out = typeof p.content === 'string' ? p.content : Array.isArray(p.content) ? p.content.map((c: unknown) => contentText([c])).join('\n') : '';
           handoff.url(firstUrl(out));
@@ -239,10 +250,7 @@ export function collectHandoffFacts(text: string): HandoffFacts {
         final.push(p.text.trim());
       } else if (p?.type === 'tool_use') {
         final = [];
-        if (p.name === 'Skill' && typeof p.input?.skill === 'string' && p.input.skill) {
-          skills.add(p.input.skill.replace(/^\//, ''));
-          handoff.skill(p.input.skill);
-        }
+        skillCalls.call(p);
         if (handoff.active && typeof p.id === 'string' && typeof p.name === 'string' && isPublishTool(p.name, p.input)) {
           publishes.add(p.id);
         }

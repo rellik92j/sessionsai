@@ -2,11 +2,13 @@
 // is one process: `copilot --resume=<id> --output-format json --stream on`, with the message on its stdin. Its stdout
 // is the session's own event records (the shapes events.jsonl holds, plus ephemeral deltas), one JSON object a line,
 // ending with a `result`. Each turn appends to the same session log, so consecutive messages continue one session.
+// A new session's chat (New Session, Chat Here) runs its first turn with no `--resume` and resumes what that started.
 // No VS Code imports here, so it can be unit-tested with plain Node.
 
-import { toolHint } from './sessionParser';
+import { AutoOnlyState, autoOnlyHolds, toolHint } from './sessionParser';
 import { ChatChild, ChatMessage, ChatStatus, ExecutableSpec, LiveChat, LivePiece, SessionChat } from './claudeChat';
 import { GROUP_KILL_GRACE_MS } from './copilotProcess';
+import { isHiddenSkillMessage, refusesModel } from './copilotCliParser';
 
 /**
  * What the chat's picker offers. Copilot CLI cannot ask for approval in this mode (a request with no rule is declined
@@ -29,12 +31,249 @@ export function copilotModeArgs(mode: CopilotMode): string[] {
 }
 
 /**
+ * Whether `v` can go on a command line as `--model=<v>`: letters, digits, `.`, `_` and `-`, starting with a letter or
+ * digit, at most 100 characters. Copilot CLI's model ids (`gpt-6.2-sol`, `claude-sonnet-5.5`, `auto`) all fit. A turn
+ * runs through cmd.exe when copilot is an npm .cmd shim, so anything else (a space, `&`, `"`, `%`, `^`) is never passed.
+ */
+export const isCopilotModel = (v: unknown): v is string => typeof v === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(v);
+
+/** What the tab says when a model id cannot be passed, and why. */
+export function unsafeCopilotModel(model: string): string {
+  return (
+    `The model ${JSON.stringify(model.slice(0, 120))} has characters a shell could act on, so it is not put on a command line ` +
+    `and Copilot CLI is not started. A model id may only have letters, digits, ".", "_" and "-".`
+  );
+}
+
+/**
+ * The validateInput of a box a Copilot CLI model id is typed into: undefined when the trimmed value is empty (an empty
+ * box cancels, so it is never an error) or isCopilotModel takes it; otherwise the reason, shown under the box. An id
+ * that is only too long says so on its own, so the user is not sent looking for a bad character.
+ */
+export function copilotModelInputError(value: string): string | undefined {
+  const v = value.trim();
+  // Read before the guard below, which narrows a refused `v` to never.
+  const length = v.length;
+  if (!v || isCopilotModel(v)) {
+    return undefined;
+  }
+  if (length > 100) {
+    return 'A model id is at most 100 characters.';
+  }
+  return 'A model id may only have letters, digits, ".", "_" and "-", and starts with a letter or digit.';
+}
+
+/**
+ * The reasoning-effort levels Copilot CLI's `--reasoning-effort` takes (1.0.123, SA-338), lowest first. Which of them a
+ * model has depends on the model, and Copilot CLI lists that nowhere, so the chat's effort picker offers them all; a
+ * level the model lacks is refused (refusesEffort). Auto takes none of them. No level is Default: no flag, so Copilot
+ * CLI's own `effortLevel` setting decides, else the model's own default.
+ */
+export const COPILOT_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
+
+/** Whether `v` is one of COPILOT_EFFORTS, and so safe to pass as `--reasoning-effort`. */
+export const isCopilotEffort = (v: unknown): v is string => typeof v === 'string' && (COPILOT_EFFORTS as readonly string[]).includes(v);
+
+/**
+ * Whether a failed turn's error says Copilot CLI refused the reasoning effort it was given: 1.0.123 prints
+ * `Error: Model "auto" does not support reasoning effort configuration (requested: "low").` as plain text on stderr for
+ * Auto. A model that lacks one level is assumed to be refused with the same phrase. CSI sequences are taken out first.
+ */
+export function refusesEffort(text: string): boolean {
+  return /does not support reasoning effort/i.test(text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, ''));
+}
+
+/**
  * The command line of one turn. The message itself goes on stdin, which Copilot CLI takes as the prompt when it is
  * piped: no quoting, no length limit, and nothing a shell shim could rewrite. The `=` forms keep each value in one
- * argument whatever it starts with.
+ * argument whatever it starts with. `model` adds `--model=<model>`; none leaves the model to Copilot CLI. A model
+ * isCopilotModel refuses is never added (CopilotChat refuses the turn before it gets here). `effort` adds
+ * `--reasoning-effort=<level>` last (SA-338), only for a level isCopilotEffort takes, and never with `--model=auto`,
+ * which refuses every level. With no `sessionId` there is no `--resume`: Copilot CLI starts a new session (New
+ * Session, Chat Here, SA-336).
  */
-export function copilotChatArgs(sessionId: string, mode: CopilotMode): string[] {
-  return [`--resume=${sessionId}`, '--output-format', 'json', '--stream', 'on', ...copilotModeArgs(mode)];
+export function copilotChatArgs(sessionId: string | undefined, mode: CopilotMode, model?: string, effort?: string): string[] {
+  const passedModel = model && isCopilotModel(model) ? model : undefined;
+  return [
+    ...(sessionId ? [`--resume=${sessionId}`] : []),
+    '--output-format',
+    'json',
+    '--stream',
+    'on',
+    ...copilotModeArgs(mode),
+    ...(passedModel ? [`--model=${passedModel}`] : []),
+    ...(isCopilotEffort(effort) && !(passedModel && isAutoModel(passedModel)) ? [`--reasoning-effort=${effort}`] : []),
+  ];
+}
+
+/**
+ * The command line of Continue in terminal for a Copilot CLI session (SA-335): `--resume <id>`, then `--model <model>`
+ * when the tab has one picked. An npm .cmd shim runs the terminal's process through cmd.exe too, so a model
+ * isCopilotModel refuses is left out and the terminal starts on Copilot CLI's own model; none (Default) passes none.
+ */
+export function copilotTerminalArgs(sessionId: string, model?: string): string[] {
+  return ['--resume', sessionId, ...(model && isCopilotModel(model) ? ['--model', model] : [])];
+}
+
+/** Whether a failed turn's error says Copilot CLI refused `model` (the session parser reads refusals in logs too). */
+export { refusesModel };
+
+/** Whether `model` is Copilot CLI's Auto, which picks a model per turn. */
+function isAutoModel(model: string): boolean {
+  return model.trim().toLowerCase() === 'auto';
+}
+
+/**
+ * The `--name` Continue in Copilot CLI gives the new session: `Continued: <title>` with the title reduced to characters
+ * that are literal inside double quotes in PowerShell, cmd (and an npm .cmd shim's `%*`) and POSIX shells. The title
+ * comes from session data (a first prompt, a summary, a rename) and is typed into a terminal, so `$(…)`, a backtick,
+ * `%VAR%` or `!` would be acted on by the shell. Letters, marks, digits, spaces and `. , : ; - _ ( ) [ ] / + = ? @ ' # &`
+ * are kept; curly quotes (which close a string in PowerShell) become `'`, en and em dashes `-`, and anything else,
+ * line breaks included, a space. A title with nothing left gives a bare `Continued`.
+ *
+ * Some letters and marks look like shell characters and become them when Windows "best-fits" Unicode to an ANSI code
+ * page (U+02BA and U+030E to `"`, U+02CB and U+0300 to a backtick, U+01C3 to `!`, U+02C6 and U+0302 to `^`, U+01C0 to
+ * `|`, U+02B9 and U+02BC to `'`). Copilot CLI reads wide-character argv, so none of them reaches a shell as one, but a
+ * copilotCommand wrapper that reads ANSI argv and starts a shell itself could convert them. They become spaces, with
+ * the rest of the modifier-letter quote, accent and bar family. So does a stray diaeresis U+0308, which OEM code pages
+ * 437 and 862 best-fit to `"`. The title is NFC-normalized first, so a decomposed accented letter (e + U+0301, or
+ * u + U+0308) is kept as one letter. Variation selectors and zero-width joiners are dropped, so an
+ * emoji leaves no invisible remainder. The name is capped at SESSION_NAME_MAX characters, cut at a word boundary
+ * where there is one, so a long rename cannot push the line past cmd's 8191-character limit.
+ *
+ * `/` is kept, although Git Bash rewrites an argument that looks like a POSIX path (`"/x"` or `"a=/b"` reaches node as
+ * a Windows path; see copilotMessageNeedsFile). The name is safe from that only because it always starts with the
+ * plain words `Continued: ` (SESSION_NAME_PREFIX), which Git Bash never reads as a path, so `Continued: /x` and
+ * `Continued: a=/b` come through unchanged. A name that could start with the title, or with `/`, `-` or `=`, would
+ * have to drop `/`.
+ *
+ * Out of scope: a terminal running a legacy double-byte code page (Shift-JIS, GBK, Big5), where the second byte of a
+ * kept letter can be 0x5C (`\`) or 0x60 (a backtick). VS Code terminals are UTF-8, where every byte of a non-ASCII
+ * character is 0x80 or above and so can never be a shell character.
+ */
+export function copilotSessionName(title: string): string {
+  const safe = title
+    .normalize('NFC')
+    .replace(/[‘’‚‛“”„‟]/g, "'")
+    .replace(/[–—]/g, '-')
+    .replace(/̈/g, ' ')
+    .replace(/[ǀǃʹ-ʿ˂-ˏ̀-̂̎]/g, ' ')
+    .replace(/[︀-️‍]/g, '')
+    .replace(/[^\p{L}\p{M}\p{N} .,:;\-_()[\]/+=?@'#&]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return safe ? capSessionName(`${SESSION_NAME_PREFIX}${safe}`) : 'Continued';
+}
+
+/** What every copilotSessionName with a title starts with. It keeps a `/` in the title safe from Git Bash (see there). */
+export const SESSION_NAME_PREFIX = 'Continued: ';
+
+/**
+ * The first character of `p` that makes it unsafe to type into a terminal inside double quotes, or undefined when
+ * there is none. Continue in Copilot CLI, and Resume with a message when the message goes in a file, type a folder
+ * under the temp folder into a shell (`--add-dir "<dir>"`, and a prompt naming a file there), so the path must be
+ * literal in PowerShell, cmd and POSIX shells. It must also survive an npm .cmd shim: PowerShell re-quotes an argument
+ * for a .cmd file only when it has whitespace, so a space-free `--add-dir` value reaches cmd.exe bare, where `&`, `|`,
+ * `<`, `>` and `^` act. The path is tested as it is and never rewritten, since it has to name the real folder.
+ *
+ * An allowlist: letters, marks and digits in any script, space, and `. - _ : / ( ) [ ] + @ # ~ '`, with `\` only on
+ * Windows (in POSIX double quotes it can escape the next character). Everything else is refused: `$`, `%`, `!`, a
+ * backtick, `"`, `&`, `|`, `<`, `>`, `^`, `;`, `,`, `=`, control characters and line breaks, and curly quotes (which
+ * close a string in PowerShell).
+ *
+ * Of the letters and marks, only those Windows best-fits to a shell character are refused (see copilotSessionName):
+ * on every platform U+01C0, U+01C3, U+02BA, U+02C6, U+02CB, U+0300, U+0302 and U+030E, which the ANSI code pages map;
+ * and on Windows also U+0306, U+0308, U+030C, U+0327, U+20DD and U+3007, which only OEM code pages (437, 857, 862) map,
+ * to `"`, `^`, `,` or a tab. A macOS path never goes through best-fit, so a decomposed `ü` there passes. Other modifier
+ * letters pass, such as the ʻokina U+02BB in a Hawaiian name. The acute accent U+0301 is kept, unlike in
+ * copilotSessionName: a path cannot be NFC-normalized, and a decomposed `é` (as macOS may store it) must still pass.
+ *
+ * `(` and `)` are allowed. Current npm .cmd shims expand `%*` outside any `IF ( … )` block; in an old shim that put it
+ * inside one, a bare `)` could only end the block early (a parse error or wrong arguments), never chain a command,
+ * since `& | < > ^` are refused.
+ */
+export function unsafeShellPath(p: string, windows = process.platform === 'win32'): string | undefined {
+  for (const ch of p) {
+    const refused =
+      ch === '\\'
+        ? !windows
+        : ANSI_BEST_FIT.test(ch) || (windows && OEM_BEST_FIT.test(ch)) || !/^[\p{L}\p{M}\p{N} .\-_:/()[\]+@#~']$/u.test(ch);
+    if (refused) {
+      return ch;
+    }
+  }
+  return undefined;
+}
+
+/** Letters and marks the Windows ANSI code pages best-fit to a shell character (see unsafeShellPath). */
+const ANSI_BEST_FIT = /[\u01C0\u01C3\u02BA\u02C6\u02CB\u0300\u0302\u030E]/;
+/** Letters and marks only the Windows OEM code pages (437, 857, 862) best-fit to `"`, `^`, `,` or a tab. */
+const OEM_BEST_FIT = /[\u0306\u0308\u030C\u0327\u20DD\u3007]/;
+
+/** The longest Copilot CLI message typed inline, in UTF-16 code units; a longer one goes through a file. */
+export const INLINE_MESSAGE_MAX = 500;
+
+/**
+ * Whether Resume with a message must put a Copilot CLI message in a file rather than type it on the shell line as
+ * `-i "<message>"`. The terminal may run PowerShell, cmd, bash or zsh on any platform (Git Bash on Windows), so the
+ * rule is the same everywhere: a message goes inline only when it is at most INLINE_MESSAGE_MAX long and every
+ * character is on an allowlist that no shell acts on inside double quotes, nor cmd.exe on a space-free argument that
+ * PowerShell passes bare to an npm .cmd shim. The file carries anything else unchanged.
+ *
+ * Inline: letters, marks and digits in any script, space, and `. , : ; ? - _ ( ) [ ] @ # + = ~ '`. Everything else
+ * goes through the file, notably `/` (Git Bash rewrites an argument that looks like a POSIX path before node sees it:
+ * `"/review the diff"` arrives as `C:/Program Files/Git/review the diff`, and `"a=/b"` as `a=B:/`), `!` (history
+ * expansion in interactive bash and zsh, Git Bash included), `\` (an
+ * escape in POSIX double quotes, and a trailing one escapes the closing quote), `"` and curly quotes (curly double
+ * quotes close a string in PowerShell), `$`, a backtick and `%` (expansion), `& | < > ^` (a second command or a
+ * redirect in cmd), tabs, control characters and line breaks. The letters and marks Windows best-fits to a shell
+ * character go through the file too, both the ANSI and the OEM sets unsafeShellPath refuses, whatever the platform.
+ *
+ * `, ; =` are argument separators to cmd, but only for `%1`-style arguments: an npm shim passes `%*`, which keeps
+ * them, and node splits its command line on whitespace only. `( )` can at worst end an old shim's `IF` block early,
+ * as unsafeShellPath explains, never chain a command. `?` does not glob inside double quotes, and is literal to cmd.
+ */
+export function copilotMessageNeedsFile(message: string): boolean {
+  if (message.length > INLINE_MESSAGE_MAX) {
+    return true;
+  }
+  for (const ch of message) {
+    if (ANSI_BEST_FIT.test(ch) || OEM_BEST_FIT.test(ch) || !/^[\p{L}\p{M}\p{N} .,:;?\-_()[\]@#+=~']$/u.test(ch)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** What Continue in Copilot CLI or Resume with a message says when unsafeShellPath refuses the temp folder `dir`. */
+export function unsafeHandoffFolder(dir: string, ch: string): string {
+  const shown = /^[\p{L}\p{M}\p{N}\p{P}\p{S}]$/u.test(ch) ? `"${ch}"` : `U+${ch.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}`;
+  return (
+    `The temporary folder ${dir} has ${shown}, which a shell could act on, so nothing is typed into a terminal and ` +
+    `Copilot CLI is not started. The folder comes from the TEMP and TMP environment variables (TMPDIR on macOS and ` +
+    `Linux): point them at a folder whose path has only letters, digits, spaces and . - _ ( ) to use it.`
+  );
+}
+
+/** The longest `--name` copilotSessionName gives, in characters (code points). */
+export const SESSION_NAME_MAX = 120;
+
+function capSessionName(name: string): string {
+  const chars = Array.from(name);
+  if (chars.length <= SESSION_NAME_MAX) {
+    return name;
+  }
+  // A cut just before a combining mark would leave its base letter bare, so back up past the marks and the letter
+  // they belong to. The "Continued: " prefix has no marks, so this never reaches it.
+  let end = SESSION_NAME_MAX;
+  while (end > 0 && /\p{M}/u.test(chars[end])) {
+    end--;
+  }
+  const cut = chars.slice(0, end).join('');
+  // When the next character is a space the cut is already at a word boundary. Otherwise go back to the last space,
+  // as long as that keeps more than the "Continued:" prefix; one long word is cut where it is.
+  const space = chars[SESSION_NAME_MAX] === ' ' ? cut.length : cut.lastIndexOf(' ');
+  return (space > 'Continued:'.length ? cut.slice(0, space) : cut).trim();
 }
 
 /**
@@ -118,6 +357,11 @@ export class CopilotLive extends LiveChat {
   protected logKey = 'id';
   /** The mode of the running turn, for what a declined tool says. */
   mode: CopilotMode = DEFAULT_COPILOT_MODE;
+  /**
+   * The model the last turn's replies came from, as Copilot CLI reported it: an `assistant.message`'s `model`, or the
+   * one Auto chose (`session.auto_mode_resolved`). For the model picker's tooltip.
+   */
+  reportedModel?: string;
 
   /** Applies one parsed stdout line; true when the pieces changed. Unknown types and shapes are skipped. */
   applyCopilot(line: unknown): boolean {
@@ -127,11 +371,16 @@ export class CopilotLive extends LiveChat {
       return false;
     }
     const id = str(ev.id);
+    const answered = ev.type === 'assistant.message' ? str(d.model) : ev.type === 'session.auto_mode_resolved' ? str(d.chosenModel) : undefined;
+    if (answered?.trim()) {
+      this.reportedModel = answered.trim();
+    }
     switch (ev.type) {
       case 'user.message': {
         // A message the CLI writes for itself (the empty one with a `source` after a context rollover, SA-134) is
-        // nobody's bubble. A queued bubble is never the one taken: only the running turn's message is on its way.
-        if (str(d.source) && !str(d.content)) {
+        // nobody's bubble, and neither is a hidden skill injection, which the transcript never shows (SA-363). A queued
+        // bubble is never the one taken: only the running turn's message is on its way.
+        if ((str(d.source) && !str(d.content)) || isHiddenSkillMessage(d)) {
           return false;
         }
         const p = this.pieces.find((x) => x.kind === 'user' && !x.uuid && !x.queued);
@@ -336,10 +585,51 @@ export class CopilotLive extends LiveChat {
 export type CopilotSpawner = (exe: string, args: string[], cwd: string | undefined, shell: boolean) => ChatChild;
 
 export interface CopilotChatOptions {
-  sessionId: string;
+  /**
+   * The session each turn resumes. None for a new session's tab (SA-336): the first turn starts one (no `--resume`),
+   * and once the session has taken that turn's message, its id (from `session.start`, else the `result` line) is the
+   * chat's own, every later turn resumes it, and onSessionId is told.
+   */
+  sessionId?: string;
+  /** A new session's first turn named the session it started, and the session took its message (SA-336). */
+  onSessionId?: (sessionId: string) => void;
   /** Where to start a turn's process: the executable, the session's folder, whether it is a shim; or why it cannot. */
   launch: () => { exe: string; cwd?: string; shell?: boolean } | { error: string };
   mode: CopilotMode;
+  /** The model each turn passes as `--model`; none leaves it to Copilot CLI. */
+  model?: string;
+  /**
+   * Copilot CLI refused `refused`, the model a turn passed: the chat is back on `now` (the model of its last turn that
+   * went through, else none), and the tab's picker should show that.
+   */
+  onModelRefused?: (refused: string, now: string | undefined) => void;
+  /**
+   * The reasoning effort each turn passes as `--reasoning-effort` (SA-338); none leaves it to Copilot CLI. Never passed
+   * with the model `auto`.
+   */
+  effort?: string;
+  /**
+   * Copilot CLI refused `refused`, the level a turn passed, for the model it ran on (`model`, none for Default): the
+   * chat is back on Default effort, and the tab's effort picker should show that.
+   */
+  onEffortRefused?: (refused: string, model: string | undefined) => void;
+  /** Models the session log already saw Copilot CLI refuse (SessionInfo.refusedModels): a refusal never goes back to one. */
+  refusedModels?: string[];
+  /**
+   * What the session log (SessionInfo.autoOnlyState), or this tab's earlier chat, says of refused models and Auto
+   * (SA-371): the chat starts from it. Both facts are kept, so a refusal no Auto turn has followed yet is not lost.
+   */
+  autoOnlyState?: AutoOnlyState;
+  /**
+   * The chat's AutoOnlyState changed (SA-371), with whether the account may allow only Auto now (autoOnly): the tab
+   * keeps both for its model picker's hint and its next chat.
+   */
+  onAutoOnly?: (state: AutoOnlyState, on: boolean) => void;
+  /**
+   * A turn is about to start its process (SA-371): the tab notes how far its copy of the log went then, so whatever
+   * the chat says of that turn gives way to any log with records written after it started.
+   */
+  onTurnStart?: () => void;
   spawn: CopilotSpawner;
   onChange: () => void;
   /** Messages taken back unsent (Stop, a process that would not start), for the message box. */
@@ -377,6 +667,27 @@ export const STDIO_DRAIN_MS = 250;
 /** Window close: how long a running turn may carry on before it is stopped. */
 const TURN_GRACE_MS = 1500;
 
+/** A stopped turn given up on before its exit was heard (see CopilotChat.handBacks). */
+interface StaleTurn {
+  text: string;
+  /** The start of a line it had not finished printing. */
+  stdout: string;
+  timer: unknown;
+  /** Which turn it was (CopilotChat.turns as it started). */
+  turn: number;
+  /** A new session's turn (SA-336): the id it named, before or after it was given up on. */
+  newId?: string;
+  /** It took its message (after all, or in time with its new session not named yet), and waits only to name that session. */
+  taken?: boolean;
+}
+
+/** The id a new session's turn names: `session.start` first, the `result` line at the end (SA-336). */
+function namedSessionId(ev: unknown): string | undefined {
+  const type = obj(ev)?.type;
+  const named = type === 'session.start' ? str(obj(obj(ev)?.data)?.sessionId) : type === 'result' ? str(obj(ev)?.sessionId) : undefined;
+  return named?.trim() || undefined;
+}
+
 /**
  * One chat with a Copilot CLI session: a process per message, run one at a time; a message typed during a turn waits
  * (shown as queued) until that turn's process has exited. Stop kills the running turn's process. Ending the chat lets
@@ -404,18 +715,88 @@ export class CopilotChat implements SessionChat {
   /**
    * Stopped turns given up on before their exit was heard, whose message copilot had not taken. Each message goes back
    * to the box once its process can no longer take it: at its exit, or HAND_BACK_WAIT_MS after the kill. A
-   * user.message from that process first means it took the message after all, and it stays sent.
+   * user.message from that process first means it took the message after all, and it stays sent. A new session's first
+   * turn that took its message in time but had not named its session is kept here too, for its result line (SA-336).
    */
-  private handBacks = new Map<ChatChild, { text: string; stdout: string; timer: unknown }>();
+  private handBacks = new Map<ChatChild, StaleTurn>();
+  /** Counts the turns started, so a stopped new-session turn knows whether a later one has started since (SA-336). */
+  private turns = 0;
   /** Processes whose exit has been heard, while what is left of their stdout drains. */
   private exitHeard = new WeakSet<ChatChild>();
   private readonly clock: ChatClock;
   lastActivity = 0;
   mode: CopilotMode;
+  /** The model the next turn passes as `--model`; none leaves it to Copilot CLI. */
+  model: string | undefined;
+  /** The running turn's `--model`, if it passed one. */
+  private turnModel?: string;
+  /** The reasoning effort the next turn passes as `--reasoning-effort` (SA-338); none leaves it to Copilot CLI. */
+  effort: string | undefined;
+  /** The running turn's `--reasoning-effort`, if it passed one. */
+  private turnEffort?: string;
+  /** The `session.error` messages the running turn printed, to tell a refused model from other failures. */
+  private turnErrors: string[] = [];
+  /** The model the session was set to as the running turn resumed it, before its `--model` (session.resume's selectedModel). */
+  private turnSessionModel?: string;
+  /** The model of this chat's last turn that went through (`model` none: Default); unset before one has. */
+  private okModel?: { model: string | undefined };
+  /**
+   * Models known to be refused on this account, lower-cased: the log's (refusedModels) and each this chat saw refused,
+   * less any a turn went through on since. A refusal never sends the chat back to one of them (SA-368).
+   */
+  private refused: Set<string>;
+  /** A model other than Auto was refused, and no turn went through on one since (SA-371). */
+  private explicitRefused: boolean;
+  /** An Auto turn went through since that refusal (SA-371). */
+  private autoWorked: boolean;
+  /** The session each turn resumes; none until a new session's first turn has started one and it took the message. */
+  private sessionId?: string;
+  /** The id the running turn's new session was given (`session.start`, else `result`), not bound yet (SA-336). */
+  private newId?: string;
+  /** The running turn's new session id could not go on a command line, so it is not taken. */
+  private newIdRefused = false;
 
   constructor(private readonly opts: CopilotChatOptions) {
+    this.sessionId = opts.sessionId || undefined;
     this.mode = opts.mode;
+    this.model = opts.model || undefined;
+    this.effort = isCopilotEffort(opts.effort) ? opts.effort : undefined;
+    this.refused = new Set((opts.refusedModels ?? []).map((m) => m.trim().toLowerCase()).filter(Boolean));
+    this.explicitRefused = !!opts.autoOnlyState?.explicitRefused;
+    this.autoWorked = !!opts.autoOnlyState?.autoWorked;
     this.clock = opts.clock ?? realClock;
+  }
+
+  /**
+   * The account may allow only Auto (SA-371): a model other than Auto was refused, an Auto turn has gone through since,
+   * no other model has, and Auto is not known refused. The model picker says so, and keeps its whole list.
+   */
+  get autoOnly(): boolean {
+    return autoOnlyHolds(this.autoOnlyState, this.refused);
+  }
+
+  /** The two facts autoOnly is read from (SA-371), as a tab keeps them for its next chat. */
+  get autoOnlyState(): AutoOnlyState {
+    return { explicitRefused: this.explicitRefused, autoWorked: this.autoWorked };
+  }
+
+  /** Runs `change` on the autoOnly state, and tells the tab when either fact or autoOnly changed. */
+  private updateAutoOnly(change: () => void): void {
+    const was = [this.explicitRefused, this.autoWorked, this.autoOnly];
+    change();
+    const now = [this.explicitRefused, this.autoWorked, this.autoOnly];
+    if (now.some((v, i) => v !== was[i])) {
+      this.opts.onAutoOnly?.(this.autoOnlyState, this.autoOnly);
+    }
+  }
+
+  /**
+   * Takes the state from the session log again (SA-371): the log changed after this chat last said its own, so a turn
+   * that ran elsewhere (a terminal resume, say) counts too. Tells the tab nothing, since the tab read it from the log.
+   */
+  syncAutoOnly(state: AutoOnlyState | undefined): void {
+    this.explicitRefused = !!state?.explicitRefused;
+    this.autoWorked = !!state?.autoWorked;
   }
 
   get status(): ChatStatus {
@@ -424,6 +805,8 @@ export class CopilotChat implements SessionChat {
       busy: this.busy,
       queued: this.queue.length,
       mode: this.mode,
+      model: this.model,
+      modelId: this.live.reportedModel,
       finishing: (this.disposed && this.busy && !!this.child) || undefined,
       lastTurn: this.lastTurn,
     };
@@ -490,6 +873,30 @@ export class CopilotChat implements SessionChat {
     }
   }
 
+  /**
+   * Applies from the next message, as setMode does: each turn is a new process with its own `--model`. None (Default)
+   * passes no --model, which a Copilot CLI turn can go back to at any time.
+   */
+  setModel(model: string | undefined): void {
+    const next = model || undefined;
+    if (next !== this.model) {
+      this.model = next;
+      this.opts.onChange();
+    }
+  }
+
+  /**
+   * Applies from the next message, as setModel does (SA-338): each turn is a new process with its own
+   * `--reasoning-effort`. None (Default) passes none. A level isCopilotEffort refuses is ignored.
+   */
+  setEffort(effort: string | undefined): void {
+    const next = effort || undefined;
+    if ((next === undefined || isCopilotEffort(next)) && next !== this.effort) {
+      this.effort = next;
+      this.opts.onChange();
+    }
+  }
+
   /** Ends the chat: no more turns start, waiting messages go back to the box, and a running turn finishes. */
   end(): Promise<void> {
     if (!this.disposed) {
@@ -548,7 +955,11 @@ export class CopilotChat implements SessionChat {
     }, KILL_WAIT_MS);
   }
 
-  /** Output from a stopped turn's process the chat no longer waits on: only a user.message matters, and only to it. */
+  /**
+   * Output from a stopped turn's process the chat no longer waits on: only a user.message matters, and only to it. A
+   * new session's first turn that takes its message this late still started the session (SA-336): the chat binds to
+   * it, as it would have on time, unless a later turn has started since (that one started a session of its own).
+   */
   private onStaleStdout(child: ChatChild, chunk: string): void {
     const pending = this.handBacks.get(child);
     if (!pending) {
@@ -557,22 +968,59 @@ export class CopilotChat implements SessionChat {
     pending.stdout += chunk;
     const lines = pending.stdout.split('\n');
     pending.stdout = lines.pop() ?? '';
-    if (lines.some(isUserMessage)) {
-      this.opts.log('A stopped turn took its message after all; it stays sent.');
-      this.clock.clearTimeout(pending.timer);
+    for (const line of lines) {
+      let ev: unknown;
+      try {
+        ev = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      pending.newId ??= namedSessionId(ev);
+      if (!pending.taken && isUserMessageRecord(ev)) {
+        pending.taken = true;
+        this.opts.log('A stopped turn took its message after all; it stays sent.');
+        this.clock.clearTimeout(pending.timer);
+      }
+    }
+    if (!pending.taken) {
+      return;
+    }
+    const late = this.sessionId === undefined && this.turns === pending.turn;
+    if (late && pending.newId !== undefined) {
+      this.handBacks.delete(child);
+      this.bindStale(pending.newId);
+    } else if (!late) {
       this.handBacks.delete(child);
     }
+    // Otherwise it took the message and has not named its session yet: the rest of its output may (the result line).
+  }
+
+  /** Binds the session a stopped first turn started and gave its message to, late (SA-336), as bindNew would have. */
+  private bindStale(id: string): void {
+    const unsafe = unsafeCopilotSessionId(id);
+    if (unsafe) {
+      this.opts.log(`The new session's id is not taken: ${unsafe}`);
+      return;
+    }
+    this.sessionId = id;
+    this.opts.log(`New session (from a stopped turn): ${id}`);
+    this.opts.onSessionId?.(id);
+    this.opts.onChange();
   }
 
   /** A stopped turn's process has exited, or has had as long as it can take: its untaken message goes back. */
-  private handBack(child: ChatChild): void {
+  private handBack(child: ChatChild, exited = false): void {
+    // A process that is done has finished its last line, even one printed with no line end.
+    if (exited && this.handBacks.get(child)?.stdout.trim()) {
+      this.onStaleStdout(child, '\n');
+    }
     const pending = this.handBacks.get(child);
     if (!pending) {
       return;
     }
     this.clock.clearTimeout(pending.timer);
     this.handBacks.delete(child);
-    if (isUserMessage(pending.stdout)) {
+    if (pending.taken || isUserMessage(pending.stdout)) {
       return;
     }
     this.opts.log('A stopped turn never took its message; it goes back to the box.');
@@ -584,7 +1032,7 @@ export class CopilotChat implements SessionChat {
     if (this.busy || !this.queue.length || this.disposed) {
       return;
     }
-    const unsafe = unsafeCopilotSessionId(this.opts.sessionId);
+    const unsafe = (this.sessionId !== undefined ? unsafeCopilotSessionId(this.sessionId) : undefined) ?? (this.model !== undefined && !isCopilotModel(this.model) ? unsafeCopilotModel(this.model) : undefined);
     const where = unsafe ? { error: unsafe } : this.opts.launch();
     if ('error' in where) {
       this.failStart(where.error, false);
@@ -593,13 +1041,22 @@ export class CopilotChat implements SessionChat {
     const text = this.queue.shift()!;
     this.busy = true;
     this.inFlight = text;
+    this.turns++;
     this.taken = false;
     this.stdout = '';
     this.tail = [];
     this.started = Date.now();
+    this.turnModel = this.model;
+    // Auto takes no level, so a turn on Auto passes none (copilotChatArgs leaves it out too).
+    this.turnEffort = this.model && isAutoModel(this.model) ? undefined : this.effort;
+    this.turnErrors = [];
+    this.turnSessionModel = undefined;
+    this.newId = undefined;
+    this.newIdRefused = false;
+    this.opts.onTurnStart?.();
     this.live.mode = this.mode;
     this.live.markSent();
-    const args = copilotChatArgs(this.opts.sessionId, this.mode);
+    const args = copilotChatArgs(this.sessionId, this.mode, this.turnModel, this.turnEffort);
     this.opts.log(`Starting: ${where.exe} ${args.join(' ')}${where.cwd ? ` (in ${where.cwd})` : ''}${where.shell ? ' through cmd.exe' : ''}`);
     let child: ChatChild;
     try {
@@ -642,7 +1099,7 @@ export class CopilotChat implements SessionChat {
       if (this.child === child) {
         this.onExit(child, code, signal);
       } else {
-        this.handBack(child);
+        this.handBack(child, true);
       }
     };
     child.on('exit', (code, signal) => {
@@ -659,6 +1116,85 @@ export class CopilotChat implements SessionChat {
       this.opts.log(`stdin: ${(err as Error).message}`);
     }
     this.opts.onChange();
+  }
+
+  /**
+   * A failed turn whose error says Copilot CLI refused a model (refusesModel): the `--model=X` it passed, or with none,
+   * the model the session is set to. Copilot CLI keeps a refused `--model` as the session's model, so a turn with no
+   * --model after it is refused the same way (1.0.122, SA-357). The chat therefore goes back to a model it passes: that
+   * of its last turn that went through (unless that is the model refused now), else the one the session was set to
+   * before this turn (its session.resume's selectedModel), unless another model was picked meanwhile. Default only when
+   * neither is known. Neither is gone back to when it is known to be refused (this.refused): with Auto refused after X
+   * was, the resume says X, and X would be refused again (SA-368). The tab is told, and the chat says what happened.
+   */
+  private noteRefusedModel(): void {
+    const passed = this.turnModel;
+    const refused = passed ?? this.turnSessionModel;
+    if (!refused || ![...this.turnErrors, ...this.tail].some((t) => refusesModel(t, refused))) {
+      return;
+    }
+    const known = (m: string | undefined): boolean => !!m && this.refused.has(m.toLowerCase());
+    this.updateAutoOnly(() => {
+      this.refused.add(refused.toLowerCase());
+      // SA-371: a model other than Auto refused. The hint waits for an Auto turn to go through after it.
+      if (!isAutoModel(refused)) {
+        this.explicitRefused = true;
+        this.autoWorked = false;
+      }
+    });
+    const earlier = this.turnSessionModel && this.turnSessionModel !== refused && isCopilotModel(this.turnSessionModel) ? this.turnSessionModel : undefined;
+    // The model the session was on, when it was refused earlier too: no model to go back to.
+    const skipped = known(earlier) ? earlier : undefined;
+    const before = skipped ? undefined : earlier;
+    // A model that went through earlier and is refused now (withdrawn from the account, say) is no model to go back to.
+    if (known(this.okModel?.model)) {
+      this.okModel = undefined;
+    }
+    if (this.model === passed) {
+      this.model = this.okModel?.model ?? before;
+    }
+    const now = this.model;
+    this.opts.log(`Copilot CLI refused the model ${refused}${passed ? '' : ' (the session\'s own)'}; the chat is on ${now ?? 'Default'} now.`);
+    const back = this.taken ? '' : ' Your message is back in the box.';
+    const what = passed ? `the model ${refused}` : `the model ${refused}, which this session is set to,`;
+    const then = now
+      ? `, so the model picker is on ${now} again.`
+      : skipped
+        ? `, and it refused ${skipped} earlier too, so the model picker is on Default. Pick another model for the next message.`
+        : passed
+          ? ', so the model picker is on Default again. If Copilot CLI refuses the next message too, pick another model.'
+          : '. Pick another model (Auto, say) for the next message.';
+    this.live.notice(
+      `Copilot CLI refused ${what} on this account${then}${back} ` +
+        `The list offers every model this Copilot CLI version knows, and your account may not have them all.`,
+      'error',
+    );
+    this.opts.onModelRefused?.(refused, now);
+  }
+
+  /**
+   * A failed turn whose error says the model takes no reasoning effort, or not that level (refusesEffort, SA-338): Auto
+   * refuses every level, and a turn with no --model runs on Auto when that is the user's own Copilot CLI setting. The
+   * chat goes back to Default effort (unless another level was picked meanwhile), the tab is told, and the chat says so.
+   * Copilot CLI refuses the level before the session takes the message, so the message is back in the box already.
+   */
+  private noteRefusedEffort(): void {
+    const level = this.turnEffort;
+    if (!level || ![...this.turnErrors, ...this.tail].some(refusesEffort)) {
+      return;
+    }
+    if (this.effort === level) {
+      this.effort = undefined;
+    }
+    const model = this.turnModel;
+    this.opts.log(`Copilot CLI refused the reasoning effort ${level} for ${model ?? 'its default model'}; the chat is on ${this.effort ?? 'Default'} effort now.`);
+    const back = this.taken ? '' : ' Your message is back in the box.';
+    this.live.notice(
+      `Copilot CLI refused the reasoning effort ${level} for ${model ? `the model ${model}` : 'the model it runs on by default (Auto, say)'}, ` +
+        `so the effort picker is on ${this.effort ?? 'Default'} again.${back} Auto takes no effort level, and other models take only some of them.`,
+      'error',
+    );
+    this.opts.onEffortRefused?.(level, model);
   }
 
   private keepTail(text: string): void {
@@ -706,11 +1242,49 @@ export class CopilotChat implements SessionChat {
       if (isUserMessageRecord(ev)) {
         this.taken = true;
       }
+      const error = obj(ev)?.type === 'session.error' ? str(obj(obj(ev)?.data)?.message) : undefined;
+      if (error) {
+        this.turnErrors.push(error);
+      }
+      if (obj(ev)?.type === 'session.resume') {
+        this.turnSessionModel = str(obj(obj(ev)?.data)?.selectedModel)?.trim() || undefined;
+      }
+      if (this.sessionId === undefined && this.newId === undefined) {
+        // A new session's turn (SA-336): `session.start` names it first; the `result` line at the end names it too.
+        this.newId = namedSessionId(ev);
+      }
       changed = this.live.applyCopilot(ev) || changed;
+      this.bindNew();
     }
     if (changed) {
       this.opts.onChange();
     }
+  }
+
+  /**
+   * A new session's chat takes the session its first turn started (SA-336), once the turn has named it and the session
+   * has taken the message: every later turn resumes it. A turn refused before that (a refused model, not signed in, Stop
+   * before the message was taken) binds nothing, and the next message starts afresh: resuming that empty session would
+   * keep a refused `--model` as its model and be refused again (SA-357). An id that could not go on a command line is
+   * never taken.
+   */
+  private bindNew(): void {
+    const id = this.newId;
+    if (this.sessionId !== undefined || id === undefined || !this.taken || this.newIdRefused) {
+      return;
+    }
+    const unsafe = unsafeCopilotSessionId(id);
+    if (unsafe) {
+      // Kept as the turn's id, so the `result` line does not name it again; the next turn starts afresh.
+      this.newIdRefused = true;
+      this.opts.log(`The new session's id is not taken: ${unsafe}`);
+      this.live.notice(unsafe, 'error');
+      return;
+    }
+    this.newId = undefined;
+    this.sessionId = id;
+    this.opts.log(`New session: ${id}`);
+    this.opts.onSessionId?.(id);
   }
 
   private settle(): void {
@@ -749,6 +1323,8 @@ export class CopilotChat implements SessionChat {
           this.opts.onUnsent(unsent);
         }
       }
+      this.noteRefusedModel();
+      this.noteRefusedEffort();
     } else if (stopped && !this.taken && this.inFlight !== undefined) {
       // Stopped before the session took the message: it was never sent, so it goes back to the box. Messages sent
       // after Stop stay queued and run next, as they would after any stopped turn.
@@ -759,7 +1335,29 @@ export class CopilotChat implements SessionChat {
         // Still possibly running: on macOS and Linux it may not even have had its SIGKILL yet. Back to the box only
         // once it can no longer take the message (the kill was KILL_WAIT_MS ago).
         const timer = this.clock.setTimeout(() => this.handBack(child), HAND_BACK_WAIT_MS - KILL_WAIT_MS);
-        this.handBacks.set(child, { text: this.inFlight, stdout: unfinished, timer });
+        // A new session's turn keeps the id it already named, in case it takes the message yet (SA-336).
+        const newId = this.sessionId === undefined && !this.newIdRefused ? this.newId : undefined;
+        this.handBacks.set(child, { text: this.inFlight, stdout: unfinished, timer, turn: this.turns, newId });
+      }
+    } else if (stopped && !heard && this.taken && this.sessionId === undefined && this.newId === undefined && !this.newIdRefused) {
+      // A new session's first turn that took its message in time but has not named its session yet (no session.start):
+      // its result line, still to come, names it (SA-336). It waits for that line, or its exit, with nothing to hand back.
+      this.handBacks.set(child, { text: this.inFlight ?? '', stdout: unfinished, timer: undefined, turn: this.turns, taken: true });
+    }
+    if (!failed && !stopped) {
+      this.okModel = { model: this.turnModel };
+      // The account has that model after all (given back, say): it may be gone back to again.
+      const ran = this.turnModel ?? this.turnSessionModel;
+      if (ran) {
+        this.updateAutoOnly(() => {
+          this.refused.delete(ran.toLowerCase());
+          // SA-371: Auto went through (the hint may show), or another model did (the account allows more than Auto).
+          if (isAutoModel(ran)) {
+            this.autoWorked = true;
+          } else {
+            this.explicitRefused = false;
+          }
+        });
       }
     }
     this.live.endTurn();

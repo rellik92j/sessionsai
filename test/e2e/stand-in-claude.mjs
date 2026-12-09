@@ -46,7 +46,8 @@
 // the session is idle (doc section 1b). Noted as `stop-task` (`kind: 'shell'`).
 //   a client-composed turn asking to pass a message on "with SendMessage" (SA-279): a SendMessage call that puts the
 //                 message in that agent's inbox, checked before every other script
-//   anything else a slow reply: REPLY_LINES lines, one every LINE_MS
+//   anything else a slow reply: REPLY_LINES lines, one every LINE_MS; with "slowly" in the message, one every
+//                 SLOW_LINE_MS, for a scenario with many steps to take while it runs
 //   "limits"      a slow reply that also sends a rate_limit_event (doc section 11) before its result: 42% of the
 //                 5-hour window in the first such turn, 86% in later ones, and 12% of the weekly window
 // A get_usage control request is answered with the figures the last rate_limit_event gave (none before one), as a
@@ -62,6 +63,7 @@
 // synthetic link on example.invalid; it never connects anywhere.
 // `--model` and the set_model control request pick the model init and the assistant records report: an alias resolves
 // to claude-<alias>-stand-in, a name with "unknown" in it is refused, and with neither it is claude-stand-in.
+// A new session started with `--name` logs the name as its custom title before anything else (doc section 15a).
 // With no --permission-mode, --model or --effort, the folder's `.claude/settings.json` decides each, if it sets one;
 // for the mode, `<CLAUDE_CONFIG_DIR>/settings.json` (the user's settings) decides next.
 // `--effort` and an apply_flag_settings control request with `effortLevel` set the level each assistant record logs as
@@ -76,7 +78,8 @@
 // closed, before it exits: a window in which the reply is over but the process is still there.
 // An interrupt control request stops either script where it is, as Claude Code does.
 // rewind_files and rewind_conversation are answered as Claude Code 2.1.337 answers them (SA-324; see "rewind" below):
-// with CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=1, each prompt is a checkpoint that an "edit file" turn's file goes back to.
+// with CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING on (1, true, yes or on), each prompt is a checkpoint that an
+// "edit file" turn's file goes back to.
 // A session whose log has "no auto mode" in it (its synthetic first prompt) refuses --permission-mode auto: it runs
 // in default and its init reports default.
 // Every init lists the same slash commands and skills (SLASH_COMMANDS), for the message box's `/` menu, and the
@@ -93,6 +96,8 @@ import { randomUUID } from 'node:crypto';
 
 const REPLY_LINES = 12;
 const LINE_MS = 450;
+// A "slowly" slow reply's pace: about 18 s in all, so a scenario's steps under a loaded machine end well inside it.
+const SLOW_LINE_MS = 1500;
 // Under the extension's 3 s grace for a process whose stdin has closed, after which it kills the process.
 const LINGER_MS = 2500;
 const MODEL = process.env.SESSIONSAI_E2E_MODEL || 'claude-stand-in';
@@ -461,10 +466,22 @@ if (!sessionId || !args.includes('-p') || !logFile) {
   process.exit(1);
 }
 
-/** A new session's log is created by its first message (ensureLog), as Claude Code creates it. */
+/** `--name` (Continue in New Session into Chat here, SA-353): the name a new session starts with. */
+const sessionName = newSession && args.includes('--name') ? args[args.indexOf('--name') + 1] : undefined;
+
+/**
+ * A new session's log is created by its first message (ensureLog), as Claude Code creates it. Started with `--name`,
+ * its first records are the name, as a custom-title and an agent-name, as Claude Code 2.1.339 writes them in print
+ * mode (docs/dev/claude-stream-json.md section 15a). A later process resumes it with no `--name`, and writes none.
+ */
 function ensureLog() {
   if (newSession && !existsSync(logFile)) {
     mkdirSync(path.dirname(logFile), { recursive: true });
+    if (sessionName) {
+      appendFileSync(logFile, JSON.stringify({ type: 'custom-title', customTitle: sessionName, sessionId }) + '\n');
+      appendFileSync(logFile, JSON.stringify({ type: 'agent-name', agentName: sessionName, sessionId }) + '\n');
+      note('named', { name: sessionName });
+    }
     appendFileSync(logFile, JSON.stringify({ type: 'session-owner', sessionId }) + '\n');
     note('log-created', { file: logFile });
   }
@@ -535,7 +552,11 @@ function logRecord(rec) {
 // turn runs, and refuses a prompt this process did not send ("stale target") unless the request names the latest prompt
 // the client has seen (`last_seen_user_message_uuid`). Noted as `rewind-files` and `rewind-conversation`.
 
-const checkpoints = process.env.CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING === '1';
+// Read as Claude Code 2.1.337 reads its boolean variables: "1", "true", "yes" or "on", trimmed, in any case. The Agent
+// SDK itself sets it to "true", and Chat here keeps a value the user already set, so `true` must count as on (SA-347).
+const checkpoints = ['1', 'true', 'yes', 'on'].includes(
+  String(process.env.CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING ?? '').trim().toLowerCase(),
+);
 const historyFile = path.join(process.env.CLAUDE_CONFIG_DIR ?? '', 'file-history', String(sessionId), 'stand-in-checkpoints.json');
 /** The prompt of the running turn, while checkpointing: its changes are kept under it. */
 let checkpointPrompt;
@@ -805,8 +826,8 @@ function result(started, ok) {
   );
 }
 
-/** Streams `lines` as one text block; returns the text sent, and whether it was cut short by an interrupt. */
-async function streamText(messageId, index, lines) {
+/** Streams `lines` as one text block, one every `pace` ms; returns the text sent, and whether it was cut short by an interrupt. */
+async function streamText(messageId, index, lines, pace = LINE_MS) {
   stream({ type: 'content_block_start', index, content_block: { type: 'text', text: '' } }, messageId);
   let text = '';
   for (const line of lines) {
@@ -816,7 +837,7 @@ async function streamText(messageId, index, lines) {
     const chunk = (text ? '\n\n' : '') + line;
     text += chunk;
     stream({ type: 'content_block_delta', index, delta: { type: 'text_delta', text: chunk } }, messageId);
-    await sleep(LINE_MS);
+    await sleep(pace);
   }
   return { text, cut: turn.interrupted };
 }
@@ -832,11 +853,11 @@ function interrupted(started, messageId, partial) {
   note('turn-end', { how: 'interrupted' });
 }
 
-async function slowReply(started, n, limits = false) {
+async function slowReply(started, n, limits = false, slowly = false) {
   const messageId = `msg_e2e_${n}a`;
   stream({ type: 'message_start', message: { id: messageId, role: 'assistant', model, content: [] } }, messageId);
   const lines = Array.from({ length: REPLY_LINES }, (_, i) => (i === REPLY_LINES - 1 ? `Line ${i + 1} of the stand-in reply. Done.` : `Line ${i + 1} of the stand-in reply.`));
-  const { text, cut } = await streamText(messageId, 0, lines);
+  const { text, cut } = await streamText(messageId, 0, lines, slowly ? SLOW_LINE_MS : LINE_MS);
   if (cut) {
     return interrupted(started, messageId, text);
   }
@@ -1940,7 +1961,7 @@ async function runTurn(text, blocks, composed = false) {
   } else if (/\bbackground shells\b/i.test(text)) {
     await backgroundShellsReply(started, n);
   } else {
-    await slowReply(started, n, /limits/i.test(text));
+    await slowReply(started, n, /limits/i.test(text), /\bslowly\b/i.test(text));
   }
   turn = undefined;
 }

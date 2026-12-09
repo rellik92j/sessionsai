@@ -5,6 +5,7 @@
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { assert, chatHere, chatPicker, chatPickerEntries, chatPickerText, click, clickMenuItem, events, frameWith, isExtensionTrace, logPath, logText, logged, MARKDOWN_PREVIEW, markdownPreviewOpen, modal, openChatPicker, openCommandPalette, openTranscript, pickChatOption, pickModeAndSendAtOnce, resetWorkbench, send, sidebar, sidebarMenu, tab, textDiffShows, tooltipDelay, tooltipState, transcript, waitEvent, waitFor, waitForKeyboard, waitInTranscript, withEditorAssociations, withTerminalStayingUp } from '../harness.mjs';
+import { sendChecked } from '../harness.mjs';
 
 const FIRST_LINE = 'Line 2 of the stand-in reply.';
 const LAST_LINE = 'Line 12 of the stand-in reply. Done.';
@@ -206,6 +207,10 @@ const claudeLogs = (ctx) => {
 const userBubbles = async (ctx, text) => (await transcript(ctx)).evaluate((t) => [...document.querySelectorAll('.msg.user')].filter((m) => (m.textContent || '').includes(t)).length, text);
 /** The tab of a new session not started yet: its page's session key is the stand-in's, `claude:new-…`. */
 const newSessionTab = (ctx) => frameWith(ctx.page, 'body[data-session^="claude:new-"] #composer', 'the new session tab');
+/** New Session, Chat Here for GitHub Copilot CLI (SA-336), in the Command Palette and the Sessions view's … menu. */
+const NEW_COPILOT_CHAT_TITLE = 'New Session, Chat Here (GitHub Copilot CLI)';
+/** The tab of a new Copilot CLI session not started yet: its page's session key is the stand-in's, `copilot-cli:new-…`. */
+const newCopilotSessionTab = (ctx) => frameWith(ctx.page, 'body[data-session^="copilot-cli:new-"] #composer', 'the new Copilot CLI session tab');
 
 // ---------- the Sessions view's … menu (SA-208) ----------
 
@@ -1711,6 +1716,8 @@ const LIVE_SCENARIOS = [
 const COPILOT = 'copilot-cli';
 const SHELL_ID = 'e2e00000-shell&echo-e2e-injected';
 const SHELL_PROMPT = 'E2E Copilot session id with a shell character';
+/** copilot-model-pick's session, which seed() gives a `session.model_change` to e2e-model-one (SA-334). */
+const COPILOT_MODEL_PROMPT = 'E2E Copilot pick the model';
 /** True once no process has the pid any more: Stop kills a Copilot turn, so its stand-in records no exit. */
 const pidGone = (pid) => {
   try {
@@ -1759,6 +1766,39 @@ async function goToTerminal(ctx) {
   assert((await f.$eval(SHOW_BUTTON, (b) => b.textContent.trim())) === 'Show Terminal', 'the notice has no Show Terminal');
   assert((await f.$eval(BACK_BUTTON, (b) => b.textContent.trim())) === 'Back to chat here', 'the notice has no Back to chat here');
   return up;
+}
+
+/** A Copilot CLI session's terminal tab, named as Continue in terminal names it (SA-335). */
+const copilotTerminalTab = (ctx) => ctx.page.locator('.tabs-container .tab', { hasText: `GitHub Copilot CLI · ${ctx.title.slice(0, 40)}` }).first();
+
+/** Opens the ⌃ menu next to Send and picks Continue in terminal, checking it is there. */
+async function openToTerminalItem(ctx) {
+  const frame = await transcript(ctx);
+  if (await frame.$eval('#composer-menu', (m) => m.hidden)) await frame.click('#composer-more');
+  assert(
+    (await frame.$eval('#composer-menu [data-to-terminal]', (b) => b.textContent.trim())) === 'Continue in terminal',
+    'the ⌃ menu has no Continue in terminal',
+  );
+  await frame.click('#composer-menu [data-to-terminal]');
+}
+
+/**
+ * Continue in terminal from a Copilot CLI tab between turns (SA-335): returns the terminal stub's `terminal-resume`
+ * event once the stub is up, with the out notice and both its buttons on the page.
+ */
+async function copilotToTerminal(ctx) {
+  const since = (events(ctx.s).at(-1)?.i ?? -1) + 1;
+  await openToTerminalItem(ctx);
+  await waitFor('the terminal to start Copilot CLI', () => events(ctx.s, ctx.id).find((e) => e.event === 'terminal-up' && e.i >= since), 20_000);
+  const resumed = events(ctx.s, ctx.id).find((e) => e.event === 'terminal-resume' && e.i >= since);
+  assert(resumed && resumed.argv.slice(-2).join(' ') === `--resume ${ctx.id}`, `the terminal ran ${JSON.stringify(resumed?.argv)}`);
+  await waitFor('the notice that the session is in a terminal', async () => OUT_NOTICE.test(await tabNoticeText(ctx)), 10_000);
+  const f = await transcript(ctx);
+  assert((await f.$eval(SHOW_BUTTON, (b) => b.textContent.trim())) === 'Show Terminal', 'the notice has no Show Terminal');
+  // media/tooltip.js moves a title to data-tip.
+  const tip = await f.$eval(BACK_BUTTON, (b) => b.getAttribute('data-tip') || b.title);
+  assert(tip === 'Exit GitHub Copilot CLI in the terminal and carry on chatting in this tab', `Back to chat here's tooltip is "${tip}"`);
+  return resumed;
 }
 
 /** Waits for the session to be back in Chat here: the notice gone, the chat bar showing, and the keyboard in the box. */
@@ -2178,14 +2218,17 @@ const COPILOT_SCENARIOS = [
     async run(ctx) {
       const frame = await openTranscript(ctx);
       await chatHere(frame);
-      await excelClipboard(ctx);
-      const pasted = await ctrlV(ctx);
-      assert(pasted.files.includes('image/png'), `the paste carried ${JSON.stringify(pasted)}: it should have a picture`);
+      const pasted = await ctrlV(ctx, EXCEL_CLIP);
+      assert(pasted.files.includes('image/png'),`the paste carried ${JSON.stringify(pasted)}: it should have a picture`);
       await waitFor('the cells in the box as text', async () => (await composerText(ctx)) === CELLS_IN_BOX, 5_000);
       assert(!(await composerNote(ctx)), `a note showed: "${await composerNote(ctx)}"`);
       // The right-click can move the cursor; the second paste goes at the end.
-      await pastePlainTextFromMenu(ctx, () => frame.$eval('#composer-input', (el) => el.setSelectionRange(el.value.length, el.value.length)));
-      await waitFor('the cells pasted a second time', async () => (await composerText(ctx)) === CELLS_IN_BOX + CELLS_IN_BOX, 5_000);
+      await pastePlainTextFromMenu(ctx, {
+        text: CELLS_IN_BOX,
+        select: [CELLS_IN_BOX.length, CELLS_IN_BOX.length],
+        want: CELLS_IN_BOX + CELLS_IN_BOX,
+        what: 'the cells pasted a second time',
+      });
       assert(!(await composerNote(ctx)), `a note showed: "${await composerNote(ctx)}"`);
       assert(!events(ctx.s, ctx.id).some((e) => !isExtensionTrace(e)), 'Copilot was started');
     },
@@ -2207,6 +2250,81 @@ const COPILOT_SCENARIOS = [
       const users = copilotUsers(ctx);
       assert(JSON.stringify(users.slice(-2)) === JSON.stringify(['Tell me twelve lines.', 'And twelve more.']), `the session log has ${JSON.stringify(users)}`);
       await waitFor('both prompts in the logged conversation', async () => (await logged(ctx, 'Tell me twelve lines.')) && (await logged(ctx, 'And twelve more.')), 15_000);
+    },
+  },
+  {
+    // SA-336: New Session, Chat Here (GitHub Copilot CLI) from the Command Palette. The tab starts nothing until the
+    // first message, which runs copilot with no --resume; the tab then takes the session it started, the sidebar lists
+    // it, and the second message resumes it, into the same log.
+    name: 'copilot-new-chat-two-messages',
+    source: COPILOT,
+    prompt: 'E2E Copilot new session in a chat tab',
+    async run(ctx) {
+      const since = eventMark(ctx);
+      await openCommandPalette(ctx.page);
+      await ctx.page.keyboard.type(NEW_COPILOT_CHAT_TITLE);
+      const row = ctx.page.locator('.quick-input-list .monaco-list-row', { hasText: NEW_COPILOT_CHAT_TITLE }).first();
+      await row.waitFor({ state: 'visible', timeout: 10_000 });
+      await row.click();
+      const frame = await newCopilotSessionTab(ctx);
+      const placeholder = await frame.$eval('#composer-input', (el) => el.getAttribute('placeholder'));
+      assert(placeholder === 'Message to start a new GitHub Copilot CLI session', `the box says "${placeholder}"`);
+      const empty = await frame.$eval('.conversation .empty', (el) => (el.textContent || '').trim());
+      assert(/^A new GitHub Copilot CLI session in /.test(empty), `the page says "${empty}"`);
+      await new Promise((r) => setTimeout(r, 1_500));
+      assert(!events(ctx.s).some((e) => e.i >= since && e.event === 'start'), 'copilot started before the first message');
+      const first = 'Start a new Copilot session.';
+      await send(frame, first);
+      const start = await waitFor('a copilot turn with no --resume', () => events(ctx.s).find((e) => e.i >= since && e.event === 'start'), 15_000);
+      assert(start.newSession && !start.args.some((a) => a.startsWith('--resume')), `the first turn started with ${JSON.stringify(start.args)}`);
+      const made = { ...ctx, id: start.session, title: first };
+      await waitFor('the tab to become the new session', () => frameWith(ctx.page, `body[data-session="copilot-cli:${made.id}"] #composer`, 'the new session tab', 1_000).then(Boolean, () => false), 20_000, 300);
+      await waitEvent(ctx.s, made.id, 'turn-end', undefined, 30_000);
+      await waitFor('the first prompt in the logged conversation', () => logged(made, first), 15_000);
+      await waitFor('the tab to be titled by the first prompt', async () => (await tab(made).count()) === 1, 10_000);
+      await sidebar(made);
+      // The second message resumes the session the first one started.
+      await send(await transcript(made), 'And a second message.');
+      await waitFor('the second turn to end', () => events(ctx.s, made.id).filter((e) => e.event === 'turn-end').length === 2, 30_000);
+      const turns = events(ctx.s, made.id).filter((e) => e.event === 'start');
+      assert(turns.length === 2 && turns[1].args[0] === `--resume=${made.id}`, `the turns started with ${JSON.stringify(turns.map((t) => t.args))}`);
+      const users = copilotUsers(made);
+      assert(JSON.stringify(users) === JSON.stringify([first, 'And a second message.']), `the new session's log has ${JSON.stringify(users)}`);
+      await waitFor('both prompts in the logged conversation', async () => (await logged(made, first)) && (await logged(made, 'And a second message.')), 15_000);
+    },
+  },
+  {
+    // SA-336: the same from the Sessions view's … menu, with a permission mode and a model picked before the first
+    // message: both go on the first turn, which has no --resume.
+    name: 'copilot-new-chat-mode-model',
+    source: COPILOT,
+    prompt: 'E2E Copilot new session with a mode and a model',
+    async run(ctx) {
+      const since = eventMark(ctx);
+      // viewMenuPick matches the label as a pattern, so its brackets are escaped.
+      await viewMenuPick(ctx, NEW_COPILOT_CHAT_TITLE.replace(/[()]/g, '\\$&'));
+      const frame = await newCopilotSessionTab(ctx);
+      await pickChatOption(frame, 'mode', 'edits');
+      await waitFor('the mode chip to show Allow edits', async () => (await chatPicker(await newCopilotSessionTab(ctx), 'mode')).value === 'edits', 5_000);
+      await waitFor(
+        'the model list from help config',
+        async () => (await chatPickerEntries(await newCopilotSessionTab(ctx), 'model')).some((x) => x.value === 'e2e-model-two'),
+        15_000,
+      );
+      await pickChatOption(await newCopilotSessionTab(ctx), 'model', 'e2e-model-two');
+      await waitFor('the model chip to show the pick', async () => (await chatPicker(await newCopilotSessionTab(ctx), 'model')).value === 'e2e-model-two', 5_000);
+      const first = 'Start a Copilot session on a picked model.';
+      await send(await newCopilotSessionTab(ctx), first);
+      const start = await waitFor('a copilot turn with no --resume', () => events(ctx.s).find((e) => e.i >= since && e.event === 'start'), 15_000);
+      assert(!start.args.some((a) => a.startsWith('--resume')), `started with ${JSON.stringify(start.args)}`);
+      assert(start.args.includes('--allow-tool=write'), `the mode did not apply: ${JSON.stringify(start.args)}`);
+      assert(start.args.at(-1) === '--model=e2e-model-two', `the model did not apply: ${JSON.stringify(start.args)}`);
+      const made = { ...ctx, id: start.session, title: first };
+      await waitEvent(ctx.s, made.id, 'turn-end', undefined, 30_000);
+      await waitFor('the tab to become the new session', () => frameWith(ctx.page, `body[data-session="copilot-cli:${made.id}"] #composer`, 'the new session tab', 1_000).then(Boolean, () => false), 20_000, 300);
+      const p = await chatPicker(await transcript(made), 'model');
+      assert(p.value === 'e2e-model-two', `the model chip says ${JSON.stringify(p)} once the tab is the session's`);
+      assert((await chatPicker(await transcript(made), 'mode')).value === 'edits', 'the mode chip lost the pick');
     },
   },
   {
@@ -2343,8 +2461,8 @@ const COPILOT_SCENARIOS = [
       assert(JSON.stringify(modes) === JSON.stringify(['Read only', 'Allow edits', 'Allow all tools']), `the picker offers ${JSON.stringify(modes)}`);
       const shown = await chatPicker(frame, 'mode');
       assert(shown.value === 'read' && shown.name === 'Tool permissions: Read only', `read only is not the default: ${JSON.stringify(shown)}`);
-      // Copilot CLI has the permission picker only.
-      assert(!(await frame.$('#chat-model')) && !(await frame.$('#chat-effort')), 'a Copilot CLI tab offers a model or effort picker');
+      // Copilot CLI has the permission, model (SA-334) and effort (SA-338) pickers.
+      assert(!!(await frame.$('#chat-model')) && !!(await frame.$('#chat-effort')), 'a Copilot CLI tab has no model or no effort picker');
       // Allow edits: the call runs.
       await pickChatOption(frame, 'mode', 'edits');
       await send(frame, 'Make an edit.');
@@ -2419,6 +2537,77 @@ const COPILOT_SCENARIOS = [
     },
   },
   {
+    // SA-335: Continue in terminal from a Copilot CLI tab between turns: no question, Copilot CLI starts as the
+    // terminal's own process with no model, and Back to chat here sends /exit and brings the session back.
+    name: 'copilot-continue-in-terminal',
+    source: COPILOT,
+    prompt: 'E2E Copilot continue in terminal between turns',
+    async run(ctx) {
+      await withTerminalStayingUp(ctx, async () => {
+        const kept = 'Typed before going to the terminal.';
+        const frame = await openTranscript(ctx);
+        await chatHere(frame);
+        await send(frame, 'Hello before the terminal.');
+        await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+        await waitFor('the turn to be over in the tab', async () => /^Last turn \d/.test(await chatState(ctx)), 10_000);
+        await (await transcript(ctx)).fill('#composer-input', kept);
+        const resumed = await copilotToTerminal(ctx);
+        assert(!resumed.argv.includes('--model'), `a model was passed: ${JSON.stringify(resumed.argv)}`);
+        assert(!(await ctx.page.locator('.monaco-dialog-box').count()), 'a modal asked between turns');
+        assert((await composerText(ctx)) === kept, `the box holds "${await composerText(ctx)}"`);
+        assert((await copilotTerminalTab(ctx).count()) === 1, 'no terminal tab named for GitHub Copilot CLI');
+        // While out, Enter keeps the text in the box and starts no turn.
+        const started = starts(ctx).length;
+        await (await transcript(ctx)).press('#composer-input', 'Enter');
+        await new Promise((r) => setTimeout(r, 1_000));
+        assert((await composerText(ctx)) === kept, `the box holds "${await composerText(ctx)}" after Enter while out`);
+        assert(starts(ctx).length === started, 'a Copilot turn started while the session was in the terminal');
+        // Back: /exit at once, with no question, and Chat here is ready with the text still there.
+        await click(ctx, BACK_BUTTON);
+        await waitEvent(ctx.s, ctx.id, 'terminal-input', (e) => e.text === '/exit', 10_000);
+        await waitEvent(ctx.s, ctx.id, 'terminal-exit', undefined, 10_000);
+        assert(!(await ctx.page.locator('.monaco-dialog-box').count()), 'Back to chat here asked a question');
+        await backInChat(ctx);
+        assert((await composerText(ctx)) === kept, `the box holds "${await composerText(ctx)}" after coming back`);
+        await waitFor('the terminal tab to close once its process exited', async () => (await copilotTerminalTab(ctx).count()) === 0, 5_000);
+        // The next message is a Copilot turn on the same session again.
+        await (await transcript(ctx)).press('#composer-input', 'Enter');
+        await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text === kept, 20_000);
+        await waitFor('the turn after coming back to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 2, 30_000);
+      });
+    },
+  },
+  {
+    // SA-335: during a Copilot reply, Continue in terminal asks to wait or stop; Stop It Now kills the turn first.
+    name: 'copilot-continue-in-terminal-while-replying',
+    source: COPILOT,
+    prompt: 'E2E Copilot continue in terminal while replying',
+    async run(ctx) {
+      await withTerminalStayingUp(ctx, async () => {
+        const frame = await openTranscript(ctx);
+        await chatHere(frame);
+        await send(frame, 'Tell me twelve lines.');
+        await midReply(ctx);
+        const { pid } = starts(ctx)[0];
+        const since = (events(ctx.s).at(-1)?.i ?? -1) + 1;
+        await openToTerminalItem(ctx);
+        const box = await modal(ctx, 'Copilot is still replying');
+        const text = (await box.textContent()) || '';
+        assert(/two GitHub Copilot CLI processes/.test(text), `the modal says: ${text}`);
+        await box.locator('.monaco-button', { hasText: 'Stop It Now' }).click();
+        await waitFor("the turn's process to be gone", () => pidGone(pid), 10_000);
+        await waitFor('the terminal to start Copilot CLI', () => events(ctx.s, ctx.id).find((e) => e.event === 'terminal-up' && e.i >= since), 20_000);
+        const resumed = events(ctx.s, ctx.id).find((e) => e.event === 'terminal-resume' && e.i >= since);
+        assert(resumed.argv.slice(-2).join(' ') === `--resume ${ctx.id}`, `the terminal ran ${JSON.stringify(resumed.argv)}`);
+        assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-end'), 'Stop It Now let the turn finish');
+        await waitFor('the notice that the session is in a terminal', async () => OUT_NOTICE.test(await tabNoticeText(ctx)), 10_000);
+        await click(ctx, BACK_BUTTON);
+        await waitEvent(ctx.s, ctx.id, 'terminal-exit', undefined, 10_000);
+        await backInChat(ctx);
+      });
+    },
+  },
+  {
     name: 'copilot-shell-id-refused',
     source: COPILOT,
     prompt: 'E2E Copilot shell id (unused: the scenario works on the seeded session)',
@@ -2464,6 +2653,278 @@ const COPILOT_SCENARIOS = [
       await waitFor('the message to come back to the box', async () => (await composerText(bad)) === text, 5_000);
     },
   },
+  {
+    // SA-334: the model chip in a Copilot CLI tab. The session was last set to e2e-model-one (seed, below); the list is
+    // the stand-in's `help config`; a pick goes as --model from the next message, and Default passes none.
+    name: 'copilot-model-pick',
+    source: COPILOT,
+    prompt: COPILOT_MODEL_PROMPT,
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await waitFor('the model chip to start on the last model', async () => (await chatPicker(await transcript(ctx), 'model')).value === 'e2e-model-one', 10_000);
+      const entries = await waitFor(
+        'the list from help config',
+        async () => {
+          const e = await chatPickerEntries(await transcript(ctx), 'model');
+          return e.some((x) => x.value === 'e2e-model-two') ? e : false;
+        },
+        15_000,
+      );
+      assert(
+        JSON.stringify(entries.map((e) => e.value)) === JSON.stringify(['', 'auto', 'e2e-model-one', 'e2e-model-two', 'e2e-refused', ':other']),
+        `the list: ${JSON.stringify(entries)}`,
+      );
+      const one = entries.find((e) => e.value === 'e2e-model-one');
+      assert(one.selected && /\(last used\)/.test(one.text) && one.detail === 'e2e-model-one', `the last model's entry: ${JSON.stringify(one)}`);
+      assert(entries.every((e) => !e.disabled), `an entry cannot be picked: ${JSON.stringify(entries)}`);
+      assert(events(ctx.s).some((e) => e.event === 'help'), 'help config was not read');
+      // Nothing picked: the last model goes.
+      await send(await transcript(ctx), 'Tell me twelve lines.');
+      const first = await waitEvent(ctx.s, ctx.id, 'start');
+      assert(first.args.at(-1) === '--model=e2e-model-one', `started with ${JSON.stringify(first.args)}`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+      // Another model, with the chat in the tab: the next message runs on it.
+      await pickChatOption(await transcript(ctx), 'model', 'e2e-model-two');
+      await waitFor('the chip to show the pick', async () => (await chatPicker(await transcript(ctx), 'model')).value === 'e2e-model-two', 5_000);
+      await send(await transcript(ctx), 'And twelve more.');
+      await waitFor('a second turn', () => starts(ctx).length === 2, 10_000);
+      assert(starts(ctx)[1].args.at(-1) === '--model=e2e-model-two', `started with ${JSON.stringify(starts(ctx)[1].args)}`);
+      await waitFor('the second turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 2, 30_000);
+      // Default: no --model at all.
+      await pickChatOption(await transcript(ctx), 'model', '');
+      await waitFor('the chip to show Default', async () => (await chatPicker(await transcript(ctx), 'model')).name === 'Model: Default', 5_000);
+      await send(await transcript(ctx), 'And twelve again.');
+      await waitFor('a third turn', () => starts(ctx).length === 3, 10_000);
+      assert(!starts(ctx)[2].args.some((a) => a.startsWith('--model')), `Default started with ${JSON.stringify(starts(ctx)[2].args)}`);
+      await waitFor('the third turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 3, 30_000);
+    },
+  },
+  {
+    // SA-334: a model the account does not have. The turn fails before taking the message; the tab shows the error and
+    // the message goes back to the box. Copilot CLI keeps the refused model as the session's (SA-357), so the chip goes
+    // back to the model the session was on before (the stand-in's default, auto), not Default, and sending again passes
+    // it and works.
+    name: 'copilot-model-refused',
+    source: COPILOT,
+    prompt: 'E2E Copilot a refused model',
+    async run(ctx) {
+      const text = 'Try the refused model.';
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await waitFor(
+        'the list from help config',
+        async () => (await chatPickerEntries(await transcript(ctx), 'model')).some((x) => x.value === 'e2e-refused'),
+        15_000,
+      );
+      await pickChatOption(await transcript(ctx), 'model', 'e2e-refused');
+      await send(await transcript(ctx), text);
+      await waitEvent(ctx.s, ctx.id, 'model-refused', undefined, 10_000);
+      await waitFor('the error in the tab', async () => /Copilot CLI refused the model e2e-refused on this account/.test(await liveText(ctx)), 10_000);
+      assert(/is not available/.test(await liveText(ctx)), `the tab shows: ${await liveText(ctx)}`);
+      await waitFor('the message back in the box', async () => (await composerText(ctx)) === text, 5_000);
+      await waitFor('the chip back on Auto', async () => (await chatPicker(await transcript(ctx), 'model')).name === 'Model: Auto', 5_000);
+      assert(/refused e2e-refused/.test((await chatPicker(await transcript(ctx), 'model')).title), 'the tooltip does not say what was refused');
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-start'), 'the refused turn took the message');
+      // SA-371: the open list's note, and the list's entries, as the list shows them; Escape closes it again.
+      const AUTO_ONLY = /Copilot CLI refused other models on this session and only Auto has worked, so your account may allow only Auto\./;
+      const modelList = async () => {
+        const frame = await transcript(ctx);
+        await openChatPicker(frame, 'model');
+        const got = await frame.$eval('#chat-pick-menu', (m) => ({
+          hint: m.querySelector('.menu-hint')?.textContent || '',
+          // A screen reader reads the note as the list's description (aria-describedby), and skips its icon.
+          describedBy: (m.getAttribute('aria-describedby') && document.getElementById(m.getAttribute('aria-describedby'))?.textContent) || '',
+          iconHidden: m.querySelector('.menu-hint .codicon')?.getAttribute('aria-hidden') === 'true',
+          entries: [...m.querySelectorAll('button[data-pick]')].map((b) => b.dataset.value),
+          focused: document.activeElement?.dataset?.value,
+        }));
+        await frame.page().keyboard.press('Escape');
+        await waitFor("the model picker's list to close", () => frame.$eval('#chat-pick-menu', (m) => m.hidden), 5_000);
+        return got;
+      };
+      // Refused, but Auto has not gone through yet: no note.
+      const before = await modelList();
+      assert(!before.hint, `a note before Auto went through: ${JSON.stringify(before)}`);
+      // The session is still usable: Send again runs, passing the model it was on before.
+      await (await transcript(ctx)).press('#composer-input', 'Enter');
+      await waitFor('a second turn', () => starts(ctx).length === 2, 10_000);
+      assert(starts(ctx)[1].args.includes('--model=auto'), `started with ${JSON.stringify(starts(ctx)[1].args)}`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 30_000);
+      assert(copilotUsers(ctx).at(-1) === text, `the log has ${JSON.stringify(copilotUsers(ctx).at(-1))}`);
+      // SA-371: a model refused and only Auto worked since. The list says the account may allow only Auto, keeps every
+      // entry, and the focus goes to an entry, not the note; the chip's tooltip says it too.
+      await waitFor('the tooltip to say only Auto may work', async () => AUTO_ONLY.test((await chatPicker(await transcript(ctx), 'model')).title), 10_000);
+      const only = await modelList();
+      assert(AUTO_ONLY.test(only.hint) && only.describedBy === only.hint && only.iconHidden, `the note: ${JSON.stringify(only)}`);
+      assert(JSON.stringify(only.entries) === JSON.stringify(before.entries), `the list changed: ${JSON.stringify(before.entries)} to ${JSON.stringify(only.entries)}`);
+      assert(only.focused === 'auto', `the focus is on ${JSON.stringify(only.focused)}`);
+      // Another model goes through: the account allows more than Auto, and the note goes.
+      await pickChatOption(await transcript(ctx), 'model', 'e2e-model-one');
+      await send(await transcript(ctx), 'And on another model.');
+      await waitFor('a third turn', () => starts(ctx).length === 3, 10_000);
+      assert(starts(ctx)[2].args.includes('--model=e2e-model-one'), `started with ${JSON.stringify(starts(ctx)[2].args)}`);
+      await waitFor('the third turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end' && e.how === 'completed').length === 2, 30_000);
+      await waitFor('the tooltip to drop the note', async () => !AUTO_ONLY.test((await chatPicker(await transcript(ctx), 'model')).title), 10_000);
+      const after = await modelList();
+      assert(!after.hint && !after.describedBy, `the note is still there: ${JSON.stringify(after)}`);
+    },
+  },
+  {
+    // SA-355: Other model… at the end of a Copilot CLI tab's model list asks for an id in an input box. One that could
+    // not go on a command line is refused in the box; one the list lacks is taken, goes as --model, and stays offered in
+    // the tab. A typed id Copilot CLI refuses goes the way of a listed one, and leaves the list.
+    name: 'copilot-model-typed',
+    source: COPILOT,
+    prompt: 'E2E Copilot a typed model',
+    async run(ctx) {
+      const BOX = 'Model for this Copilot CLI tab';
+      const box = ctx.page.locator('.quick-input-widget');
+      const input = box.locator('.quick-input-box input');
+      const boxOpen = () =>
+        waitFor(
+          'the Other model… box',
+          async () => (await box.isVisible()) && ((await box.locator('.quick-input-title').first().innerText()) || '').includes(BOX) && !(await box.locator('.quick-input-list').isVisible()),
+          10_000,
+          150,
+        );
+      const boxClosed = () => waitFor('the box to close', async () => !(await box.isVisible()), 5_000);
+      const chipOn = (value) => waitFor(`the chip on ${value || 'Default'}`, async () => (await chatPicker(await transcript(ctx), 'model')).value === value, 5_000);
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      const entries = await waitFor(
+        'the list from help config',
+        async () => {
+          const e = await chatPickerEntries(await transcript(ctx), 'model');
+          return e.some((x) => x.value === 'e2e-model-two') ? e : false;
+        },
+        15_000,
+      );
+      const other = entries.at(-1);
+      assert(other.value === ':other' && /^Other model…/.test(other.text) && !other.selected, `the last entry: ${JSON.stringify(other)}`);
+
+      // Escape: nothing changes.
+      await pickChatOption(await transcript(ctx), 'model', ':other');
+      await boxOpen();
+      assert((await input.inputValue()) === '', `the box opened with ${JSON.stringify(await input.inputValue())}`);
+      await ctx.page.keyboard.press('Escape');
+      await boxClosed();
+      await chipOn('');
+
+      // An id with a character a shell could act on is refused in the box; Enter does not take it.
+      await pickChatOption(await transcript(ctx), 'model', ':other');
+      await boxOpen();
+      await input.fill('x&calc');
+      await waitFor('the box to say why', async () => /letters, digits/.test((await box.locator('.quick-input-message').first().innerText().catch(() => '')) || ''), 5_000);
+      await ctx.page.keyboard.press('Enter');
+      await new Promise((r) => setTimeout(r, 500));
+      assert(await box.isVisible(), 'Enter took an id the box refused');
+
+      // An id the list lacks: taken, shown on the chip, and passed with the next message.
+      await input.fill('e2e-typed-model');
+      await ctx.page.keyboard.press('Enter');
+      await boxClosed();
+      await chipOn('e2e-typed-model');
+      await send(await transcript(ctx), 'Tell me twelve lines.');
+      const first = await waitEvent(ctx.s, ctx.id, 'start');
+      assert(first.args.at(-1) === '--model=e2e-typed-model', `started with ${JSON.stringify(first.args)}`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+
+      // Another typed id, which the account does not have: the box opens on the pick; the turn is refused, the message
+      // comes back, and the chip goes back to the typed id that went through, which stays in the list.
+      const text = 'Try the typed refused model.';
+      await pickChatOption(await transcript(ctx), 'model', ':other');
+      await boxOpen();
+      assert((await input.inputValue()) === 'e2e-typed-model', `the box opened with ${JSON.stringify(await input.inputValue())}`);
+      await input.fill('e2e-typed-refused');
+      await ctx.page.keyboard.press('Enter');
+      await boxClosed();
+      await chipOn('e2e-typed-refused');
+      await send(await transcript(ctx), text);
+      await waitEvent(ctx.s, ctx.id, 'model-refused', (e) => e.model === 'e2e-typed-refused', 10_000);
+      await waitFor('the error in the tab', async () => /Copilot CLI refused the model e2e-typed-refused on this account/.test(await liveText(ctx)), 10_000);
+      await waitFor('the message back in the box', async () => (await composerText(ctx)) === text, 5_000);
+      await chipOn('e2e-typed-model');
+      const after = (await chatPickerEntries(await transcript(ctx), 'model')).map((e) => e.value);
+      assert(after.includes('e2e-typed-model') && !after.includes('e2e-typed-refused') && after.at(-1) === ':other', `the list after: ${JSON.stringify(after)}`);
+    },
+  },
+  {
+    // SA-338: the effort chip in a Copilot CLI tab. It starts on Default and lists Copilot CLI's seven levels; a pick
+    // goes as --reasoning-effort from the next message, and Default passes none. With the model on Auto the chip is
+    // greyed out (its tooltip says why, and it opens no list) and no level is passed.
+    name: 'copilot-effort-pick',
+    source: COPILOT,
+    prompt: 'E2E Copilot pick the effort',
+    async run(ctx) {
+      const effortOf = (args) => args.filter((a) => a.startsWith('--reasoning-effort'));
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await waitFor('the effort chip', async () => (await chatPicker(await transcript(ctx), 'effort')).name === 'Effort: Default', 10_000);
+      const entries = await chatPickerEntries(await transcript(ctx), 'effort');
+      assert(
+        JSON.stringify(entries.map((e) => e.value)) === JSON.stringify(['', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']),
+        `the list: ${JSON.stringify(entries)}`,
+      );
+      assert(entries[0].selected && entries.every((e) => !e.disabled), `the entries: ${JSON.stringify(entries)}`);
+      // The stand-in's own default model is Auto, which takes no level: an explicit model first.
+      await pickChatOption(await transcript(ctx), 'model', 'e2e-model-one');
+      await pickChatOption(await transcript(ctx), 'effort', 'high');
+      await waitFor('the chip to show High', async () => (await chatPicker(await transcript(ctx), 'effort')).name === 'Effort: High', 5_000);
+      await send(await transcript(ctx), 'Tell me twelve lines.');
+      const first = await waitEvent(ctx.s, ctx.id, 'start');
+      assert(JSON.stringify(effortOf(first.args)) === '["--reasoning-effort=high"]', `started with ${JSON.stringify(first.args)}`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+      // Default: no --reasoning-effort at all.
+      await pickChatOption(await transcript(ctx), 'effort', '');
+      await waitFor('the chip to show Default', async () => (await chatPicker(await transcript(ctx), 'effort')).name === 'Effort: Default', 5_000);
+      await send(await transcript(ctx), 'And twelve more.');
+      await waitFor('a second turn', () => starts(ctx).length === 2, 10_000);
+      assert(effortOf(starts(ctx)[1].args).length === 0, `Default started with ${JSON.stringify(starts(ctx)[1].args)}`);
+      await waitFor('the second turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 2, 30_000);
+      // A level, then Auto: the chip greys out, keeps the level, opens no list, and the turn passes no level.
+      await pickChatOption(await transcript(ctx), 'effort', 'low');
+      await pickChatOption(await transcript(ctx), 'model', 'auto');
+      const chip = '#chat-effort';
+      await waitFor('the chip to grey out', async () => (await (await transcript(ctx)).$eval(chip, (b) => b.getAttribute('aria-disabled'))) === 'true', 5_000);
+      const off = await chatPicker(await transcript(ctx), 'effort');
+      assert(off.value === 'low' && /Auto picks its own effort level/.test(off.title), `the greyed-out chip: ${JSON.stringify(off)}`);
+      // Forced: Playwright counts an aria-disabled button as not enabled and would wait for it.
+      await (await transcript(ctx)).click(chip, { force: true });
+      assert(await (await transcript(ctx)).$eval('#chat-pick-menu', (m) => m.hidden), 'a greyed-out chip opened its list');
+      await send(await transcript(ctx), 'And twelve on Auto.');
+      await waitFor('a third turn', () => starts(ctx).length === 3, 10_000);
+      const third = starts(ctx)[2].args;
+      assert(third.includes('--model=auto') && effortOf(third).length === 0, `Auto started with ${JSON.stringify(third)}`);
+      await waitFor('the third turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 3, 30_000);
+    },
+  },
+  {
+    // SA-338: a level Copilot CLI refuses. With no model picked, the stand-in runs on its own default, Auto, and refuses
+    // any level as Copilot CLI 1.0.123 does (plain text on stderr, exit 1, the message not taken). The tab says so, the
+    // message goes back to the box, the chip goes back to Default, and sending again passes no level and works.
+    name: 'copilot-effort-refused',
+    source: COPILOT,
+    prompt: 'E2E Copilot a refused effort',
+    async run(ctx) {
+      const text = 'Try a level Auto refuses.';
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await pickChatOption(await transcript(ctx), 'effort', 'medium');
+      await waitFor('the chip to show Medium', async () => (await chatPicker(await transcript(ctx), 'effort')).name === 'Effort: Medium', 5_000);
+      await send(await transcript(ctx), text);
+      await waitEvent(ctx.s, ctx.id, 'effort-refused', (e) => e.effort === 'medium', 10_000);
+      await waitFor('the error in the tab', async () => /Copilot CLI refused the reasoning effort medium/.test(await liveText(ctx)), 10_000);
+      await waitFor('the message back in the box', async () => (await composerText(ctx)) === text, 5_000);
+      await waitFor('the chip back on Default', async () => (await chatPicker(await transcript(ctx), 'effort')).name === 'Effort: Default', 5_000);
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-start'), 'the refused turn took the message');
+      await (await transcript(ctx)).press('#composer-input', 'Enter');
+      await waitFor('a second turn', () => starts(ctx).length === 2, 10_000);
+      assert(!starts(ctx)[1].args.some((a) => a.startsWith('--reasoning-effort')), `started with ${JSON.stringify(starts(ctx)[1].args)}`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 30_000);
+      assert(copilotUsers(ctx).at(-1) === text, `the log has ${JSON.stringify(copilotUsers(ctx).at(-1))}`);
+    },
+  },
 ];
 
 /**
@@ -2485,6 +2946,17 @@ function seed(s) {
   writeFileSync(file, records.map((r) => JSON.stringify(r)).join('\n') + '\n');
   writeFileSync(path.join(dir, 'workspace.yaml'), `id: ${SHELL_ID}\ncwd: ${s.work}\ncreated_at: ${at(0)}\nupdated_at: ${at(2000)}\n`);
   utimesSync(file, new Date(dayAgo), new Date(dayAgo));
+  // copilot-model-pick's session, when it is in this run, was last set to e2e-model-one (SA-334): a model_change as
+  // Copilot CLI logs one, after the two-record default log.
+  const states = path.join(s.copilot, 'session-state');
+  for (const id of readdirSync(states)) {
+    const log = path.join(states, id, 'events.jsonl');
+    if (existsSync(log) && readFileSync(log, 'utf8').includes(JSON.stringify(COPILOT_MODEL_PROMPT))) {
+      const change = { type: 'session.model_change', data: { previousModel: 'auto', newModel: 'e2e-model-one', source: 'startup' }, id: `${id.slice(0, 8)}-c4`, timestamp: at(3000), parentId: `${id.slice(0, 8)}-c3` };
+      appendFileSync(log, JSON.stringify(change) + '\n');
+      utimesSync(log, new Date(dayAgo), new Date(dayAgo));
+    }
+  }
 }
 
 // ---------- images in the message box (SA-74) ----------
@@ -2561,24 +3033,47 @@ const setClipboard = (ctx, { text, html, png }) =>
   );
 
 /** Excel's three formats for the cells a\tb / 1\t2. */
-const excelClipboard = (ctx) => setClipboard(ctx, { text: CELLS, html: '<table><tr><td>a</td><td>b</td></tr><tr><td>1</td><td>2</td></tr></table>', png: PNG });
+const EXCEL_CLIP = { text: CELLS, html: '<table><tr><td>a</td><td>b</td></tr><tr><td>1</td><td>2</td></tr></table>', png: PNG };
+const excelClipboard = (ctx) => setClipboard(ctx, EXCEL_CLIP);
 
 /**
  * Pastes with Ctrl+V in the message box, as a person would, and returns what the paste carried: its formats and the
  * types of its files. Read by a listener of the scenario's own, so a check can show the clipboard did hold a picture.
  */
-async function ctrlV(ctx) {
+async function ctrlV(ctx, clip) {
   const frame = await transcript(ctx);
-  await frame.evaluate(() => {
-    window.e2ePasted = null;
-    document.getElementById('composer-input').addEventListener(
-      'paste',
-      (e) => (window.e2ePasted = { types: [...e.clipboardData.types], files: [...e.clipboardData.files].map((f) => f.type) }),
-      { once: true, capture: true },
+  const before = await frame.$eval('#composer-input', (el) => el.value);
+  for (let attempt = 1; ; attempt++) {
+    // Written again right before the key, so a run in another worktree that wrote the clipboard since is undone.
+    await setClipboard(ctx, clip);
+    await frame.evaluate(() => {
+      window.e2ePasted = null;
+      document.getElementById('composer-input').addEventListener(
+        'paste',
+        (e) => (window.e2ePasted = { types: [...e.clipboardData.types], files: [...e.clipboardData.files].map((f) => f.type) }),
+        { once: true, capture: true },
+      );
+    });
+    await frame.press('#composer-input', 'Control+V');
+    const pasted = await waitFor('the paste to reach the box', () => frame.evaluate(() => window.e2ePasted), 5_000);
+    // The paste is the scenario's when its text and picture are there as the clipboard was written (the text type is
+    // checked only for what was written; a picture alone has none).
+    const mine = pasted.types.includes('text/plain') === Boolean(clip.text) && pasted.files.includes('image/png') === Boolean(clip.png);
+    if (mine) return pasted;
+    if (attempt === 3) throw new Error(`the paste carried ${JSON.stringify(pasted)} on each of ${attempt} tries, not the clipboard written (${Object.keys(clip).filter((k) => clip[k]).join(', ')})`);
+    console.log(`    Ctrl+V carried ${JSON.stringify(pasted)}, not the scenario's clipboard; trying again (another run may have written it)`);
+    // Put the box back as it was before the paste that went wrong.
+    await frame.$eval(
+      '#composer-input',
+      (el, value) => {
+        if (el.value !== value) {
+          el.value = value;
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+      },
+      before,
     );
-  });
-  await frame.press('#composer-input', 'Control+V');
-  return waitFor('the paste to reach the box', () => frame.evaluate(() => window.e2ePasted), 5_000);
+  }
 }
 
 /**
@@ -2597,14 +3092,49 @@ async function closeMenu(ctx) {
   await ctx.page.locator('.monaco-menu').first().waitFor({ state: 'hidden', timeout: 10_000 }).catch(() => undefined);
 }
 
-/** Right-clicks the message box and picks Paste as Plain Text; `before` runs while the menu shows. */
-async function pastePlainTextFromMenu(ctx, before) {
-  const rows = await rightClickRows(ctx, await transcript(ctx), '#composer-input');
-  const at = rows.indexOf('Paste as Plain Text');
-  assert(at > 0 && rows[at - 1] === 'Paste', `the message box's menu is ${JSON.stringify(rows)}: Paste as Plain Text should follow Paste`);
-  await before?.();
-  const item = ctx.page.locator('.monaco-menu .action-item').filter({ has: ctx.page.locator('.action-label', { hasText: /^\s*Paste as Plain Text\s*$/ }) }).first();
-  await clickMenuItem(item, { what: 'Paste as Plain Text in the message box menu' });
+/** The text on the real clipboard, read in VS Code's main process. */
+const clipboardText = (ctx) => ctx.app.evaluate(({ clipboard }) => clipboard.readText());
+
+/**
+ * Right-clicks the message box, picks Paste as Plain Text with Excel's cells on the clipboard, and waits up to 5 s for
+ * the box to read `want` (`what` names that wait). While the menu shows, the box is set to `text` with `select`
+ * ([start, end]) selected, since the right-click can move the cursor; this is done in the page, so the focus stays and
+ * the menu with it.
+ *
+ * The clipboard is the system's, shared with every other e2e run on the machine. A run in another worktree that
+ * writes it between this one's write and the paste puts its own text in the box, or nothing when it emptied it to
+ * check a copy (SA-271). So the cells are written again right before the click, and a paste that does not end as
+ * `want` is tried again from `text` and `select`, up to three times, saying each time what the clipboard held.
+ */
+async function pastePlainTextFromMenu(ctx, { text, select, want, what }) {
+  const frame = await transcript(ctx);
+  for (let attempt = 1; ; attempt++) {
+    const rows = await rightClickRows(ctx, frame, '#composer-input');
+    const at = rows.indexOf('Paste as Plain Text');
+    assert(at > 0 && rows[at - 1] === 'Paste', `the message box's menu is ${JSON.stringify(rows)}: Paste as Plain Text should follow Paste`);
+    await frame.$eval(
+      '#composer-input',
+      (el, [value, [start, end]]) => {
+        if (el.value !== value) {
+          el.value = value;
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        el.setSelectionRange(start, end);
+      },
+      [text, select],
+    );
+    await excelClipboard(ctx);
+    const item = ctx.page.locator('.monaco-menu .action-item').filter({ has: ctx.page.locator('.action-label', { hasText: /^\s*Paste as Plain Text\s*$/ }) }).first();
+    await clickMenuItem(item, { what: 'Paste as Plain Text in the message box menu' });
+    try {
+      await waitFor(what, async () => (await composerText(ctx)) === want, 5_000);
+      return;
+    } catch (err) {
+      const held = await clipboardText(ctx);
+      if (attempt === 3) throw new Error(`${err.message} (tried ${attempt} times; the clipboard now holds ${JSON.stringify(held)})`);
+      console.log(`    ${what}: the box holds ${JSON.stringify(await composerText(ctx))} and the clipboard ${JSON.stringify(held)}; trying again (another run may have written the clipboard)`);
+    }
+  }
 }
 
 // ---------- the scenarios ----------
@@ -2613,18 +3143,54 @@ async function pastePlainTextFromMenu(ctx, before) {
 /** The queued bubbles in the pending part, by their text. */
 const queuedShown = async (ctx) => (await transcript(ctx)).$$eval('#chat-live .chat-pending.queued .bubble', (els) => els.map((el) => el.textContent || ''));
 
-/** Presses Edit or Remove on the queued bubble showing `text`; waits until that bubble has gone. */
+/**
+ * Presses Edit, Remove or Send now on the queued bubble showing `text`; waits until that bubble has gone.
+ *
+ * While a reply streams, the page draws the pending part's changed parts again on each new line (SA-254), and a queued
+ * bubble is drawn again when it changes, as when its buttons were turned off or Send now comes or goes (SA-377). A Playwright click finds the button, waits for it to hold still, then clicks, and a redraw in between leaves
+ * it holding a button that is gone ("element was detached from the DOM, retrying" until it times out). So the button is
+ * found and clicked in one step inside the page, where no redraw can come between, and only when it shows and nothing
+ * covers its middle, as a user's click needs. The page turns a bubble's buttons off once one is pressed, so a look that
+ * finds them off means an earlier try already pressed it (its answer lost to a rebuilt page) and it is not pressed again.
+ */
 async function queuedAction(ctx, text, action) {
-  const frame = await transcript(ctx);
-  await frame.locator('#chat-live .chat-pending.queued', { hasText: text }).locator(`button[data-queued="${action}"]`).click({ timeout: 5_000 });
+  let state = '';
+  await waitFor(
+    `${action} on "${text}" to be pressed`,
+    async () => {
+      state = await (await transcript(ctx)).evaluate(
+        ([want, act]) => {
+          const bubble = [...document.querySelectorAll('#chat-live .chat-pending.queued')].find((el) => (el.querySelector('.bubble')?.textContent || '').includes(want));
+          const b = bubble?.querySelector(`button[data-queued="${act}"]`);
+          if (!b) return 'no button';
+          if (b.disabled) return 'pressed';
+          b.scrollIntoView({ block: 'nearest' });
+          const r = b.getBoundingClientRect();
+          if (!r.width || !r.height) return 'hidden';
+          const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+          if (!top || !b.contains(top)) return 'covered';
+          b.click();
+          return 'pressed';
+        },
+        [text, action],
+      );
+      return state === 'pressed';
+    },
+    5_000,
+  ).catch((err) => {
+    throw new Error(`${err.message}; the button was last ${state || 'not looked at'}`);
+  });
   await waitFor(`"${text}" to leave the queue`, async () => !(await queuedShown(ctx)).some((t) => t.includes(text)), 5_000);
 }
 
-/** Starts the slow reply, then queues each of `texts` behind it (images on the first if given); returns once all show queued. */
-async function queueBehindReply(ctx, texts, images) {
+/**
+ * Starts the slow reply (`first`, its message), then queues each of `texts` behind it (images on the first if given);
+ * returns once all show queued.
+ */
+async function queueBehindReply(ctx, texts, images, first = 'Tell me twelve lines.') {
   const frame = await openTranscript(ctx);
   await chatHere(frame);
-  await send(frame, 'Tell me twelve lines.');
+  await send(frame, first);
   await midReply(ctx);
   for (const [i, text] of texts.entries()) {
     const f = await transcript(ctx);
@@ -2691,14 +3257,19 @@ const QUEUED_SCENARIOS = [
     prompt: 'E2E edit a queued message',
     async run(ctx) {
       const text = 'Look at this picture next.';
-      await queueBehindReply(ctx, [text, 'And then this.'], [{ name: 'a.png', type: 'image/png', data: PNG }]);
+      // The reply in front streams slowly (about 18 s): queueing two messages, an image, Edit and the checks below all
+      // have to end inside it, which a 5.4 s reply did not always allow in a whole chat-area run (SA-269).
+      await queueBehindReply(ctx, [text, 'And then this.'], [{ name: 'a.png', type: 'image/png', data: PNG }], 'Tell me twelve lines, slowly.');
       await queuedAction(ctx, text, 'edit');
       // Back in the box with its image, and the other one still queued.
       await waitFor('the message back in the box', async () => (await composerText(ctx)) === text, 5_000);
       await waitFor('its image back as a thumbnail', async () => (await thumbnails(ctx)).length === 1, 5_000);
       assert((await thumbnails(ctx))[0] === `data:image/png;base64,${PNG}`, 'the thumbnail is not its image');
       assert(await (await transcript(ctx)).evaluate(() => document.activeElement?.id === 'composer-input'), 'the box did not take the keyboard');
-      assert((await queuedShown(ctx)).some((t) => t.includes('And then this.')), 'the other queued message went too');
+      const stillQueued = (await queuedShown(ctx)).some((t) => t.includes('And then this.'));
+      // If it has gone, say whether the reply had ended first (and sent it) or Edit took it too.
+      assert(stillQueued || !events(ctx.s, ctx.id).some((e) => e.event === 'turn-end'), 'the turn had already ended: the stand-in reply is too quick for this check');
+      assert(stillQueued, 'the other queued message went too');
       await turnCarriedOn(ctx);
       await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text === 'And then this.', 30_000);
       assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-start' && e.text === text), 'the message taken back was sent');
@@ -2723,6 +3294,49 @@ const QUEUED_SCENARIOS = [
       // The bar counts one queued now (unless the turn has just ended and sent it).
       await waitFor('the chat bar to count one queued', async () => /working… 1 queued|^Ready|^Last turn/.test(await chatState(ctx)), 5_000);
       assert(!/2 queued/.test(await chatState(ctx)), `the chat bar says "${await chatState(ctx)}"`);
+      await turnCarriedOn(ctx);
+      const next = await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text !== 'Tell me twelve lines.', 30_000);
+      assert(next.text === keep, `the next turn was "${next.text}"`);
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-start' && e.text === drop), 'the removed message was sent');
+    },
+  },
+  {
+    // A real mouse press on Remove with a streamed line arriving between the button going down and coming up (SA-377).
+    // A user's click takes 80 to 150 ms and Claude Code streams many lines a second, so this is the usual case for them.
+    // The press has to land on the same button it went down on: the line may redraw the reply, never the queued bubble.
+    name: 'queued-remove-mid-line',
+    prompt: 'E2E remove a queued message while a line streams in',
+    async run(ctx) {
+      const drop = 'Drop this one mid-line.';
+      const keep = 'Keep this one mid-line.';
+      await queueBehindReply(ctx, [drop, keep]);
+      const frame = await transcript(ctx);
+      // Counts the pending part's redraws, and notes where the press went down and where its click went.
+      await frame.evaluate(() => {
+        const live = document.getElementById('chat-live');
+        window.__e2ePress = { redraws: 0, down: '', click: '' };
+        new MutationObserver(() => window.__e2ePress.redraws++).observe(live, { childList: true, subtree: true, characterData: true });
+        const name = (el) => (el?.closest?.('button[data-queued]') ? `button[data-queued="${el.closest('button[data-queued]').dataset.queued}"]` : el?.id ? `#${el.id}` : el?.tagName?.toLowerCase() || String(el));
+        document.addEventListener('mousedown', (e) => (window.__e2ePress.down = name(e.target)), true);
+        document.addEventListener('click', (e) => (window.__e2ePress.click = name(e.target)), true);
+      });
+      const button = frame.locator('#chat-live .chat-pending.queued', { hasText: drop }).locator('button[data-queued="remove"]');
+      await button.scrollIntoViewIfNeeded();
+      const box = await button.boundingBox();
+      assert(box, 'the Remove button has no box');
+      await ctx.page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 3 });
+      const before = await frame.evaluate(() => window.__e2ePress.redraws);
+      await ctx.page.mouse.down();
+      await waitFor('a streamed line to change the pending part', async () => (await frame.evaluate(() => window.__e2ePress.redraws)) > before, 3_000);
+      await ctx.page.mouse.up();
+      const press = await frame.evaluate(() => window.__e2ePress);
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-end'), 'the turn had already ended: the stand-in reply is too quick for this check');
+      assert(press.down === 'button[data-queued="remove"]', `the press went down on ${press.down}`);
+      await waitFor(`"${drop}" to leave the queue`, async () => !(await queuedShown(ctx)).some((t) => t.includes(drop)), 3_000).catch((err) => {
+        throw new Error(`${err.message}; the press went down on ${press.down} and its click went to ${press.click || 'nothing'}`);
+      });
+      assert(press.click === 'button[data-queued="remove"]', `the click went to ${press.click || 'nothing'}`);
+      assert((await queuedShown(ctx)).some((t) => t.includes(keep)), 'the other queued message went too');
       await turnCarriedOn(ctx);
       const next = await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text !== 'Tell me twelve lines.', 30_000);
       assert(next.text === keep, `the next turn was "${next.text}"`);
@@ -2867,15 +3481,13 @@ const SCENARIOS = [
     async run(ctx) {
       const frame = await openTranscript(ctx);
       await chatHere(frame);
-      await excelClipboard(ctx);
-      const pasted = await ctrlV(ctx);
-      assert(pasted.types.includes('text/plain') && pasted.files.includes('image/png'), `the paste carried ${JSON.stringify(pasted)}: it should have text and a picture`);
+      const pasted = await ctrlV(ctx, EXCEL_CLIP);
+      assert(pasted.types.includes('text/plain') &&pasted.files.includes('image/png'), `the paste carried ${JSON.stringify(pasted)}: it should have text and a picture`);
       await waitFor('the cells in the box as text', async () => (await composerText(ctx)) === CELLS_IN_BOX, 5_000);
       assert((await thumbnails(ctx)).length === 0, 'the picture of the cells was attached as well');
       assert(!(await composerNote(ctx)), `a note showed: "${await composerNote(ctx)}"`);
       // A picture with no text: attached, and the box keeps its text.
-      await setClipboard(ctx, { png: PNG });
-      const image = await ctrlV(ctx);
+      const image = await ctrlV(ctx, { png: PNG });
       assert(!image.types.includes('text/plain'), `the image-only clipboard carried ${JSON.stringify(image)}`);
       await waitFor('the picture as a thumbnail', async () => (await thumbnails(ctx)).length === 1, 5_000);
       assert((await composerText(ctx)) === CELLS_IN_BOX, `the box holds ${JSON.stringify(await composerText(ctx))}`);
@@ -2895,18 +3507,14 @@ const SCENARIOS = [
       const empty = await box();
       assert(!empty.send, 'Send is on with an empty box');
       // Into the empty box: the text, as typing it would (Send comes on, the box grows to its two lines).
-      await pastePlainTextFromMenu(ctx);
-      await waitFor('the cells in the box as text', async () => (await composerText(ctx)) === CELLS_IN_BOX, 5_000);
+      await pastePlainTextFromMenu(ctx, { text: '', select: [0, 0], want: CELLS_IN_BOX, what: 'the cells in the box as text' });
       const filled = await box();
       assert(filled.send && filled.height > empty.height, `after the paste the box is ${JSON.stringify(filled)}, before ${JSON.stringify(empty)}`);
       assert((await thumbnails(ctx)).length === 0, 'the picture was attached');
       // Over a selection: it replaces it, and the cursor ends after the text.
       await frame.fill('#composer-input', 'Before CUT after');
-      await pastePlainTextFromMenu(ctx, () =>
-        frame.$eval('#composer-input', (el) => el.setSelectionRange(el.value.indexOf('CUT'), el.value.indexOf('CUT') + 3)),
-      );
-      const want = `Before ${CELLS_IN_BOX} after`;
-      await waitFor('the selection replaced', async () => (await composerText(ctx)) === want, 5_000);
+      const cut = 'Before '.length;
+      await pastePlainTextFromMenu(ctx, { text: 'Before CUT after', select: [cut, cut + 3], want: `Before ${CELLS_IN_BOX} after`, what: 'the selection replaced' });
       const caret = await frame.$eval('#composer-input', (el) => [el.selectionStart, el.selectionEnd]);
       assert(caret[0] === `Before ${CELLS_IN_BOX}`.length && caret[1] === caret[0], `the cursor is at ${JSON.stringify(caret)}`);
       assert((await thumbnails(ctx)).length === 0, 'the picture was attached');
@@ -4220,7 +4828,8 @@ const SCENARIOS = [
     async run(ctx) {
       const frame = await openTranscript(ctx);
       await chatHere(frame);
-      await send(frame, 'Run a command that needs permission.');
+      // Checked: once, as the run's first scenario, this message never reached the extension (SA-250).
+      await sendChecked(ctx, 'Run a command that needs permission.');
       await waitEvent(ctx.s, ctx.id, 'permission-asked');
       await (await transcript(ctx)).waitForSelector('#chat-live .chat-permission.active button[data-perm="allow"]', { timeout: 10_000 });
       await waitFor('the chat bar to wait for an answer', async () => /Waiting for your answer/.test(await chatState(ctx)));
@@ -5318,11 +5927,21 @@ const SCENARIOS = [
       await waitFor('the notice for /reset', async () => /\/clear isn't sent from here/.test(await notice()), 5_000);
       assert((await composerText(ctx)) === '/reset', `the box holds "${await composerText(ctx)}", not /reset`);
       assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-start' && /^\/(clear|reset|new)/.test(e.text)), 'a /clear command went to Claude as a turn');
-      // The notice's button is Continue in new session: a new session starts in a terminal, named after this one.
+      // The notice's button is Continue in new session, which by default (continueInNewSessionTarget) starts a new
+      // session in a new Chat here tab, sent a handoff of this one at once, and opens no terminal (SA-352).
+      const tip = await (await transcript(ctx)).$eval(button, (b) => b.getAttribute('data-tip') ?? b.getAttribute('title'));
+      assert(tip === 'Continue in a new Chat here tab, with a handoff of where this one left off', `the button's tooltip reads "${tip}"`);
       const since = events(ctx.s).at(-1).i + 1;
       await (await transcript(ctx)).click(button);
-      const term = await waitFor('the terminal stub to be run', () => events(ctx.s).find((e) => e.event === 'terminal-resume' && e.i >= since), 20_000);
-      assert(term.argv[0] === '--name' && term.argv[1] === `Continued: ${ctx.title}`, `the terminal did not continue the session: ${JSON.stringify(term.argv.slice(0, 2))}`);
+      const turn = await waitFor(
+        'the new Chat here session to be sent the handoff',
+        () => events(ctx.s).find((e) => e.i >= since && e.event === 'turn-start' && String(e.text).startsWith("I'm continuing work")),
+        30_000,
+      );
+      assert(turn.session !== ctx.id && String(turn.text).includes(`"${ctx.title}"`), `the handoff did not go to a new session about this one: ${turn.session}`);
+      const start = events(ctx.s).find((e) => e.i >= since && e.event === 'start' && e.session === turn.session);
+      assert(start && !start.args.includes('--resume'), `the handoff went to a resumed session: ${JSON.stringify(start?.args)}`);
+      assert(!events(ctx.s).some((e) => e.i >= since && e.event === 'terminal-resume'), 'a terminal opened as well');
     },
   },
   {
@@ -5730,6 +6349,83 @@ const SCENARIOS = [
       await new Promise((r) => setTimeout(r, 1_000));
       assert(probeEvents(ctx, from).filter((e) => e.event === 'commands-probe-start').length === 1, 'a second probe started');
       await (await transcript(ctx)).fill('#composer-input', '');
+    },
+  },
+  {
+    // SA-345: the last editor's file and selected lines go with a Chat here message, shown first as a chip in the box.
+    name: 'chat-editor-context',
+    prompt: 'E2E the editor context chip',
+    async run(ctx) {
+      const name = 'editor-context-demo.js';
+      const file = path.join(ctx.s.work, name);
+      writeFileSync(file, 'const first = 1;\nconst second = 2;\nconst third = 3;\nconst fourth = 4;\n');
+      // Off in the sandbox (so no other scenario's message carries a block), on for this one, and off again after.
+      await setSetting(ctx, 'claudeSessions.chatEditorContext', true);
+      try {
+        const frame = await openTranscript(ctx);
+        await chatHere(frame);
+        const since = eventMark(ctx);
+        // Open the file with Quick Open, put the cursor on line 2 and take two lines with Shift+Down: the selection ends
+        // at the start of line 4, so it covers lines 2 and 3.
+        await openCommandPalette(ctx.page);
+        await ctx.page.keyboard.press('Backspace');
+        await ctx.page.keyboard.type(name);
+        await ctx.page.locator('.quick-input-list .monaco-list-row', { hasText: name }).first().waitFor({ state: 'visible', timeout: 10_000 });
+        await ctx.page.keyboard.press('Enter');
+        const editorTab = ctx.page.locator('.tabs-container .tab', { hasText: name }).first();
+        await editorTab.waitFor({ state: 'visible', timeout: 10_000 });
+        // A click on line 2 gives the editor the keyboard, whatever had it; Home goes to the line's start.
+        await ctx.page.locator('.quick-input-widget .quick-input-box input').first().waitFor({ state: 'hidden', timeout: 10_000 });
+        await ctx.page.locator('.monaco-editor .view-line', { hasText: 'const second = 2;' }).first().click();
+        await waitFor('the cursor to be on line 2', async () => /Ln 2, Col \d+/.test((await ctx.page.locator('.statusbar').first().innerText()) || ''), 10_000);
+        await ctx.page.keyboard.press('Home');
+        await ctx.page.keyboard.press('Shift+ArrowDown');
+        await ctx.page.keyboard.press('Shift+ArrowDown');
+        // The status bar shows the selection ("(… selected)") once the editor has it.
+        await waitFor('the two lines to be selected', async () => /\(\d+ selected\)/.test((await ctx.page.locator('.statusbar').first().innerText()) || ''), 10_000);
+        // Back to the transcript tab: it is a webview, so no text editor is active there, and the chip keeps the last one.
+        await tab(ctx).click();
+        const chip = async () =>
+          (await transcript(ctx)).$eval('#composer-context', (el) => (el.hidden ? '' : el.querySelector('.composer-context-label')?.textContent || ''));
+        await waitFor('the chip to name the file and lines', async () => (await chip()) === `${name}:2-3`, 10_000);
+
+        // Sent: the typed text, then Claude Code's own selection block with the lines' text.
+        await send(await transcript(ctx), 'Explain these lines');
+        const block = `<ide_selection>The user selected the lines 2 to 3 from ${name}:\nconst second = 2;\nconst third = 3;\n\n\nThis may or may not be related to the current task.</ide_selection>`;
+        const started = await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.i >= since && e.text.startsWith('Explain these lines'), 15_000);
+        assert(started.text === `Explain these lines${block}`, `the turn's text: ${JSON.stringify(started.text)}`);
+        await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.i >= since && e.how === 'completed', 30_000);
+        // The bubble shows the text and a chip, not the block, once the log has it too.
+        await waitFor('the logged bubble to show the chip', async () =>
+          (await transcript(ctx)).evaluate(
+            (label) => [...document.querySelectorAll('.msg.user:not(.chat-pending) .prompt-context-chip')].some((el) => el.textContent === label),
+            `${name}:2-3`,
+          ), 20_000);
+        const shown = await (await transcript(ctx)).evaluate(() => document.querySelector('#transcript, main, body').innerText);
+        assert(!/ide_selection|may or may not be related/.test(shown), 'the block shows as text');
+        assert((await chip()) === `${name}:2-3`, 'the chip did not come back for the next message');
+
+        // × leaves it out of the next message, and it is back once that one has gone.
+        await click(ctx, '#composer-context button[data-dismiss-context]');
+        await waitFor('the chip to go', async () => (await chip()) === '', 5_000);
+        const before = eventMark(ctx);
+        await send(await transcript(ctx), 'And once more, plainly');
+        const second = await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.i >= before, 15_000);
+        assert(second.text === 'And once more, plainly', `the second turn's text: ${JSON.stringify(second.text)}`);
+        await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.i >= before && e.how === 'completed', 30_000);
+        await waitFor('the chip to come back after the send', async () => (await chip()) === `${name}:2-3`, 10_000);
+
+        // Closing the file's tab (its only one) clears the chip: back on the transcript tab, nothing is left to send.
+        await editorTab.click();
+        await ctx.page.locator('.monaco-editor .view-line', { hasText: 'const first = 1;' }).first().click();
+        await ctx.page.keyboard.press('Control+W');
+        await editorTab.waitFor({ state: 'detached', timeout: 10_000 });
+        await tab(ctx).click();
+        await waitFor('the chip to go once the file is closed', async () => (await chip()) === '', 8_000);
+      } finally {
+        await setSetting(ctx, 'claudeSessions.chatEditorContext', false);
+        rmSync(file, { force: true });
+      }
     },
   },
   {

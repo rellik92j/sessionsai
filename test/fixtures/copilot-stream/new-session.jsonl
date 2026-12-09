@@ -1,0 +1,14 @@
+{"type":"session.start","data":{"providerRouting":{"capiEnabled":true,"defaultProvider":null,"registeredModel":null,"withdrawnModelIds":[]},"sessionId":"c0c0c0c0-0000-4000-8000-0000000000a1","version":1,"producer":"copilot-agent","copilotVersion":"1.0.123","startTime":"2026-12-08T10:00:00.000Z","selectedModel":"auto","contextTier":null,"context":{"cwd":"C:\\work\\demo"},"alreadyInUse":false,"remoteSteerable":false},"id":"ns-0001","timestamp":"2026-12-08T10:00:00.010Z","parentId":null}
+{"type":"session.mcp_server_status_changed","data":{"serverName":"github-mcp-server","status":"connected","configSource":"builtin"},"ephemeral":true,"id":"ns-0002","timestamp":"2026-12-08T10:00:00.100Z","parentId":"ns-0001"}
+{"type":"commands.changed","data":{"commands":[]},"ephemeral":true,"id":"ns-0003","timestamp":"2026-12-08T10:00:00.110Z","parentId":"ns-0001"}
+{"type":"session.info","data":{"infoType":"model","message":"Auto picks a model for each turn."},"id":"ns-0004","timestamp":"2026-12-08T10:00:00.200Z","parentId":"ns-0001"}
+{"type":"session.auto_mode_resolved","data":{"chosenModel":"stand-in-model","availableModels":["stand-in-model"]},"id":"ns-0005","timestamp":"2026-12-08T10:00:00.300Z","parentId":"ns-0004"}
+{"type":"instruction.update","data":{"sources":[]},"id":"ns-0006","timestamp":"2026-12-08T10:00:00.400Z","parentId":"ns-0005"}
+{"type":"user.message","data":{"content":"Reply with only the word apple.","transformedContent":"Reply with only the word apple.","messageId":"msg-user-1","supportedNativeDocumentMimeTypes":[],"delivery":"idle","interactionId":"int-1","turnId":"0"},"id":"ns-0007","timestamp":"2026-12-08T10:00:00.500Z","parentId":"ns-0006"}
+{"type":"assistant.turn_start","data":{"turnId":"0","interactionId":"int-1","agentMode":"interactive"},"id":"ns-0008","timestamp":"2026-12-08T10:00:00.600Z","parentId":"ns-0007"}
+{"type":"assistant.message_start","data":{"messageId":"msg-a-1"},"ephemeral":true,"id":"ns-0009","timestamp":"2026-12-08T10:00:01.000Z","parentId":"ns-0008"}
+{"type":"assistant.message_delta","data":{"messageId":"msg-a-1","deltaContent":"apple"},"ephemeral":true,"id":"ns-0010","timestamp":"2026-12-08T10:00:01.100Z","parentId":"ns-0009"}
+{"type":"assistant.message","data":{"messageId":"msg-a-1","content":"apple","toolRequests":[],"model":"stand-in-model"},"id":"ns-0011","timestamp":"2026-12-08T10:00:01.200Z","parentId":"ns-0008"}
+{"type":"assistant.turn_end","data":{"turnId":"0"},"id":"ns-0012","timestamp":"2026-12-08T10:00:01.300Z","parentId":"ns-0011"}
+{"type":"assistant.idle","data":{},"ephemeral":true,"id":"ns-0013","timestamp":"2026-12-08T10:00:01.400Z","parentId":"ns-0012"}
+{"type":"result","timestamp":"2026-12-08T10:00:01.500Z","sessionId":"c0c0c0c0-0000-4000-8000-0000000000a1","exitCode":0,"usage":{"premiumRequests":1,"totalApiDurationMs":900,"sessionDurationMs":1500,"codeChanges":{"linesAdded":0,"linesRemoved":0,"filesModified":[]}}}
