@@ -352,13 +352,44 @@ export function withMcpPrompts(probed: ReportedCommands, kept: ReportedCommands 
 }
 
 /**
- * `reported` with the details of the names it lists, in its order (`init` and `initialize` list the same names);
- * as it is when there are none. Built the way normalizeReported reads it back, so sameReported holds after storage.
+ * The details of a name `details` has only as an alias (SA-321; doc section 18), when the entry it belongs to is not
+ * itself in `listed`: that entry's, with the entry's name first among the aliases. A skill claude.ai syncs is in the
+ * `initialize` reply as `docs` with the alias `anthropic-skills:docs` (or the other way round), and a turn's `init`
+ * lists it as `anthropic-skills:docs`. Undefined when no entry has the alias, or more than one does: no description
+ * is better than another command's.
+ */
+function aliasDetail(details: Record<string, CommandDetail> | undefined, name: string, listed: Set<string>): CommandDetail | undefined {
+  if (!details) {
+    return undefined;
+  }
+  const key = name.toLowerCase();
+  let found: [string, CommandDetail] | undefined;
+  for (const [entry, d] of Object.entries(details)) {
+    if (!d || typeof d !== 'object' || !Array.isArray(d.aliases) || !d.aliases.some((a) => typeof a === 'string' && a.toLowerCase() === key)) {
+      continue;
+    }
+    if (found) {
+      return undefined;
+    }
+    found = [entry, d];
+  }
+  if (!found || listed.has(found[0].toLowerCase())) {
+    return undefined;
+  }
+  const [entry, d] = found;
+  return { ...d, aliases: [entry, ...d.aliases!] };
+}
+
+/**
+ * `reported` with the details of the names it lists, in its order; as it is when there are none. `init` and
+ * `initialize` list the same names, but for a skill claude.ai syncs, whose `init` name may be the reply's alias
+ * (aliasDetail). Built the way normalizeReported reads it back, so sameReported holds after storage.
  */
 export function withDetails(reported: ReportedCommands, details: Record<string, CommandDetail> | undefined): ReportedCommands {
   const picked: Record<string, CommandDetail> = {};
+  const listed = new Set(reported.commands.map((n) => n.toLowerCase()));
   for (const name of reported.commands) {
-    const d = detail(own(details, name), name);
+    const d = detail(own(details, name) ?? aliasDetail(details, name, listed), name);
     if (d) {
       picked[name] = d;
     }
