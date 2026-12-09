@@ -869,8 +869,15 @@ export function parseCopilotTranscript(text: string, options: CopilotTranscriptO
   const turns: Turn[] = [];
   let turn: Turn | undefined;
 
+  // Which logged message each assistant part came from, so a card placed late can split its call's entry there.
+  const messageOf = new WeakMap<TranscriptPart, number>();
+  const messageTimes: (string | undefined)[] = [];
   const pushAssistant = (timestamp: string | undefined, parts: TranscriptPart[]) => {
     openPrompt = undefined;
+    messageTimes.push(timestamp);
+    for (const p of parts) {
+      messageOf.set(p, messageTimes.length - 1);
+    }
     const prev = entries[entries.length - 1];
     if (prev?.role === 'assistant') {
       prev.parts.push(...parts);
@@ -892,7 +899,9 @@ export function parseCopilotTranscript(text: string, options: CopilotTranscriptO
 
   /**
    * A run's card, right after the `task` call that started it, past the cards of the other runs it started alongside.
-   * Usually that is the end of the transcript so far; a run first named by a later record goes back to its call.
+   * Usually that is the end of the transcript so far; a run first named by a later record goes back to its call. By
+   * then the main agent's later messages may have joined the call's entry: they move to a new entry after the card, so
+   * the card still comes before the answer that used its result.
    */
   const placeRun = (run: CopilotRun, ts: string | undefined) => {
     if (run.entry) {
@@ -905,6 +914,20 @@ export function parseCopilotTranscript(text: string, options: CopilotTranscriptO
       entries.push(run.entry);
       openPrompt = undefined;
       return;
+    }
+    const held = entries[at];
+    if (held.role === 'assistant') {
+      // The calls made in the same message stay with it, so runs started together still show side by side.
+      const message = messageOf.get(call!);
+      let cut = held.parts.indexOf(call!) + 1;
+      while (cut < held.parts.length && messageOf.get(held.parts[cut]) === message) {
+        cut++;
+      }
+      if (cut < held.parts.length) {
+        const later = held.parts.splice(cut);
+        const first = messageOf.get(later[0]);
+        entries.splice(at + 1, 0, { role: 'assistant', timestamp: first !== undefined ? messageTimes[first] : held.timestamp, parts: later });
+      }
     }
     at++;
     while (entries[at]?.role === 'subagent') {
@@ -1020,11 +1043,17 @@ export function parseCopilotTranscript(text: string, options: CopilotTranscriptO
   };
   /**
    * A `task` call no record ties a run to (a log with no subagent.* records for it): the run its telemetry names, if
-   * that run's records are here, or else a card from the call alone.
+   * that run's records are here, or else the one run not tied to a call that was given the call's prompt, or else a
+   * card from the call alone.
    */
   const unclaimedReturn = ({ call, d, ok, ts }: Returned) => {
-    const named = str(d.toolTelemetry?.restrictedProperties?.agent_id);
-    const run = named && runs.has(named) && !runs.get(named)!.toolCallId ? runs.get(named)! : runFor(`call:${call.id}`);
+    const free = (r: CopilotRun | undefined) => (r && !r.toolCallId ? r : undefined);
+    const prompt = str(call.args?.prompt)?.trim();
+    const asked = prompt ? [...runs.values()].filter((r) => free(r) && r.prompt?.trim() === prompt) : [];
+    const run =
+      free(runs.get(str(d.toolTelemetry?.restrictedProperties?.agent_id) ?? '')) ??
+      (asked.length === 1 ? asked[0] : undefined) ??
+      runFor(`call:${call.id}`);
     run.toolCallId = call.id;
     run.background ||= call.args?.mode === 'background';
     runOfCall.set(call.id!, run);

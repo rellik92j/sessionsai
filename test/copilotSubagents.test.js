@@ -159,13 +159,69 @@ test('a task call with no subagent.started (an older log): a card from the call,
   const plain = parseCopilotTranscript(jsonl(...base, rec('tool.execution_complete', { toolCallId: 'c1', success: true, result: { content: 'Read it.' } })));
   assert.deepEqual(plain.map((e) => e.role), ['user', 'assistant', 'subagent']);
   assert.equal(textOf(plain[2]), 'Read it.');
-  // No telemetry: nothing ties the call to the run's records, so no Open run.
-  assert.equal(plain[2].subagent.agentId, undefined);
   assert.equal(plain[2].subagent.prompt, 'Read the reader');
+  // No telemetry: the one run given the call's prompt is its run, so it has Open run.
+  assert.equal(plain[2].subagent.agentId, 'old-agent');
   const named = parseCopilotTranscript(
     jsonl(...base, rec('tool.execution_complete', { toolCallId: 'c1', success: true, result: { content: 'Read it.' }, toolTelemetry: { restrictedProperties: { agent_id: 'old-agent' } } })),
   );
   assert.equal(cards(named)[0].subagent.agentId, 'old-agent');
+  // Nothing ties them (no telemetry, another prompt): a card from the call, with no Open run.
+  const other = [...base];
+  other[2] = rec('user.message', { content: 'Something else', source: 'agent-s' }, { agentId: 'old-agent' });
+  const untied = parseCopilotTranscript(jsonl(...other, rec('tool.execution_complete', { toolCallId: 'c1', success: true, result: { content: 'Read it.' } })));
+  assert.equal(cards(untied)[0].subagent.agentId, undefined);
+  assert.equal(cards(untied)[0].subagent.prompt, 'Read the reader');
+});
+
+test('an older log: the card comes right after its call, before what the main agent wrote after the run returned', () => {
+  const at = (s) => `2026-12-01T10:00:0${s}.000Z`;
+  const rec = (type, data, s, extra = {}) => ({ type, data, timestamp: at(s), ...extra });
+  const task = (id, prompt) => ({ toolCallId: id, name: 'task', arguments: { description: prompt, prompt }, type: 'function' });
+  const done = (id, text) => rec('tool.execution_complete', { toolCallId: id, success: true, result: { content: text } }, 5);
+  const view = { toolCallId: 'v1', name: 'view', arguments: { path: 'a.ts' }, type: 'function' };
+  const run = (agentId, prompt, reply) => [
+    rec('user.message', { content: prompt, source: 'agent-s' }, 2, { agentId }),
+    rec('assistant.message', { content: reply, toolRequests: [] }, 3, { agentId }),
+  ];
+  const final = rec('assistant.message', { content: 'Main agent final answer.', toolRequests: [] }, 6);
+  const shape = (entries) => entries.map((e) => `${e.role}:${e.parts.map((p) => (p.kind === 'text' ? p.text : p.id)).join('|')}`);
+
+  // The result comes, then the main agent answers in the same entry the call was in.
+  const one = parseCopilotTranscript(
+    jsonl(rec('user.message', { content: 'Go' }, 0), rec('assistant.message', { content: 'Looking.', toolRequests: [view, task('c1', 'Read it')] }, 1), ...run('a1', 'Read it', 'Read it.'), done('c1', 'Read it.'), final),
+  );
+  assert.deepEqual(shape(one), ['user:Go', 'assistant:Looking.|v1|c1', 'subagent:Read it.', 'assistant:Main agent final answer.']);
+  assert.equal(one[3].timestamp, at(6));
+
+  // Only subagent.completed ties the run to its call, after the result and the main agent's later text.
+  const late = parseCopilotTranscript(
+    jsonl(
+      rec('user.message', { content: 'Go' }, 0),
+      rec('assistant.message', { content: '', toolRequests: [task('c1', 'Read it')] }, 1),
+      ...run('a1', 'Read this', 'Read it.'),
+      done('c1', 'Read it.'),
+      final,
+      rec('subagent.completed', { toolCallId: 'c1', agentDisplayName: 'Read it' }, 7, { agentId: 'a1' }),
+    ),
+  );
+  assert.deepEqual(shape(late), ['user:Go', 'assistant:c1', 'subagent:Read it.', 'assistant:Main agent final answer.']);
+  assert.equal(cards(late)[0].subagent.agentId, 'a1');
+
+  // Two runs started in one message stay side by side after it, and the later answer after both.
+  const two = parseCopilotTranscript(
+    jsonl(
+      rec('user.message', { content: 'Go' }, 0),
+      rec('assistant.message', { content: '', toolRequests: [task('c1', 'First'), task('c2', 'Second')] }, 1),
+      ...run('a1', 'First', 'One.'),
+      ...run('a2', 'Second', 'Two.'),
+      done('c1', 'One.'),
+      done('c2', 'Two.'),
+      final,
+    ),
+  );
+  assert.deepEqual(shape(two), ['user:Go', 'assistant:c1|c2', 'subagent:One.', 'subagent:Two.', 'assistant:Main agent final answer.']);
+  assert.deepEqual(cards(two).map((c) => c.subagent.agentId), ['a1', 'a2']);
 });
 
 test('unknown record types, malformed lines and half-written subagent records are skipped, never thrown', () => {
