@@ -112,6 +112,11 @@ if (args[0] === 'skill' && args[1] === 'list') {
   process.exit(0);
 }
 
+if (args.includes('--headless')) {
+  await runtimeMain();
+  await new Promise(() => undefined);
+}
+
 note('start', { args, ...(newSession ? { newSession: true } : {}) });
 if (newSession) {
   mkdirSync(path.dirname(logFile), { recursive: true });
@@ -303,3 +308,244 @@ process.stdin.on('end', async () => {
   note('exit');
   process.exit(0);
 });
+
+/**
+ * The long-lived mode (SA-395): `copilot --headless --no-auto-update --stdio`, Copilot CLI's SDK runtime, as Chat here
+ * drives it. JSON-RPC with Content-Length framing on stdin and stdout. It answers `connect` with protocol version 4, or
+ * the number in COPILOT_HOME/e2e-runtime-protocol.txt (a scenario writes it to make the chat fall back to a process per
+ * message); `session.resume`, `session.create`, `session.model.switchTo`, `session.send`, `session.abort`,
+ * `session.detach`, `runtime.shutdown`, and the chat's permission answers. Records go out as `session.event`
+ * notifications and to the session's events.jsonl, as in prompt mode, with the same scripts ("hold", "edit").
+ *
+ * Notes: `runtime-start` (once per process), then per message `start` with `runtime: true` and `args` written as the
+ * per-message flags the turn's requests amount to (`--resume=<id>` when the turn resumed the session, `--model=` and
+ * `--reasoning-effort=` when it set them), so the scenarios read both modes alike; `turn-start`, `tool` (allowed: the
+ * chat's answer to the write's permission request), `turn-end` for a turn that ran to its end, `aborted` for one
+ * session.abort ended, `model-refused`, and `exit` when the runtime is shut down. A killed runtime notes nothing more.
+ */
+async function runtimeMain() {
+  const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+  const home = process.env.COPILOT_HOME ?? '';
+  const protocolFile = path.join(home, 'e2e-runtime-protocol.txt');
+  const protocolVersion = existsSync(protocolFile) ? Number(readFileSync(protocolFile, 'utf8').trim()) : 4;
+  note('runtime-start', { args, protocolVersion });
+  let sid = '';
+  let file = '';
+  let last = null;
+  /** What the next turn's `start` note says it was set up with. */
+  let pending = [];
+  /** The model the session is on, as this process set it. */
+  let current;
+  let aborted = false;
+  let turn = null;
+  const answers = new Map();
+  const write = (msg) => {
+    const body = JSON.stringify(msg);
+    process.stdout.write(`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
+  };
+  const event = (type, data, { ephemeral = false } = {}) => {
+    const id = randomUUID();
+    const rec = { type, data, ...(ephemeral ? { ephemeral: true } : {}), id, timestamp: new Date().toISOString(), parentId: last };
+    if (!ephemeral && file) {
+      appendFileSync(file, JSON.stringify(rec) + '\n');
+      last = id;
+    }
+    write({ jsonrpc: '2.0', method: 'session.event', params: { sessionId: sid, event: rec } });
+    return id;
+  };
+  const modelOfLog = () => {
+    let selected;
+    for (const line of existsSync(file) ? readFileSync(file, 'utf8').split('\n') : []) {
+      try {
+        const r = JSON.parse(line);
+        if (r.type === 'session.model_change' && r.data?.newModel) {
+          selected = r.data.newModel;
+        } else if (r.type === 'session.start' && r.data?.selectedModel) {
+          selected = r.data.selectedModel;
+        }
+      } catch {
+        // Not a record.
+      }
+    }
+    return selected ?? DEFAULT_MODEL;
+  };
+  const ask = (kind, extra) =>
+    new Promise((resolve) => {
+      const requestId = randomUUID();
+      answers.set(requestId, resolve);
+      event('permission.requested', { requestId, permissionRequest: { kind, ...extra } });
+    });
+  const endAborted = (taken) => {
+    event('abort', { reason: 'user_initiated' });
+    event('session.idle', { aborted: true, mode: 'interactive' }, { ephemeral: true });
+    note('aborted', { taken, session: sid });
+  };
+
+  async function runTurn(prompt) {
+    const model = current?.model ?? modelOfLog();
+    const flags = [...pending.filter((a) => a.startsWith('--resume=')), '--output-format', 'json', '--stream', 'on', ...pending.filter((a) => !a.startsWith('--resume='))];
+    note('start', { args: flags, runtime: true, session: sid, ...(pending.newSession ? { newSession: true } : {}) });
+    pending = [];
+    aborted = false;
+    if (REFUSED_MODELS.includes(model)) {
+      event('session.error', { errorType: 'query', message: `Execution failed: Model "${model}" is not available.` });
+      note('model-refused', { model, passed: flags.some((a) => a.startsWith('--model=')), session: sid });
+      event('session.idle', { mode: 'interactive' }, { ephemeral: true });
+      return;
+    }
+    if (/\bhold\b/i.test(prompt)) {
+      note('holding', { text: prompt, session: sid });
+      for (let t = 0; t < HOLD_MS && !aborted; t += 100) {
+        await pause(100);
+      }
+    }
+    if (aborted) {
+      endAborted(false);
+      return;
+    }
+    note('turn-start', { text: prompt, session: sid });
+    const interactionId = randomUUID();
+    event(
+      'session.skills_loaded',
+      {
+        skills: skillEntries().map((s, i) => ({
+          name: s.name,
+          commandName: s.name,
+          description: s.description,
+          source: s.source,
+          userInvocable: s.source !== 'builtin' && !SKILLS[i].frontmatter.startsWith('user-invocable: false'),
+          enabled: s.enabled,
+          path: s.path,
+        })),
+      },
+      { ephemeral: true },
+    );
+    event('user.message', { content: prompt, transformedContent: prompt, messageId: randomUUID(), delivery: 'idle', interactionId, turnId: '0' });
+    event('assistant.turn_start', { turnId: '0', interactionId, agentMode: 'interactive' });
+    if (/\bedit\b/i.test(prompt)) {
+      const toolCallId = `custom_call_${randomUUID().slice(0, 8)}`;
+      const patch = '*** Begin Patch\n*** Add File: stand-in.txt\n+hi\n*** End Patch\n';
+      event('assistant.message', { messageId: randomUUID(), model: MODEL, content: '', toolRequests: [{ toolCallId, name: 'apply_patch', arguments: patch, type: 'custom' }], interactionId, turnId: '0' });
+      event('tool.execution_start', { toolCallId, toolName: 'apply_patch', arguments: patch, turnId: '0' });
+      const answer = await ask('write', { toolCallId, intention: 'Create file', fileName: path.join(process.cwd(), 'stand-in.txt'), diff: '+hi', canOfferSessionApproval: true });
+      const allowed = answer?.kind === 'approve-once';
+      event('permission.completed', { toolCallId, result: { kind: allowed ? 'approved' : 'denied-no-approval-rule-and-could-not-request-from-user' } });
+      event(
+        'tool.execution_complete',
+        allowed
+          ? { toolCallId, success: true, result: { content: 'Added 1 file(s): stand-in.txt' } }
+          : { toolCallId, success: false, error: { message: 'Permission denied and could not request permission from user.', code: 'denied' } },
+      );
+      note('tool', { name: 'apply_patch', allowed, answer: answer?.kind, session: sid });
+    }
+    const replyId = randomUUID();
+    event('assistant.message_start', { messageId: replyId, phase: 'final_answer' }, { ephemeral: true });
+    let text = '';
+    for (let i = 0; i < REPLY_LINES; i++) {
+      if (aborted) {
+        endAborted(true);
+        return;
+      }
+      const chunk = (text ? '\n\n' : '') + (i === REPLY_LINES - 1 ? `Line ${i + 1} of the stand-in reply. Done.` : `Line ${i + 1} of the stand-in reply.`);
+      text += chunk;
+      event('assistant.message_delta', { messageId: replyId, deltaContent: chunk }, { ephemeral: true });
+      await pause(LINE_MS);
+    }
+    event('assistant.message', { messageId: replyId, model: MODEL, providerId: 'copilot', content: text, toolRequests: [], interactionId, turnId: '0', phase: 'final_answer' });
+    event('assistant.turn_end', { turnId: '0' });
+    event('assistant.idle', {}, { ephemeral: true });
+    event('session.idle', { mode: 'interactive' }, { ephemeral: true });
+    note('turn-end', { how: 'completed', session: sid });
+  }
+
+  function handle(msg) {
+    const p = msg.params ?? {};
+    const reply = (result) => write({ jsonrpc: '2.0', id: msg.id, result });
+    const fail = (message, code = -32603) => write({ jsonrpc: '2.0', id: msg.id, error: { code, message } });
+    switch (msg.method) {
+      case 'connect':
+        return reply({ ok: true, protocolVersion, version: '0.0.0-stand-in' });
+      case 'session.resume': {
+        if (!/^[\w.-]+$/.test(p.sessionId ?? '') || !existsSync(path.join(home, 'session-state', p.sessionId, 'events.jsonl'))) {
+          return fail(`Session not found for sessionId: ${p.sessionId}`);
+        }
+        sid = p.sessionId;
+        file = path.join(home, 'session-state', sid, 'events.jsonl');
+        const before = modelOfLog();
+        current = { model: before };
+        pending = [`--resume=${sid}`];
+        event('session.resume', { resumeTime: new Date().toISOString(), selectedModel: before, context: { cwd: process.cwd() }, alreadyInUse: false });
+        return reply({ sessionId: sid, modelState: { modelId: before } });
+      }
+      case 'session.create': {
+        sid = p.sessionId || randomUUID();
+        file = path.join(home, 'session-state', sid, 'events.jsonl');
+        mkdirSync(path.dirname(file), { recursive: true });
+        writeFileSync(path.join(path.dirname(file), 'workspace.yaml'), `id: ${sid}\ncwd: ${process.cwd()}\n`);
+        current = { model: p.model || DEFAULT_MODEL };
+        pending = [...(p.model ? [`--model=${p.model}`] : []), ...(p.inference?.reasoningEffort ? [`--reasoning-effort=${p.inference.reasoningEffort}`] : [])];
+        pending.newSession = true;
+        event('session.start', { sessionId: sid, version: 1, producer: 'copilot-agent', copilotVersion: '0.0.0-stand-in', startTime: new Date().toISOString(), selectedModel: current.model, context: { cwd: process.cwd() } });
+        return reply({ sessionId: sid });
+      }
+      case 'session.model.switchTo': {
+        const before = current?.model ?? modelOfLog();
+        // Auto takes no effort level: the runtime applies the switch and drops the level, as 1.0.123 did.
+        const effort = p.modelId === 'auto' ? undefined : p.reasoningEffort;
+        event('session.model_change', { previousModel: before, newModel: p.modelId, reasoningEffort: effort ?? null, source: 'sdk' });
+        current = { model: p.modelId };
+        pending.push(`--model=${p.modelId}`, ...(effort ? [`--reasoning-effort=${effort}`] : []));
+        return reply({ status: 'applied', modelId: p.modelId, modelState: { modelId: p.modelId, ...(effort ? { reasoningEffort: effort } : {}) } });
+      }
+      case 'session.send':
+        if (turn) {
+          return fail('A turn is already running.');
+        }
+        reply({ messageId: randomUUID() });
+        turn = runTurn(String(p.prompt ?? '')).finally(() => (turn = null));
+        return undefined;
+      case 'session.abort':
+        aborted = true;
+        return reply({ success: true });
+      case 'session.permissions.handlePendingPermissionRequest': {
+        const resolve = answers.get(p.requestId);
+        answers.delete(p.requestId);
+        resolve?.(p.result);
+        return reply({ success: !!resolve });
+      }
+      case 'session.detach':
+        if (file) {
+          event('session.shutdown', { shutdownType: 'routine' });
+        }
+        return reply({ success: true });
+      case 'runtime.shutdown':
+        reply(null);
+        note('exit', { session: sid });
+        setTimeout(() => process.exit(0), 50);
+        return undefined;
+      default:
+        return fail(`Unhandled method ${msg.method}`, -32601);
+    }
+  }
+
+  let buf = Buffer.alloc(0);
+  process.stdin.on('data', (d) => {
+    buf = Buffer.concat([buf, d]);
+    for (;;) {
+      const head = buf.indexOf('\r\n\r\n');
+      if (head < 0) {
+        return;
+      }
+      const len = Number(/Content-Length:\s*(\d+)/i.exec(buf.subarray(0, head).toString())?.[1]);
+      if (buf.length < head + 4 + len) {
+        return;
+      }
+      const msg = JSON.parse(buf.subarray(head + 4, head + 4 + len).toString());
+      buf = buf.subarray(head + 4 + len);
+      if (msg.method && msg.id !== undefined) {
+        handle(msg);
+      }
+    }
+  });
+  process.stdin.on('end', () => process.exit(0));
+}
