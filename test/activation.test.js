@@ -10231,22 +10231,40 @@ setInterval(() => {}, 1000);
   const cp = require('child_process');
   const realSpawn = cp.spawn;
   const spawned = [];
+  // How many lines the chat has written to the stand-in's stdin so far. The stand-in notes each one in its log only
+  // once it has read it, which under load can be well after the write (SA-360).
+  let written = 0;
   cp.spawn = (exe, args, opts) => {
     if (exe !== process.execPath || !args.includes('--input-format')) {
       return realSpawn(exe, args, opts);
     }
     const child = realSpawn(process.execPath, [standIn], opts);
     spawned.push(child);
+    const write = child.stdin.write;
+    child.stdin.write = function (chunk, ...rest) {
+      written += String(chunk).split('\n').length - 1;
+      return write.call(this, chunk, ...rest);
+    };
     return child;
+  };
+  /** The stand-in's log once it has noted every line the chat has written to it so far. */
+  const settledLines = async () => {
+    await waitFor(() => sentLines().split('\n').length - 1 >= written, 'the stand-in to note every line it was sent');
+    return sentLines();
   };
   const fsp = require('fs/promises');
   const realReadFile = fsp.readFile;
   const metaReads = new Map();
+  const metaReadsDone = new Map();
   fsp.readFile = function (f, ...rest) {
+    const read = realReadFile.call(this, f, ...rest);
     if (typeof f === 'string' && f.endsWith('.meta.json')) {
-      metaReads.set(path.basename(f), (metaReads.get(path.basename(f)) ?? 0) + 1);
+      const name = path.basename(f);
+      metaReads.set(name, (metaReads.get(name) ?? 0) + 1);
+      const done = () => metaReadsDone.set(name, (metaReadsDone.get(name) ?? 0) + 1);
+      read.then(done, done);
     }
-    return realReadFile.call(this, f, ...rest);
+    return read;
   };
   try {
     const dir = path.join(projectsDir, 'C--repo');
@@ -10351,6 +10369,13 @@ setInterval(() => {}, 1000);
     await waitFor(() => postsOf.get(main).some((m) => m.type === 'sent' || m.type === 'sendFailed'), 'the message to be sent');
     await handled;
     assert.ok(postsOf.get(main).some((m) => m.type === 'sent'), 'the chat started');
+    // Its turn ends with a get_usage request the chat writes once the reply is in, so the lines it sends of its own
+    // accord are all written before (a) takes what was sent so far (SA-360).
+    await waitFor(() => {
+      const posts = postsOf.get(main);
+      const sent = posts.findIndex((m) => m.type === 'sent');
+      return posts.slice(sent).filter((m) => m.type === 'chatState').at(-1)?.busy === false;
+    }, 'the first turn to end');
     assert.deepEqual(warnings, [], 'nothing else had the session, so it asked nothing');
     await main.onMessage({ command: 'openSubagent', arg: BG });
     const run = state.panels.at(-1);
@@ -10374,7 +10399,7 @@ setInterval(() => {}, 1000);
     await waitFor(() => ELSEWHERE.test(runView().send ?? ''), 'the box to say the session is open in another process');
     await waitFor(() => ELSEWHERE.test(runView().stop ?? ''), 'Stop to say the same');
     // A press anyway is refused, its text given back, and nothing reaches this window's chat.
-    const before = sentLines();
+    const before = await settledLines();
     await run.onMessage({ command: 'runMessage', text: 'Also check the docs.' });
     const refused = postsOf.get(run).filter((m) => m.type === 'runMessageState' && m.refused).at(-1);
     assert.ok(refused, 'the press was refused');
@@ -10385,8 +10410,9 @@ setInterval(() => {}, 1000);
     await run.onMessage({ command: 'stopSubagent', arg: BG });
     assert.deepEqual(warnings, [], 'no confirm opened');
     assert.ok(state.infos.some((m) => ELSEWHERE.test(m)), `the press says why: ${JSON.stringify(state.infos)}`);
+    // A grace period for a write the press might still make; then what was written is compared once the stand-in has it.
     await new Promise((r) => setTimeout(r, 300));
-    assert.equal(sentLines(), before, 'the chat was sent nothing');
+    assert.equal(await settledLines(), before, 'the chat was sent nothing');
 
     // (b) That process exits: both come back on.
     fs.rmSync(regFile);
@@ -10406,7 +10432,7 @@ setInterval(() => {}, 1000);
     assert.equal(warnings.length, 1, 'the confirm opened');
     assert.ok(state.infos.some((m) => ELSEWHERE.test(m)), `the press says why: ${JSON.stringify(state.infos)}`);
     await new Promise((r) => setTimeout(r, 300));
-    assert.doesNotMatch(sentLines(), /stop_task/, 'no stop_task was sent');
+    assert.doesNotMatch(await settledLines(), /stop_task/, 'no stop_task was sent');
     fs.rmSync(regFile);
     liveChanged();
     await waitFor(() => runView().send === '', 'the box to come back on');
@@ -10427,6 +10453,8 @@ setInterval(() => {}, 1000);
     fs.writeFileSync(lateLog, innerLines.slice(0, 2).join('\n').split(INNER).join(LATE) + '\n');
     for (let i = 0; i < 3; i++) {
       subWatchers.at(-1)[i ? 'change' : 'create'].forEach((f) => f({ fsPath: lateLog }));
+      // Each event's read, if it made one, has come back before the next event arrives (SA-360).
+      await waitFor(() => (metaReadsDone.get(lateMeta) ?? 0) >= (metaReads.get(lateMeta) ?? 0), 'the meta file read to come back');
       await new Promise((r) => setTimeout(r, 100));
     }
     assert.equal(metaReads.get(lateMeta), 1, 'its missing meta file was read once');
