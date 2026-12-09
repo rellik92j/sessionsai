@@ -217,7 +217,7 @@ function extraUsageBlocks() {
   const money = (amount_minor) => ({ amount_minor, currency: 'USD', exponent: 2 });
   return {
     extra_usage: { is_enabled: on, monthly_limit: 5000, used_credits: 1250, utilization: 25, currency: 'USD', decimal_places: 2, disabled_reason: reason, user_disabled: false, spend_limit_reached: false, credits_can_pay: 'synthetic', credits_ever_enabled: true, daily: null, weekly: null },
-    spend: { used: money(1250), limit: money(5000), percent: 25, severity: 'normal', enabled: on, disabled_reason: reason, cap: { money: null, credits: { amount_minor: 0, exponent: 2 } }, balance: null, auto_reload: null, disclaimer: 'A synthetic disclaimer for the e2e run.', can_purchase_credits: false, can_toggle: on },
+    spend: { used: money(1250), limit: money(5000), percent: 25, severity: 'normal', enabled: on, disabled_reason: reason, cap: { money: null, credits: { amount_minor: 0, exponent: 2 } }, balance: null, auto_reload: null, disclaimer: 'Synthetic note. [Learn more](https://example.com/synthetic)', can_purchase_credits: false, can_toggle: on },
   };
 }
 

@@ -4967,7 +4967,7 @@ const SCENARIOS = [
         }
         // An Enterprise seat billed by usage whose spend Claude Code reports: "Usage spend", its kind, Claude Code's own
         // figure, limit and % (25.1% shows as 25%), labelled as Claude Code's, not this computer's.
-        const enterprise = { source: 'claude', currency: 'USD', limit: 500, limitFrom: 'claude', pct: 25.1, sessions: undefined, billing: 'usage', kind: 'Claude Enterprise, billed by usage', note: 'A synthetic note.' };
+        const enterprise = { source: 'claude', currency: 'USD', limit: 500, limitFrom: 'claude', pct: 25.1, sessions: undefined, billing: 'usage', kind: 'Claude Enterprise, billed by usage', note: 'Synthetic note. Learn more: https://example.com/synthetic' };
         await waitFor("Claude Code's figure to show", async () => (await post(125.5, enterprise)).title === 'Usage spend', 5_000);
         s = await usageLine(ctx);
         assert(
@@ -4975,7 +4975,7 @@ const SCENARIOS = [
           `Claude Code's figure: ${JSON.stringify(s)}`,
         );
         assert(
-          /Claude Code's own figure/.test(s.tip) && /"A synthetic note\."/.test(s.tip) && /limit is the one Claude Code reports/.test(s.tip) && /no 5-hour or weekly limits/.test(s.why),
+          /Claude Code's own figure/.test(s.tip) && /"Synthetic note\. Learn more: https:\/\/example\.com\/synthetic"/.test(s.tip) && !/\]\(/.test(s.tip) && /limit is the one Claude Code reports/.test(s.tip) && /no 5-hour or weekly limits/.test(s.why),
           `the tooltips: ${JSON.stringify(s)}`,
         );
         passed = true;
@@ -5015,7 +5015,7 @@ const SCENARIOS = [
           s.extra.label === 'Extra usage' && s.extra.amount === '$12.50 of $50.00' && s.extra.level === 'ok' && s.extra.bar === '25%' && s.extra.reset === (await monthResetShown(ctx)),
           `the extra usage: ${JSON.stringify(s.extra)}`,
         );
-        assert(/"A synthetic disclaimer for the e2e run\."/.test(s.extra.tip) && /\$12\.50 of \$50\.00 monthly limit \(25%\)/.test(s.extra.tip), `the tooltip reads "${s.extra.tip}"`);
+        assert(/"Synthetic note\. Learn more: https:\/\/example\.com\/synthetic"/.test(s.extra.tip) && !/\]\(/.test(s.extra.tip) && /\$12\.50 of \$50\.00 monthly limit \(25%\)/.test(s.extra.tip), `the tooltip reads "${s.extra.tip}"`);
         // The top bar stays on the first window.
         assert(s.strip?.text === '5h 23%', `the top bar item: ${JSON.stringify(s.strip)}`);
         // In a narrow editor the row wraps between its parts: nothing in it sticks out of the line.
