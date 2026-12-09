@@ -3114,6 +3114,8 @@ export class TranscriptPanels {
               },
               launch: () => copilotLaunch(tab.session),
               spawn: spawnCopilot,
+              // SA-395: one long-lived runtime process for the tab, or a process per message where it cannot be used.
+              runtime: true,
             })
           : new ClaudeChat({
               ...common,

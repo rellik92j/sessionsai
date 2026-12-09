@@ -1022,7 +1022,8 @@ setInterval(() => {}, 1000);
       if (exe !== process.execPath || args[0] === standIn || args[0] === 'help') {
         return realSpawn(exe, args, opts);
       }
-      const child = realSpawn(process.execPath, [standIn], opts);
+      // Copilot CLI's long-lived runtime (SA-395) exits at once here, so the chat falls back to a process per message.
+      const child = args.includes('--headless') ? realSpawn(process.execPath, ['-e', 'process.exit(1)'], opts) : realSpawn(process.execPath, [standIn], opts);
       spawned.push(Object.assign(child, { args, cwd: opts?.cwd }));
       return child;
     };
@@ -1103,7 +1104,11 @@ setInterval(() => {}, 1000);
       // Chat here with a Copilot CLI session logged in c:\....
       await state.commands['claudeSessions.openTranscript'](copilot);
       const copilotPanel = state.panels.at(-1);
-      const turn = await chatStart(copilotPanel, 'copilot');
+      const runtime = await chatStart(copilotPanel, 'copilot');
+      assert.ok(runtime.args.includes('--headless'), runtime.args.join(' '));
+      assert.equal(runtime.cwd, UP, 'Chat here, Copilot CLI runtime');
+      await waitFor(() => spawned.length > spawned.indexOf(runtime) + 1, 'the per-message fallback');
+      const turn = spawned[spawned.indexOf(runtime) + 1];
       assert.ok(turn.args.includes(`--resume=${COPILOT_ID}`), turn.args.join(' '));
       assert.equal(turn.cwd, UP, 'Chat here, Copilot CLI');
       await waitFor(() => !alive(turn), 'the Copilot CLI turn to end');
@@ -1141,7 +1146,7 @@ setInterval(() => {}, 1000);
           ['Claude Code', UP],
         ],
       );
-      assert.equal(spawned.length, 4, 'the terminals start no process of their own');
+      assert.equal(spawned.length, 5, 'the terminals start no process of their own');
 
       await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
       await checking;
@@ -3478,6 +3483,10 @@ process.stdin.on('end', () => {
   cp.spawn = (exe, args, opts) => {
     if (exe !== process.execPath || args[0] === standIn) {
       return realSpawn(exe, args, opts);
+    }
+    if (args.includes('--headless')) {
+      // Copilot CLI's long-lived runtime (SA-395) exits at once here: this test is about the per-message fallback's --model.
+      return realSpawn(process.execPath, ['-e', 'process.exit(1)'], opts);
     }
     const child = realSpawn(process.execPath, [standIn, ...args], opts);
     (args[0] === 'help' ? helps : spawned).push({ args, opts, child });

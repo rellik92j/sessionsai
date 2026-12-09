@@ -395,9 +395,13 @@ Claude Code reads a mentioned file into your message itself, so Claude sees its 
 
 ## Chat with a Copilot CLI session
 
-A GitHub Copilot CLI session's message box starts on **Chat here** as well. Copilot CLI has no long-lived chat mode, so each message runs one `copilot --resume=<id> --output-format json` process in the session's folder, with your message on its standard input, so quotes, line breaks, `%`, `$` and backticks arrive as typed, whatever their length. Every message continues the same session and its log.
+A GitHub Copilot CLI session's message box starts on **Chat here** as well. Your first message starts Copilot CLI in the session's folder in its long-lived mode (`copilot --headless --stdio`), and the tab keeps that one process for every later message, as a Claude Code chat does. Your messages reach it as typed, so quotes, line breaks, `%`, `$` and backticks arrive as typed, whatever their length. Every message continues the same session and its log.
 
-The reply streams into the tab; one message typed while Copilot is working is queued for the next turn. **Edit** and **Remove** on a queued message work as they do for Claude Code. **Stop** ends the running turn's process. Between turns no process holds the session, so Resume works without ending anything.
+The reply streams into the tab; one message typed while Copilot is working is queued for the next turn. **Edit** and **Remove** on a queued message work as they do for Claude Code. **Stop** asks Copilot CLI to stop the running turn, and ends its process if the turn hasn't stopped a few seconds later; the next message starts a new one. While the chat is open its process holds the session, so **Resume** and **Continue in terminal** end the chat first, as they do for Claude Code, and closing the tab or **End chat** ends the process.
+
+### When the long-lived mode can't be used
+
+If your Copilot CLI speaks a version of its long-lived mode that SessionsAI hasn't been tested with, or that mode doesn't start, the tab says so once and the chat carries on the way older versions of SessionsAI ran it: each message runs one `copilot --resume=<id> --output-format json` process of its own, with your message on its standard input. Everything below works the same, except that a change of permission mode applies from the next message, and between turns no process holds the session, so Resume works without ending anything.
 
 Images can't be sent to a Copilot CLI session from here: pasting or dropping one shows a note in the box, and only Claude Code sessions take them.
 
@@ -405,13 +409,13 @@ Images can't be sent to a Copilot CLI session from here: pasting or dropping one
 
 ### What Copilot may do
 
-Copilot CLI cannot ask for approval in this mode, so the permission button in the message box picks what it may do up front:
+A Copilot CLI tab has no approval cards, so the permission button in the message box picks what Copilot may do up front:
 
 - **Read only** (the default): reading and searching files in the session's folder, nothing else.
-- **Allow edits** (`--allow-tool=write`): file edits too, still no shell commands.
-- **Allow all tools** (`--allow-all-tools`): shell commands too; paths stay limited to the session's folder.
+- **Allow edits** (as `--allow-tool=write`): file edits in the session's folder too, still no shell commands.
+- **Allow all tools** (as `--allow-all-tools`): shell commands too; paths stay limited to the session's folder.
 
-A tool call the mode does not allow is declined, with a note in the tab naming the mode that would let it run. A change applies from the next message.
+A tool call the mode does not allow is declined, with a note in the tab naming the mode that would let it run, and Copilot carries on without it. A change applies at once, to the next tool call, even while Copilot is replying.
 
 ### Which model Copilot uses
 
@@ -424,7 +428,7 @@ Next to the permission button, a second button picks the model. It starts on the
 
 The list is every model that Copilot CLI version knows, and your account may not have them all. If Copilot CLI refuses a model, listed or typed, the tab shows its error and puts your message back in the box. Copilot CLI keeps a refused model as the session's model, so **Default** would be refused too. The button goes back to the model of the chat's last turn that worked, or else to the model the session was on before, and its tooltip names the refused model, so you can send again at once. It never goes back to a model Copilot CLI already refused: with no other model to go back to, it is on **Default** and the tab asks you to pick another model. When Copilot CLI has refused other models on the session and only Auto has worked since, the open list and the button's tooltip say your account may allow only Auto. The list still offers every model, and the note goes away once another model works. If the list can't be read (no `copilot` on the PATH, say), the button offers Default, Auto and the session's own model only. SessionsAI tries to read the list again a minute later, the next time a Copilot CLI tab needs it.
 
-Each message runs its own process, so a change applies from your next message, even while Copilot is replying, and you can go back to **Default** at any time. The pick belongs to the tab and doesn't change your Copilot CLI settings. Hover the button to see which model Copilot answered with last, which is useful with **Auto**.
+A change applies from your next message, even one you pick while Copilot is replying. **Default** leaves the session on the model it is on. The pick belongs to the tab and doesn't change your Copilot CLI settings. Hover the button to see which model Copilot answered with last, which is useful with **Auto**.
 
 ### Which effort level Copilot uses
 
@@ -432,7 +436,7 @@ A third button, next to the model, picks the reasoning effort: **Default**, **No
 
 The button always starts on **Default**. The level the session's last reply ran at is marked **(last used)** in its list, but isn't picked for you.
 
-Which levels a model takes depends on the model, and **Auto** takes none. While the model button is on **Auto**, the effort button is greyed out and no level is passed; a level you picked before stays and applies again once you pick another model. If Copilot CLI refuses a level, for example because your own Copilot CLI model setting is Auto and the model button is on **Default**, the tab shows its error, puts your message back in the box and sets the effort button back to **Default**, so you can send again at once.
+Which levels a model takes depends on the model, and **Auto** takes none. While the model button is on **Auto**, the effort button is greyed out and no level is passed; a level you picked before stays and applies again once you pick another model. If the model button is on **Default** and the session runs on Auto, for example because your own Copilot CLI model setting is Auto, the message is sent without a level: the tab says so and sets the effort button back to **Default**. If Copilot CLI refuses a level, which can happen when each message runs in a Copilot CLI process of its own, the tab shows its error, puts your message back in the box and sets the effort button back to **Default**, so you can send again at once.
 
 ### What it needs
 

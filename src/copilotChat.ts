@@ -1,14 +1,24 @@
-// The in-view chat with a GitHub Copilot CLI session. Copilot CLI has no long-lived streaming input, so each message
-// is one process: `copilot --resume=<id> --output-format json --stream on`, with the message on its stdin. Its stdout
-// is the session's own event records (the shapes events.jsonl holds, plus ephemeral deltas), one JSON object a line,
-// ending with a `result`. Each turn appends to the same session log, so consecutive messages continue one session.
-// A new session's chat (New Session, Chat Here) runs its first turn with no `--resume` and resumes what that started.
+// The in-view chat with a GitHub Copilot CLI session. Two ways to run it (docs/dev/copilot-chat.md):
+//
+// - Long-lived (SA-395): one `copilot --headless --no-auto-update --stdio` process per tab, Copilot CLI's SDK runtime,
+//   kept until the tab's chat ends. Each message is a `session.send` to it; the session's records come back as
+//   `session.event` notifications (src/copilotRuntime.ts). Tool permissions are asked of the chat, which answers them
+//   by the tab's mode.
+// - One process per message, the fallback when the runtime speaks a protocol version not tested here or does not start:
+//   `copilot --resume=<id> --output-format json --stream on`, with the message on its stdin. Its stdout is the session's
+//   own event records, one JSON object a line, ending with a `result`.
+//
+// Either way the records are the shapes events.jsonl holds (plus ephemeral deltas) with the log's ids, and each turn
+// appends to the same session log. A new session's chat (New Session, Chat Here) starts one with its first message.
 // No VS Code imports here, so it can be unit-tested with plain Node.
 
+import { randomUUID } from 'crypto';
+import * as path from 'path';
 import { AutoOnlyState, autoOnlyHolds, toolHint } from './sessionParser';
 import { ChatChild, ChatMessage, ChatStatus, ExecutableSpec, LiveChat, LivePiece, SessionChat } from './claudeChat';
 import { GROUP_KILL_GRACE_MS } from './copilotProcess';
 import { isHiddenSkillMessage, refusesModel } from './copilotCliParser';
+import { CopilotRuntime, permissionAnswer, RUNTIME_ARGS, TESTED_PROTOCOL_VERSIONS } from './copilotRuntime';
 
 /**
  * What the chat's picker offers. Copilot CLI cannot ask for approval in this mode (a request with no rule is declined
@@ -651,6 +661,11 @@ export interface CopilotChatOptions {
    */
   onSkillsLoaded?: (data: unknown) => void;
   spawn: CopilotSpawner;
+  /**
+   * Run every turn through one long-lived runtime process (SA-395), falling back to a process per message when its
+   * protocol version is not one tested here (TESTED_PROTOCOL_VERSIONS) or it does not start. Off: a process per message.
+   */
+  runtime?: boolean;
   onChange: () => void;
   /** Messages taken back unsent (Stop, a process that would not start), for the message box. */
   onUnsent: (texts: string[]) => void;
@@ -686,6 +701,28 @@ export const HAND_BACK_WAIT_MS = GROUP_KILL_GRACE_MS + KILL_WAIT_MS;
 export const STDIO_DRAIN_MS = 250;
 /** Window close: how long a running turn may carry on before it is stopped. */
 const TURN_GRACE_MS = 1500;
+/** How long the runtime gets to answer its `connect` before the chat gives up on it and runs a process per message. */
+export const RUNTIME_CONNECT_MS = 60_000;
+/** How long a turn Stop asked the runtime to abort gets to end (`session.idle`) before the runtime is killed. */
+export const ABORT_WAIT_MS = 3000;
+/** How long the runtime gets to exit after the chat asks it to shut down, before it is killed. */
+export const RUNTIME_CLOSE_MS = 3000;
+
+/** One runtime process (SA-395) and what the chat knows of it. */
+interface RuntimeProc {
+  rt: CopilotRuntime;
+  /** The session's folder it runs in, which permission answers measure paths against. */
+  cwd?: string;
+  /** Resolves once the process has exited (or a kill's exit was given up on). */
+  exit: Promise<void>;
+  /** The process is gone; safe to call more than once. */
+  gone: (why: string, code: number | null, signal: string | null) => void;
+  exited: boolean;
+  /** A graceful shutdown was asked for. */
+  closing?: boolean;
+  /** The handshake has answered with a tested version. */
+  ready?: boolean;
+}
 
 /** A stopped turn given up on before its exit was heard (see CopilotChat.handBacks). */
 interface StaleTurn {
@@ -709,9 +746,10 @@ function namedSessionId(ev: unknown): string | undefined {
 }
 
 /**
- * One chat with a Copilot CLI session: a process per message, run one at a time; a message typed during a turn waits
- * (shown as queued) until that turn's process has exited. Stop kills the running turn's process. Ending the chat lets
- * a running turn finish, and starts no more.
+ * One chat with a Copilot CLI session, one turn at a time; a message typed during a turn waits (shown as queued) until
+ * the turn has ended. With `runtime`, every turn goes to one long-lived runtime process (SA-395): Stop asks it to abort
+ * the turn, and ending the chat shuts it down once a running turn has finished. Otherwise, or when the runtime cannot
+ * be used, each message is a process of its own: Stop kills it, and ending the chat lets it finish and starts no more.
  */
 export class CopilotChat implements SessionChat {
   readonly live = new CopilotLive();
@@ -775,6 +813,15 @@ export class CopilotChat implements SessionChat {
   private newId?: string;
   /** The running turn's new session id could not go on a command line, so it is not taken. */
   private newIdRefused = false;
+  /** The runtime process while one is up (SA-395). */
+  private proc?: RuntimeProc;
+  /** This chat runs a process per message: the runtime spoke a version not tested here, or did not start. */
+  private perMessage = false;
+  /** The session the runtime has open, and the model and effort it is set to as far as this chat knows. */
+  private rtSession?: { id: string; model?: string; effort?: string };
+  /** The running runtime turn's `session.send` has gone out; before that, Stop ends the turn without asking. */
+  private rtSent = false;
+  private abortTimer?: unknown;
 
   constructor(private readonly opts: CopilotChatOptions) {
     this.sessionId = opts.sessionId || undefined;
@@ -821,28 +868,42 @@ export class CopilotChat implements SessionChat {
 
   get status(): ChatStatus {
     return {
-      running: !!this.child,
-      busy: this.busy,
+      running: !!this.child || !!this.proc,
+      // Starting the runtime counts: Stop then takes the message back.
+      busy: this.busy || this.connecting,
       queued: this.queue.length,
       mode: this.mode,
       model: this.model,
       modelId: this.live.reportedModel,
-      finishing: (this.disposed && this.busy && !!this.child) || undefined,
+      finishing: (this.disposed && this.busy && (!!this.child || !!this.proc)) || undefined,
       lastTurn: this.lastTurn,
     };
   }
 
   get replying(): boolean {
-    return this.busy && !!this.child;
+    return this.busy && (!!this.child || !!this.proc);
   }
 
   get pid(): number | undefined {
-    return this.child?.pid;
+    return this.child?.pid ?? this.proc?.rt.child.pid;
   }
 
-  /** Only while a turn runs or waits: between turns no process has the session open. */
+  /**
+   * While a turn runs or waits, and while the runtime process is up (it holds the session between turns, as a Claude
+   * Code chat's process does). With a process per message, between turns no process has the session open.
+   */
   get active(): boolean {
-    return !!this.child || this.busy || this.queue.length > 0;
+    return !!this.child || this.busy || this.queue.length > 0 || !!this.proc;
+  }
+
+  /** The runtime is starting: spawned, its handshake not answered yet. */
+  private get connecting(): boolean {
+    return !!this.proc && !this.proc.ready;
+  }
+
+  /** Turns go to the runtime (SA-395), unless this chat fell back to a process per message. */
+  private get useRuntime(): boolean {
+    return !!this.opts.runtime && !this.perMessage;
   }
 
   send(text: string): void {
@@ -870,8 +931,25 @@ export class CopilotChat implements SessionChat {
       this.live.dropQueued();
       this.opts.onUnsent(dropped);
     }
-    this.kill();
+    this.stopTurn();
     this.opts.onChange();
+  }
+
+  /**
+   * Ends the running turn: a process per message is killed; the runtime is asked to abort it (and killed if that does
+   * not end it). A runtime still starting is killed, since nothing was sent yet (its messages were in the queue).
+   */
+  private stopTurn(): void {
+    if (this.connecting) {
+      const proc = this.proc!;
+      this.proc = undefined;
+      this.opts.log('Stopping: the runtime was still starting; killing it.');
+      this.killRuntime(proc);
+    } else if (this.proc && this.busy) {
+      this.abortRuntimeTurn();
+    } else {
+      this.kill();
+    }
   }
 
   /** One waiting message out of the queue (SA-117); the running turn, and the other messages, carry on as they were. */
@@ -885,7 +963,10 @@ export class CopilotChat implements SessionChat {
     return { text };
   }
 
-  /** Applies from the next message: each turn is a new process with its own allowances. */
+  /**
+   * With a process per message, applies from the next message: each turn is a new process with its own allowances.
+   * With the runtime, applies at once: the chat answers each permission request by the mode it is in then.
+   */
   setMode(mode: string): void {
     if (isCopilotMode(mode) && mode !== this.mode) {
       this.mode = mode;
@@ -917,7 +998,10 @@ export class CopilotChat implements SessionChat {
     }
   }
 
-  /** Ends the chat: no more turns start, waiting messages go back to the box, and a running turn finishes. */
+  /**
+   * Ends the chat: no more turns start, waiting messages go back to the box, and a running turn finishes. The runtime
+   * is then shut down (at once when no turn runs). Resolves once every process of the chat has exited.
+   */
   end(): Promise<void> {
     if (!this.disposed) {
       this.disposed = true;
@@ -926,25 +1010,45 @@ export class CopilotChat implements SessionChat {
       if (unsent.length) {
         this.opts.onUnsent(unsent);
       }
+      if (this.connecting) {
+        this.stopTurn();
+      } else if (this.proc && !this.busy) {
+        this.closeRuntime(this.proc);
+      }
       this.opts.onChange();
     }
-    return this.exited ?? Promise.resolve();
+    return this.finished();
   }
 
-  /** Ends the chat and kills a running turn. */
+  /** Resolves once the running turn's process and the runtime (and any runtime being shut down) have exited. */
+  private finished(): Promise<void> {
+    return Promise.all([this.exited, this.proc?.exit, ...this.exiting]).then(() => undefined);
+  }
+
+  /** Runtimes asked to go (closed, killed, fallen back from) whose exit end() still waits for. */
+  private readonly exiting = new Set<Promise<void>>();
+
+  private waitFor(proc: RuntimeProc): void {
+    if (!proc.exited && !this.exiting.has(proc.exit)) {
+      this.exiting.add(proc.exit);
+      void proc.exit.then(() => this.exiting.delete(proc.exit));
+    }
+  }
+
+  /** Ends the chat and stops a running turn. */
   stopNow(): Promise<void> {
     const done = this.end();
-    this.kill();
+    this.stopTurn();
     return done;
   }
 
   dispose(turnGraceMs = TURN_GRACE_MS): Promise<void> {
     const done = this.end();
-    if (this.child) {
+    if (this.child || (this.proc && this.busy)) {
       if (turnGraceMs <= 0) {
-        this.kill();
+        this.stopTurn();
       } else {
-        const timer = this.clock.setTimeout(() => this.kill(), turnGraceMs);
+        const timer = this.clock.setTimeout(() => this.stopTurn(), turnGraceMs);
         void done.then(() => this.clock.clearTimeout(timer));
       }
     }
@@ -1049,16 +1153,23 @@ export class CopilotChat implements SessionChat {
   }
 
   private pump(): void {
-    if (this.busy || !this.queue.length || this.disposed) {
+    if (this.busy || this.connecting || !this.queue.length || this.disposed) {
       return;
     }
     const unsafe = (this.sessionId !== undefined ? unsafeCopilotSessionId(this.sessionId) : undefined) ?? (this.model !== undefined && !isCopilotModel(this.model) ? unsafeCopilotModel(this.model) : undefined);
-    const where = unsafe ? { error: unsafe } : this.opts.launch();
-    if ('error' in where) {
-      this.failStart(where.error, false);
-      return;
+    if (unsafe) {
+      this.failStart(unsafe, false);
+    } else if (!this.useRuntime) {
+      this.pumpProcess();
+    } else if (!this.proc) {
+      this.startRuntime();
+    } else {
+      this.pumpRuntime(this.proc);
     }
-    const text = this.queue.shift()!;
+  }
+
+  /** The next message becomes the running turn. */
+  private beginTurn(text: string): void {
     this.busy = true;
     this.inFlight = text;
     this.turns++;
@@ -1076,6 +1187,17 @@ export class CopilotChat implements SessionChat {
     this.opts.onTurnStart?.();
     this.live.mode = this.mode;
     this.live.markSent();
+  }
+
+  /** A process per message: the next message runs as `copilot … --output-format json` with the message on stdin. */
+  private pumpProcess(): void {
+    const where = this.opts.launch();
+    if ('error' in where) {
+      this.failStart(where.error, false);
+      return;
+    }
+    const text = this.queue.shift()!;
+    this.beginTurn(text);
     const args = copilotChatArgs(this.sessionId, this.mode, this.turnModel, this.turnEffort);
     this.opts.log(`Starting: ${where.exe} ${args.join(' ')}${where.cwd ? ` (in ${where.cwd})` : ''}${where.shell ? ' through cmd.exe' : ''}`);
     let child: ChatChild;
@@ -1217,6 +1339,27 @@ export class CopilotChat implements SessionChat {
     this.opts.onEffortRefused?.(level, model);
   }
 
+  /**
+   * A runtime turn with a level and no model, on a session that runs on Auto (SA-395). Auto takes no level, and where a
+   * process per message has it refused, the runtime takes Auto and drops the level without a word. So the turn runs
+   * with none, the chat goes back to Default effort (unless another level was picked meanwhile), and the tab says so,
+   * as noteRefusedEffort does; the message itself runs.
+   */
+  private dropEffortOnAuto(level: string): void {
+    this.turnEffort = undefined;
+    if (this.effort === level) {
+      this.effort = undefined;
+    }
+    this.opts.log(`This session runs on Auto, which takes no reasoning effort: ${level} not sent; the chat is on ${this.effort ?? 'Default'} effort now.`);
+    this.live.notice(
+      `This session runs on Auto, which takes no reasoning effort level, so the message runs without ${level} and the effort picker is on ${this.effort ?? 'Default'} again. ` +
+        `Pick a model in the model picker to set a level.`,
+      'info',
+    );
+    this.opts.onEffortRefused?.(level, 'auto');
+    this.opts.onChange();
+  }
+
   private keepTail(text: string): void {
     this.tail = [...this.tail, ...text.split(/\r?\n/).filter((l) => l.trim())].slice(-5);
   }
@@ -1259,34 +1402,40 @@ export class CopilotChat implements SessionChat {
         this.keepTail(line);
         continue;
       }
-      if (isUserMessageRecord(ev)) {
-        this.taken = true;
-      }
-      const error = obj(ev)?.type === 'session.error' ? str(obj(obj(ev)?.data)?.message) : undefined;
-      if (error) {
-        this.turnErrors.push(error);
-      }
-      if (obj(ev)?.type === 'session.resume') {
-        this.turnSessionModel = str(obj(obj(ev)?.data)?.selectedModel)?.trim() || undefined;
-      }
-      if (obj(ev)?.type === 'session.skills_loaded') {
-        try {
-          this.opts.onSkillsLoaded?.(obj(ev)?.data);
-        } catch (err) {
-          // The menu's list is not worth the turn.
-          this.opts.log(`session.skills_loaded: ${err instanceof Error ? err.message : String(err)}`);
-        }
-      }
-      if (this.sessionId === undefined && this.newId === undefined) {
-        // A new session's turn (SA-336): `session.start` names it first; the `result` line at the end names it too.
-        this.newId = namedSessionId(ev);
-      }
-      changed = this.live.applyCopilot(ev) || changed;
-      this.bindNew();
+      changed = this.handleRecord(ev) || changed;
     }
     if (changed) {
       this.opts.onChange();
     }
+  }
+
+  /** One record of the running turn, from a process's stdout or the runtime's `session.event`; true when pieces changed. */
+  private handleRecord(ev: unknown): boolean {
+    if (isUserMessageRecord(ev)) {
+      this.taken = true;
+    }
+    const error = obj(ev)?.type === 'session.error' ? str(obj(obj(ev)?.data)?.message) : undefined;
+    if (error) {
+      this.turnErrors.push(error);
+    }
+    if (obj(ev)?.type === 'session.resume') {
+      this.turnSessionModel = str(obj(obj(ev)?.data)?.selectedModel)?.trim() || undefined;
+    }
+    if (obj(ev)?.type === 'session.skills_loaded') {
+      try {
+        this.opts.onSkillsLoaded?.(obj(ev)?.data);
+      } catch (err) {
+        // The menu's list is not worth the turn.
+        this.opts.log(`session.skills_loaded: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    if (this.sessionId === undefined && this.newId === undefined) {
+      // A new session's turn (SA-336): `session.start` names it first; the `result` line at the end names it too.
+      this.newId = namedSessionId(ev);
+    }
+    const changed = this.live.applyCopilot(ev);
+    this.bindNew();
+    return changed;
   }
 
   /**
@@ -1372,6 +1521,14 @@ export class CopilotChat implements SessionChat {
       // its result line, still to come, names it (SA-336). It waits for that line, or its exit, with nothing to hand back.
       this.handBacks.set(child, { text: this.inFlight ?? '', stdout: unfinished, timer: undefined, turn: this.turns, taken: true });
     }
+    this.afterTurn(failed, stopped);
+    this.settle();
+    this.opts.onChange();
+    this.pump();
+  }
+
+  /** What every turn's end does, whichever way it ran: what went through, the pieces, the state line. */
+  private afterTurn(failed: boolean, stopped: boolean): void {
     if (!failed && !stopped) {
       this.okModel = { model: this.turnModel };
       // The account has that model after all (given back, say): it may be gone back to again.
@@ -1392,8 +1549,425 @@ export class CopilotChat implements SessionChat {
     this.lastTurn = { durationMs: Date.now() - this.started, error: failed || undefined, interrupted: stopped || undefined };
     this.busy = false;
     this.inFlight = undefined;
-    this.settle();
+  }
+
+  // ---------- the long-lived runtime (SA-395) ----------
+
+  /**
+   * Starts the runtime for the first message (or the first after it exited): spawned in the session's folder, then the
+   * `connect` handshake. A tested protocol version makes it ready and the message is sent; any other version, a failed
+   * handshake or an exit before it answers, and the chat runs a process per message from then on.
+   */
+  private startRuntime(): void {
+    const where = this.opts.launch();
+    if ('error' in where) {
+      this.failStart(where.error, false);
+      return;
+    }
+    this.opts.log(`Starting the runtime: ${where.exe} ${RUNTIME_ARGS.join(' ')}${where.cwd ? ` (in ${where.cwd})` : ''}${where.shell ? ' through cmd.exe' : ''}`);
+    let child: ChatChild;
+    try {
+      child = this.opts.spawn(where.exe, [...RUNTIME_ARGS], where.cwd, !!where.shell);
+    } catch (err) {
+      this.failStart((err as Error).message);
+      return;
+    }
+    let resolveExit!: () => void;
+    const exit = new Promise<void>((r) => (resolveExit = r));
+    const rt: CopilotRuntime = new CopilotRuntime(child, {
+      onEvent: (sessionId, event) => {
+        if (this.proc === proc) {
+          this.onRuntimeEvent(sessionId, event);
+        }
+      },
+      log: this.opts.log,
+    });
+    const proc: RuntimeProc = {
+      rt,
+      cwd: where.cwd,
+      exit,
+      exited: false,
+      gone: (why, code, signal) => {
+        if (proc.exited) {
+          return;
+        }
+        proc.exited = true;
+        rt.closed(why);
+        resolveExit();
+        if (this.proc === proc) {
+          this.onRuntimeExit(proc, why, code, signal);
+        }
+      },
+    };
+    this.proc = proc;
+    child.stdin?.on('error', (err) => this.opts.log(`runtime stdin: ${err.message}`));
+    child.stdout?.on('data', (chunk) => {
+      this.lastActivity = Date.now();
+      rt.data(chunk);
+    });
+    child.stderr?.on('data', (chunk) => {
+      const s = String(chunk);
+      this.opts.log(`runtime stderr: ${s.trimEnd()}`);
+      if (this.proc === proc) {
+        this.keepTail(s);
+      }
+    });
+    child.on('error', (err) => {
+      if (this.proc === proc && !proc.ready) {
+        // ENOENT and the like: copilot cannot be started at all, which a process per message would not change.
+        this.proc = undefined;
+        proc.gone(err.message, null, null);
+        this.failStart(err.message);
+        return;
+      }
+      proc.gone(err.message, null, null);
+    });
+    child.on('exit', (code, signal) => proc.gone(`exited with code ${code}${signal ? `, signal ${signal}` : ''}`, code, signal));
+    const timer = this.clock.setTimeout(() => {
+      if (this.proc === proc && !proc.ready) {
+        this.fallBack(`Copilot CLI's long-lived mode did not answer within ${RUNTIME_CONNECT_MS / 1000} s`);
+      }
+    }, RUNTIME_CONNECT_MS);
+    this.opts.onChange();
+    void rt.handshake().then(
+      ({ protocolVersion, version }) => {
+        this.clock.clearTimeout(timer);
+        if (this.proc !== proc) {
+          return;
+        }
+        if (!TESTED_PROTOCOL_VERSIONS.includes(protocolVersion)) {
+          this.fallBack(`This Copilot CLI${version ? ` (${version})` : ''} speaks version ${protocolVersion} of its runtime protocol, which Chat here has not been tested with`);
+          return;
+        }
+        proc.ready = true;
+        this.opts.log(`Runtime ready: protocol ${protocolVersion}${version ? `, Copilot CLI ${version}` : ''}.`);
+        if (this.disposed) {
+          this.closeRuntime(proc);
+        }
+        this.opts.onChange();
+        this.pump();
+      },
+      (err: Error) => {
+        this.clock.clearTimeout(timer);
+        if (this.proc === proc && !proc.ready) {
+          this.fallBack(`Copilot CLI's long-lived mode did not start (${err.message})`);
+        }
+      },
+    );
+  }
+
+  /** The runtime cannot be used: it goes, and this chat runs a process per message from now on, saying why once. */
+  private fallBack(reason: string): void {
+    const proc = this.proc;
+    this.proc = undefined;
+    this.rtSession = undefined;
+    this.perMessage = true;
+    if (proc && !proc.exited) {
+      this.killRuntime(proc);
+    }
+    const tail = this.tail.length ? ` ${this.tail.join(' ')}` : '';
+    this.tail = [];
+    const text = `${reason}, so each message runs in a Copilot CLI process of its own.`;
+    this.opts.log(`${text}${tail}`);
+    this.live.notice(text, 'info');
     this.opts.onChange();
     this.pump();
   }
+
+  /** The next message goes to the runtime as the running turn. */
+  private pumpRuntime(proc: RuntimeProc): void {
+    const text = this.queue.shift()!;
+    this.beginTurn(text);
+    this.rtSent = false;
+    this.opts.onChange();
+    void this.runtimeTurn(proc, text);
+  }
+
+  /**
+   * One turn on the runtime: the session opened (resumed, or for a new session's tab created) if this process has not
+   * yet, the picked model and effort set if they changed, then `session.send`. The turn goes on until `session.idle`.
+   */
+  private async runtimeTurn(proc: RuntimeProc, text: string): Promise<void> {
+    const turn = this.turns;
+    const current = () => this.proc === proc && this.busy && this.turns === turn;
+    try {
+      const sessionId = await this.openRuntimeSession(proc);
+      if (current() && !this.stopping) {
+        await this.setRuntimeModel(proc, sessionId);
+      }
+      if (!current()) {
+        return;
+      }
+      if (this.stopping) {
+        // Stopped before anything was sent: the message goes back to the box.
+        this.finishRuntimeTurn(false, true);
+        return;
+      }
+      this.rtSent = true;
+      await proc.rt.request('session.send', { sessionId, prompt: text });
+    } catch (err) {
+      if (!current()) {
+        return;
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      this.opts.log(`The turn failed: ${message}`);
+      if (this.stopping) {
+        this.finishRuntimeTurn(false, true);
+        return;
+      }
+      this.keepTail(message);
+      this.live.notice(`GitHub Copilot CLI: ${message}`, 'error');
+      this.finishRuntimeTurn(true, false);
+    }
+  }
+
+  /**
+   * The session the runtime works on. A tab's session is resumed with no model, as a turn with no --model resumes it,
+   * and the model it is on (`modelState`) is the one the turn's own change replaces. A new session's tab creates one,
+   * with the turn's model and effort, as a first turn with --model does (SA-336); it is bound once it takes the message.
+   */
+  private async openRuntimeSession(proc: RuntimeProc): Promise<string> {
+    if (this.rtSession) {
+      this.turnSessionModel = this.rtSession.model;
+      return this.rtSession.id;
+    }
+    const base = { workingDirectory: proc.cwd, permissions: { request: true }, events: { streaming: true } };
+    if (this.sessionId !== undefined) {
+      const reply = obj(await proc.rt.request('session.resume', { ...base, sessionId: this.sessionId }));
+      const state = obj(reply?.modelState);
+      this.rtSession = { id: this.sessionId, model: str(state?.modelId)?.trim() || undefined, effort: str(state?.reasoningEffort) };
+      this.turnSessionModel = this.rtSession.model;
+      return this.rtSession.id;
+    }
+    const model = this.turnModel;
+    const effort = this.turnEffort;
+    const reply = obj(
+      await proc.rt.request('session.create', {
+        ...base,
+        sessionId: randomUUID(),
+        ...(model ? { model } : {}),
+        ...(effort ? { inference: { reasoningEffort: effort } } : {}),
+      }),
+    );
+    const id = str(reply?.sessionId)?.trim();
+    if (!id) {
+      throw new Error('session.create named no session');
+    }
+    // A session created with no model runs on the user's own default, which may be Auto: it took no level then.
+    const onModel = model ?? (str(obj(reply?.modelState)?.modelId)?.trim() || undefined);
+    const dropped = !!effort && !!onModel && isAutoModel(onModel);
+    if (dropped) {
+      this.dropEffortOnAuto(effort);
+    }
+    this.rtSession = { id, model: onModel, effort: dropped ? undefined : effort };
+    this.newId ??= id;
+    this.bindNew();
+    return id;
+  }
+
+  /**
+   * The turn's model and effort, through `session.model.switchTo` when they differ from what the session is on. Default
+   * (no model) changes nothing, as a turn with no --model does; a level picked with it applies to the session's model.
+   */
+  private async setRuntimeModel(proc: RuntimeProc, sessionId: string): Promise<void> {
+    const s = this.rtSession!;
+    if (this.turnEffort && !this.turnModel && s.model && isAutoModel(s.model)) {
+      // Default on a session that is on Auto: the runtime would switch to Auto and drop the level without a word.
+      this.dropEffortOnAuto(this.turnEffort);
+    }
+    const effort = this.turnEffort;
+    const want = this.turnModel ?? (effort ? s.model : undefined);
+    if (!want || (want === s.model && (!effort || effort === s.effort))) {
+      return;
+    }
+    const reply = obj(await proc.rt.request('session.model.switchTo', { sessionId, modelId: want, ...(effort ? { reasoningEffort: effort } : {}) }));
+    s.model = str(obj(reply?.modelState)?.modelId)?.trim() || want;
+    s.effort = effort ?? s.effort;
+  }
+
+  /** A `session.event` from the runtime: permission requests are answered; the running turn's records are applied. */
+  private onRuntimeEvent(sessionId: string | undefined, event: unknown): void {
+    this.lastActivity = Date.now();
+    const ev = obj(event);
+    if (!ev || (sessionId && this.rtSession && sessionId !== this.rtSession.id)) {
+      return;
+    }
+    if (ev.type === 'permission.requested') {
+      this.answerPermission(sessionId ?? this.rtSession?.id, obj(ev.data));
+    }
+    if (!this.busy) {
+      return;
+    }
+    if (ev.type === 'session.idle') {
+      if (this.rtSent) {
+        const aborted = obj(ev.data)?.aborted === true;
+        this.finishRuntimeTurn(!this.stopping && !aborted && this.turnErrors.length > 0, this.stopping || aborted);
+      }
+      return;
+    }
+    if (this.handleRecord(ev)) {
+      this.opts.onChange();
+    }
+  }
+
+  /** Answers a permission request by the mode the chat is in now (permissionAnswer). */
+  private answerPermission(sessionId: string | undefined, data: Record<string, unknown> | undefined): void {
+    const requestId = str(data?.requestId);
+    const proc = this.proc;
+    if (!proc || !sessionId || !requestId || data?.resolvedByHook === true) {
+      return;
+    }
+    const ask = obj(data?.permissionRequest) ?? {};
+    const result = permissionAnswer(this.mode, ask, (p) => isInFolder(proc.cwd, p));
+    this.opts.log(`Permission ${String(ask.kind)} (${this.mode}): ${result.kind}`);
+    proc.rt.request('session.permissions.handlePendingPermissionRequest', { sessionId, requestId, result }).catch((err: Error) => this.opts.log(`Permission answer: ${err.message}`));
+  }
+
+  /** The running runtime turn has ended: idle, stopped, failed, or its process gone. */
+  private finishRuntimeTurn(failed: boolean, stopped: boolean): void {
+    if (!this.busy) {
+      return;
+    }
+    this.clock.clearTimeout(this.abortTimer);
+    this.abortTimer = undefined;
+    this.stopping = false;
+    this.rtSent = false;
+    if (failed && !this.taken) {
+      // Nothing was done with the message (a refused model, a failed resume): it and the waiting ones go back.
+      const unsent = [...(this.inFlight !== undefined ? [this.inFlight] : []), ...this.queue.splice(0)];
+      this.live.dropUnsent();
+      if (unsent.length) {
+        this.opts.onUnsent(unsent);
+      }
+    } else if (stopped && !this.taken && this.inFlight !== undefined) {
+      // Stopped before the session took it: the runtime dropped it, so it goes back to the box.
+      this.live.dropInFlight();
+      this.opts.onUnsent([this.inFlight]);
+    }
+    if (!this.taken && this.sessionId === undefined && this.rtSession) {
+      // A new session that never took a message is not kept: the next message creates another, as a process per message
+      // would (resuming it would keep a refused model as its own, SA-357).
+      const dropped = this.rtSession.id;
+      this.rtSession = undefined;
+      this.proc?.rt.request('session.detach', { sessionId: dropped }).catch(() => undefined);
+    }
+    if (failed) {
+      this.noteRefusedModel();
+      this.noteRefusedEffort();
+    }
+    this.afterTurn(failed, stopped);
+    this.opts.onChange();
+    if (this.disposed) {
+      if (this.proc) {
+        this.closeRuntime(this.proc);
+      }
+    } else {
+      this.pump();
+    }
+  }
+
+  /**
+   * Stop on a runtime turn: `session.abort` (once the message is sent), and the runtime killed if the turn has not ended
+   * ABORT_WAIT_MS later, sent or not.
+   */
+  private abortRuntimeTurn(): void {
+    const proc = this.proc;
+    if (!proc || this.stopping) {
+      return;
+    }
+    this.stopping = true;
+    if (this.rtSent) {
+      this.opts.log('Stopping the turn: asking the runtime to abort it.');
+      proc.rt.request('session.abort', { sessionId: this.rtSession?.id }).catch((err: Error) => this.opts.log(`session.abort: ${err.message}`));
+    } else {
+      // Nothing sent yet: runtimeTurn sees `stopping` once the request it waits on (resume, create, switchTo) answers,
+      // and ends the turn there. One that never answers is what the kill below is for.
+      this.opts.log('Stopping the turn before its message was sent.');
+    }
+    this.abortTimer = this.clock.setTimeout(() => {
+      if (this.proc === proc && this.busy && this.stopping) {
+        this.opts.log('The turn did not end after the abort; killing the runtime.');
+        this.killRuntime(proc);
+      }
+    }, ABORT_WAIT_MS);
+  }
+
+  /**
+   * Shuts the runtime down: the session detached (Copilot CLI writes its session.shutdown) and the runtime asked to
+   * exit, then killed if it has not RUNTIME_CLOSE_MS later.
+   */
+  private closeRuntime(proc: RuntimeProc): void {
+    if (proc.closing || proc.exited) {
+      return;
+    }
+    proc.closing = true;
+    this.waitFor(proc);
+    const sessionId = this.rtSession?.id;
+    this.opts.log('Closing the runtime.');
+    void (sessionId ? proc.rt.request('session.detach', { sessionId }) : Promise.resolve())
+      .catch(() => undefined)
+      .then(() => {
+        const shutdown = proc.rt.request('runtime.shutdown', {});
+        // End of input too: one more way out for a runtime that outlives the kill timer below (the host gone first).
+        proc.rt.endInput();
+        return shutdown;
+      })
+      .catch(() => undefined);
+    this.clock.setTimeout(() => {
+      if (!proc.exited) {
+        this.opts.log('The runtime did not exit; killing it.');
+        this.killRuntime(proc);
+      }
+    }, RUNTIME_CLOSE_MS);
+  }
+
+  /** Kills the runtime's process tree; an exit not heard KILL_WAIT_MS later is taken as heard. */
+  private killRuntime(proc: RuntimeProc): void {
+    this.waitFor(proc);
+    try {
+      proc.rt.child.kill();
+    } catch {
+      // Already gone.
+    }
+    this.clock.setTimeout(() => proc.gone('no exit reported after the kill', null, 'SIGTERM'), KILL_WAIT_MS);
+  }
+
+  /** The runtime has exited: a running turn ends (stopped, or failed with the reason), and the next message starts another. */
+  private onRuntimeExit(proc: RuntimeProc, why: string, code: number | null, signal: string | null): void {
+    this.proc = undefined;
+    this.rtSession = undefined;
+    if (!proc.ready) {
+      if (!this.disposed) {
+        this.fallBack(`Copilot CLI's long-lived mode ended before it was ready (${why})`);
+      } else {
+        this.opts.onChange();
+      }
+      return;
+    }
+    this.opts.log(`Runtime exited: ${why}`);
+    if (this.busy) {
+      const stopped = this.stopping;
+      if (!stopped) {
+        const tail = this.tail.length ? ` ${this.tail.join(' ')}` : '';
+        this.live.notice(`GitHub Copilot CLI ${code === null ? `stopped (${signal ?? 'killed'})` : `exited with code ${code}`}.${tail}`, 'error');
+      }
+      this.finishRuntimeTurn(!stopped, stopped);
+    } else {
+      this.opts.onChange();
+      this.pump();
+    }
+  }
+}
+
+/**
+ * Whether `p` (absolute, or relative to `root`) is `root` or inside it. Case-insensitive on Windows, as path.relative is.
+ * A path a shell would expand (`~/…`, `%VAR%\…`) is taken as outside, since where it points is not known here. Links
+ * and junctions are not resolved.
+ */
+export function isInFolder(root: string | undefined, p: string): boolean {
+  if (!root || /^~/.test(p.trim()) || /%[^%\\/]+%/.test(p)) {
+    return false;
+  }
+  const rel = path.relative(root, path.resolve(root, p));
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
 }
