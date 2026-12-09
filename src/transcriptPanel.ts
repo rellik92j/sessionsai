@@ -5751,7 +5751,9 @@ function turnChip(t: TurnStats | undefined): string {
     return '';
   }
   const took = t.durationMs !== undefined ? formatDuration(t.durationMs) : '';
-  const title = `Answering this prompt: ${t.requests} request${t.requests === 1 ? '' : 's'}, ${formatTokens(t.outputTokens)} output tokens${took ? `, ${took}` : ''}. Subagents not included.`;
+  const title = `Answering this prompt: ${t.requests} request${t.requests === 1 ? '' : 's'}, ${formatTokens(t.outputTokens)} output tokens${took ? `, ${took}` : ''}. Subagents not included.${
+    t.pricing === 'copilot' ? ' Estimated from the AI credits Copilot CLI logged (1 AI credit = $0.01).' : ''
+  }`;
   return `<span class="turn-chip" title="${escapeHtml(title)}"><i class="codicon codicon-credit-card"></i>${formatUsd(t.cost)}${took ? ` · ${took}` : ''}</span>`;
 }
 
@@ -6011,7 +6013,10 @@ function composerData(session: SessionInfo, o: HtmlOptions) {
   const tools = [own, ...all.filter((t) => t !== own)].filter((t) => t !== 'claude-chat' || o.hasClaudeCode);
   // A new session not started yet can only be chatted with here: there is nothing to resume or hand off elsewhere.
   const targets: ComposerTarget[] = o.chat && o.draft ? ['here'] : o.chat ? ['here', ...tools] : tools;
-  const fill = session.usage?.context ? session.usage.context.tokens / session.usage.context.limit : 0;
+  // The context and cache that tip the message box towards a handoff are Claude Code's only: a Copilot CLI session's
+  // figures are shown in the header, but do not change what the box suggests.
+  const usage = own === 'claude' ? session.usage : undefined;
+  const fill = usage?.context ? usage.context.tokens / usage.context.limit : 0;
   // "Chat here" is the default for a Claude Code or Copilot CLI session. A remembered "claude" or "copilot-cli" (the CLI
   // in a terminal) predates it, when it was the only way to send to the session, so it counts as no choice.
   const remembered = o.chat && o.composerTarget === own ? undefined : o.composerTarget;
@@ -6057,10 +6062,10 @@ function composerData(session: SessionInfo, o: HtmlOptions) {
     context: fill >= CONTEXT_WARN ? Math.round(fill * 100) : 0,
     // When the prompt cache lapses (ms since epoch); 0 when unknown, as for sources without usage. A keep-warm refresh
     // the log never sees moves it on; the page follows keep-warm's later changes itself.
-    cacheExpires: cacheExpiresWith(session.usage?.cache ? session.usage.cache.lastRequest + session.usage.cache.ttlMs : undefined, o.keepWarm?.view) ?? 0,
+    cacheExpires: cacheExpiresWith(usage?.cache ? usage.cache.lastRequest + usage.cache.ttlMs : undefined, o.keepWarm?.view) ?? 0,
     // Tokens in the context at the last request: re-caching a small conversation costs little, so only a large one
     // with an expired cache defaults to a handoff.
-    contextTokens: session.usage?.context?.tokens ?? 0,
+    contextTokens: usage?.context?.tokens ?? 0,
   };
 }
 
@@ -6128,12 +6133,27 @@ function renderComposer(session: SessionInfo, o: HtmlOptions): string {
 </footer>`;
 }
 
+/** A cache lifetime as the tiles name it: "30-minute", "1-hour". */
+function ttlName(ms: number): string {
+  const min = Math.max(1, Math.round(ms / 60_000));
+  return min % 60 === 0 ? `${min / 60}-hour` : `${min}-minute`;
+}
+
+/** AI credits, to two decimals ("1.01"), with thousands separators. */
+function formatCredits(credits: number): string {
+  return credits.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+const formatCount = (n: number): string => n.toLocaleString('en-US');
+
 /**
  * Context, prompt cache, cost and token tiles, with the cost broken down by token type underneath. With `keepWarm`,
  * the cache tile opens the keep-warm menu while the cache is warm (transcript.js makes it a button then).
  */
 function renderStats(u: UsageSummary, keepWarm = false): string {
   const tiles: string[] = [];
+  // A Copilot CLI session's figures: an estimate from the AI credits its log records (copilotUsage.ts).
+  const copilot = u.pricing === 'copilot';
   if (u.context) {
     const fill = u.context.tokens / u.context.limit;
     tiles.push(`
@@ -6146,9 +6166,12 @@ function renderStats(u: UsageSummary, keepWarm = false): string {
   }
   if (u.cache) {
     const expires = u.cache.lastRequest + u.cache.ttlMs;
-    const ttl = u.cache.ttlMs >= 3_600_000 ? '1-hour' : '5-minute';
+    const ttl = copilot ? ttlName(u.cache.ttlMs) : u.cache.ttlMs >= 3_600_000 ? '1-hour' : '5-minute';
+    const about = copilot
+      ? `Copilot caches the conversation on the service so the next request reads it at a fraction of the input price. Each request refreshes the ${ttl} timer; after it lapses, the next request sends the whole context at the full input price again.`
+      : `Claude Code caches the conversation so the next request reads it at a fraction of the input price. Each request refreshes the ${ttl} timer; after it lapses, resuming writes the whole context to the cache again.`;
     tiles.push(`
-      <div class="stat cache" data-expires="${expires}" data-last="${u.cache.lastRequest}"${keepWarm ? ` data-keep-warm="${KEEP_WARM_LEAD_MS}"` : ''} title="Claude Code caches the conversation so the next request reads it at a fraction of the input price. Each request refreshes the ${ttl} timer; after it lapses, resuming writes the whole context to the cache again.">
+      <div class="stat cache" data-expires="${expires}" data-last="${u.cache.lastRequest}"${keepWarm ? ` data-keep-warm="${KEEP_WARM_LEAD_MS}"` : ''} title="${about}">
         <div class="stat-label"><i class="codicon codicon-watch"></i>Prompt cache</div>
         <div class="stat-value" data-cache-value></div>
         <div class="stat-sub"><span data-cache-sub></span> · ${ttl} cache</div>${
@@ -6160,39 +6183,66 @@ function renderStats(u: UsageSummary, keepWarm = false): string {
         }
       </div>`);
   }
+  const requests = `${u.requests} request${u.requests === 1 ? '' : 's'}`;
+  const subagents = u.subagentCost >= 0.01 ? ` · ${formatUsd(u.subagentCost)} subagents` : '';
+  // Copilot CLI: the AI credits and premium requests the log records go under the estimate; premium requests are a
+  // count, never priced.
+  const premium = u.premiumRequests ? ` · ${formatCount(u.premiumRequests)} premium request${u.premiumRequests === 1 ? '' : 's'}` : '';
+  const costSub = copilot
+    ? `${formatCredits(u.credits ?? 0)} AI credits${u.requests ? ` · ${requests}` : ''}${premium}${subagents}`
+    : `${requests}${subagents}`;
   tiles.push(`
     <div class="stat">
-      <div class="stat-label"><i class="codicon codicon-credit-card"></i>Cost at API prices</div>
+      <div class="stat-label"><i class="codicon codicon-credit-card"></i>${copilot ? 'Estimated cost' : 'Cost at API prices'}</div>
       <div class="stat-value">${formatUsd(u.cost)}</div>
-      <div class="stat-sub">${u.requests} request${u.requests === 1 ? '' : 's'}${u.subagentCost >= 0.01 ? ` · ${formatUsd(u.subagentCost)} subagents` : ''}</div>
+      <div class="stat-sub">${costSub}</div>
     </div>`);
   const t = u.tokens;
   const input = t.input + t.cacheWrite5m + t.cacheWrite1h + t.cacheRead;
-  tiles.push(`
+  // A Copilot CLI log with a credit total but no token counts has no Tokens tile, rather than one of zeros.
+  if (!copilot || input + t.output > 0) {
+    tiles.push(`
     <div class="stat">
       <div class="stat-label"><i class="codicon codicon-symbol-numeric"></i>Tokens</div>
       <div class="stat-value">${formatTokens(input)}<span> in</span> · ${formatTokens(t.output)}<span> out</span></div>
       <div class="stat-sub">${input ? Math.round((t.cacheRead / input) * 100) : 0}% of input read from cache</div>
     </div>`);
+  }
 
-  const rows: [string, number | undefined, number][] = [
-    ['Input', t.input, u.costs.input],
-    ['Cache writes, 5 minutes', t.cacheWrite5m, u.costs.cacheWrite5m],
-    ['Cache writes, 1 hour', t.cacheWrite1h, u.costs.cacheWrite1h],
-    ['Cache reads', t.cacheRead, u.costs.cacheRead],
-    ['Output', t.output, u.costs.output],
-    ['Web searches', undefined, u.costs.webSearch],
-  ];
+  const rows: [string, number | undefined, number][] = copilot
+    ? [
+        ['Input', t.input, u.costs.input],
+        ['Cache writes', t.cacheWrite5m, u.costs.cacheWrite5m],
+        ['Cache reads', t.cacheRead, u.costs.cacheRead],
+        ['Output', t.output, u.costs.output],
+        ['Not split by type', undefined, u.costs.unsplit ?? 0],
+      ]
+    : [
+        ['Input', t.input, u.costs.input],
+        ['Cache writes, 5 minutes', t.cacheWrite5m, u.costs.cacheWrite5m],
+        ['Cache writes, 1 hour', t.cacheWrite1h, u.costs.cacheWrite1h],
+        ['Cache reads', t.cacheRead, u.costs.cacheRead],
+        ['Output', t.output, u.costs.output],
+        ['Web searches', undefined, u.costs.webSearch],
+      ];
   const table = rows
     .filter(([, tokens, cost]) => (tokens ?? 0) > 0 || cost > 0)
     .map(
       ([label, tokens, cost]) =>
-        `<tr><td>${label}</td><td>${tokens === undefined ? '' : tokens.toLocaleString()}</td><td>${formatUsd(cost)}</td></tr>`,
+        // A Copilot CLI token type with no cost of its own, where part of the cost is not split: its share is in that row.
+        `<tr><td>${label}</td><td>${tokens === undefined ? '' : tokens.toLocaleString()}</td><td>${copilot && !cost && u.costs.unsplit ? '' : formatUsd(cost)}</td></tr>`,
     )
     .join('');
-  const unpriced = u.unpriced.length
-    ? ` No price is known for ${u.unpriced.map(escapeHtml).join(', ')}, so its tokens are counted but not costed.`
-    : '';
+  const unpriced = !u.unpriced.length
+    ? ''
+    : copilot
+      ? ` The log records no AI credits for some requests to ${u.unpriced.map(escapeHtml).join(', ')}, so their tokens are counted but not costed.`
+      : ` No price is known for ${u.unpriced.map(escapeHtml).join(', ')}, so its tokens are counted but not costed.`;
+  const note = copilot
+    ? `Estimated from the AI credits Copilot CLI logs for each request (1 AI credit = $0.01), subagents included. Your plan's included credits, promotional prices and discounts are not taken off, so this is not your bill.${
+        u.costs.unsplit ? ' Part of the session was logged as totals only, so that part is not split by token type.' : ''
+      }${unpriced}`
+    : `Estimated from the token counts in the session log at Claude API list prices, subagents included. On a Pro or Max plan you aren't billed per token, so this shows what the session would cost through the API.${unpriced}`;
   return `
     <div class="stats">${tiles.join('')}</div>
     <details class="cost-breakdown">
@@ -6202,7 +6252,7 @@ function renderStats(u: UsageSummary, keepWarm = false): string {
         <tbody>${table}</tbody>
         <tfoot><tr><td>Total</td><td></td><td>${formatUsd(u.cost)}</td></tr></tfoot>
       </table>
-      <p class="note">Estimated from the token counts in the session log at Claude API list prices, subagents included. On a Pro or Max plan you aren't billed per token, so this shows what the session would cost through the API.${unpriced}</p>
+      <p class="note">${note}</p>
     </details>`;
 }
 
@@ -6259,8 +6309,11 @@ function stripItems(session: SessionInfo, keepWarm = false): string[] {
   }
   if (u) {
     const t = u.tokens;
-    items.push(figure('credit-card', 'Cost at Claude API prices', formatUsd(u.cost)));
-    items.push(figure('symbol-numeric', 'Tokens in and out', `${formatTokens(t.input + t.cacheWrite5m + t.cacheWrite1h + t.cacheRead)} in · ${formatTokens(t.output)} out`));
+    items.push(figure('credit-card', u.pricing === 'copilot' ? 'Estimated cost, from the AI credits Copilot CLI logged' : 'Cost at Claude API prices', formatUsd(u.cost)));
+    const input = t.input + t.cacheWrite5m + t.cacheWrite1h + t.cacheRead;
+    if (u.pricing !== 'copilot' || input + t.output > 0) {
+      items.push(figure('symbol-numeric', 'Tokens in and out', `${formatTokens(input)} in · ${formatTokens(t.output)} out`));
+    }
   }
   return items;
 }
@@ -6381,7 +6434,7 @@ export function renderSideSections(ins: SessionInsights, cwd: string, progress?:
     const t = p.turn;
     const took = t?.durationMs !== undefined ? formatDuration(t.durationMs) : '';
     const stats = t
-      ? `<span class="side-cost" title="${t.requests} request${t.requests === 1 ? '' : 's'}, ${formatTokens(t.outputTokens)} output tokens${took ? `, took ${took}` : ''}">${formatUsd(t.cost)}${took ? `<span> · ${took}</span>` : ''}</span>`
+      ? `<span class="side-cost" title="${t.requests} request${t.requests === 1 ? '' : 's'}, ${formatTokens(t.outputTokens)} output tokens${took ? `, took ${took}` : ''}${t.pricing === 'copilot' ? '. Estimated cost, from the AI credits Copilot CLI logged' : ''}">${formatUsd(t.cost)}${took ? `<span> · ${took}</span>` : ''}</span>`
       : '';
     const bar = t && maxCost > 0 ? `<span class="side-bar"><span data-fill="${(t.cost / maxCost).toFixed(4)}"></span></span>` : '';
     const text = escapeHtml(p.text.replace(/\s+/g, ' ').slice(0, 140));

@@ -167,21 +167,18 @@
       </div>`;
   }
 
+  /** How the cost is labelled, by the sources shown (media/costLabel.js). */
+  function costLabel() {
+    return window.SessionsCostLabel.costLabel(state.shownSources || (state.sources || []).filter((x) => x.on).map((x) => x.id));
+  }
+
   function renderKpis(o) {
     const t = o.totals;
     const perDay = t.activeDays ? t.cost / t.activeDays : 0;
-    // Only Claude Code logs record token usage, so with other sources shown the cost covers part of the sessions.
-    const mixed = (state.sources || []).some((x) => x.on && x.id !== 'claude');
+    const cost = costLabel();
     return `
       <section class="kpis">
-        ${kpi(
-          mixed ? 'Cost <span class="muted">Claude only</span>' : 'Cost',
-          money(t.cost),
-          t.activeDays ? `${money(perDay)} per active day` : '',
-          mixed
-            ? 'What the Claude Code sessions would cost at Claude API prices, subagents included. GitHub Copilot CLI and VS Code Chat logs record no token usage, so they count as $0.'
-            : 'What these sessions would cost at Claude API prices, subagents included',
-        )}
+        ${kpi(cost.label, money(t.cost), t.activeDays ? `${money(perDay)} per active day` : '', cost.title)}
         ${kpi('Sessions', count(t.sessions), t.sessions ? `${money(t.sessions ? t.cost / t.sessions : 0)} each on average` : '')}
         ${kpi('Prompts', count(t.prompts), t.sessions ? `${(t.prompts / t.sessions).toFixed(1)} per session` : '', 'Prompts you typed in these sessions')}
         ${kpi('Projects', count(t.projects), '')}
@@ -231,7 +228,7 @@
       <section class="card chart-card">
         <div class="card-head">
           <h2>Cost per ${unit}</h2>
-          <span class="muted">at Claude API prices</span>
+          <span class="muted">${esc(costLabel().sub)}</span>
           <span class="spacer"></span>
           <span class="muted seg-label">Color by</span>
           <div class="segmented small" role="radiogroup" aria-label="Color bars by">

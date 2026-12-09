@@ -90,7 +90,80 @@ that the log does not keep. `--stream on` (the default) adds the deltas. What th
 | `result` | Last line: `sessionId`, `exitCode`, and usage totals that are running totals for the session, not this turn. |
 
 Everything else (`session.mcp_*`, `session.skills_loaded`, `model.call_*`, `session.usage_checkpoint`,
-`assistant.idle`, ...) is skipped, as is any type the chat does not know and any line that is not JSON.
+`assistant.idle`, ...) is skipped, as is any type the chat does not know and any line that is not JSON. The usage the
+log records is read from `events.jsonl` afterwards, as for any session (next section).
+
+## Usage records (SA-340)
+
+`src/copilotUsage.ts` reads a session's tokens and an estimated cost from three record types in `events.jsonl`.
+`parseCopilotSession` gives the result as `info.usage` (a `UsageSummary` with `pricing: 'copilot'`), and
+`parseCopilotTranscript` sets each typed prompt's `turn`. Checked on the eight local sessions (keys and numbers only)
+from Copilot CLI 1.0.92, 1.0.93 and 1.0.122, with 1.0.123 on the PATH, against GitHub's models-and-pricing docs.
+
+| Log | `session.usage_record` | `session.usage_checkpoint` | `session.shutdown` |
+|---|---|---|---|
+| 1.0.92 | none | yes | totals at the top level: `totalPremiumRequests`, `totalNanoAiu`, `tokenDetails`, `modelMetrics`, `currentModel`, `currentTokens` |
+| started on 1.0.93, resumed later | yes, but none in the first segment | yes | the same, plus `accountingSnapshot` after the first segment |
+| 1.0.122 | yes, the main agent's and subagents' | yes | the same, with `accountingSnapshot` |
+
+**`session.usage_record`**, one per API request, under `data.usage`:
+
+- `model`, `initiator` (`user`, `agent`, `sub-agent`), `interactionType` (`conversation-agent`, `conversation-subagent`).
+  A subagent's request also has `agentId` on the record and its own `accounting.sourceSessionId`. Subagents have no
+  `session-state` folder of their own, so nothing is counted in two sessions.
+- `inputTokens` is the whole prompt, cache reads and writes included. Uncached input is `inputTokens - cacheReadTokens -
+  cacheWriteTokens`, which equals the `input` row of `tokenDetails`. `outputTokens`, `reasoningTokens`.
+- `copilotUsage.totalNanoAiu`: what the request cost in nano AI credits (1e9 per AI credit). GitHub prices an AI credit
+  at $0.01, so dollars are `nanoAiu / 1e11`. `copilotUsage.tokenDetails[]` has one row per token type (`input`,
+  `cache_read`, `cache_write`, `output`) with `tokenCount` and the rate (`costPerBatch` nanoAiu per `batchSize` tokens);
+  the rows add up to `totalNanoAiu`. Two requests were checked against the published per-token rates and matched exactly.
+- `cost` is the premium-request multiplier, not money: 1 on every request seen, the agent's and subagents' included.
+  Premium requests are the sum of `cost` over `initiator: "user"` requests, which matches `totalPremiumRequests`.
+- `maxPromptTokens`, the model's prompt limit (the Context tile's limit). `cacheExpiresAt`, about the send time plus
+  the cache's lifetime; absent on a request that used no cache, and on the subagent requests seen.
+- `reasoningEffort`, `duration`, `accounting { sourceSessionId, sequence, usageId }`.
+
+The logged rate is not always what GitHub bills: one model was logged at its list rate while the docs gave a
+promotional rate, and the docs' discounts for Auto and Fusion are not in the figure. So the figure is shown as
+**Estimated cost**, with a note that plan allowances, promotional prices and discounts are not taken off.
+
+**`session.usage_checkpoint`**: `totalNanoAiu` and `totalPremiumRequests`, running totals for the whole session across
+resumes, and `modelCacheState[] { modelId, cacheExpiresAt, cacheTtlSeconds }` (1800 seconds on every log seen). On the
+1.0.122 session the records' nanoAiu, subagents included, add up exactly to the last checkpoint. On the session started
+on 1.0.93, the checkpoint is above the records by exactly the first segment's checkpoint.
+
+**`session.shutdown`**: the same running totals, plus `tokenDetails { input, cache_read, cache_write, output }` and
+`modelMetrics` per model (`requests { count, cost }`, `totalNanoAiu`). On 1.0.93 and later these grow across resumes.
+
+How they are combined:
+
+- Records are counted once, keyed by `accounting.sourceSessionId` and `sequence`, else `usageId`, else the record `id`.
+  No record seen was repeated or carried `checkpoint: true`; the key is there in case one is.
+- A checkpoint or shutdown total above what the records so far add up to is a stretch of the log with no records (a
+  1.0.92 log, or a 1.0.93 first segment): the difference is added as a gap. Credits from the checkpoint or shutdown,
+  tokens from the shutdown's `tokenDetails`, requests from `modelMetrics`. A gap's cost goes on the model the checkpoint
+  names, or the one whose `modelMetrics` total is furthest above what it has counted, and shows as **Not split by type**
+  in the breakdown. A total below what is counted adds nothing, so nothing counts twice.
+- **Risk:** no 1.0.92 log on this machine was resumed, so it is not known whether a 1.0.92 shutdown's totals are for the
+  session or for one segment. If they are per segment, a resumed 1.0.92 session undercounts (each later segment's total
+  sits below what is already counted). It never double counts.
+- **Order:** the gap fill assumes a checkpoint comes after the per-request records it totals, as in every log checked
+  (on the 1.0.122 and 1.0.93 sessions, the records up to each checkpoint add up to it, less the first segment's gap). If
+  a future CLI wrote the checkpoint first, the request it already includes would be added as a gap at the checkpoint and
+  then again from its own record, so it would count twice.
+- A log with no records, and totals of zero or none, has no usage: the session shows no figures rather than $0.
+- Per prompt: the main agent's requests from a typed prompt to the next one, with the time from the prompt to the last
+  main `assistant.message` or `assistant.turn_end`. Subagent requests are left out, as for Claude Code. A prompt whose
+  requests fall in a gap gets no figure.
+- Context: the last main request's `inputTokens` against its `maxPromptTokens`. Cache: the later of that request's
+  `cacheExpiresAt` and the checkpoint's `modelCacheState` for its model, less the TTL, gives the last-request time.
+- Not used: `aiCreditsStatus`, `currentTokens`, `systemTokens`, `conversationTokens`, `toolDefinitionsTokens`,
+  `codeChanges`, `accountingSnapshot`, `promptCacheBreakState`.
+- The chat's `result` line carries the session's running `usage.premiumRequests`; the chat does not read it for figures.
+
+What a Copilot CLI session's usage does not change: the Claude API month spend (`monthly` is empty, and `monthSpend`
+counts Claude Code sessions only), keep-warm (Claude Code only), the message box's handoff suggestion (`composerData`
+reads context and cache for Claude Code sessions only), and the 1M model pick (`peakContext` is not set).
 
 ## What the search filters read from the log (SA-337)
 

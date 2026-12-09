@@ -1,7 +1,8 @@
 // The other-tools area: README's "GitHub Copilot CLI and VS Code Chat sessions too". A Copilot CLI session and a VS Code
 // Chat session in the sidebar with their tool marked, read in the transcript view, found by search, and what Resume,
-// Continue and Chat here offer for them (and do not). The chat itself is the `chat` area's; here it is only checked to
-// be offered. See docs/dev/e2e.md for how to add a scenario.
+// Continue and Chat here offer for them (and do not); and a second Copilot CLI session whose log records its usage, for
+// the estimated cost. The chat itself is the `chat` area's; here it is only checked to be offered. See docs/dev/e2e.md
+// for how to add a scenario.
 //
 // The two sessions are synthetic, in the record shapes of test/fixtures/copilot-cli and test/fixtures/vscode-chat, and
 // written by `seed` into the sandbox before VS Code starts. They show beside every other area's sessions, so the
@@ -112,14 +113,94 @@ function writeVsCodeChat(s, folder) {
   utimesSync(file, new Date(t(105)), new Date(t(105)));
 }
 
-/** Writes both sessions into the sandbox. Run by the runner once, before VS Code starts. */
+// A Copilot CLI session whose log records what each request used and cost (SA-340), in the record shapes of
+// test/fixtures/copilot-cli-usage. Its title and text avoid "otools", so the scenarios above that search for that word
+// still find their two sessions alone.
+const USAGE = 'e2e0070a-0000-4000-8000-000000000003';
+const USAGE_TITLE = 'Ousage Copilot estimate check';
+const USAGE_PROMPTS = ['Ousage first question about the parser', 'Ousage now split the reader in two'];
+/** Copilot's logged rates for the model, in nano AI credits per million tokens: $3, $0.30, $3.75 and $15. */
+const USAGE_RATES = { input: 3e11, cache_read: 3e10, cache_write: 3.75e11, output: 1.5e12 };
+/** The requests: [second, initiator, prompt tokens, cache reads, cache writes, output, subagent]. */
+const USAGE_CALLS = [
+  [10, 'user', 120_000, 100_000, 0, 2_000, false],
+  [70, 'user', 150_000, 140_000, 0, 4_000, false],
+  [80, 'sub-agent', 50_005, 0, 50_000, 1_000, true],
+  [95, 'agent', 160_000, 150_000, 0, 1_000, false],
+];
+const usageNano = ([, , input, read, write, output]) =>
+  ((input - read - write) * USAGE_RATES.input + read * USAGE_RATES.cache_read + write * USAGE_RATES.cache_write + output * USAGE_RATES.output) / 1e6;
+/** What the header should show: dollars are nano AI credits / 1e11. */
+const USAGE_USD = USAGE_CALLS.reduce((n, c) => n + usageNano(c), 0) / 1e11;
+const USAGE_SUB_USD = usageNano(USAGE_CALLS[2]) / 1e11;
+/** Per prompt, the main agent's requests only: the first prompt's one, then the second's two (the subagent's left out). */
+const USAGE_TURN_USD = [usageNano(USAGE_CALLS[0]) / 1e11, (usageNano(USAGE_CALLS[1]) + usageNano(USAGE_CALLS[3])) / 1e11];
+
+function writeCopilotUsage(s, folder) {
+  const dir = path.join(s.copilot, 'session-state', USAGE);
+  mkdirSync(dir, { recursive: true });
+  const start = NOW - DAY;
+  const at = (sec) => new Date(start + sec * 1000).toISOString();
+  let n = 0;
+  const rec = (sec, type, data, extra = {}) => ({ type, data, id: `ou${String(++n).padStart(4, '0')}`, timestamp: at(sec), ...extra });
+  let seq = 0;
+  const call = ([sec, initiator, input, read, write, output, sub]) => {
+    const counts = { input: input - read - write, cache_read: read, cache_write: write, output };
+    const tokenDetails = Object.entries(counts).map(([tokenType, tokenCount]) => ({ batchSize: 1_000_000, costPerBatch: USAGE_RATES[tokenType], tokenCount, tokenType, model: 'claude-sonnet-4.5' }));
+    const usage = {
+      accounting: { sourceSessionId: sub ? 'ousage-sub' : USAGE, sequence: sub ? 1 : ++seq, usageId: `ousage-${sec}` },
+      model: 'claude-sonnet-4.5',
+      initiator,
+      aiCreditsStatus: 'complete',
+      copilotUsage: { tokenDetails, totalNanoAiu: usageNano([sec, initiator, input, read, write, output]) },
+      cost: 1,
+      duration: 3000,
+      inputTokens: input,
+      outputTokens: output,
+      cacheReadTokens: read,
+      cacheWriteTokens: write,
+      interactionType: sub ? 'conversation-subagent' : 'conversation-agent',
+      maxPromptTokens: 168_000,
+      ...(sub ? {} : { cacheExpiresAt: at(sec + 1800), reasoningEffort: 'medium' }),
+    };
+    return rec(sec, 'session.usage_record', { apiCallIdFromUsageId: true, usage }, sub ? { agentId: 'ousage-agent' } : {});
+  };
+  const total = USAGE_CALLS.reduce((t, c) => t + usageNano(c), 0);
+  const records = [
+    rec(0, 'session.start', { sessionId: USAGE, version: 1, producer: 'copilot-agent', copilotVersion: '1.0.122', selectedModel: 'claude-sonnet-4.5', context: { cwd: folder } }),
+    rec(5, 'user.message', { content: USAGE_PROMPTS[0] }),
+    rec(10, 'assistant.message', { messageId: 'm1', content: 'The parser reads one line at a time.', toolRequests: [] }),
+    call(USAGE_CALLS[0]),
+    rec(20, 'assistant.turn_end', { turnId: '0' }),
+    rec(60, 'user.message', { content: USAGE_PROMPTS[1] }),
+    rec(70, 'assistant.message', { messageId: 'm2', content: '', toolRequests: [{ toolCallId: 'call_t', name: 'task', arguments: { prompt: 'Read the reader' }, type: 'function' }] }),
+    call(USAGE_CALLS[1]),
+    rec(75, 'user.message', { content: 'Read the reader', source: 'agent-ousage-agent' }, { agentId: 'ousage-agent' }),
+    rec(80, 'assistant.message', { messageId: 's1', content: 'Read it.', toolRequests: [] }, { agentId: 'ousage-agent' }),
+    call(USAGE_CALLS[2]),
+    rec(90, 'tool.execution_complete', { toolCallId: 'call_t', success: true, result: { content: 'Read it.' } }),
+    rec(95, 'assistant.message', { messageId: 'm3', content: 'Split into a reader and a writer.', toolRequests: [] }),
+    call(USAGE_CALLS[3]),
+    rec(101, 'assistant.turn_end', { turnId: '1' }),
+    rec(102, 'session.usage_checkpoint', { totalNanoAiu: total, totalPremiumRequests: 2, modelCacheState: [{ modelId: 'claude-sonnet-4.5', cacheExpiresAt: at(1895), cacheTtlSeconds: 1800 }] }),
+  ];
+  const file = path.join(dir, 'events.jsonl');
+  writeFileSync(file, records.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  writeFileSync(path.join(dir, 'workspace.yaml'), [`id: ${USAGE}`, `cwd: ${folder}`, `summary: "${USAGE_TITLE}"`, `created_at: ${at(0)}`, `updated_at: ${at(102)}`, ''].join('\n'));
+  utimesSync(file, new Date(start + 102_000), new Date(start + 102_000));
+}
+
+/** Writes the sessions into the sandbox. Run by the runner once, before VS Code starts. */
 function seed(s) {
   const cli = path.join(s.dir, 'work', 'otools-cli');
   const chat = path.join(s.dir, 'work', 'otools-chat');
+  const usage = path.join(s.dir, 'work', 'ousage-cli');
   mkdirSync(cli, { recursive: true });
   mkdirSync(chat, { recursive: true });
+  mkdirSync(usage, { recursive: true });
   writeCopilot(s, cli);
   writeVsCodeChat(s, chat);
+  writeCopilotUsage(s, usage);
 }
 
 // ---------- steps ----------
@@ -235,6 +316,7 @@ async function cardMenu(ctx, side, id, label) {
 }
 
 const text = async (frame, selector) => frame.$$eval(selector, (els) => els.map((e) => (e.textContent || '').replace(/\s+/g, ' ').trim()));
+const clean = (t) => (t || '').replace(/\s+/g, ' ').trim();
 const toastText = (ctx) => ctx.page.locator('.notifications-toasts .notification-toast').allTextContents().then((t) => t.join('\n'));
 const has = async (frame, selector) => (await frame.$(selector)) !== null;
 
@@ -342,6 +424,61 @@ const scenarios = [
           for (const cmd of ['rename', 'openInClaudeCode']) assert(!(await has(frame, `[data-cmd="${cmd}"]`)), `the page offers ${cmd}`);
         } finally {
           await closeTab(ctx.page, COPILOT_TITLE);
+        }
+      });
+    },
+  },
+  {
+    // SA-340: a Copilot CLI session's tokens and estimated cost, from the AI credits its log records.
+    name: 'other-tools-copilot-usage-header',
+    prompt: 'E2E other tools copilot usage header',
+    async run(ctx) {
+      const usd = (v) => `$${v.toFixed(2)}`;
+      await withEveryTool(ctx, async (side) => {
+        await searchShows(side, 'source:copilot ousage', [USAGE]);
+        // The card's cost tag says it is an estimate.
+        const tag = side.locator(`${cardSel(USAGE)} .tag`, { has: side.locator('.codicon-credit-card') });
+        assert(clean(await tag.textContent()) === usd(USAGE_USD), `the card's cost reads ${await tag.textContent()}`);
+        assert((await tag.getAttribute('data-tip')).startsWith('Estimated cost, from the AI credits Copilot CLI logged'), `the card's cost tag says ${await tag.getAttribute('data-tip')}`);
+        const frame = await open(ctx, side, USAGE, USAGE_TITLE);
+        try {
+          await waitFor('the usage tiles to show', async () => (await frame.$$('.hero .stat')).length >= 3);
+          const tiles = await frame.$$eval('.hero .stat', (els) =>
+            els.map((e) => ({
+              label: (e.querySelector('.stat-label')?.textContent || '').replace(/\s+/g, ' ').trim(),
+              value: (e.querySelector('.stat-value')?.textContent || '').replace(/\s+/g, ' ').trim(),
+              sub: (e.querySelector('.stat-sub')?.textContent || '').replace(/\s+/g, ' ').trim(),
+            })),
+          );
+          const byLabel = Object.fromEntries(tiles.map((t) => [t.label, t]));
+          assert(!byLabel['Cost at API prices'], 'the cost is labelled at Claude API prices');
+          const cost = byLabel['Estimated cost'];
+          assert(cost, `no Estimated cost tile: ${JSON.stringify(tiles)}`);
+          assert(cost.value === usd(USAGE_USD), `the estimate reads ${cost.value}, not ${usd(USAGE_USD)}`);
+          const credits = (USAGE_USD * 100).toFixed(2);
+          const sub = `${credits} AI credits · 4 requests · 2 premium requests · ${usd(USAGE_SUB_USD)} subagents`;
+          assert(cost.sub === sub, `under the estimate: "${cost.sub}", not "${sub}"`);
+          assert(byLabel.Tokens?.value === '480k in · 8k out', `the Tokens tile reads ${byLabel.Tokens?.value}`);
+          assert(byLabel.Context?.value === '160k / 168k', `the Context tile reads ${byLabel.Context?.value}`);
+          assert(/30-minute cache/.test(byLabel['Prompt cache']?.sub ?? ''), `the cache tile reads ${byLabel['Prompt cache']?.sub}`);
+          // The breakdown: Copilot's token types, and the note that this is not a bill.
+          await frame.click('details.cost-breakdown summary');
+          await waitFor('the breakdown to open', () => frame.$eval('details.cost-breakdown', (d) => d.open));
+          const rows = await text(frame, 'details.cost-breakdown tbody td:first-child');
+          assert(rows.join('|') === 'Input|Cache writes|Cache reads|Output', `the breakdown's rows read ${rows.join('|')}`);
+          assert(clean(await frame.textContent('details.cost-breakdown tfoot')).endsWith(usd(USAGE_USD)), 'the breakdown total is not the estimate');
+          const note = clean(await frame.textContent('details.cost-breakdown .note'));
+          assert(note.includes('1 AI credit = $0.01') && note.includes('this is not your bill'), `the note reads ${note}`);
+          // Each prompt's cost and time: the main agent's requests only.
+          const chips = await text(frame, '.msg.user .turn-chip');
+          const want = [`${usd(USAGE_TURN_USD[0])} · 15s`, `${usd(USAGE_TURN_USD[1])} · 41s`];
+          assert(chips.join('|') === want.join('|'), `the prompts' chips read ${chips.join('|')}, not ${want.join('|')}`);
+          const tip = await frame.getAttribute('.msg.user .turn-chip', 'data-tip');
+          assert(tip.includes('Subagents not included') && tip.includes('Estimated from the AI credits Copilot CLI logged'), `the chip's tooltip reads ${tip}`);
+          // No keep-warm: that refreshes Claude Code's cache only.
+          assert(!(await has(frame, '[data-keep-warm]')), 'the cache tile offers keep-warm');
+        } finally {
+          await closeTab(ctx.page, USAGE_TITLE);
         }
       });
     },

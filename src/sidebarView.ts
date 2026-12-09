@@ -30,7 +30,7 @@ export interface CardData {
   model?: string;
   prNumber?: number;
   prRepository?: string;
-  /** Cost at Claude API prices (USD). */
+  /** Cost at Claude API prices (USD); for Copilot CLI, the estimate from its logged AI credits. */
   cost?: number;
   /** Context window fill at the last request, 0–1. */
   context?: number;

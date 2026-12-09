@@ -813,7 +813,7 @@ test('bundled extension activates, fills the sidebar, and renders a transcript',
     vscode.workspace.workspaceFolders = [];
 
     // Assets referenced by the webviews must exist on disk.
-    for (const f of ['media/sidebar.js', 'media/sidebar.css', 'media/transcript.js', 'media/transcript.css', 'media/overview.js', 'media/overview.css', 'media/tooltip.js', 'media/tooltip.css', 'node_modules/@vscode/codicons/dist/codicon.css', 'node_modules/@vscode/codicons/dist/codicon.ttf']) {
+    for (const f of ['media/sidebar.js', 'media/sidebar.css', 'media/transcript.js', 'media/transcript.css', 'media/overview.js', 'media/costLabel.js', 'media/overview.css', 'media/tooltip.js', 'media/tooltip.css', 'node_modules/@vscode/codicons/dist/codicon.css', 'node_modules/@vscode/codicons/dist/codicon.ttf']) {
       assert.ok(fs.existsSync(path.join(extDir, f)), `${f} exists`);
     }
   } finally {
@@ -1514,6 +1514,21 @@ test('Copilot CLI and VS Code Chat sessions: source chips, filters, search, tran
     assert.match(prompt, /^I'm continuing work from an earlier GitHub Copilot CLI session/);
     assert.match(prompt, /## Copilot's last reply\nHello!/);
     state.extensions = undefined;
+
+    // The overview labels its cost by the sources counted in the projects it shows, not by every source present.
+    await state.commands['claudeSessions.openOverview']();
+    const overview = state.panels[state.panels.length - 1];
+    assert.match(overview.webview.html, /src="[^"]*costLabel\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*tooltip\.js"/);
+    const overviewState = () => state.panelPosts.filter((m) => m.type === 'state' && m.overview).pop();
+    overview.onMessage({ type: 'ready', range: 0, scope: 'all' });
+    assert.deepEqual(overviewState().shownSources, ['claude', 'copilot-cli', 'vscode-chat']);
+    const keyOf = (re) => overviewState().overview.allProjects.find((p) => re.test(p.name))?.key;
+    overview.onMessage({ type: 'setFilters', range: 0, scope: 'pick', projects: [keyOf(/^repo$/)] });
+    assert.deepEqual(overviewState().shownSources, ['claude'], 'only the Claude Code project is shown');
+    overview.onMessage({ type: 'setFilters', range: 0, scope: 'pick', projects: [keyOf(/^repo$/), keyOf(/^site$/)] });
+    assert.deepEqual(overviewState().shownSources, ['claude', 'vscode-chat']);
+    overview.onMessage({ type: 'setFilters', range: 0, scope: 'all', sources: ['claude', 'copilot-cli'] });
+    assert.deepEqual(overviewState().shownSources, ['claude', 'copilot-cli'], 'a source turned off is not counted');
     assert.deepEqual(state.errors, []);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -11827,5 +11842,52 @@ process.stdin.on('end', () => {
   } finally {
     cp.spawn = realSpawn;
     await stopStandInsAndRemove(root, spawned);
+  }
+});
+
+test('a Copilot CLI session shows its estimated cost on the card and in the header, with no keep-warm or handoff nudge (SA-340)', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-copilot-usage-'));
+  const projectsDir = path.join(root, 'claude');
+  const copilotDir = path.join(root, 'copilot');
+  try {
+    fs.mkdirSync(projectsDir, { recursive: true });
+    // The usage fixture, moved so its last request was a minute ago and its prompt cache is still warm.
+    const base = Date.parse('2026-11-20T10:01:20.000Z');
+    const shift = Date.now() - 60 * 1000 - base;
+    const text = fs
+      .readFileSync(path.join(__dirname, 'fixtures', 'copilot-cli-usage', 'records.jsonl'), 'utf8')
+      .replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z/g, (t) => new Date(Date.parse(t) + shift).toISOString())
+      .replace(/\/work\/demo/g, root.replace(/\\/g, '/'));
+    const id = '5c0a1e2f-3b4d-4e6f-8a9b-0c1d2e3f4a5b';
+    fs.mkdirSync(path.join(copilotDir, 'session-state', id), { recursive: true });
+    fs.writeFileSync(path.join(copilotDir, 'session-state', id, 'events.jsonl'), text);
+    const state = { projectsDir, config: { copilotDir, vscodeUserDir: path.join(root, 'none') }, providers: {}, commands: {}, panels: [], panelPosts: [], errors: [], terminals: [] };
+    const { last } = await activateWithSidebar(state);
+    const card = last('state').groups.flatMap((g) => g.sessions).find((c) => c.source === 'copilot-cli');
+    assert.ok(card, 'the Copilot CLI session is listed');
+    assert.ok(Math.abs(card.cost - 0.00485475) < 1e-12);
+    assert.ok(card.cacheExpires > Date.now(), 'the card knows the cache is warm');
+    assert.equal(card.canKeepWarm, undefined, 'no keep-warm for Copilot CLI');
+
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: card.id });
+    const html = state.panels.at(-1).webview.html;
+    assert.match(html, /Estimated cost/);
+    assert.match(html, /0\.49 AI credits · 5 requests · 2 premium requests/);
+    assert.match(html, /Not split by type/);
+    assert.match(html, /this is not your bill/);
+    assert.doesNotMatch(html, /Cost at API prices|Cost at Claude API prices/);
+    assert.match(html, /30-minute cache/);
+    assert.doesNotMatch(html, /data-keep-warm=/);
+    // The per-prompt chip on the second prompt: the main agent's three requests only.
+    assert.match(html, /class="turn-chip" title="Answering this prompt: 3 requests[^"]*Estimated from the AI credits Copilot CLI logged/);
+    // The message box takes no handoff hint from a Copilot CLI session's context or cache.
+    const attr = html.match(/data-composer="([^"]*)"/)[1];
+    const box = JSON.parse(attr.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&'));
+    assert.equal(box.cacheExpires, 0);
+    assert.equal(box.contextTokens, 0);
+    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
+    assert.deepEqual(state.errors, []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });

@@ -26,10 +26,11 @@ In the search box, `source:copilot` or `-source:chat` does the same for one sear
 
 To chat with a Copilot CLI session in its transcript tab, see [Chat with a Copilot CLI session](chat-here.md#chat-with-a-copilot-cli-session).
 
+A Copilot CLI session shows its tokens and an estimated cost, from the AI credits its log records, wherever a Claude Code session shows its usage and cost. See [Copilot CLI sessions](usage-and-cost.md#copilot-cli-sessions). VS Code Chat logs record no token usage, so a VS Code chat shows none, and the [Overview](usage-and-cost.md#the-overview) labels its cost **VS Code Chat not counted** while those sessions are shown. The Overview has its own source chips.
+
 ## What's for Claude Code only
 
 - **Open in Claude Code Chat**.
-- The usage and cost figures. Copilot logs record no token usage, so the [Overview](usage-and-cost.md#the-overview) labels its cost **Claude only** when other tools are shown. The Overview has its own source chips.
 - Keep warm and renaming.
 - Images in transcripts.
 
