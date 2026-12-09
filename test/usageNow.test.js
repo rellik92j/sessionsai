@@ -48,6 +48,71 @@ test('usage-now: rate_limits_available false, or no figures, gives no line', asy
   assert.equal(usageLine(undefined, NOW), undefined);
 });
 
+// A synthetic get_usage `response` for a seat billed by usage (no plan windows), in the shape Claude Code sends; the
+// figures are made up.
+const seatReply = ({ spend = true, extra = true, enabled = true } = {}) => ({
+  subscription_type: 'enterprise',
+  rate_limits_available: true,
+  rate_limits: {
+    five_hour: null,
+    seven_day: null,
+    limits: [],
+    ...(spend
+      ? {
+          spend: {
+            used: { amount_minor: 1234, currency: 'USD', exponent: 2 },
+            limit: { amount_minor: 10000, currency: 'USD', exponent: 2 },
+            percent: 12.34,
+            enabled,
+          },
+        }
+      : {}),
+    ...(extra ? { extra_usage: { used_credits: 1234, monthly_limit: 10000, utilization: 12.34, is_enabled: enabled, currency: 'USD' } } : {}),
+  },
+});
+
+test('usage-now: a seat with no windows and its spend on gives the spend line, from spend or from extra_usage alone', async () => {
+  const { usageLine, earliestReset } = await load();
+  assert.equal(usageLine(seatReply(), NOW), 'Usage spend: $12.34 of $100.00 this month (12%)');
+  assert.equal(usageLine(seatReply({ spend: false }), NOW), 'Usage spend: $12.34 of $100.00 this month (12%)');
+  // The reply gives no monthly reset, so the cache keeps its plain lifetime.
+  assert.equal(earliestReset(seatReply(), NOW), undefined);
+  // No limit: the amount alone.
+  const r = seatReply({ spend: false });
+  delete r.rate_limits.extra_usage.monthly_limit;
+  assert.equal(usageLine(r, NOW), 'Usage spend: $12.34 this month');
+});
+
+test('usage-now: a seat with no windows and its spend off gives no line, and a reason that says so', async () => {
+  const { usageLine, noLineReason } = await load();
+  const off = seatReply({ enabled: false });
+  assert.equal(usageLine(off, NOW), undefined);
+  assert.equal(noLineReason(off), 'this login has no plan usage limits, and its usage spend is switched off');
+  assert.equal(noLineReason(seatReply({ spend: false, extra: false })), 'this login has no plan usage limits to show');
+  assert.equal(noLineReason(reply({ rate_limits_available: false })), 'this login has no plan usage limits to show');
+});
+
+test('usage-now: plan windows alone are unchanged, and extra usage that is on follows them', async () => {
+  const { usageLine } = await load();
+  const windows = 'Plan usage: 5-hour 47% (resets 07:20 UTC / Dec 4 00:20 UTC-7), weekly 36% (resets Dec 7 18:00 UTC / Dec 7 11:00 UTC-7)';
+  const plan = (extra) => {
+    const r = reply();
+    Object.assign(r.rate_limits, extra);
+    return r;
+  };
+  // A Pro plan carries both blocks with numbers while extra usage is off: no spend.
+  const off = plan({
+    spend: { used: { amount_minor: 0, currency: 'USD', exponent: 2 }, limit: { amount_minor: 2000, currency: 'USD', exponent: 2 }, percent: 0, enabled: false },
+    extra_usage: { used_credits: 0, monthly_limit: 2000, utilization: 0, is_enabled: false },
+  });
+  assert.equal(usageLine(off, NOW, 'America/Phoenix'), windows);
+  const on = plan({ extra_usage: { used_credits: 100, monthly_limit: 2000, utilization: 5, is_enabled: true, currency: 'USD' } });
+  assert.equal(usageLine(on, NOW, 'America/Phoenix'), `${windows}; usage spend $1.00 of $20.00 this month (5%)`);
+  // On, but with a disabled_reason: not shown, as the extension's chat tab decides it.
+  on.rate_limits.extra_usage.disabled_reason = 'out_of_credits';
+  assert.equal(usageLine(on, NOW, 'America/Phoenix'), windows);
+});
+
 test('usage-now: an error reply is the unavailable line, never 0%, and a failure is cached briefly', async () => {
   const { lineWithCache, unavailableLine, FAILURE_CACHE_MS } = await load();
   const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'usage-now-test-')), 'cache.json');
@@ -117,6 +182,8 @@ test('usage-now: runCheck against a stand-in process answers, errors, and cleans
          if (!l.includes('get_usage')) continue;
          const id = JSON.parse(l).request_id;
          const response = mode === 'error' ? { subtype: 'error', request_id: id, error: 'nope' }
+           : mode === 'seat' || mode === 'seat-off'
+           ? { subtype: 'success', request_id: id, response: { rate_limits_available: true, rate_limits: { five_hour: null, seven_day: null, extra_usage: { used_credits: 500, monthly_limit: 1000, utilization: 50, is_enabled: mode === 'seat' } } } }
            : { subtype: 'success', request_id: id, response: { rate_limits_available: mode === 'ok', rate_limits: { five_hour: { utilization: 10, resets_at: '2026-12-04T07:00:00Z' } } } };
          process.stdout.write(JSON.stringify({ type: 'control_response', response }) + '\\n');
          require('fs').writeFileSync(process.argv[3], process.cwd());
@@ -132,6 +199,8 @@ test('usage-now: runCheck against a stand-in process answers, errors, and cleans
   assert.match(ok.r.line, /^Plan usage: 5-hour 10% \(resets 07:00 UTC/);
   assert.deepEqual((await run('error')).r, { error: 'nope' });
   assert.match((await run('none')).r.error, /no plan usage limits/);
+  assert.deepEqual((await run('seat')).r, { line: 'Usage spend: $5.00 of $10.00 this month (50%)', resetsAt: undefined });
+  assert.match((await run('seat-off')).r.error, /usage spend is switched off/);
   // The check's folder is empty, in the temp folder, and gone once the process has exited.
   const cwd = fs.readFileSync(ok.where, 'utf8');
   assert.equal(path.dirname(cwd), fs.realpathSync(os.tmpdir()));
