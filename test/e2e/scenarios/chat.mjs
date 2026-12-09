@@ -2897,6 +2897,23 @@ const COPILOT_SCENARIOS = [
       const third = starts(ctx)[2].args;
       assert(third.includes('--model=auto') && effortOf(third).length === 0, `Auto started with ${JSON.stringify(third)}`);
       await waitFor('the third turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 3, 30_000);
+      // A typed AUTO (Other model…) is Auto too, in any case or spacing (SA-394): the chip greys out and no level goes.
+      await pickChatOption(await transcript(ctx), 'model', 'e2e-model-one');
+      await waitFor('the chip to wake up', async () => (await (await transcript(ctx)).$eval(chip, (b) => b.getAttribute('aria-disabled'))) === 'false', 5_000);
+      await pickChatOption(await transcript(ctx), 'model', ':other');
+      const box = ctx.page.locator('.quick-input-widget');
+      const input = box.locator('.quick-input-box input');
+      await waitFor('the Other model… box', async () => await box.isVisible(), 10_000, 150);
+      await input.fill(' AUTO ');
+      await ctx.page.keyboard.press('Enter');
+      await waitFor('the box to close', async () => !(await box.isVisible()), 5_000);
+      await waitFor('the chip to grey out for AUTO', async () => (await (await transcript(ctx)).$eval(chip, (b) => b.getAttribute('aria-disabled'))) === 'true', 5_000);
+      const typed = await chatPicker(await transcript(ctx), 'effort');
+      assert(/Auto picks its own effort level/.test(typed.title), `the chip for a typed AUTO: ${JSON.stringify(typed)}`);
+      await send(await transcript(ctx), 'And twelve on typed AUTO.');
+      await waitFor('a fourth turn', () => starts(ctx).length === 4, 10_000);
+      assert(effortOf(starts(ctx)[3].args).length === 0, `typed AUTO started with ${JSON.stringify(starts(ctx)[3].args)}`);
+      await waitFor('the fourth turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 4, 30_000);
     },
   },
   {
