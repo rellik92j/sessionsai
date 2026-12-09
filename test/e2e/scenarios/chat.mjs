@@ -2218,9 +2218,8 @@ const COPILOT_SCENARIOS = [
     async run(ctx) {
       const frame = await openTranscript(ctx);
       await chatHere(frame);
-      await excelClipboard(ctx);
-      const pasted = await ctrlV(ctx);
-      assert(pasted.files.includes('image/png'), `the paste carried ${JSON.stringify(pasted)}: it should have a picture`);
+      const pasted = await ctrlV(ctx, EXCEL_CLIP);
+      assert(pasted.files.includes('image/png'),`the paste carried ${JSON.stringify(pasted)}: it should have a picture`);
       await waitFor('the cells in the box as text', async () => (await composerText(ctx)) === CELLS_IN_BOX, 5_000);
       assert(!(await composerNote(ctx)), `a note showed: "${await composerNote(ctx)}"`);
       // The right-click can move the cursor; the second paste goes at the end.
@@ -2958,24 +2957,47 @@ const setClipboard = (ctx, { text, html, png }) =>
   );
 
 /** Excel's three formats for the cells a\tb / 1\t2. */
-const excelClipboard = (ctx) => setClipboard(ctx, { text: CELLS, html: '<table><tr><td>a</td><td>b</td></tr><tr><td>1</td><td>2</td></tr></table>', png: PNG });
+const EXCEL_CLIP = { text: CELLS, html: '<table><tr><td>a</td><td>b</td></tr><tr><td>1</td><td>2</td></tr></table>', png: PNG };
+const excelClipboard = (ctx) => setClipboard(ctx, EXCEL_CLIP);
 
 /**
  * Pastes with Ctrl+V in the message box, as a person would, and returns what the paste carried: its formats and the
  * types of its files. Read by a listener of the scenario's own, so a check can show the clipboard did hold a picture.
  */
-async function ctrlV(ctx) {
+async function ctrlV(ctx, clip) {
   const frame = await transcript(ctx);
-  await frame.evaluate(() => {
-    window.e2ePasted = null;
-    document.getElementById('composer-input').addEventListener(
-      'paste',
-      (e) => (window.e2ePasted = { types: [...e.clipboardData.types], files: [...e.clipboardData.files].map((f) => f.type) }),
-      { once: true, capture: true },
+  const before = await frame.$eval('#composer-input', (el) => el.value);
+  for (let attempt = 1; ; attempt++) {
+    // Written again right before the key, so a run in another worktree that wrote the clipboard since is undone.
+    await setClipboard(ctx, clip);
+    await frame.evaluate(() => {
+      window.e2ePasted = null;
+      document.getElementById('composer-input').addEventListener(
+        'paste',
+        (e) => (window.e2ePasted = { types: [...e.clipboardData.types], files: [...e.clipboardData.files].map((f) => f.type) }),
+        { once: true, capture: true },
+      );
+    });
+    await frame.press('#composer-input', 'Control+V');
+    const pasted = await waitFor('the paste to reach the box', () => frame.evaluate(() => window.e2ePasted), 5_000);
+    // The paste is the scenario's when its text and picture are there as the clipboard was written (the text type is
+    // checked only for what was written; a picture alone has none).
+    const mine = pasted.types.includes('text/plain') === Boolean(clip.text) && pasted.files.includes('image/png') === Boolean(clip.png);
+    if (mine) return pasted;
+    if (attempt === 3) throw new Error(`the paste carried ${JSON.stringify(pasted)} on each of ${attempt} tries, not the clipboard written (${Object.keys(clip).filter((k) => clip[k]).join(', ')})`);
+    console.log(`    Ctrl+V carried ${JSON.stringify(pasted)}, not the scenario's clipboard; trying again (another run may have written it)`);
+    // Put the box back as it was before the paste that went wrong.
+    await frame.$eval(
+      '#composer-input',
+      (el, value) => {
+        if (el.value !== value) {
+          el.value = value;
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+      },
+      before,
     );
-  });
-  await frame.press('#composer-input', 'Control+V');
-  return waitFor('the paste to reach the box', () => frame.evaluate(() => window.e2ePasted), 5_000);
+  }
 }
 
 /**
@@ -3383,15 +3405,13 @@ const SCENARIOS = [
     async run(ctx) {
       const frame = await openTranscript(ctx);
       await chatHere(frame);
-      await excelClipboard(ctx);
-      const pasted = await ctrlV(ctx);
-      assert(pasted.types.includes('text/plain') && pasted.files.includes('image/png'), `the paste carried ${JSON.stringify(pasted)}: it should have text and a picture`);
+      const pasted = await ctrlV(ctx, EXCEL_CLIP);
+      assert(pasted.types.includes('text/plain') &&pasted.files.includes('image/png'), `the paste carried ${JSON.stringify(pasted)}: it should have text and a picture`);
       await waitFor('the cells in the box as text', async () => (await composerText(ctx)) === CELLS_IN_BOX, 5_000);
       assert((await thumbnails(ctx)).length === 0, 'the picture of the cells was attached as well');
       assert(!(await composerNote(ctx)), `a note showed: "${await composerNote(ctx)}"`);
       // A picture with no text: attached, and the box keeps its text.
-      await setClipboard(ctx, { png: PNG });
-      const image = await ctrlV(ctx);
+      const image = await ctrlV(ctx, { png: PNG });
       assert(!image.types.includes('text/plain'), `the image-only clipboard carried ${JSON.stringify(image)}`);
       await waitFor('the picture as a thumbnail', async () => (await thumbnails(ctx)).length === 1, 5_000);
       assert((await composerText(ctx)) === CELLS_IN_BOX, `the box holds ${JSON.stringify(await composerText(ctx))}`);
