@@ -436,7 +436,7 @@ A third button, next to the model, picks the reasoning effort: **Default**, **No
 
 The button always starts on **Default**. The level the session's last reply ran at is marked **(last used)** in its list, but isn't picked for you.
 
-Which levels a model takes depends on the model, and **Auto** takes none. While the model button is on **Auto**, the effort button is greyed out and no level is passed; a level you picked before stays and applies again once you pick another model. If Copilot CLI refuses a level, for example because your own Copilot CLI model setting is Auto and the model button is on **Default**, the tab shows its error, puts your message back in the box and sets the effort button back to **Default**, so you can send again at once.
+Which levels a model takes depends on the model, and **Auto** takes none. While the model button is on **Auto**, the effort button is greyed out and no level is passed; a level you picked before stays and applies again once you pick another model. If the model button is on **Default** and the session runs on Auto, for example because your own Copilot CLI model setting is Auto, the message is sent without a level: the tab says so and sets the effort button back to **Default**. If Copilot CLI refuses a level, which can happen when each message runs in a Copilot CLI process of its own, the tab shows its error, puts your message back in the box and sets the effort button back to **Default**, so you can send again at once.
 
 ### What it needs
 

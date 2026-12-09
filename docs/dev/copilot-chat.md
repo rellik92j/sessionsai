@@ -33,6 +33,10 @@ the `~/.copilot/logs/process-*.log` files the runs wrote, all deleted afterwards
   then no `user.message`, a `session.error`, `assistant.idle` and `session.idle`; the turn fails and the message goes
   back, as in prompt mode. Auto with an effort level is applied with `reasoningEffort: null`, not refused, so the
   runtime never produces prompt mode's refused-effort error (the e2e `copilot-effort-refused` runs in the fallback).
+  So the chat does not send a level to a session that runs on Auto (Default picked, the resume's `modelState` on Auto,
+  or a new session's `session.create` reply on Auto): the turn runs with none, the effort picker goes back to Default,
+  and an info notice says why (`dropEffortOnAuto`, e2e `copilot-effort-on-auto`). Picking Auto itself already sends
+  none. A new session created with no model whose reply names no model is not caught: its level goes with it.
 - **Turn end** is `session.idle` (`aborted: true` after Stop).
 - **Permissions.** The session is opened with `permissions: { request: true }`, and the runtime asks about every tool
   call with a `permission.requested` event, **reads included**, even of a file in the session's folder (prompt mode
@@ -48,9 +52,13 @@ the `~/.copilot/logs/process-*.log` files the runs wrote, all deleted afterwards
 - **Stop.** `session.abort { sessionId }` ended a running turn in under 0.5 s with `session.idle { aborted: true }`.
   Aborted before the `user.message`, the message is dropped and never runs, so the chat puts it back in the box. If the
   turn has not ended `ABORT_WAIT_MS` (3 s) after the abort, the runtime's process tree is killed, and the next message
-  starts a new runtime. Stop while the runtime is still starting kills it at once (nothing was sent).
+  starts a new runtime. Stop while the runtime is still starting kills it at once (nothing was sent). Stop after the
+  start but before `session.send` (the resume, create or model switch still waiting for its answer) sends no abort:
+  the turn ends with the message back in the box once that answer comes, and the runtime is killed if the turn has not
+  ended `ABORT_WAIT_MS` later, so a request that never answers cannot hold up Stop It Now, End chat or window close.
 - **Close.** `session.detach` (Copilot CLI writes the log's `session.shutdown`) then `runtime.shutdown`: exit code 0
-  within 0.3 s. One that has not exited `RUNTIME_CLOSE_MS` (3 s) later is killed. Ending the chat (End chat, closing
+  within 0.3 s. The chat closes the runtime's stdin after `runtime.shutdown` too (not checked whether the real CLI
+  exits on that alone; the stand-in does). One that has not exited `RUNTIME_CLOSE_MS` (3 s) later is killed. Ending the chat (End chat, closing
   the tab, window close) shuts the runtime down once no turn runs; a turn still running is let finish or stopped just
   as a per-message turn would be, and Stop It Now (Resume, Continue in terminal while replying) aborts it first.
   `test/copilotRuntime.test.js` checks that each of these leaves no runtime process.
@@ -58,6 +66,12 @@ the `~/.copilot/logs/process-*.log` files the runs wrote, all deleted afterwards
   chat's process does, so `CopilotChat.active` is true while it is up and Continue in terminal and Resume end the chat
   first. Rename Session sees the live lock and refuses while a tab's runtime is up (SA-407).
 - `models.list` answered "Not authenticated" right after `connect` (SA-393's concern; the chat does not use it).
+- **A broken stream never ends the chat.** `FrameReader` looks for `Content-Length:` anywhere in a header block, so
+  text before a header (a stray line on stdout) is skipped. A body that is not JSON (a wrong length) is dropped, and
+  reading starts again at the next `Content-Length:` after its header. Each is logged. Chunks are joined once a frame's
+  body is all there, not on every chunk.
+- **Paths in permission requests** are compared with the session's folder as given: a path starting `~` or holding a
+  `%VAR%` counts as outside, and links and junctions are not resolved.
 
 The e2e stand-in (`test/e2e/stand-in-copilot.mjs`) speaks this protocol when started with `--headless`.
 `COPILOT_HOME/e2e-runtime-protocol.txt` sets the version it reports, so `copilot-runtime-fallback` can force the fallback.

@@ -3132,6 +3132,27 @@ const COPILOT_SCENARIOS = [
     run: (ctx) => withRuntimeProtocol(ctx, 5, () => effortRefused(ctx)),
   },
   {
+    // SA-395: the same pick on the runtime. It would take Auto and drop the level without a word, so the chat sends no
+    // level: the tab says so, the chip goes back to Default, and the message runs.
+    name: 'copilot-effort-on-auto',
+    source: COPILOT,
+    prompt: 'E2E Copilot effort on Auto in the runtime',
+    async run(ctx) {
+      const text = 'Tell me twelve lines.';
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await pickChatOption(await transcript(ctx), 'effort', 'medium');
+      await waitFor('the chip to show Medium', async () => (await chatPicker(await transcript(ctx), 'effort')).name === 'Effort: Medium', 5_000);
+      await send(await transcript(ctx), text);
+      const first = await waitEvent(ctx.s, ctx.id, 'start', undefined, 15_000);
+      assert(first.runtime && !first.args.some((a) => a.startsWith('--reasoning-effort') || a.startsWith('--model')), `started with ${JSON.stringify(first)}`);
+      await waitFor('the note in the tab', async () => /runs on Auto, which takes no reasoning effort level, so the message runs without medium/.test(await liveText(ctx)), 10_000);
+      await waitFor('the chip back on Default', async () => (await chatPicker(await transcript(ctx), 'effort')).name === 'Effort: Default', 5_000);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 30_000);
+      assert(copilotUsers(ctx).at(-1) === text, `the log has ${JSON.stringify(copilotUsers(ctx).at(-1))}`);
+    },
+  },
+  {
     // SA-395: a Copilot CLI whose runtime speaks a protocol version Chat here has not been tested with. The tab says so
     // once, the runtime goes, and every message runs in a process of its own, as before the runtime, resuming the session.
     name: 'copilot-runtime-fallback',

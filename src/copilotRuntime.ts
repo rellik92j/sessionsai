@@ -19,49 +19,94 @@ export const RUNTIME_ARGS: readonly string[] = ['--headless', '--no-auto-update'
 /** The largest frame read; anything bigger is a broken stream, not a message. */
 const MAX_FRAME_BYTES = 64 * 1024 * 1024;
 
+const LENGTH_NAME = 'Content-Length:';
+
+/** The last `Content-Length: <n>` in a header block, wherever it starts (text that is not a frame may come before it). */
+const LENGTH_FIELD = /Content-Length:[ \t]*(\d+)/gi;
+
+/** Header lines and nothing else: what may come before Content-Length in a well-formed header block. */
+const HEADER_LINES = /^(?:[!-9;-~]+:[^\r\n]*\r\n)*$/;
+
 /**
  * Splits a byte stream into JSON-RPC messages framed as `Content-Length: <n>\r\n\r\n<n bytes of JSON>`. Other header
- * lines (`Content-Type`) are ignored. A frame whose body is not JSON is skipped and reported, and reading goes on with
- * the next frame: one bad message must not end a chat. A header with no length cannot be skipped by size, so the
- * reader drops it and looks for the next header.
+ * lines (`Content-Type`) are ignored. Nothing that goes wrong in the stream ends the reading, since every later reply
+ * and event would be lost with it (one bad message must not end a chat); each is reported and dropped:
+ *
+ * - Text before a header (a stray line on stdout) is skipped: Content-Length is looked for anywhere in the header block.
+ * - A header with no length cannot be skipped by size, so it is dropped and the next header looked for.
+ * - A body that is not JSON (a wrong length, say) is dropped, and reading starts again at the next `Content-Length:`
+ *   after its header, which may lie inside the bytes the wrong length took as the body.
+ *
+ * Chunks are kept as they come while a frame's body is still short, and joined once it is all there, so a large frame
+ * arriving in many chunks costs one copy, not one per chunk.
  */
 export class FrameReader {
-  private buf = Buffer.alloc(0);
+  private chunks: Buffer[] = [];
+  private size = 0;
+  /** How many bytes the frame being read needs before parsing is worth trying again; 0 when that is not known. */
+  private need = 0;
 
   constructor(private readonly onBad: (why: string) => void = () => undefined) {}
 
   /** Adds `chunk` and returns every whole message it completes, in order. */
   push(chunk: Buffer | string): unknown[] {
-    this.buf = Buffer.concat([this.buf, typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk]);
+    const bytes = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
+    if (bytes.length === 0) {
+      return [];
+    }
+    this.chunks.push(bytes);
+    this.size += bytes.length;
+    if (this.size < this.need) {
+      return [];
+    }
+    const buf = this.chunks.length === 1 ? this.chunks[0] : Buffer.concat(this.chunks, this.size);
+    this.need = 0;
     const out: unknown[] = [];
+    let off = 0;
     for (;;) {
-      const head = this.buf.indexOf('\r\n\r\n');
+      const head = buf.indexOf('\r\n\r\n', off);
       if (head < 0) {
-        if (this.buf.length > MAX_FRAME_BYTES) {
+        if (buf.length - off > MAX_FRAME_BYTES) {
           this.onBad('a header longer than any frame; dropped');
-          this.buf = Buffer.alloc(0);
+          off = buf.length;
         }
-        return out;
+        break;
       }
-      const header = this.buf.subarray(0, head).toString('ascii');
-      const m = /(?:^|\r\n)Content-Length:\s*(\d+)\s*(?:\r\n|$)/i.exec(header);
+      const header = buf.toString('latin1', off, head);
+      let m: RegExpExecArray | null = null;
+      for (const found of header.matchAll(LENGTH_FIELD)) {
+        m = found;
+      }
       const len = m ? Number(m[1]) : NaN;
-      if (!Number.isSafeInteger(len) || len > MAX_FRAME_BYTES) {
+      if (!m || !Number.isSafeInteger(len) || len > MAX_FRAME_BYTES) {
         this.onBad(`a frame header with no usable Content-Length: ${JSON.stringify(header.slice(0, 80))}`);
-        this.buf = this.buf.subarray(head + 4);
+        off = head + 4;
         continue;
       }
-      if (this.buf.length < head + 4 + len) {
-        return out;
+      const before = header.slice(0, m.index);
+      if (!HEADER_LINES.test(before)) {
+        this.onBad(`text that is not a frame: ${JSON.stringify(before.slice(0, 80))}`);
       }
-      const body = this.buf.subarray(head + 4, head + 4 + len).toString('utf8');
-      this.buf = this.buf.subarray(head + 4 + len);
+      const start = head + 4;
+      if (buf.length < start + len) {
+        this.need = start + len - off;
+        break;
+      }
+      const body = buf.toString('utf8', start, start + len);
       try {
         out.push(JSON.parse(body));
+        off = start + len;
       } catch {
         this.onBad(`a frame that is not JSON: ${JSON.stringify(body.slice(0, 80))}`);
+        // A body too long may have taken the start of the next header with it: its tail stays, read as text before it.
+        const next = buf.indexOf(LENGTH_NAME, start);
+        off = next >= 0 ? next : Math.max(start, start + len - (LENGTH_NAME.length - 1));
       }
     }
+    const rest = buf.subarray(off);
+    this.chunks = rest.length ? [rest] : [];
+    this.size = rest.length;
+    return out;
   }
 }
 
@@ -173,7 +218,25 @@ export class CopilotRuntime {
     return { protocolVersion, version: typeof reply?.version === 'string' ? reply.version : undefined };
   }
 
+  /** Closes the runtime's stdin (end of input, as when the client goes away); nothing more is written after it. */
+  endInput(): void {
+    if (this.inputEnded) {
+      return;
+    }
+    this.inputEnded = true;
+    try {
+      this.child.stdin?.end();
+    } catch (err) {
+      this.handlers.log(`runtime stdin: ${(err as Error).message}`);
+    }
+  }
+
+  private inputEnded = false;
+
   private write(message: unknown): boolean {
+    if (this.inputEnded) {
+      return false;
+    }
     try {
       this.child.stdin?.write(frame(message));
       return !!this.child.stdin;

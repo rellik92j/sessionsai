@@ -1329,6 +1329,27 @@ export class CopilotChat implements SessionChat {
     this.opts.onEffortRefused?.(level, model);
   }
 
+  /**
+   * A runtime turn with a level and no model, on a session that runs on Auto (SA-395). Auto takes no level, and where a
+   * process per message has it refused, the runtime takes Auto and drops the level without a word. So the turn runs
+   * with none, the chat goes back to Default effort (unless another level was picked meanwhile), and the tab says so,
+   * as noteRefusedEffort does; the message itself runs.
+   */
+  private dropEffortOnAuto(level: string): void {
+    this.turnEffort = undefined;
+    if (this.effort === level) {
+      this.effort = undefined;
+    }
+    this.opts.log(`This session runs on Auto, which takes no reasoning effort: ${level} not sent; the chat is on ${this.effort ?? 'Default'} effort now.`);
+    this.live.notice(
+      `This session runs on Auto, which takes no reasoning effort level, so the message runs without ${level} and the effort picker is on ${this.effort ?? 'Default'} again. ` +
+        `Pick a model in the model picker to set a level.`,
+      'info',
+    );
+    this.opts.onEffortRefused?.(level, 'auto');
+    this.opts.onChange();
+  }
+
   private keepTail(text: string): void {
     this.tail = [...this.tail, ...text.split(/\r?\n/).filter((l) => l.trim())].slice(-5);
   }
@@ -1722,7 +1743,13 @@ export class CopilotChat implements SessionChat {
     if (!id) {
       throw new Error('session.create named no session');
     }
-    this.rtSession = { id, model, effort };
+    // A session created with no model runs on the user's own default, which may be Auto: it took no level then.
+    const onModel = model ?? (str(obj(reply?.modelState)?.modelId)?.trim() || undefined);
+    const dropped = !!effort && !!onModel && isAutoModel(onModel);
+    if (dropped) {
+      this.dropEffortOnAuto(effort);
+    }
+    this.rtSession = { id, model: onModel, effort: dropped ? undefined : effort };
     this.newId ??= id;
     this.bindNew();
     return id;
@@ -1734,6 +1761,10 @@ export class CopilotChat implements SessionChat {
    */
   private async setRuntimeModel(proc: RuntimeProc, sessionId: string): Promise<void> {
     const s = this.rtSession!;
+    if (this.turnEffort && !this.turnModel && s.model && isAutoModel(s.model)) {
+      // Default on a session that is on Auto: the runtime would switch to Auto and drop the level without a word.
+      this.dropEffortOnAuto(this.turnEffort);
+    }
     const effort = this.turnEffort;
     const want = this.turnModel ?? (effort ? s.model : undefined);
     if (!want || (want === s.model && (!effort || effort === s.effort))) {
@@ -1825,19 +1856,24 @@ export class CopilotChat implements SessionChat {
     }
   }
 
-  /** Stop on a runtime turn: `session.abort`, and the runtime killed if the turn has not ended ABORT_WAIT_MS later. */
+  /**
+   * Stop on a runtime turn: `session.abort` (once the message is sent), and the runtime killed if the turn has not ended
+   * ABORT_WAIT_MS later, sent or not.
+   */
   private abortRuntimeTurn(): void {
     const proc = this.proc;
     if (!proc || this.stopping) {
       return;
     }
     this.stopping = true;
-    if (!this.rtSent) {
-      // runtimeTurn sees `stopping` before it sends, and ends the turn there.
-      return;
+    if (this.rtSent) {
+      this.opts.log('Stopping the turn: asking the runtime to abort it.');
+      proc.rt.request('session.abort', { sessionId: this.rtSession?.id }).catch((err: Error) => this.opts.log(`session.abort: ${err.message}`));
+    } else {
+      // Nothing sent yet: runtimeTurn sees `stopping` once the request it waits on (resume, create, switchTo) answers,
+      // and ends the turn there. One that never answers is what the kill below is for.
+      this.opts.log('Stopping the turn before its message was sent.');
     }
-    this.opts.log('Stopping the turn: asking the runtime to abort it.');
-    proc.rt.request('session.abort', { sessionId: this.rtSession?.id }).catch((err: Error) => this.opts.log(`session.abort: ${err.message}`));
     this.abortTimer = this.clock.setTimeout(() => {
       if (this.proc === proc && this.busy && this.stopping) {
         this.opts.log('The turn did not end after the abort; killing the runtime.');
@@ -1860,7 +1896,12 @@ export class CopilotChat implements SessionChat {
     this.opts.log('Closing the runtime.');
     void (sessionId ? proc.rt.request('session.detach', { sessionId }) : Promise.resolve())
       .catch(() => undefined)
-      .then(() => proc.rt.request('runtime.shutdown', {}))
+      .then(() => {
+        const shutdown = proc.rt.request('runtime.shutdown', {});
+        // End of input too: one more way out for a runtime that outlives the kill timer below (the host gone first).
+        proc.rt.endInput();
+        return shutdown;
+      })
       .catch(() => undefined);
     this.clock.setTimeout(() => {
       if (!proc.exited) {
@@ -1908,9 +1949,13 @@ export class CopilotChat implements SessionChat {
   }
 }
 
-/** Whether `p` (absolute, or relative to `root`) is `root` or inside it. Case-insensitive on Windows, as path.relative is. */
-function isInFolder(root: string | undefined, p: string): boolean {
-  if (!root) {
+/**
+ * Whether `p` (absolute, or relative to `root`) is `root` or inside it. Case-insensitive on Windows, as path.relative is.
+ * A path a shell would expand (`~/…`, `%VAR%\…`) is taken as outside, since where it points is not known here. Links
+ * and junctions are not resolved.
+ */
+export function isInFolder(root: string | undefined, p: string): boolean {
+  if (!root || /^~/.test(p.trim()) || /%[^%\\/]+%/.test(p)) {
     return false;
   }
   const rel = path.relative(root, path.resolve(root, p));

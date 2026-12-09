@@ -29,9 +29,64 @@ test('a frame that is not JSON, or a header with no length, is skipped and readi
   const bad = [];
   const r = new FrameReader((why) => bad.push(why));
   const good = { jsonrpc: '2.0', id: 2, result: null };
-  const got = r.push(`Content-Length: 5\r\n\r\n{nope` + `X-Other: 1\r\n\r\n` + frame(good));
-  assert.deepEqual(got, [good]);
+  assert.deepEqual(r.push(`Content-Length: 5\r\n\r\n{nope` + frame(good)), [good]);
+  assert.equal(bad.length, 1);
+  assert.deepEqual(r.push(`X-Other: 1\r\n\r\n` + frame(good)), [good]);
   assert.equal(bad.length, 2);
+});
+
+test('text before a header, a body one byte short or one byte long: each is dropped and every later frame still reads', () => {
+  const a = { jsonrpc: '2.0', id: 1, result: 'a' };
+  const b = { jsonrpc: '2.0', id: 2, result: 'b' };
+  const c = { jsonrpc: '2.0', id: 3, result: 'c' };
+  const d = { jsonrpc: '2.0', id: 4, result: 'd' };
+  const wrongLength = (m, by) => {
+    const body = JSON.stringify(m);
+    return `Content-Length: ${Buffer.byteLength(body) + by}\r\n\r\n${body}`;
+  };
+  // A stray line on stdout before the first frame.
+  {
+    const bad = [];
+    const r = new FrameReader((why) => bad.push(why));
+    assert.deepEqual(r.push('Warning: x\n' + frame(a) + frame(b) + frame(c)), [a, b, c]);
+    assert.equal(bad.length, 1, bad.join(' | '));
+    assert.deepEqual(r.push(frame(d)), [d], 'later pushes read too');
+  }
+  // A stray line between frames, split across pushes.
+  {
+    const r = new FrameReader();
+    const bytes = frame(a) + 'npm warn something\r\n' + frame(b) + frame(c);
+    assert.deepEqual([...r.push(bytes.slice(0, 40)), ...r.push(bytes.slice(40))], [a, b, c]);
+  }
+  // One byte short: the bad frame is lost, every frame after it reads.
+  for (const by of [-1, 1]) {
+    const bad = [];
+    const r = new FrameReader((why) => bad.push(why));
+    const got = r.push(frame(a) + wrongLength(b, by) + frame(c) + frame(d));
+    assert.deepEqual(got.slice(0, 1), [a], `by ${by}`);
+    assert.deepEqual(got.slice(-2), [c, d], `by ${by}: ${JSON.stringify(got)}`);
+    assert.ok(bad.length >= 1, `by ${by}: reported`);
+    assert.deepEqual(r.push(frame(a)), [a], `by ${by}: later pushes read too`);
+  }
+  // One byte long, with the next frame only arriving later.
+  {
+    const r = new FrameReader();
+    const got = [...r.push(frame(a) + wrongLength(b, 1)), ...r.push(frame(c)), ...r.push(frame(d))];
+    assert.deepEqual(got, [a, c, d]);
+  }
+});
+
+test('a large frame in many small chunks reads back whole', () => {
+  const big = { jsonrpc: '2.0', id: 9, result: 'x'.repeat(4 * 1024 * 1024) };
+  const bytes = Buffer.from(frame(big) + frame({ jsonrpc: '2.0', id: 10, result: null }), 'utf8');
+  const r = new FrameReader();
+  const got = [];
+  for (let at = 0; at < bytes.length; at += 64 * 1024) {
+    got.push(...r.push(bytes.subarray(at, at + 64 * 1024)));
+  }
+  assert.equal(got.length, 2);
+  assert.equal(got[0].result.length, big.result.length);
+  assert.equal(got[1].id, 10);
 });
 
 // ---------- permission answers ----------
@@ -85,17 +140,19 @@ function fakeRuntime(replies = {}) {
         }
         let reply = replies[msg.method];
         if (typeof reply === 'function') {
-          reply = reply(msg.params, child);
+          reply = reply(msg.params, child, msg.id);
         }
         if (reply === 'hang') {
           continue;
         }
-        const out = reply instanceof Error ? { jsonrpc: '2.0', id: msg.id, error: { code: -32603, message: reply.message } } : { jsonrpc: '2.0', id: msg.id, result: reply ?? null };
+        const out = reply instanceof Error ? { jsonrpc: '2.0', id: msg.id, error: { code: reply.code ?? -32603, message: reply.message } } : { jsonrpc: '2.0', id: msg.id, result: reply ?? null };
         setImmediate(() => child.stdout.emit('data', Buffer.from(frame(out))));
       }
       return true;
     },
-    end() {},
+    end() {
+      child.ended = true;
+    },
     on() {},
   };
   child.kill = () => {
@@ -359,6 +416,133 @@ test('Stop It Now (Resume, Continue in terminal) and closing the tab mid-turn, o
   await settle();
   assert.equal(starting.killed, 1);
   assert.ok(ended && !chat.active);
+});
+
+test('Stop, Stop It Now and closing the tab before the send, with session.resume never answering, kill the runtime', async () => {
+  for (const how of ['interrupt', 'stopNow', 'dispose']) {
+    const child = fakeRuntime({ ...ready, 'session.resume': 'hang', 'session.send': {} });
+    const { chat, calls, fire } = makeChat(child);
+    chat.send('never sent');
+    await settle();
+    assert.deepEqual(child.methods(), ['connect', 'session.resume'], how);
+    let ended = false;
+    if (how === 'interrupt') {
+      chat.interrupt();
+    } else {
+      void (how === 'stopNow' ? chat.stopNow() : chat.dispose(0)).then(() => (ended = true));
+    }
+    await settle();
+    assert.equal(child.killed, 0, `${how}: the resume gets ABORT_WAIT_MS to answer`);
+    assert.ok(!child.methods().includes('session.abort'), `${how}: nothing to abort`);
+    fire(ABORT_WAIT_MS);
+    await settle();
+    assert.equal(child.killed, 1, `${how}: killed`);
+    assert.ok(!chat.status.busy && !chat.active && chat.pid === undefined, `${how}: nothing holds the session`);
+    assert.deepEqual(calls.unsent, ['never sent'], `${how}: the message is back in the box`);
+    assert.ok(!child.methods().includes('session.send'), `${how}: never sent`);
+    if (how !== 'interrupt') {
+      assert.ok(ended, `${how}: resolved`);
+    }
+  }
+});
+
+test('Stop before the send, with the resume answering in time: no kill, and the runtime stays', async () => {
+  let answer;
+  const child = fakeRuntime({
+    ...ready,
+    'session.resume': (p, c, id) => {
+      answer = () => c.stdout.emit('data', Buffer.from(frame({ jsonrpc: '2.0', id, result: {} })));
+      return 'hang';
+    },
+    'session.send': {},
+  });
+  const { chat, calls, fire } = makeChat(child);
+  chat.send('stopped early');
+  await settle();
+  chat.interrupt();
+  answer();
+  await settle();
+  fire(ABORT_WAIT_MS);
+  await settle();
+  assert.equal(child.killed, 0);
+  assert.deepEqual(calls.unsent, ['stopped early']);
+  assert.ok(chat.active && !chat.status.busy);
+  assert.ok(!child.methods().includes('session.send'));
+});
+
+test('closing the runtime ends its stdin after runtime.shutdown; one that still does not exit is killed', async () => {
+  const child = fakeRuntime({ ...ready, 'session.resume': {}, 'session.send': {}, 'session.detach': {}, 'runtime.shutdown': 'hang' });
+  const { chat, fire } = makeChat(child);
+  chat.send('hi');
+  await settle();
+  child.event({ type: 'session.idle', data: {} });
+  await settle();
+  void chat.end();
+  await settle();
+  assert.deepEqual(child.methods().slice(-2), ['session.detach', 'runtime.shutdown']);
+  assert.ok(child.ended, 'stdin ended');
+  fire(RUNTIME_CLOSE_MS);
+  await settle();
+  assert.equal(child.killed, 1, 'still killed when it does not exit');
+});
+
+test('a runtime with no connect answers its version to ping', async () => {
+  const notFound = Object.assign(new Error('Unhandled method connect'), { code: -32601 });
+  const child = fakeRuntime({ connect: notFound, ping: { message: 'pong', protocolVersion: 4 }, 'session.resume': {}, 'session.send': {} });
+  const { chat } = makeChat(child);
+  chat.send('hello');
+  await settle(10);
+  assert.deepEqual(child.methods(), ['connect', 'ping', 'session.resume', 'session.send']);
+  assert.ok(chat.active && child.killed === 0);
+  // A ping that names no version is a failed handshake: the chat falls back.
+  const silent = fakeRuntime({ connect: notFound, ping: { message: 'pong' } });
+  const spawn = (args) => {
+    if (args[0] === '--headless') {
+      return silent;
+    }
+    const c = new EventEmitter();
+    c.stdout = new EventEmitter();
+    c.stderr = new EventEmitter();
+    c.stdin = { write: () => true, end: () => undefined, on: () => undefined };
+    c.kill = () => undefined;
+    return c;
+  };
+  const fell = makeChat(spawn);
+  fell.chat.send('hello');
+  await settle(10);
+  assert.equal(silent.killed, 1);
+  assert.ok(fell.chat.live.pieces.some((p) => p.kind === 'notice' && /did not report a protocol version/.test(p.text)));
+});
+
+test('effort on a session that runs on Auto: not sent, the tab says so and goes back to Default, and the message runs', async () => {
+  const child = fakeRuntime({ ...ready, 'session.resume': { modelState: { modelId: 'auto' } }, 'session.send': {}, 'session.model.switchTo': (p) => ({ modelState: { modelId: p.modelId } }) });
+  const refused = [];
+  const { chat, calls } = makeChat(child, { effort: 'medium', onEffortRefused: (level) => refused.push(level) });
+  chat.send('hi');
+  await settle();
+  assert.ok(!child.methods().includes('session.model.switchTo'), 'no switch that would drop the level silently');
+  assert.ok(child.methods().includes('session.send'), 'the message runs');
+  assert.deepEqual(refused, ['medium']);
+  assert.ok(chat.live.pieces.some((p) => p.kind === 'notice' && /runs on Auto, which takes no reasoning effort/.test(p.text)));
+  assert.deepEqual(calls.unsent, []);
+  child.event({ type: 'session.idle', data: {} });
+  await settle();
+  // A model picked with a level goes through switchTo with it.
+  chat.setModel('gpt-x');
+  chat.setEffort('high');
+  chat.send('two');
+  await settle();
+  assert.deepEqual(child.requests.find((m) => m.method === 'session.model.switchTo').params, { sessionId: 'sess-1', modelId: 'gpt-x', reasoningEffort: 'high' });
+});
+
+test('a path a shell would expand is not taken as inside the folder', () => {
+  const { isInFolder } = require('../out/copilotChat');
+  const root = path.resolve('/w/proj');
+  assert.ok(isInFolder(root, 'notes.txt'));
+  assert.ok(isInFolder(root, path.join(root, 'a', 'b.txt')));
+  assert.ok(!isInFolder(root, '~/notes.txt'));
+  assert.ok(!isInFolder(root, '%USERPROFILE%\\notes.txt'));
+  assert.ok(!isInFolder(root, path.resolve('/w/other/x.txt')));
 });
 
 test('the runtime dying mid-turn ends the turn with an error; the next message starts a new one', async () => {
