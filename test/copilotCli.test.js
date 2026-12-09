@@ -84,6 +84,51 @@ test('yaml reader handles quotes, comments and nested blocks', () => {
   assert.deepEqual(y, { a: 'plain', b: 'q"uoted', c: "it's", d: 'C:\\path\\x' });
 });
 
+const namesDir = path.join(__dirname, 'fixtures', 'copilot-cli-names');
+const namedYaml = (file) => fs.readFileSync(path.join(namesDir, file), 'utf8').replace(/\r\n/g, '\n');
+
+test('a user-set name in workspace.yaml reads in all three styles Copilot CLI writes: plain, single-quoted, | block', () => {
+  for (const [file, name] of [
+    ['plain.yaml', 'Tidy the release notes'],
+    ['single-quoted.yaml', "/review: the login page's #2 redirect"],
+    ['block.yaml', 'Plan the cache layer\nthen wire it into the store'],
+  ]) {
+    const text = namedYaml(file);
+    const y = readYamlScalars(text);
+    assert.equal(y.name, name, file);
+    // The keys after the block still read.
+    assert.equal(y.user_named, 'true', file);
+    assert.equal(y.summary_count, '0', file);
+    assert.equal(y.updated_at, '2026-12-01T09:05:00.000Z', file);
+    for (const eol of ['\n', '\r\n']) {
+      const s = parseCopilotSession(events, 'f', ID, text.replace(/\n/g, eol));
+      assert.equal(s.title, name.replace(/\n/g, ' '), file);
+      assert.equal(s.titleSource, 'custom', file);
+      assert.equal(s.cwd, 'C:\\Users\\me\\repo', file);
+      assert.equal(s.gitBranch, 'main', file);
+    }
+  }
+});
+
+test('yaml block scalars: chomping and indentation indicators, folded, blank lines, comments, empty blocks', () => {
+  const block = namedYaml('block.yaml');
+  const header = (h) => readYamlScalars(block.replace('name: |\n', `name: ${h}\n`)).name;
+  // Trimmed like the other styles, whatever the chomping.
+  for (const h of ['|', '|-', '|+', '|2', '|2-', '|-2', '|+2', '| # a comment']) {
+    assert.equal(header(h), 'Plan the cache layer\nthen wire it into the store', h);
+  }
+  assert.equal(header('>'), 'Plan the cache layer then wire it into the store');
+  assert.equal(header('>-'), 'Plan the cache layer then wire it into the store');
+  const y = readYamlScalars(
+    'name: |+\n\n    Indented   name  \n\n      deeper line\n\nuser_named: true\nfolded: >\n  one\n  two\n\n  three\nempty: |\nnext: x\nlast: |-\n',
+  );
+  assert.deepEqual(y, { name: 'Indented   name  \n\n  deeper line', user_named: 'true', folded: 'one two\nthree', next: 'x' });
+  // An explicit indentation indicator sets the indent, so a deeper line keeps its extra spaces.
+  assert.equal(readYamlScalars('name: |2-\n  first\n    deeper\nb: 1\n').name, 'first\n  deeper');
+  // Not a block header: a plain value that starts with | or > is read as before.
+  assert.deepEqual(readYamlScalars('a: |x\nb: > y\n'), { a: '|x', b: '> y' });
+});
+
 test('transcript: prompts, replies, tool calls with results; deltas and reasoning skipped', () => {
   const t = parseCopilotTranscript(events);
   assert.deepEqual(t.map((e) => e.role), ['user', 'assistant', 'user', 'assistant']);
