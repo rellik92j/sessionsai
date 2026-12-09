@@ -965,10 +965,23 @@ export function parseSession(
     searchText: '',
   };
   const searchParts: string[] = [];
+  /** The main-thread record each search part came from, so a part from a rewound-away turn can be left out. */
+  const searchOwners: (string | undefined)[] = [];
+  /** The record being read, while it is read. */
+  let owner: string | undefined;
+  const search = (text: string) => {
+    searchParts.push(text);
+    searchOwners.push(owner);
+  };
+  /** Prompts typed, with the record each came from; those a rewind took out are dropped once the whole log is read. */
+  const prompts: { text: string; uuid?: string }[] = [];
+  /** Finds the turns a rewind took out of the conversation, as the transcript does. */
+  const rewinds = new RewindIndex();
   let customTitle: string | undefined;
   let aiTitle: string | undefined;
   let firstCommand: string | undefined;
-  let lastPromptRecord: string | undefined;
+  /** The `last-prompt` records' prompts, with the entry each was written at, for a log whose prompts aren't read. */
+  const lastPromptRecords: { text: string; leaf?: string }[] = [];
   const assistantIds = new Set<string>();
   const changedFiles = new Set<string>();
   const skills = new Set<string>();
@@ -985,10 +998,8 @@ export function parseSession(
   /** Prompts queued mid-turn since the last typed prompt, so a user record repeating one is not counted twice. */
   const queuedPrompts = new Set<string>();
   const countPrompt = (text: string) => {
-    info.promptCount++;
-    info.firstPrompt ??= text;
-    info.lastPrompt = text;
-    searchParts.push(text);
+    prompts.push({ text, uuid: owner });
+    search(text);
   };
   /** Messages from other sessions already counted, by delivery. */
   const peerMessages = new PeerDeliveries();
@@ -998,7 +1009,7 @@ export function parseSession(
     }
     info.peerMessageCount++;
     info.firstPeerMessage ??= { from: peer.from, text: peer.text };
-    searchParts.push(peer.text);
+    search(peer.text);
   };
 
   /** The last mode other than `plan` logged so far, for modeBeforePlan. */
@@ -1013,9 +1024,11 @@ export function parseSession(
   };
 
   for (const r of records(text)) {
+    rewinds.add(r);
     if (!r || typeof r !== 'object') {
       continue;
     }
+    owner = !r.isSidechain && typeof r.uuid === 'string' && r.uuid ? r.uuid : undefined;
     if (r.type !== 'assistant' && !r.isSidechain) {
       // What the main thread logs before a reply (the `api-request`, the prompt or tool result, its attachments, a
       // local command) is written before or as the request goes out; the reply's request is timed from the last of it.
@@ -1045,8 +1058,9 @@ export function parseSession(
         }
         continue;
       case 'last-prompt':
-        if (typeof r.lastPrompt === 'string') {
-          lastPromptRecord = r.lastPrompt;
+        // A rewind writes one naming the prompt it cut (the text it hands back to edit), not one still in the conversation.
+        if (typeof r.lastPrompt === 'string' && r.rewound !== true) {
+          lastPromptRecords.push({ text: r.lastPrompt, leaf: typeof r.leafUuid === 'string' ? r.leafUuid : undefined });
         }
         continue;
       case 'agent-name':
@@ -1070,7 +1084,7 @@ export function parseSession(
         // A subagent's hand-back delivered while Claude was mid-turn; the transcript shows it, so search finds it.
         const handback = !r.isSidechain ? parseAgentMessage(r) : undefined;
         if (handback && !handbacks.isRepeat(handback)) {
-          searchParts.push(handback.text);
+          search(handback.text);
         }
         // A message from another session that arrived mid-turn counts like one that arrived between turns.
         const peer = !r.isSidechain && !handback ? parsePeerRecord(r) : undefined;
@@ -1134,12 +1148,12 @@ export function parseSession(
       if (Array.isArray(content)) {
         for (const p of content) {
           if (p?.type === 'text' && typeof p.text === 'string' && p.text.trim()) {
-            searchParts.push(p.text);
+            search(p.text);
           } else if (p?.type === 'tool_use' && p.input && typeof p.input === 'object') {
             // Files a tool read or changed, so searching for a file finds sessions that touched it without naming it.
             for (const key of ['file_path', 'notebook_path', 'path']) {
               if (typeof p.input[key] === 'string' && p.input[key].trim()) {
-                searchParts.push(p.input[key]);
+                search(p.input[key]);
               }
             }
             const name = String(p.name ?? '');
@@ -1181,7 +1195,7 @@ export function parseSession(
       const handback = parseAgentMessage(r);
       if (handback) {
         if (!handbacks.isRepeat(handback)) {
-          searchParts.push(handback.text);
+          search(handback.text);
         }
         continue;
       }
@@ -1207,6 +1221,7 @@ export function parseSession(
       queuedPrompts.clear();
     }
   }
+  owner = undefined;
 
   for (const log of subagentLogs) {
     // A log whose records name another session is not this session's, as in the transcript: it adds nothing here.
@@ -1222,7 +1237,7 @@ export function parseSession(
     }
     // The transcript shows each subagent's reply, so a search for it should find the session.
     if (run.reply) {
-      searchParts.push(run.reply);
+      search(run.reply);
     }
   }
   info.usage = usage.summary();
@@ -1230,12 +1245,23 @@ export function parseSession(
     info.modeBeforePlan = lastNonPlan;
   }
   info.assistantCount = assistantIds.size;
-  info.searchText = searchParts.join('\n');
+  // Prompts and text a rewind took out of the conversation are left out, as in the transcript: Claude no longer sees
+  // them. Usage, files changed, commits and skills still count them; that work happened and was paid for.
+  const cut = rewinds.cut();
+  const live = (uuid: string | undefined) => !cut || uuid === undefined || !cut.has(uuid);
+  const kept = prompts.filter((p) => live(p.uuid));
+  info.promptCount = kept.length;
+  if (kept.length) {
+    info.firstPrompt = kept[0].text;
+    info.lastPrompt = kept[kept.length - 1].text;
+  }
+  info.searchText = (cut ? searchParts.filter((_, i) => live(searchOwners[i])) : searchParts).join('\n');
   info.changedFiles = [...changedFiles];
   info.skills = [...skills];
   info.commitCount = commitCount;
-  if (!info.lastPrompt && lastPromptRecord) {
-    info.lastPrompt = lastPromptRecord;
+  const recorded = info.lastPrompt ? undefined : lastPromptRecords.filter((p) => p.text && live(p.leaf)).pop();
+  if (recorded) {
+    info.lastPrompt = recorded.text;
   }
 
   if (customTitle) {
@@ -1682,6 +1708,19 @@ const rewoundText = (prompts: number) =>
   prompts
     ? `Rewound: ${prompts} later ${prompts === 1 ? 'prompt' : 'prompts'} left out of the conversation`
     : 'Rewound: the rest of a reply left out of the conversation';
+
+/**
+ * The uuids of the main-thread records a rewind took out of the conversation (see RewindIndex), or undefined when
+ * nothing was rewound (the usual case).
+ */
+export function rewoundRecords(text: string): ReadonlySet<string> | undefined {
+  const index = new RewindIndex();
+  for (const r of records(text)) {
+    index.add(r);
+  }
+  const cut = index.cut();
+  return cut && new Set(cut.keys());
+}
 
 /**
  * Builds a readable transcript of the main conversation thread, with its subagents' prompts and replies. Turns a

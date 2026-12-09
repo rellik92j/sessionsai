@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { parseTranscript, parseSession } = require('../out/sessionParser');
+const { collectHandoffFacts, buildHandoff } = require('../out/handoff');
 
 // A conversation rewind never deletes from the log: the cut turns stay, and the next prompt is parented on the entry
 // kept before them. Claude Code follows the new branch only, so the transcript leaves the cut out, with one line where
@@ -234,6 +235,113 @@ test('the caller\'s record hook sees each record of a rewound log once', () => {
   const seen = [];
   parseTranscript(IN_PLACE, { onRecord: (r) => seen.push(r) });
   assert.equal(seen.length, IN_PLACE.trimEnd().split('\n').length);
+});
+
+const SESSION = { id: 's', filePath: '/logs/s.jsonl', title: 'Words', gitBranch: 'main' };
+const upToMarker = (log) => {
+  const lines = log.trimEnd().split('\n');
+  return lines.slice(0, lines.findIndex((l) => /"rewound":true/.test(l)) + 1).join('\n') + '\n';
+};
+
+test('a handoff after a rewind quotes only the prompts and reply still in the conversation', () => {
+  const cases = [
+    [IN_PLACE, 'Without tools: which words did I ask you to remember?', 'Remember the word apple. List the folder, then reply ok.', 'Just apple.'],
+    [RESUMED_AT, 'Thanks.', 'What does notes.txt say, as far as you know?', 'You are welcome.'],
+    [PAST_COMPACT, 'Without tools: which words did I ask you to remember?', 'Remember the word apple. Reply ok.', 'Just apple.'],
+  ];
+  for (const [log, last, previous, reply] of cases) {
+    const facts = collectHandoffFacts(log);
+    assert.equal(facts.lastPrompt, last);
+    assert.equal(facts.previousPrompt, previous);
+    assert.equal(facts.lastReply, reply);
+    assert.doesNotMatch(buildHandoff(SESSION, facts, '/w'), /banana|cherry|Change it to two|Say done/);
+  }
+  // Rewound and not prompted again: the turn before the cut is the last one.
+  const facts = collectHandoffFacts(upToMarker(IN_PLACE));
+  assert.equal(facts.lastPrompt, 'Remember the word apple. List the folder, then reply ok.');
+  assert.equal(facts.previousPrompt, undefined);
+  assert.equal(facts.lastReply, 'ok');
+});
+
+test('a file changed in a cut turn stays in the handoff; what the cut turn read, its to-dos and skills do not', () => {
+  const edit = (uuid, parentUuid, name, input) => ({
+    type: 'assistant',
+    uuid,
+    parentUuid,
+    message: { id: `m-${uuid}`, role: 'assistant', content: [{ type: 'tool_use', id: `t-${uuid}`, name, input }] },
+  });
+  const facts = collectHandoffFacts(
+    jsonl(
+      user('u1', null, 'one'),
+      reply('a1', 'u1', 'a'),
+      user('u2', 'a1', 'two'),
+      edit('a2', 'u2', 'Edit', { file_path: '/w/cut.txt' }),
+      edit('a3', 'a2', 'Read', { file_path: '/w/read-in-cut.txt' }),
+      edit('a4', 'a3', 'TodoWrite', { todos: [{ content: 'cut to-do', status: 'pending' }] }),
+      { type: 'last-prompt', lastPrompt: 'two', rewound: true, cutUuid: 'u2', leafUuid: 'a1' },
+      user('u3', 'a1', 'three'),
+      reply('a5', 'u3', 'c'),
+    ),
+  );
+  assert.equal(facts.lastPrompt, 'three');
+  assert.equal(facts.previousPrompt, 'one');
+  assert.equal(facts.lastReply, 'c');
+  assert.deepEqual(facts.modified, ['/w/cut.txt']);
+  assert.deepEqual(facts.read, []);
+  assert.deepEqual(facts.todos, []);
+});
+
+test('the sidebar\'s prompt details leave the cut prompts out; usage still counts them', () => {
+  const cases = [
+    [IN_PLACE, '7e000000-0000-4000-8000-000000000001', 2, 'Without tools: which words did I ask you to remember?', /banana/],
+    [RESUMED_AT, '7e000000-0000-4000-8000-000000000002', 3, 'Thanks.', /Change it to two|Say done|Changed to two/],
+    [PAST_COMPACT, '7e000000-0000-4000-8000-000000000003', 2, 'Without tools: which words did I ask you to remember?', /banana|cherry/],
+  ];
+  for (const [log, id, count, last, cut] of cases) {
+    const info = parseSession(log, 'f', 'p', id);
+    assert.equal(info.promptCount, count, id);
+    assert.equal(info.lastPrompt, last, id);
+    assert.doesNotMatch(info.searchText, cut, id);
+    assert.ok(info.searchText.includes(last), id);
+    // Every request in the log is counted, cut or not.
+    const outputs = new Map();
+    for (const line of log.trimEnd().split('\n')) {
+      const r = JSON.parse(line);
+      if (r.type === 'assistant') {
+        outputs.set(r.message.id, r.message.usage.output_tokens);
+      }
+    }
+    assert.equal(info.usage.requests, outputs.size, id);
+    assert.equal(info.usage.tokens.output, [...outputs.values()].reduce((a, b) => a + b, 0), id);
+  }
+});
+
+test('a session rewound and not prompted again does not show the cut prompt as its last', () => {
+  const info = parseSession(upToMarker(IN_PLACE), 'f', 'p', '7e000000-0000-4000-8000-000000000001');
+  assert.equal(info.promptCount, 1);
+  assert.equal(info.lastPrompt, 'Remember the word apple. List the folder, then reply ok.');
+  assert.doesNotMatch(info.searchText, /banana/);
+  assert.equal(info.usage.requests, 3);
+  // Rewound to the very first prompt: no prompt is left, and the rewind's last-prompt record (the cut prompt's text) is
+  // not shown in its place, nor an earlier one written at a cut entry.
+  const first = parseSession(
+    jsonl(
+      user('u1', null, 'one'),
+      reply('a1', 'u1', 'a'),
+      { type: 'last-prompt', lastPrompt: 'one', leafUuid: 'a1' },
+      { type: 'last-prompt', lastPrompt: 'one', rewound: true, cutUuid: 'u1' },
+    ),
+    'f',
+    'p',
+    's',
+  );
+  assert.equal(first.promptCount, 0);
+  assert.equal(first.lastPrompt, undefined);
+  assert.equal(first.firstPrompt, undefined);
+  assert.equal(first.usage.requests, 1);
+  // A last-prompt record at a live entry is still the fallback when no prompt is read.
+  const fallback = parseSession(jsonl(reply('a1', null, 'a'), { type: 'last-prompt', lastPrompt: 'typed elsewhere', leafUuid: 'a1' }), 'f', 'p', 's');
+  assert.equal(fallback.lastPrompt, 'typed elsewhere');
 });
 
 test('a subagent\'s own log is read in file order, as before', () => {
