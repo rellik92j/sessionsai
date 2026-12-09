@@ -819,7 +819,7 @@
      */
     function renderCopilotEffort(s) {
       const used = s.usedEffort || '';
-      const auto = (s.model || '') === 'auto';
+      const auto = (s.model || '').trim().toLowerCase() === 'auto';
       for (const e of effortPick.entries) {
         if (!e.value) {
           e.label = 'Default';
