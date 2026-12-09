@@ -84,8 +84,9 @@
 // in default and its init reports default.
 // Every init lists the same slash commands and skills (SLASH_COMMANDS), for the message box's `/` menu, and the
 // `initialize` control request is answered with their descriptions, argument hints and aliases (COMMAND_DETAILS).
-// In a folder whose `.mcp.json` names MCP servers, a chat's init and initialize reply also list a prompt for each
-// (MCP_PROMPTS); the `/` menu's probe does not.
+// In a folder whose `.mcp.json` names MCP servers, a chat's init also lists a prompt for each (MCP_PROMPTS); the
+// `initialize` reply does not, since it comes before the servers connect, and a `commands_changed` event after it
+// lists them under their display names, as Claude Code does (SA-326). The `/` menu's probe lists none.
 // Two environment variables, set only by the screenshot script (docs/dev/screenshots.md), change what it shows:
 // SESSIONSAI_E2E_MODEL replaces claude-stand-in as the model with no --model, and SESSIONSAI_E2E_PERMISSION_INPUT (a
 // JSON object, `command` and `description`) replaces the Bash input the "permission" script asks about.
@@ -144,16 +145,17 @@ const readSettings = (file) => {
 const projectSettings = readSettings(path.join(process.cwd(), '.claude', 'settings.json'));
 /**
  * The MCP prompts a chat's process lists after its skills and commands (SA-193): one per server the folder's
- * `.mcp.json` names, as Claude Code names them in `slash_commands` (`mcp__<server>__<prompt>`, doc section 18), with
- * a synthetic description. Only a scenario that writes `.mcp.json` has any. The `/` menu's probe never lists them: it
- * starts no MCP server (`--strict-mcp-config`), as Claude Code's does not.
+ * `.mcp.json` names, as Claude Code names them in `slash_commands` (`mcp__<server>__<prompt>`, doc section 18). Only a
+ * scenario that writes `.mcp.json` has any. The `/` menu's probe never lists them: it starts no MCP server
+ * (`--strict-mcp-config`), as Claude Code's does not. The `initialize` reply never has them either: Claude Code answers
+ * it before the servers connect (SA-326). Only the `commands_changed` event that follows it carries a description,
+ * under the display name `<server>:<prompt> (MCP)` (`display`).
  */
 const MCP_PROMPTS = args.includes('--strict-mcp-config')
   ? []
   : Object.keys(readSettings(path.join(process.cwd(), '.mcp.json')).mcpServers ?? {}).map((server) => ({
       name: `mcp__${server}__summarize`,
-      description: `Synthetic prompt of the ${server} MCP server`,
-      argumentHint: '<doc>',
+      display: { name: `${server}:summarize (MCP)`, description: `Synthetic prompt of the ${server} MCP server`, argumentHint: '' },
     }));
 const userSettings = readSettings(path.join(process.env.CLAUDE_CONFIG_DIR ?? '', 'settings.json'));
 // A `setMode` grant (Allow for this session) changes it for the rest of the process, as Claude Code does.
@@ -2030,12 +2032,17 @@ function onLine(line) {
       turn.answer?.resolve(undefined);
     }
   } else if (msg.type === 'control_request' && msg.request?.subtype === 'initialize') {
-    // Answered at once, before any turn's init, as Claude Code does (section 18).
+    // Answered at once, before any turn's init and before the MCP servers connect, so with no MCP prompts, as Claude
+    // Code does (section 18, SA-326).
     note('initialize');
-    const commands = [...SLASH_COMMANDS.map((name) => ({ name, ...COMMAND_DETAILS[name] })), ...MCP_PROMPTS];
+    const commands = SLASH_COMMANDS.map((name) => ({ name, ...COMMAND_DETAILS[name] }));
     // An API-key login's account says so (SA-160); otherwise the reply is as it always was.
     const account = apiBilled() ? { account: API_ACCOUNT } : {};
     out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { commands, agents: [], models: [], claude_code_version: VERSION, ...account } } });
+    // Once the servers connect, the whole list again with their prompts under display names (SA-326).
+    if (MCP_PROMPTS.length) {
+      out({ type: 'system', subtype: 'commands_changed', commands: [...commands, ...MCP_PROMPTS.map((p) => p.display)], uuid: randomUUID(), session_id: sessionId });
+    }
   } else if (msg.type === 'control_request' && msg.request?.subtype === 'stop_task') {
     // Stops one running subagent and nothing else (SA-280, doc section 1b): its task events at once, then the reply,
     // which is success whatever the id. The agent writes its stopped log within 100 ms.
