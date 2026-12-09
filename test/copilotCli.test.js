@@ -561,14 +561,60 @@ test('details panel: a typed Copilot skill is dropped only for a successful call
   assert.deepEqual(counts(typed({ name: 'tidy', ...plugin }), prompt('/kit:tidy'), call('x', 'other'), done('x')), { 'kit:tidy': 1, other: 1 });
 });
 
-test('details panel: a Copilot user.message with any source is shown but never takes a typed skill', () => {
+test('details panel: an agent-sourced Copilot user.message is shown but never takes a typed skill; a skill one is hidden', () => {
   const typedEvents = fs.readFileSync(path.join(__dirname, 'fixtures', 'copilot-cli-typed-skills', 'events.jsonl'), 'utf8');
   const entries = parseCopilotTranscript(typedEvents);
   const relay = entries.find((e) => e.role === 'user' && e.parts[0].text === 'Report back to the lead.');
   assert.ok(relay, 'the agent-sourced message still shows in the transcript');
   assert.equal(relay.typedSkill, undefined);
-  for (const e of entries.filter((x) => x.role === 'user' && x.parts[0].text.startsWith('<skill-context'))) {
-    assert.equal(e.typedSkill, undefined);
+  assert.ok(!entries.some((e) => e.role === 'user' && e.parts[0].text.startsWith('<skill-context')));
+});
+
+// A hidden skill injection (`user.message` with `source: "skill-<name>"`): from the 1.0.122 schema only, no log has
+// one yet (SA-363).
+const injectionEvents = fs.readFileSync(path.join(__dirname, 'fixtures', 'copilot-cli-skill-injection', 'events.jsonl'), 'utf8');
+const INJECTION_ID = '7e4b2a10-3c5d-4f81-9b62-1d0e8a7c5f43';
+const withoutInjections = (text) =>
+  text
+    .split('\n')
+    .filter((l) => !/"source":"\s*skill-/.test(l) || !l.includes('"type":"user.message"'))
+    .join('\n');
+
+test('skill injection: a skill-sourced user.message is no prompt in the session facts or its title', () => {
+  const s = parseCopilotSession(injectionEvents, 'f', INJECTION_ID);
+  // The two typed prompts and the agent-sourced message, which counts as before (a separate change).
+  assert.equal(s.promptCount, 3);
+  assert.equal(s.firstPrompt, '/plant-guide the back bed');
+  assert.equal(s.lastPrompt, 'Tell the lead the beds are done.', 'an agent-sourced message still counts as before');
+  assert.equal(s.title, '/plant-guide the back bed');
+  assert.equal(s.titleSource, 'prompt');
+  assert.doesNotMatch(s.searchText, /skill-context|Name each plant|watering log|Write it down/);
+  assert.match(s.searchText, /Which need water today\?/);
+});
+
+test('skill injection: the transcript and the details panel never show the skill text', () => {
+  const { collectInsights } = require('../out/insights');
+  const entries = parseCopilotTranscript(injectionEvents);
+  assert.deepEqual(
+    entries.filter((e) => e.role === 'user').map((e) => e.parts[0].text),
+    ['/plant-guide the back bed', 'Which need water today?', 'Tell the lead the beds are done.'],
+  );
+  // The agent-sourced message is listed as it was before (a separate change).
+  assert.deepEqual(
+    collectInsights(entries).prompts.map((p) => p.text),
+    ['/plant-guide the back bed', 'Which need water today?', 'Tell the lead the beds are done.'],
+  );
+  assert.equal(entries[0].typedSkill, 'plant-guide', 'the skill is still listed with its prompt');
+});
+
+test('skill injection: a log gives the same transcript and facts with its skill-sourced messages left out', () => {
+  const stripped = withoutInjections(injectionEvents);
+  assert.equal(stripped.split('\n').length, injectionEvents.split('\n').length - 3);
+  assert.deepEqual(parseCopilotTranscript(injectionEvents), parseCopilotTranscript(stripped));
+  assert.deepEqual(parseCopilotSession(injectionEvents, 'f', INJECTION_ID), parseCopilotSession(stripped, 'f', INJECTION_ID));
+  // A log with none (every other fixture) is untouched by the rule.
+  for (const log of [events, factsEvents, skillsEvents]) {
+    assert.equal(withoutInjections(log), log);
   }
 });
 

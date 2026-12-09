@@ -8,7 +8,7 @@
 import { AutoOnlyState, autoOnlyHolds, toolHint } from './sessionParser';
 import { ChatChild, ChatMessage, ChatStatus, ExecutableSpec, LiveChat, LivePiece, SessionChat } from './claudeChat';
 import { GROUP_KILL_GRACE_MS } from './copilotProcess';
-import { refusesModel } from './copilotCliParser';
+import { isHiddenSkillMessage, refusesModel } from './copilotCliParser';
 
 /**
  * What the chat's picker offers. Copilot CLI cannot ask for approval in this mode (a request with no rule is declined
@@ -354,8 +354,9 @@ export class CopilotLive extends LiveChat {
     switch (ev.type) {
       case 'user.message': {
         // A message the CLI writes for itself (the empty one with a `source` after a context rollover, SA-134) is
-        // nobody's bubble. A queued bubble is never the one taken: only the running turn's message is on its way.
-        if (str(d.source) && !str(d.content)) {
+        // nobody's bubble, and neither is a hidden skill injection, which the transcript never shows (SA-363). A queued
+        // bubble is never the one taken: only the running turn's message is on its way.
+        if ((str(d.source) && !str(d.content)) || isHiddenSkillMessage(d)) {
           return false;
         }
         const p = this.pieces.find((x) => x.kind === 'user' && !x.uuid && !x.queued);

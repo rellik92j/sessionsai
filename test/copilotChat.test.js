@@ -224,6 +224,19 @@ test('a message queued behind a turn that rolls its context over stays queued un
   assert.deepEqual(live.pieces, []);
 });
 
+test('a hidden skill injection never takes the running bubble, whatever order it comes in (SA-363)', () => {
+  // From the 1.0.122 schema only: a user.message with `source: "skill-<name>"` carries the skill's text.
+  const live = new CopilotLive();
+  live.addUser('/plant-guide the back bed', false);
+  live.markSent();
+  const bubble = live.pieces.find((p) => p.kind === 'user');
+  const injection = { type: 'user.message', data: { content: '<skill-context name="plant-guide">\nName each plant.\n</skill-context>', source: 'skill-plant-guide' }, id: 'ev-h1' };
+  assert.equal(live.applyCopilot(injection), false);
+  assert.equal(bubble.uuid, undefined);
+  assert.equal(live.applyCopilot({ type: 'user.message', data: { content: '/plant-guide the back bed' }, id: 'ev-u1' }), true);
+  assert.equal(bubble.uuid, 'ev-u1');
+});
+
 test('unknown records, missing fields and garbage are skipped without throwing', () => {
   const live = new CopilotLive();
   for (const v of [null, 1, 'x', [], {}, { type: 'assistant.message' }, { type: 'assistant.message', data: { toolRequests: [null, 1, {}] } }, { type: 'tool.execution_complete', data: {} }, { type: 'x.y', data: { a: 1 } }]) {

@@ -328,8 +328,8 @@ such as via a slash command or UI affordance". The record carries no id that tie
 - It goes to the latest prompt if nothing has answered it yet, otherwise it is held for the next prompt. One skill
   per prompt. The real order above takes the second path.
 - A prompt is a `user.message` with no `agentId` and no `source`. The schema describes `user.message.source` as
-  "e.g. `skill-pdf` for hidden skill injection" and also lists `agent-<agent-id>` for an inter-agent prompt. The
-  transcript still shows these as messages; hiding them is a separate change.
+  "e.g. `skill-pdf` for hidden skill injection" and also lists `agent-<agent-id>` for an inter-agent prompt. A
+  `skill-` one is not shown at all (see the next section); an `agent-` one still shows as a message.
 - If the same turn (up to the next prompt) also has a successful `skill` call for that skill, the prompt's
   `typedSkill` is dropped, so one use counts once. The call's name is `skillName ?? args.skill`, compared trimmed and
   case-insensitively with the typed skill's `copilotSkillSpellings`. A failed call (`skillCallLoaded` is false)
@@ -337,6 +337,29 @@ such as via a slash command or UI affordance". The record carries no id that tie
 
 A held skill with no prompt after it is not listed. A UI pick with no prompt of its own, if the CLI writes one, would
 be attached to the next prompt; the real session had none to check against.
+
+## Hidden skill injections: not shown (SA-363)
+
+**Schema only.** The 1.0.122 session-events schema says `user.message.source` is the "Origin of this message, used for
+timeline filtering and attribution (e.g., `skill-pdf` for hidden skill injection or `agent-<agent-id>` for an
+inter-agent prompt)". No log seen so far has a `user.message` with a `skill-` source; the real typed-skill session
+above had none.
+
+If one turns up, its `content` is the skill's text, which the user never typed. `isHiddenSkillMessage` in
+`copilotCliParser.ts` (a `source` that starts with `skill-`, trimmed) keeps it out of everything a prompt feeds:
+
+- `parseCopilotSession`: not in `promptCount`, `firstPrompt`/`lastPrompt` (so not the title when workspace.yaml has
+  no name or summary), or the search text.
+- `parseCopilotTranscript`: no entry at all, not even a system note. So it is not in the details panel's prompts,
+  the transcript panel's prompt count, a handoff, or per-prompt usage, and it never takes a typed skill. The skill is
+  still listed with the prompt that typed it (`typedSkill`, above), as Claude Code's typed `/name` is: its own
+  injected "Base directory for this skill:" record is dropped the same way.
+- `CopilotLive.applyCopilot`: it never takes the running bubble's id, whatever order it comes in.
+
+Every other `source` is left as it was: `session-memory-rollover` has empty `content` and was never shown, and an
+`agent-<id>` message is real text sent to the session, so it still shows and still counts as a prompt in the session
+facts. A CLI that tagged the typed `/name …` line itself with a `skill-` source would lose that prompt; check this
+again if a log ever shows a `skill-` source on a `user.message`.
 
 ## Images: not sent (SA-74)
 
