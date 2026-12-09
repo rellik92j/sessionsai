@@ -3085,11 +3085,14 @@ async function queuedAction(ctx, text, action) {
   await waitFor(`"${text}" to leave the queue`, async () => !(await queuedShown(ctx)).some((t) => t.includes(text)), 5_000);
 }
 
-/** Starts the slow reply, then queues each of `texts` behind it (images on the first if given); returns once all show queued. */
-async function queueBehindReply(ctx, texts, images) {
+/**
+ * Starts the slow reply (`first`, its message), then queues each of `texts` behind it (images on the first if given);
+ * returns once all show queued.
+ */
+async function queueBehindReply(ctx, texts, images, first = 'Tell me twelve lines.') {
   const frame = await openTranscript(ctx);
   await chatHere(frame);
-  await send(frame, 'Tell me twelve lines.');
+  await send(frame, first);
   await midReply(ctx);
   for (const [i, text] of texts.entries()) {
     const f = await transcript(ctx);
@@ -3156,14 +3159,19 @@ const QUEUED_SCENARIOS = [
     prompt: 'E2E edit a queued message',
     async run(ctx) {
       const text = 'Look at this picture next.';
-      await queueBehindReply(ctx, [text, 'And then this.'], [{ name: 'a.png', type: 'image/png', data: PNG }]);
+      // The reply in front streams slowly (about 18 s): queueing two messages, an image, Edit and the checks below all
+      // have to end inside it, which a 5.4 s reply did not always allow in a whole chat-area run (SA-269).
+      await queueBehindReply(ctx, [text, 'And then this.'], [{ name: 'a.png', type: 'image/png', data: PNG }], 'Tell me twelve lines, slowly.');
       await queuedAction(ctx, text, 'edit');
       // Back in the box with its image, and the other one still queued.
       await waitFor('the message back in the box', async () => (await composerText(ctx)) === text, 5_000);
       await waitFor('its image back as a thumbnail', async () => (await thumbnails(ctx)).length === 1, 5_000);
       assert((await thumbnails(ctx))[0] === `data:image/png;base64,${PNG}`, 'the thumbnail is not its image');
       assert(await (await transcript(ctx)).evaluate(() => document.activeElement?.id === 'composer-input'), 'the box did not take the keyboard');
-      assert((await queuedShown(ctx)).some((t) => t.includes('And then this.')), 'the other queued message went too');
+      const stillQueued = (await queuedShown(ctx)).some((t) => t.includes('And then this.'));
+      // If it has gone, say whether the reply had ended first (and sent it) or Edit took it too.
+      assert(stillQueued || !events(ctx.s, ctx.id).some((e) => e.event === 'turn-end'), 'the turn had already ended: the stand-in reply is too quick for this check');
+      assert(stillQueued, 'the other queued message went too');
       await turnCarriedOn(ctx);
       await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text === 'And then this.', 30_000);
       assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-start' && e.text === text), 'the message taken back was sent');
