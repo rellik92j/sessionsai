@@ -3872,9 +3872,12 @@ setInterval(() => {}, 1000);
     const ours = Object.keys(state.memento.slashCommands)[0];
     state.memento.slashCommands = { '/elsewhere': { commands: ['compact'], skills: [], terminal: [] }, ...state.memento.slashCommands };
     // The next turn's init lists the same: nothing more is sent, but the folder is stored as the newest again.
+    // Wait on a chatState posted after this send: the last one before it already says idle, and the
+    // send's busy post is only scheduled, so waiting on "the last post is idle" would return at once.
+    const states = () => state.panelPosts.filter((m) => m.type === 'chatState');
+    const before = states().length;
     await panel.onMessage({ command: 'chatSend', text: 'again' });
-    await waitFor(() => state.panelPosts.filter((m) => m.type === 'chatState').at(-1)?.busy === false && spawned.length === 1, 'the second turn');
-    await new Promise((r) => setTimeout(r, 100));
+    await waitFor(() => states().slice(before).at(-1)?.busy === false && spawned.length === 1, 'the second turn');
     assert.equal(posts().length, 2);
     // Stored by folder, so a tab drawn later (here, or in the next window) starts with them.
     const stored = state.memento.slashCommands;
