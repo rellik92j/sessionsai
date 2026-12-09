@@ -129,6 +129,7 @@ import { debounceWithMaxWait, modelEffortHtml, modelEffortTitle, progressCounts,
 import { parseTranscriptAndTasks } from './transcripts';
 import { diffBlocks, logSignature } from './transcriptUpdate';
 import {
+  canRename,
   canResumeIn,
   claudeChatLaunch,
   ContinueTarget,
@@ -6810,7 +6811,7 @@ function buildPage(session: SessionInfo, o: HtmlOptions, parts: PageParts): stri
     <button class="icon-btn" data-cmd="continueInNewSessionWithModel" title="Continue in another tool, or with a different model or effort…"><i class="codicon codicon-chevron-down"></i></button>
     ${claude && o.hasClaudeCode ? '<button class="btn" data-cmd="openInClaudeCode" title="Open in the Claude Code chat"><i class="codicon codicon-comment-discussion"></i><span>Open in chat</span></button>' : ''}
     ${keepOpen}
-    ${claude ? '<button class="icon-btn" data-cmd="rename" title="Rename session"><i class="codicon codicon-edit"></i></button>' : ''}
+    ${canRename(session) ? '<button class="icon-btn" data-cmd="rename" title="Rename session"><i class="codicon codicon-edit"></i></button>' : ''}
     <button class="icon-btn" data-cmd="refresh" title="Reload"><i class="codicon codicon-refresh"></i></button>
     <button class="icon-btn" data-cmd="copyId" title="Copy session ID"><i class="codicon codicon-copy"></i></button>
     <button class="icon-btn" data-cmd="openRawFile" title="Open the raw session log"><i class="codicon codicon-json"></i></button>`;

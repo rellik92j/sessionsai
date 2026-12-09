@@ -19,6 +19,7 @@ import {
   unsafeHandoffFolder,
   unsafeShellPath,
 } from './copilotChat';
+import { copilotSessionDir, CopilotSessionOpenError, renameCopilotSession } from './copilotRename';
 import { formatRelative, isInside } from './format';
 import { buildHandoff, collectHandoffFacts, collectTranscriptFacts } from './handoff';
 import { launchFolder } from './launchFolder';
@@ -28,7 +29,7 @@ import { NewChatModeItem, newChatModeItems, settingValueFor } from './newChatMod
 import { isEmptyQuery, parseQuery } from './query';
 import { SessionInfo, SessionSource } from './sessionParser';
 import { defaultCopilotDir, defaultProjectsDir, defaultVsCodeUserDirs, SessionStore, SourceRoots, sortTime, writeCustomTitle } from './sessionStore';
-import { canResumeIn, continueFolderWarning, CONTINUE_TARGETS, ContinueTarget, isClaude, oneClickContinueTarget, sessionKey, SOURCE_IDS, SOURCES, sourceOf, toSources } from './sources';
+import { canRename, canResumeIn, continueFolderWarning, CONTINUE_TARGETS, ContinueTarget, isClaude, oneClickContinueTarget, sessionKey, SOURCE_IDS, SOURCES, sourceOf, toSources } from './sources';
 import { parseTranscriptFor } from './transcripts';
 import { OverviewPanel } from './overviewPanel';
 import { SidebarView } from './sidebarView';
@@ -1174,11 +1175,21 @@ export function activate(context: vscode.ExtensionContext): void {
     return true;
   };
 
-  /** Asks for a new name and writes it to the log. Resolves to true once renamed and the list reloaded. */
+  /**
+   * Asks for a new name and writes it where the session's tool keeps it: a Claude Code session's log, or a Copilot CLI
+   * session's workspace.yaml (src/copilotRename.ts). Resolves to true once renamed and the list reloaded.
+   */
   const rename = async (session: SessionInfo): Promise<boolean> => {
+    const copilot = sourceOf(session) === 'copilot-cli';
+    // An older flat Copilot CLI log has no workspace.yaml, so nowhere for a name.
+    const copilotDir = copilot ? copilotSessionDir(session.filePath) : undefined;
+    if (copilot && !copilotDir) {
+      vscode.window.showInformationMessage('This Copilot CLI session is in an older format with no workspace.yaml, so it has no name to change.');
+      return false;
+    }
     const name = await vscode.window.showInputBox({
       title: 'Rename Session',
-      prompt: 'New name for this Claude Code session',
+      prompt: `New name for this ${SOURCES[sourceOf(session)].label} session`,
       value: session.titleSource === 'custom' || session.titleSource === 'ai' ? session.title : '',
       valueSelection: [0, session.title.length],
       placeHolder: session.title,
@@ -1188,14 +1199,23 @@ export function activate(context: vscode.ExtensionContext): void {
       return false;
     }
     try {
-      await writeCustomTitle(session.filePath, session.id, name);
+      if (copilotDir) {
+        await renameCopilotSession(copilotDir, name);
+      } else {
+        await writeCustomTitle(session.filePath, session.id, name);
+      }
     } catch (err) {
-      vscode.window.showErrorMessage(`Could not rename the session: ${(err as Error).message}`);
+      // An open Copilot CLI would write its own copy of the name back, so the rename is refused rather than lost.
+      if (err instanceof CopilotSessionOpenError) {
+        vscode.window.showWarningMessage(err.message);
+      } else {
+        vscode.window.showErrorMessage(`Could not rename the session: ${(err as Error).message}`);
+      }
       return false;
     }
     await model.reload();
     // A running Claude Code keeps its own copy of the name and writes it back to the log now and then.
-    if (Date.now() - sortTime(session) < LIVE_MS) {
+    if (!copilot && Date.now() - sortTime(session) < LIVE_MS) {
       vscode.window.showWarningMessage(
         'Renamed. This session looks active: if Claude Code still has it open, it may write its old name back. Use /rename inside that session to make it stick.',
       );
@@ -1419,7 +1439,15 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('claudeSessions.newChatSession', () => newChatSession()),
     vscode.commands.registerCommand('claudeSessions.newCopilotChatSession', () => newCopilotChatSession()),
     vscode.commands.registerCommand('claudeSessions.openInClaudeCode', withClaudeSession('Open in Claude Code Chat', openInClaudeCode)),
-    vscode.commands.registerCommand('claudeSessions.rename', withClaudeSession('Rename', rename)),
+    // Claude Code and Copilot CLI sessions; the picker lists only those, and a VS Code chat is refused.
+    vscode.commands.registerCommand('claudeSessions.rename', (arg: unknown) => {
+      const s = toSession(arg);
+      if (s && !canRename(s)) {
+        vscode.window.showInformationMessage('Rename works only for Claude Code and Copilot CLI sessions.');
+        return;
+      }
+      return s ? rename(s) : pickSession(model, canRename, 'Select a Claude Code or Copilot CLI session to rename').then((picked) => picked && rename(picked));
+    }),
     // Optional arguments: search words to highlight in the transcript, and true to open it in its own tab
     // rather than the shared preview tab.
     vscode.commands.registerCommand('claudeSessions.openTranscript', (arg: unknown, highlight?: unknown, keepOpen?: unknown) =>
@@ -1775,13 +1803,17 @@ function toPicks(sessions: SessionInfo[]): SessionPick[] {
   }));
 }
 
-async function pickSession(model: SessionModel, filter?: (s: SessionInfo) => boolean): Promise<SessionInfo | undefined> {
+async function pickSession(
+  model: SessionModel,
+  filter?: (s: SessionInfo) => boolean,
+  placeHolder = filter ? 'Select a Claude Code session' : 'Select a session',
+): Promise<SessionInfo | undefined> {
   if (!model.allSessions.length) {
     await model.reload();
   }
   const sessions = model.visibleSessions();
   const picked = await vscode.window.showQuickPick(toPicks(filter ? sessions.filter(filter) : sessions), {
-    placeHolder: filter ? 'Select a Claude Code session' : 'Select a session',
+    placeHolder,
     matchOnDescription: true,
     matchOnDetail: true,
   });

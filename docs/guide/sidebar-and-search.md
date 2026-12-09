@@ -60,7 +60,7 @@ Right-click a card for everything:
 | **Open Transcript in New Tab** | Read it in a tab of its own. |
 | **Open Pull Request** | Sessions that opened a pull request. |
 | **Keep Prompt Cache Warm…** / **Stop Keeping Warm** | Claude Code sessions whose cache is still warm. See [Keep warm](usage-and-cost.md#keep-the-prompt-cache-warm). |
-| **Rename Session…** | Claude Code sessions. See below. |
+| **Rename Session…** | Claude Code and GitHub Copilot CLI sessions. See below. |
 | **Open Raw Log** | Open the session's log file in an editor. |
 | **Copy Session ID** | |
 | **Copy Resume Command** | Not for VS Code Chat sessions. See [Copy and reveal](continuing-sessions.md#copy-the-resume-command-or-the-log). |
@@ -70,7 +70,12 @@ Right-click a project's header for **Open Project Folder in New Window**.
 
 ### Rename a session
 
-Rename a Claude Code session from its right-click menu or the pencil in its transcript. It's the same as `/rename` inside Claude Code, so the new name shows up there and in the Claude Code extension too.
+Rename a Claude Code or GitHub Copilot CLI session from its right-click menu or the pencil in its transcript. **Rename Session…** in the Command Palette asks you to pick one of these sessions first.
+
+- **Claude Code:** it's the same as `/rename` inside Claude Code, so the new name shows up there and in the Claude Code extension too.
+- **GitHub Copilot CLI:** the name is saved where Copilot CLI's own `/rename` saves it, so `copilot --resume <name>` finds the session by its new name. While Copilot CLI has the session open, in a terminal or a [Chat here](chat-here.md#chat-with-a-copilot-cli-session) reply that is still running, the rename is refused, because Copilot CLI would put its own name back. Rename it there with `/rename`, or close it and try again. Sessions from older Copilot CLI versions, saved as a single `.jsonl` file, have no name to change.
+
+VS Code Chat sessions can't be renamed here.
 
 ## Search
 

@@ -1584,6 +1584,74 @@ test('Continue in Copilot CLI: shell syntax in the session title never reaches t
   }
 });
 
+test('Rename Session for a Copilot CLI session: workspace.yaml, the sidebar and the tab; refused while Copilot CLI has it open', async () => {
+  const id = 'b380c8e3-1729-4e04-a560-1517aa38fb97';
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-copilot-rename-'));
+  const copilotDir = path.join(root, 'copilot');
+  try {
+    const folder = path.join(copilotDir, 'session-state', id);
+    fs.cpSync(path.join(__dirname, 'fixtures', 'copilot-cli', id), folder, { recursive: true });
+    relocate(copilotDir, 'C:\\Users\\bisch', path.join(root, 'home'));
+    const yamlPath = path.join(folder, 'workspace.yaml');
+    const state = {
+      projectsDir: path.join(root, 'claude'),
+      config: { copilotDir, vscodeUserDir: path.join(root, 'none') },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    const { vscode, last } = await activateWithSidebar(state);
+    const warnings = [];
+    vscode.window.showWarningMessage = async (m) => (warnings.push(m), undefined);
+    const card = () => last('state').groups.flatMap((g) => g.sessions).find((c) => c.source === 'copilot-cli');
+    assert.equal(card().title, 'Create Chat Session');
+
+    // The sidebar's right-click menu offers it for Copilot CLI sessions, not VS Code chats.
+    const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
+    const when = pkg.contributes.menus['webview/context'].find((m) => m.command === 'claudeSessions.rename').when;
+    assert.match(when, /sessionSource != 'vscode-chat'$/);
+
+    // The transcript's pencil.
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `copilot-cli:${id}` });
+    const panel = state.panels.at(-1);
+    assert.match(panel.webview.html, /data-cmd="rename"/);
+    let box;
+    state.input = (options) => ((box = options), 'Login fix: part #2');
+    await panel.onMessage({ command: 'rename' });
+    assert.equal(box.prompt, 'New name for this GitHub Copilot CLI session');
+    // The name Copilot CLI generated is offered for editing, as an AI title is for Claude Code.
+    assert.equal(box.value, 'Create Chat Session');
+    const yaml = fs.readFileSync(yamlPath, 'utf8');
+    assert.match(yaml, /^name: "Login fix: part #2"$/m);
+    assert.match(yaml, /^user_named: true$/m);
+    assert.match(yaml, /^mc_session_id: b380c8e3/m, 'other keys kept');
+    assert.equal(card().title, 'Login fix: part #2');
+    // The tab is drawn again after the rename, without the message waiting for it.
+    for (let i = 0; i < 100 && panel.title !== 'Login fix: part #2'; i++) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(panel.title, 'Login fix: part #2');
+    assert.deepEqual(warnings, []);
+
+    // From the sidebar while Copilot CLI has it open (this process stands in for it): refused, the file untouched.
+    fs.writeFileSync(path.join(folder, `inuse.${process.pid}.lock`), '');
+    state.input = () => 'Never written';
+    assert.equal(await state.commands['claudeSessions.rename']({ sessionKey: `copilot-cli:${id}` }), false);
+    assert.equal(fs.readFileSync(yamlPath, 'utf8'), yaml);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /Copilot CLI has this session open\. Rename it there with \/rename/);
+    assert.equal(card().title, 'Login fix: part #2');
+    state.input = undefined;
+    assert.deepEqual(state.errors, []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('Claude Code agents: an agent step after effort for a new Claude Code CLI session, passed as --agent', async () => {
   const fixtures = path.join(__dirname, 'fixtures', 'claude-agents');
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-agents-'));

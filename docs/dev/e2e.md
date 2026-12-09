@@ -833,13 +833,16 @@ title, and each reply has a word nothing else has. The scenarios switch every to
 opens every group) and put the chips and the search box back, so they hold whichever areas run beside them. A second
 Copilot CLI session, "Ousage Copilot estimate check", has a log that records each request's usage and AI credits (two
 prompts, a subagent's request, a checkpoint), for `other-tools-copilot-usage-header`; it has no "otools" anywhere, so
-the searches above still find two sessions.
+the searches above still find two sessions. A third, "Orename Copilot session to rename" (a generated name,
+`user_named: false`), is renamed by `other-tools-copilot-rename`, so the others keep their titles; it and the names it
+gets have no "otools" either.
 
 | Name | What it checks |
 |---|---|
 | `other-tools-sidebar-marking` | Each card names its tool (Copilot CLI, VS Code Chat) with title, branch and prompt count; the tool's chip shows just its sessions; hovering offers Resume (worded for the tool) and Continue, whose tooltip names Chat here for both, and no Open in Claude Code chat. |
-| `other-tools-menu-offers` | The right-click menu offers Resume, Continue, Open Transcript, Open Raw Log and Copy Session ID for both; Copy Resume Command for Copilot CLI only; Rename and Open in Claude Code Chat for neither. |
-| `other-tools-copilot-transcript` | The Copilot CLI session reads as prompts and replies in order, with its tool calls (view, bash, edit), the failed one marked and showing its error, and neither the injected context nor the reasoning shown; its page has Resume for the GitHub Copilot CLI and no Claude Code buttons. |
+| `other-tools-menu-offers` | The right-click menu offers Resume, Continue, Open Transcript, Open Raw Log and Copy Session ID for both; Copy Resume Command and Rename Session… for Copilot CLI only; Open in Claude Code Chat for neither. |
+| `other-tools-copilot-transcript` | The Copilot CLI session reads as prompts and replies in order, with its tool calls (view, bash, edit), the failed one marked and showing its error, and neither the injected context nor the reasoning shown; its page has Resume for the GitHub Copilot CLI, the rename pencil, and no Open in chat. |
+| `other-tools-copilot-rename` | The rename session, from its transcript's pencil: the Rename Session box names GitHub Copilot CLI, and the new name (with a `: ` and a `#`) shows on the card and the tab and is in `workspace.yaml` as `name: "…"` with `user_named: true`. Again from the card's menu, then the sidebar's Refresh: the card keeps it. With an `inuse.<pid>.lock` of a live process (the runner's) in the session folder, a third rename is refused with a toast naming `/rename`, and the file and card are unchanged. |
 | `other-tools-copilot-usage-header` | The usage session's card shows its estimated cost with a tooltip saying so. Its transcript header has an Estimated cost tile (no "Cost at API prices") with the AI credits, requests, premium requests and subagent cost under it, the Tokens and Context tiles, a 30-minute cache; the breakdown's rows are Copilot's token types and its note says it is not your bill; each prompt's chip gives the main agent's cost and time, its tooltip saying subagents are left out and that it is an estimate; no keep-warm. |
 | `other-tools-vscode-chat-transcript` | The VS Code Chat session reads as prompts and replies, a file reference as code, a tool call with its hint and output; Resume is Open in Chat and Continue's tooltip names Chat here; no Claude Code buttons. |
 | `other-tools-search` | A word in a reply finds each session and the card shows the highlighted passage; a prompt phrase, `source:copilot`, `source:chat` and `-source:chat` pick the right one; the word is marked in the opened chat. |

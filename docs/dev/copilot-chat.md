@@ -816,3 +816,42 @@ tab would read the session's records from the process instead, which the readers
 
 Not checked: Stop (`session/cancel` over ACP, `session.abort` in the SDK), how either mode behaves while a terminal
 `copilot --resume` holds the same session, a declined permission, and macOS or Linux.
+
+## Rename (SA-342)
+
+**Checked 2026-12-08 with Copilot CLI 1.0.123 on Windows**, with `--model auto`: one throwaway session in a temp
+folder, three `-p` runs, then the session folder deleted.
+
+What Copilot CLI offers:
+
+- No rename from outside a session. `copilot sessions` has only `import`. `/rename` ("Rename the current session, or
+  auto-generate a name") works only in an interactive session, and `-p` runs no slash commands, so `-p "/rename x"`
+  would only send that text to the model. `-n/--name` names a new session only.
+- The name lives only in `session-state/<id>/workspace.yaml`: `name:` and `user_named: true` for a name the user gave
+  (`false` for one Copilot CLI generated). No event in `events.jsonl` records a rename, and `session-store.db`'s
+  `sessions` table has no name column.
+- While a `copilot` process has the session open it holds `session-state/<id>/inuse.<pid>.lock` (and an
+  `inuse.<pid>.hold` beside it). Both were gone once each `-p` run ended.
+
+What the check showed:
+
+- A name written by `renameCopilotSession` (`name: "sa342 probe: renamed #2 \"q\""`, a YAML double-quoted string)
+  survived `--resume=<id> -p`, and `--resume "<that name>" -p` found the same session. So Copilot CLI reads the
+  double-quoted form.
+- In `-p` runs Copilot CLI did not rewrite `workspace.yaml` (its `updated_at` stayed the same through all three runs),
+  so a hand edit made during a run survived it. An interactive session was not tried in this check; one updates the file's
+  `updated_at` as it goes (seen while planning this), so it keeps its own copy of the name and could write it back.
+
+So Rename Session (`src/copilotRename.ts`):
+
+- refuses while any `inuse.<pid>.lock` in the session folder names a live process (`process.kill(pid, 0)`; a lock
+  left by a crash names a dead one and is ignored), and says to use `/rename` in Copilot CLI. That covers a terminal
+  Resume, Continue in terminal and a Chat here turn in flight. The check runs again just before the write.
+- rewrites only the `name` line (with any indented continuation lines of a block or multi-line value) and
+  `user_named`, adding either one at the end if it is missing, and leaves every other line, their order and line
+  endings alone;
+- writes a temp file in the same folder and renames it over `workspace.yaml`, so no reader sees half a file;
+- does nothing for an older flat session (`session-state/<id>.jsonl`), which has no `workspace.yaml`.
+
+Not covered: Copilot CLI starting on the session in the few milliseconds between the last lock check and the rename.
+The worst case is that Copilot CLI writes its old name back later; nothing else is lost.
