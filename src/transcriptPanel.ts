@@ -4473,7 +4473,17 @@ export class TranscriptPanels {
     const sig = draft ? '' : logSignature(await fs.stat(file).catch(() => undefined));
     if (!full) {
       // A tab whose log did not change is left alone; so is one not drawn yet, which a full draw is on its way to.
-      if (!tab.shown || tab.shown.file !== file || tab.shown.sig === sig) {
+      if (!tab.shown || tab.shown.file !== file) {
+        return;
+      }
+      if (tab.shown.sig === sig) {
+        // The log is as this tab drew it, but the model may have read it later than the tab did: a new session's
+        // name appended between the model's read and the tab's adopt draw (SA-405). The tab's title follows the model.
+        const fresh = run ? undefined : this.model.find(sessionKey(tab.session));
+        if (fresh) {
+          tab.session = fresh;
+          panel.title = fresh.title;
+        }
         return;
       }
       // The session's stats come from the model, which has re-read the log by the time it fires.

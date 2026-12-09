@@ -5029,6 +5029,10 @@ setInterval(() => {}, 1000);
     assert.match(handoff, /wait for my instruction\.$/);
     await waitFor(() => panel.webview.html.includes(`data-session="claude:${NEW_ID(1)}"`), 'the tab to take the new session');
     // The logged name is the session's title once the tab has the session: the tab and the sidebar row.
+    // The reload `init` starts can read the log before the stand-in has appended the name (under load, SA-405); then,
+    // as in VS Code, the log's watcher reports that append, and the model's reload brings the name in.
+    await waitFor(() => fs.readFileSync(logOf(1), 'utf8').includes('"type":"custom-title"'), 'the name in the log');
+    state.watchers.find((w) => !w.disposed && w.pattern.pattern === '*/*.jsonl').change.forEach((f) => f());
     await waitFor(() => panel.title === 'Continued: Plan the release', 'the adopted tab to keep the name');
     const card = () => last('state')?.groups.flatMap((g) => g.sessions).find((c) => c.id === `claude:${NEW_ID(1)}`);
     await waitFor(() => card()?.title === 'Continued: Plan the release', 'the sidebar row to be named');
