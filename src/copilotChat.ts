@@ -115,11 +115,21 @@ export function copilotTerminalArgs(sessionId: string, model?: string): string[]
   return ['--resume', sessionId, ...(model && isCopilotModel(model) ? ['--model', model] : [])];
 }
 
+/**
+ * The `--reasoning-effort <level>` of a Copilot CLI command line typed into a terminal (Send with a model and effort,
+ * Continue in New Session; SA-388). Empty for no level (Default), for a level isCopilotEffort refuses (it would be typed
+ * into a shell), and for Auto, which refuses every level: `copilot --model auto --reasoning-effort low` exits at once
+ * with `Model "auto" does not support reasoning effort configuration`.
+ */
+export function copilotEffortArgs(model: string | undefined, effort: string | undefined): string[] {
+  return isCopilotEffort(effort) && !(model && isAutoModel(model)) ? ['--reasoning-effort', effort] : [];
+}
+
 /** Whether a failed turn's error says Copilot CLI refused `model` (the session parser reads refusals in logs too). */
 export { refusesModel };
 
 /** Whether `model` is Copilot CLI's Auto, which picks a model per turn. */
-function isAutoModel(model: string): boolean {
+export function isAutoModel(model: string): boolean {
   return model.trim().toLowerCase() === 'auto';
 }
 

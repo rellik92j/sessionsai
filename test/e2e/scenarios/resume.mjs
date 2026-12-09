@@ -636,6 +636,12 @@ export default {
         // An id with shell syntax is refused in the box itself (SA-362): Enter does not take it.
         await typeRefused(ctx, CONTINUE_TITLE, 'x&calc', 'A model id may only have letters, digits');
         await typeIn(ctx, CONTINUE_TITLE, 'gpt-e2e');
+        // Copilot CLI's own levels, None and Minimal as well (SA-388).
+        await atStep(ctx, `${CONTINUE_TITLE} (2/2): effort`, 'list');
+        const efforts = await rowLabels(ctx);
+        for (const level of ['None', 'Minimal', 'Low', 'High', 'Max']) {
+          assert(efforts.includes(level), `Copilot CLI's effort picker has no ${level}: ${JSON.stringify(efforts)}`);
+        }
         await choose(ctx, `${CONTINUE_TITLE} (2/2): effort`, 'High');
         const ev = await terminalSince(ctx, since);
         const { argv } = ev;
@@ -647,6 +653,24 @@ export default {
         assert(file, `the prompt does not point at a handoff file: ${argv[argv.indexOf('-i') + 1]}`);
         assertHandoff(ctx, readFileSync(file, 'utf8'));
         assertInWorkFolder(ctx, ev);
+      },
+    },
+    {
+      name: 'continue-with-model-copilot-auto',
+      prompt: 'E2E continue in Copilot CLI on Auto',
+      async run(ctx) {
+        // Copilot CLI's Auto refuses every reasoning effort (SA-388), so typing it in skips the effort step and the
+        // terminal gets no --reasoning-effort.
+        const since = mark(ctx);
+        await sidebarMenu(ctx, 'Continue in New Session with Tool or Model');
+        await choose(ctx, `${CONTINUE_TITLE}: tool`, 'GitHub Copilot CLI');
+        await choose(ctx, `${CONTINUE_TITLE} (1/2): model`, 'Other model…');
+        await typeIn(ctx, CONTINUE_TITLE, 'auto');
+        const { argv } = await terminalSince(ctx, since);
+        assert(argv[argv.indexOf('--model') + 1] === 'auto', `no --model auto: ${JSON.stringify(argv)}`);
+        assert(!argv.includes('--reasoning-effort'), `Auto was given a reasoning effort: ${JSON.stringify(argv)}`);
+        await sleep(500);
+        assert(!(await widget(ctx).isVisible()), 'a picker is still open after choosing Auto');
       },
     },
     {
