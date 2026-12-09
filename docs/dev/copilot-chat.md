@@ -3,10 +3,69 @@
 What `src/copilotChat.ts` relies on, checked against GitHub Copilot CLI 1.0.93 on Windows (native `copilot.exe` from
 winget) on 2026-11-26, with throwaway sessions in a scratch folder.
 
-## One process per message
+## Long-lived chat (SA-395)
 
-Prompt mode has no long-lived streaming input like Claude Code's stream-json mode, so each message runs (two long-lived
-modes do exist; see "Long-lived modes: ACP and the SDK runtime" below):
+Since SA-395 a Chat here tab keeps one `copilot --headless --no-auto-update --stdio` process, Copilot CLI's SDK runtime
+(see "Long-lived modes: ACP and the SDK runtime" below), from its first message until the chat ends. The client is
+`src/copilotRuntime.ts`: a small hand-written JSON-RPC 2.0 client with `Content-Length` framing, as `vscode-jsonrpc`
+frames it. No npm SDK, no `koffi`, no copy of the protocol types. The turn logic stays in `src/copilotChat.ts`, which
+reads the runtime's `session.event` records with the same `handleRecord` it uses for a per-message turn's stdout, so
+streaming, the queue, the model and effort pickers, new sessions (SA-336) and the live-to-log handover by record id
+work unchanged.
+
+**Checked 2026-12-09 with Copilot CLI 1.0.123 on Windows**, two premium requests, a throwaway folder and sessions, and
+the `~/.copilot/logs/process-*.log` files the runs wrote, all deleted afterwards:
+
+- **Handshake.** `connect` answers `{ protocolVersion: 4, version: "1.0.123" }`, 2 to 11 s after the spawn on a first
+  start. `TESTED_PROTOCOL_VERSIONS` is `[4]` (CLI 1.0.116 to 1.0.123). Any other version, a `connect` that fails (an
+  older runtime with no `connect` is asked `ping`), no answer within 60 s, or an exit before the answer makes the chat
+  fall back to one process per message (below) for the rest of the tab's life, with one info notice in the tab saying
+  why. A `copilot` that cannot be spawned at all (ENOENT) fails the turn as before: the fallback would not help.
+- **Resume.** `session.resume` of a session made in prompt mode works, with no replay of old records. Its reply has
+  `modelState { modelId, reasoningEffort }`, which is the model the tab's pick is compared with. A resume failed once
+  with a transient `SDK session authentication failed` (-32603); the retry worked. A failed resume is a failed turn:
+  the message goes back to the box and the next message tries again.
+- **New session.** `session.create` with a fresh id, and the turn's model and effort (`model`, `inference.reasoningEffort`).
+  The tab binds to it once a `user.message` shows it took the message. One that never took a message is detached and
+  not reused, as a per-message first turn that failed leaves nothing (SA-357).
+- **Model and effort.** `session.model.switchTo { modelId, reasoningEffort? }` before the send, only when the pick
+  differs from what the session is on; Default changes nothing. A refused model: `session.send` returns a messageId,
+  then no `user.message`, a `session.error`, `assistant.idle` and `session.idle`; the turn fails and the message goes
+  back, as in prompt mode. Auto with an effort level is applied with `reasoningEffort: null`, not refused, so the
+  runtime never produces prompt mode's refused-effort error (the e2e `copilot-effort-refused` runs in the fallback).
+- **Turn end** is `session.idle` (`aborted: true` after Stop).
+- **Permissions.** The session is opened with `permissions: { request: true }`, and the runtime asks about every tool
+  call with a `permission.requested` event, **reads included**, even of a file in the session's folder (prompt mode
+  allows those by rule). The chat answers with `session.permissions.handlePendingPermissionRequest` by the mode it is in
+  at that moment (`permissionAnswer`): reads inside the folder always; writes inside the folder in Allow edits and Allow
+  all tools; shell commands whose `possiblePaths` are all inside the folder, MCP, custom tools and memory in Allow all
+  tools. URLs, hooks, extensions, unknown kinds and anything with `managedApprovalRequired` are declined in every mode.
+  A mode change therefore applies to the next request, even mid-turn.
+- **Declining.** Answering `{ kind: "reject" }` **aborts the whole turn** (the tool's error code `rejected`, then an
+  `abort` record and `session.idle` with `aborted: true`). Answering `{ kind: "user-not-available" }` is logged as
+  `denied-no-approval-rule-and-could-not-request-from-user` with error code `denied`, and the model carries on, exactly
+  as prompt mode declines. So the chat only ever declines with `user-not-available`.
+- **Stop.** `session.abort { sessionId }` ended a running turn in under 0.5 s with `session.idle { aborted: true }`.
+  Aborted before the `user.message`, the message is dropped and never runs, so the chat puts it back in the box. If the
+  turn has not ended `ABORT_WAIT_MS` (3 s) after the abort, the runtime's process tree is killed, and the next message
+  starts a new runtime. Stop while the runtime is still starting kills it at once (nothing was sent).
+- **Close.** `session.detach` (Copilot CLI writes the log's `session.shutdown`) then `runtime.shutdown`: exit code 0
+  within 0.3 s. One that has not exited `RUNTIME_CLOSE_MS` (3 s) later is killed. Ending the chat (End chat, closing
+  the tab, window close) shuts the runtime down once no turn runs; a turn still running is let finish or stopped just
+  as a per-message turn would be, and Stop It Now (Resume, Continue in terminal while replying) aborts it first.
+  `test/copilotRuntime.test.js` checks that each of these leaves no runtime process.
+- **Holding the session.** The runtime holds the session (its `inuse.<pid>.lock`) between turns, as a Claude Code
+  chat's process does, so `CopilotChat.active` is true while it is up and Continue in terminal and Resume end the chat
+  first. Rename Session sees the live lock and refuses while a tab's runtime is up (SA-407).
+- `models.list` answered "Not authenticated" right after `connect` (SA-393's concern; the chat does not use it).
+
+The e2e stand-in (`test/e2e/stand-in-copilot.mjs`) speaks this protocol when started with `--headless`.
+`COPILOT_HOME/e2e-runtime-protocol.txt` sets the version it reports, so `copilot-runtime-fallback` can force the fallback.
+
+## One process per message (the fallback)
+
+Before SA-395 every Chat here turn ran this way; now it is the fallback when the runtime cannot be used (above). Prompt
+mode has no long-lived streaming input like Claude Code's stream-json mode, so each message runs:
 
 ```
 copilot --resume=<session id> --output-format json --stream on [allowances]
@@ -772,7 +831,8 @@ own model is Auto. Continue in terminal does not pass the level (SA-388).
 
 ## Permissions
 
-In this mode Copilot CLI cannot ask. A tool call no rule allows is declined at once: the log records
+This section is the per-message fallback; the long-lived chat answers each request instead (see "Long-lived chat"),
+mapping the same three modes. In prompt mode Copilot CLI cannot ask. A tool call no rule allows is declined at once: the log records
 `permission.requested`, then `permission.completed` with `"kind": "denied-no-approval-rule-and-could-not-request-from-user"`
 (neither is on stdout), and stdout has `tool.execution_complete` with `success: false` and `error.code: "denied"`. The
 model carries on without it.
@@ -788,6 +848,9 @@ declined. So the picker maps:
 | Allow all tools | `--allow-all-tools` | shell commands too; paths are still limited to the folder (no `--allow-all-paths`) |
 
 ## Stop
+
+In the long-lived chat Stop asks the runtime to abort the turn first (see "Long-lived chat"); the kill below is what
+happens to a per-message turn, and to a runtime whose turn has not ended 3 s after the abort.
 
 Stop kills the turn's process tree (`src/copilotProcess.ts`). On Windows the chat runs `taskkill /pid <pid> /T /F`,
 so a shim's `copilot` and any command it was running go too. On macOS and Linux each turn starts detached, as the
@@ -935,7 +998,9 @@ tab would read the session's records from the process instead, which the readers
   `trackFileChanges` from a session's first turn, so it would work only for sessions the tab itself started.
 
 Not checked: Stop (`session/cancel` over ACP, `session.abort` in the SDK), how either mode behaves while a terminal
-`copilot --resume` holds the same session, a declined permission, and macOS or Linux.
+`copilot --resume` holds the same session, a declined permission, and macOS or Linux. (SA-395 since checked the SDK
+runtime's Stop and declined permissions; see "Long-lived chat" above. Its kill path on macOS and Linux is the same
+process-tree kill as a per-message turn's, not checked with the real CLI there.)
 
 ## Rename (SA-342)
 
