@@ -56,6 +56,30 @@ test('a block name loses its continuation lines, and the blank line before the n
   assert.deepEqual(titleOf(after), { title: 'Port the parser', titleSource: 'custom' });
 });
 
+test('the reader and the writer agree on a block name: the reader sees the old block, then only the new name', () => {
+  const namesBlock = fs
+    .readFileSync(path.join(__dirname, 'fixtures', 'copilot-cli-names', 'block.yaml'), 'utf8')
+    .replace(/\r\n/g, '\n');
+  const cases = [
+    [fixture('block.yaml'), 'Port the parser\nto the new format'],
+    [namesBlock, 'Plan the cache layer\nthen wire it into the store'],
+    ['id: a\nname: >+2 # folded\n  one\n  two\n\nuser_named: false\nsummary_count: 1\n', 'one two'],
+  ];
+  for (const [before, oldName] of cases) {
+    const keysBefore = readYamlScalars(before);
+    assert.equal(keysBefore.name, oldName);
+    const after = setCopilotSessionName(before, 'New: "name" #1');
+    const keysAfter = readYamlScalars(after);
+    assert.equal(keysAfter.name, 'New: "name" #1');
+    assert.equal(keysAfter.user_named, 'true');
+    // Every other key reads back the same: the block's lines did not leak into, or swallow, a neighbour.
+    const { name: _n1, user_named: _u1, ...restBefore } = keysBefore;
+    const { name: _n2, user_named: _u2, ...restAfter } = keysAfter;
+    assert.deepEqual(restAfter, restBefore);
+    assert.deepEqual(titleOf(after), { title: 'New: "name" #1', titleSource: 'custom' });
+  }
+});
+
 test('a file with no name or user_named gets both, after the other lines', () => {
   const before = fixture('no-name.yaml');
   const after = setCopilotSessionName(before, 'Tidy up');
@@ -167,6 +191,30 @@ test('a lock that appears between the read and the write still refuses, and the 
   await assert.rejects(renameCopilotSession(dir, 'Renamed', isAlive), CopilotSessionOpenError);
   assert.equal(fs.readFileSync(path.join(dir, 'workspace.yaml'), 'utf8'), before);
   assert.deepEqual(fs.readdirSync(dir).sort(), ['inuse.77.lock', 'workspace.yaml']);
+});
+
+test('a temp write that fails halfway leaves no temp file and the old workspace.yaml', async (t) => {
+  const before = fixture('plain.yaml');
+  const dir = sessionDir({ 'workspace.yaml': before });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // Disk full: part of the file lands, then the write fails.
+  const realWriteFile = fs.promises.writeFile;
+  fs.promises.writeFile = async (file, data, ...rest) => {
+    await realWriteFile(file, String(data).slice(0, 10), ...rest);
+    throw Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' });
+  };
+  t.after(() => (fs.promises.writeFile = realWriteFile));
+  await assert.rejects(renameCopilotSession(dir, 'Renamed', () => false), /ENOSPC/);
+  assert.equal(fs.readFileSync(path.join(dir, 'workspace.yaml'), 'utf8'), before);
+  assert.deepEqual(fs.readdirSync(dir), ['workspace.yaml']);
+});
+
+test('the renamed file keeps the mode workspace.yaml had', { skip: process.platform === 'win32' && 'no POSIX modes' }, async (t) => {
+  const dir = sessionDir({ 'workspace.yaml': fixture('plain.yaml') });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.chmodSync(path.join(dir, 'workspace.yaml'), 0o600);
+  await renameCopilotSession(dir, 'Renamed', () => false);
+  assert.equal(fs.statSync(path.join(dir, 'workspace.yaml')).mode & 0o777, 0o600);
 });
 
 test('a stale lock from a process that is gone does not stop the rename', async (t) => {

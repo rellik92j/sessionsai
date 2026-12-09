@@ -125,8 +125,15 @@ export async function renameCopilotSession(dir: string, name: string, isAlive: (
     return;
   }
   const tmp = path.join(dir, `workspace.yaml.sessionsai-${process.pid}-${Date.now()}.tmp`);
-  await fs.writeFile(tmp, next, 'utf8');
+  // Inside the try, so a write that fails halfway (disk full, no permission) leaves no partial temp file in Copilot
+  // CLI's session folder.
   try {
+    await fs.writeFile(tmp, next, 'utf8');
+    if (process.platform !== 'win32') {
+      // The renamed-over file would otherwise get the default mode, not the one Copilot CLI gave workspace.yaml.
+      const { mode } = await fs.stat(file);
+      await fs.chmod(tmp, mode & 0o7777);
+    }
     await check();
     await fs.rename(tmp, file);
   } catch (err) {
