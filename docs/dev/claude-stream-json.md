@@ -2386,8 +2386,8 @@ that also sent one short `haiku` turn. The folder was deleted afterwards.
   bare name as an installed plugin's skill (`<plugin>:<plugin>`, with the bare name as its alias). It was listed the
   other way round: as `anthropic-skills:<name>`, with the bare name as its alias.
 - **The first turn's `init`** lists all 14 in `slash_commands` and `skills` as `anthropic-skills:<name>`, whichever
-  way the reply had them. The reply's details stay keyed by the reply's names, so after that turn a bare-named one has
-  no description in the menu (SA-321).
+  way the reply had them. The reply's details are keyed by the reply's names, so a bare-named one is in them only as
+  an alias of `<name>`.
 - **Not seen:** the bundle has a second prefix, `claude-ai:`, in a function that normalises names. It was in no list
   here, so it is not handled. A plugin that follows synced skill state may also carry `anthropic-skills:` names; the
   bundle treats them as skills too, but none was seen.
@@ -2397,6 +2397,19 @@ or any of its `aliases` starts with `anthropic-skills:` (in any case) is marked 
 That covers both shapes above, needs no account folder, and does not depend on which form won a collision. The synced
 folder is not read: it would have to guess which form is the name. A `descriptionEnding` alone marks nothing, since a
 synced plugin's command has the same one.
+
+**Which name the menu shows (SA-321).** The menu's rows are the names the current list has, and the reply's details
+only add to them:
+
+- **Before the first message** the list is the probe's reply, so a synced skill's row is the reply's name: `/<name>`
+  for most, `/anthropic-skills:<name>` for one whose bare name collides. Its aliases are the other form.
+- **After the first turn** the list is that turn's `init`, so every synced skill's row is `/anthropic-skills:<name>`.
+  `init` is what the process says it takes, and in a collision the bare name is another command's, so the row is not
+  renamed back. `withDetails` gives an `init` name the reply has only as an alias that entry's details (description,
+  argument hint, `builtin`), with the entry's name first among its aliases, so the row keeps its description and typing
+  the bare name still finds it. It takes nothing when two entries have the alias (in the collision above, the synced
+  skill and the plugin's skill both alias `<name>`, so a bare `<name>` would get neither), or when the entry's own name is in the list too, as a name listed
+  beside its alias is a command of its own.
 
 ### A `/name` later in the message (SA-188)
 

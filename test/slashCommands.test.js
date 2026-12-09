@@ -608,6 +608,54 @@ test('an initialize reply marks the skills claude.ai syncs: an anthropic-skills:
   assert.ok(sameReported(normalizeReported(JSON.parse(JSON.stringify(r))), r));
 });
 
+// ---------- a synced skill renamed by the first turn's init (SA-321) ----------
+
+const syncedInit = stream('synced-skills-init.jsonl').find((e) => e.type === 'system' && e.subtype === 'init');
+
+test("a turn's init names a synced skill anthropic-skills:<name>: it keeps the reply's details, the bare name as an alias", () => {
+  const r = withDetails(commandsFromInit(syncedInit), detailsFromInitialize(syncedReply));
+  // The reply listed these under the bare name, with the prefixed one as an alias (one in another case).
+  assert.deepEqual(r.details['anthropic-skills:team-notes'], { description: 'A synthetic skill claude.ai syncs.', aliases: ['team-notes'], builtin: false });
+  assert.deepEqual(r.details['anthropic-skills:Shout-Skill'], { description: 'A synthetic synced skill with an alias in another case.', aliases: ['Shout-Skill'], builtin: false });
+  // Listed under the same name in both: its own details, as before.
+  assert.deepEqual(r.details['anthropic-skills:demo-writer'], { description: 'A synthetic synced skill whose bare name collides.', aliases: ['demo-writer'], builtin: false });
+  assert.equal(r.details['clear'].description, 'Start a new session with empty context');
+  assert.equal(r.details['compact'], undefined, 'not in the reply');
+  // In the menu: a skill with its description, offered mid-message, found by its bare name.
+  const menu = slashMenu('claude', r);
+  const row = menu.find((c) => c.name === 'anthropic-skills:team-notes');
+  assert.equal(row.kind, 'skill');
+  assert.equal(row.description, 'A synthetic skill claude.ai syncs.');
+  assert.deepEqual(row.aliases, ['team-notes']);
+  assert.equal(row.midMessage, true);
+  // Stored and read back, it is the same list.
+  assert.ok(sameReported(normalizeReported(JSON.parse(JSON.stringify(r))), r));
+});
+
+test('an init name the reply has only as an alias gets that entry\'s details, in either direction, unless it is unclear whose', () => {
+  const details = detailsFromInitialize({
+    commands: [
+      { name: 'anthropic-skills:notes', description: 'Prefixed in the reply', aliases: ['notes'] },
+      { name: 'plain', description: 'Bare in the reply', argumentHint: '<x>', aliases: ['anthropic-skills:plain', 'pl'] },
+      { name: 'a:twice', description: 'One', aliases: ['twice'] },
+      { name: 'b:twice', description: 'Two', aliases: ['twice'] },
+      { name: 'clear', description: 'Clear', aliases: ['reset'], builtin: true },
+    ],
+  });
+  const r = withDetails({ commands: ['notes', 'anthropic-skills:plain', 'twice', 'clear', 'reset'], skills: ['notes', 'anthropic-skills:plain'], terminal: [] }, details);
+  // The other direction: the reply's name is prefixed, init's is bare.
+  assert.deepEqual(r.details.notes, { description: 'Prefixed in the reply', aliases: ['anthropic-skills:notes'], builtin: false });
+  // The entry's name comes first among the aliases, and the init name is not its own alias.
+  assert.deepEqual(r.details['anthropic-skills:plain'], { description: 'Bare in the reply', argumentHint: '<x>', aliases: ['plain', 'pl'], builtin: false });
+  // Two entries have the alias: nothing, rather than the wrong one.
+  assert.equal(r.details.twice, undefined);
+  // The entry is listed itself: the alias is a name of its own, and takes nothing.
+  assert.equal(r.details.reset, undefined);
+  assert.equal(r.details.clear.description, 'Clear');
+  // Without details, nothing changes.
+  assert.deepEqual(withDetails({ commands: ['notes'], skills: [], terminal: [] }, undefined), { commands: ['notes'], skills: [], terminal: [] });
+});
+
 test('an initialize reply with an odd synced-skill entry still lists the rest', () => {
   const r = commandsFromInitialize({
     commands: [
