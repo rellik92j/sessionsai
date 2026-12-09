@@ -2846,6 +2846,58 @@ test("a prompt's images: thumbnails with no bytes in the page, each image sent w
   }
 });
 
+test("a Copilot CLI prompt's images (SA-341): thumbnails from the log's assets, or from the attachment's file, the placeholder when neither is there", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-copilot-images-'));
+  const copilotDir = path.join(root, 'copilot');
+  const ID = '5c1e7d20-8a4b-4f36-9e12-3b7d0c6a9f51';
+  const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGNgYPj//w4DA4QCACVmBbUcEHyUAAAAAElFTkSuQmCC';
+  try {
+    const shots = path.join(root, 'shots');
+    fs.mkdirSync(shots);
+    const dir = path.join(copilotDir, 'session-state', ID);
+    fs.mkdirSync(dir, { recursive: true });
+    const src = path.join(__dirname, 'fixtures', 'copilot-cli-images');
+    fs.writeFileSync(path.join(dir, 'events.jsonl'), fs.readFileSync(path.join(src, 'events.jsonl'), 'utf8').split('/work/garden/shots').join(JSON.stringify(shots).slice(1, -1)));
+    fs.copyFileSync(path.join(src, 'workspace.yaml'), path.join(dir, 'workspace.yaml'));
+    fs.writeFileSync(path.join(shots, 'leaf.png'), Buffer.from(PNG, 'base64'));
+    const state = { projectsDir: path.join(root, 'claude'), config: { copilotDir, vscodeUserDir: path.join(root, 'none') }, providers: {}, commands: {}, panels: [], panelPosts: [], errors: [], terminals: [], infos: [] };
+    await activateWithSidebar(state);
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `copilot-cli:${ID}` });
+    const panel = state.panels[state.panels.length - 1];
+    const html = panel.webview.html;
+    // Thumbnails by prompt line and attachment index; the page has none of the bytes, and the CSP is as it was.
+    assert.deepEqual([...html.matchAll(/<button type="button" class="prompt-image" data-image="([^"]+)"/g)].map((m) => m[1]), ['2.0', '4.0', '4.5', '4.7', '6.0', '8.0', '8.1', '11.0']);
+    assert.ok(!html.includes(PNG), 'no image data in the first render');
+    assert.match(html, /img-src [^;]* data:;/);
+    const bubbles = [...html.matchAll(/<div class="msg user" id="msg-\d+">[\s\S]*?<div class="bubble">([\s\S]*?)<\/div><\/div><\/div>/g)].map((m) => m[1]);
+    assert.equal(bubbles.length, 6);
+    assert.match(bubbles[1], /Compare @shots\/leaf\.png/);
+    assert.ok(bubbles.every((b) => !/\[(image|\d+ images)\]/.test(b)), "the thumbnails take the placeholder text's place");
+    const images = () => state.panelPosts.filter((m) => m.type === 'images');
+    const ask = async (ids) => {
+      const before = images().length;
+      await panel.onMessage({ command: 'loadImages', ids });
+      await waitFor(() => images().length > before, 'the images reply');
+      return images().pop().images;
+    };
+    const uri = `data:image/png;base64,${PNG}`;
+    // From the asset, from the file, none for a missing file or one the page was not drawn with.
+    assert.deepEqual(await ask(['2.0', '4.0', '4.5', '6.0', '8.0', '8.1', '1.0', path.join(shots, 'leaf.png')]), [
+      { id: '2.0', src: uri },
+      { id: '4.0', src: uri },
+      { id: '4.5' },
+      { id: '6.0', src: uri },
+      { id: '8.0', src: uri },
+      { id: '8.1' },
+      { id: '1.0' },
+      { id: path.join(shots, 'leaf.png') },
+    ]);
+    assert.deepEqual(state.errors, []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('an open transcript follows its log as it grows, redrawing only what changed', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-live-'));
   const projectsDir = path.join(root, 'claude');

@@ -24,7 +24,9 @@ Click a session in the sidebar to open its transcript. Your prompts are on the r
 
 Images in your prompts show as thumbnails under the prompt, in the order you sent them, whether you sent them with [Chat here](chat-here.md#images) or pasted them into `claude` in a terminal. Click a thumbnail to open the image full size; press Escape or click to close it. Thumbnails load as you scroll to them, so a session full of screenshots still opens quickly.
 
-An image that can't be shown (one the session log no longer has, or a type other than PNG, JPEG, GIF or WebP) shows as **[image]**. This works for Claude Code sessions; Copilot CLI and VS Code Chat sessions don't show images.
+An image that can't be shown (one the session log no longer has, or a type other than PNG, JPEG, GIF or WebP) shows as **[image]**. This works for Claude Code and Copilot CLI sessions; VS Code Chat sessions don't show images.
+
+Images attached to a Copilot CLI prompt show the same way. Copilot CLI usually keeps a copy of the image in the session log, and that copy is shown. When the log has no copy (older Copilot CLI versions, or an image Copilot CLI left out), the image file the prompt attached is shown instead, if it is still where it was. If it has been moved or deleted, or is on a network share, the prompt shows **[image]**.
 
 ### Messages sent mid-turn
 

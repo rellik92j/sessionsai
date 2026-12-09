@@ -216,20 +216,62 @@ function writeCopilotRename(s, folder) {
   utimesSync(file, new Date(start + 9_000), new Date(start + 9_000));
 }
 
+// A Copilot CLI session whose prompts carry images (SA-341), in the record shapes of test/fixtures/copilot-cli-images:
+// one whose bytes the log holds as a session.binary_asset, one only its file holds (in the session's folder), and one
+// whose file is gone. Its title and text avoid "otools" and "ousage", so the searches above still find theirs alone.
+const IMAGES = 'e2e0070a-0000-4000-8000-000000000005';
+const IMAGES_TITLE = 'Oimages Copilot picture check';
+const IMAGES_PROMPTS = ['Oimages what is in this picture?', 'Oimages compare these two'];
+/** A 2x2 PNG. */
+const IMAGES_PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGNgYPj//w4DA4QCACVmBbUcEHyUAAAAAElFTkSuQmCC';
+
+function writeCopilotImages(s, folder) {
+  const dir = path.join(s.copilot, 'session-state', IMAGES);
+  mkdirSync(dir, { recursive: true });
+  const start = NOW - DAY - 3600 * 1000;
+  const at = (sec) => new Date(start + sec * 1000).toISOString();
+  let n = 0;
+  const rec = (sec, type, data) => ({ type, data, id: `oi${String(++n).padStart(4, '0')}`, timestamp: at(sec) });
+  const bytes = Buffer.from(IMAGES_PNG, 'base64').length;
+  const assetId = 'sha256:e2e0000000000000000000000000000000000000000000000000000000000001';
+  writeFileSync(path.join(folder, 'leaf.png'), Buffer.from(IMAGES_PNG, 'base64'));
+  const records = [
+    rec(0, 'session.start', { sessionId: IMAGES, version: 1, producer: 'copilot-agent', copilotVersion: '1.0.123', selectedModel: 'claude-sonnet-4.5', context: { cwd: folder } }),
+    rec(4, 'session.binary_asset', { assetId, type: 'image', mimeType: 'image/png', byteLength: bytes, data: IMAGES_PNG }),
+    rec(5, 'user.message', { content: IMAGES_PROMPTS[0], attachments: [{ type: 'file', path: path.join(folder, 'sky.png'), displayName: 'sky.png', assetId, mimeType: 'image/png', byteLength: bytes }] }),
+    rec(10, 'assistant.message', { messageId: 'm1', content: 'A small square.', toolRequests: [] }),
+    rec(60, 'user.message', {
+      content: IMAGES_PROMPTS[1],
+      attachments: [
+        { type: 'file', path: path.join(folder, 'leaf.png'), displayName: 'leaf.png' },
+        { type: 'file', path: path.join(folder, 'gone.png'), displayName: 'gone.png' },
+      ],
+    }),
+    rec(70, 'assistant.message', { messageId: 'm2', content: 'Only one of them is there.', toolRequests: [] }),
+  ];
+  const file = path.join(dir, 'events.jsonl');
+  writeFileSync(file, records.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  writeFileSync(path.join(dir, 'workspace.yaml'), [`id: ${IMAGES}`, `cwd: ${folder}`, `summary: "${IMAGES_TITLE}"`, `created_at: ${at(0)}`, `updated_at: ${at(70)}`, ''].join('\n'));
+  utimesSync(file, new Date(start + 70_000), new Date(start + 70_000));
+}
+
 /** Writes the sessions into the sandbox. Run by the runner once, before VS Code starts. */
 function seed(s) {
   const cli = path.join(s.dir, 'work', 'otools-cli');
   const chat = path.join(s.dir, 'work', 'otools-chat');
   const usage = path.join(s.dir, 'work', 'ousage-cli');
   const rename = path.join(s.dir, 'work', 'orename-cli');
+  const images = path.join(s.dir, 'work', 'oimages-cli');
   mkdirSync(cli, { recursive: true });
   mkdirSync(chat, { recursive: true });
   mkdirSync(usage, { recursive: true });
   mkdirSync(rename, { recursive: true });
+  mkdirSync(images, { recursive: true });
   writeCopilot(s, cli);
   writeVsCodeChat(s, chat);
   writeCopilotUsage(s, usage);
   writeCopilotRename(s, rename);
+  writeCopilotImages(s, images);
 }
 
 // ---------- steps ----------
@@ -516,6 +558,43 @@ const scenarios = [
           assert((await cardTitle(side)) === byMenu, `the card reads ${await cardTitle(side)} after the refusal`);
         } finally {
           rmSync(lock, { force: true });
+        }
+      });
+    },
+  },
+  {
+    // SA-341: a Copilot CLI prompt's images as thumbnails, from the log's asset or the attachment's file, and the
+    // placeholder for one whose file is gone.
+    name: 'other-tools-copilot-prompt-images',
+    prompt: 'E2E other tools copilot prompt images',
+    async run(ctx) {
+      await withEveryTool(ctx, async (side) => {
+        await searchShows(side, 'source:copilot oimages', [IMAGES]);
+        const frame = await open(ctx, side, IMAGES, IMAGES_TITLE);
+        try {
+          await waitFor('the conversation to show', async () => (await frame.$$('.msg.user')).length === 2);
+          // The text alone, with no "[image]" placeholder beside it: the thumbnails take its place.
+          const users = await text(frame, '.msg.user .bubble > .md');
+          assert(users.join('|') === IMAGES_PROMPTS.join('|'), `the prompts read ${JSON.stringify(users)}`);
+          /** Each thumbnail as the page shows it: its src once loaded, "" while not, "[image]" once it fell back. */
+          const shown = async () =>
+            frame.$$eval('.msg.user .prompt-images', (rows) =>
+              rows.map((row) => [...row.children].map((el) => (el.matches('.prompt-image-missing') ? el.textContent : el.querySelector('img')?.getAttribute('src') || ''))),
+            );
+          const src = `data:image/png;base64,${IMAGES_PNG}`;
+          const want = JSON.stringify([[src], [src, '[image]']]);
+          try {
+            await waitFor('the thumbnails to load', async () => JSON.stringify(await shown()) === want, 10_000);
+          } catch (err) {
+            throw new Error(`${err.message}. Showing: ${JSON.stringify(await shown()).replaceAll(IMAGES_PNG, '<png>')}`);
+          }
+          // A click opens the one read from its file full size; Escape closes it.
+          await frame.locator('.msg.user .prompt-images').nth(1).locator('.prompt-image.loaded').click();
+          await waitFor('the image full size', async () => (await frame.evaluate(() => document.querySelector('.image-overlay img')?.getAttribute('src'))) === src, 5_000);
+          await frame.press('.image-overlay', 'Escape');
+          await waitFor('Escape to close it', async () => (await frame.$$('.image-overlay')).length === 0, 5_000);
+        } finally {
+          await closeTab(ctx.page, IMAGES_TITLE);
         }
       });
     },
