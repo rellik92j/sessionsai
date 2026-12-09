@@ -25,6 +25,8 @@
 //   "edit"      an apply_patch call: it runs when the arguments allow writes (--allow-tool=write or
 //                  --allow-all-tools), and is declined otherwise, as Copilot CLI declines what it cannot ask about;
 //                  then the slow reply
+//   "todos"        two sql calls that write the session's session.db to-do list and send session.todos_changed
+//                  (SA-389, todosScript), the second held TODOS_CALL_MS before it completes; then the slow reply
 //   anything else  a slow reply: REPLY_LINES lines, one every LINE_MS
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -80,6 +82,59 @@ function skillEntries() {
     writeFileSync(path.join(dir, 'SKILL.md'), `---\nname: ${s.name}\ndescription: ${s.description}\n${s.frontmatter}---\nSay hello.\n`);
     return { name: s.name, description: s.description, source: s.source, path: dir, enabled: s.enabled ?? true };
   });
+}
+
+/** The to-do rows the "todos" script writes, as [id, title, status], before and after its second sql call. */
+const TODOS_FIRST = [
+  ['pick-topic', 'Pick a topic', 'done'],
+  ['draft-lines', 'Draft the lines', 'in_progress'],
+  ['polish', 'Polish the wording', 'blocked'],
+  ['read-aloud', 'Read it aloud', 'pending'],
+];
+const TODOS_SECOND = TODOS_FIRST.map(([id, title, status]) => [id, title, id === 'draft-lines' ? 'done' : id === 'polish' ? 'in_progress' : status]);
+/** How long the second sql call takes after it has changed the database, so the tab's update can only come from session.todos_changed. */
+const TODOS_CALL_MS = 5_000;
+
+/** Writes the session's session.db as Copilot CLI 1.0.123 has it (test/fixtures/copilot-cli-todos/schema.sql). */
+async function writeTodosDb(dir, rows) {
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = new DatabaseSync(path.join(dir, 'session.db'));
+  try {
+    db.exec(
+      "CREATE TABLE IF NOT EXISTS todos (id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT, status TEXT DEFAULT 'pending' CHECK(status IN ('pending', 'in_progress', 'done', 'blocked')), created_at TEXT DEFAULT (datetime('now')), updated_at TEXT DEFAULT (datetime('now')));" +
+        'CREATE TABLE IF NOT EXISTS todo_deps (todo_id TEXT NOT NULL, depends_on TEXT NOT NULL, PRIMARY KEY (todo_id, depends_on));',
+    );
+    const put = db.prepare("INSERT INTO todos (id, title, status, created_at) VALUES (?, ?, ?, '2026-12-01 10:00:00') ON CONFLICT(id) DO UPDATE SET status = excluded.status");
+    for (const r of rows) put.run(...r);
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * The "todos" script (SA-389), in either mode (`send` is emit or the runtime's event): an sql call that makes four
+ * to-dos, then a second that changes two. Each writes session.db, then sends the ephemeral, empty
+ * session.todos_changed, as Copilot CLI 1.0.123 does, before its tool.execution_complete. The second call holds its
+ * completion TODOS_CALL_MS, noting `todos` (step 2, `phase: changed`, then `phase: complete`), so a tab that shows the
+ * change before the completion read it on session.todos_changed, not on the log.
+ */
+async function todosScript(send, dir, interactionId, sid) {
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  const call = async (step, rows, query, hold) => {
+    const toolCallId = `call_sql_${step}_${randomUUID().slice(0, 6)}`;
+    const args = { description: 'Track the poem to-dos', query };
+    send('assistant.message', { messageId: randomUUID(), model: MODEL, providerId: 'copilot', content: '', toolRequests: [{ toolCallId, name: 'sql', arguments: args, type: 'function' }], interactionId, turnId: '0' });
+    send('tool.execution_start', { toolCallId, toolName: 'sql', arguments: args, model: MODEL, turnId: '0' });
+    if (hold) await wait(1_500);
+    await writeTodosDb(dir, rows);
+    send('session.todos_changed', {}, { ephemeral: true });
+    note('todos', { step, phase: 'changed', session: sid });
+    if (hold) await wait(hold);
+    send('tool.execution_complete', { toolCallId, success: true, model: MODEL, interactionId, turnId: '0', result: { content: `${rows.length} row(s) changed.` }, toolTelemetry: { properties: { queryType: step === 1 ? 'INSERT' : 'UPDATE' } } });
+    note('todos', { step, phase: 'complete', session: sid });
+  };
+  await call(1, TODOS_FIRST, 'INSERT INTO todos (id, title, status) VALUES (…);', 0);
+  await call(2, TODOS_SECOND, "UPDATE todos SET status = 'done' WHERE id = 'draft-lines';", TODOS_CALL_MS);
 }
 
 function note(event, extra = {}) {
@@ -303,6 +358,9 @@ process.stdin.on('end', async () => {
   if (/\bedit\b/i.test(input)) {
     editCall('0', interactionId, messageId);
   }
+  if (/\btodos\b/i.test(input)) {
+    await todosScript(emit, path.dirname(logFile), interactionId, sessionId);
+  }
   await slowReply('0', interactionId, messageId);
   emit('assistant.turn_end', { turnId: '0' });
   emit('assistant.idle', {}, { ephemeral: true });
@@ -442,6 +500,9 @@ async function runtimeMain() {
           : { toolCallId, success: false, error: { message: 'Permission denied and could not request permission from user.', code: 'denied' } },
       );
       note('tool', { name: 'apply_patch', allowed, answer: answer?.kind, session: sid });
+    }
+    if (/\btodos\b/i.test(prompt)) {
+      await todosScript(event, path.dirname(file), interactionId, sid);
     }
     const replyId = randomUUID();
     event('assistant.message_start', { messageId: replyId, phase: 'final_answer' }, { ephemeral: true });

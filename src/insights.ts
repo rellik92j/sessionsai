@@ -33,7 +33,8 @@ export interface Commit {
   subject: string;
 }
 
-export type TodoStatus = 'pending' | 'active' | 'done';
+/** `blocked` comes only from Copilot CLI's to-do database (SA-389); Claude Code's tools have no such state. */
+export type TodoStatus = 'pending' | 'active' | 'done' | 'blocked';
 
 export interface Todo {
   text: string;
@@ -91,7 +92,7 @@ const byCount = <T extends { count: number }>(a: T, b: T) => b.count - a.count;
 
 function todoStatus(value: unknown): TodoStatus {
   const s = String(value ?? '').toLowerCase().replace(/[\s_-]/g, '');
-  return s === 'completed' || s === 'done' || s === 'x' ? 'done' : s === 'inprogress' || s === 'active' ? 'active' : 'pending';
+  return s === 'completed' || s === 'done' || s === 'x' ? 'done' : s === 'inprogress' || s === 'active' ? 'active' : s === 'blocked' ? 'blocked' : 'pending';
 }
 
 function parseJsonArray(text: string | undefined): any[] | undefined {
@@ -117,6 +118,13 @@ export class TodoTracker {
   private nextTask = 1;
   /** The tool_use ids of the calls added, so a call the log has already given is not added again. */
   private readonly applied = new Set<string>();
+
+  /** One that starts from a whole list read elsewhere (Copilot CLI's to-do database, SA-389). */
+  static fromList(todos: readonly Todo[]): TodoTracker {
+    const t = new TodoTracker();
+    t.list = todos.map((x) => ({ ...x }));
+    return t;
+  }
 
   /** A copy to carry on from, leaving this one as it is. */
   clone(): TodoTracker {

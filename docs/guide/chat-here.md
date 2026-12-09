@@ -331,13 +331,15 @@ If Copilot CLI refuses the first message before taking it (a model your account 
 
 To carry a session from any tool (Claude Code, Copilot CLI or VS Code Chat) over to a fresh Claude Code session in a tab like this, pick **Chat here** in **Continue in New Session with Tool or Model…** (a card's right-click menu, or the ⌄ next to **Continue in new session** in a transcript), or **New Chat here session** in the ⌃ menu next to **Send**. The new tab opens in the session's folder and is sent a handoff of where the session left off at once, so the session starts straight away: Claude summarizes and waits, or carries on with the message you typed. As with any send to another tool, the old transcript tab then closes unless you turned `claudeSessions.closeTranscriptOnResume` off. See [In another tool, or with another model](continuing-sessions.md#in-another-tool-or-with-another-model).
 
-## Claude's to-do list
+## The to-do list
 
 When Claude keeps a to-do list while it works (its TodoWrite or task tools), the list shows in a panel just above the line that says what the chat is doing, so it stays in view at the bottom of the tab while the conversation scrolls. Its top line says how many items are done and what Claude is on now, and each item shows whether it is done, in progress or not started. The list changes as Claude updates it, during the reply.
 
 Click the top line to fold the list away to that one line, and again to bring it back; it stays folded in that tab. The panel hides when there is no list, and once every item is done and the reply is over.
 
 Recent Claude Code versions only offer these tools for some models and accounts, so many chats never show a list.
+
+A GitHub Copilot CLI chat has the same panel for Copilot's to-do list. Copilot CLI keeps that list in a small database in the session's own folder rather than in its log, and SessionsAI reads it from there, without ever changing it. The list follows Copilot's changes during the reply. Copilot CLI items can also be **Blocked**, shown with their own icon. Reading the database needs a recent VS Code (one whose built-in Node.js includes SQLite, as VS Code 1.148 and later do); on an older one no Copilot CLI to-do list shows. An older Copilot CLI session whose to-do list is in its log shows that list instead.
 
 ## Hooks
 

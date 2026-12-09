@@ -87,7 +87,10 @@ Windows is where it has been run. The harness has a POSIX terminal stub too, but
   also answers `help config` with a short model list for the model picker (`copilotModelsLaunch`), and fails a turn with
   `--model=e2e-refused`, or the unlisted `--model=e2e-typed-refused`, as a model the account does not have. It answers
   `skill list --json` with six skills, their `SKILL.md` files made under `COPILOT_HOME/e2e-skills`, of which the `/`
-  menu offers two (SA-339), and writes the same list as a `session.skills_loaded` on each turn's stdout.
+  menu offers two (SA-339), and writes the same list as a `session.skills_loaded` on each turn's stdout. A message with
+  the word `todos` makes two `sql` calls that write the session's `session.db` to-do list and send
+  `session.todos_changed` (SA-389), noting `todos` (`step`, `phase` `changed` then `complete`); the second holds its
+  completion 5 s.
 - **A new session's chat** (New Session, Chat Here) starts the same stand-in `claude`, with no `--resume`, in the
   sandbox's work folder. That is the window's one workspace folder, so no folder picker shows.
 - **The terminals** Resume, Continue, Send and New Claude Code Session open run `claudeSessions.claudeCommand` (or

@@ -1266,6 +1266,7 @@ button.side-row:hover, a.side-row:hover { background: var(--vscode-list-hoverBac
 .side-row.todo.active .codicon { color: var(--vscode-charts-blue, #3794ff); }
 .side-row.todo.active .side-main { font-weight: 600; }
 .side-row.todo.pending .codicon { color: var(--muted); }
+.side-row.todo.blocked .codicon { color: var(--vscode-charts-orange, #d18616); }
 
 /* Prompts: cost and time of each reply, with a bar scaled to the costliest prompt. */
 .side-row.prompt { flex-wrap: wrap; }
@@ -1617,6 +1618,7 @@ body.has-composer .fab { bottom: calc(var(--composer-h, 110px) + 12px); }
 .todos-list .todo.active { font-weight: 600; }
 .todos-list .todo.active .codicon { color: var(--vscode-charts-blue, #3794ff); }
 .todos-list .todo.pending .codicon { color: var(--muted); }
+.todos-list .todo.blocked .codicon { color: var(--vscode-charts-orange, #d18616); }
 /* A permission request: what Claude wants to run, with Allow and Deny on the one waiting. */
 .chat-permission {
   margin: 8px 0;

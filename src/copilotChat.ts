@@ -382,6 +382,11 @@ export class CopilotLive extends LiveChat {
    * one Auto chose (`session.auto_mode_resolved`). For the model picker's tooltip.
    */
   reportedModel?: string;
+  /**
+   * How many `session.todos_changed` records the chat has had (SA-389). The record is ephemeral and empty (1.0.123):
+   * it says only that the session's to-do database changed, so the tab reads the database again when this moves.
+   */
+  todosChanged = 0;
 
   /** Applies one parsed stdout line; true when the pieces changed. Unknown types and shapes are skipped. */
   applyCopilot(line: unknown): boolean {
@@ -389,6 +394,11 @@ export class CopilotLive extends LiveChat {
     const d = obj(ev?.data);
     if (!ev || typeof ev.type !== 'string' || !d) {
       return false;
+    }
+    // A subagent's counts too (not checked whether its to-dos go to the same database; a read too many costs little).
+    if (ev.type === 'session.todos_changed') {
+      this.todosChanged++;
+      return true;
     }
     // A subagent's own records (`agentId`) are not the main agent's reply: the transcript shows its run as a card, from
     // the log (SA-343).

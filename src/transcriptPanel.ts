@@ -67,6 +67,7 @@ import {
   COPILOT_EFFORTS,
   COPILOT_EXECUTABLE,
   CopilotChat,
+  CopilotLive,
   DEFAULT_COPILOT_MODE,
   copilotModelInputError,
   isCopilotEffort,
@@ -105,7 +106,8 @@ import {
   stopName,
   stopNotRunningNote,
 } from './runMessage';
-import { collectInsights, editsAsDiff, FileTouch, SessionInsights, TodoStatus, TodoTracker, todoTracker, USER_MODIFIED_NOTE } from './insights';
+import { collectInsights, editsAsDiff, FileTouch, SessionInsights, Todo, TodoStatus, TodoTracker, todoTracker, USER_MODIFIED_NOTE } from './insights';
+import { readCopilotTodos } from './copilotTodos';
 import { cacheExpiry, COORD_MS, DEFAULT_SPEND_CAP_USD, KeepWarm, KeptWarm, MIN_LEFT_MS, lastWarmed, SessionCacheState, sessionCacheState, SharedState } from './keepWarm';
 import {
   cacheExpiresWith,
@@ -178,8 +180,13 @@ interface TranscriptTab {
   preview: boolean;
   /** What the session did, as last rendered; the side panel's file actions look up edits here. */
   insights?: SessionInsights;
-  /** Claude's to-do list as the log last read leaves it, which the chat's to-do panel carries on from (chatTodos). */
+  /**
+   * The to-do list the chat's to-do panel carries on from (chatTodos): Claude's as the log last read leaves it; for
+   * Copilot CLI, its to-do database's (SA-389), else the log's update_todo list.
+   */
   todos?: TodoTracker;
+  /** The chat's `session.todos_changed` count when the Copilot CLI to-do database was last read (chatTodos). */
+  todosRead?: number;
   /**
    * Set when the tab shows one of the session's subagent runs instead of the session: no resume, and nothing sent to
    * the session itself. Its own message box passes a message on to the run through the session's chat (runMessage).
@@ -887,15 +894,31 @@ function resetMode(tab: ModeFields, session: SessionInfo): void {
 }
 
 /**
- * The to-do panel's contents (Claude Code's Chat here only): the list the log leaves, carried on through the calls of
- * the running chat the log does not have yet. Empty, which hides the panel, with no chat in the tab, or no list.
+ * The to-do panel's contents (Chat here): the list the log leaves, carried on through the calls of the running chat
+ * the log does not have yet. For Copilot CLI the list is its to-do database's (SA-389), read again when the chat has
+ * had a `session.todos_changed` since the last read. Empty, which hides the panel, with no chat in the tab, or no list.
  */
 function chatTodos(tab: TranscriptTab): string {
   const chat = tab.chat ?? tab.ending;
-  if (!chat || tab.run || !isClaude(tab.session)) {
+  if (!chat || tab.run || !canChatHere(tab.session)) {
     return '';
   }
-  return renderTodos(liveTodos(tab.todos, chat.live.pieces), !!chat.status.busy);
+  if (chat.live instanceof CopilotLive && chat.live.todosChanged !== tab.todosRead) {
+    tab.todosRead = chat.live.todosChanged;
+    const fromDb = readCopilotTodos(tab.session.filePath);
+    if (fromDb) {
+      tab.todos = TodoTracker.fromList(fromDb);
+    }
+  }
+  return renderTodos(liveTodos(tab.todos, chat.live.pieces), !!chat.status.busy, chatSpeaker(sourceOf(tab.session)).name);
+}
+
+/**
+ * The to-do list of a Copilot CLI session's main view (SA-389): its to-do database's, or undefined where there is none
+ * to read (then the log's update_todo list stands). None for other sources and for a run's view.
+ */
+function copilotDbTodos(session: SessionInfo, run: unknown): Todo[] | undefined {
+  return !run && sourceOf(session) === 'copilot-cli' ? readCopilotTodos(session.filePath) : undefined;
 }
 
 /**
@@ -4603,7 +4626,15 @@ export class TranscriptPanels {
       return;
     }
     const insights = collectInsights(entries);
-    tab.todos = !run && isClaude(session) ? todoTracker(entries) : undefined;
+    // A Copilot CLI session's to-dos are in its database, not its log (SA-389); an update_todo list from the log stands
+    // where there is no database to read.
+    const dbTodos = draft ? undefined : copilotDbTodos(session, run);
+    if (dbTodos) {
+      insights.todos = dbTodos;
+    }
+    tab.todos = run || !canChatHere(session) ? undefined : dbTodos ? TodoTracker.fromList(dbTodos) : todoTracker(entries);
+    const liveNow = (tab.chat ?? tab.ending)?.live;
+    tab.todosRead = liveNow instanceof CopilotLive ? liveNow.todosChanged : undefined;
     await resolveQuietCommits(session, insights);
     if (tab.disposed && !full) {
       return;
@@ -6315,8 +6346,8 @@ function renderComposer(session: SessionInfo, o: HtmlOptions): string {
   const modeTitle = copilot
     ? 'What Copilot may do in this chat. Copilot CLI cannot ask for approval here, so this grants tools up front; a change applies from the next message.'
     : 'Permission mode for Claude Code in this chat. Changing it restarts Claude Code between turns.';
-  // Claude's to-do list sits with the message box, pinned at the bottom, so it never fights the pinned header at the top.
-  const todos = o.chat && !copilot ? `<section class="chat-todos" id="chat-todos" aria-label="Claude's to-do list" hidden></section>\n  ` : '';
+  // The to-do list sits with the message box, pinned at the bottom, so it never fights the pinned header at the top.
+  const todos = o.chat ? `<section class="chat-todos" id="chat-todos" aria-label="${chatSpeaker(sourceOf(session)).name}'s to-do list" hidden></section>\n  ` : '';
   // The pickers are chips (SA-212): an icon, the current value's short name and a ▾, sized to that name. Each opens
   // its list in the one chat-pick-menu, which transcript.js fills; `data-role` names the picker for screen readers
   // ("Permission mode: Auto") and its tooltip, which `data-about` ends.
@@ -6562,8 +6593,8 @@ function stripItems(session: SessionInfo, keepWarm = false): string[] {
   return items;
 }
 
-const TODO_ICONS: Record<TodoStatus, string> = { done: 'pass-filled', active: 'circle-large-filled', pending: 'circle-large-outline' };
-const TODO_LABELS: Record<TodoStatus, string> = { done: 'Done', active: 'In progress', pending: 'Not started' };
+const TODO_ICONS: Record<TodoStatus, string> = { done: 'pass-filled', active: 'circle-large-filled', pending: 'circle-large-outline', blocked: 'circle-slash' };
+const TODO_LABELS: Record<TodoStatus, string> = { done: 'Done', active: 'In progress', pending: 'Not started', blocked: 'Blocked' };
 
 /** A sidebar search for a file or skill; the filters take no spaces, so such a name is searched as a phrase instead. */
 function searchValue(field: 'file' | 'skill', value: string): string {
