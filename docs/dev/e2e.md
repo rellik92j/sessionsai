@@ -130,8 +130,9 @@ Windows is where it has been run. The harness has a POSIX terminal stub too, but
   reads it back in VS Code's main process (`ctx.app`, Playwright's Electron app). It is shared with every other e2e
   run on the machine, so a run in another worktree can write it between a scenario's write and its paste. Paste as
   Plain Text (`pastePlainTextFromMenu` in `scenarios/chat.mjs`) writes the clipboard again right before it clicks,
-  and tries a paste that went wrong again, up to three times. Scenarios that paste with Ctrl+V do not, so they can
-  still fail while another run copies or pastes.
+  and tries a paste that went wrong again, up to three times. Ctrl+V (`ctrlV`) does the same: it writes the
+  clipboard it is given right before the key, and tries again, with the box put back, when the paste lacks the text
+  or the picture that was written.
 - `claudeSessions.closeTranscriptOnResume` is off, so the transcript tab stays open after its Resume or Open in chat
   button, and a scenario can check what is left in it.
 - `claudeSessions.chatEditorContext` is off, so a file or diff editor an earlier scenario opened never adds an
