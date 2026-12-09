@@ -169,6 +169,76 @@ export function detailsFromInitialize(response: unknown): Record<string, Command
   return out;
 }
 
+/** How a `commands_changed` entry names an MCP prompt for the eye: `<server>:<prompt> (MCP)` (doc section 18, SA-399). */
+const MCP_DISPLAY = /^(.+) \(MCP\)$/;
+/** A name an MCP prompt's details are kept under: `mcp__` and no whitespace; whether init lists it decides the rest. */
+const MCP_KEY = /^mcp__\S{1,200}$/;
+
+/** A server name as Claude Code puts it in an `mcp__` name: every character but `[A-Za-z0-9_-]` becomes `_`. */
+function mcpServerPart(server: string): string {
+  return server.replace(/[^A-Za-z0-9_-]/g, '_');
+}
+
+/**
+ * The MCP prompts' details in a `system`/`commands_changed` event (SA-399; doc section 18), by the `mcp__` names `init`
+ * lists them under; undefined when the event has no `commands` array. Claude Code sends one each time an MCP server
+ * connects, each with the whole list so far: the `initialize` reply's commands, which are skipped here, and each
+ * connected server's prompts. A prompt comes as `<server>:<prompt> (MCP)`, or under its `mcp__` name when the server
+ * name has a space, sometimes with its `mcp__` name as an alias. Claude Code keeps the prompt name as it is and puts
+ * `_` for each character of the server name outside `[A-Za-z0-9_-]`; a server name may hold a colon, so a display name
+ * gives a name for each place it could split. An `mcp__` name or alias is sure, and wins over a split; a split two
+ * entries give different details for is dropped. Only names the `init` list has are ever shown (withDetails), so a
+ * wrong split costs nothing, and a row with no description is better than one with another prompt's.
+ */
+export function mcpDetailsFromCommandsChanged(ev: Record<string, unknown>): Record<string, CommandDetail> | undefined {
+  const list = ev.commands;
+  if (!Array.isArray(list)) {
+    return undefined;
+  }
+  const sure = new Map<string, CommandDetail>();
+  const guessed = new Map<string, CommandDetail | null>();
+  for (const c of list) {
+    if (!c || typeof c !== 'object' || Array.isArray(c)) {
+      continue;
+    }
+    const { name, aliases } = c as Record<string, unknown>;
+    if (typeof name !== 'string') {
+      continue;
+    }
+    const known = [name, ...(Array.isArray(aliases) ? aliases : [])].filter((n): n is string => typeof n === 'string' && MCP_KEY.test(n));
+    for (const key of known) {
+      const d = detail(c, key, true);
+      if (d && !sure.has(key)) {
+        sure.set(key, d);
+      }
+    }
+    const display = MCP_DISPLAY.exec(name)?.[1];
+    if (known.length || !display) {
+      continue;
+    }
+    // Neither part may be empty.
+    for (let i = display.indexOf(':', 1); i > 0 && i < display.length - 1; i = display.indexOf(':', i + 1)) {
+      const key = `mcp__${mcpServerPart(display.slice(0, i))}__${display.slice(i + 1)}`;
+      const d = MCP_KEY.test(key) ? detail(c, key, true) : undefined;
+      if (!d) {
+        continue;
+      }
+      const before = guessed.get(key);
+      guessed.set(key, before === undefined || JSON.stringify(before) === JSON.stringify(d) ? d : null);
+    }
+  }
+  const merged = new Map<string, CommandDetail>();
+  for (const [key, d] of guessed) {
+    if (d) {
+      merged.set(key, d);
+    }
+  }
+  for (const [key, d] of sure) {
+    merged.set(key, d);
+  }
+  return Object.fromEntries([...merged].slice(0, MAX_NAMES));
+}
+
 /** Claude Code's namespace for the skills claude.ai syncs for the account (doc section 18). */
 const SYNCED_SKILL = /^anthropic-skills:/i;
 

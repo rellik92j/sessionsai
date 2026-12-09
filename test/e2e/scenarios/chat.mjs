@@ -6519,17 +6519,20 @@ const SCENARIOS = [
       await ctx.page.keyboard.type('/e2e');
       await waitFor('the / menu to open', () => slashOpen(ctx), 5_000);
       assert(await slashRow(f, '/e2e-skill'), 'the stored list is not shown');
-      assert(await slashRow(f, prompt), 'the stored MCP prompt is not shown');
+      // With its description, from the `commands_changed` event the first chat's process sent (SA-399).
+      const mcpNote = 'Synthetic prompt of the e2e-docs MCP server';
+      const stored = await slashRow(f, prompt);
+      assert(stored && stored.note === mcpNote, `the stored MCP prompt: ${JSON.stringify(stored)}`);
       assert(!(await slashFoot(f)), `the stored list is marked: ${await slashFoot(f)}`);
       // The probe's reply has the new skill: the open menu shows it in place, as a skill with its description.
       await waitFor('the added skill in the open menu', async () => (await slashRow(await transcript(ctx), '/e2e-skill-late'))?.note === 'Synthetic skill added after the list was stored. (project)', 10_000);
       const g = await transcript(ctx);
       assert(await slashOpen(ctx), 'the menu closed');
       assert((await slashRow(g, '/e2e-skill-late')).kind === 'skill', `the new row: ${JSON.stringify(await slashRow(g, '/e2e-skill-late'))}`);
-      // The probe's reply has no MCP prompt, and the stored one stays, as a command. It has no description: only init
-      // named it, since Claude Code's `initialize` reply comes before the MCP server connects (SA-326).
+      // The probe's reply has no MCP prompt, and the stored one stays, as a command, with the description the chat's
+      // `commands_changed` gave it (SA-326, SA-399): the probe starts no MCP server, so it has none to give.
       const kept = await slashRow(g, prompt);
-      assert(kept && kept.note === null && kept.kind !== 'skill', `the MCP prompt after the probe: ${JSON.stringify(kept)}`);
+      assert(kept && kept.note === mcpNote && kept.kind !== 'skill', `the MCP prompt after the probe: ${JSON.stringify(kept)}`);
       assert((await composerText(ctx)) === '/e2e', `the box changed: ${JSON.stringify(await composerText(ctx))}`);
       // One probe, in the folder, and no chat started; no message was sent.
       const started = probeEvents(ctx, from).filter((e) => e.event === 'commands-probe-start');

@@ -2476,8 +2476,9 @@ one turn; the folder was deleted afterwards.
 - **The `initialize` reply at start never lists it**, by either name, in both runs: it came at about 1 s, before the
   server connected. The chat sends `initialize` only at the start, so the chat never sees the prompt there.
 - **A `system`/`commands_changed` event follows,** about 0.2 s after the reply and before `init`, with the user message
-  sent at once or 6 s later: one event per run, none after it. Its keys are `type`, `subtype`, `commands`, `uuid`,
-  `session_id` and `written_at`, and `commands` is the reply's list (entries shaped like the reply's) plus one entry:
+  sent at once or 6 s later: one event in these runs, which had one server (with more servers there is one per server
+  that connects; see SA-399 below). Its keys are `type`, `subtype`, `commands`, `uuid`, `session_id` and `written_at`,
+  and `commands` is the reply's list (entries shaped like the reply's) plus one entry:
 
   ```json
   {"name":"probe:codeword (MCP)","description":"Synthetic probe prompt that asks for a codeword","argumentHint":""}
@@ -2489,11 +2490,45 @@ one turn; the folder was deleted afterwards.
 - **A second `initialize` after the turn** lists the same `probe:codeword (MCP)` entry, so the reply has the prompt
   once the server has connected, under the display name too.
 
-What the chat does with this: nothing yet. It does not read `commands_changed`, so an MCP prompt in the `/` menu has
-no description (the e2e stand-in matches this: its `initialize` reply leaves MCP prompts out, and a `commands_changed`
-after it lists them under display names). Reading the event could give the menu's `mcp__` rows their descriptions, by
-matching `<server>:<prompt> (MCP)` to `mcp__<server>__<prompt>`; that mapping is a guess for server or prompt names
-that `mcp__` names normalise (spaces, dots), which was not checked.
+**How a display name maps to the `mcp__` name (SA-399).** Checked on 2026-12-09 against `2.1.340`, the native
+`claude.exe` on Windows 11, `haiku`, with the same flags and several synthetic stdio servers (no tools, prompts named on
+the command line, each described `Synthetic probe prompt <name>`). Each run sent `initialize`, `Say ok.`, and a second
+`initialize` after `result`. Two runs; the folder was deleted afterwards.
+
+| Server / prompt | `commands_changed` entry name | `init` `slash_commands` name |
+|---|---|---|
+| `probe-dash_Under` / `plain` | `probe-dash_Under:plain (MCP)` | `mcp__probe-dash_Under__plain` |
+| `probe.dots` / `code.word` | `probe.dots:code.word (MCP)` | `mcp__probe_dots__code.word` |
+| `probe.dots` / `a__b` | `probe.dots:a__b (MCP)` | `mcp__probe_dots__a__b` |
+| `probe.dots` / `x:y` | `probe.dots:x:y (MCP)`, with `aliases: ["mcp__probe_dots__x:y"]` | `mcp__probe_dots__x:y` |
+| `probe.dots` / `slash/name` | `probe.dots:slash/name (MCP)` | `mcp__probe_dots__slash/name` |
+| `probe.dots` / `Mixed` | `probe.dots:Mixed (MCP)` | `mcp__probe_dots__Mixed` |
+| `prōbe` / `plain` | `prōbe:plain (MCP)` | `mcp__pr_be__plain` |
+| `probe spaced` / `plain` | `mcp__probe_spaced__plain` (no display name) | `mcp__probe_spaced__plain` |
+| any server / `Mixed Case`, `say hi` | not listed | not listed |
+
+- **The server name is normalised**: every character outside `[A-Za-z0-9_-]` becomes `_`, case kept. **The prompt
+  name is not**: dots, colons, slashes, `__` and case all stay.
+- **A server name with a space** is listed under its `mcp__` name, not a display name. **A prompt name with a space**
+  is listed nowhere.
+- **One `commands_changed` per server that connects**, each with the whole list so far (2 or 3 per run here, with 2
+  or 3 servers), all before `init` in these runs. A server slow to connect could send its event after `init`.
+- The second `initialize` lists the same entries.
+- Not checked: a server name with a character outside the Basic Multilingual Plane (an emoji), which may become one
+  `_` or two.
+
+What the chat does with this (`mcpDetailsFromCommandsChanged` in `src/slashCommands.ts`, `commandsChanged` in
+`src/claudeChat.ts`): it reads every `commands_changed` event a chat's process sends and keeps the MCP prompts'
+details by `mcp__` name, adding each event's to the ones before (a later event wins for a name both give), never in
+their place. An entry under an `mcp__` name, or with an `mcp__` alias, is taken as that name. A display name gives a
+name for each place its `<server>:<prompt>` could split, since a server name may hold a colon; only a name the `init`
+list has is ever shown, so a wrong split costs nothing, and a name two entries give different details for is dropped:
+a row with no description is better than one with another prompt's. The `initialize` reply's commands in the event,
+and entries of another shape, are skipped. The details go with the `init` list to the folder's stored list, and an
+event after `init` sends that list again. The `/` menu's probe starts no MCP server, so the stored descriptions stay
+across a probe (`withMcpPrompts`). The e2e stand-in sends one event after its `initialize` reply, as Claude Code does,
+and `slash-menu-skill-added` checks the MCP prompt's row shows its description before and after a probe. A name with a
+`/` is still left out of the menu by `commandsFromInit` (SA-403).
 
 What the chat does with this (`slashAt` and `insertSlash` in `media/mentions.js`, `slashTyped` in
 `media/transcript.js`):
