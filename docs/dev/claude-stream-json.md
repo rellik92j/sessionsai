@@ -2451,8 +2451,9 @@ turn; the folder was deleted afterwards.
 
 - **Where it is listed.** `init` listed `mcp__probe__codeword` in `slash_commands`, not in `skills`, with the server in
   `mcp_servers` as `{"name":"probe","status":"connected","source":"dynamic"}`. The `initialize` reply, answered before
-  the server connected, did not list it, and neither did a `system`/`commands_changed` event (`commands`, the same
-  entry shape as the reply's) that came before `init`. The server was sent `initialize`, then `prompts/list`.
+  the server connected, did not list it. The server was sent `initialize`, then `prompts/list`. (A
+  `system`/`commands_changed` event came before `init` too; it does list the prompt, under another name: see SA-326
+  below.)
 - **At the start of the message** (`/mcp__probe__codeword` alone) it ran: the replay was
   `<command-message>mcp__probe__codeword</command-message>\n<command-name>/mcp__probe__codeword</command-name>`, the
   server was sent `prompts/get` for `codeword`, and the answer was the codeword, with no tool call.
@@ -2465,6 +2466,34 @@ turn; the folder was deleted afterwards.
 
 So an MCP prompt runs only at the start of a message: the Skill tool refuses it, and Claude has no other way to load it.
 The mid-message refusal comes from the tool, not from the model's judgement, though this was one run on `haiku`.
+
+**Where an MCP prompt's description is (SA-326).** Checked on 2026-12-08 against `2.1.340`, the native `claude.exe` on
+Windows 11, `haiku`, with the same flags and a synthetic stdio server like SA-320's (one prompt, `codeword`, described
+`Synthetic probe prompt that asks for a codeword`, one optional argument). Each run sent `initialize` at once, a
+one-line user message (`Say ok.`) at once or 6 s later, and a second `initialize` after the turn's `result`. Two runs of
+one turn; the folder was deleted afterwards.
+
+- **The `initialize` reply at start never lists it**, by either name, in both runs: it came at about 1 s, before the
+  server connected. The chat sends `initialize` only at the start, so the chat never sees the prompt there.
+- **A `system`/`commands_changed` event follows,** about 0.2 s after the reply and before `init`, with the user message
+  sent at once or 6 s later: one event per run, none after it. Its keys are `type`, `subtype`, `commands`, `uuid`,
+  `session_id` and `written_at`, and `commands` is the reply's list (entries shaped like the reply's) plus one entry:
+
+  ```json
+  {"name":"probe:codeword (MCP)","description":"Synthetic probe prompt that asks for a codeword","argumentHint":""}
+  ```
+
+  So it does carry the description, but under a **display name**, `<server>:<prompt> (MCP)`, not the
+  `mcp__<server>__<prompt>` that `init`'s `slash_commands` lists and that runs. SA-320's note that this event did not
+  list the prompt looked only for `mcp__` names. The argument was not in `argumentHint`.
+- **A second `initialize` after the turn** lists the same `probe:codeword (MCP)` entry, so the reply has the prompt
+  once the server has connected, under the display name too.
+
+What the chat does with this: nothing yet. It does not read `commands_changed`, so an MCP prompt in the `/` menu has
+no description (the e2e stand-in matches this: its `initialize` reply leaves MCP prompts out, and a `commands_changed`
+after it lists them under display names). Reading the event could give the menu's `mcp__` rows their descriptions, by
+matching `<server>:<prompt> (MCP)` to `mcp__<server>__<prompt>`; that mapping is a guess for server or prompt names
+that `mcp__` names normalise (spaces, dots), which was not checked.
 
 What the chat does with this (`slashAt` and `insertSlash` in `media/mentions.js`, `slashTyped` in
 `media/transcript.js`):

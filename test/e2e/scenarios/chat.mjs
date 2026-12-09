@@ -6349,9 +6349,10 @@ const SCENARIOS = [
       const g = await transcript(ctx);
       assert(await slashOpen(ctx), 'the menu closed');
       assert((await slashRow(g, '/e2e-skill-late')).kind === 'skill', `the new row: ${JSON.stringify(await slashRow(g, '/e2e-skill-late'))}`);
-      // The probe's reply has no MCP prompt, and the stored one stays, as a command with its description.
+      // The probe's reply has no MCP prompt, and the stored one stays, as a command. It has no description: only init
+      // named it, since Claude Code's `initialize` reply comes before the MCP server connects (SA-326).
       const kept = await slashRow(g, prompt);
-      assert(kept?.note === 'Synthetic prompt of the e2e-docs MCP server' && kept.kind !== 'skill', `the MCP prompt after the probe: ${JSON.stringify(kept)}`);
+      assert(kept && kept.note === null && kept.kind !== 'skill', `the MCP prompt after the probe: ${JSON.stringify(kept)}`);
       assert((await composerText(ctx)) === '/e2e', `the box changed: ${JSON.stringify(await composerText(ctx))}`);
       // One probe, in the folder, and no chat started; no message was sent.
       const started = probeEvents(ctx, from).filter((e) => e.event === 'commands-probe-start');
