@@ -455,7 +455,7 @@
         },
         {
           "command": "claudeSessions.rename",
-          "when": "webviewId == 'claudeSessions.list' && webviewSection == 'session' && sessionSource == 'claude'",
+          "when": "webviewId == 'claudeSessions.list' && webviewSection == 'session' && sessionSource != 'vscode-chat'",
           "group": "2_other@0"
         },
         {

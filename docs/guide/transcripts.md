@@ -108,7 +108,7 @@ Click a skill to find the other sessions that used it.
 
 Besides **Resume**, **Continue in new session** and its ⌄ menu (see [Continuing sessions](continuing-sessions.md)), and **Open in chat** for a Claude Code session when the Claude Code extension is installed, the top bar has:
 
-- the pencil, to [rename](sidebar-and-search.md#rename-a-session) a Claude Code session;
+- the pencil, to [rename](sidebar-and-search.md#rename-a-session) a Claude Code or Copilot CLI session;
 - **Reload**;
 - a button to copy the session ID;
 - a button to open the raw session log;

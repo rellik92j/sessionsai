@@ -9,7 +9,7 @@
 // scenarios find theirs by id (and by the word "otools" in their titles) and ignore every other card. Each puts back
 // what it changed (source chips, search box, tabs).
 
-import { mkdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { assert, clickCardAction, clickMenuItem, copied, events, frameWith, isExtensionTrace, logPath, selectText, waitFor, sidebar } from '../harness.mjs';
@@ -190,17 +190,46 @@ function writeCopilotUsage(s, folder) {
   utimesSync(file, new Date(start + 102_000), new Date(start + 102_000));
 }
 
+// A Copilot CLI session to rename (SA-342), apart from the one above so the other scenarios keep its title. Its title
+// and the names it is given avoid "otools", so searches for that word still find their two sessions alone.
+const RENAME = 'e2e0070a-0000-4000-8000-000000000004';
+const RENAME_TITLE = 'Orename Copilot session to rename';
+const renameYaml = (s) => path.join(s.copilot, 'session-state', RENAME, 'workspace.yaml');
+
+function writeCopilotRename(s, folder) {
+  const dir = path.join(s.copilot, 'session-state', RENAME);
+  mkdirSync(dir, { recursive: true });
+  const start = NOW - 4 * DAY;
+  const at = (sec) => new Date(start + sec * 1000).toISOString();
+  const records = [
+    { type: 'session.start', data: { sessionId: RENAME, version: 1, producer: 'copilot-agent', copilotVersion: '1.0.123', context: { cwd: folder } }, id: 'or0001', timestamp: at(0) },
+    { type: 'user.message', data: { content: 'Orename list the open issues', attachments: [] }, id: 'or0002', timestamp: at(5) },
+    { type: 'assistant.message', data: { messageId: 'm1', content: 'There are two open issues.', toolRequests: [] }, id: 'or0003', timestamp: at(9) },
+  ];
+  const file = path.join(dir, 'events.jsonl');
+  writeFileSync(file, records.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  // As Copilot CLI writes it for a session it named itself: a generated name, user_named false.
+  writeFileSync(
+    renameYaml(s),
+    [`id: ${RENAME}`, `cwd: ${folder}`, 'client_name: github/cli', `name: ${RENAME_TITLE}`, 'user_named: false', 'summary_count: 0', `created_at: ${at(0)}`, `updated_at: ${at(9)}`, ''].join('\n'),
+  );
+  utimesSync(file, new Date(start + 9_000), new Date(start + 9_000));
+}
+
 /** Writes the sessions into the sandbox. Run by the runner once, before VS Code starts. */
 function seed(s) {
   const cli = path.join(s.dir, 'work', 'otools-cli');
   const chat = path.join(s.dir, 'work', 'otools-chat');
   const usage = path.join(s.dir, 'work', 'ousage-cli');
+  const rename = path.join(s.dir, 'work', 'orename-cli');
   mkdirSync(cli, { recursive: true });
   mkdirSync(chat, { recursive: true });
   mkdirSync(usage, { recursive: true });
+  mkdirSync(rename, { recursive: true });
   writeCopilot(s, cli);
   writeVsCodeChat(s, chat);
   writeCopilotUsage(s, usage);
+  writeCopilotRename(s, rename);
 }
 
 // ---------- steps ----------
@@ -382,11 +411,13 @@ const scenarios = [
           assert(cli.includes(want), `the Copilot CLI menu does not offer ${want} (${cli.join(' | ')})`);
           assert(chat.includes(want), `the VS Code Chat menu does not offer ${want} (${chat.join(' | ')})`);
         }
-        // Copilot CLI has a command to resume with; a chat has none. Neither can be renamed here or opened in Claude Code.
+        // Copilot CLI has a command to resume with and a name to change; a chat has neither. Neither opens in Claude Code.
         assert(cli.includes('Copy Resume Command'), `the Copilot CLI menu does not offer Copy Resume Command (${cli.join(' | ')})`);
         assert(!chat.includes('Copy Resume Command'), 'the VS Code Chat menu offers Copy Resume Command, though a chat has no command');
+        assert(cli.includes('Rename Session…'), `the Copilot CLI menu does not offer Rename Session… (${cli.join(' | ')})`);
+        assert(!chat.includes('Rename Session…'), 'the VS Code Chat menu offers Rename Session…');
         for (const [name, menu] of [['Copilot CLI', cli], ['VS Code Chat', chat]]) {
-          for (const not of ['Rename Session…', 'Open in Claude Code Chat']) assert(!menu.includes(not), `the ${name} menu offers ${not}`);
+          assert(!menu.includes('Open in Claude Code Chat'), `the ${name} menu offers Open in Claude Code Chat`);
         }
       });
     },
@@ -419,11 +450,72 @@ const scenarios = [
           await frame.click('details.tool.failed summary');
           await waitFor('the failed call to open', () => frame.$eval('details.tool.failed', (d) => d.open));
           assert((await text(frame, 'details.tool.failed .tool-body'))[0].includes('exit code 1'), 'the failed call does not show its error');
-          // The page is a Copilot CLI session's: its own Resume, and no Claude Code buttons.
+          // The page is a Copilot CLI session's: its own Resume, Rename, and no Claude Code chat button.
           assert((await frame.getAttribute('[data-cmd="resume"]', 'data-tip')).includes('GitHub Copilot CLI'), 'Resume is not for the GitHub Copilot CLI');
-          for (const cmd of ['rename', 'openInClaudeCode']) assert(!(await has(frame, `[data-cmd="${cmd}"]`)), `the page offers ${cmd}`);
+          assert(await has(frame, '[data-cmd="rename"]'), 'the page does not offer rename');
+          assert(!(await has(frame, '[data-cmd="openInClaudeCode"]')), 'the page offers openInClaudeCode');
         } finally {
           await closeTab(ctx.page, COPILOT_TITLE);
+        }
+      });
+    },
+  },
+  {
+    // SA-342: Rename Session for a Copilot CLI session, from the transcript's pencil and from the card's menu. The name
+    // goes into its workspace.yaml, the sidebar and the tab show it, and it is still there after a refresh. While
+    // Copilot CLI has the session open (a live inuse.<pid>.lock), the rename is refused and nothing is written.
+    name: 'other-tools-copilot-rename',
+    prompt: 'E2E other tools copilot rename',
+    async run(ctx) {
+      const yaml = renameYaml(ctx.s);
+      const lock = path.join(path.dirname(yaml), `inuse.${process.pid}.lock`);
+      const byPencil = 'Orename by pencil: part #2';
+      const byMenu = 'Orename from the menu';
+      const cardTitle = (side) => side.locator(`${cardSel(RENAME)} .title`).textContent().then(clean);
+      const box = ctx.page.locator('.quick-input-widget');
+      /** Types `name` into the Rename Session box and presses Enter. */
+      const renameTo = async (name) => {
+        await waitFor('the Rename Session box', async () => (await box.isVisible()) && ((await box.locator('.quick-input-title').first().innerText()) || '').includes('Rename Session'), 10_000);
+        assert((await box.innerText()).includes('New name for this GitHub Copilot CLI session'), `the box reads ${await box.innerText()}`);
+        await box.locator('.quick-input-box input').fill(name);
+        await ctx.page.keyboard.press('Enter');
+        await waitFor('the Rename Session box to close', async () => !(await box.isVisible()), 10_000);
+      };
+      await withEveryTool(ctx, async (side) => {
+        await searchShows(side, 'source:copilot orename', [RENAME]);
+        assert((await cardTitle(side)) === RENAME_TITLE, `the card reads ${await cardTitle(side)}`);
+        // From the transcript's pencil: the card and the tab take the new name.
+        const frame = await open(ctx, side, RENAME, RENAME_TITLE);
+        try {
+          await frame.click('.topbar [data-cmd="rename"]');
+          await renameTo(byPencil);
+          await waitFor('the card to show the new name', async () => (await cardTitle(side)) === byPencil, 10_000);
+          await waitFor('the tab to show the new name', async () => (await tabsWith(ctx.page, byPencil).count()) > 0, 10_000);
+        } finally {
+          await closeTab(ctx.page, byPencil).catch(() => closeTab(ctx.page, RENAME_TITLE));
+        }
+        let written = readFileSync(yaml, 'utf8');
+        assert(/^name: "Orename by pencil: part #2"$/m.test(written) && /^user_named: true$/m.test(written), `workspace.yaml reads ${written}`);
+        // From the card's menu, then a refresh: the name is read back from the file.
+        await cardMenu(ctx, side, RENAME, 'Rename Session…');
+        await renameTo(byMenu);
+        await waitFor('the card to show the menu name', async () => (await cardTitle(side)) === byMenu, 10_000);
+        await side.click('#refresh');
+        await sleep(1_000);
+        await expectCards(side, [RENAME], 'after a refresh');
+        assert((await cardTitle(side)) === byMenu, `after a refresh the card reads ${await cardTitle(side)}`);
+        // Open in Copilot CLI (this runner's process stands in for it): refused, with a reason, and the file untouched.
+        written = readFileSync(yaml, 'utf8');
+        writeFileSync(lock, '');
+        try {
+          await cardMenu(ctx, side, RENAME, 'Rename Session…');
+          await renameTo('Orename never written');
+          await waitFor('the refusal to show', async () => (await toastText(ctx)).includes('Copilot CLI has this session open'), 10_000);
+          assert((await toastText(ctx)).includes('/rename'), `the refusal reads ${await toastText(ctx)}`);
+          assert(readFileSync(yaml, 'utf8') === written, 'workspace.yaml changed while the session was open');
+          assert((await cardTitle(side)) === byMenu, `the card reads ${await cardTitle(side)} after the refusal`);
+        } finally {
+          rmSync(lock, { force: true });
         }
       });
     },

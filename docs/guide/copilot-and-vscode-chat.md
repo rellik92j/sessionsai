@@ -31,8 +31,10 @@ A Copilot CLI session shows its tokens and an estimated cost, from the AI credit
 ## What's for Claude Code only
 
 - **Open in Claude Code Chat**.
-- Keep warm and renaming.
+- Keep warm.
 - Images in transcripts.
+
+**Rename Session…** works for Copilot CLI sessions as well, but not for VS Code chats. See [Rename a session](sidebar-and-search.md#rename-a-session).
 
 The search filters `file:`, `skill:` and `has:` work for Claude Code and Copilot CLI sessions, not for VS Code chats. A Copilot CLI session that opened a pull request with `gh pr create` gets the pull request badge and **Open Pull Request**, as a Claude Code session does.
 

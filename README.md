@@ -100,7 +100,7 @@ SessionsAI itself sends nothing over the network. The tools it starts for you do
 
 SessionsAI writes only these files:
 
-- **Rename** appends one line to the session's log, exactly as Claude Code's `/rename` does.
+- **Rename** appends one line to a Claude Code session's log, exactly as Claude Code's `/rename` does. For a GitHub Copilot CLI session it changes the name in the session's `workspace.yaml`, where Copilot CLI's `/rename` keeps it.
 - A handoff or a long message for GitHub Copilot CLI goes in a file in the `claude-sessions-handoffs` folder of your temp folder, for Copilot to read.
 - **Always allow in settings.local.json** on a permission card has Claude Code save that rule to the project's `.claude/settings.local.json`.
 

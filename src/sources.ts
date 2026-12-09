@@ -155,6 +155,9 @@ export const sessionKey = (s: SessionInfo): string => s.key ?? `${sourceOf(s)}:$
 
 export const isClaude = (s: SessionInfo) => sourceOf(s) === 'claude';
 
+/** Whether Rename Session can set this session's name: Claude Code's and Copilot CLI's; VS Code Chat keeps its own. */
+export const canRename = (s: SessionInfo) => sourceOf(s) === 'claude' || sourceOf(s) === 'copilot-cli';
+
 /** The folder a session was started in; '' when unknown (only possible outside Claude Code). */
 export function sessionFolder(s: SessionInfo): string {
   return s.cwd ?? (isClaude(s) && s.projectDir ? decodeProjectDir(s.projectDir) : '');
