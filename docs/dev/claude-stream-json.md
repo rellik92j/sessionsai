@@ -2656,6 +2656,21 @@ run for the confirm, then `rewind_conversation`, then `rewind_files` without `dr
 `last_seen_user_message_uuid`. Chat here always sends it. With it, the request works in a process just started with
 `--resume` and no turn yet. Section 7 of the note has the probes.
 
+Code Only (SA-330) sends `rewind_files` without `dry_run` alone, after the same dry run: the files go back, and the
+conversation is left as it is.
+
+**`/rewind` sent as a turn** (SA-330, tested on 2026-12-08 against `2.1.340`, `haiku`, a throwaway folder, with
+checkpointing on, after one ordinary turn in the same process): it is not run. No API call is made, nothing is
+rewound, and the turn ends at once. The log gets the command and its answer as `local_command` records:
+
+```json
+{"type":"system","subtype":"local_command","content":"/rewind","…":"…"}
+{"type":"system","subtype":"local_command","content":"<local-command-stdout>/rewind isn't available in this environment.</local-command-stdout>","…":"…"}
+```
+
+Chat here does not send `/rewind` (or `/rewind` with words after it): it stays in the box, and the tab says to use
+the Rewind button on a prompt.
+
 ## 22. The open file and selected lines: `<ide_selection>` and `<ide_opened_file>` (SA-345)
 
 Findings for SA-345, read from the native `claude.exe` `2.1.337` and checked with two real-CLI probes (`haiku`, a

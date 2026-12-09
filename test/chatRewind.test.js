@@ -15,7 +15,17 @@ const {
   REWIND_BUSY_REASON,
   REWIND_IN_FLIGHT_REASON,
 } = require('../out/claudeChat');
-const { rewindConfirm, noCodeReason, rewindDoneNotice, REWIND_BOTH, REWIND_CONVERSATION } = require('../out/chatRewind');
+const {
+  rewindConfirm,
+  noCodeReason,
+  rewindDoneNotice,
+  rewindCodeNotice,
+  rewoundImages,
+  REWIND_BOTH,
+  REWIND_CONVERSATION,
+  REWIND_CODE,
+} = require('../out/chatRewind');
+const { isRewindCommand, isClearCommand } = require('../out/claudeChat');
 const { parseTranscript } = require('../out/sessionParser');
 
 const SESSION = '7e0a0e0e-1111-4222-8333-944455556666';
@@ -196,7 +206,8 @@ test('a process that exits with a rewind waiting answers it with an error', asyn
 
 test('the confirm offers Conversation and Code first when files changed, with the files, counts and the shell caveat', () => {
   const ask = rewindConfirm('Write notes.\nMore lines.', { canRewind: true, filesChanged: ['/work/demo/notes.txt', '/elsewhere/x.txt'], insertions: 1, deletions: 2 }, '/work/demo');
-  assert.deepEqual(ask.buttons, [REWIND_BOTH, REWIND_CONVERSATION]);
+  assert.deepEqual(ask.buttons, [REWIND_BOTH, REWIND_CONVERSATION, REWIND_CODE]);
+  assert.match(ask.detail, /Code Only puts back the files and leaves the conversation as it is\./);
   assert.equal(ask.message, 'Rewind to before this prompt?');
   assert.match(ask.detail, /^“Write notes\.”/);
   assert.doesNotMatch(ask.detail, /More lines/);
@@ -216,6 +227,7 @@ test('the confirm lists at most ten files, then says how many more', () => {
 test('with no files changed, or no checkpoint, only Conversation Only is offered, and the detail says why', () => {
   const none = rewindConfirm('p', { canRewind: true, filesChanged: [], insertions: 0, deletions: 0 }, '/w');
   assert.deepEqual(none.buttons, [REWIND_CONVERSATION]);
+  assert.doesNotMatch(none.detail, /Code Only/);
   assert.match(none.detail, /Claude changed no files since this prompt\./);
   const old = rewindConfirm('p', { canRewind: false, filesChanged: [], insertions: 0, deletions: 0, error: 'No file checkpoint found for this message.' }, '/w');
   assert.deepEqual(old.buttons, [REWIND_CONVERSATION]);
@@ -237,6 +249,55 @@ test('what the chat says after a rewind', () => {
   const failed = rewindDoneNotice({ canRewind: false, filesChanged: [], insertions: 0, deletions: 0, error: 'Disk full' });
   assert.equal(failed.tone, 'error');
   assert.match(failed.text, /files were not restored: Disk full\./);
+});
+
+test('SA-330: what the chat says after Code Only, and after a rewind that put images back', () => {
+  assert.deepEqual(rewindCodeNotice({ canRewind: true, filesChanged: [], insertions: 0, deletions: 0 }, 2), {
+    text: 'Files restored to before this prompt (2 files).',
+    tone: 'info',
+  });
+  assert.equal(rewindCodeNotice({ canRewind: true, filesChanged: [], insertions: 0, deletions: 0 }, 1).text, 'Files restored to before this prompt (1 file).');
+  const failed = rewindCodeNotice({ canRewind: false, filesChanged: [], insertions: 0, deletions: 0, error: 'Disk full' }, 1);
+  assert.equal(failed.tone, 'error');
+  assert.equal(failed.text, 'The files were not restored: Disk full.');
+  assert.match(rewindDoneNotice(undefined, 2).text, /Its text and images are back in the message box\.$/);
+  assert.match(rewindDoneNotice(undefined).text, /Its text is back in the message box\.$/);
+  assert.match(rewindDoneNotice(undefined, 1, 1).text, /1 image could not be put back\.$/);
+  assert.match(rewindDoneNotice({ canRewind: true, filesChanged: [], insertions: 0, deletions: 0 }, 0, 2).text, /2 images could not be put back\.$/);
+});
+
+test('SA-330: /rewind typed in the box is caught, with or without words after it; other messages are not', () => {
+  for (const t of ['/rewind', '  /REWIND  ', '/rewind to before the refactor', '/rewind\nmore']) {
+    assert.equal(isRewindCommand(t), true, t);
+  }
+  for (const t of ['/rewinds', 'rewind', 'please /rewind', '/rewind-files', '/clear']) {
+    assert.equal(isRewindCommand(t), false, t);
+  }
+  assert.equal(isClearCommand('/rewind'), false);
+});
+
+test("SA-330: a rewound prompt's images come back from the log, as the message box takes them", async () => {
+  const file = path.join(__dirname, 'fixtures', 'claude-code', 'image-prompt.jsonl');
+  const users = parseTranscript(fs.readFileSync(file, 'utf8')).filter((e) => e.role === 'user');
+  const two = users[1].images;
+  assert.equal(two.length, 2);
+  const byId = new Map(users.flatMap((u) => u.images ?? []).map((im) => [`${im.line}.${im.block}`, im]));
+  const ids = two.map((im) => `${im.line}.${im.block}`);
+  const back = await rewoundImages(file, byId, ids);
+  assert.equal(back.missing, 0);
+  assert.equal(back.images.length, 2);
+  for (const im of back.images) {
+    assert.equal(im.mediaType, 'image/png');
+    assert.ok(Buffer.from(im.data, 'base64').subarray(1, 4).toString('latin1') === 'PNG', 'not the logged PNG');
+  }
+  // An id the tab did not draw, a repeat and a non-string are not images; the unknown one counts as missing.
+  const odd = await rewoundImages(file, byId, [ids[0], ids[0], 'nope.0', 7]);
+  assert.deepEqual([odd.images.length, odd.missing], [1, 1]);
+  // A log that is gone gives none back, and says so.
+  const gone = await rewoundImages(path.join(__dirname, 'fixtures', 'no-such-log.jsonl'), byId, ids);
+  assert.deepEqual([gone.images.length, gone.missing], [0, 2]);
+  // Nothing asked for: nothing back.
+  assert.deepEqual(await rewoundImages(file, byId, undefined), { images: [], missing: 0 });
 });
 
 test('the transcript gives each typed prompt its log uuid, and none to a prompt sent mid-turn', () => {
