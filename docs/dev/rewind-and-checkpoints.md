@@ -160,6 +160,25 @@ result. Resumed at turn 1's reply, Claude knew only turn 1.
   `file-history-*` records were not copied, so a file rewind in the fork is not expected to work (not tried). The
   original file is untouched.
 
+**It only takes an entry on the live chain, so no branch can start inside a rewound cut** (SA-328, `2.1.340`,
+2026-12-09, set up as above). `RewindIndex` cuts a marker's whole `cutUuid` subtree without asking when each record was written, so
+a later prompt parented inside the cut would be hidden with it. The probe looked for a way to write one:
+
+- One process sent apple, banana and cherry, rewound to the banana prompt, and exited, once with a further turn on the
+  kept entry and once without. In both logs, `--resume-session-at` with the cut banana reply's uuid failed with
+  `No message found with message.uuid of: <uuid>` and nothing was appended. The cut cherry reply and the cut banana
+  prompt failed the same way.
+- With no rewind at all, the same refusal: two plain turns (apple, banana), a `--resume-session-at` on the apple reply
+  (a new branch), then one on the banana reply, which was now off the latest chain. The loader looks up the id only in
+  the chain it rebuilds from the newest leaf, whether or not a `rewound` marker cut the rest.
+- `rewind_conversation` in a fresh `--resume` process to the cut cherry prompt, with the latest prompt as
+  `last_seen_user_message_uuid`: `{"rewound":false,"error":"target not found","reason":"target_not_found"}`.
+
+So the marked rule's "the subtree is cut, as written" stays: the code was not changed. Also seen: in the process that
+had just sent cherry, `rewind_conversation` to banana *without* `last_seen_user_message_uuid` was refused with
+`stale_target`; with cherry as `last_seen` it rewound. Chat here always sends it (section 7). The interactive
+terminal's `/resume` picker was not driven.
+
 `--resume-drops-turn <user-uuid>` exists alongside it, to refuse the resume if the cut holds anything not from that
 turn (queued messages, task notifications). Not tried.
 
@@ -209,6 +228,7 @@ so every day it stays off is edits lost to rewind for good. It is worth doing be
 - `/rewind` in an interactive terminal on a session Chat here made (section 2).
 - Either request while a turn is running or messages are queued; the build should refuse both rather than find out.
 - A file rewind in a `--fork-session` fork, and `--resume-drops-turn`.
+- The terminal's `/resume` picker on a rewound session: whether it can start a branch inside the cut (section 3).
 - How long `~/.claude/file-history/` copies are kept, and whether Claude Code's session cleanup removes them.
 - Large files, binary files, and files outside the project folder.
 - Copilot CLI and VS Code Chat sessions: this note is about Claude Code only.
