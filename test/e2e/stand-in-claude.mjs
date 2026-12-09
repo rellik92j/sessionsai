@@ -46,7 +46,8 @@
 // the session is idle (doc section 1b). Noted as `stop-task` (`kind: 'shell'`).
 //   a client-composed turn asking to pass a message on "with SendMessage" (SA-279): a SendMessage call that puts the
 //                 message in that agent's inbox, checked before every other script
-//   anything else a slow reply: REPLY_LINES lines, one every LINE_MS
+//   anything else a slow reply: REPLY_LINES lines, one every LINE_MS; with "slowly" in the message, one every
+//                 SLOW_LINE_MS, for a scenario with many steps to take while it runs
 //   "limits"      a slow reply that also sends a rate_limit_event (doc section 11) before its result: 42% of the
 //                 5-hour window in the first such turn, 86% in later ones, and 12% of the weekly window
 // A get_usage control request is answered with the figures the last rate_limit_event gave (none before one), as a
@@ -95,6 +96,8 @@ import { randomUUID } from 'node:crypto';
 
 const REPLY_LINES = 12;
 const LINE_MS = 450;
+// A "slowly" slow reply's pace: about 18 s in all, so a scenario's steps under a loaded machine end well inside it.
+const SLOW_LINE_MS = 1500;
 // Under the extension's 3 s grace for a process whose stdin has closed, after which it kills the process.
 const LINGER_MS = 2500;
 const MODEL = process.env.SESSIONSAI_E2E_MODEL || 'claude-stand-in';
@@ -823,8 +826,8 @@ function result(started, ok) {
   );
 }
 
-/** Streams `lines` as one text block; returns the text sent, and whether it was cut short by an interrupt. */
-async function streamText(messageId, index, lines) {
+/** Streams `lines` as one text block, one every `pace` ms; returns the text sent, and whether it was cut short by an interrupt. */
+async function streamText(messageId, index, lines, pace = LINE_MS) {
   stream({ type: 'content_block_start', index, content_block: { type: 'text', text: '' } }, messageId);
   let text = '';
   for (const line of lines) {
@@ -834,7 +837,7 @@ async function streamText(messageId, index, lines) {
     const chunk = (text ? '\n\n' : '') + line;
     text += chunk;
     stream({ type: 'content_block_delta', index, delta: { type: 'text_delta', text: chunk } }, messageId);
-    await sleep(LINE_MS);
+    await sleep(pace);
   }
   return { text, cut: turn.interrupted };
 }
@@ -850,11 +853,11 @@ function interrupted(started, messageId, partial) {
   note('turn-end', { how: 'interrupted' });
 }
 
-async function slowReply(started, n, limits = false) {
+async function slowReply(started, n, limits = false, slowly = false) {
   const messageId = `msg_e2e_${n}a`;
   stream({ type: 'message_start', message: { id: messageId, role: 'assistant', model, content: [] } }, messageId);
   const lines = Array.from({ length: REPLY_LINES }, (_, i) => (i === REPLY_LINES - 1 ? `Line ${i + 1} of the stand-in reply. Done.` : `Line ${i + 1} of the stand-in reply.`));
-  const { text, cut } = await streamText(messageId, 0, lines);
+  const { text, cut } = await streamText(messageId, 0, lines, slowly ? SLOW_LINE_MS : LINE_MS);
   if (cut) {
     return interrupted(started, messageId, text);
   }
@@ -1958,7 +1961,7 @@ async function runTurn(text, blocks, composed = false) {
   } else if (/\bbackground shells\b/i.test(text)) {
     await backgroundShellsReply(started, n);
   } else {
-    await slowReply(started, n, /limits/i.test(text));
+    await slowReply(started, n, /limits/i.test(text), /\bslowly\b/i.test(text));
   }
   turn = undefined;
 }
