@@ -8,6 +8,15 @@
 // A failed check prints `Plan usage: unavailable (<reason>)`, never a made-up 0%, and the exit code is always 0, so a
 // hook running this never blocks a session. Not part of the extension: not bundled, and `scripts/` is not packaged.
 //
+// A login with no 5-hour or weekly windows (a Team or Enterprise seat billed by usage) prints its monthly usage-credit
+// spend instead, while that is switched on (SA-415):
+//
+//   Usage spend: $12.34 of $100.00 this month (12%)
+//
+// A plan with windows whose paid extra usage is on gets the same figure after its windows, `…; usage spend $1.00 of
+// $20.00 this month (5%)`. A spend that is switched off, with no windows, is `Plan usage: unavailable (…)` saying so.
+// The reply gives no monthly reset, so the cache's reset time comes from the plan windows only.
+//
 //   node scripts/usage-now.mjs            (CLAUDE_BIN names the executable when `claude` is not on PATH)
 //   node scripts/usage-now.mjs --hook SubagentStart
 //
@@ -59,9 +68,98 @@ export function formatReset(ms, now, timeZone) {
   return `${one('UTC')} / ${one(undefined)}`;
 }
 
+// The spend figure, read by the same rules as spendFrom in src/loginBilling.ts (copied, since this script is not bundled
+// and cannot import TypeScript): `rate_limits.spend` (`used` and `limit` as `{amount_minor, currency, exponent}`,
+// `percent`) while `enabled`, or else `rate_limits.extra_usage` (`used_credits` and `monthly_limit` in minor units of
+// `currency`, with `decimal_places`, and `utilization`) while `is_enabled`. Both blocks come with numbers even when they
+// are off, as on a Pro plan without extra usage, so neither counts by being there.
+const finite = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
+const currencyCode = (v) => (typeof v === 'string' && /^[A-Za-z]{3}$/.test(v) ? v.toUpperCase() : undefined);
+const places = (v) => {
+  const n = finite(v);
+  return n !== undefined && Number.isInteger(n) && n >= 0 && n <= 6 ? n : undefined;
+};
+
+/** How many minor units make one of `currency` (100 for USD, 1 for JPY); 100 when it is unknown. */
+function minorPerMajor(currency) {
+  try {
+    return 10 ** (new Intl.NumberFormat('en-US', { style: 'currency', currency }).resolvedOptions().maximumFractionDigits ?? 2);
+  } catch {
+    return 100;
+  }
+}
+
+function amount(v) {
+  const o = obj(v);
+  const minor = finite(o?.amount_minor);
+  const currency = currencyCode(o?.currency);
+  if (!o || minor === undefined || minor < 0 || !currency) return undefined;
+  const exp = places(o.exponent);
+  return { value: minor / (exp !== undefined ? 10 ** exp : minorPerMajor(currency)), currency };
+}
+
+/** `{ used, limit?, pct?, currency }` in major units from `rate_limits`, or undefined; `reached` reads a block that is off. */
+function spendFrom(limits, reached) {
+  const e = obj(limits?.extra_usage);
+  const s = obj(limits?.spend);
+  const used = s && (s.enabled === true || reached) ? amount(s.used) : undefined;
+  if (s && used) {
+    const out = { used: used.value, currency: used.currency };
+    const limit = amount(s.limit);
+    if (limit && limit.currency === used.currency && limit.value > 0) {
+      out.limit = limit.value;
+      const pct = finite(s.percent);
+      if (pct !== undefined && pct >= 0) out.pct = pct;
+    }
+    return out;
+  }
+  const usedMinor = finite(e?.used_credits);
+  if (!e || (e.is_enabled !== true && !reached) || usedMinor === undefined || usedMinor < 0) return undefined;
+  const currency = currencyCode(e.currency) ?? 'USD';
+  const dp = places(e.decimal_places);
+  const per = dp !== undefined ? 10 ** dp : minorPerMajor(currency);
+  const out = { used: usedMinor / per, currency };
+  const limitMinor = finite(e.monthly_limit);
+  if (limitMinor !== undefined && limitMinor > 0) {
+    out.limit = limitMinor / per;
+    const pct = finite(e.utilization);
+    if (pct !== undefined && pct >= 0) out.pct = pct;
+  }
+  return out;
+}
+
 /**
- * The line for a `get_usage` reply's `response`, or undefined when it has no plan figures (`rate_limits_available:
- * false`, no `rate_limits`, or no known window with a number). `timeZone` is for tests; the system's by default.
+ * A plan's paid extra usage, shown beside its windows only while it is on: `is_enabled` or `enabled`, and no
+ * `disabled_reason` on either block, as extraUsageFromUsageReply in src/loginBilling.ts decides it. A plan whose monthly
+ * limit has been reached and turned extra usage off shows no spend here; the extension's chat tab says so.
+ */
+function planSpend(limits) {
+  const e = obj(limits.extra_usage);
+  const s = obj(limits.spend);
+  const reason = (b) => typeof b?.disabled_reason === 'string' && b.disabled_reason.trim() !== '';
+  if (!(e?.is_enabled === true || s?.enabled === true) || reason(e) || reason(s)) return undefined;
+  return spendFrom(limits, false);
+}
+
+/** "$12.34 of $100.00 this month (12%)", or "$12.34 this month" with no limit. */
+export function formatSpend({ used, limit, pct, currency }) {
+  let money;
+  try {
+    money = (n) => new Intl.NumberFormat('en-US', { style: 'currency', currency }).format(n);
+  } catch {
+    money = (n) => `${n.toFixed(2)} ${currency}`;
+  }
+  const of = limit === undefined ? '' : ` of ${money(limit)}`;
+  const share = limit === undefined || pct === undefined ? '' : ` (${Math.round(pct)}%)`;
+  return `${money(used)}${of} this month${share}`;
+}
+
+/**
+ * The line for a `get_usage` reply's `response`, or undefined when it has no figures (`rate_limits_available: false`,
+ * no `rate_limits`, or no known window with a number and no spend that is on). A login with plan windows gets
+ * `Plan usage: …`, with `; usage spend …` after the windows while its extra usage is on. A login with no windows (a
+ * Team or Enterprise seat billed by usage) gets `Usage spend: $12.34 of $100.00 this month (12%)` while its spend is on.
+ * `timeZone` is for tests; the system's by default.
  */
 export function usageLine(response, now = Date.now(), timeZone) {
   const r = obj(response);
@@ -76,7 +174,26 @@ export function usageLine(response, now = Date.now(), timeZone) {
     const resets = Number.isNaN(at) ? '' : at <= now ? ' (reset)' : ` (resets ${formatReset(at, now, timeZone)})`;
     parts.push(`${label(id)} ${pct}%${resets}`);
   }
-  return parts.length ? `Plan usage: ${parts.join(', ')}` : undefined;
+  if (parts.length) {
+    const extra = planSpend(limits);
+    return `Plan usage: ${parts.join(', ')}${extra ? `; usage spend ${formatSpend(extra)}` : ''}`;
+  }
+  // A seat's spend: read as loginBilling's spendFromUsageReply reads it.
+  const spend = spendFrom(limits, obj(limits.extra_usage)?.spend_limit_reached === true);
+  return spend ? `Usage spend: ${formatSpend(spend)}` : undefined;
+}
+
+/** Why a successful reply gave no line (usageLine undefined), for the unavailable line. */
+export function noLineReason(response) {
+  const r = obj(response);
+  const limits = obj(r?.rate_limits);
+  const s = obj(limits?.spend);
+  const e = obj(limits?.extra_usage);
+  const off = (s || e) && s?.enabled !== true && e?.is_enabled !== true && e?.spend_limit_reached !== true;
+  if (r && limits && r.rate_limits_available !== false && off) {
+    return 'this login has no plan usage limits, and its usage spend is switched off';
+  }
+  return 'this login has no plan usage limits to show';
 }
 
 /** The earliest future `resets_at` among the windows `usageLine` shows (ms since epoch), or undefined when none has one. */
@@ -210,7 +327,7 @@ export function runCheck({ exe = process.env.CLAUDE_BIN || 'claude', timeoutMs =
         } else {
           const at = now();
           const line = usageLine(r.response, at);
-          finish(line === undefined ? { error: 'this login has no plan usage limits to show' } : { line, resetsAt: earliestReset(r.response, at) });
+          finish(line === undefined ? { error: noLineReason(r.response) } : { line, resetsAt: earliestReset(r.response, at) });
         }
       }
     });
