@@ -311,3 +311,59 @@ test('the transcript gives each typed prompt its log uuid, and none to a prompt 
   // Assistant entries never carry one.
   assert.ok(parseTranscript(read('rewound-in-place.jsonl')).filter((e) => e.role !== 'user').every((e) => e.uuid === undefined));
 });
+
+// SA-332: Claude Code 2.1.340 refuses a rewind whose last_seen_user_message_uuid is not the latest prompt it knows,
+// and a slash command or a prompt taken in mid-turn counts as one (docs/dev/rewind-and-checkpoints.md section 7).
+const readFixture = (name) => fs.readFileSync(path.join(__dirname, 'fixtures', 'claude-code', name), 'utf8');
+const lastSeen = (entries) => entries.filter((e) => e.seen).pop()?.seen;
+
+test('SA-332: a typed prompt is seen as its uuid, and a slash command as its <command-name> record', () => {
+  const users = parseTranscript(readFixture('rewind-latest-command.jsonl')).filter((e) => e.role === 'user');
+  assert.deepEqual(
+    users.map((e) => [e.parts[0].text, e.uuid, e.seen]),
+    [
+      ['Remember the word apple. Reply ok.', '5a332000-0000-4000-8000-000000000001', '5a332000-0000-4000-8000-000000000001'],
+      ['Remember the word banana. Reply ok.', '5a332000-0000-4000-8000-000000000003', '5a332000-0000-4000-8000-000000000003'],
+      // A prompt command, then a local one: neither gets a Rewind button, and the meta records around them count for nothing.
+      ['/say', undefined, '5a332000-0000-4000-8000-000000000005'],
+      ['/context', undefined, '5a332000-0000-4000-8000-000000000009'],
+    ],
+  );
+  assert.equal(lastSeen(users), '5a332000-0000-4000-8000-000000000009');
+});
+
+test("SA-332: a prompt taken in mid-turn is seen as its queued_command's source_uuid, with no Rewind button", () => {
+  const entries = parseTranscript(readFixture('rewind-latest-queued.jsonl'));
+  const queued = entries.find((e) => e.queued);
+  assert.equal(queued.parts[0].text, 'Also remember the word cherry.');
+  assert.equal(queued.uuid, undefined);
+  assert.equal(queued.seen, '5a332100-0000-4000-8000-0000000000cc');
+  assert.equal(lastSeen(entries), '5a332100-0000-4000-8000-0000000000cc');
+  // The older fixture, from 2.1.292: the same rule.
+  const old = parseTranscript(readFixture('queued-prompt.jsonl'));
+  assert.equal(old.find((e) => e.queued).seen, 'c67799aa-6531-4e1e-8135-8257ee3e0b05');
+  assert.equal(lastSeen(old), '0effb273-7a47-4ebb-90e1-6cc7d5ff952c');
+});
+
+test('SA-332: a queued prompt repeated by a user record that starts its own turn gets that record as uuid and seen', () => {
+  const users = parseTranscript(readFixture('queued-then-own-turn.jsonl')).filter((e) => e.role === 'user');
+  // Shown once, where it was queued, as before.
+  assert.equal(users.length, 2);
+  const again = users[1];
+  assert.equal(again.queued, true);
+  assert.equal(again.uuid, '5a332200-0000-4000-8000-000000000006');
+  assert.equal(again.seen, '5a332200-0000-4000-8000-000000000006');
+  assert.ok(again.turn, 'it still has the turn it started');
+});
+
+test('SA-332: hand-backs, peer messages and a subagent log carry no seen id', () => {
+  for (const name of fs.readdirSync(path.join(__dirname, 'fixtures', 'claude-code')).filter((n) => n.endsWith('.jsonl'))) {
+    const entries = parseTranscript(readFixture(name));
+    for (const e of entries) {
+      if (e.role !== 'user') assert.equal(e.seen, undefined, `${name}: a ${e.role} entry has seen`);
+      if (e.uuid) assert.equal(e.seen, e.uuid, `${name}: a prompt with a Rewind button is seen as its uuid`);
+    }
+    const sub = parseTranscript(readFixture(name), { sidechain: true });
+    assert.ok(sub.every((e) => e.seen === undefined), `${name}: a subagent log entry has seen`);
+  }
+});

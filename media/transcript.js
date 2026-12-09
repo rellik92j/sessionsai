@@ -3559,9 +3559,12 @@
     const b = e.target.closest('button.msg-rewind');
     if (!b || !rewindState.offered || rewindState.why) return;
     const msg = b.closest('.msg.user');
-    // The latest prompt the page shows: Claude Code wants it named (docs/dev/rewind-and-checkpoints.md).
+    // The latest prompt the page shows, as Claude Code knows it: a slash command and a prompt sent mid-turn count too, and
+    // Claude Code refuses a rewind that names an older one (docs/dev/rewind-and-checkpoints.md section 7, SA-332). A page
+    // drawn before entries carried it falls back to the latest Rewind button.
+    const known = document.querySelectorAll('.msg.user[data-seen]');
     const shown = document.querySelectorAll('.msg.user .msg-rewind[data-rewind]');
-    const seen = shown.length ? shown[shown.length - 1].dataset.rewind : '';
+    const seen = known.length ? known[known.length - 1].dataset.seen : shown.length ? shown[shown.length - 1].dataset.rewind : '';
     const prompt = msg?.querySelector('.bubble')?.innerText || '';
     // Its images, by thumbnail id: after a conversation rewind they go back in the box with its text (SA-330).
     const images = msg ? Array.from(msg.querySelectorAll('.prompt-image[data-image]'), (t) => t.dataset.image) : [];

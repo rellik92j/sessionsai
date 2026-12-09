@@ -2167,7 +2167,7 @@ test('a prompt typed while Claude was mid-turn renders as a user message marked 
     const { send, last } = await activateWithSidebar(state);
     await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ID}` });
     const html = state.panels[0].webview.html;
-    const users = [...html.matchAll(/<div class="msg user" id="msg-\d+"><div class="msg-meta">([\s\S]*?)<\/div><div class="bubble">([\s\S]*?)<\/div><\/div>/g)];
+    const users = [...html.matchAll(/<div class="msg user" id="msg-\d+"(?: data-seen="[^"]*")?><div class="msg-meta">([\s\S]*?)<\/div><div class="bubble">([\s\S]*?)<\/div><\/div>/g)];
     assert.equal(users.length, 3);
     assert.doesNotMatch(users[0][1], /sent mid-turn/);
     assert.match(users[0][1], /turn-chip/, 'the prompt that started the turn carries its cost');
@@ -2175,9 +2175,48 @@ test('a prompt typed while Claude was mid-turn renders as a user message marked 
     assert.doesNotMatch(users[1][1], /turn-chip/, 'a queued prompt has no cost of its own');
     assert.match(users[1][2], /read the handoff file if there is one/);
     assert.doesNotMatch(users[2][1], /sent mid-turn/);
+    // SA-332: each carries what Claude Code knows it by as the latest prompt seen; the queued one, its source_uuid.
+    const seen = [...html.matchAll(/<div class="msg user" id="msg-\d+" data-seen="([^"]*)">/g)].map((m) => m[1]);
+    assert.deepEqual(seen, ['85af937e-8f2c-485c-9aff-4e34b5696db9', 'c67799aa-6531-4e1e-8135-8257ee3e0b05', '0effb273-7a47-4ebb-90e1-6cc7d5ff952c']);
 
     send({ type: 'search', query: '"read the handoff file if there is one"' });
     assert.deepEqual(last('searchResults').ids, [`claude:${ID}`]);
+    assert.deepEqual(state.errors, []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('SA-332: a slash command renders with the id Claude Code knows it by, and no Rewind button', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-seen-command-'));
+  const projectsDir = path.join(root, 'claude');
+  const ID = '5a332000-aaaa-4000-8000-000000000001';
+  try {
+    fs.mkdirSync(path.join(projectsDir, 'C--work-sample'), { recursive: true });
+    fs.copyFileSync(path.join(__dirname, 'fixtures', 'claude-code', 'rewind-latest-command.jsonl'), path.join(projectsDir, 'C--work-sample', `${ID}.jsonl`));
+    relocate(projectsDir, 'C:\\work\\sample', path.join(root, 'sample'));
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none') },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    await activateWithSidebar(state);
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ID}` });
+    const html = state.panels[0].webview.html;
+    const users = [...html.matchAll(/<div class="msg user" id="msg-\d+" data-seen="([^"]*)"><div class="msg-meta">([\s\S]*?)<\/div><div class="bubble">([\s\S]*?)<\/div>/g)];
+    assert.deepEqual(
+      users.map((m) => m[1]),
+      ['5a332000-0000-4000-8000-000000000001', '5a332000-0000-4000-8000-000000000003', '5a332000-0000-4000-8000-000000000005', '5a332000-0000-4000-8000-000000000009'],
+    );
+    assert.match(users[1][2], /data-rewind="5a332000-0000-4000-8000-000000000003"/);
+    assert.doesNotMatch(users[2][2], /msg-rewind/, 'a command has no Rewind button');
+    assert.doesNotMatch(users[3][2], /msg-rewind/);
     assert.deepEqual(state.errors, []);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -2766,7 +2805,7 @@ test("a prompt's images: thumbnails with no bytes in the page, each image sent w
     assert.deepEqual([...html.matchAll(/<button type="button" class="prompt-image" data-image="([^"]+)"/g)].map((m) => m[1]), ['1.1', '4.0', '4.1', '6.1']);
     assert.ok(!html.includes(PNG), 'no image data in the first render');
     assert.doesNotMatch(html, /data:image\//);
-    const users = [...html.matchAll(/<div class="msg user" id="msg-\d+">[\s\S]*?<div class="bubble">([\s\S]*?)<\/div><\/div>/g)].map((m) => m[1]);
+    const users = [...html.matchAll(/<div class="msg user" id="msg-\d+"(?: data-seen="[^"]*")?>[\s\S]*?<div class="bubble">([\s\S]*?)<\/div><\/div>/g)].map((m) => m[1]);
     assert.equal(users.length, 3);
     // The thumbnails take the placeholder's place.
     assert.match(users[0], /Which colour is on the left of this picture\?/);
@@ -2869,10 +2908,9 @@ test("a Copilot CLI prompt's images (SA-341): thumbnails from the log's assets, 
     assert.deepEqual([...html.matchAll(/<button type="button" class="prompt-image" data-image="([^"]+)"/g)].map((m) => m[1]), ['2.0', '4.0', '4.5', '4.7', '6.0', '8.0', '8.1', '11.0']);
     assert.ok(!html.includes(PNG), 'no image data in the first render');
     assert.match(html, /img-src [^;]* data:;/);
-    const bubbles = [...html.matchAll(/<div class="msg user" id="msg-\d+">[\s\S]*?<div class="bubble">([\s\S]*?)<\/div><\/div><\/div>/g)].map((m) => m[1]);
+    const bubbles = [...html.matchAll(/<div class="msg user" id="msg-\d+"(?: data-seen="[^"]*")?>[\s\S]*?<div class="bubble">([\s\S]*?)<\/div><\/div><\/div>/g)].map((m) => m[1]);
     // Not the subagent's task, which is on its card (SA-343).
-    assert.equal(bubbles.length, 5);
-    assert.match(bubbles[1], /Compare @shots\/leaf\.png/);
+    assert.equal(bubbles.length, 5);    assert.match(bubbles[1], /Compare @shots\/leaf\.png/);
     assert.ok(bubbles.every((b) => !/\[(image|\d+ images)\]/.test(b)), "the thumbnails take the placeholder text's place");
     const images = () => state.panelPosts.filter((m) => m.type === 'images');
     const ask = async (ids) => {

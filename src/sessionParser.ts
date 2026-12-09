@@ -208,8 +208,17 @@ export interface TranscriptEntry {
   /**
    * On a user prompt with a record of its own in the main log (Claude Code only): that record's `uuid`, which Chat
    * here's Rewind names (SA-324). Not on a prompt folded in mid-turn, a command, a hand-back or a subagent's prompt.
+   * A prompt queued mid-turn that a user record repeating it later started a turn for gets that record's.
    */
   uuid?: string;
+  /**
+   * On a user entry in the main log (Claude Code only): the id Claude Code knows it by as the latest prompt the client
+   * has seen (`last_seen_user_message_uuid`, SA-332). A typed prompt's is its `uuid`; a command's is its
+   * `<command-name>` record's uuid; a prompt folded in mid-turn has the `source_uuid` its `queued_command` attachment
+   * names. Claude Code 2.1.340 refuses a rewind whose `last_seen` is not the latest of these. Not on a hand-back, a peer
+   * message, a task notification or a subagent's prompt.
+   */
+  seen?: string;
   /**
    * On a user prompt in a subagent's own log: a message the main session passed on to it while it ran (its SendMessage
    * call), which the subagent took in at its next tool round. Logged as a `queued_command` attachment whose origin is
@@ -2150,6 +2159,10 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
           parts.push({ kind: 'text', text: imagesLabel(queued.images) });
         }
         const entry: TranscriptEntry = { role: 'user', timestamp: r.timestamp ?? r.attachment?.timestamp, parts, queued: true };
+        const source = r.attachment?.source_uuid;
+        if (!options.sidechain && !r.isSidechain && typeof source === 'string' && source) {
+          entry.seen = source;
+        }
         if (queued.context) {
           entry.context = queued.context;
         }
@@ -2257,14 +2270,20 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
       parts.push({ kind: 'text', text: imagesLabel(c.images) });
     }
     const entry: TranscriptEntry = repeated ?? { role: 'user', timestamp: r.timestamp, parts };
+    // The record's own id, in the main log: what Rewind names for a prompt, and what Claude Code has seen last.
+    const own = typeof r.uuid === 'string' && r.uuid && !r.isSidechain && !r.isMeta && !options.sidechain ? r.uuid : undefined;
+    if (own) {
+      entry.seen = own;
+      if (c.kind === 'prompt') {
+        // A prompt queued mid-turn and repeated here starts its own turn, so it can be rewound to like a typed one.
+        entry.uuid = own;
+      }
+    }
     if (!repeated) {
       if (c.kind === 'prompt' && c.context) {
         entry.context = c.context;
       }
       entries.push(entry);
-      if (c.kind === 'prompt' && typeof r.uuid === 'string' && r.uuid && !r.isSidechain && !r.isMeta) {
-        entry.uuid = r.uuid;
-      }
       if (c.kind === 'command') {
         pendingCommand = { entry, text: c.text };
       }
