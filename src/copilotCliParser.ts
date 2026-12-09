@@ -93,6 +93,17 @@ export function copilotSkillSpellings(name: string, pluginName?: unknown): strin
   return [...new Set([n, canonical, short, `${plugin}:${short}`].map((s) => s.toLowerCase()))];
 }
 
+/**
+ * Whether a `user.message`'s data is a hidden skill injection: the Copilot CLI 1.0.122 schema documents `source` as the
+ * message's origin, "e.g. `skill-pdf` for hidden skill injection". Its `content` is the skill's text, which the user
+ * never typed, so it is neither shown nor counted as a prompt (SA-363). Schema only: no log seen so far has one. Any
+ * other `source` (`agent-<id>`, `session-memory-rollover`) is left as it was.
+ */
+export function isHiddenSkillMessage(data: unknown): boolean {
+  const source = data && typeof data === 'object' ? (data as { source?: unknown }).source : undefined;
+  return typeof source === 'string' && source.trim().startsWith('skill-');
+}
+
 /** Top-level `key: value` pairs of a simple YAML file; nested blocks, lists and comments are ignored. */
 export function readYamlScalars(text: string): Record<string, string> {
   const out: Record<string, string> = {};
@@ -379,7 +390,7 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
         confirm();
         // `content` is what was typed; `transformedContent` adds the CLI's injected context.
         const content = typeof d.content === 'string' ? d.content.trim() : '';
-        if (content) {
+        if (content && !isHiddenSkillMessage(d)) {
           info.promptCount++;
           info.firstPrompt ??= content;
           info.lastPrompt = content;
@@ -518,8 +529,8 @@ export function parseCopilotTranscript(text: string): TranscriptEntry[] {
   const toolUses = new Map<string, ToolUsePart>();
   // Successful `skill` calls not yet paired with the `skill.invoked` record that follows them, oldest first.
   const skillCalls: ToolUsePart[] = [];
-  // Prompts the user wrote, as opposed to a message the CLI wrote (`user.message` with a `source`, such as a hidden
-  // skill injection's "skill-<name>" or an inter-agent prompt's "agent-<id>").
+  // Prompts the user wrote, as opposed to a message the CLI wrote (`user.message` with a `source`, such as an
+  // inter-agent prompt's "agent-<id>"; a hidden skill injection's "skill-<name>" is not even shown).
   const prompts = new Set<TranscriptEntry>();
   // The latest prompt, while nothing has answered it yet: a skill the user invokes is loaded before the model runs.
   let openPrompt: TranscriptEntry | undefined;
@@ -566,10 +577,12 @@ export function parseCopilotTranscript(text: string): TranscriptEntry[] {
     switch (r.type) {
       case 'user.message': {
         const content = typeof d.content === 'string' ? d.content.trim() : '';
-        if (content) {
+        // A hidden skill injection is the skill's text, not a message: not shown, and not a prompt (SA-363).
+        if (content && !isHiddenSkillMessage(d)) {
           const entry: TranscriptEntry = { role: 'user', timestamp: ts, parts: [{ kind: 'text', text: content }] };
           entries.push(entry);
-          // Any `source` ("skill-<name>", "agent-<id>", ...) marks a message the CLI wrote, not one the user typed.
+          // Any other `source` ("agent-<id>", ...) marks a message the CLI wrote, not one the user typed: it is shown,
+          // but it is not a prompt.
           const written = typeof d.source === 'string' && d.source.trim() !== '';
           if (!written && !r.agentId) {
             prompts.add(entry);
