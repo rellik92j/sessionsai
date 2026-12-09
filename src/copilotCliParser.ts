@@ -104,16 +104,72 @@ export function isHiddenSkillMessage(data: unknown): boolean {
   return typeof source === 'string' && source.trim().startsWith('skill-');
 }
 
-/** Top-level `key: value` pairs of a simple YAML file; nested blocks, lists and comments are ignored. */
+/**
+ * The text of a block scalar (`|` literal or `>` folded, with any chomping or indentation indicator) whose header is
+ * on `lines[start - 1]`: the indented lines from `start` on, up to the first non-blank line that is not indented (the
+ * next top-level key). Returns the text, trimmed, and the index of the first line after the block.
+ */
+function readBlockScalar(lines: string[], start: number, header: string): { value: string; next: number } {
+  const explicit = /[1-9]/.exec(header);
+  let end = start;
+  while (end < lines.length && (!lines[end].trim() || /^[ \t]/.test(lines[end]))) {
+    end++;
+  }
+  // Trailing blank lines belong to the block only for chomping, which trimming discards anyway.
+  const body = lines.slice(start, end);
+  const firstText = body.find((l) => l.trim());
+  const indent = explicit ? Number(explicit[0]) : firstText ? /^[ \t]*/.exec(firstText)![0].length : 0;
+  const content = body.map((l) => (l.trim() ? l.slice(Math.min(indent, /^[ \t]*/.exec(l)![0].length)) : ''));
+  let value: string;
+  if (header.startsWith('>')) {
+    // Folded: a single line break becomes a space, each blank line a line break; more-indented lines keep theirs.
+    value = '';
+    content.forEach((l, i) => {
+      const prev = content[i - 1];
+      if (i === 0) {
+        value = l;
+      } else if (!l) {
+        value += '\n';
+      } else if (!prev) {
+        value += l;
+      } else if (/^[ \t]/.test(l) || /^[ \t]/.test(prev)) {
+        value += '\n' + l;
+      } else {
+        value += ' ' + l;
+      }
+    });
+  } else {
+    value = content.join('\n');
+  }
+  return { value: value.trim(), next: end };
+}
+
+/**
+ * Top-level `key: value` pairs of a simple YAML file: plain, quoted and block (`|`, `>`, with chomping and indentation
+ * indicators) scalars. Nested mappings, lists and comments are ignored.
+ */
 export function readYamlScalars(text: string): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const line of text.split(/\r?\n/)) {
+  const lines = text.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
     const m = /^([A-Za-z_][\w-]*):[ \t]*(.*)$/.exec(line);
     if (!m) {
       continue;
     }
     let v = m[2].trim();
-    if (!v || v === '|' || v === '>' || v === '~' || v === 'null') {
+    // A block scalar header: `|` or `>`, then an optional indentation digit and chomping sign in either order, then
+    // an optional comment. Copilot CLI writes a multi-line session name this way.
+    const block = /^([|>](?:[1-9][+-]?|[+-][1-9]?)?)(?:[ \t]+#.*)?$/.exec(v);
+    if (block) {
+      const { value, next } = readBlockScalar(lines, i + 1, block[1]);
+      i = next - 1;
+      if (value) {
+        out[m[1]] = value;
+      }
+      continue;
+    }
+    if (!v || v === '~' || v === 'null') {
       continue;
     }
     if (v.startsWith('"') && v.endsWith('"') && v.length >= 2) {
