@@ -3,7 +3,9 @@
 // does with them.
 
 import * as path from 'path';
-import type { RewindFilesReply } from './claudeChat';
+import { CHAT_IMAGE_TYPES, ChatImage, MAX_IMAGE_BYTES, MAX_IMAGES, MAX_MESSAGE_IMAGE_BYTES, type RewindFilesReply } from './claudeChat';
+import { readLoggedImages } from './loggedImages';
+import type { LoggedImage } from './sessionParser';
 
 /** The Rewind button's name and tooltip, when it can be pressed. */
 export const REWIND_TITLE = 'Rewind to before this prompt';
@@ -16,6 +18,11 @@ export const REWIND_ELSEWHERE_REASON = 'This session is open in another Claude C
 /** The confirm's buttons. The first is the default. */
 export const REWIND_BOTH = 'Conversation and Code';
 export const REWIND_CONVERSATION = 'Conversation Only';
+/** Only the files go back (SA-330): the conversation, the transcript and the message box stay as they are. */
+export const REWIND_CODE = 'Code Only';
+
+/** What the message box says when `/rewind` is typed in it (SA-330): Claude Code does not run it here. */
+export const REWIND_COMMAND_NOTICE = 'Use the Rewind button on a prompt to rewind here.';
 
 /** The most files the confirm lists by name. */
 const MAX_LISTED_FILES = 10;
@@ -75,6 +82,8 @@ export function rewindConfirm(
       ...dry.filesChanged.slice(0, MAX_LISTED_FILES).map((f) => `  ${shownPath(f, folder)}`),
       ...(dry.filesChanged.length > MAX_LISTED_FILES ? [`  and ${dry.filesChanged.length - MAX_LISTED_FILES} more`] : []),
       'Changes made by shell commands are not undone.',
+      '',
+      'Code Only puts back the files and leaves the conversation as it is.',
     );
   } else if (dry.canRewind) {
     lines.push('', 'Claude changed no files since this prompt.');
@@ -84,16 +93,63 @@ export function rewindConfirm(
   if (background > 0) {
     lines.push('', `${plural(background, 'background task')} of this session ${background === 1 ? 'is' : 'are'} still running: ${background === 1 ? 'its result lands' : 'their results land'} after the rewind.`);
   }
-  return { message: 'Rewind to before this prompt?', detail: lines.join('\n'), buttons: code ? [REWIND_BOTH, REWIND_CONVERSATION] : [REWIND_CONVERSATION] };
+  return { message: 'Rewind to before this prompt?', detail: lines.join('\n'), buttons: code ? [REWIND_BOTH, REWIND_CONVERSATION, REWIND_CODE] : [REWIND_CONVERSATION] };
 }
 
-/** What the chat says once a rewind has gone: the conversation, and the files when they were asked for. */
-export function rewindDoneNotice(files: RewindFilesReply | undefined): { text: string; tone: 'info' | 'error' } {
+/**
+ * What the chat says once Code Only has gone (SA-330): the files restored, as many as the dry run listed, or why not.
+ * The transcript and the message box are left as they were.
+ */
+export function rewindCodeNotice(files: RewindFilesReply, count: number): { text: string; tone: 'info' | 'error' } {
+  if (!files.canRewind) {
+    return { text: `The files were not restored: ${(files.error ?? 'Claude Code gave no reason').replace(/\.?\s*$/, '.')}`, tone: 'error' };
+  }
+  return { text: `Files restored to before this prompt (${plural(count, 'file')}).`, tone: 'info' };
+}
+
+/**
+ * The cut prompt's images, to go back in the message box with its text after a conversation rewind (SA-330): those of
+ * `ids` (its thumbnails' ids) the tab drew (`byId`), each read from its own line of the log (readLoggedImages). An image
+ * the box would refuse is left out and counted in `missing`: one no longer in the log, of a type the API does not take,
+ * larger than one message's image takes, or past the most images or bytes one message takes.
+ */
+export async function rewoundImages(
+  file: string,
+  byId: ReadonlyMap<string, LoggedImage>,
+  ids: unknown,
+): Promise<{ images: ChatImage[]; missing: number }> {
+  const wanted = Array.isArray(ids) ? [...new Set(ids.filter((id): id is string => typeof id === 'string'))] : [];
+  const known = wanted.map((id) => byId.get(id)).filter((im): im is LoggedImage => im !== undefined);
+  const read = await readLoggedImages(file, known.slice(0, MAX_IMAGES), MAX_IMAGE_BYTES);
+  const images: ChatImage[] = [];
+  let total = 0;
+  for (const uri of read) {
+    const m = uri ? /^data:([^;,]+);base64,(.*)$/s.exec(uri) : null;
+    if (!m || !CHAT_IMAGE_TYPES.includes(m[1])) {
+      continue;
+    }
+    const bytes = Buffer.from(m[2], 'base64').length;
+    if (total + bytes > MAX_MESSAGE_IMAGE_BYTES) {
+      continue;
+    }
+    total += bytes;
+    images.push({ mediaType: m[1], data: m[2] });
+  }
+  return { images, missing: wanted.length - images.length };
+}
+
+/**
+ * What the chat says once a rewind has gone: the conversation, and the files when they were asked for. `images`: how
+ * many of the prompt's images went back in the box with its text; `missing`: how many could not (rewoundImages).
+ */
+export function rewindDoneNotice(files: RewindFilesReply | undefined, images = 0, missing = 0): { text: string; tone: 'info' | 'error' } {
+  const back = images > 0 ? 'Its text and images are back in the message box.' : 'Its text is back in the message box.';
+  const lost = missing > 0 ? ` ${missing === 1 ? '1 image' : `${missing} images`} could not be put back.` : '';
   if (!files) {
-    return { text: 'Rewound the conversation to before that prompt. Its text is back in the message box.', tone: 'info' };
+    return { text: `Rewound the conversation to before that prompt. ${back}${lost}`, tone: 'info' };
   }
   if (!files.canRewind) {
-    return { text: `Rewound the conversation, but the files were not restored: ${(files.error ?? 'Claude Code gave no reason').replace(/\.?\s*$/, '.')}`, tone: 'error' };
+    return { text: `Rewound the conversation, but the files were not restored: ${(files.error ?? 'Claude Code gave no reason').replace(/\.?\s*$/, '.')}${lost}`, tone: 'error' };
   }
-  return { text: 'Rewound the conversation and restored the files to before that prompt. Its text is back in the message box.', tone: 'info' };
+  return { text: `Rewound the conversation and restored the files to before that prompt. ${back}${lost}`, tone: 'info' };
 }

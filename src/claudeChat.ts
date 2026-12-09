@@ -741,6 +741,15 @@ export function isClearCommand(text: string): boolean {
 // message that starts with `/clear` is far more likely meant as the command than as a message.
 const CLEAR_COMMAND = /^\/(?:clear|reset|new)(?:\s[\s\S]*)?$/i;
 
+/**
+ * Whether the message is `/rewind`, which Chat here does not send. As a `-p` turn Claude Code 2.1.340 answers it only
+ * with "/rewind isn't available in this environment." (a local command, no API call; doc section 21), so the chat
+ * catches it and points at the Rewind button on a prompt instead (SA-330).
+ */
+export function isRewindCommand(text: string): boolean {
+  return /^\/rewind(?:\s[\s\S]*)?$/i.test(text.trim());
+}
+
 /** Remote Control on the chat's process: off, asked for and waiting for the reply, or on with the link it gave. */
 export interface RemoteState {
   state: 'off' | 'starting' | 'on';

@@ -202,7 +202,7 @@ so every day it stays off is edits lost to rewind for good. It is worth doing be
    conversation only, or code only, like the terminal, with the dry run's file list in the confirm and the cut prompt
    put back in the box (SA-324, plan first). It runs in the live process with the two control requests; no restart and
    no fork. **Done** for conversation and code, and conversation only (SA-324; section 7 has what the build found).
-   Code only, a typed `/rewind`, and the cut prompt's images back in the box are SA-330.
+   Code only, a typed `/rewind`, and the cut prompt's images back in the box followed in SA-330.
 
 ## 6. Not tested
 
@@ -234,4 +234,7 @@ Probed on `2.1.337` the same way as above (haiku, a throwaway folder, checkpoint
    made by an earlier process was not tried. The transcript after it still showed the compact and the prompt after it
    (the parser's cut stops at the compact boundary, which starts a new chain); that is a parser follow-up, not
    Rewind's.
-5. `/rewind` sent as a `-p` turn was not tried (SA-330).
+5. `/rewind` sent as a `-p` turn: tried for SA-330 on `2.1.340`. It is not run, and nothing is rewound; the turn
+   ends with no API call, and the log gets `local_command` records with "/rewind isn't available in this
+   environment." ([`claude-stream-json.md`](claude-stream-json.md) section 21). Chat here keeps it in the box and
+   points at the Rewind button.

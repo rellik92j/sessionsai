@@ -103,10 +103,11 @@ A dialog asks first. It quotes the prompt and offers:
 
 - **Conversation and Code**: the conversation goes back to before the prompt, and the files Claude changed since then go back too. The dialog lists them, with how many lines change. A file Claude created since then is deleted. Changes made by shell commands (Bash) are not undone.
 - **Conversation Only**: the conversation goes back, and the files stay as they are.
+- **Code Only**: the files go back, and the conversation stays as it is. The transcript and the message box don't change, and the chat says how many files were restored.
 
-Either way the prompt leaves the transcript, which shows a **Rewound** line where the cut turns were, and its text goes back in the message box to edit and send again. Claude no longer knows about the cut turns. They stay in the session's log file, and the session's cost still counts them, since they were paid for.
+When the conversation goes back, the prompt leaves the transcript, which shows a **Rewound** line where the cut turns were. Its text goes back in the message box to edit and send again, with any images it had attached. Claude no longer knows about the cut turns. They stay in the session's log file, and the session's cost still counts them, since they were paid for.
 
-**Conversation and Code** is only offered when the files can go back:
+**Conversation and Code** and **Code Only** are only offered when the files can go back:
 
 - If Claude changed no files since the prompt, the dialog says so.
 - A prompt sent before SessionsAI turned file checkpoints on for Chat here, or in a terminal session that had them off, has no copy of the files to go back to. The dialog says why, and only **Conversation Only** is offered.
@@ -120,6 +121,8 @@ Rewind is greyed out, and its tooltip says why, while:
 - another rewind is under way. Messages you send meanwhile stay in the box.
 
 Background subagents or shells that are still running don't stop a rewind. The dialog says they are still running: their results reach the conversation after the rewind. With Remote Control on, the claude.ai page may need a reload to show the rewind.
+
+Typing `/rewind` in the message box doesn't rewind: Claude Code doesn't run it outside a terminal. It stays in the box, and the chat says to use the Rewind button on a prompt.
 
 ## Step out to a terminal and back
 

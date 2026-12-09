@@ -3551,9 +3551,11 @@
     const shown = document.querySelectorAll('.msg.user .msg-rewind[data-rewind]');
     const seen = shown.length ? shown[shown.length - 1].dataset.rewind : '';
     const prompt = msg?.querySelector('.bubble')?.innerText || '';
+    // Its images, by thumbnail id: after a conversation rewind they go back in the box with its text (SA-330).
+    const images = msg ? Array.from(msg.querySelectorAll('.prompt-image[data-image]'), (t) => t.dataset.image) : [];
     // Greyed out at once; the next chat state says whether it may be pressed again.
     syncRewind({ offered: true, why: 'A rewind is already under way' });
-    vscode.postMessage({ command: 'chatRewind', uuid: b.dataset.rewind, seen, prompt });
+    vscode.postMessage({ command: 'chatRewind', uuid: b.dataset.rewind, seen, prompt, images });
   });
 
   // ---------- live updates ----------

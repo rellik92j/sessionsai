@@ -1908,9 +1908,63 @@ const REWIND_SCENARIOS = [
     },
   },
   {
+    // Code Only (SA-330): the edit is undone, and nothing else changes. The prompt stays in the transcript with no
+    // "Rewound" line, the box stays empty, and the chat says how many files went back. The stand-in gets the dry run
+    // and the files, never the conversation.
+    name: 'rewind-code-only',
+    prompt: 'E2E rewind only the code of the latest prompt',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      const prompt = 'Edit file notes, please.';
+      await send(frame, prompt);
+      const asked = await waitEvent(ctx.s, ctx.id, 'edit-asked');
+      await click(ctx, '#chat-live .chat-permission.active button[data-perm="allow"]');
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
+      assert(readFileSync(asked.file, 'utf8') === 'alpha\nhello world\nomega\n', 'the edit did not change the file');
+      await waitFor('the prompt in the logged conversation', () => logged(ctx, prompt), 15_000);
+      const { box, buttons } = await rewindConfirmShown(ctx, prompt);
+      assert(JSON.stringify(buttons.filter((b) => b !== 'Cancel')) === JSON.stringify(['Conversation and Code', 'Conversation Only', 'Code Only']), `the buttons: ${buttons.join(', ')}`);
+      await box.locator('.monaco-button', { hasText: 'Code Only' }).first().click();
+      await waitEvent(ctx.s, ctx.id, 'rewind', (e) => e.phase === 'done', 10_000);
+      assert(readFileSync(asked.file, 'utf8') === 'alpha\nhelo world\nomega\n', `the file was not put back: ${JSON.stringify(readFileSync(asked.file, 'utf8'))}`);
+      const order = rewindEvents(ctx).map((e) => (e.event === 'rewind-files' ? `files${e.dryRun ? '-dry' : ''}` : 'conversation'));
+      assert(JSON.stringify(order) === JSON.stringify(['files-dry', 'files']), `the stand-in got: ${order.join(', ')}`);
+      await waitFor('the notice that the files went back', async () => /Files restored to before this prompt \(1 file\)\./.test(await liveText(ctx)), 5_000);
+      const l = await loggedPrompts(ctx);
+      assert(!l.rewound && l.prompts.some((p) => p.includes(prompt)), `the transcript changed: ${JSON.stringify(l)}`);
+      assert((await composerText(ctx)) === '', `the box holds "${await composerText(ctx)}"`);
+      assert(!logText(ctx.s, ctx.id).includes('"rewound":true'), 'the log was rewound');
+    },
+  },
+  {
+    // `/rewind` typed in the box (SA-330): Claude Code does not run it in Chat here's mode, so it stays in the box and
+    // the tab points at the Rewind button. Nothing is sent, with or without a chat running.
+    name: 'rewind-command-typed',
+    prompt: 'E2E /rewind typed in Chat here',
+    async run(ctx) {
+      const notice = async () => (await transcript(ctx)).$eval('#chat-live', (el) => el.querySelector('.tab-notice')?.textContent || '');
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, '/rewind');
+      await waitFor('the notice to use the Rewind button', async () => /Use the Rewind button on a prompt to rewind here\./.test(await notice()), 5_000);
+      assert((await composerText(ctx)) === '/rewind', `the box holds "${await composerText(ctx)}", not /rewind`);
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'start'), '/rewind started a chat process');
+      // A message goes as usual and takes the notice away; then `/rewind` with the chat running is not sent either.
+      await send(await transcript(ctx), 'Hello after the refused rewind.');
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 15_000);
+      await waitFor('the notice to go', async () => !(await notice()), 5_000);
+      await send(await transcript(ctx), '/rewind to the start');
+      await waitFor('the notice again', async () => /Use the Rewind button on a prompt to rewind here\./.test(await notice()), 5_000);
+      assert((await composerText(ctx)) === '/rewind to the start', `the box holds "${await composerText(ctx)}"`);
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-start' && /^\/rewind/.test(e.text)), '/rewind went to Claude as a turn');
+    },
+  },
+  {
     // An earlier prompt, conversation only, from a tab whose chat has ended: the rewind starts a process for itself,
     // names the latest prompt the page shows (Claude Code refuses an earlier process's prompt without it), and leaves
-    // the files alone. The next message goes on the new branch.
+    // the files alone. The cut prompt had an image: it comes back in the box with the text (SA-330). The next message
+    // goes on the new branch, with it.
     name: 'rewind-earlier-conversation-only',
     prompt: 'E2E rewind an earlier prompt, conversation only',
     async run(ctx) {
@@ -1920,6 +1974,10 @@ const REWIND_SCENARIOS = [
       const second = 'Remember the word banana.';
       const turnEnds = () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length;
       for (const [k, text] of [first, second].entries()) {
+        if (k === 0) {
+          await giveImages(await transcript(ctx), [{ name: 'a.png', type: 'image/png', data: PNG }]);
+          await waitFor('the thumbnail in the box', async () => (await thumbnails(ctx)).length === 1, 5_000);
+        }
         await send(await transcript(ctx), text);
         await waitFor(`turn ${k + 1} to end`, () => turnEnds() > k, 30_000);
         await waitFor(`"${text}" in the logged conversation`, () => logged(ctx, text), 30_000);
@@ -1944,13 +2002,19 @@ const REWIND_SCENARIOS = [
         return l.rewound && !l.prompts.some((p) => p.includes(first) || p.includes(second)) && l.prompts.some((p) => p.includes(ctx.title));
       }, 15_000);
       await waitFor('the cut prompt back in the box', async () => (await composerText(ctx)) === first, 5_000);
-      // Sent again, changed: it goes on the new branch, parented where the cut prompt was.
-      const cut = logText(ctx.s, ctx.id).split('\n').filter(Boolean).map((l) => JSON.parse(l)).find((r) => r.type === 'user' && r.message?.content === first);
+      await waitFor('its image back in the box', async () => (await thumbnails(ctx)).length === 1, 5_000);
+      assert((await thumbnails(ctx))[0] === `data:image/png;base64,${PNG}`, 'the thumbnail in the box is not the prompt image');
+      assert(/Its text and images are back in the message box/.test(await liveText(ctx)), `the chat says: ${await liveText(ctx)}`);
+      // Sent again, changed: it goes on the new branch, parented where the cut prompt was, with its image.
+      const promptText = (r) => (typeof r.message?.content === 'string' ? r.message.content : Array.isArray(r.message?.content) ? r.message.content.map((b) => b?.text ?? '').join('') : '');
+      const cut = logText(ctx.s, ctx.id).split('\n').filter(Boolean).map((l) => JSON.parse(l)).find((r) => r.type === 'user' && promptText(r) === first);
+      assert(cut, 'the cut prompt is not in the log');
       const again = 'Remember the word cherry.';
       await send(await transcript(ctx), again);
-      await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text === again, 15_000);
+      const restart = await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text === again, 15_000);
+      assert(JSON.stringify(restart.images) === JSON.stringify([{ mediaType: 'image/png', bytes: PNG_BYTES }]), `Claude got ${JSON.stringify(restart.images)}`);
       await waitFor('the new prompt in the log', () => logText(ctx.s, ctx.id).includes(again), 10_000);
-      const sent = logText(ctx.s, ctx.id).split('\n').filter(Boolean).map((l) => JSON.parse(l)).find((r) => r.type === 'user' && r.message?.content === again);
+      const sent = logText(ctx.s, ctx.id).split('\n').filter(Boolean).map((l) => JSON.parse(l)).find((r) => r.type === 'user' && promptText(r) === again);
       assert(sent.parentUuid === cut.parentUuid, `the new prompt is parented on ${sent.parentUuid}, not ${cut.parentUuid}`);
       await waitFor('the new turn to end', () => turnEnds() === 3, 30_000);
       await waitFor('the new prompt in the transcript, under the first', async () => (await loggedPrompts(ctx)).prompts.some((p) => p.includes(again)), 15_000);

@@ -23,6 +23,7 @@ import {
   isClearCommand,
   isPermissionMode,
   isPlanApproveMode,
+  isRewindCommand,
   MAX_IMAGE_BYTES,
   MAX_IMAGES,
   MAX_MESSAGE_IMAGE_BYTES,
@@ -44,7 +45,18 @@ import {
   userSetValue,
 } from './claudeChat';
 import { attentionMessage, chatAttention, ChatSeen } from './chatNotify';
-import { REWIND_BOTH, REWIND_ELSEWHERE_REASON, REWIND_TERMINAL_REASON, REWIND_TITLE, rewindConfirm, rewindDoneNotice } from './chatRewind';
+import {
+  REWIND_BOTH,
+  REWIND_CODE,
+  REWIND_COMMAND_NOTICE,
+  REWIND_ELSEWHERE_REASON,
+  REWIND_TERMINAL_REASON,
+  REWIND_TITLE,
+  rewindCodeNotice,
+  rewindConfirm,
+  rewindDoneNotice,
+  rewoundImages,
+} from './chatRewind';
 import { hoverDelay, hoverDelayAttr } from './tooltips';
 import { ReduceMotion, reduceMotionClass, reduceMotionSetting } from './motion';
 import { aliasResolvesTo, canonicalModel, claudeDefaults, ClaudeDefaults, effortCap, managedEffort, ModelReport, ownDefaults, ownDefaultsWanted, settingsFiles } from './claudeSettings';
@@ -2497,6 +2509,14 @@ export class TranscriptPanels {
             panel.webview.postMessage({ type: 'sendFailed' });
             break;
           }
+          // `/rewind` as a turn only gets "isn't available in this environment" back (SA-330): it stays in the box, and
+          // the tab points at the Rewind button on a prompt.
+          if (isClaude(tab.session) && typeof msg.text === 'string' && isRewindCommand(msg.text)) {
+            tab.notice = REWIND_COMMAND_NOTICE;
+            this.postChat(tab);
+            panel.webview.postMessage({ type: 'sendFailed' });
+            break;
+          }
           // `/rc` or `/remote-control` is the Remote Control button typed: Claude Code refuses it as a turn in `-p` mode.
           const rc = isClaude(tab.session) && typeof msg.text === 'string' && !msg.images?.length ? remoteCommand(msg.text) : undefined;
           if (rc) {
@@ -2675,9 +2695,10 @@ export class TranscriptPanels {
           await this.backToChat(tab);
           break;
         case 'chatRewind':
-          // Rewind on a prompt (SA-324): the prompt's uuid, the latest prompt the page shows, and the prompt's text.
+          // Rewind on a prompt (SA-324): the prompt's uuid, the latest prompt the page shows, the prompt's text, and its
+          // images' thumbnail ids (SA-330).
           if (typeof msg.uuid === 'string' && msg.uuid) {
-            await this.chatRewind(tab, msg.uuid, typeof msg.seen === 'string' && msg.seen ? msg.seen : undefined, typeof msg.prompt === 'string' ? msg.prompt : '');
+            await this.chatRewind(tab, msg.uuid, typeof msg.seen === 'string' && msg.seen ? msg.seen : undefined, typeof msg.prompt === 'string' ? msg.prompt : '', msg.images);
           }
           break;
         case 'checkLimits':
@@ -3149,11 +3170,12 @@ export class TranscriptPanels {
    * Rewind on the prompt `uuid` (SA-324): back to before it, in the chat's own process, with the files Claude changed
    * since if the user asks. With no process up, one is started first, after the same checks as a first message. The
    * dry run of `rewind_files` lists the files for the confirm, a VS Code modal; then the conversation goes first and
-   * the files after, as tested (docs/dev/rewind-and-checkpoints.md). The cut prompt's text goes back in the box. Refused,
+   * the files after, as tested (docs/dev/rewind-and-checkpoints.md). The cut prompt's text and images go back in the
+   * box. Code Only (SA-330) sends only the files' request and leaves the conversation and the box alone. Refused,
    * with the reason in the chat, when it cannot go (rewindState), also when that changed between the confirm and the
    * request (ClaudeChat checks again before writing).
    */
-  private async chatRewind(tab: TranscriptTab, uuid: string, seen: string | undefined, prompt: string): Promise<void> {
+  private async chatRewind(tab: TranscriptTab, uuid: string, seen: string | undefined, prompt: string, imageIds: unknown): Promise<void> {
     const state = this.rewindState(tab);
     if (!state.offered) {
       return;
@@ -3195,18 +3217,34 @@ export class TranscriptPanels {
       if (!pick || tab.disposed) {
         return;
       }
+      if (pick === REWIND_CODE) {
+        // Code Only (SA-330): the files alone; the transcript and the box stay as they are.
+        const files = await chat.rewindFiles(uuid, false);
+        const done = rewindCodeNotice(files, dry.filesChanged.length);
+        chat.rewindNotice(done.text, done.tone);
+        e2eRecord({ event: 'rewind', session: tab.session.id, phase: 'done', pick, files: files.canRewind });
+        return;
+      }
+      // The prompt's images, read before the rewind: the transcript is drawn again without the prompt once it has gone,
+      // and the tab then no longer knows where they are in the log.
+      const shown = tab.images;
+      const images = shown ? await rewoundImages(shown.file, shown.byId, imageIds) : { images: [], missing: 0 };
+      if (tab.disposed) {
+        return;
+      }
       const conversation = await chat.rewindConversation(uuid, seen);
       if (!conversation.rewound) {
         chat.rewindNotice(`Could not rewind: ${(conversation.error ?? '').replace(/\.?\s*$/, '.')}`, 'error');
         return;
       }
       const files = pick === REWIND_BOTH ? await chat.rewindFiles(uuid, false) : undefined;
-      const done = rewindDoneNotice(files);
+      const done = rewindDoneNotice(files, images.images.length, images.missing);
       chat.rewindNotice(done.text, done.tone);
-      e2eRecord({ event: 'rewind', session: tab.session.id, phase: 'done', pick, files: files?.canRewind });
-      if (conversation.prefillText && !tab.disposed) {
-        // The cut prompt, to edit and send again, ahead of anything already typed (as Edit on a queued message).
-        panelPost(tab, { type: 'chatRestore', text: conversation.prefillText, focus: true, here: true });
+      e2eRecord({ event: 'rewind', session: tab.session.id, phase: 'done', pick, files: files?.canRewind, images: images.images.length });
+      if ((conversation.prefillText || images.images.length) && !tab.disposed) {
+        // The cut prompt, to edit and send again, ahead of anything already typed (as Edit on a queued message), with
+        // its images (SA-330).
+        panelPost(tab, { ...restoreMessage([conversation.prefillText ?? ''], images.images), focus: true, here: true });
       }
     } finally {
       tab.rewinding = false;
