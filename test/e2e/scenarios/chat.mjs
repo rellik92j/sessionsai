@@ -4086,8 +4086,13 @@ const SCENARIOS = [
         }).catch(() => undefined);
       };
       let n;
-      await waitFor('Stop on the notice line', async () => (n = await line())?.stop >= 0, 15_000);
-      assert(n.stop === n.open - 1 && (n.model < 0 || n.model < n.stop) && n.oneLine, `the notice line: ${JSON.stringify(n)}`);
+      // The row can be measured before it settles, so wait for the asserted shape and report the last measurement.
+      await waitFor('Stop on the notice line, on one line and in order', async () => {
+        n = await line();
+        return n?.stop >= 0 && n.stop === n.open - 1 && (n.model < 0 || n.model < n.stop) && n.oneLine;
+      }, 15_000).catch((e) => {
+        throw new Error(`${e.message}: the notice line: ${JSON.stringify(n)}`);
+      });
       await confirmStop(ctx, () => click(ctx, `#live-elsewhere [data-cmd="stopSubagent"][data-arg="${agentId}"]`), 'subagent "Watch the stand-in notes"', 'Stop Subagent');
       const stop = await waitEvent(ctx.s, ctx.id, 'stop-task', undefined, 5_000);
       assert(stop.taskId === agentId && stop.running, `stop_task was ${JSON.stringify(stop)}`);
