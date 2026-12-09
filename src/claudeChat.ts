@@ -7,7 +7,7 @@ import { ASK_SKIP_MESSAGE, DENY_MESSAGE, denyNoteMessage, ENDED_DENY_MESSAGE, MA
 import { KEPT_MESSAGE, type EditedAnswer } from './proposedEdit';
 import { toolHint } from './sessionParser';
 import { splitIdeContext } from './editorContext';
-import { CommandDetail, commandsFromInit, detailsFromInitialize, initializeLine, ReportedCommands, withDetails } from './slashCommands';
+import { CommandDetail, commandsFromInit, detailsFromInitialize, initializeLine, mcpDetailsFromCommandsChanged, ReportedCommands, withDetails } from './slashCommands';
 import { accountFromInitialize, accountFromInitKeySource, BillingInfo, billingFrom, LoginAccount, noApiKeyInUse } from './loginBilling';
 import { limitsFromRateLimitEvent, limitsFromUsageReply, UsageLimits, usageRequestLine } from './usageLimits';
 
@@ -1128,6 +1128,8 @@ export interface ApplyResult {
   mode?: string;
   /** A `system`/`task_notification`: a task (a subagent, by its agent id, or a shell) ended, and how. */
   taskEnded?: { taskId: string; status: string };
+  /** A `system`/`commands_changed` event: the MCP prompts' details in it, by `mcp__` name (doc section 18, SA-399). */
+  mcpDetails?: Record<string, CommandDetail>;
   /** The live pieces changed. */
   changed: boolean;
 }
@@ -1589,6 +1591,11 @@ export class LiveChat {
               ...(str(ev.apiKeySource) ? { apiKeySource: str(ev.apiKeySource) } : {}),
             },
           };
+        }
+        if (ev.subtype === 'commands_changed') {
+          // One each time an MCP server connects, each with the whole list so far (doc section 18, SA-399).
+          const mcpDetails = mcpDetailsFromCommandsChanged(ev);
+          return mcpDetails ? { changed: false, mcpDetails } : none;
         }
         if (ev.subtype === 'permission_denied') {
           return { changed: this.denied(str(ev.tool_use_id), str(ev.tool_name), str(ev.decision_reason) ?? str(ev.message)) };
@@ -2519,6 +2526,11 @@ export class ClaudeChat implements SessionChat {
   private initializeRequest?: string;
   /** What the running process's `initialize` reply said about each command. */
   private commandDetails?: Record<string, CommandDetail>;
+  /**
+   * What the running process's `commands_changed` events said about its MCP prompts, by `mcp__` name (SA-399): each
+   * event adds to it, and a later one wins for a name both give.
+   */
+  private mcpDetails?: Record<string, CommandDetail>;
   /** The list the running process's last `init` gave, for a reply that comes after it. */
   private initCommands?: ReportedCommands;
   /** What the running process said about the login: its `initialize` reply's `account`, or its `init`'s key source. */
@@ -3510,6 +3522,7 @@ export class ClaudeChat implements SessionChat {
    */
   private askCommandDetails(): void {
     this.commandDetails = undefined;
+    this.mcpDetails = undefined;
     this.initCommands = undefined;
     this.initializeRequest = undefined;
     this.account = undefined;
@@ -3538,9 +3551,29 @@ export class ClaudeChat implements SessionChat {
     }
     this.commandDetails = details;
     if (this.initCommands) {
-      this.opts.onCommands?.(withDetails(this.initCommands, details));
+      this.opts.onCommands?.(withDetails(this.initCommands, this.allDetails()));
     }
     return true;
+  }
+
+  /** The `initialize` reply's details with the MCP prompts' from `commands_changed`; undefined when neither came. */
+  private allDetails(): Record<string, CommandDetail> | undefined {
+    return this.commandDetails || this.mcpDetails ? { ...this.commandDetails, ...this.mcpDetails } : undefined;
+  }
+
+  /**
+   * A `commands_changed` event's MCP prompt details (SA-399): kept with those of the process's earlier ones, never in
+   * their place, since each server that connects sends one. One after the turn's `init` (a server slow to connect)
+   * sends that list again, with them.
+   */
+  private commandsChanged(mcp: Record<string, CommandDetail>): void {
+    if (!this.opts.onCommands || !Object.keys(mcp).length) {
+      return;
+    }
+    this.mcpDetails = { ...this.mcpDetails, ...mcp };
+    if (this.initCommands) {
+      this.opts.onCommands(withDetails(this.initCommands, this.allDetails()));
+    }
   }
 
   /** The process could not start: nothing was sent, so every message goes back to the message box. */
@@ -3737,6 +3770,9 @@ export class ClaudeChat implements SessionChat {
       if (r.taskEnded) {
         this.taskEnded(r.taskEnded.taskId, r.taskEnded.status);
       }
+      if (r.mcpDetails) {
+        this.commandsChanged(r.mcpDetails);
+      }
       if (r.bridge && this.remote.state !== 'off') {
         this.remote = { ...this.remote, bridge: r.bridge };
         changed = true;
@@ -3768,7 +3804,7 @@ export class ClaudeChat implements SessionChat {
         this.opts.onInit?.(r.init);
         if (r.init.commands) {
           this.initCommands = r.init.commands;
-          this.opts.onCommands?.(withDetails(r.init.commands, this.commandDetails));
+          this.opts.onCommands?.(withDetails(r.init.commands, this.allDetails()));
         }
       }
       if (this.sessionId === undefined && r.init?.sessionId && !unsafeClaudeSessionId(r.init.sessionId)) {
