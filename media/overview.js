@@ -167,29 +167,9 @@
       </div>`;
   }
 
-  /**
-   * How the cost is labelled, by the sources shown: Claude Code is priced at Claude API prices, Copilot CLI is estimated
-   * from the AI credits its logs record, and VS Code Chat logs record no usage, so its sessions count as $0.
-   */
+  /** How the cost is labelled, by the sources shown (media/costLabel.js). */
   function costLabel() {
-    const shown = new Set(state.shownSources || (state.sources || []).filter((x) => x.on).map((x) => x.id));
-    const claude = !shown.size || shown.has('claude');
-    const copilot = shown.has('copilot-cli');
-    const chat = shown.has('vscode-chat');
-    const sub = !copilot ? 'at Claude API prices' : claude ? 'at Claude API prices and Copilot estimates' : 'estimated from Copilot AI credits';
-    if (claude && !copilot && !chat) {
-      return { label: 'Cost', title: 'What these sessions would cost at Claude API prices, subagents included', sub };
-    }
-    const title = [
-      claude && 'Claude Code sessions: what they would cost at Claude API prices.',
-      copilot &&
-        'Copilot CLI sessions: estimated from the AI credits their logs record (1 AI credit = $0.01). Plan allowances, promotional prices and discounts are not taken off.',
-      (claude || copilot) && 'Subagents included.',
-      chat && 'VS Code Chat logs record no token usage, so its sessions count as $0.',
-    ]
-      .filter(Boolean)
-      .join(' ');
-    return { label: chat ? 'Cost <span class="muted">VS Code Chat not counted</span>' : 'Cost', title, sub };
+    return window.SessionsCostLabel.costLabel(state.shownSources || (state.sources || []).filter((x) => x.on).map((x) => x.id));
   }
 
   function renderKpis(o) {

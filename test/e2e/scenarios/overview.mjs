@@ -449,8 +449,13 @@ async function chooseRange(frame, range) {
 /** What the overview shows, once it is settled on `expected`'s totals. */
 async function kpis(frame) {
   const rows = await frame.$$eval('.kpi', (els) => els.map((e) => [e.querySelector('.kpi-label').textContent, e.querySelector('.kpi-value').textContent, e.querySelector('.kpi-note').textContent]));
-  // With VS Code Chat sessions shown the label gains "VS Code Chat not counted": their logs record no usage.
-  return Object.fromEntries(rows.map(([label, value, note]) => [clean(label).replace(/ (Claude only|VS Code Chat not counted)$/, ''), { value: clean(value), note: clean(note) }]));
+  // With VS Code Chat sessions shown the label gains "VS Code Chat not counted": their logs record no usage. With Copilot
+  // CLI sessions counted it reads "Estimated cost" or "Cost (Copilot estimated)". All of them are the Cost row here.
+  const key = (label) =>
+    clean(label)
+      .replace(/ (Claude only|VS Code Chat not counted)$/, '')
+      .replace(/^(Estimated cost|Cost \(Copilot estimated\))$/, 'Cost');
+  return Object.fromEntries(rows.map(([label, value, note]) => [key(label), { value: clean(value), note: clean(note) }]));
 }
 
 async function waitForTotals(frame, expected, what) {
@@ -669,7 +674,7 @@ const scenarios = [
   },
   {
     // SA-340: a Copilot CLI session's estimated cost counts in the totals, the models and the session list, and the
-    // cost is no longer labelled Claude only.
+    // cost's label names the Copilot part as estimated.
     name: 'overview-copilot-cost',
     prompt: 'E2E overview copilot cost',
     async run(ctx) {
@@ -680,7 +685,7 @@ const scenarios = [
         const cost = e.cost + COPILOT_USD;
         await waitForTotals(frame, { sessions: e.sessions + 1, cost }, 'the 30 days with the Copilot CLI session');
         const label = clean(await frame.textContent('.kpi:first-child .kpi-label'));
-        assert(!label.includes('Claude only'), `the cost is still labelled "${label}"`);
+        assert(label === 'Cost (Copilot estimated)', `the cost is labelled "${label}", not "Cost (Copilot estimated)"`);
         const tip = (await frame.getAttribute('.kpi:first-child', 'data-tip')) ?? '';
         assert(tip.includes('Claude Code sessions: what they would cost at Claude API prices.'), `the cost's tooltip reads ${tip}`);
         assert(tip.includes('Copilot CLI sessions: estimated from the AI credits their logs record (1 AI credit = $0.01).'), `the cost's tooltip reads ${tip}`);

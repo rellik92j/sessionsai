@@ -147,6 +147,10 @@ How they are combined:
 - **Risk:** no 1.0.92 log on this machine was resumed, so it is not known whether a 1.0.92 shutdown's totals are for the
   session or for one segment. If they are per segment, a resumed 1.0.92 session undercounts (each later segment's total
   sits below what is already counted). It never double counts.
+- **Order:** the gap fill assumes a checkpoint comes after the per-request records it totals, as in every log checked
+  (on the 1.0.122 and 1.0.93 sessions, the records up to each checkpoint add up to it, less the first segment's gap). If
+  a future CLI wrote the checkpoint first, the request it already includes would be added as a gap at the checkpoint and
+  then again from its own record, so it would count twice.
 - A log with no records, and totals of zero or none, has no usage: the session shows no figures rather than $0.
 - Per prompt: the main agent's requests from a typed prompt to the next one, with the time from the prompt to the last
   main `assistant.message` or `assistant.turn_end`. Subagent requests are left out, as for Claude Code. A prompt whose

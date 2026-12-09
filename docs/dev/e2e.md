@@ -776,8 +776,10 @@ figures wherever they appear. Its sessions are synthetic and seeded in two proje
 and one on a model with no price. The module computes every expected figure from the token counts and `src/prices.json`,
 and the overview scenarios narrow the page to the two projects, so the sessions of other areas do not change a total.
 A third project, `overview-east`, holds one Copilot CLI session whose log records one request with its AI credits; only
-`overview-copilot-cost` picks it. With VS Code Chat sessions shown (another area's), the cost label gains "VS Code Chat
-not counted", which `kpis` drops, as it drops the older "Claude only".
+`overview-copilot-cost` picks it. The cost label follows the sources counted in the projects shown: "Estimated cost" or
+"Cost (Copilot estimated)" with Copilot CLI sessions, and "VS Code Chat not counted" added with VS Code Chat sessions
+(another area's, under All projects). `kpis` reads all of them as the Cost row, as it read the older "Claude only".
+Which label goes with which sources is unit-tested in `test/costLabel.test.js`.
 
 `openOverview` clicks the dashboard button, waits until the SessionsAI Overview tab is the active tab, and returns the
 overview page only once exactly one overview page is shown: its outer iframe, the one VS Code lays over the editor, is
@@ -794,7 +796,7 @@ second group to the right of an empty one that VS Code had locked for an earlier
 | `overview-tooltips` | The Refresh button's tooltip behaves as in `sidebar-tooltip-hover-stays`, and the overview's accessibility tree is the same as in `sidebar-tooltip-a11y-unchanged`. |
 | `overview-projects` | All projects, then picking projects in the menu (search box, no-match message), pills that remove a project, clicking a project's name in the table to show just it and again to go back. |
 | `overview-totals-and-tables` | The five totals and their notes, the Projects table (sessions, prompts, cost, most expensive first) and the Models table (cost and share, no unpriced model). |
-| `overview-copilot-cost` | With `overview-north` and the Copilot CLI project shown: the totals count the Copilot session at its estimate (credits / 100), the cost is not labelled Claude only and its tooltip names both pricings, the chart says "at Claude API prices and Copilot estimates", the Models table lists `claude-sonnet-4.5` apart from Claude Code's `sonnet-4-5`, and the most expensive list has the session at its estimate. |
+| `overview-copilot-cost` | With `overview-north` and the Copilot CLI project shown: the totals count the Copilot session at its estimate (credits / 100), the cost is labelled "Cost (Copilot estimated)" and its tooltip names both pricings, the chart says "at Claude API prices and Copilot estimates", the Models table lists `claude-sonnet-4.5` apart from Claude Code's `sonnet-4-5`, and the most expensive list has the session at its estimate. |
 | `overview-cost-chart` | One bar a day, each worded with its day, cost, sessions and cost by model; the legend by model and by project, plain bars under Total; hovering a bar shows that day's breakdown. |
 | `overview-ranges` | Week, month, 7, 30, 90 days and all time: the totals and the number of bars for each, with the nine- and forty-day-old sessions falling on the right sides; the range survives picking a project. |
 | `overview-sessions-list` | Recent and Most expensive lists with project, agent chip, prompt count and cost in the range (an unpriced session is left out of the second); clicking a row opens its transcript. |

@@ -3,7 +3,7 @@ import * as vscode from 'vscode';
 import { isInside } from './format';
 import { projectPath, SessionModel, workspaceFolderPaths } from './model';
 import { buildOverview, OVERVIEW_RANGES, OverviewRange, projectKey } from './overview';
-import { SessionSource, SOURCE_IDS, SOURCES, toSources } from './sources';
+import { SessionSource, SOURCE_IDS, SOURCES, sourceOf, toSources } from './sources';
 import { hoverDelayAttr } from './tooltips';
 
 /** Which projects the overview covers: those in the open workspace folders, all, or a pick. */
@@ -72,6 +72,8 @@ export class OverviewPanel {
       scope = 'all';
     }
     const filter = scope === 'workspace' ? workspaceKeys : scope === 'pick' ? this.projects : undefined;
+    const inScope = filter && new Set(filter);
+    const counted = inScope ? sessions.filter((s) => inScope.has(projectKey(s))) : sessions;
     this.panel.webview.postMessage({
       type: 'state',
       loaded: this.model.isLoaded,
@@ -84,8 +86,8 @@ export class OverviewPanel {
         present.length > 1
           ? present.map((id) => ({ id, label: SOURCES[id].short, title: SOURCES[id].label, icon: SOURCES[id].icon, on: this.sources.includes(id) }))
           : [],
-      // The sources whose sessions are counted, chips or not, for how the cost is labelled.
-      shownSources: present.filter((id) => this.sources.includes(id)),
+      // The sources whose sessions are counted in the projects shown, chips or not, for how the cost is labelled.
+      shownSources: present.filter((id) => this.sources.includes(id) && counted.some((s) => sourceOf(s) === id)),
       overview: buildOverview(sessions, this.range, Date.now(), filter),
     });
   }
@@ -148,6 +150,7 @@ export class OverviewPanel {
 </head>
 <body${hoverDelayAttr()}>
 <div id="app"></div>
+<script nonce="${nonce}" src="${uri(media, 'costLabel.js')}"></script>
 <script nonce="${nonce}" src="${uri(media, 'tooltip.js')}"></script>
 <script nonce="${nonce}" src="${uri(media, 'overview.js')}"></script>
 </body>

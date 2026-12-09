@@ -813,7 +813,7 @@ test('bundled extension activates, fills the sidebar, and renders a transcript',
     vscode.workspace.workspaceFolders = [];
 
     // Assets referenced by the webviews must exist on disk.
-    for (const f of ['media/sidebar.js', 'media/sidebar.css', 'media/transcript.js', 'media/transcript.css', 'media/overview.js', 'media/overview.css', 'media/tooltip.js', 'media/tooltip.css', 'node_modules/@vscode/codicons/dist/codicon.css', 'node_modules/@vscode/codicons/dist/codicon.ttf']) {
+    for (const f of ['media/sidebar.js', 'media/sidebar.css', 'media/transcript.js', 'media/transcript.css', 'media/overview.js', 'media/costLabel.js', 'media/overview.css', 'media/tooltip.js', 'media/tooltip.css', 'node_modules/@vscode/codicons/dist/codicon.css', 'node_modules/@vscode/codicons/dist/codicon.ttf']) {
       assert.ok(fs.existsSync(path.join(extDir, f)), `${f} exists`);
     }
   } finally {
@@ -1514,6 +1514,21 @@ test('Copilot CLI and VS Code Chat sessions: source chips, filters, search, tran
     assert.match(prompt, /^I'm continuing work from an earlier GitHub Copilot CLI session/);
     assert.match(prompt, /## Copilot's last reply\nHello!/);
     state.extensions = undefined;
+
+    // The overview labels its cost by the sources counted in the projects it shows, not by every source present.
+    await state.commands['claudeSessions.openOverview']();
+    const overview = state.panels[state.panels.length - 1];
+    assert.match(overview.webview.html, /src="[^"]*costLabel\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*tooltip\.js"/);
+    const overviewState = () => state.panelPosts.filter((m) => m.type === 'state' && m.overview).pop();
+    overview.onMessage({ type: 'ready', range: 0, scope: 'all' });
+    assert.deepEqual(overviewState().shownSources, ['claude', 'copilot-cli', 'vscode-chat']);
+    const keyOf = (re) => overviewState().overview.allProjects.find((p) => re.test(p.name))?.key;
+    overview.onMessage({ type: 'setFilters', range: 0, scope: 'pick', projects: [keyOf(/^repo$/)] });
+    assert.deepEqual(overviewState().shownSources, ['claude'], 'only the Claude Code project is shown');
+    overview.onMessage({ type: 'setFilters', range: 0, scope: 'pick', projects: [keyOf(/^repo$/), keyOf(/^site$/)] });
+    assert.deepEqual(overviewState().shownSources, ['claude', 'vscode-chat']);
+    overview.onMessage({ type: 'setFilters', range: 0, scope: 'all', sources: ['claude', 'copilot-cli'] });
+    assert.deepEqual(overviewState().shownSources, ['claude', 'copilot-cli'], 'a source turned off is not counted');
     assert.deepEqual(state.errors, []);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
