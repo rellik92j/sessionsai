@@ -570,6 +570,19 @@ const unseenFolderLog =
 const isWork = (ctx, dir) => path.resolve(dir).toLowerCase() === path.resolve(ctx.s.work).toLowerCase();
 
 /**
+ * File: New Untitled Text File, to put another editor in front. The palette fuzzy-matches, and lists File: Compare New
+ * Untitled Text Files above it, so Enter would open an untitled compare. The row of the typed command is clicked
+ * instead, so exactly one untitled file opens (SA-385).
+ */
+async function openUntitledFile(ctx) {
+  await openCommandPalette(ctx.page);
+  await ctx.page.keyboard.type('File: New Untitled Text File');
+  const row = ctx.page.locator('.quick-input-list .monaco-list-row', { hasText: 'File: New Untitled Text File' }).filter({ hasNotText: 'Compare' }).first();
+  await row.waitFor({ state: 'visible', timeout: 10_000 });
+  await row.click();
+}
+
+/**
  * Developer: Restart Extension Host, then waits for the sidebar to be drawn again. The extension forgets what it
  * keeps in memory, as a new window would, and keeps what it stored (globalState).
  */
@@ -5074,10 +5087,7 @@ const SCENARIOS = [
       await click(ctx, '#chat-live button[data-perm="allow"]');
       await waitEvent(ctx.s, ctx.id, 'permission-answered', undefined, 5_000);
       // Another editor in front while the reply goes on.
-      await openCommandPalette(ctx.page);
-      await ctx.page.keyboard.type('File: New Untitled Text File');
-      await new Promise((r) => setTimeout(r, 400));
-      await ctx.page.keyboard.press('Enter');
+      await openUntitledFile(ctx);
       await waitFor('the transcript tab to go to the back', async () => (await ctx.page.locator('.tabs-container .tab.active', { hasText: ctx.title }).count()) === 0, 10_000);
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 20_000);
       await waitFor('the notification that the reply finished', async () => /finished replying in "E2E notify when the reply finishes"/.test(await toastText(ctx)), 10_000);
@@ -5873,10 +5883,7 @@ const SCENARIOS = [
       await waitFor('the reopened tab to say the reply is finishing', async () => /Chat ended: Claude is finishing/.test(await chatState(ctx)), 5_000);
       assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-end'), 'the turn had already ended: the stand-in reply is too quick for this check');
       // Another editor in front while the reply finishes.
-      await openCommandPalette(ctx.page);
-      await ctx.page.keyboard.type('File: New Untitled Text File');
-      await new Promise((r) => setTimeout(r, 400));
-      await ctx.page.keyboard.press('Enter');
+      await openUntitledFile(ctx);
       await waitFor('the reopened tab to go to the back', async () => (await ctx.page.locator('.tabs-container .tab.active', { hasText: ctx.title }).count()) === 0, 10_000);
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 30_000);
       await waitFor('the notification that the reply finished', async () => /finished replying in "E2E notify the reopened tab"/.test(await toastText(ctx)), 10_000);
