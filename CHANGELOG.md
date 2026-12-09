@@ -4,6 +4,31 @@ All notable changes to SessionsAI (published as Claude Sessions before 0.4.0) ar
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 Numbers in parentheses are the pull requests that made each change. Each version heading links to its GitHub release, which has the release notes and the `.vsix` for installing that version with **Install from VSIX…**.
 
+## [0.6.100](https://github.com/rellik92j/sessionsai/releases/tag/v0.6.100) - 2026-12-08 (preview)
+
+### Added
+- **Continue in a new Chat here tab.** **Continue in New Session with Tool or Model…** and the message box's targets list **Chat here** (**New Chat here session** in the box) for sessions from every tool. It opens a new transcript tab in the session's folder and sends it the handoff at once. The new session is named "Continued: <title>", as the terminal one is. (#348, #363)
+- **Start a new GitHub Copilot CLI session in Chat here.** **New Session, Chat Here (GitHub Copilot CLI)** is in the sidebar's **…** menu and the Command Palette. The tab starts the session with your first message. (#377)
+- **Pick the model in Copilot CLI Chat here tabs.** A model chip beside the permission chip offers Default, Auto and the models your Copilot CLI knows, and ends in **Other model…** for an id the list lacks. When Copilot CLI refuses a model, the chip goes back to one it took, never to one it has refused, and the message returns to the box. If only Auto has worked, the open list says your account may allow only Auto. A new tab no longer starts on a model the account has lost. (#352, #360, #362, #364, #366, #369)
+- **Pick the reasoning effort in Copilot CLI Chat here tabs**, next to the model: **Default**, **None**, **Minimal**, **Low**, **Medium**, **High**, **Extra high** or **Max**. It is greyed out while the model is Auto, which takes no level. If a model refuses the level, the tab goes back to **Default** and says so. (#392)
+- **Continue in terminal from a Copilot CLI tab**, in the ⌃ menu next to Send, with the tab's model. The tab shows **Show Terminal** and **Back to chat here** while the session is out, as a Claude Code tab does. (#351, #352)
+- **Chat here knows the open file and your selection.** In a Claude Code tab, a chip above the message box shows the file you have open and the lines you have selected, and they go with your next message, as in Claude Code's own extension. Its **×** leaves them out of that message; `claudeSessions.chatEditorContext` turns it off. (#357)
+- **Tokens and estimated cost for Copilot CLI sessions**, on their cards, in the transcript's tiles and per prompt, and in the Overview, from the AI credits the log records. The figure is labelled **Estimated cost**: plan allowances and discounts are not taken off. (#384)
+- **Rename GitHub Copilot CLI sessions** with **Rename Session…** in the sidebar's right-click menu, the transcript's pencil or the Command Palette. It is refused while Copilot CLI has the session open. (#393)
+- **Images in Copilot CLI prompts show as thumbnails** in the transcript, and a prompt that was only an image now shows. (#394)
+- **Search filters work on Copilot CLI sessions.** `file:`, `skill:` and `has:` match them, and a Copilot CLI session that opened a pull request gets the PR badge and **Open Pull Request**. (#349)
+
+### Changed
+- **The one-click Continue in New Session opens a Chat here tab** with the handoff, for sessions from every tool. To continue in the session's own tool as before, set `claudeSessions.continueInNewSessionTarget` to `sameTool`. (#355)
+- **Skills count only when they were used.** The Session details panel's Skills list, the `skill:` filter and a handoff's skills line leave out skill calls that failed, were refused or never finished. A skill you typed as `/name` counts too, in Claude Code and Copilot CLI sessions, and a Copilot CLI plugin skill is listed once, as `<plugin>:<skill>`. (#354, #356, #358, #367, #368, #371, #372, #373, #374, #375)
+
+### Fixed
+- **A queued message's Edit, Remove and Send now work while a reply streams.** A click could be lost when a streamed line arrived during it. (#381)
+- **A message sent while Chat here restarts Claude Code starts a new process.** It no longer ended with "Claude Code stopped in the middle of the turn (exit code 0)" and the message back in the box. (#383)
+- **Text from a session cannot run in your shell** when SessionsAI types a GitHub Copilot CLI command into a terminal. A model id, a session title, the temp folder's path and a short message are checked or carried in a file, and a temp folder a shell would act on is refused with a message saying why. (#359, #361, #365, #370)
+- **Copilot CLI session names saved over several lines** show in the sidebar and transcript, instead of the summary or first prompt. (#391)
+- **A skill's text that Copilot CLI injects is no longer shown as your prompt** or counted among the session's prompts. (#389)
+
 ## [0.5.0](https://github.com/rellik92j/sessionsai/releases/tag/v0.5.0) - 2026-12-07
 
 The first regular release since 0.4.17. Below is everything that changed since 0.4.17, as one set of changes. It includes all that the 0.5.100 to 0.5.104 pre-releases brought, for anyone who stayed on regular releases.
