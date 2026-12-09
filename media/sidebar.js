@@ -201,7 +201,7 @@
       showProject ? `<span class="tag project" style="--hue:${s.hue}"><span class="swatch"></span>${hl(s.project, toks)}</span>` : '',
       s.agent ? `<span class="tag agent" title="Agent"><i class="codicon codicon-hubot"></i>${hl(s.agent, toks)}</span>` : '',
       s.branch ? `<span class="tag" title="Git branch"><i class="codicon codicon-git-branch"></i>${hl(s.branch, toks)}</span>` : '',
-      `<span class="tag" title="${s.prompts} prompt${s.prompts === 1 ? '' : 's'}${s.peers ? `, ${s.peers} message${s.peers === 1 ? '' : 's'} from other sessions` : ''}"><i class="codicon codicon-comment"></i>${s.prompts + s.peers}</span>`,
+      `<span class="tag" title="${s.prompts} prompt${s.prompts === 1 ? '' : 's'}${s.peers ? `, ${s.peers} message${s.peers === 1 ? '' : 's'} from other ${s.source === 'copilot-cli' ? 'agents' : 'sessions'}` : ''}"><i class="codicon codicon-comment"></i>${s.prompts + s.peers}</span>`,
       s.prNumber
         ? `<button class="tag pr" data-action="openPr" title="Open pull request ${esc(s.prRepository || '')}#${s.prNumber}"><i class="codicon codicon-git-pull-request"></i>#${s.prNumber}</button>`
         : '',

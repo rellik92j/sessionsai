@@ -382,7 +382,8 @@ const drawable = (im: LoggedImage) =>
 export function promptImages(entries: readonly TranscriptEntry[]): Map<string, LoggedImage> {
   const byId = new Map<string, LoggedImage>();
   for (const e of entries) {
-    for (const im of e.role === 'user' ? e.images ?? [] : []) {
+    // A prompt's, or a Copilot CLI message from another agent's (SA-386).
+    for (const im of e.role === 'user' || e.role === 'peer' ? e.images ?? [] : []) {
       if (drawable(im)) {
         byId.set(imageId(im), im);
       }
@@ -6347,13 +6348,19 @@ function renderEntry(
   }
   if (e.role === 'peer') {
     const first = e.parts[0];
-    const from = first?.kind === 'text' ? first.from ?? 'Another session' : 'Another session';
+    // Copilot CLI's come from another agent (SA-386); Claude Code's from another session.
+    const agent = source.id === 'copilot-cli';
+    const fallback = agent ? 'Another agent' : 'Another session';
+    const from = first?.kind === 'text' ? first.from ?? fallback : fallback;
+    // Its images, as a prompt's: the thumbnails stand in for the placeholder text.
+    const images = e.images ?? [];
+    const parts = images.length ? e.parts.filter((p) => !(p.kind === 'text' && p.text === imagesLabel(images.length))) : e.parts;
     return `
       <div class="msg peer">
         <div class="avatar peer-avatar" title="${escapeHtml(from)}">${escapeHtml(initials(from))}</div>
         <div class="msg-main">
-          <div class="msg-meta"><strong>${escapeHtml(from)}</strong><span class="pill">session message</span>${time(e.timestamp)}</div>
-          <div class="peer-card">${renderParts(e.parts, 'peer', showThinking)}</div>
+          <div class="msg-meta"><strong>${escapeHtml(from)}</strong><span class="pill">${agent ? 'agent message' : 'session message'}</span>${time(e.timestamp)}</div>
+          <div class="peer-card">${renderParts(parts, 'peer', showThinking)}${renderPromptImages(images)}</div>
         </div>
       </div>`;
   }

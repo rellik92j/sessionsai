@@ -17,7 +17,7 @@ import * as path from 'path';
 import { AutoOnlyState, autoOnlyHolds, toolHint } from './sessionParser';
 import { ChatChild, ChatMessage, ChatStatus, ExecutableSpec, LiveChat, LivePiece, SessionChat } from './claudeChat';
 import { GROUP_KILL_GRACE_MS } from './copilotProcess';
-import { isHiddenSkillMessage, refusesModel } from './copilotCliParser';
+import { isAgentMessage, isHiddenSkillMessage, refusesModel } from './copilotCliParser';
 import { CopilotRuntime, permissionAnswer, RUNTIME_ARGS, TESTED_PROTOCOL_VERSIONS } from './copilotRuntime';
 
 /**
@@ -414,8 +414,9 @@ export class CopilotLive extends LiveChat {
       case 'user.message': {
         // A message the CLI writes for itself (the empty one with a `source` after a context rollover, SA-134) is
         // nobody's bubble, and neither is a hidden skill injection, which the transcript never shows (SA-363). A queued
-        // bubble is never the one taken: only the running turn's message is on its way.
-        if ((str(d.source) && !str(d.content)) || isHiddenSkillMessage(d)) {
+        // bubble is never the one taken: only the running turn's message is on its way. Nor is another agent's message
+        // to the main agent, which the transcript shows as its own row (SA-386).
+        if ((str(d.source) && !str(d.content)) || isHiddenSkillMessage(d) || isAgentMessage(d)) {
           return false;
         }
         const p = this.pieces.find((x) => x.kind === 'user' && !x.uuid && !x.queued);

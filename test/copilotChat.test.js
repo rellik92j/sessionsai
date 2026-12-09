@@ -237,6 +237,19 @@ test('a hidden skill injection never takes the running bubble, whatever order it
   assert.equal(bubble.uuid, 'ev-u1');
 });
 
+test("another agent's message never takes the running bubble: the transcript shows it as its own row (SA-386)", () => {
+  // From the 1.0.122 schema only: a user.message with `source: "agent-<id>"` and no `agentId`.
+  const live = new CopilotLive();
+  live.addUser('Count the trees', false);
+  live.markSent();
+  const bubble = live.pieces.find((p) => p.kind === 'user');
+  const relay = { type: 'user.message', data: { content: 'Scout here: row two is fenced off.', source: 'agent-c0000001' }, id: 'ev-a1' };
+  assert.equal(live.applyCopilot(relay), false);
+  assert.equal(bubble.uuid, undefined);
+  assert.equal(live.applyCopilot({ type: 'user.message', data: { content: 'Count the trees' }, id: 'ev-u1' }), true);
+  assert.equal(bubble.uuid, 'ev-u1');
+});
+
 test('unknown records, missing fields and garbage are skipped without throwing', () => {
   const live = new CopilotLive();
   for (const v of [null, 1, 'x', [], {}, { type: 'assistant.message' }, { type: 'assistant.message', data: { toolRequests: [null, 1, {}] } }, { type: 'tool.execution_complete', data: {} }, { type: 'x.y', data: { a: 1 } }]) {
