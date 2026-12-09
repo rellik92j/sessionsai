@@ -189,6 +189,8 @@ export interface TurnStats {
   outputTokens: number;
   /** From the prompt to the last reply before the next prompt. */
   durationMs?: number;
+  /** 'copilot': `cost` is estimated from the AI credits Copilot CLI logged, not Claude API prices. */
+  pricing?: 'copilot';
 }
 
 export interface TranscriptEntry {
@@ -196,7 +198,7 @@ export interface TranscriptEntry {
   timestamp?: string;
   /** On a subagent entry: the reply, as text parts. */
   parts: TranscriptPart[];
-  /** On a user prompt: what the reply to it cost (Claude Code only). */
+  /** On a user prompt: what the reply to it cost (Claude Code, and Copilot CLI where its log itemizes requests). */
   turn?: TurnStats;
   /**
    * On a user prompt: typed while Claude was mid-turn and folded into that turn, so it has no cost of its own

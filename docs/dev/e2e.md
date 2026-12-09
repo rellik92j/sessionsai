@@ -775,6 +775,9 @@ figures wherever they appear. Its sessions are synthetic and seeded in two proje
 85% full, a warm 1-hour cache, an agent), one half full with an expired 5-minute cache, one nine days old, one forty,
 and one on a model with no price. The module computes every expected figure from the token counts and `src/prices.json`,
 and the overview scenarios narrow the page to the two projects, so the sessions of other areas do not change a total.
+A third project, `overview-east`, holds one Copilot CLI session whose log records one request with its AI credits; only
+`overview-copilot-cost` picks it. With VS Code Chat sessions shown (another area's), the cost label gains "VS Code Chat
+not counted", which `kpis` drops, as it drops the older "Claude only".
 
 `openOverview` clicks the dashboard button, waits until the SessionsAI Overview tab is the active tab, and returns the
 overview page only once exactly one overview page is shown: its outer iframe, the one VS Code lays over the editor, is
@@ -791,6 +794,7 @@ second group to the right of an empty one that VS Code had locked for an earlier
 | `overview-tooltips` | The Refresh button's tooltip behaves as in `sidebar-tooltip-hover-stays`, and the overview's accessibility tree is the same as in `sidebar-tooltip-a11y-unchanged`. |
 | `overview-projects` | All projects, then picking projects in the menu (search box, no-match message), pills that remove a project, clicking a project's name in the table to show just it and again to go back. |
 | `overview-totals-and-tables` | The five totals and their notes, the Projects table (sessions, prompts, cost, most expensive first) and the Models table (cost and share, no unpriced model). |
+| `overview-copilot-cost` | With `overview-north` and the Copilot CLI project shown: the totals count the Copilot session at its estimate (credits / 100), the cost is not labelled Claude only and its tooltip names both pricings, the chart says "at Claude API prices and Copilot estimates", the Models table lists `claude-sonnet-4.5` apart from Claude Code's `sonnet-4-5`, and the most expensive list has the session at its estimate. |
 | `overview-cost-chart` | One bar a day, each worded with its day, cost, sessions and cost by model; the legend by model and by project, plain bars under Total; hovering a bar shows that day's breakdown. |
 | `overview-ranges` | Week, month, 7, 30, 90 days and all time: the totals and the number of bars for each, with the nine- and forty-day-old sessions falling on the right sides; the range survives picking a project. |
 | `overview-sessions-list` | Recent and Most expensive lists with project, agent chip, prompt count and cost in the range (an unpriced session is left out of the second); clicking a row opens its transcript. |
@@ -805,13 +809,17 @@ Its sessions are synthetic and seeded: a Copilot CLI session (`session-state/<id
 edit, two prompts, and a record type nobody knows) and a VS Code Chat session (a `.jsonl` patch log under
 `workspaceStorage/<hash>/chatSessions/`, with a reading, a tool call and a custom title). Both have "otools" in their
 title, and each reply has a word nothing else has. The scenarios switch every tool's chip on, search `otools` (a search
-opens every group) and put the chips and the search box back, so they hold whichever areas run beside them.
+opens every group) and put the chips and the search box back, so they hold whichever areas run beside them. A second
+Copilot CLI session, "Ousage Copilot estimate check", has a log that records each request's usage and AI credits (two
+prompts, a subagent's request, a checkpoint), for `other-tools-copilot-usage-header`; it has no "otools" anywhere, so
+the searches above still find two sessions.
 
 | Name | What it checks |
 |---|---|
 | `other-tools-sidebar-marking` | Each card names its tool (Copilot CLI, VS Code Chat) with title, branch and prompt count; the tool's chip shows just its sessions; hovering offers Resume (worded for the tool) and Continue, whose tooltip names Chat here for both, and no Open in Claude Code chat. |
 | `other-tools-menu-offers` | The right-click menu offers Resume, Continue, Open Transcript, Open Raw Log and Copy Session ID for both; Copy Resume Command for Copilot CLI only; Rename and Open in Claude Code Chat for neither. |
 | `other-tools-copilot-transcript` | The Copilot CLI session reads as prompts and replies in order, with its tool calls (view, bash, edit), the failed one marked and showing its error, and neither the injected context nor the reasoning shown; its page has Resume for the GitHub Copilot CLI and no Claude Code buttons. |
+| `other-tools-copilot-usage-header` | The usage session's card shows its estimated cost with a tooltip saying so. Its transcript header has an Estimated cost tile (no "Cost at API prices") with the AI credits, requests, premium requests and subagent cost under it, the Tokens and Context tiles, a 30-minute cache; the breakdown's rows are Copilot's token types and its note says it is not your bill; each prompt's chip gives the main agent's cost and time, its tooltip saying subagents are left out and that it is an estimate; no keep-warm. |
 | `other-tools-vscode-chat-transcript` | The VS Code Chat session reads as prompts and replies, a file reference as code, a tool call with its hint and output; Resume is Open in Chat and Continue's tooltip names Chat here; no Claude Code buttons. |
 | `other-tools-search` | A word in a reply finds each session and the card shows the highlighted passage; a prompt phrase, `source:copilot`, `source:chat` and `-source:chat` pick the right one; the word is marked in the opened chat. |
 | `other-tools-copilot-resume` | Resume Session from the menu runs `<copilotCommand> --resume <id>` in the terminal, once, and starts nothing new. |

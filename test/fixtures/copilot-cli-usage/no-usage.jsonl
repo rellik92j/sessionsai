@@ -1,0 +1,2 @@
+{"type":"session.start","data":{"sessionId":"sess-none","version":1,"producer":"copilot-agent","copilotVersion":"1.0.92","startTime":"2026-11-20T10:00:00.000Z","context":{"cwd":"/work/demo"}},"id":"u0001","timestamp":"2026-11-20T10:00:00.000Z","parentId":null}
+{"type":"session.shutdown","data":{"shutdownType":"routine","totalPremiumRequests":0,"totalNanoAiu":0,"totalApiDurationMs":0,"modelMetrics":{},"currentTokens":15000},"id":"u0002","timestamp":"2026-11-20T10:00:10.000Z","parentId":"u0001"}

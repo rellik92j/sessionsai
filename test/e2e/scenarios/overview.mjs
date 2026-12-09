@@ -143,6 +143,56 @@ function seed(s) {
     writeFileSync(file, records.map((r) => JSON.stringify(r)).join('\n') + '\n');
     utimesSync(file, new Date(lastTime(session)), new Date(lastTime(session)));
   }
+  writeCopilot(s, path.join(s.dir, 'work', EAST));
+}
+
+// A Copilot CLI session in a third project (SA-340): its cost is the estimate from the AI credits its log records, and
+// its model is named as Copilot CLI logs it, apart from Claude Code's sonnet-4-5.
+const EAST = 'overview-east';
+const COPILOT = 'e2e0ae10-0000-4000-8000-0000000000c1';
+const COPILOT_TITLE = 'Overview copilot estimate session';
+const COPILOT_MODEL = 'claude-sonnet-4.5';
+const COPILOT_AT = noonDaysAgo(2);
+/** Nano AI credits per million tokens ($3, $0.30, $15), and one request: 20 000 uncached, 100 000 read, 30 000 out. */
+const COPILOT_DETAILS = [
+  ['input', 3e11, 20_000],
+  ['cache_read', 3e10, 100_000],
+  ['output', 1.5e12, 30_000],
+];
+const COPILOT_NANO = COPILOT_DETAILS.reduce((n, [, rate, count]) => n + (rate * count) / 1e6, 0);
+/** Dollars: nano AI credits / 1e11. */
+const COPILOT_USD = COPILOT_NANO / 1e11;
+
+function writeCopilot(s, folder) {
+  mkdirSync(folder, { recursive: true });
+  const dir = path.join(s.copilot, 'session-state', COPILOT);
+  mkdirSync(dir, { recursive: true });
+  const at = (sec) => new Date(COPILOT_AT + sec * 1000).toISOString();
+  const usage = {
+    accounting: { sourceSessionId: COPILOT, sequence: 1, usageId: 'overview-east-1' },
+    model: COPILOT_MODEL,
+    initiator: 'user',
+    aiCreditsStatus: 'complete',
+    copilotUsage: { tokenDetails: COPILOT_DETAILS.map(([tokenType, costPerBatch, tokenCount]) => ({ batchSize: 1_000_000, costPerBatch, tokenCount, tokenType, model: COPILOT_MODEL })), totalNanoAiu: COPILOT_NANO },
+    cost: 1,
+    inputTokens: 120_000,
+    outputTokens: 30_000,
+    cacheReadTokens: 100_000,
+    cacheWriteTokens: 0,
+    interactionType: 'conversation-agent',
+    maxPromptTokens: 168_000,
+  };
+  const records = [
+    { type: 'session.start', data: { sessionId: COPILOT, version: 1, producer: 'copilot-agent', copilotVersion: '1.0.122', context: { cwd: folder } }, id: 'oe1', timestamp: at(0) },
+    { type: 'user.message', data: { content: COPILOT_TITLE }, id: 'oe2', timestamp: at(5) },
+    { type: 'assistant.message', data: { messageId: 'm1', content: 'Estimated and done.', toolRequests: [] }, id: 'oe3', timestamp: at(60) },
+    { type: 'session.usage_record', data: { apiCallIdFromUsageId: true, usage }, id: 'oe4', timestamp: at(60) },
+    { type: 'session.usage_checkpoint', data: { totalNanoAiu: COPILOT_NANO, totalPremiumRequests: 1 }, id: 'oe5', timestamp: at(61) },
+  ];
+  const file = path.join(dir, 'events.jsonl');
+  writeFileSync(file, records.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  writeFileSync(path.join(dir, 'workspace.yaml'), [`id: ${COPILOT}`, `cwd: ${folder}`, `summary: "${COPILOT_TITLE}"`, ''].join('\n'));
+  utimesSync(file, new Date(COPILOT_AT + 61_000), new Date(COPILOT_AT + 61_000));
 }
 
 // ---------- what the figures should be, from the token counts and the prices ----------
@@ -399,8 +449,8 @@ async function chooseRange(frame, range) {
 /** What the overview shows, once it is settled on `expected`'s totals. */
 async function kpis(frame) {
   const rows = await frame.$$eval('.kpi', (els) => els.map((e) => [e.querySelector('.kpi-label').textContent, e.querySelector('.kpi-value').textContent, e.querySelector('.kpi-note').textContent]));
-  // With another tool's sessions shown the label gains "Claude only": only Claude Code logs record usage.
-  return Object.fromEntries(rows.map(([label, value, note]) => [clean(label).replace(/ Claude only$/, ''), { value: clean(value), note: clean(note) }]));
+  // With VS Code Chat sessions shown the label gains "VS Code Chat not counted": their logs record no usage.
+  return Object.fromEntries(rows.map(([label, value, note]) => [clean(label).replace(/ (Claude only|VS Code Chat not counted)$/, ''), { value: clean(value), note: clean(note) }]));
 }
 
 async function waitForTotals(frame, expected, what) {
@@ -612,6 +662,44 @@ const scenarios = [
           assert(share === pct, `${m.model} share ${share}, not ${pct}`);
         });
         assert(!modelRows.some((r) => r[0].includes('unpriced')), 'a model with no price is listed in Models');
+      } finally {
+        await closeTabs(ctx.page, OVERVIEW_TAB);
+      }
+    },
+  },
+  {
+    // SA-340: a Copilot CLI session's estimated cost counts in the totals, the models and the session list, and the
+    // cost is no longer labelled Claude only.
+    name: 'overview-copilot-cost',
+    prompt: 'E2E overview copilot cost',
+    async run(ctx) {
+      try {
+        const frame = await openOverview(ctx);
+        await showProjects(ctx, frame, [NORTH, EAST]);
+        const e = expectOverview(30, [NORTH]);
+        const cost = e.cost + COPILOT_USD;
+        await waitForTotals(frame, { sessions: e.sessions + 1, cost }, 'the 30 days with the Copilot CLI session');
+        const label = clean(await frame.textContent('.kpi:first-child .kpi-label'));
+        assert(!label.includes('Claude only'), `the cost is still labelled "${label}"`);
+        const tip = (await frame.getAttribute('.kpi:first-child', 'data-tip')) ?? '';
+        assert(tip.includes('Claude Code sessions: what they would cost at Claude API prices.'), `the cost's tooltip reads ${tip}`);
+        assert(tip.includes('Copilot CLI sessions: estimated from the AI credits their logs record (1 AI credit = $0.01).'), `the cost's tooltip reads ${tip}`);
+        const chartNote = clean(await frame.textContent('.chart-card .card-head .muted'));
+        assert(chartNote === 'at Claude API prices and Copilot estimates', `the chart says "${chartNote}"`);
+        // Models: the Copilot model as Copilot CLI logs it, apart from Claude Code's own sonnet-4-5.
+        const rows = await frame.$$eval('section:has(h2) table:has(th.num) tbody tr', (trs) => trs.map((tr) => [...tr.children].map((td) => (td.textContent || '').replace(/\s+/g, ' ').trim())));
+        const models = Object.fromEntries(rows.filter((r) => r.length === 3).map(([name, c]) => [name, c]));
+        assert(models[COPILOT_MODEL] === money(COPILOT_USD), `the Models table gives ${COPILOT_MODEL} ${models[COPILOT_MODEL]}, not ${money(COPILOT_USD)}: ${JSON.stringify(models)}`);
+        assert(models['sonnet-4-5'], `Claude Code's sonnet-4-5 is not its own row: ${JSON.stringify(models)}`);
+        const projects = Object.fromEntries(rows.filter((r) => r.length === 5).map(([name, , , c]) => [name, c]));
+        assert(projects[EAST] === money(COPILOT_USD), `the Projects table gives ${EAST} ${projects[EAST]}`);
+        // The most expensive list has it, at its estimate.
+        await frame.click('[data-sort="cost"]');
+        await waitFor('the most expensive list', async () => /most expensive/.test(await frame.textContent('.card:has(.sessions) .card-head .muted')));
+        const listed = await frame.$$eval('.session', (els) => els.map((el) => [el.querySelector('.session-title').textContent.trim(), el.querySelector('.session-cost').textContent.trim()]));
+        const row = listed.find(([t]) => t === COPILOT_TITLE);
+        assert(row && row[1] === money(COPILOT_USD), `the most expensive list has ${JSON.stringify(row)} for the Copilot CLI session: ${JSON.stringify(listed)}`);
+        await frame.click('[data-sort="recent"]');
       } finally {
         await closeTabs(ctx.page, OVERVIEW_TAB);
       }

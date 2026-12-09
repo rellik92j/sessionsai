@@ -145,8 +145,11 @@
   // (time to continue in a new session), and the prompt cache while it is still warm (resuming now is cheap).
   function statTags(s, now) {
     const tags = [];
+    // A Copilot CLI session's cost is an estimate from the AI credits its log records, not Claude API prices.
+    const copilot = s.source === 'copilot-cli';
     if (s.cost >= 0.01) {
-      tags.push(`<span class="tag" title="Cost at Claude API prices, subagents included"><i class="codicon codicon-credit-card"></i>${money(s.cost)}</span>`);
+      const about = copilot ? 'Estimated cost, from the AI credits Copilot CLI logged (1 AI credit = $0.01), subagents included' : 'Cost at Claude API prices, subagents included';
+      tags.push(`<span class="tag" title="${about}"><i class="codicon codicon-credit-card"></i>${money(s.cost)}</span>`);
     }
     if (s.context >= CONTEXT_SHOWN) {
       const pct = Math.round(s.context * 100);

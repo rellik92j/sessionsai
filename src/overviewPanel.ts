@@ -84,6 +84,8 @@ export class OverviewPanel {
         present.length > 1
           ? present.map((id) => ({ id, label: SOURCES[id].short, title: SOURCES[id].label, icon: SOURCES[id].icon, on: this.sources.includes(id) }))
           : [],
+      // The sources whose sessions are counted, chips or not, for how the cost is labelled.
+      shownSources: present.filter((id) => this.sources.includes(id)),
       overview: buildOverview(sessions, this.range, Date.now(), filter),
     });
   }

@@ -25,6 +25,7 @@ import {
   patchFiles,
   skillCallLoaded,
 } from './tools';
+import { CopilotUsageCollector, NANO_AIU_PER_USD } from './copilotUsage';
 
 type ToolUsePart = Extract<TranscriptPart, { kind: 'tool_use' }>;
 
@@ -290,10 +291,13 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
     }
   };
 
+  const usage = new CopilotUsageCollector();
+
   for (const r of records(text)) {
     if (!r || typeof r !== 'object' || typeof r.type !== 'string') {
       continue;
     }
+    usage.add(r);
     const d = r.data && typeof r.data === 'object' ? r.data : {};
     const t = parseTime(r.timestamp);
     if (t !== undefined) {
@@ -477,6 +481,11 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
   // record, so this does not happen there.
   info.skills = [...skills].filter((s) => recordedSkills.has(s) || !pluginSkillAliases.has(s.toLowerCase()));
   info.commitCount = commitCount;
+  // Tokens and an estimated cost (copilotUsage.ts); none when the log records no usage, rather than $0.
+  const summary = usage.summary();
+  if (summary) {
+    info.usage = summary;
+  }
 
   if (typeof ws.cwd === 'string') {
     info.cwd = ws.cwd;
@@ -518,6 +527,13 @@ export function parseCopilotTranscript(text: string): TranscriptEntry[] {
   let pendingSkill: { name: string; spellings: string[] } | undefined;
   // Every name a `skill` call may give for a prompt's typed skill, lowercased (copilotSkillSpellings).
   const typedSpellings = new Map<TranscriptEntry, string[]>();
+  // What answering each typed prompt took: the main agent's requests until the next typed prompt, as for Claude Code
+  // (TurnStats). A subagent's requests count in the session's usage only. A prompt whose requests the log does not
+  // itemize (a segment with totals only) gets no figure.
+  const usage = new CopilotUsageCollector();
+  type Turn = { entry: TranscriptEntry; start?: number; last?: number; nano: number; requests: number; output: number };
+  const turns: Turn[] = [];
+  let turn: Turn | undefined;
 
   const pushAssistant = (timestamp: string | undefined, parts: TranscriptPart[]) => {
     openPrompt = undefined;
@@ -535,6 +551,18 @@ export function parseCopilotTranscript(text: string): TranscriptEntry[] {
     }
     const d = r.data && typeof r.data === 'object' ? r.data : {};
     const ts = typeof r.timestamp === 'string' ? r.timestamp : undefined;
+    const call = usage.add(r);
+    if (call && !call.subagent && turn) {
+      turn.nano += call.nano ?? 0;
+      turn.requests++;
+      turn.output += call.tokens.output;
+    }
+    if ((r.type === 'assistant.message' || r.type === 'assistant.turn_end') && !r.agentId && turn) {
+      const t = parseTime(ts);
+      if (t !== undefined) {
+        turn.last = t;
+      }
+    }
     switch (r.type) {
       case 'user.message': {
         const content = typeof d.content === 'string' ? d.content.trim() : '';
@@ -546,6 +574,8 @@ export function parseCopilotTranscript(text: string): TranscriptEntry[] {
           if (!written && !r.agentId) {
             prompts.add(entry);
             openPrompt = entry;
+            turn = { entry, start: parseTime(ts), nano: 0, requests: 0, output: 0 };
+            turns.push(turn);
             if (pendingSkill) {
               entry.typedSkill = pendingSkill.name;
               typedSpellings.set(entry, pendingSkill.spellings);
@@ -681,6 +711,17 @@ export function parseCopilotTranscript(text: string): TranscriptEntry[] {
         delete typed.typedSkill;
         typed = undefined;
       }
+    }
+  }
+  for (const t of turns) {
+    if (t.requests) {
+      t.entry.turn = {
+        cost: t.nano / NANO_AIU_PER_USD,
+        requests: t.requests,
+        outputTokens: t.output,
+        durationMs: t.start !== undefined && t.last !== undefined && t.last >= t.start ? t.last - t.start : undefined,
+        pricing: 'copilot',
+      };
     }
   }
   return entries;

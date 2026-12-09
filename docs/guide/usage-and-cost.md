@@ -2,7 +2,7 @@
 
 SessionsAI shows what each Claude Code session used and cost, keeps a session's prompt cache warm while you're away, and sums up all your sessions on the Overview.
 
-The usage and cost figures are for Claude Code sessions only. Copilot logs record no token usage.
+GitHub Copilot CLI sessions show their tokens and an estimated cost too, worked out from what their logs record. See [Copilot CLI sessions](#copilot-cli-sessions). VS Code Chat logs record no token usage, so those sessions show none.
 
 ## What a session used and cost
 
@@ -78,6 +78,18 @@ Cards keep it short. Each one shows the cost, plus two badges that only appear w
 
 The numbers are worked out on your machine from the token counts in the session logs, using Claude API list prices. They leave out the few small background requests Claude Code doesn't log, such as naming the session.
 
+## Copilot CLI sessions
+
+A Copilot CLI session shows the same kind of figures, in the same places: the stats at the top of its transcript, the compact bar, each prompt's cost and time, the cost on its sidebar card, and the Overview. Where they differ:
+
+- **Estimated cost** takes the place of **Cost at API prices**. Copilot CLI logs how many AI credits each request used, and SessionsAI counts 1 AI credit as $0.01, GitHub's price. Under the figure are the AI credits, the number of requests, the premium requests, and what subagents cost. Premium requests are a count only, never turned into dollars.
+- The estimate is not your bill. Your plan's included credits aren't taken off, and neither are promotional prices or the discounts GitHub gives when you pick **Auto** or **Fusion**. It's what the requests would cost at the rates the log records.
+- **Cost breakdown** lists input, cache writes, cache reads and output. Logs from older Copilot CLI versions record only totals, so part or all of a session's cost can show as **Not split by type**, and those prompts show no cost of their own.
+- Each prompt's cost covers the main agent's requests. Subagents count in the session's total, as for Claude Code.
+- **Prompt cache** counts down Copilot's own cache, usually 30 minutes. Keep warm works only for Claude Code sessions, and the message box never suggests a handoff because a Copilot CLI session's cache has expired.
+
+A session whose log records no usage, such as one from before Copilot CLI wrote these records, shows no figures rather than $0.
+
 ## Keep the prompt cache warm
 
 If you'll come back to a Claude Code session later, you can keep its prompt cache from expiring in the meantime, so resuming reads the conversation from the cache instead of paying to write all of it again.
@@ -126,7 +138,7 @@ It's offered only for Claude Code sessions whose cache is still warm: a refresh 
 
 Click the dashboard button at the top of the sidebar, or run **SessionsAI: Open Overview**, to open a summary in an editor tab. For the current week (from Monday) or month, the last 7, 30 or 90 days, or all time, it shows:
 
-- **Totals:** cost at API prices, sessions, prompts, projects and active days.
+- **Totals:** cost (at API prices for Claude Code, estimated for Copilot CLI), sessions, prompts, projects and active days.
 - **Cost per day:** each bar is split by model or by project, whichever you pick under **Color by** (or **Total** for plain bars), with a legend below. Hover a bar for that day's breakdown. A model or project keeps its color when you change the range.
 - **Projects and Models:** each one's sessions, prompts, cost and share.
 - **Sessions:** the most recently active, or switch to the most expensive. Click one to read its transcript.
@@ -135,4 +147,4 @@ The overview starts with the projects in your current workspace. Use the **Proje
 
 Cost is counted on the day each request was made, so a session that ran over several days is split across them.
 
-When sessions from other tools are shown, the overview labels its cost **Claude only**, because Copilot logs record no token usage. The overview has its own [source chips](copilot-and-vscode-chat.md#source-chips).
+Copilot CLI sessions count at their [estimated cost](#copilot-cli-sessions), and their models are listed under the names Copilot CLI uses, such as `claude-sonnet-4.5`, apart from Claude Code's. Hover the cost to see how each tool's sessions are priced. When VS Code Chat sessions are shown, the cost is labelled **VS Code Chat not counted**, because their logs record no token usage. The overview has its own [source chips](copilot-and-vscode-chat.md#source-chips).
