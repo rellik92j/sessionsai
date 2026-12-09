@@ -92,12 +92,13 @@
    * The `/word` the cursor is at the end of, for the `/` menu (SA-188): a `/` at the start of the text or after
    * whitespace, then what follows it up to the cursor, with no whitespace or `/` in it, and nothing but whitespace (or
    * the end) right after the cursor. `{ start, query }`, `start` being the index of the `/`; null otherwise, as inside
-   * a path or a link (`src/a`, `http://`).
+   * a path or a link (`src/a`, `http://`). The one exception is an MCP prompt's name, `mcp__<server>__<prompt>`, whose
+   * prompt part may hold a `/` (SA-403): a word starting `mcp__` may hold one too.
    */
   function slashAt(text, cursor) {
     const t = String(text);
     if (cursor < t.length && !/\s/.test(t[cursor])) return null;
-    const m = /(^|\s)\/([^\s/]*)$/.exec(t.slice(0, cursor));
+    const m = /(^|\s)\/(mcp__\S*|[^\s/]*)$/i.exec(t.slice(0, cursor));
     if (!m) return null;
     return { start: m.index + m[1].length, query: m[2] };
   }
