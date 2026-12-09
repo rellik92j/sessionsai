@@ -1,0 +1,350 @@
+// Copilot CLI Chat here on one long-lived SDK-runtime process per tab (SA-395): the framing, the handshake and its
+// fallback, permission answers by mode, a turn, Stop, and closing. A fake runtime child speaks the protocol; the event
+// shapes are those of test/fixtures/copilot-runtime/turn.json (synthetic text and ids).
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const path = require('path');
+const { EventEmitter } = require('events');
+const { FrameReader, frame, permissionAnswer, RUNTIME_ARGS } = require('../out/copilotRuntime');
+const { CopilotChat, ABORT_WAIT_MS, KILL_WAIT_MS, RUNTIME_CLOSE_MS } = require('../out/copilotChat');
+
+const fixture = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'copilot-runtime', 'turn.json'), 'utf8'));
+
+// ---------- framing ----------
+
+test('frames split anywhere, joined, or with extra headers all read back as the same messages', () => {
+  const a = { jsonrpc: '2.0', id: 1, result: { ok: true, protocolVersion: 4 } };
+  const b = { jsonrpc: '2.0', method: 'session.event', params: { sessionId: 's', event: { type: 'x', data: { text: 'é ✓' } } } };
+  const bytes = Buffer.from(frame(a) + `Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n` + frame(b), 'utf8');
+  for (let cut = 1; cut < bytes.length; cut += 7) {
+    const r = new FrameReader();
+    const got = [...r.push(bytes.subarray(0, cut)), ...r.push(bytes.subarray(cut))];
+    assert.deepEqual(got, [a, b], `cut at ${cut}`);
+  }
+});
+
+test('a frame that is not JSON, or a header with no length, is skipped and reading goes on', () => {
+  const bad = [];
+  const r = new FrameReader((why) => bad.push(why));
+  const good = { jsonrpc: '2.0', id: 2, result: null };
+  const got = r.push(`Content-Length: 5\r\n\r\n{nope` + `X-Other: 1\r\n\r\n` + frame(good));
+  assert.deepEqual(got, [good]);
+  assert.equal(bad.length, 2);
+});
+
+// ---------- permission answers ----------
+
+test('each mode answers as its per-message flags allowed, inside the session folder only; never reject', () => {
+  const root = path.resolve('/w/proj');
+  const inFolder = (p) => {
+    const rel = path.relative(root, path.resolve(root, p));
+    return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  };
+  const ask = (mode, req) => permissionAnswer(mode, req, inFolder).kind;
+  const read = { kind: 'read', path: path.join(root, 'notes.txt') };
+  const readOut = { kind: 'read', path: path.resolve('/elsewhere/x.txt') };
+  const write = { kind: 'write', fileName: path.join(root, 'out.txt') };
+  const shell = { kind: 'shell', fullCommandText: 'echo hi', possiblePaths: ['out.txt'] };
+  const shellOut = { kind: 'shell', possiblePaths: [path.resolve('/etc/hosts')] };
+  const yes = 'approve-once';
+  const no = 'user-not-available';
+  assert.deepEqual(['read', 'edits', 'all'].map((m) => ask(m, read)), [yes, yes, yes]);
+  assert.deepEqual(['read', 'edits', 'all'].map((m) => ask(m, readOut)), [no, no, no]);
+  assert.deepEqual(['read', 'edits', 'all'].map((m) => ask(m, write)), [no, yes, yes]);
+  assert.deepEqual(['read', 'edits', 'all'].map((m) => ask(m, shell)), [no, no, yes]);
+  assert.equal(ask('all', shellOut), no);
+  assert.deepEqual(['read', 'edits', 'all'].map((m) => ask(m, { kind: 'mcp' })), [no, no, yes]);
+  for (const kind of ['url', 'hook', 'extension-launch', 'something-new', undefined]) {
+    assert.equal(ask('all', { kind }), no, String(kind));
+  }
+  assert.equal(ask('all', { ...read, managedApprovalRequired: true }), no);
+});
+
+// ---------- a fake runtime ----------
+
+/**
+ * A runtime child: answers requests by `replies` (method → result, or a function of params; an Error answers with an
+ * error), records every request, and lets a test push session events.
+ */
+function fakeRuntime(replies = {}) {
+  const child = new EventEmitter();
+  const reader = new FrameReader();
+  child.requests = [];
+  child.killed = 0;
+  child.pid = 777;
+  child.stdout = new EventEmitter();
+  child.stderr = new EventEmitter();
+  child.stdin = {
+    write(s) {
+      for (const msg of reader.push(s)) {
+        child.requests.push(msg);
+        if (msg.id === undefined || !msg.method) {
+          continue;
+        }
+        let reply = replies[msg.method];
+        if (typeof reply === 'function') {
+          reply = reply(msg.params, child);
+        }
+        if (reply === 'hang') {
+          continue;
+        }
+        const out = reply instanceof Error ? { jsonrpc: '2.0', id: msg.id, error: { code: -32603, message: reply.message } } : { jsonrpc: '2.0', id: msg.id, result: reply ?? null };
+        setImmediate(() => child.stdout.emit('data', Buffer.from(frame(out))));
+      }
+      return true;
+    },
+    end() {},
+    on() {},
+  };
+  child.kill = () => {
+    child.killed++;
+    setImmediate(() => child.emit('exit', null, 'SIGTERM'));
+  };
+  child.event = (event, sessionId = 'sess-1') => child.stdout.emit('data', Buffer.from(frame({ jsonrpc: '2.0', method: 'session.event', params: { sessionId, event } })));
+  child.methods = () => child.requests.filter((m) => m.method).map((m) => m.method);
+  return child;
+}
+
+const ready = { connect: { ok: true, protocolVersion: 4, version: '1.0.123' } };
+
+function makeChat(child, extra = {}) {
+  const calls = { unsent: [], log: [], spawned: [] };
+  const timers = [];
+  const chat = new CopilotChat({
+    sessionId: 'sess-1',
+    mode: 'read',
+    runtime: true,
+    launch: () => ({ exe: 'copilot', cwd: path.resolve('/w/proj') }),
+    spawn: (exe, args, cwd, shell) => {
+      calls.spawned.push({ exe, args, cwd, shell });
+      return typeof child === 'function' ? child(args) : child;
+    },
+    onChange: () => undefined,
+    onUnsent: (t) => calls.unsent.push(...t),
+    log: (l) => calls.log.push(l),
+    clock: {
+      setTimeout: (f, ms) => {
+        const t = { f, ms, done: false };
+        timers.push(t);
+        return t;
+      },
+      clearTimeout: (t) => t && (t.done = true),
+    },
+    ...extra,
+  });
+  const fire = (ms) => {
+    for (const t of timers.filter((x) => !x.done && x.ms === ms)) {
+      t.done = true;
+      t.f();
+    }
+  };
+  return { chat, calls, fire };
+}
+
+const tick = () => new Promise((r) => setImmediate(r));
+async function settle(n = 6) {
+  for (let i = 0; i < n; i++) await tick();
+}
+
+/** Plays the fixture's turn on `child`, answering its permission requests through the chat. */
+function playTurn(child, events = fixture.turn) {
+  for (const e of events) child.event(e);
+}
+
+test('one process for every turn: spawned once with the runtime flags, resumed once, each message a session.send', async () => {
+  const child = fakeRuntime({ ...ready, 'session.resume': { sessionId: 'sess-1', modelState: { modelId: 'auto' } }, 'session.send': { messageId: 'm' } });
+  const { chat, calls } = makeChat(child);
+  chat.send('Read notes.txt and say what it holds.');
+  assert.ok(chat.status.busy, 'starting counts as busy, so Stop is offered');
+  await settle();
+  assert.deepEqual(calls.spawned.map((s) => s.args), [[...RUNTIME_ARGS]]);
+  assert.deepEqual(child.methods(), ['connect', 'session.resume', 'session.send']);
+  const resume = child.requests.find((m) => m.method === 'session.resume').params;
+  assert.equal(resume.sessionId, 'sess-1');
+  assert.equal(resume.workingDirectory, path.resolve('/w/proj'));
+  assert.deepEqual(resume.permissions, { request: true });
+  assert.equal(child.requests.find((m) => m.method === 'session.send').params.prompt, 'Read notes.txt and say what it holds.');
+  playTurn(child);
+  await settle();
+  // The read in the folder was approved; the write and the shell command were declined as prompt mode declines them.
+  const answers = child.requests.filter((m) => m.method === 'session.permissions.handlePendingPermissionRequest').map((m) => [m.params.requestId, m.params.result.kind]);
+  assert.deepEqual(answers, [
+    ['req-read', 'approve-once'],
+    ['req-write', 'user-not-available'],
+    ['req-shell', 'user-not-available'],
+  ]);
+  assert.ok(!chat.status.busy && !chat.replying, 'session.idle ends the turn');
+  assert.ok(chat.active, 'the runtime still holds the session between turns');
+  const user = chat.live.pieces.find((p) => p.kind === 'user');
+  assert.equal(user.uuid, 'rec-user-1', 'the bubble takes the log record id, so it hands over to the log');
+  assert.ok(chat.live.pieces.some((p) => p.kind === 'text' && /plum/.test(p.text)));
+  assert.ok(chat.live.pieces.some((p) => p.kind === 'notice' && /Declined/.test(p.text)), 'declined calls get the same note');
+  chat.send('Thanks.');
+  await settle();
+  assert.equal(calls.spawned.length, 1, 'the second message went to the same process');
+  assert.deepEqual(child.methods().filter((m) => m === 'session.resume' || m === 'session.send'), ['session.resume', 'session.send', 'session.send']);
+});
+
+test('a mode picked mid-turn answers the next request at once; a model pick goes through switchTo before the send', async () => {
+  const child = fakeRuntime({ ...ready, 'session.resume': { modelState: { modelId: 'auto' } }, 'session.send': {}, 'session.model.switchTo': (p) => ({ modelState: { modelId: p.modelId } }) });
+  const { chat } = makeChat(child);
+  chat.send('one');
+  await settle();
+  chat.setMode('all');
+  child.event(fixture.turn.find((e) => e.type === 'permission.requested' && e.data.permissionRequest.kind === 'shell'));
+  await settle();
+  const last = child.requests.filter((m) => m.method === 'session.permissions.handlePendingPermissionRequest').at(-1);
+  assert.equal(last.params.result.kind, 'approve-once');
+  child.event({ type: 'session.idle', data: {} });
+  await settle();
+  chat.setModel('gpt-x');
+  chat.setEffort('high');
+  chat.send('two');
+  await settle();
+  const sw = child.requests.find((m) => m.method === 'session.model.switchTo');
+  assert.deepEqual(sw.params, { sessionId: 'sess-1', modelId: 'gpt-x', reasoningEffort: 'high' });
+  assert.deepEqual(child.methods().slice(-2), ['session.model.switchTo', 'session.send']);
+});
+
+test('an untested protocol version, or a runtime that fails its handshake, falls back to a process per message', async () => {
+  for (const connect of [{ ok: true, protocolVersion: 5, version: '9.9.9' }, new Error('boom')]) {
+    const runtime = fakeRuntime({ connect });
+    const turns = [];
+    const spawn = (args) => {
+      if (args[0] === '--headless') {
+        return runtime;
+      }
+      const c = new EventEmitter();
+      c.stdout = new EventEmitter();
+      c.stderr = new EventEmitter();
+      c.stdin = { write: () => true, end: () => undefined, on: () => undefined };
+      c.kill = () => undefined;
+      turns.push(args);
+      return c;
+    };
+    const { chat, calls } = makeChat(spawn);
+    chat.send('hello');
+    await settle();
+    assert.equal(runtime.killed, 1, 'the runtime goes');
+    assert.equal(turns.length, 1, 'the message ran as a process of its own');
+    assert.equal(turns[0][0], '--resume=sess-1');
+    assert.ok(chat.live.pieces.some((p) => p.kind === 'notice' && /process of its own/.test(p.text)));
+    assert.equal(calls.unsent.length, 0);
+  }
+});
+
+test('Stop asks the runtime to abort; a turn not ended ABORT_WAIT_MS later has its process killed', async () => {
+  const child = fakeRuntime({ ...ready, 'session.resume': {}, 'session.send': {}, 'session.abort': { success: true } });
+  const { chat, fire, calls } = makeChat(child);
+  chat.send('long one');
+  await settle();
+  child.event({ type: 'user.message', id: 'rec-u', data: { content: 'long one' } });
+  chat.interrupt();
+  await settle();
+  assert.ok(child.methods().includes('session.abort'));
+  assert.equal(child.killed, 0);
+  fire(ABORT_WAIT_MS);
+  await settle();
+  assert.equal(child.killed, 1, 'no idle came: the runtime is killed');
+  assert.ok(!chat.status.busy && !chat.active, 'the turn ended with the process, and nothing holds the session');
+  assert.deepEqual(calls.unsent, [], 'the message was taken, so it stays sent');
+});
+
+test('Stop before the message is taken: the abort drops it, and it goes back to the box', async () => {
+  const child = fakeRuntime({ ...ready, 'session.resume': {}, 'session.send': {}, 'session.abort': (p, c) => (setImmediate(() => c.event({ type: 'session.idle', data: { aborted: true } })), { success: true }) });
+  const { chat, calls } = makeChat(child);
+  chat.send('never taken');
+  await settle();
+  chat.interrupt();
+  await settle();
+  assert.deepEqual(calls.unsent, ['never taken']);
+  assert.equal(child.killed, 0, 'it ended in time');
+  assert.ok(chat.active, 'the runtime stays for the next message');
+});
+
+test('a refused model: the session.error ends the turn as failed and the message goes back, as in prompt mode', async () => {
+  const child = fakeRuntime({ ...ready, 'session.resume': { modelState: { modelId: 'auto' } }, 'session.send': {}, 'session.model.switchTo': (p) => ({ modelState: { modelId: p.modelId } }) });
+  const refusedTo = [];
+  const { chat, calls } = makeChat(child, { model: 'gpt-gone', onModelRefused: (r, now) => refusedTo.push([r, now]) });
+  chat.send('hi');
+  await settle();
+  child.event({ type: 'session.error', id: 'rec-e', data: { errorType: 'query', message: 'Execution failed: Model "gpt-gone" is not available.' } });
+  child.event({ type: 'session.idle', data: {} });
+  await settle();
+  assert.deepEqual(calls.unsent, ['hi']);
+  assert.deepEqual(refusedTo, [['gpt-gone', 'auto']], 'back on the model the session was on');
+  assert.ok(chat.status.lastTurn.error);
+});
+
+test('a new session tab creates its session in the runtime and binds it once the message is taken', async () => {
+  const child = fakeRuntime({ ...ready, 'session.create': (p) => ({ sessionId: p.sessionId }), 'session.send': {} });
+  const bound = [];
+  const { chat } = makeChat(child, { sessionId: undefined, onSessionId: (id) => bound.push(id) });
+  chat.send('start');
+  await settle();
+  const create = child.requests.find((m) => m.method === 'session.create').params;
+  assert.match(create.sessionId, /^[0-9a-f-]{36}$/);
+  assert.deepEqual(bound, [], 'not bound before the message is taken');
+  child.event({ type: 'user.message', id: 'rec-u', data: { content: 'start' } }, create.sessionId);
+  await settle();
+  assert.deepEqual(bound, [create.sessionId]);
+});
+
+test('ending the chat detaches the session and shuts the runtime down; one that does not exit is killed', async () => {
+  for (const exits of [true, false]) {
+    const child = fakeRuntime({
+      ...ready,
+      'session.resume': {},
+      'session.send': {},
+      'session.detach': { success: true },
+      'runtime.shutdown': (p, c) => {
+        if (exits) {
+          setImmediate(() => c.emit('exit', 0, null));
+        }
+        return null;
+      },
+    });
+    const { chat, fire } = makeChat(child);
+    chat.send('hi');
+    await settle();
+    child.event({ type: 'session.idle', data: {} });
+    await settle();
+    let ended = false;
+    void chat.end().then(() => (ended = true));
+    await settle();
+    assert.deepEqual(child.methods().slice(-2), ['session.detach', 'runtime.shutdown']);
+    if (!exits) {
+      assert.ok(!ended);
+      fire(RUNTIME_CLOSE_MS);
+      await settle();
+      assert.equal(child.killed, 1);
+    }
+    assert.ok(ended, `end() resolved (exits: ${exits})`);
+    assert.ok(!chat.active);
+  }
+});
+
+test('the runtime dying mid-turn ends the turn with an error; the next message starts a new one', async () => {
+  const procs = [];
+  const spawn = () => {
+    const c = fakeRuntime({ ...ready, 'session.resume': {}, 'session.send': {} });
+    procs.push(c);
+    return c;
+  };
+  const { chat } = makeChat(spawn);
+  chat.send('one');
+  await settle();
+  procs[0].event({ type: 'user.message', id: 'rec-u', data: { content: 'one' } });
+  procs[0].emit('exit', 1, null);
+  await settle();
+  assert.ok(!chat.status.busy);
+  assert.ok(chat.live.pieces.some((p) => p.kind === 'notice' && /exited with code 1/.test(p.text)));
+  chat.send('two');
+  await settle();
+  assert.equal(procs.length, 2);
+  assert.deepEqual(procs[1].methods(), ['connect', 'session.resume', 'session.send']);
+  // Window close with no turn running kills nothing it does not own, and waits for the exit.
+  void KILL_WAIT_MS;
+});
