@@ -9,10 +9,13 @@ import { EFFORTS, unsafeClaudeSessionId, userSetValue } from './claudeChat';
 import { claudeDefaults, settingsFiles } from './claudeSettings';
 import { e2eEnv, honourE2eEnv } from './e2eEnv';
 import {
+  COPILOT_EFFORTS,
+  copilotEffortArgs,
   copilotMessageNeedsFile,
   copilotModelInputError,
   copilotSessionName,
   copilotTerminalArgs,
+  isAutoModel,
   isCopilotModel,
   unsafeCopilotModel,
   unsafeCopilotSessionId,
@@ -791,7 +794,7 @@ export function activate(context: vscode.ExtensionContext): void {
         session.id,
         ...extra,
         ...(overrides.model ? ['--model', quote(overrides.model)] : []),
-        ...(overrides.effort ? ['--reasoning-effort', overrides.effort] : []),
+        ...copilotEffortArgs(overrides.model, overrides.effort),
         '-i',
         quote(prompt),
       ];
@@ -1091,7 +1094,7 @@ export function activate(context: vscode.ExtensionContext): void {
       '--add-dir',
       quote(dir),
       ...(overrides.model ? ['--model', quote(overrides.model)] : []),
-      ...(overrides.effort ? ['--reasoning-effort', overrides.effort] : []),
+      ...copilotEffortArgs(overrides.model, overrides.effort),
       // The title comes from session data, so it is cut down to characters no shell acts on (copilotSessionName). It
       // keeps `/`, which Git Bash rewrites in an argument that looks like a path; the name is safe only because it
       // always starts with "Continued: " (SESSION_NAME_PREFIX, pinned by a unit test).
@@ -1676,7 +1679,8 @@ const OTHER_AGENT = '\0other-agent';
 /**
  * Asks for the model, then the effort, then, when `agents` is given (a new Claude Code CLI session), the agent: none,
  * one of `agents`, or a name typed in. Undefined when any step is cancelled. `session` is the one being continued, whose
- * model and effort are offered; none for a blank session.
+ * model and effort are offered; none for a blank session. A Copilot CLI target is offered Copilot CLI's own levels, and
+ * Auto skips the effort step, since it refuses every level.
  */
 async function pickOverrides(
   session: SessionInfo | undefined,
@@ -1725,10 +1729,15 @@ async function pickOverrides(
       return undefined;
     }
   }
+  // Copilot CLI's Auto refuses every reasoning effort, and would exit at once with one (SA-388), so it has no effort step.
+  if (!claude && modelValue && isAutoModel(modelValue)) {
+    return { model: modelValue, effort: undefined };
+  }
   const sessionEffort = session && sourceOf(session) === target ? session.usage?.effort : undefined;
   const efforts: ValuePick[] = [
     { label: '$(settings-gear) Default', description: settings },
-    ...EFFORTS.map((e) => ({
+    // Copilot CLI has its own levels, None and Minimal as well (SA-338).
+    ...(claude ? EFFORTS : COPILOT_EFFORTS).map((e) => ({
       label: e === 'xhigh' ? 'Extra high' : e.charAt(0).toUpperCase() + e.slice(1),
       description: [e === 'xhigh' ? 'xhigh' : '', e === sessionEffort ? usedHere : ''].filter(Boolean).join(' · ') || undefined,
       value: e,

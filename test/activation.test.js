@@ -6269,6 +6269,30 @@ test('a Copilot CLI model id is checked before Send (resume with a message) or C
     assert.equal(r.t.sent, undefined, 'argv, never sendText');
     assert.deepEqual(r.t.shellArgs.slice(0, 2), ['--model', 'x&calc']);
     assert.deepEqual(state.errors, []);
+
+    // SA-388: Copilot CLI's effort step offers its own levels, and the one picked goes on the command line.
+    r = await run(send, ['gpt-example-6.2-sol', 'minimal']);
+    assert.equal(r.ok, true);
+    assert.deepEqual(shown[1].map((i) => i.value), [undefined, 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+    assert.match(r.t.sent, / --model "gpt-example-6\.2-sol" --reasoning-effort minimal -i "/);
+    r = await run(cont, ['copilot-cli', OTHER, 'none'], 'gpt-example-2');
+    assert.equal(r.ok, true);
+    assert.match(r.t.sent, / --model "gpt-example-2" --reasoning-effort none --name "Continued: /);
+    // Auto, typed in any case, refuses every level: there is no effort step, and no --reasoning-effort.
+    r = await run(send, [OTHER, 'high'], ' Auto ');
+    assert.equal(r.ok, true);
+    assert.equal(shown.length, 1, 'no effort step for Auto');
+    assert.match(r.t.sent, / --model "Auto" -i "/);
+    assert.doesNotMatch(r.t.sent, /--reasoning-effort/);
+    r = await run(cont, ['copilot-cli', OTHER, 'high'], 'auto');
+    assert.equal(r.ok, true);
+    assert.equal(shown.length, 2, 'the tool and model steps only');
+    assert.match(r.t.sent, / --model "auto" --name "Continued: /);
+    assert.doesNotMatch(r.t.sent, /--reasoning-effort/);
+    // Claude Code keeps its own levels.
+    r = await run(() => state.commands['claudeSessions.continueInNewSessionWithModel']({ sessionKey: `claude:${CLAUDE_ID}` }), ['claude', undefined, undefined, undefined]);
+    assert.deepEqual(shown[2].map((i) => i.value), [undefined, 'low', 'medium', 'high', 'xhigh', 'max']);
+    assert.deepEqual(state.errors, []);
   } finally {
     restore();
     cp.spawn = realSpawn;
