@@ -7443,6 +7443,44 @@ const SCENARIOS = [
     },
   },
   {
+    name: 'claude-managed-from-claude-code',
+    prompt: 'E2E the chips name the managed settings Claude Code reports, over the managed files',
+    // Seeded on the managed model, so the pickers show the settings' defaults, not a last-used model (SA-312).
+    log: seededOn('claude-sonnet-5-5', 'E2E the chips name the managed settings Claude Code reports, over the managed files'),
+    async run(ctx) {
+      // SA-192: managed settings from a source the extension cannot read itself (the registry, a plist, the server) reach
+      // the chips through Claude Code's own report, and win over the managed files as Claude Code's first-wins ranking
+      // has it. The stand-in reports <CLAUDE_CONFIG_DIR>/e2e-policy-settings.json as that source. A managed drop-in with
+      // another level is written too: the extension reads it only until Claude Code answers, and writing it makes the
+      // window ask again at once. Synthetic files in the sandbox only; never the system's.
+      const policyFile = path.join(ctx.s.claudeConfig, 'e2e-policy-settings.json');
+      const dropIns = path.join(ctx.s.managed, 'managed-settings.d');
+      const dropIn = path.join(dropIns, '00-e2e.json');
+      writeFileSync(policyFile, JSON.stringify({ model: 'sonnet', effortLevel: 'low', permissions: { deny: ['Bash(rm:*)'] } }));
+      mkdirSync(dropIns, { recursive: true });
+      writeFileSync(dropIn, JSON.stringify({ effortLevel: 'high' }));
+      const since = eventMark(ctx);
+      try {
+        const frame = await openTranscript(ctx);
+        await chatHere(frame);
+        await waitFor('a probe with no model', () => events(ctx.s).some((e) => e.i >= since && e.event === 'defaults-probe-start' && argAfter(e.args, '--model') === undefined), 15_000);
+        const effort = async () => chatPickerShown(await transcript(ctx), 'effort');
+        const shown = await waitFor("the effort chip to name Claude Code's managed level", async () => {
+          const e = await effort();
+          return e.value === '' && e.text === 'Low (managed settings)' ? e : false;
+        }, 15_000).catch(async () => assert(false, `the effort picker shows ${JSON.stringify(await effort())}`));
+        assert(/would not override it/.test(shown.title), `the effort tooltip reads: ${shown.title}`);
+        assert(/from managed settings/.test(shown.title), `the effort tooltip reads: ${shown.title}`);
+        // The managed model: with no settings file naming one, Default would otherwise be the account's (Claude Stand In).
+        const model = await chatPickerShown(await transcript(ctx), 'model');
+        assert(model.value === '' && model.text === 'Sonnet (Claude Code default)', `the model picker shows ${JSON.stringify(model)}`);
+      } finally {
+        rmSync(policyFile, { force: true });
+        rmSync(dropIns, { recursive: true, force: true });
+      }
+    },
+  },
+  {
     name: 'claude-max-effort-cap',
     prompt: 'E2E a maxEffortLevel for the model caps the levels on the effort chip, a picked one included',
     // Seeded on the settings' model, so the pickers show the settings' defaults, not a last-used model (SA-312).

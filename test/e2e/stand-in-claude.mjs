@@ -371,6 +371,11 @@ if (!args.includes('--resume') && args.includes('--no-session-persistence') && a
 // Claude Code does for a current model (SA-235). It writes nothing. Its events are `defaults-probe-start` (args, cwd),
 // `defaults-probe-asked` and `defaults-probe-exit`, with no session id. While <CLAUDE_CONFIG_DIR>/e2e-defaults-probe-fail
 // exists, it writes a line to stderr and exits with code 1 before answering, as a Claude Code that cannot start does.
+// Its `sources` list has a `policySettings` entry (SA-192) when managed settings apply, as Claude Code's does: the
+// object in <CLAUDE_CONFIG_DIR>/e2e-policy-settings.json, which stands for a source the extension cannot read itself (the
+// Windows registry, the macOS plist, server-managed settings) and so wins first, as Claude Code's first-wins ranking
+// has it; else the sandbox's managed folder (SESSIONSAI_E2E_MANAGED_SETTINGS): its managed-settings.json, then each
+// managed-settings.d/*.json not starting with a dot, in name order, a later file's value replacing an earlier one's.
 if (!args.includes('--resume') && args.includes('--no-session-persistence') && args.includes('-p') && args[args.indexOf('--setting-sources') + 1] === 'user') {
   const record = (event, extra = {}) => {
     if (eventsFile) appendFileSync(eventsFile, JSON.stringify({ t: Date.now(), pid: process.pid, event, ...extra }) + '\n');
@@ -382,6 +387,30 @@ if (!args.includes('--resume') && args.includes('--no-session-persistence') && a
     process.exit(1);
   }
   const probeModel = (args.includes('--model') ? resolveModel(args[args.indexOf('--model') + 1]) : undefined) || MODEL;
+  /** A JSON object file's object, or undefined. */
+  const readObject = (file) => {
+    try {
+      const v = JSON.parse(readFileSync(file, 'utf8'));
+      return v && typeof v === 'object' && !Array.isArray(v) ? v : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  /** The managed settings this stand-in applies, as described above; undefined for none. */
+  const standInPolicy = () => {
+    const high = readObject(path.join(process.env.CLAUDE_CONFIG_DIR ?? '', 'e2e-policy-settings.json'));
+    if (high) {
+      return high;
+    }
+    const dir = process.env.SESSIONSAI_E2E_MANAGED_SETTINGS;
+    if (!dir) {
+      return undefined;
+    }
+    const dropIns = path.join(dir, 'managed-settings.d');
+    const names = existsSync(dropIns) ? readdirSync(dropIns).filter((f) => !f.startsWith('.') && f.toLowerCase().endsWith('.json')).sort() : [];
+    const layers = [path.join(dir, 'managed-settings.json'), ...names.map((f) => path.join(dropIns, f))].map(readObject).filter(Boolean);
+    return layers.length ? Object.assign({}, ...layers) : undefined;
+  };
   let pending = '';
   process.stdin.setEncoding('utf8');
   process.stdin.on('data', (chunk) => {
@@ -399,7 +428,9 @@ if (!args.includes('--resume') && args.includes('--no-session-persistence') && a
       if (msg.type === 'control_request' && msg.request?.subtype === 'get_settings') {
         record('defaults-probe-asked', { model: probeModel });
         const applied = { model: probeModel, effort: MODEL_DEFAULT_EFFORT, advisor: null, apiProvider: 'firstParty' };
-        process.stdout.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { effective: {}, sources: [], applied } } }) + '\n');
+        const policy = standInPolicy();
+        const sources = policy ? [{ source: 'policySettings', settings: policy }] : [];
+        process.stdout.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { effective: {}, sources, applied } } }) + '\n');
       } else {
         // Anything else would be a turn, which the probe never sends.
         record('defaults-probe-unexpected', { type: msg.type });

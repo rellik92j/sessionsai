@@ -64,8 +64,19 @@ export interface AppliedDefaults {
   effort?: string | null;
 }
 
-/** A probe's outcome: what Claude Code applies, or why there is no answer. */
-export type DefaultsProbeResult = { ok: true; applied: AppliedDefaults } | { ok: false; error: string };
+/**
+ * The managed settings Claude Code composed for itself (SA-192), as its `get_settings` reply reports them: the settings
+ * object of the `policySettings` entry in `sources`. Claude Code picks that tier from every source it reads (server-
+ * managed settings, the macOS plist or Windows registry policy, the managed file and its drop-ins, a policy helper),
+ * with its own ranking, so the extension reads none of them itself (docs/dev/claude-stream-json.md section 7).
+ */
+export type ManagedSettings = Record<string, unknown>;
+
+/**
+ * A probe's outcome: what Claude Code applies, or why there is no answer. `managed`: the managed settings it reported
+ * (managedFromSettings), null when it reported none; left out when the reply cannot say (an older CLI).
+ */
+export type DefaultsProbeResult = { ok: true; applied: AppliedDefaults; managed?: ManagedSettings | null } | { ok: false; error: string };
 
 /** The `get_settings` control request. */
 export const getSettingsLine = (requestId: string): string =>
@@ -95,6 +106,27 @@ export function appliedFromSettings(response: unknown): AppliedDefaults | undefi
   return out.model !== undefined || out.effort !== undefined ? out : undefined;
 }
 
+/**
+ * The managed settings in a `get_settings` reply's `response` (SA-192): the `settings` object of its `policySettings`
+ * entry in `sources`. Null when the reply lists `sources` with no such entry: Claude Code found no managed settings, or
+ * none it applies. Undefined when the reply cannot say: no `sources` list (an older CLI), or a `policySettings` entry
+ * whose settings are not an object. Any other entry, and any entry that is not an object, is skipped.
+ */
+export function managedFromSettings(response: unknown): ManagedSettings | null | undefined {
+  const r = response && typeof response === 'object' && !Array.isArray(response) ? (response as Record<string, unknown>) : undefined;
+  if (!Array.isArray(r?.sources)) {
+    return undefined;
+  }
+  const entry = r.sources.find(
+    (s): s is Record<string, unknown> => !!s && typeof s === 'object' && !Array.isArray(s) && (s as Record<string, unknown>).source === 'policySettings',
+  );
+  if (!entry) {
+    return null;
+  }
+  const settings = entry.settings;
+  return settings && typeof settings === 'object' && !Array.isArray(settings) ? (settings as ManagedSettings) : undefined;
+}
+
 export interface DefaultsProbeOptions {
   /** The executable, or why there is none. Asked at each probe. */
   launch: () => { exe: string } | { error: string };
@@ -113,6 +145,7 @@ export interface DefaultsProbeOptions {
 /** What a model's last answer was, and what it was asked under (DefaultsProber.probe's `stamp`). */
 interface Answer {
   applied: AppliedDefaults;
+  managed?: ManagedSettings | null;
   stamp: string;
   at: number;
 }
@@ -140,6 +173,16 @@ export class DefaultsProber {
   /** The last answer for `model`, however old: a newer one replaces it once it comes. */
   answer(model: string | undefined): AppliedDefaults | undefined {
     return this.answers.get(DefaultsProber.key(model))?.applied;
+  }
+
+  /**
+   * The managed settings Claude Code reported with its last answer for `model` (managedFromSettings): null for none,
+   * undefined with no answer yet or one that cannot say (an older CLI). With `stamp`, also undefined when the answer
+   * was given under another stamp: what it depends on has changed since.
+   */
+  managed(model: string | undefined, stamp?: string): ManagedSettings | null | undefined {
+    const a = this.answers.get(DefaultsProber.key(model));
+    return a && (stamp === undefined || a.stamp === stamp) ? a.managed : undefined;
   }
 
   /** Whether a probe for `model` is running. */
@@ -177,7 +220,7 @@ export class DefaultsProber {
       this.running.delete(key);
       if (r.ok) {
         this.failedAt.delete(key);
-        this.answers.set(key, { applied: r.applied, stamp, at: now() });
+        this.answers.set(key, { applied: r.applied, managed: r.managed, stamp, at: now() });
         this.opts.log(`Defaults probe ${what}: model ${r.applied.model ?? '(none)'}, effort ${r.applied.effort === null ? '(none)' : (r.applied.effort ?? '(not said)')}`);
       } else {
         this.failedAt.set(key, { stamp, at: now() });
@@ -296,7 +339,12 @@ export class DefaultsProber {
           settle({ ok: false, error: `Claude Code refused get_settings: ${reply.error}` });
         } else {
           const applied = appliedFromSettings(reply.response);
-          settle(applied ? { ok: true, applied } : { ok: false, error: 'The get_settings reply says nothing of the model or effort it applies.' });
+          const managed = managedFromSettings(reply.response);
+          settle(
+            applied
+              ? { ok: true, applied, ...(managed !== undefined ? { managed } : {}) }
+              : { ok: false, error: 'The get_settings reply says nothing of the model or effort it applies.' },
+          );
         }
         letGo();
       }

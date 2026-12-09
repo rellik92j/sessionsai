@@ -125,7 +125,8 @@ Windows is where it has been run. The harness has a POSIX terminal stub too, but
   `SESSIONSAI_E2E_MANAGED_SETTINGS` to the sandbox's `managed-settings` folder (`s.managed`), and the extension reads
   `managed-settings.json` and `managed-settings.d/` there instead (`settingsFiles` in `src/claudeSettings.ts`). The
   folder does not exist until a scenario writes one, so every other scenario runs with no managed settings. A scenario
-  that writes one removes it afterwards, as `claude-managed-effort-wins` does. The stand-in `claude` does not read it.
+  that writes one removes it afterwards, as `claude-managed-effort-wins` does. The stand-in `claude`'s defaults probe
+  reads it too, to report it as Claude Code's `policySettings` (SA-192); its chat processes do not.
 - **`SESSIONSAI_E2E_CLAUDE`, `SESSIONSAI_E2E_COPILOT`, `SESSIONSAI_E2E_REVEAL` and
   `SESSIONSAI_E2E_MANAGED_SETTINGS` count in development mode only.** The extension honours them only when VS Code
   loads it with `--extensionDevelopmentPath` (or as a test extension), as the harness does, and ignores them in an
@@ -450,8 +451,12 @@ and `medium`, the model's own default, whatever the user's top-level `effortLeve
 stdin closes. Its events carry no session: `defaults-probe-start` (`args`, `cwd`), `defaults-probe-asked` (`model`),
 `defaults-probe-exit` (`code`), and `defaults-probe-unexpected` (`type`) for any other line. While a file named
 `e2e-defaults-probe-fail` is in the sandbox's `CLAUDE_CONFIG_DIR`, it writes an error to stderr and exits with code 1
-before answering. The window keeps each model's answer for 30 minutes, so a scenario that needs a fresh probe, or a
-failed one, asks about a model no other scenario does.
+before answering. The reply's `sources` has a `policySettings` entry (SA-192) when managed settings apply: the object
+in `e2e-policy-settings.json` in the sandbox's `CLAUDE_CONFIG_DIR`, which stands for a source the extension cannot read
+(the registry, a plist, the server) and wins first, else the sandbox's managed folder, its `managed-settings.json` and
+then its non-hidden `managed-settings.d/*.json` in name order, merged. The window keeps each model's answer for 30
+minutes, so a scenario that needs a fresh probe, or a failed one, asks about a model no other scenario does; adding,
+removing or editing a managed file asks the probe with no model again at once.
 
 Started with no `--resume` (and no `--no-session-persistence`, which is Check now or a probe), it is a new session's first process
 (New Session, Chat Here; section 15 of `claude-stream-json.md`): it makes up a session id at once, so all its events
@@ -633,6 +638,7 @@ the `copilot-` scenarios, which set `source: 'copilot-cli'`):
 | `claude-user-effort-older-models-only` | User settings with only a top-level `effortLevel` of low, and project settings giving the model `claude-opus-4-6`. Before any message the effort chip reads Low (Claude Code default), and its tooltip names `~/.claude/settings.json`. Picking Opus (a newer model, which Claude Code starts at its own default) changes it to Medium (Claude Code default), the level the stand-in reports for it, and the tooltip says the top-level level counts only for older models. |
 | `claude-effort-default-names-model-level` | User settings with only a top-level `effortLevel` of low, and no project settings (SA-266). On the session's `claude-stand-in`, the effort chip reads Medium, Medium (Claude Code default) in its tooltip and as the list's first entry, and the tooltip says it is the model's own default as Claude Code reports it and that the top-level Low counts only for older models. A probe, if one ran, had no `--resume`, ran in a `sessionsai-defaults-` folder that is gone afterwards, was sent nothing but `get_settings`, wrote no session log, and no chat process started. |
 | `claude-effort-default-unknown` | The same user settings, project settings giving the model `claude-nodefault-stand-in`, and `e2e-defaults-probe-fail`: the probe for that model fails, and the chip and the list's first entry read Default (Claude Nodefault Stand In's own default). The tooltip says Claude Code has not said which level that is, and that the top-level Low counts only for older models, and never reads only "Whatever your Claude Code settings say". |
+| `claude-managed-from-claude-code` | `e2e-policy-settings.json` giving `model` `sonnet` and `effortLevel` `low`, and a managed drop-in giving `effortLevel` `high` (SA-192, both removed at the end), on a session seeded on `claude-sonnet-5-5`: a probe with no `--model` runs, the effort chip ends on Low (managed settings) with a tooltip saying a pick would not override it, and the model chip on Sonnet (Claude Code default). Claude Code's report wins over the drop-in. |
 | `new-session-model-default-names-account-model` | New Session in a chat tab from the palette, with no settings model (SA-266): the model chip reads Claude Stand In, its tooltip says no settings file names a model so Claude Code starts on the account's default, which it reports as `claude-stand-in`; the list's Default entry is disabled, shown, and reads Claude Stand In (Claude Code default) with `claude-stand-in` beside it. Sending starts the stand-in with no `--resume` and no `--model`. |
 | `claude-user-settings-new-session` | With the user's settings (`<CLAUDE_CONFIG_DIR>/settings.json`, removed at the end) setting `defaultMode` `auto` and no project settings: New Session, Chat Here from the sidebar's title button shows, before any message, the mode picker on "Auto (Claude Code default)" with a tooltip naming `~/.claude/settings.json`. Sending starts one stand-in with no `--permission-mode`; once the tab is the session's, the picker still says "Auto (Claude Code default)". |
 | `claude-user-settings-auto-refused` | The same user settings, and Chat here on an existing session whose stand-in refuses Auto ("no auto mode"): the picker shows "Auto (Claude Code default)" before the first message, its tooltip naming `~/.claude/settings.json`; the stand-in starts with no `--permission-mode` and runs in default, and the picker falls back to "Ask me (Claude Code default)" while the chat says it started in "Ask me", not the "Auto" mode its settings files give. The tooltip then says Claude Code reports this mode and names no settings file. |

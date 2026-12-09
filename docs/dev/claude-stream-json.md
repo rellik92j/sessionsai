@@ -820,6 +820,66 @@ The extension reads the same files read-only (`src/claudeSettings.ts`: managed `
 `managed-settings.d/`, the project's `settings.local.json` and `settings.json`, then `settings.json` under
 `CLAUDE_CONFIG_DIR` or `~/.claude`) only to fill the pickers before the first `init`; the first `init` then wins.
 
+### Where managed settings come from (SA-192)
+
+Checked on 2026-12-09 against Claude Code's "Deploy managed settings" documentation
+(code.claude.com/docs/en/managed-settings) and the strings in the `2.1.340` `claude.exe` and its bundled settings
+schema (`managedSourcesBehavior`, `policyHelper`, `parentSettingsBehavior`, `wslInheritsWindowsSettings`,
+`HKLM\SOFTWARE\Policies\ClaudeCode`, `/Library/Managed Preferences/com.anthropic.claudecode.plist`). Nothing on the
+test machine was written: no registry key, policy file or Program Files folder, and none existed there.
+
+The managed sources, highest first:
+
+| Rank | Source | Where |
+|---|---|---|
+| 1 | Server-managed settings | Fetched from claude.ai or a Claude apps gateway, cached locally; only with an eligible login |
+| 2 | MDM / OS policy | macOS: the `com.anthropic.claudecode` managed-preferences plist. Windows: a `Settings` value (`REG_SZ` or `REG_EXPAND_SZ`, holding JSON) under `HKLM\SOFTWARE\Policies\ClaudeCode` |
+| 3 | Managed files | `managed-settings.json`, then `managed-settings.d/*.json`, in `C:\Program Files\ClaudeCode`, `/Library/Application Support/ClaudeCode` or `/etc/claude-code` |
+| 4 | Per-user policy (Windows) | `Settings` under `HKCU\SOFTWARE\Policies\ClaudeCode`, used only when no admin source above it is present |
+
+Besides these: a `policyHelper` executable named by the chosen source, whose output replaces the managed tier; an
+embedding host's parent tier (`--managed-settings <json>`, restrictive keys only, dropped when an admin source is
+present); and on WSL, the Windows chain when `wslInheritsWindowsSettings` is set.
+
+How they combine. By default (`managedSourcesBehavior: "first-wins"`) the highest source with at least one policy key
+*is* the managed tier, and the others are not read for it. `"merge"` is an opt-in. Inside the file tier, per the
+documentation, `managed-settings.json` is read first, then the `*.json` files in `managed-settings.d/` in alphabetical
+order; hidden files (a name starting with `.`) and files not ending in `.json` are skipped; a later file's scalar value
+replaces an earlier one's.
+
+**Not verified against a CLI run:** the drop-in order and the hidden-file rule come from the documentation only. Testing
+them needs a write to `C:\Program Files\ClaudeCode` (admin rights), and `CLAUDE_CODE_MANAGED_SETTINGS_PATH`, which the
+binary names, had no effect when pointed at a throwaway folder or file. Whether "alphabetical" is code-unit order (what
+the extension's `.sort()` does) or a locale order is open; it matters only for mixed-case or non-ASCII names.
+
+**Claude Code reports the tier it composed.** The `get_settings` reply (16b) lists a `{"source":"policySettings",
+"settings":{…}}` entry in `sources` when managed settings apply, and none when they do not. Checked with the parent tier
+only: `--managed-settings '{"permissions":{"deny":["Bash(rm:*)"]},"model":"haiku"}'` in a throwaway `CLAUDE_CONFIG_DIR`
+gave a `policySettings` entry with the `permissions` block, and without `model`, which that tier drops as not
+restrictive. It is reported under the probe's own `--setting-sources user`: policy is read whatever
+`--setting-sources` says. `CLAUDE_CODE_REMOTE_SETTINGS_PATH` and `CLAUDE_CODE_MOCK_REMOTE_SETTINGS` changed nothing with
+no login (`served_settings_state: "ineligible"`).
+
+**Not verified:** that an admin source's `model`, `effortLevel` and `permissions.defaultMode` appear in
+`policySettings`. Only the parent tier could be tried, and it filters them out; an admin tier needs admin rights or a
+registry write.
+
+**What the extension does** (`managedFromSettings` in `src/defaultsProbe.ts`, `claudeDefaults` in
+`src/claudeSettings.ts`):
+
+1. It reads no registry key, plist or server cache itself, and runs no policy helper: copying the ranking, the merge
+   option and the helper would drift with Claude Code. It takes `policySettings` from the defaults probe that runs with
+   no `--model` (16b), which every Claude Code tab now asks once per window and again every 30 minutes, or at once when
+   the managed file or a drop-in is added, removed or edited.
+2. With an answer, that object is the one managed layer, in place of the files; mode, model, effort, per-model levels
+   and `maxEffortLevel` caps all come from it. An answer with `sources` and no `policySettings` means no managed layer:
+   the managed files are not read then either (a higher source won, or none applies).
+3. With no answer yet, a CLI whose reply has no `sources` list, a `policySettings` entry that is not an object, or an
+   answer older than the last change to the managed files, it reads the managed file and its drop-ins as before, in
+   code-unit name order, skipping hidden ones. Before Claude Code answers, the pickers can then be wrong on a machine
+   whose managed settings come from the server, the registry, a plist or a policy helper, or where first-wins passes
+   over the files.
+
 ## 8. Windows: `.cmd` shims and a session open twice
 
 **Spawn `claude.exe` directly.** The native installer puts `claude.exe` on the PATH (`~/.local/bin`), and spawning it
@@ -2016,22 +2076,24 @@ does), and a `sessions/<pid>.json` entry while the process runs, removed when it
 **How the extension uses it** (`src/defaultsProbe.ts`, `ownDefaults` in `src/claudeSettings.ts`):
 
 1. The settings files decide first, as before: `CLAUDE_CODE_EFFORT_LEVEL`, managed, per-model and alias keys, project
-   and local top-level levels, the legacy rule, and `maxEffortLevel` and organization caps. The probe is asked only for
-   the gap they leave: the effort chip's model when no file sets a level for it, and the model when no file names one.
+   and local top-level levels, the legacy rule, and `maxEffortLevel` and organization caps. The probe is asked for the
+   gap they leave: the effort chip's model when no file sets a level for it. The probe with no `--model` is always
+   asked (SA-192): it names the model a chat with no `--model` starts on, and its `sources` give the managed settings
+   Claude Code applies (section 7, "Where managed settings come from").
 2. One short process per model at a time, started through the same launch and spawn helpers as Check now and the `/`
    menu's probe (`usageCheckLaunch`, `spawnChat`), in a new `sessionsai-defaults-` folder under the temp folder that is
    removed once the process has exited. Its args: `-p --input-format stream-json --output-format stream-json --verbose
    --no-session-persistence --strict-mcp-config --setting-sources user --settings {"disableAllHooks":true}`, plus
    `--model <m>` when there is a model. It sends `get_settings` and nothing else, closes stdin once answered, and is
    killed 3 seconds later if it has not exited, or after 20 seconds with no answer.
-3. An answer is kept per window for 30 minutes, and asked again at once when the executable or the user's settings file
-   changes (size or time). A failure is not retried for 10 minutes under the same stamp. The chat never waits for a
+3. An answer is kept per window for 30 minutes, and asked again at once when the executable, the user's settings file
+   or a managed file changes (size or time; a drop-in added or removed too). A failure is not retried for 10 minutes under the same stamp. The chat never waits for a
    probe: it starts and sends as before, and the chips are drawn again when an answer comes.
 4. An older CLI with no `applied` block, a refusal, or no answer is a failure: the chips say whose default it is
    ("Default (Opus 5.5's own default)", "Default (your account's default)") without naming a level or model.
 
-**Not tried:** managed settings (needs admin rights), a logged-in account's default model, and a provider other than
-Anthropic's API.
+**Not tried:** managed settings from an admin source (needs admin rights; section 7 has what the parent tier showed), a
+logged-in account's default model, and a provider other than Anthropic's API.
 
 ## 17. Hook events and the to-do list
 

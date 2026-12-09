@@ -283,17 +283,16 @@ export function ownDefaults(
 
 /**
  * The models ownDefaults needs Claude Code's answer for (SA-266), as DefaultsProber.probe takes them (undefined: the
- * model a chat with no --model starts on): `model` when no settings file sets a level for it, and none when no settings
- * file names a model.
+ * model a chat with no --model starts on): `model` when no settings file sets a level for it, and always none, whose
+ * answer names the model a chat with no --model starts on and the managed settings Claude Code applies (SA-192).
  */
 export function ownDefaultsWanted(d: ClaudeDefaults | undefined, model: string | undefined, env: NodeJS.ProcessEnv = process.env, report?: ModelReport): Set<string | undefined> {
   const wanted = new Set<string | undefined>();
   if (!effortForModel(d, model, env, report)) {
     wanted.add(model);
   }
-  if (!d?.model) {
-    wanted.add(undefined);
-  }
+  // Always (SA-192): the answer with no model also says which managed settings Claude Code applies, wherever they are.
+  wanted.add(undefined);
   return wanted;
 }
 
@@ -507,7 +506,10 @@ function aliasKeyMatches(key: string, name: string, env: NodeJS.ProcessEnv, repo
 
 /** The settings files Claude Code reads for a session in a folder, highest precedence first. */
 export interface SettingsFiles {
-  /** The managed settings file, then its drop-in folder's files in name order (the last one wins among them). */
+  /**
+   * The managed settings file, then its drop-in folder's files in name order (the last one wins among them), hidden ones
+   * left out (listJson). Read only until Claude Code reports the managed settings it applies (claudeDefaults, SA-192).
+   */
   managed: string[];
   /** `<folder>/.claude/settings.local.json`. */
   local?: string;
@@ -559,9 +561,10 @@ export function settingsFiles(
   };
 }
 
-function listJson(dir: string): string[] {
+/** A drop-in folder's `.json` files, as Claude Code's documentation says it takes them: hidden ones (`.x.json`) skipped. */
+export function listJson(dir: string, list: (dir: string) => string[] = (d) => readdirSync(d)): string[] {
   try {
-    return readdirSync(dir).filter((f) => f.toLowerCase().endsWith('.json'));
+    return list(dir).filter((f) => !f.startsWith('.') && f.toLowerCase().endsWith('.json'));
   } catch {
     return [];
   }
@@ -610,21 +613,28 @@ const effortOf = (v: unknown): string | undefined => (typeof v === 'string' && E
  * `modelSettings` (effortByModel): effortForModel gives the one for a model. Each file's `maxEffortLevel` caps are kept
  * too (capLayers), for effortCap, and on Anthropic's API the state file that holds the organization's caps (orgCapFile),
  * which this does not read.
+ *
+ * `managed` (SA-192): the managed settings Claude Code itself reported (DefaultsProber.managed), which it composes from
+ * every managed source it reads, the registry, the macOS plist and server-managed settings included. An object is the
+ * one managed layer, and the managed files are not read; null means Claude Code applies none, so the managed files are
+ * not read either (a higher source won, or there is none). Undefined (no answer yet, or a CLI too old to say): the
+ * managed file and its drop-ins are read, as the only managed source this can see.
  */
 export function claudeDefaults(
   files: SettingsFiles,
   env: NodeJS.ProcessEnv = process.env,
   read: (file: string) => string | undefined = readText,
+  managed?: Record<string, unknown> | null,
 ): ClaudeDefaults {
   // The managed drop-ins: the last in name order wins among them, and the managed file is the base they lay over.
-  const managed = [...files.managed].reverse();
+  const managedLayers: { source: SettingsSource; settings: Record<string, unknown> | undefined }[] =
+    managed === undefined ? [...files.managed].reverse().map((file) => ({ source: 'managed' as const, settings: parseSettings(read(file)) })) : managed ? [{ source: 'managed', settings: managed }] : [];
   const layers: { source: SettingsSource; file: string }[] = [
-    ...managed.map((file) => ({ source: 'managed' as const, file })),
     ...(files.local ? [{ source: 'local' as const, file: files.local }] : []),
     ...(files.project ? [{ source: 'project' as const, file: files.project }] : []),
     { source: 'user', file: files.user },
   ];
-  const read1 = layers.map((l) => ({ source: l.source, settings: parseSettings(read(l.file)) }));
+  const read1 = [...managedLayers, ...layers.map((l) => ({ source: l.source, settings: parseSettings(read(l.file)) }))];
   const first = (pick: (s: Record<string, unknown>) => string | undefined): FromSettings | undefined => {
     for (const l of read1) {
       const value = l.settings ? pick(l.settings) : undefined;

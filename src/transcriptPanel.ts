@@ -78,7 +78,7 @@ import { COPILOT_MODELS_MAX_BYTES, COPILOT_MODELS_TIMEOUT_MS, CopilotModelCatalo
 import { shortModelName } from './modelNames';
 import { killTurnTree, turnSpawnOptions } from './copilotProcess';
 import { CommandsProber } from './commandProbe';
-import { AppliedDefaults, DefaultsProber } from './defaultsProbe';
+import { AppliedDefaults, DefaultsProber, ManagedSettings } from './defaultsProbe';
 import { lastUsedEffort, lastUsedMode, lastUsedModel } from './lastUsed';
 import { e2eEnv, e2eRecord } from './e2eEnv';
 import { listMentionFiles } from './fileMentions';
@@ -832,13 +832,16 @@ function effortModel(tab: TranscriptTab, probed?: Probed): { model?: string; rep
   return canonicalModel(model) === canonicalModel(id) ? { model, report: {} } : { model };
 }
 
-/** What Claude Code's settings give a chat in the session's folder (Claude Code only), read now. */
-function readDefaults(session: SessionInfo): ClaudeDefaults | undefined {
+/**
+ * What Claude Code's settings give a chat in the session's folder (Claude Code only), read now. `managed`: the managed
+ * settings Claude Code last reported it applies (SA-192, claudeDefaults); undefined reads the managed files instead.
+ */
+function readDefaults(session: SessionInfo, managed: ManagedSettings | null | undefined): ClaudeDefaults | undefined {
   if (!isClaude(session)) {
     return undefined;
   }
   const folder = projectPath(session);
-  return claudeDefaults(settingsFiles(folder ? launchFolder(folder) : undefined));
+  return claudeDefaults(settingsFiles(folder ? launchFolder(folder) : undefined), process.env, undefined, managed);
 }
 
 /** The mode the picker shows for what Claude Code's settings give: a picker mode, or the CLI's name for one it lacks. */
@@ -853,8 +856,8 @@ const settingsShownMode = (d: ClaudeDefaults | undefined): string => {
  * no longer stands, so a chat that starts in Plan from the setting approves its plan into Ask me (SA-189). The mode the
  * session last ran in wins over the setting (resetMode, SA-312).
  */
-function applyStartMode(tab: ModeFields, session: SessionInfo): void {
-  tab.chatDefaults = readDefaults(session);
+function applyStartMode(tab: ModeFields, session: SessionInfo, managed: ManagedSettings | null | undefined): void {
+  tab.chatDefaults = readDefaults(session, managed);
   resetMode(tab, session);
 }
 
@@ -2239,11 +2242,11 @@ export class TranscriptPanels {
       const kept = switched && !tab.chatModePicked ? undefined : tab.chatFollows && !tab.chatModePicked ? tab.chatMode : chatModeFor(session, tab.chatMode);
       if (!kept) {
         tab.chatModePicked = false;
-        applyStartMode(tab, session);
+        applyStartMode(tab, session, this.managedTier());
       } else {
         tab.chatMode = kept;
         // What Claude Code's settings give may have changed since the tab read them.
-        tab.chatDefaults = readDefaults(session);
+        tab.chatDefaults = readDefaults(session, this.managedTier());
         if (!tab.chatModePicked && !tab.chat && isClaude(session)) {
           // No mode picked: the one the session last ran in may have moved on too (SA-312).
           resetMode(tab, session);
@@ -2386,7 +2389,7 @@ export class TranscriptPanels {
       chatMode: '',
       focusMovesAtOpen: this.focusMoves,
     };
-    applyStartMode(tab, session);
+    applyStartMode(tab, session, this.managedTier());
     if (preview) {
       this.preview = tab;
     } else {
@@ -3052,7 +3055,7 @@ export class TranscriptPanels {
       };
       if (tab.chatFollows) {
         // Read again as the chat starts: the picker showed what the settings said when the tab last read them.
-        tab.chatDefaults = readDefaults(session);
+        tab.chatDefaults = readDefaults(session, this.managedTier());
         tab.chatMode = settingsShownMode(tab.chatDefaults);
       }
       const mode = tab.chatMode;
@@ -3617,10 +3620,20 @@ export class TranscriptPanels {
         if (this.defaultsProber.busy(model)) {
           continue;
         }
+        const tierText = (): string => {
+          const tier = this.managedTier();
+          return tier === undefined ? '(the files)' : JSON.stringify(tier);
+        };
+        const managedBefore = model === undefined ? tierText() : undefined;
         void this.defaultsProber.probe(model, stamp)?.then((r) => {
           if (r.ok) {
+            // SA-192: Claude Code said which managed settings it applies, and that changed what the tabs read.
+            const managedMoved = managedBefore !== undefined && tierText() !== managedBefore;
             for (const t of this.tabs()) {
               if (!t.disposed && !t.run && isClaude(t.session)) {
+                if (managedMoved) {
+                  this.rereadDefaults(t, true);
+                }
                 this.postChatState(t);
               }
             }
@@ -3629,6 +3642,34 @@ export class TranscriptPanels {
       }
     }
     return shownDefaults(tab, (model) => this.defaultsProber.answer(model));
+  }
+
+  /**
+   * The managed settings Claude Code last reported it applies (SA-192), from the probe with no model: null for none,
+   * undefined before it has answered, when it cannot say, or when its answer was given before the managed files last
+   * changed (claudeDefaults then reads the managed files, until it answers again). The sidebar's Permission Mode for New
+   * Chats… reads it too.
+   */
+  managedTier(): ManagedSettings | null | undefined {
+    return this.defaultsProber.managed(undefined, this.defaultsStamp());
+  }
+
+  /**
+   * Reads Claude Code's settings for a tab again, as a terminal's return does: picks made in the tab stay, and with no
+   * chat and no mode picked the mode follows them again. `onlyIfChanged`: a tab whose settings read the same is left
+   * as it is.
+   */
+  private rereadDefaults(t: TranscriptTab, onlyIfChanged = false): void {
+    const fresh = readDefaults(t.session, this.managedTier());
+    if (onlyIfChanged && JSON.stringify(fresh) === JSON.stringify(t.chatDefaults)) {
+      return;
+    }
+    t.chatDefaults = fresh;
+    if (!t.chatModePicked && !t.chat && isClaude(t.session)) {
+      resetMode(t, t.session);
+    } else if (t.chatFollows && !t.chat) {
+      t.chatMode = settingsShownMode(t.chatDefaults);
+    }
   }
 
   /**
@@ -3663,23 +3704,24 @@ export class TranscriptPanels {
 
   /**
    * What a defaults probe's answer depends on besides the model: the executable (a Claude Code update can change a
-   * model's default) and the user's settings file, which the probe reads. Worked out again at most once a minute, since
-   * the chat bar is drawn often; a change asks every model again.
+   * model's default), the user's settings file, which the probe reads, and the managed files (SA-192). The first two are
+   * worked out again at most once a minute, since the chat bar is drawn often; the managed files every time, which is a
+   * few stats, so a managed file edited, added or removed counts at once (managedTier). A change asks every model again.
    */
   private defaultsStamp(): string {
-    const now = Date.now();
-    if (this.defaultsStampCache && now - this.defaultsStampCache.at < 60_000) {
-      return this.defaultsStampCache.value;
-    }
-    const where = usageCheckLaunch();
     const stampOf = (file: string): string => {
       const s = statSync(file, { throwIfNoEntry: false });
       return s ? `${s.size}:${s.mtimeMs}` : '-';
     };
-    const exe = 'error' in where ? '' : `${where.exe}@${stampOf(where.exe)}`;
-    const value = `${exe}|${stampOf(settingsFiles(undefined).user)}`;
-    this.defaultsStampCache = { at: now, value };
-    return value;
+    const files = settingsFiles(undefined);
+    const managed = files.managed.map((f) => `${path.basename(f)}:${stampOf(f)}`).join(',');
+    const now = Date.now();
+    if (!this.defaultsStampCache || now - this.defaultsStampCache.at >= 60_000) {
+      const where = usageCheckLaunch();
+      const exe = 'error' in where ? '' : `${where.exe}@${stampOf(where.exe)}`;
+      this.defaultsStampCache = { at: now, value: `${exe}|${stampOf(files.user)}` };
+    }
+    return `${this.defaultsStampCache.value}|${managed}`;
   }
 
   /**
@@ -4358,13 +4400,8 @@ export class TranscriptPanels {
         continue;
       }
       // What the terminal changed in Claude Code's settings shows on the pickers' defaults; picks made here stay.
-      t.chatDefaults = readDefaults(t.session);
-      if (!t.chatModePicked && !t.chat && isClaude(t.session)) {
-        // The mode the session last ran in may be the terminal's now (SA-312).
-        resetMode(t, t.session);
-      } else if (t.chatFollows && !t.chat) {
-        t.chatMode = settingsShownMode(t.chatDefaults);
-      }
+      // The mode the session last ran in may be the terminal's now (SA-312).
+      this.rereadDefaults(t);
       if (early && t === out.tab) {
         t.notice = terminalNotices(t.session).exited(code);
       } else if (t.notice && TERMINAL_HELD_NOTICES.has(t.notice)) {

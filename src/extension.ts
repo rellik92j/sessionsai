@@ -1320,7 +1320,8 @@ export function activate(context: vscode.ExtensionContext): void {
     const folder = folders.length === 1 ? launchFolder(folders[0].uri.fsPath) : undefined;
     const inspected = config().inspect?.<string>('chatPermissionMode');
     const setting = inspected ? userSetValue(inspected) : config().get<string>('chatPermissionMode');
-    const rows = newChatModeItems(setting, claudeDefaults(settingsFiles(folder)), !!folder);
+    // SA-192: the managed settings Claude Code last reported, when a tab's probe has asked it; else the managed files.
+    const rows = newChatModeItems(setting, claudeDefaults(settingsFiles(folder), process.env, undefined, transcripts.managedTier()), !!folder);
     type Item = vscode.QuickPickItem & { row: NewChatModeItem };
     const items: Item[] = rows.map((row) => ({ label: row.label, description: row.description, detail: row.detail, row }));
     const qp = vscode.window.createQuickPick<Item>();
