@@ -1619,7 +1619,8 @@
     // ---------- the / menu (Chat here) ----------
 
     // A `/` at the start of the box opens a list of what can follow it: Chat here's own commands and the slash commands
-    // and skills Claude Code last listed in this folder (slashCommands.ts). A `/` at the start of a later word opens it
+    // and skills Claude Code last listed in this folder (slashCommands.ts); in a Copilot CLI tab, the folder's skills
+    // that Copilot's model loads from a message (copilotSkills.ts, SA-339). A `/` at the start of a later word opens it
     // with the rows marked midMessage only (SA-188, SA-194): Claude Code runs a command only at the start of a message,
     // and a skill, or a command that is not built in, named later is one Claude loads itself
     // (docs/dev/claude-stream-json.md section 18). Typing filters it; the arrow keys move,
@@ -1635,6 +1636,8 @@
     // This folder's own list has been asked to be checked once from this page (SA-193): a skill added since it was
     // stored then shows before the first message. The extension checks a folder once per window at most.
     let slashChecked = false;
+    // A Copilot CLI tab's skills are read only once `/` is typed (SA-339), so with no rows yet a `/` still asks, once.
+    const slashAsk = !!(chat && chat.commandsAsk);
     let slashRows = [];
     let slashActive = 0;
     let slashQuery = null;
@@ -1702,7 +1705,16 @@
       input.removeAttribute('aria-activedescendant');
     }
 
+    /** A `/word` typed with no rows yet, in a tab whose rows come only when asked: ask, once. */
+    function askSlashEmpty() {
+      if (!slashAsk || slashChecked || slashCommands.length || !slashText || target !== 'here') return;
+      if (input.selectionStart !== input.selectionEnd || !slashText.slashAt(input.value, input.selectionStart)) return;
+      vscode.postMessage({ command: 'slashCommands', provisional: false });
+      slashChecked = true;
+    }
+
     function renderSlash() {
+      askSlashEmpty();
       const typed = slashTyped();
       if (!typed) slashDismissed = -1;
       if (!typed || typed.start === slashDismissed || document.activeElement !== input) {

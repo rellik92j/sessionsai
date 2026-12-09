@@ -436,6 +436,47 @@ bubble and counts as no prompt, and `session.context_cleared` is skipped like an
 behind the turn keeps waiting with its "waits" pill and its Edit and Remove (SA-134). `/reset` and `/new` were not
 tried, nor whether Copilot CLI rolls over by itself when the context fills.
 
+## The `/` menu: skills only (SA-339)
+
+Checked on 2026-12-08 against GitHub Copilot CLI 1.0.123 on Windows 11, in a throwaway folder with four project
+skills, with three one-turn runs sent the way Chat here sends a message (`--output-format json --stream on
+--allow-all-tools`, the message on stdin). Model `auto`, which picked `mai-code-2-flash`. 3 premium requests; the
+session folders were deleted afterwards.
+
+**What runs from stdin:**
+
+- **A skill named at the start** (`/probe-skill`): `user.message.content` held the text as typed, and the model called
+  the `skill` tool (`arguments.skill: "probe-skill"`, `found` true) and followed the skill. So it is agent-invoked, as
+  SA-354 saw with `-p`, not a slash command.
+- **A skill named mid-message** ("… following /probe-skill."): the same, the `skill` tool was called.
+- **A skill with `disable-model-invocation: true`**: not run. The model searched docs and files and answered that the
+  command does not exist. Such skills are left out of the menu, as are `user-invocable: false` ones.
+- **Built-in slash commands**: not run (see `/clear` above). **MCP prompts and prompt files**: no mechanism found in
+  `-p` or stdin mode, and the turn's `commands.changed` came with `commands: []`. The menu has no rows for either.
+
+It is the model that loads the skill: one that ignores `/name` will not. Only one model was tried.
+
+**Where the list comes from, with no model call:**
+
+- `copilot skill list --json`, run in the session's folder (about 1 s), prints `[{ name, description, source, path,
+  enabled }]`, where `path` is the skill's folder. Sources seen: `project` (`.github/skills`, `.claude/skills`,
+  `.agents/skills`), `personal-agents` (`~/.agents/skills`, `~/.copilot/skills`) and `builtin`. It does not say
+  `disable-model-invocation` or `user-invocable`, so `src/copilotSkills.ts` reads the `SKILL.md` frontmatter (the first
+  16 KB, never on a network path).
+- Each turn's stdout carries `session.skills_loaded` (ephemeral, not in `events.jsonl`; SA-354) with
+  `skills[]: { name, commandName, description, source, userInvocable, enabled, path }`. Built-in skills and
+  `user-invocable: false` ones have `userInvocable: false`; a `disable-model-invocation: true` skill still shows
+  `userInvocable: true`, so the frontmatter is read here too. Whether `path` is the folder or the `SKILL.md` was not
+  pinned down; both are read.
+
+**What the menu does** (`CopilotSkillCatalog`): nothing is read when a tab opens. The first `/` typed in a Copilot CLI
+tab asks for the folder's list (the page asks even with no rows, `commandsAsk`), and `skill list` runs then; a list
+older than ten minutes is read again on the next `/`, and a failed read is retried after a minute. Each turn's
+`session.skills_loaded` replaces the folder's list and counts as a read. Rows are kept that are enabled, not built in,
+not `userInvocable: false` and whose frontmatter does not rule them out; every row is offered mid-message. The row's
+name is `commandName` when it is a valid name, else `name`. *Unverified:* a plugin skill's `commandName`
+(`<plugin>:<skill>` is assumed; no plugin was installed for the probe).
+
 ## `@path` mentions: a menu without spaced paths (SA-124, SA-318)
 
 Chat here offers the `@` menu in Copilot CLI tabs (SA-318), the same list as in Claude Code tabs with every path that

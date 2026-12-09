@@ -1,0 +1,319 @@
+// The `/` menu in Copilot CLI Chat here tabs (SA-339): the skills `copilot skill list --json` and a turn's
+// `session.skills_loaded` give, without the ones Copilot's model would not load from a message, and the catalog that
+// keeps them per folder.
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { EventEmitter } = require('events');
+const {
+  CopilotSkillCatalog,
+  COPILOT_SKILLS_RETRY_MS,
+  COPILOT_SKILLS_STALE_MS,
+  copilotSkillsFrom,
+  parseCopilotSkillList,
+  parseSkillFlags,
+  readSkillFlags,
+  sameSkills,
+  skillsFromSkillsLoaded,
+} = require('../out/copilotSkills');
+const { copilotSlashMenu, slashMenu } = require('../out/slashCommands');
+const { CopilotChat } = require('../out/copilotChat');
+
+const fixtures = path.join(__dirname, 'fixtures', 'copilot-skills');
+
+/** A folder of SKILL.md files for the fixtures' skills, made once; the fixtures' `SKILLS/` paths point into it. */
+const skillsRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-copilot-skills-'));
+const SKILL_FILES = {
+  'house-notes': '---\nname: house-notes\ndescription: Write notes in the house style.\n---\nBody.\n',
+  // CRLF and a quoted value.
+  'manual-only': '---\r\nname: manual-only\r\ndisable-model-invocation: "true"\r\n---\r\nBody.\r\n',
+  'model-only': '---\nname: model-only\nuser-invocable: false # the model loads it\n---\nBody.\n',
+  'turned-off': '---\nname: turned-off\n---\n',
+  // No frontmatter at all.
+  'personal-helper': 'Just text, no frontmatter.\n',
+  'pr-example': '---\nname: pr-example\n---\n',
+  tidy: '---\nname: tidy\ndisable-model-invocation: false\n---\n',
+};
+for (const [name, text] of Object.entries(SKILL_FILES)) {
+  fs.mkdirSync(path.join(skillsRoot, name), { recursive: true });
+  fs.writeFileSync(path.join(skillsRoot, name, 'SKILL.md'), text);
+}
+test.after(() => fs.rmSync(skillsRoot, { recursive: true, force: true }));
+
+/** A fixture with its `SKILLS/` paths made absolute, into skillsRoot (JSON-escaped, for Windows backslashes). */
+const fixture = (name) => fs.readFileSync(path.join(fixtures, name), 'utf8').replace(/SKILLS\//g, JSON.stringify(skillsRoot + path.sep).slice(1, -1));
+
+// ---------- the list ----------
+
+test('skill list --json: the skills the model loads from a message, in order; built-in, disabled and flagged ones left out', () => {
+  const skills = parseCopilotSkillList(fixture('skill-list.json'));
+  assert.deepEqual(skills, [
+    // A description is put on one line.
+    { name: 'house-notes', description: 'Write notes in the house style. Keep them short.' },
+    // No frontmatter: nothing says it may not run. An unknown field is skipped.
+    { name: 'personal-helper', description: "A skill of the user's own." },
+  ]);
+});
+
+test('skill list --json: text that is not a JSON array is no list (a failed read), and never throws', () => {
+  for (const bad of ['', 'Error: unknown command "skill"', '{"skills":[]}', '[1,2', 'null', undefined, 42]) {
+    assert.equal(parseCopilotSkillList(bad), undefined, JSON.stringify(bad));
+  }
+  assert.deepEqual(parseCopilotSkillList('[]'), []);
+  // A byte-order mark and surrounding blank lines are fine.
+  assert.deepEqual(parseCopilotSkillList('\uFEFF\n[{"name":"a-skill","source":"project","enabled":true}]\n'), [{ name: 'a-skill' }]);
+});
+
+test('session.skills_loaded: commandName is the name (a plugin skill), userInvocable false is left out', () => {
+  const ev = JSON.parse(fixture('skills-loaded.jsonl').trim());
+  assert.deepEqual(skillsFromSkillsLoaded(ev.data), [
+    { name: 'house-notes', description: 'Write notes in the house style.' },
+    { name: 'example-plugin:tidy', description: 'Tidy the notes.' },
+  ]);
+  assert.equal(skillsFromSkillsLoaded({}), undefined);
+  assert.equal(skillsFromSkillsLoaded(null), undefined);
+  assert.equal(skillsFromSkillsLoaded({ skills: 'x' }), undefined);
+});
+
+test('an older skills_loaded entry with no path, commandName or userInvocable is kept on its name', () => {
+  assert.deepEqual(copilotSkillsFrom([{ name: 'only-available', source: 'project' }]), [{ name: 'only-available' }]);
+  // An invalid commandName falls back to the name.
+  assert.deepEqual(copilotSkillsFrom([{ name: 'ok-name', commandName: 'bad name', source: 'project' }]), [{ name: 'ok-name' }]);
+});
+
+test('names are kept once, case aside, and the first wins', () => {
+  const flags = () => undefined;
+  assert.deepEqual(
+    copilotSkillsFrom(
+      [
+        { name: 'Notes', description: 'first', source: 'project' },
+        { name: 'notes', description: 'second', source: 'personal-agents' },
+      ],
+      flags,
+    ),
+    [{ name: 'Notes', description: 'first' }],
+  );
+});
+
+test('a long description is cut to one row', () => {
+  const [s] = copilotSkillsFrom([{ name: 'long', description: 'x'.repeat(1000) }], () => undefined);
+  assert.equal(s.description.length, 300);
+  assert.ok(s.description.endsWith('…'));
+});
+
+test('fuzz: odd entries never throw and never add a row', () => {
+  const odd = [undefined, null, 0, 'x', [], {}, { name: 5 }, { name: '' }, { name: '/x' }, { name: 'a'.repeat(200) }, { name: { a: 1 } }, { name: 'x y', path: 7 }];
+  assert.deepEqual(copilotSkillsFrom(odd), []);
+  // A path of another type is not read; the skill stays.
+  assert.deepEqual(copilotSkillsFrom([{ name: 'x', path: 7 }]), [{ name: 'x' }]);
+  assert.deepEqual(copilotSkillsFrom('not an array'), []);
+});
+
+// ---------- the frontmatter ----------
+
+test('the frontmatter flags: plain, quoted, any case, with a comment, CRLF; none without a frontmatter block', () => {
+  assert.deepEqual(parseSkillFlags('---\ndisable-model-invocation: true\n---\n'), { disableModelInvocation: true });
+  assert.deepEqual(parseSkillFlags("---\r\nuser-invocable: 'False'\r\n---\r\n"), { userInvocable: false });
+  assert.deepEqual(parseSkillFlags('---\ndisable-model-invocation: TRUE # manual only\nuser-invocable: true\n---\n'), { disableModelInvocation: true, userInvocable: true });
+  assert.deepEqual(parseSkillFlags('\uFEFF---\ndisable-model-invocation: true\n---\n'), { disableModelInvocation: true });
+  // After the block's end, or with no block at the top, it does not count.
+  assert.deepEqual(parseSkillFlags('---\nname: x\n---\ndisable-model-invocation: true\n'), {});
+  assert.deepEqual(parseSkillFlags('# Title\n---\ndisable-model-invocation: true\n---\n'), {});
+  // A value that is no boolean is no flag.
+  assert.deepEqual(parseSkillFlags('---\ndisable-model-invocation: maybe\n---\n'), {});
+  assert.deepEqual(parseSkillFlags(undefined), {});
+});
+
+test('readSkillFlags: a skill folder or its SKILL.md; nothing for a missing file, a relative or a network path', () => {
+  assert.deepEqual(readSkillFlags(path.join(skillsRoot, 'manual-only')), { disableModelInvocation: true });
+  assert.deepEqual(readSkillFlags(path.join(skillsRoot, 'manual-only', 'SKILL.md')), { disableModelInvocation: true });
+  assert.deepEqual(readSkillFlags(path.join(skillsRoot, 'personal-helper')), {});
+  assert.equal(readSkillFlags(path.join(skillsRoot, 'no-such-skill')), undefined);
+  assert.equal(readSkillFlags('relative/skill'), undefined);
+  assert.equal(readSkillFlags('\\\\server\\share\\skill'), undefined);
+  assert.equal(readSkillFlags('//server/share/skill'), undefined);
+  assert.equal(readSkillFlags(undefined), undefined);
+});
+
+// ---------- the menu ----------
+
+test('the Copilot CLI menu: every skill is a skill row offered mid-message, with its description', () => {
+  assert.deepEqual(copilotSlashMenu([{ name: 'house-notes', description: 'Notes.' }, { name: 'bare' }]), [
+    { name: 'house-notes', kind: 'skill', midMessage: true, description: 'Notes.' },
+    { name: 'bare', kind: 'skill', midMessage: true },
+  ]);
+  assert.deepEqual(copilotSlashMenu([]), []);
+  // slashMenu stays Claude Code's: Chat here's own commands are not offered in a Copilot CLI tab.
+  assert.deepEqual(slashMenu('copilot-cli'), []);
+});
+
+test('sameSkills', () => {
+  assert.ok(sameSkills([{ name: 'a' }], [{ name: 'a' }]));
+  assert.ok(!sameSkills([{ name: 'a' }], [{ name: 'a', description: 'd' }]));
+  assert.ok(sameSkills(undefined, undefined));
+});
+
+// ---------- the catalog ----------
+
+function catalog(answers) {
+  const reads = [];
+  const changed = [];
+  const logs = [];
+  let now = 1_000_000;
+  const c = new CopilotSkillCatalog(
+    (folder) => {
+      reads.push(folder);
+      const a = answers.shift();
+      return a instanceof Error ? Promise.reject(a) : Promise.resolve(a);
+    },
+    (folder) => changed.push(folder),
+    (l) => logs.push(l),
+    () => now,
+    () => undefined,
+  );
+  return { c, reads, changed, logs, advance: (ms) => (now += ms) };
+}
+
+const LIST = JSON.stringify([{ name: 'one', source: 'project', enabled: true }]);
+const LIST2 = JSON.stringify([{ name: 'one', source: 'project' }, { name: 'two', source: 'project' }]);
+
+test('catalog: peek reads nothing; the first ask reads, and the folder hears once the list comes', async () => {
+  const { c, reads, changed } = catalog([LIST]);
+  assert.deepEqual(c.peek('f'), []);
+  assert.deepEqual(reads, [], 'a tab opened starts no process');
+  c.ask('f');
+  c.ask('f');
+  assert.deepEqual(reads, ['f'], 'one read per folder at a time');
+  assert.deepEqual(c.peek('f'), []);
+  await c.settled('f');
+  assert.deepEqual(c.peek('f'), [{ name: 'one' }]);
+  assert.deepEqual(changed, ['f']);
+  // Asked again soon after: not read again.
+  c.ask('f');
+  assert.deepEqual(reads, ['f']);
+});
+
+test('catalog: a failed read is logged and tried again after the retry wait, not before', async () => {
+  const { c, reads, logs, advance } = catalog([new Error('no answer in 10 s'), 'Error: not a list', LIST]);
+  c.ask('f');
+  await c.settled('f');
+  assert.ok(logs.some((l) => /failed: no answer in 10 s/.test(l)));
+  c.ask('f');
+  assert.equal(reads.length, 1);
+  advance(COPILOT_SKILLS_RETRY_MS);
+  c.ask('f');
+  await c.settled('f');
+  assert.equal(reads.length, 2);
+  // Output that is not a list counts as a failure too.
+  assert.ok(logs.some((l) => /not a list/.test(l)));
+  advance(COPILOT_SKILLS_RETRY_MS);
+  c.ask('f');
+  await c.settled('f');
+  assert.deepEqual(c.peek('f'), [{ name: 'one' }]);
+});
+
+test('catalog: a list gone stale is read again when asked, the old one shown meanwhile', async () => {
+  const { c, reads, changed, advance } = catalog([LIST, LIST2]);
+  c.ask('f');
+  await c.settled('f');
+  advance(COPILOT_SKILLS_STALE_MS - 1);
+  c.ask('f');
+  assert.equal(reads.length, 1);
+  advance(1);
+  c.ask('f');
+  assert.equal(reads.length, 2);
+  assert.deepEqual(c.peek('f'), [{ name: 'one' }], 'the old list shows while the new one is read');
+  await c.settled('f');
+  assert.deepEqual(c.peek('f'), [{ name: 'one' }, { name: 'two' }]);
+  assert.deepEqual(changed, ['f', 'f']);
+});
+
+test('catalog: an unchanged answer tells nobody; folders are kept apart', async () => {
+  const { c, reads, changed, advance } = catalog([LIST, LIST, LIST2]);
+  c.ask('f');
+  await c.settled('f');
+  advance(COPILOT_SKILLS_STALE_MS);
+  c.ask('f');
+  await c.settled('f');
+  assert.equal(reads.length, 2);
+  assert.deepEqual(changed, ['f']);
+  c.ask('g');
+  await c.settled('g');
+  assert.deepEqual(reads, ['f', 'f', 'g']);
+  assert.deepEqual(c.peek('f'), [{ name: 'one' }]);
+  assert.deepEqual(c.peek('g'), [{ name: 'one' }, { name: 'two' }]);
+});
+
+test("catalog: a turn's own list replaces the folder's, counts as read, and only a change is told", async () => {
+  const { c, reads, changed } = catalog([LIST]);
+  c.ask('f');
+  await c.settled('f');
+  c.set('f', [{ name: 'one' }]);
+  assert.deepEqual(changed, ['f']);
+  c.set('f', [{ name: 'three' }]);
+  assert.deepEqual(c.peek('f'), [{ name: 'three' }]);
+  assert.deepEqual(changed, ['f', 'f']);
+  // A folder no tab asked for yet takes it, and a `/` then reads nothing.
+  c.set('h', [{ name: 'x' }]);
+  c.ask('h');
+  assert.deepEqual(c.peek('h'), [{ name: 'x' }]);
+  assert.deepEqual(reads, ['f']);
+});
+
+test('catalog: a reader that throws is a failed read, not a crash', async () => {
+  const logs = [];
+  const c = new CopilotSkillCatalog(
+    () => {
+      throw new Error('spawn failed');
+    },
+    () => undefined,
+    (l) => logs.push(l),
+  );
+  c.ask('f');
+  assert.deepEqual(c.peek('f'), []);
+  await c.settled('f');
+  assert.ok(logs.some((l) => /spawn failed/.test(l)));
+});
+
+// ---------- a turn's session.skills_loaded reaches the tab ----------
+
+test("CopilotChat passes a turn's session.skills_loaded data on, and a throwing handler does not stop the turn", () => {
+  const got = [];
+  const logs = [];
+  let child;
+  const spawn = () => {
+    child = new EventEmitter();
+    child.stdin = Object.assign(new EventEmitter(), { write: () => true, end: () => undefined });
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.kill = () => undefined;
+    return child;
+  };
+  const chat = new CopilotChat({
+    sessionId: 'c0c0c0c0-0000-4000-8000-000000000001',
+    mode: 'read',
+    launch: () => ({ exe: 'C:\\bin\\copilot.exe', cwd: 'C:\\work\\demo' }),
+    spawn,
+    onChange: () => undefined,
+    onUnsent: () => undefined,
+    log: (l) => logs.push(l),
+    onSkillsLoaded: (data) => {
+      got.push(data);
+      if (got.length === 2) {
+        throw new Error('boom');
+      }
+    },
+  });
+  chat.send('hello');
+  const line = fixture('skills-loaded.jsonl').trim();
+  child.stdout.emit('data', Buffer.from(line + '\n'));
+  assert.equal(got.length, 1);
+  assert.deepEqual(skillsFromSkillsLoaded(got[0]).map((s) => s.name), ['house-notes', 'example-plugin:tidy']);
+  child.stdout.emit('data', Buffer.from(line + '\n' + JSON.stringify({ type: 'assistant.message_delta', data: { messageId: 'm', deltaContent: 'Hi' }, id: 'd' }) + '\n'));
+  assert.equal(got.length, 2);
+  assert.ok(logs.some((l) => /skills_loaded: boom/.test(l)));
+  assert.equal(chat.live.pieces.find((p) => p.kind === 'text').text, 'Hi');
+});

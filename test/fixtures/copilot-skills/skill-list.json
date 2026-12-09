@@ -1,0 +1,59 @@
+[
+  {
+    "name": "house-notes",
+    "description": "Write notes in the house style.\nKeep them short.",
+    "source": "project",
+    "path": "SKILLS/house-notes",
+    "enabled": true
+  },
+  {
+    "name": "manual-only",
+    "description": "Runs only when typed in the terminal.",
+    "source": "project",
+    "path": "SKILLS/manual-only",
+    "enabled": true
+  },
+  {
+    "name": "model-only",
+    "description": "Only the model loads this one.",
+    "source": "project",
+    "path": "SKILLS/model-only",
+    "enabled": true
+  },
+  {
+    "name": "turned-off",
+    "description": "Disabled in the config.",
+    "source": "project",
+    "path": "SKILLS/turned-off",
+    "enabled": false
+  },
+  {
+    "name": "personal-helper",
+    "description": "A skill of the user's own.",
+    "source": "personal-agents",
+    "path": "SKILLS/personal-helper",
+    "enabled": true,
+    "someFutureField": { "x": 1 }
+  },
+  {
+    "name": "pr-example",
+    "description": "One of Copilot CLI's own.",
+    "source": "builtin",
+    "path": "SKILLS/pr-example",
+    "enabled": true
+  },
+  {
+    "name": "house-notes",
+    "description": "The same name again, from another folder.",
+    "source": "personal-agents",
+    "path": "SKILLS/house-notes-2",
+    "enabled": true
+  },
+  {
+    "name": "bad name with spaces",
+    "source": "project",
+    "enabled": true
+  },
+  "not an object",
+  null
+]

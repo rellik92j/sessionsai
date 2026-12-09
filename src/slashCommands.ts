@@ -334,8 +334,18 @@ const CLAUDE_LOCAL: SlashCommand[] = [
 ];
 
 /**
+ * The menu for a Copilot CLI session (SA-339): its skills only, in the order given (copilotSkills.ts). Copilot CLI runs
+ * no slash command sent on stdin, and Chat here handles none itself there; a skill named anywhere in a message is one
+ * Copilot's model loads, so every row is offered mid-message too.
+ */
+export function copilotSlashMenu(skills: ReadonlyArray<{ name: string; description?: string }>): SlashCommand[] {
+  return skills.map((s) => ({ name: s.name, kind: 'skill' as const, midMessage: true as const, ...(s.description ? { description: s.description } : {}) }));
+}
+
+/**
  * The menu for a session: for Claude Code, Chat here's own commands, then what Claude Code last reported in this
- * folder, in its order. Names Chat here handles itself are not repeated. Copilot CLI reports no list and Chat here handles nothing itself there, so its menu is empty.
+ * folder, in its order. Names Chat here handles itself are not repeated. Other sources get an empty menu here; a
+ * Copilot CLI session's is copilotSlashMenu.
  */
 export function slashMenu(source: string, reported?: ReportedCommands): SlashCommand[] {
   if (source !== 'claude') {
