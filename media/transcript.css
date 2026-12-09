@@ -1850,6 +1850,9 @@ body.reduce-motion-on .chat-typing span { animation: none; opacity: 0.6; }
 .chat-pick:hover { background: var(--vscode-toolbar-hoverBackground, var(--subtle-2)); }
 .chat-pick:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 1px; }
 .chat-pick[aria-expanded='true'] { background: var(--vscode-toolbar-activeBackground, var(--subtle-2)); }
+/* Greyed out, its tooltip still shown (SA-338: a Copilot CLI effort chip while the model is Auto). */
+.chat-pick[aria-disabled='true'] { opacity: 0.5; cursor: default; }
+.chat-pick[aria-disabled='true']:hover { background: var(--vscode-dropdown-background, var(--subtle)); }
 .chat-pick .codicon { font-size: 13px; }
 .chat-pick .chat-pick-caret { font-size: 11px; opacity: 0.8; }
 /* Short names are readable in full; only a very long one (a model name no rule knows) ends in an ellipsis. */

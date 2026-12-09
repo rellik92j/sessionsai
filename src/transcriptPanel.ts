@@ -51,7 +51,17 @@ import { aliasResolvesTo, canonicalModel, claudeDefaults, ClaudeDefaults, effort
 import { chatModes, chatSpeaker, chatStateMessage, contextChips, liveTodos, NoticeButton, renderLive, renderTodos } from './chatView';
 import { contextBlocks, contextLabel, contextTitle, holdsContextBack, ideContextLabel, ideContextPlaceholder } from './editorContext';
 import { EditorTracker } from './editorTracker';
-import { COPILOT_EXECUTABLE, CopilotChat, DEFAULT_COPILOT_MODE, copilotModelInputError, isCopilotMode, isCopilotModel, unsafeCopilotModel } from './copilotChat';
+import {
+  COPILOT_EFFORTS,
+  COPILOT_EXECUTABLE,
+  CopilotChat,
+  DEFAULT_COPILOT_MODE,
+  copilotModelInputError,
+  isCopilotEffort,
+  isCopilotMode,
+  isCopilotModel,
+  unsafeCopilotModel,
+} from './copilotChat';
 import { COPILOT_MODELS_MAX_BYTES, COPILOT_MODELS_TIMEOUT_MS, CopilotModelCatalog, type CopilotModelList } from './copilotModels';
 import { shortModelName } from './modelNames';
 import { killTurnTree, turnSpawnOptions } from './copilotProcess';
@@ -262,9 +272,10 @@ interface TranscriptTab {
    */
   chatModelsTyped?: string[];
   /**
-   * The effort level picked in this tab's effort picker (Claude Code only): every chat the tab starts passes it as
-   * `--effort`, and a running one is set to it from its next turn. '' is Default picked: Claude Code's own level. None:
-   * nothing picked, so the level the session last ran at (seedEffort, SA-312), else Default.
+   * The effort level picked in this tab's effort picker (Claude Code, and Copilot CLI since SA-338): every chat the tab
+   * starts passes it as `--effort` (Copilot CLI: `--reasoning-effort`), and a running one is set to it from its next
+   * turn. '' is Default picked: the CLI's own level. None: nothing picked, so for Claude Code the level the session last
+   * ran at (seedEffort, SA-312), else Default; a Copilot CLI tab is never seeded (Auto refuses every level).
    */
   chatEffort?: string;
   /** Streamed text arrives many times a second; the page is redrawn at most this often. */
@@ -709,12 +720,16 @@ const chatEffortFlag = (tab: TranscriptTab, seed: string | undefined): string | 
   tab.chatEffort !== undefined ? tab.chatEffort || undefined : seed;
 
 /**
- * What the effort picker shows (Claude Code only): the level picked in the tab, else `seed`, the level the session last
- * ran at (none is Default), and the level the session's last request ran at, from its log, which the picker marks as
- * last used.
+ * What the effort picker shows: the level picked in the tab, else `seed`, the level the session last ran at (none is
+ * Default), and the level the session's last request ran at, from its log, which the picker marks as last used. A
+ * Copilot CLI tab (SA-338) has no seed: it starts on Default, as Auto refuses every level.
  */
 const shownEffort = (tab: TranscriptTab, seed?: string): { picked?: string; used?: string } | undefined =>
-  isClaude(tab.session) ? { picked: chatEffortFlag(tab, seed), used: tab.session.usage?.effort } : undefined;
+  isClaude(tab.session)
+    ? { picked: chatEffortFlag(tab, seed), used: tab.session.usage?.effort }
+    : isCopilotTab(tab)
+      ? { picked: chatEffortFlag(tab, undefined), used: tab.session.usage?.effort }
+      : undefined;
 
 /**
  * What Claude Code's settings give the tab's pickers (SA-86): whether the mode is theirs (no mode picked), and the model
@@ -2609,9 +2624,12 @@ export class TranscriptPanels {
           break;
         }
         case 'chatEffort':
-          // The effort picker (Claude Code only): '' is Default, kept as a pick so it wins over the level the session
-          // last ran at (SA-312). The next turn runs at it, here and in later chats.
-          if (isClaude(tab.session) && (msg.effort === '' || isChatEffort(msg.effort))) {
+          // The effort picker: '' is Default, kept as a pick so it wins over the level the session last ran at (SA-312).
+          // The next turn runs at it, here and in later chats. A Copilot CLI tab takes Copilot's levels (SA-338).
+          if (
+            (isClaude(tab.session) && (msg.effort === '' || isChatEffort(msg.effort))) ||
+            (isCopilotTab(tab) && (msg.effort === '' || isCopilotEffort(msg.effort)))
+          ) {
             tab.chatEffort = msg.effort;
             tab.chat?.setEffort?.(tab.chatEffort || undefined);
           }
@@ -2954,6 +2972,14 @@ export class TranscriptPanels {
               mode: isCopilotMode(mode) ? mode : DEFAULT_COPILOT_MODE,
               // SA-334: the model picked in the tab, else the one the session was last set to; none is Default.
               model: chatModelFlag(tab),
+              // SA-338: the level picked in the tab; never seeded from the log, so none is Default.
+              effort: chatEffortFlag(tab, undefined),
+              onEffortRefused: (refused) => {
+                // The tab's next chat must not start on it either, unless another level was picked meanwhile.
+                if (tab.chatEffort === refused) {
+                  tab.chatEffort = '';
+                }
+              },
               // SA-368: a refusal never sends the chat back to a model the log already saw refused.
               refusedModels: session.refusedModels,
               // SA-371: refused models and Auto, as this tab's last chat left them, unless the log has changed since.
@@ -3945,8 +3971,9 @@ export class TranscriptPanels {
     }
     // The tab's own picks go with it; a mode does not, as the terminal may be where the user goes to change it.
     // With nothing picked, the model and level the session last ran on, as the pickers show them (SA-312).
-    // A Copilot CLI tab passes its model pick, or the session's last selected model (SA-334), and has no effort picker
-    // yet; an id that is not safe on a command line is dropped here and again where the terminal's arguments are built.
+    // A Copilot CLI tab passes its model pick, or the session's last selected model (SA-334), but not its effort pick
+    // (SA-338 left that to SA-388); an id that is not safe on a command line is dropped here and again where the
+    // terminal's arguments are built.
     const probed: Probed = (m) => this.defaultsProber.answer(m);
     const copilotModel = copilot ? chatModelFlag(tab) : undefined;
     const overrides = copilot
@@ -6035,8 +6062,9 @@ function composerData(session: SessionInfo, o: HtmlOptions) {
       // (`copilotModels`), as `copilot help config` is read in the background; `modelsFor` tells the page whose they are.
       models: own === 'claude' ? CHAT_MODELS : own === 'copilot-cli' ? [] : null,
       modelsFor: own === 'claude' ? 'claude' : own === 'copilot-cli' ? 'copilot' : undefined,
-      // The effort picker's levels after Default (Claude Code only); `state.effort` says which one shows.
-      efforts: own === 'claude' ? EFFORTS : null,
+      // The effort picker's levels after Default (Claude Code, and Copilot CLI's own since SA-338); `state.effort` says
+      // which one shows. `modelsFor` tells the page whose levels they are.
+      efforts: own === 'claude' ? EFFORTS : own === 'copilot-cli' ? COPILOT_EFFORTS : null,
       live: o.chat.live,
       state: o.chat.state,
       // Claude's to-do list (Claude Code only), for the panel above the chat bar; empty hides it.
@@ -6087,12 +6115,18 @@ function renderComposer(session: SessionInfo, o: HtmlOptions): string {
   const pickers =
     chip('chat-mode', 'shield', copilot ? 'Tool permissions' : 'Permission mode', modeTitle) +
     (copilot
-      ? // SA-334: the model only; whether Copilot CLI takes an effort is SA-338's.
+      ? // SA-334: the model; SA-338: the reasoning effort, as `--reasoning-effort`.
         chip(
           'chat-model',
           'hubot',
           'Model',
           'A change applies from the next message. The list is the models this Copilot CLI version knows; your account may not have them all, and Copilot CLI refuses one it does not have.',
+        ) +
+        chip(
+          'chat-effort',
+          'dashboard',
+          'Effort',
+          'A change applies from the next message. Which levels a model takes depends on the model, and Auto takes none; Copilot CLI refuses a level the model does not take.',
         )
       : chip('chat-model', 'hubot', 'Model', 'A change applies from the next message, with no restart, and every chat this tab starts later uses it too.') +
         chip('chat-effort', 'dashboard', 'Effort', 'A change applies from the next message, with no restart, and every chat this tab starts later uses it too.'));

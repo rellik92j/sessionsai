@@ -64,13 +64,36 @@ export function copilotModelInputError(value: string): string | undefined {
 }
 
 /**
+ * The reasoning-effort levels Copilot CLI's `--reasoning-effort` takes (1.0.123, SA-338), lowest first. Which of them a
+ * model has depends on the model, and Copilot CLI lists that nowhere, so the chat's effort picker offers them all; a
+ * level the model lacks is refused (refusesEffort). Auto takes none of them. No level is Default: no flag, so Copilot
+ * CLI's own `effortLevel` setting decides, else the model's own default.
+ */
+export const COPILOT_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
+
+/** Whether `v` is one of COPILOT_EFFORTS, and so safe to pass as `--reasoning-effort`. */
+export const isCopilotEffort = (v: unknown): v is string => typeof v === 'string' && (COPILOT_EFFORTS as readonly string[]).includes(v);
+
+/**
+ * Whether a failed turn's error says Copilot CLI refused the reasoning effort it was given: 1.0.123 prints
+ * `Error: Model "auto" does not support reasoning effort configuration (requested: "low").` as plain text on stderr for
+ * Auto. A model that lacks one level is assumed to be refused with the same phrase. CSI sequences are taken out first.
+ */
+export function refusesEffort(text: string): boolean {
+  return /does not support reasoning effort/i.test(text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, ''));
+}
+
+/**
  * The command line of one turn. The message itself goes on stdin, which Copilot CLI takes as the prompt when it is
  * piped: no quoting, no length limit, and nothing a shell shim could rewrite. The `=` forms keep each value in one
- * argument whatever it starts with. `model` adds `--model=<model>` last; none leaves the model to Copilot CLI. A model
- * isCopilotModel refuses is never added (CopilotChat refuses the turn before it gets here). With no `sessionId` there is
- * no `--resume`: Copilot CLI starts a new session (New Session, Chat Here, SA-336).
+ * argument whatever it starts with. `model` adds `--model=<model>`; none leaves the model to Copilot CLI. A model
+ * isCopilotModel refuses is never added (CopilotChat refuses the turn before it gets here). `effort` adds
+ * `--reasoning-effort=<level>` last (SA-338), only for a level isCopilotEffort takes, and never with `--model=auto`,
+ * which refuses every level. With no `sessionId` there is no `--resume`: Copilot CLI starts a new session (New
+ * Session, Chat Here, SA-336).
  */
-export function copilotChatArgs(sessionId: string | undefined, mode: CopilotMode, model?: string): string[] {
+export function copilotChatArgs(sessionId: string | undefined, mode: CopilotMode, model?: string, effort?: string): string[] {
+  const passedModel = model && isCopilotModel(model) ? model : undefined;
   return [
     ...(sessionId ? [`--resume=${sessionId}`] : []),
     '--output-format',
@@ -78,7 +101,8 @@ export function copilotChatArgs(sessionId: string | undefined, mode: CopilotMode
     '--stream',
     'on',
     ...copilotModeArgs(mode),
-    ...(model && isCopilotModel(model) ? [`--model=${model}`] : []),
+    ...(passedModel ? [`--model=${passedModel}`] : []),
+    ...(isCopilotEffort(effort) && !(passedModel && isAutoModel(passedModel)) ? [`--reasoning-effort=${effort}`] : []),
   ];
 }
 
@@ -579,6 +603,16 @@ export interface CopilotChatOptions {
    * went through, else none), and the tab's picker should show that.
    */
   onModelRefused?: (refused: string, now: string | undefined) => void;
+  /**
+   * The reasoning effort each turn passes as `--reasoning-effort` (SA-338); none leaves it to Copilot CLI. Never passed
+   * with the model `auto`.
+   */
+  effort?: string;
+  /**
+   * Copilot CLI refused `refused`, the level a turn passed, for the model it ran on (`model`, none for Default): the
+   * chat is back on Default effort, and the tab's effort picker should show that.
+   */
+  onEffortRefused?: (refused: string, model: string | undefined) => void;
   /** Models the session log already saw Copilot CLI refuse (SessionInfo.refusedModels): a refusal never goes back to one. */
   refusedModels?: string[];
   /**
@@ -696,6 +730,10 @@ export class CopilotChat implements SessionChat {
   model: string | undefined;
   /** The running turn's `--model`, if it passed one. */
   private turnModel?: string;
+  /** The reasoning effort the next turn passes as `--reasoning-effort` (SA-338); none leaves it to Copilot CLI. */
+  effort: string | undefined;
+  /** The running turn's `--reasoning-effort`, if it passed one. */
+  private turnEffort?: string;
   /** The `session.error` messages the running turn printed, to tell a refused model from other failures. */
   private turnErrors: string[] = [];
   /** The model the session was set to as the running turn resumed it, before its `--model` (session.resume's selectedModel). */
@@ -722,6 +760,7 @@ export class CopilotChat implements SessionChat {
     this.sessionId = opts.sessionId || undefined;
     this.mode = opts.mode;
     this.model = opts.model || undefined;
+    this.effort = isCopilotEffort(opts.effort) ? opts.effort : undefined;
     this.refused = new Set((opts.refusedModels ?? []).map((m) => m.trim().toLowerCase()).filter(Boolean));
     this.explicitRefused = !!opts.autoOnlyState?.explicitRefused;
     this.autoWorked = !!opts.autoOnlyState?.autoWorked;
@@ -842,6 +881,18 @@ export class CopilotChat implements SessionChat {
     const next = model || undefined;
     if (next !== this.model) {
       this.model = next;
+      this.opts.onChange();
+    }
+  }
+
+  /**
+   * Applies from the next message, as setModel does (SA-338): each turn is a new process with its own
+   * `--reasoning-effort`. None (Default) passes none. A level isCopilotEffort refuses is ignored.
+   */
+  setEffort(effort: string | undefined): void {
+    const next = effort || undefined;
+    if ((next === undefined || isCopilotEffort(next)) && next !== this.effort) {
+      this.effort = next;
       this.opts.onChange();
     }
   }
@@ -996,6 +1047,8 @@ export class CopilotChat implements SessionChat {
     this.tail = [];
     this.started = Date.now();
     this.turnModel = this.model;
+    // Auto takes no level, so a turn on Auto passes none (copilotChatArgs leaves it out too).
+    this.turnEffort = this.model && isAutoModel(this.model) ? undefined : this.effort;
     this.turnErrors = [];
     this.turnSessionModel = undefined;
     this.newId = undefined;
@@ -1003,7 +1056,7 @@ export class CopilotChat implements SessionChat {
     this.opts.onTurnStart?.();
     this.live.mode = this.mode;
     this.live.markSent();
-    const args = copilotChatArgs(this.sessionId, this.mode, this.turnModel);
+    const args = copilotChatArgs(this.sessionId, this.mode, this.turnModel, this.turnEffort);
     this.opts.log(`Starting: ${where.exe} ${args.join(' ')}${where.cwd ? ` (in ${where.cwd})` : ''}${where.shell ? ' through cmd.exe' : ''}`);
     let child: ChatChild;
     try {
@@ -1117,6 +1170,31 @@ export class CopilotChat implements SessionChat {
       'error',
     );
     this.opts.onModelRefused?.(refused, now);
+  }
+
+  /**
+   * A failed turn whose error says the model takes no reasoning effort, or not that level (refusesEffort, SA-338): Auto
+   * refuses every level, and a turn with no --model runs on Auto when that is the user's own Copilot CLI setting. The
+   * chat goes back to Default effort (unless another level was picked meanwhile), the tab is told, and the chat says so.
+   * Copilot CLI refuses the level before the session takes the message, so the message is back in the box already.
+   */
+  private noteRefusedEffort(): void {
+    const level = this.turnEffort;
+    if (!level || ![...this.turnErrors, ...this.tail].some(refusesEffort)) {
+      return;
+    }
+    if (this.effort === level) {
+      this.effort = undefined;
+    }
+    const model = this.turnModel;
+    this.opts.log(`Copilot CLI refused the reasoning effort ${level} for ${model ?? 'its default model'}; the chat is on ${this.effort ?? 'Default'} effort now.`);
+    const back = this.taken ? '' : ' Your message is back in the box.';
+    this.live.notice(
+      `Copilot CLI refused the reasoning effort ${level} for ${model ? `the model ${model}` : 'the model it runs on by default (Auto, say)'}, ` +
+        `so the effort picker is on ${this.effort ?? 'Default'} again.${back} Auto takes no effort level, and other models take only some of them.`,
+      'error',
+    );
+    this.opts.onEffortRefused?.(level, model);
   }
 
   private keepTail(text: string): void {
@@ -1246,6 +1324,7 @@ export class CopilotChat implements SessionChat {
         }
       }
       this.noteRefusedModel();
+      this.noteRefusedEffort();
     } else if (stopped && !this.taken && this.inFlight !== undefined) {
       // Stopped before the session took the message: it was never sent, so it goes back to the box. Messages sent
       // after Stop stay queued and run next, as they would after any stopped turn.

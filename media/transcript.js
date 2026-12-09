@@ -510,10 +510,15 @@
     const LAST_USED = '(last used)';
     /** What a Copilot CLI model picker says when only Auto has gone through after refusals (SA-371). */
     const AUTO_ONLY = 'Copilot CLI refused other models on this session and only Auto has worked, so your account may allow only Auto.';
-    /** An effort level as the picker names it: Low, Medium, High, Extra high (Claude Code's `xhigh`), Max. */
+    /**
+     * An effort level as the picker names it: Low, Medium, High, Extra high (`xhigh`), Max; a Copilot CLI tab also has
+     * None and Minimal (SA-338).
+     */
     const effortName = (v) => (v === 'xhigh' ? 'Extra high' : v ? v.charAt(0).toUpperCase() + v.slice(1) : v);
     /** What an effort level's tooltip in the list says besides its note. */
-    const effortAbout = (v) => (v === 'xhigh' ? "Claude Code's xhigh level" : '');
+    const effortAbout = (v) => (v === 'xhigh' ? `${chat && chat.modelsFor === 'copilot' ? 'Copilot CLI' : 'Claude Code'}'s xhigh level` : '');
+    /** What a Copilot CLI tab's effort chip says while the model picker is on Auto, which takes no level (SA-338). */
+    const AUTO_EFFORT = 'Auto picks its own effort level, so none is passed while the model picker is on Auto.';
     /** Claude Code's effort levels, lowest first, to compare a level with a maxEffortLevel cap (SA-241). */
     const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'];
     const newPicker = (chip, entries, value) => (chip ? { chip, entries, value, lines: [] } : null);
@@ -577,8 +582,8 @@
      */
     renderStripMode = () => {
       const strip = document.querySelector('.strip-stats');
-      // Claude Code only (the effort picker is), as only its log records a mode for the bar to start from.
-      if (!strip || !modePick || !chat.efforts) return;
+      // Claude Code only, as only its log records a mode for the bar to start from.
+      if (!strip || !modePick || chat.modelsFor !== 'claude') return;
       const s = chatStatus || {};
       let el = strip.querySelector(':scope > .mode');
       const set = (name, title) => {
@@ -723,6 +728,10 @@
      */
     function renderEffort(s) {
       if (!effortPick) return;
+      if (chat.modelsFor === 'copilot') {
+        renderCopilotEffort(s);
+        return;
+      }
       const used = s.usedEffort || '';
       // Managed settings fix the level for this model (SA-236): they apply above every other level, a pick here
       // included, so the chip shows theirs and the other levels cannot be picked.
@@ -799,6 +808,37 @@
         s.effortLastUsed && !managed ? 'No level picked, so a chat here starts at the level this session last ran at.' : '',
         shown === 'xhigh' ? "Extra high is Claude Code's xhigh level." : '',
       ];
+      renderChip(effortPick);
+    }
+
+    /**
+     * A Copilot CLI tab's effort picker (SA-338): Default (no --reasoning-effort, so Copilot CLI's effortLevel setting
+     * decides, else the model's own default), then Copilot CLI's levels. It starts on Default, never on the level the
+     * session last ran at, which is only marked as last used: Auto refuses every level. With the model picker on Auto
+     * the chip is greyed out and nothing is passed; a level picked before is kept for when another model is picked.
+     */
+    function renderCopilotEffort(s) {
+      const used = s.usedEffort || '';
+      const auto = (s.model || '') === 'auto';
+      for (const e of effortPick.entries) {
+        if (!e.value) {
+          e.label = 'Default';
+          e.note = '';
+          e.title = "No --reasoning-effort: Copilot CLI's effortLevel setting decides, else the model's own default";
+        } else {
+          const last = e.value === used;
+          e.note = last ? LAST_USED : '';
+          e.title = [effortAbout(e.value), last ? "The level this session's last request ran at" : ''].filter(Boolean).join('. ');
+        }
+      }
+      effortPick.value = s.effort || '';
+      effortPick.lines = [
+        auto ? AUTO_EFFORT : '',
+        auto && effortPick.value ? `${effortName(effortPick.value)} applies again once another model is picked.` : '',
+        !auto && !effortPick.value ? "No level picked, so Copilot CLI's effortLevel setting decides, else the model's own default." : '',
+      ];
+      if (auto && openPick === effortPick) closePicker(false);
+      effortPick.chip.setAttribute('aria-disabled', String(auto));
       renderChip(effortPick);
     }
 
@@ -884,11 +924,13 @@
     if (pickMenu) {
       for (const p of [modePick, modelPick, effortPick]) {
         if (!p) continue;
-        p.chip.addEventListener('click', () => (openPick === p ? closePicker(true) : openPicker(p)));
+        // A greyed-out chip (aria-disabled, so its tooltip still shows: a Copilot CLI effort chip on Auto) opens nothing.
+        const off = () => p.chip.getAttribute('aria-disabled') === 'true';
+        p.chip.addEventListener('click', () => (openPick === p ? closePicker(true) : off() ? undefined : openPicker(p)));
         p.chip.addEventListener('keydown', (e) => {
           if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
             e.preventDefault();
-            if (openPick !== p) openPicker(p);
+            if (openPick !== p && !off()) openPicker(p);
           }
         });
       }

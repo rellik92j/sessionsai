@@ -714,7 +714,8 @@ export function chatStateMessage(
     model: shownModel,
     modelLabel: shownModel ? shortModelName(shownModel) : undefined,
     modelId: status?.modelId,
-    // Claude Code only: the effort picker's value ('' for Default), and the level to mark as the session's last.
+    // The effort picker's value ('' for Default), and the level to mark as the session's last (Claude Code, and Copilot
+    // CLI since SA-338).
     effort: effort?.picked ?? '',
     usedEffort: effort?.used,
     // SA-312: with nothing picked and no chat, the pickers start on what the session last ran with, from its log: each

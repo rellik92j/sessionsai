@@ -12,7 +12,8 @@
 // `help config` prints a short list of models (SA-334), and `--model=e2e-refused`, or the unlisted e2e-typed-refused
 // (SA-355), fails as a model the account does not have, before the message is taken. As with Copilot CLI, the session
 // stays set to it, so a later turn with no --model fails too (SA-357); a turn that passes --model writes a
-// session.model_change to the log.
+// session.model_change to the log. A `--reasoning-effort=` on a turn that runs on Auto (SA-338) fails the same way,
+// with Copilot CLI's plain-text refusal on stderr, noting `effort-refused`.
 //
 // With no `--resume=` (New Session, Chat Here, SA-336) it starts a new session, as Copilot CLI 1.0.123 does in prompt
 // mode: a new id, its session-state folder, and a `session.start` naming it (with `selectedModel`, the --model passed
@@ -215,6 +216,16 @@ if (REFUSED_MODELS.includes(model || before)) {
   emit('session.error', { errorType: 'query', message: `Execution failed: Model "${model || before}" is not available.` });
   note('model-refused', { model: model || before, passed: !!model });
   process.exit(1);
+}
+
+// A reasoning effort on Auto, which takes none (SA-338): Copilot CLI 1.0.123 opens the session, then prints the refusal
+// as plain text on stderr and exits 1, before the message is taken. The text is Copilot CLI's wording.
+const effort = (args.find((a) => a.startsWith('--reasoning-effort=')) ?? '').slice('--reasoning-effort='.length);
+if (effort && (model || before) === 'auto') {
+  opening();
+  note('effort-refused', { effort, model: model || before });
+  process.stderr.write(`Error: Model "auto" does not support reasoning effort configuration (requested: "${effort}").\n`, () => process.exit(1));
+  await new Promise(() => undefined);
 }
 
 let input = '';

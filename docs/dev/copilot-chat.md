@@ -616,6 +616,40 @@ session and on a resume alike; stdout adds ephemeral records such as `session.to
 was refused by the agent's permission system and not run. That a plain resume keeps the session's model is shown by the
 refused case above.
 
+## Picking the reasoning effort (SA-338)
+
+Checked against GitHub Copilot CLI 1.0.123 on Windows, 2026-12-08.
+
+**The flag.** `--reasoning-effort <level>` takes `none`, `minimal`, `low`, `medium`, `high`, `xhigh` and `max`;
+`copilot --help` says the supported levels depend on the model. The `=` form parses. A value outside the list is
+refused by the argument parser before anything starts (plain text, `invalid value 'x' for '--reasoning-effort
+<level>'`). `copilot help config` lists a setting `effortLevel` with the same levels; unset, a model runs at its own
+default, "medium for most models". The interactive `/model` picker steps through each model's levels, but nothing
+lists which levels a model has: not `help config`, not `help providers`, not ACP `session/new` (its config options are
+still only `mode` and `allow_all`), and nothing cached under `~/.copilot`.
+
+**Auto refuses every level.** `--model=auto --reasoning-effort=low` on a new session: stdout gets `session.start`
+(`selectedModel: "auto"`), then stderr plain text
+`Error: Model "auto" does not support reasoning effort configuration (requested: "low").`, exit code 1, and no
+`user.message`: the message is not taken. The same refusal on a `--resume` was not probed; it is expected to match.
+
+**Not checked.** The test account refuses every explicit model (as in SA-357), and the model check comes first
+(`gpt-6.2-sol` with `low` gives the `session.error` "Model ... is not available"). So which explicit models take which
+levels, and how a level a model lacks is reported, could not be checked. The chat assumes the same wording.
+
+**The logs already carry the level:** `session.model_change.reasoningEffort` and the usage records' `reasoningEffort`
+(`usage.effort`, see Usage records).
+
+**What the tab does.** An effort chip beside the model chip offers Default and the seven levels. A level goes as
+`--reasoning-effort=<level>` after `--model` (copilotChatArgs), from the next message; Default passes nothing, and a
+turn with `--model=auto` passes nothing whatever is picked (the chip is greyed out while the model chip is on Auto, and
+keeps the level for when another model is picked). Unlike a Claude Code tab, the chip starts on Default, never on the
+level the session last ran at, which is only marked **(last used)** in its list: with Auto as the user's own Copilot
+model, inheriting the level would make every turn fail. A failed turn whose error says the model "does not support
+reasoning effort" (stdout `session.error` or plain stderr, CSI sequences taken out) puts the chat back on Default
+effort, returns the message to the box, and says so in the tab; that covers a Default-model turn on an account whose
+own model is Auto. Continue in terminal does not pass the level (SA-388).
+
 ## Permissions
 
 In this mode Copilot CLI cannot ask. A tool call no rule allows is declined at once: the log records
