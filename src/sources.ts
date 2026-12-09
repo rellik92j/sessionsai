@@ -155,6 +155,13 @@ export const sessionKey = (s: SessionInfo): string => s.key ?? `${sourceOf(s)}:$
 
 export const isClaude = (s: SessionInfo) => sourceOf(s) === 'claude';
 
+/**
+ * Whether the sidebar's Hide Empty Sessions leaves a session out: nothing typed and nothing answered. A Claude Code
+ * session renamed before its first prompt is kept; an untouched chat with a title is not.
+ */
+export const isEmptySession = (s: SessionInfo) =>
+  s.promptCount === 0 && s.assistantCount === 0 && !(isClaude(s) && s.titleSource !== 'none');
+
 /** Whether Rename Session can set this session's name: Claude Code's and Copilot CLI's; VS Code Chat keeps its own. */
 export const canRename = (s: SessionInfo) => sourceOf(s) === 'claude' || sourceOf(s) === 'copilot-cli';
 
