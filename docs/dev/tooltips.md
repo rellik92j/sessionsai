@@ -66,3 +66,12 @@ a private-use character, and read its title as a description. Now the title is t
 - In an e2e scenario, read what an element says on hover from `data-tip` (`el.dataset.tip`,
   `getAttribute('data-tip')`, or a `[data-tip^="…"]` selector), never from `title`, which the page no longer has.
   `tooltipState`, `checkTooltipHover` and `checkTooltipFocus` in `test/e2e/harness.mjs` check the tooltip itself.
+- A tooltip for keyboard focus needs the window to keep the OS focus until it opens: the window losing focus drops a
+  tooltip still waiting for the delay, and focus coming back does not bring it. Beside another e2e run, whose VS Code
+  can take the OS focus between the Tab and the delay, `transcript-tooltip-keyboard-focus` once timed out with Resume
+  focused, its focus ring showing, and no tooltip (SA-382). A second `BrowserWindow` opened and focused just after the
+  Tab gives the same result every time. So when the wait runs out and the scenario's window has lost the OS focus,
+  `checkTooltipFocus` takes it back, as `waitForKeyboard` does (see [e2e.md](e2e.md)), and does the click and the keys
+  once more, with a `note: another window had the OS focus` line. A timeout names the window's OS focus, the page's
+  `document.hasFocus()`, when the page's window lost focus after the click, whether the element still has the focus,
+  and the tooltip's state.

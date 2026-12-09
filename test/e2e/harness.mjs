@@ -1279,21 +1279,58 @@ export async function checkTooltipHover(ctx, frame, target, away, text) {
  * Moves focus with the keyboard (`keys`, pressed in turn, after a click on `start`), and checks that the element it
  * lands on shows its tooltip, below it, and that Escape closes the tooltip and leaves the focus where it was. Returns
  * the focused element's tooltip text.
+ *
+ * The page closes its tooltip, and drops one still waiting for the delay, when its window loses focus, as VS Code's
+ * hover does. So another window taking the OS focus (another e2e run's VS Code, started while this one runs) between the
+ * key and the delay leaves the element focused, with its focus ring, and no tooltip (SA-382). When the wait runs out
+ * and the scenario's window has lost the OS focus, this takes it back and does the click and the keys once more, with
+ * a `note:` line, as `waitForKeyboard` does. A timeout says whether the window had the OS focus, whether the page did,
+ * and when the page's window lost focus: see `tooltipFocusState`.
  */
 export async function checkTooltipFocus(ctx, frame, start, keys) {
   const { page } = ctx;
-  await start.click();
-  for (const k of keys) await page.keyboard.press(k);
-  const tip = await frame.evaluate(() => {
-    window.__e2eFocused = document.activeElement;
-    return document.activeElement?.getAttribute('data-tip') || '';
-  });
+  const focusByKeys = async () => {
+    // When the page's window loses focus from here on, which closes the tooltip or drops one still to come.
+    await frame.evaluate(() => {
+      window.__e2eBlurs = [];
+      if (!window.__e2eBlurListening) {
+        window.__e2eBlurListening = true;
+        addEventListener('blur', () => window.__e2eBlurs.push(Date.now()));
+      }
+    });
+    await start.click();
+    for (const k of keys) await page.keyboard.press(k);
+    return frame.evaluate(() => {
+      window.__e2eFocused = document.activeElement;
+      return { tip: document.activeElement?.getAttribute('data-tip') || '', at: Date.now() };
+    });
+  };
+  let { tip, at } = await focusByKeys();
   assert(tip, `the keyboard focus landed on an element with no tooltip: ${await frame.evaluate(() => document.activeElement?.outerHTML.slice(0, 120))}`);
   const delay = await tooltipDelay(frame);
-  const shown = await waitFor(`the tooltip "${tip}" to open for the focus`, async () => {
-    const s = await tooltipState(frame);
-    return s.open && s.text === tip ? s : undefined;
-  }, delay + 5_000, 50);
+  const waitShown = () =>
+    waitFor(`the tooltip "${tip}" to open for the focus`, async () => {
+      const s = await tooltipState(frame);
+      return s.open && s.text === tip ? s : undefined;
+    }, delay + 5_000, 50);
+  let shown;
+  try {
+    shown = await waitShown();
+  } catch (err) {
+    let last = err;
+    if ((await windowHasFocus(ctx)) === false) {
+      console.log(`     note: another window had the OS focus while waiting for the tooltip "${tip}"; taking it back`);
+      await focusWindow(ctx);
+      try {
+        ({ tip, at } = await focusByKeys());
+        assert(tip, 'the keyboard focus landed on an element with no tooltip, the second time');
+        shown = await waitShown();
+      } catch (again) {
+        last = again;
+      }
+    }
+    if (!shown) throw new Error(`${last.message}; ${JSON.stringify(await tooltipFocusState(ctx, frame, at))}`);
+  }
   const el = await frame.locator(':focus').boundingBox();
   const clear = shown.side === 'above' ? shown.box.y + shown.box.height <= el.y + 0.5 : shown.box.y >= el.y + el.height - 0.5;
   assert(clear, `the tooltip is over its element: ${JSON.stringify({ tip: shown.box, el })}`);
@@ -1301,6 +1338,30 @@ export async function checkTooltipFocus(ctx, frame, start, keys) {
   await waitFor('Escape to close the tooltip', async () => !(await tooltipState(frame)).open, 3_000);
   assert(await frame.evaluate(() => document.activeElement === window.__e2eFocused), 'Escape moved the focus');
   return tip;
+}
+
+/**
+ * Why a tooltip for keyboard focus did not open, for `checkTooltipFocus`'s error message (SA-382). `windowFocused` is
+ * whether the scenario's VS Code window has the OS focus now, as Electron's main process sees it (see `focusState`).
+ * `pageFocused` is the page's `document.hasFocus()`. `pageBlurs` is each time the page's window lost focus from the
+ * click on, in ms after the keys (`since`; negative before them). Each one closes the tooltip or drops one still
+ * waiting: empty when it never lost focus. `stillFocused` is whether the element the keys focused still has the focus
+ * in the page, and `tooltip` the page's tooltip now.
+ */
+async function tooltipFocusState(ctx, frame, since) {
+  const page = await frame
+    .evaluate(() => ({
+      pageFocused: document.hasFocus(),
+      pageBlurs: window.__e2eBlurs ?? 'not recorded',
+      stillFocused: document.activeElement === window.__e2eFocused,
+    }))
+    .catch((err) => ({ page: err.message }));
+  if (Array.isArray(page.pageBlurs)) page.pageBlurs = page.pageBlurs.map((t) => t - since);
+  return {
+    windowFocused: (await windowHasFocus(ctx)) ?? 'unknown',
+    ...page,
+    tooltip: await tooltipState(frame).then(({ open, text }) => ({ open, text }), (err) => err.message),
+  };
 }
 
 /**
