@@ -2609,6 +2609,45 @@ const COPILOT_SCENARIOS = [
     },
   },
   {
+    // SA-404: in a Copilot CLI tab that stays open, a later `/` asks again: a skill added since, once the list is ten
+    // minutes old, shows in the menu. The extension's clock for the list runs 12 minutes ahead (the e2e-only clock file).
+    name: 'copilot-slash-menu-refresh',
+    source: COPILOT,
+    prompt: 'E2E Copilot the / menu refresh',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      const f = await transcript(ctx);
+      await f.click('#composer-input');
+      await ctx.page.keyboard.type('/');
+      await waitFor('the / menu to open', () => slashOpen(ctx), 10_000);
+      assert(JSON.stringify(await slashRows(ctx)) === JSON.stringify(COPILOT_SKILL_ROWS), `the rows: ${JSON.stringify(await slashRows(ctx))}`);
+      const marker = path.join(ctx.s.copilot, 'e2e-skills-late');
+      const clock = path.join(ctx.s.copilot, 'e2e-skills-clock');
+      try {
+        // The tab stays open: the box is emptied, the list has a new skill, and its age is past ten minutes.
+        await ctx.page.keyboard.press('Control+A');
+        await ctx.page.keyboard.press('Backspace');
+        await waitFor('the menu to close', async () => !(await slashOpen(ctx)), 3_000);
+        writeFileSync(marker, 'late');
+        writeFileSync(clock, String(12 * 60_000));
+        await ctx.page.keyboard.type('/');
+        await waitFor('the new skill to show', async () => (await slashRows(ctx)).some((r) => r.name === '/e2e-copilot-late'), 10_000);
+        // Put the window's list back as the other scenarios expect it: the skill is gone, and a list that old is read again.
+        rmSync(marker, { force: true });
+        writeFileSync(clock, String(24 * 60_000));
+        await ctx.page.keyboard.press('Control+A');
+        await ctx.page.keyboard.press('Backspace');
+        await waitFor('the menu to close', async () => !(await slashOpen(ctx)), 3_000);
+        await ctx.page.keyboard.type('/');
+        await waitFor('the list to go back', async () => JSON.stringify(await slashRows(ctx)) === JSON.stringify(COPILOT_SKILL_ROWS), 10_000);
+      } finally {
+        rmSync(marker, { force: true });
+        rmSync(clock, { force: true });
+      }
+    },
+  },
+  {
     // SA-339: a new Copilot CLI session's tab has the list before its first message, with no turn run.
     name: 'copilot-slash-menu-new-session',
     source: COPILOT,

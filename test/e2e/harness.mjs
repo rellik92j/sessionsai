@@ -241,6 +241,8 @@ function vscodeEnv(s) {
     // The extension reads managed settings here instead of the system's folder; the folder is not made until a
     // scenario writes one, so the others have none, as before.
     SESSIONSAI_E2E_MANAGED_SETTINGS: s.managed,
+    // A number of milliseconds the Copilot skill list's clock runs ahead by, when a scenario writes this file (SA-404).
+    SESSIONSAI_E2E_SKILLS_CLOCK: path.join(s.copilot, 'e2e-skills-clock'),
   };
 }
 
