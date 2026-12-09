@@ -1727,6 +1727,14 @@ const pidGone = (pid) => {
     return err.code === 'ESRCH';
   }
 };
+/**
+ * The `/` menu's rows in a Copilot CLI tab (SA-339): the stand-in's skills that the model loads, in its order. Its
+ * model-only, hidden, disabled and built-in skills are not offered.
+ */
+const COPILOT_SKILL_ROWS = [
+  { name: '/e2e-copilot-skill', kind: 'skill' },
+  { name: '/e2e-copilot-notes', kind: 'skill' },
+];
 /** The user messages in a Copilot session's log, in order. */
 const copilotUsers = (ctx) =>
   logText(ctx.s, ctx.id, COPILOT)
@@ -2448,6 +2456,106 @@ const COPILOT_SCENARIOS = [
       const got = await waitEvent(ctx.s, ctx.id, 'turn-start', undefined, 15_000);
       assert(got.text === 'Read @mention-notes.md please', `the stand-in got ${JSON.stringify(got.text)}`);
       await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+    },
+  },
+  {
+    // SA-339: the / menu in a Copilot CLI tab offers the folder's skills that Copilot's model loads from a message, as
+    // `copilot skill list --json` lists them, and nothing else: no built-in commands, no Chat here commands, no skill
+    // the model may not load, hidden, disabled or built in.
+    name: 'copilot-slash-menu',
+    source: COPILOT,
+    prompt: 'E2E Copilot the / menu',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      const f = await transcript(ctx);
+      // Opening the tab reads nothing: no copilot runs until `/` is typed.
+      const fresh = !events(ctx.s).some((e) => e.event === 'turn-start' || e.event === 'skill-list');
+      await f.click('#composer-input');
+      await new Promise((r) => setTimeout(r, 500));
+      if (fresh) {
+        assert(!events(ctx.s).some((e) => e.event === 'skill-list'), 'skill list ran before / was typed');
+      }
+      await ctx.page.keyboard.type('/');
+      await waitFor('the / menu to open', () => slashOpen(ctx), 10_000);
+      const rows = await slashRows(ctx);
+      assert(JSON.stringify(rows) === JSON.stringify(COPILOT_SKILL_ROWS), `the rows: ${JSON.stringify(rows)}`);
+      const row = await slashRow(f, '/e2e-copilot-skill');
+      assert(row?.note === 'Synthetic Copilot CLI skill for the e2e run.', `the row: ${JSON.stringify(row)}`);
+      // The list came from skill list, run once `/` was typed; or, when an earlier scenario ran a Copilot turn in this
+      // window, from that turn's session.skills_loaded, which counts as read.
+      if (fresh) {
+        const listed = events(ctx.s).filter((e) => e.event === 'skill-list');
+        assert(listed.length === 1 && JSON.stringify(listed[0].args) === JSON.stringify(['skill', 'list', '--json']), `skill list ran as ${JSON.stringify(listed.map((e) => e.args))}`);
+      }
+      // Typing filters; Enter puts the name in the box, ready for what follows; nothing is sent.
+      await ctx.page.keyboard.type('e2e-copilot-sk');
+      await waitFor('the list to filter', async () => JSON.stringify((await slashRows(ctx)).map((r) => r.name)) === JSON.stringify(['/e2e-copilot-skill']), 3_000);
+      await ctx.page.keyboard.press('Enter');
+      await waitFor('Enter to pick', async () => (await composerText(ctx)) === '/e2e-copilot-skill ', 3_000);
+      assert(!(await slashOpen(ctx)), 'the menu stayed open after Enter');
+      assert(!events(ctx.s, ctx.id).some((e) => !isExtensionTrace(e)), 'picking from the menu started Copilot');
+      // Sent, the stand-in gets the skill's name as picked, on stdin.
+      await ctx.page.keyboard.type('please');
+      await f.press('#composer-input', 'Enter');
+      const got = await waitEvent(ctx.s, ctx.id, 'turn-start', undefined, 15_000);
+      assert(got.text === '/e2e-copilot-skill please', `the stand-in got ${JSON.stringify(got.text)}`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+      // The turn's session.skills_loaded keeps the same list.
+      const after = await transcript(ctx);
+      await after.click('#composer-input');
+      await ctx.page.keyboard.type('/');
+      await waitFor('the / menu to open after the turn', () => slashOpen(ctx), 5_000);
+      assert(JSON.stringify(await slashRows(ctx)) === JSON.stringify(COPILOT_SKILL_ROWS), `the rows after the turn: ${JSON.stringify(await slashRows(ctx))}`);
+    },
+  },
+  {
+    // SA-339: a / later in the message offers the same skills (Copilot's model loads a skill named anywhere), and a
+    // click picks one, keeping the text before it.
+    name: 'copilot-slash-menu-mid-message',
+    source: COPILOT,
+    prompt: 'E2E Copilot the / menu mid-message',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      const f = await transcript(ctx);
+      await f.click('#composer-input');
+      await ctx.page.keyboard.type('Please use /');
+      await waitFor('the / menu to open mid-message', () => slashOpen(ctx), 10_000);
+      const rows = await slashRows(ctx);
+      assert(JSON.stringify(rows) === JSON.stringify(COPILOT_SKILL_ROWS), `the mid-message rows: ${JSON.stringify(rows)}`);
+      await f.click('#slash-menu .slash-item:has(.slash-name:text-is("/e2e-copilot-notes"))');
+      await waitFor('the click to pick', async () => (await composerText(ctx)) === 'Please use /e2e-copilot-notes ', 3_000);
+      assert(!(await slashOpen(ctx)), 'the menu stayed open after the click');
+      assert(await f.$eval('#composer-input', (el) => document.activeElement === el), 'the box lost the keyboard to the click');
+      assert(!events(ctx.s, ctx.id).some((e) => !isExtensionTrace(e)), 'picking from the menu started Copilot');
+    },
+  },
+  {
+    // SA-339: a new Copilot CLI session's tab has the list before its first message, with no turn run.
+    name: 'copilot-slash-menu-new-session',
+    source: COPILOT,
+    prompt: 'E2E Copilot the / menu in a new session',
+    async run(ctx) {
+      const since = eventMark(ctx);
+      await openCommandPalette(ctx.page);
+      await ctx.page.keyboard.type(NEW_COPILOT_CHAT_TITLE);
+      const row = ctx.page.locator('.quick-input-list .monaco-list-row', { hasText: NEW_COPILOT_CHAT_TITLE }).first();
+      await row.waitFor({ state: 'visible', timeout: 10_000 });
+      await row.click();
+      const frame = await newCopilotSessionTab(ctx);
+      // The tab is not ctx's session, so its frame is read directly.
+      const open = () => frame.$eval('#slash-menu', (el) => !el.hidden);
+      const rowsOf = () =>
+        frame.$$eval('#slash-menu .slash-item', (els) => els.map((el) => ({ name: el.querySelector('.slash-name')?.textContent || '', kind: el.querySelector('.slash-kind')?.textContent || '' })));
+      await frame.click('#composer-input');
+      await ctx.page.keyboard.type('/');
+      await waitFor('the / menu to open', open, 10_000);
+      const rows = await rowsOf();
+      assert(JSON.stringify(rows) === JSON.stringify(COPILOT_SKILL_ROWS), `the rows: ${JSON.stringify(rows)}`);
+      await ctx.page.keyboard.press('Enter');
+      await waitFor('Enter to pick', async () => (await frame.$eval('#composer-input', (el) => el.value)) === '/e2e-copilot-skill ', 3_000);
+      assert(!events(ctx.s).some((e) => e.i >= since && e.event === 'start'), 'copilot started a turn');
     },
   },
   {

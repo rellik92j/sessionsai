@@ -630,6 +630,11 @@ export interface CopilotChatOptions {
    * the chat says of that turn gives way to any log with records written after it started.
    */
   onTurnStart?: () => void;
+  /**
+   * A turn's `session.skills_loaded` event (SA-339), with its `data` as written: the skills Copilot CLI loaded for the
+   * session's folder, which the tab's `/` menu follows.
+   */
+  onSkillsLoaded?: (data: unknown) => void;
   spawn: CopilotSpawner;
   onChange: () => void;
   /** Messages taken back unsent (Stop, a process that would not start), for the message box. */
@@ -1248,6 +1253,14 @@ export class CopilotChat implements SessionChat {
       }
       if (obj(ev)?.type === 'session.resume') {
         this.turnSessionModel = str(obj(obj(ev)?.data)?.selectedModel)?.trim() || undefined;
+      }
+      if (obj(ev)?.type === 'session.skills_loaded') {
+        try {
+          this.opts.onSkillsLoaded?.(obj(ev)?.data);
+        } catch (err) {
+          // The menu's list is not worth the turn.
+          this.opts.log(`session.skills_loaded: ${err instanceof Error ? err.message : String(err)}`);
+        }
       }
       if (this.sessionId === undefined && this.newId === undefined) {
         // A new session's turn (SA-336): `session.start` names it first; the `result` line at the end names it too.

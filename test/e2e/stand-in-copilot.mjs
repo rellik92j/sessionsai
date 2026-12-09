@@ -54,6 +54,30 @@ const eventsFile = process.env.SESSIONSAI_E2E_EVENTS;
 const logFile = path.join(process.env.COPILOT_HOME ?? '', 'session-state', sessionId, 'events.jsonl');
 const writesAllowed = args.includes('--allow-all-tools') || args.includes('--allow-tool=write');
 
+/**
+ * The skills this "Copilot CLI" knows (SA-339): two the `/` menu offers, and one each of what it leaves out (a skill
+ * the model may not load, one hidden from the user, a disabled one, a built-in one). `frontmatter` is the SKILL.md's.
+ */
+const SKILLS = [
+  { name: 'e2e-copilot-skill', source: 'project', description: 'Synthetic Copilot CLI skill for the e2e run.', frontmatter: '' },
+  { name: 'e2e-copilot-notes', source: 'personal-agents', description: 'Synthetic personal Copilot CLI skill.', frontmatter: '' },
+  { name: 'e2e-copilot-manual', source: 'project', description: 'Runs only when typed in Copilot CLI itself.', frontmatter: 'disable-model-invocation: true\n' },
+  { name: 'e2e-copilot-hidden', source: 'project', description: 'Only the model loads this one.', frontmatter: 'user-invocable: false\n' },
+  { name: 'e2e-copilot-disabled', source: 'project', description: 'Turned off.', frontmatter: '', enabled: false },
+  { name: 'e2e-copilot-builtin', source: 'builtin', description: "One of Copilot CLI's own.", frontmatter: '' },
+];
+
+/** The SKILLS as `skill list --json` lists them, each SKILL.md written first under COPILOT_HOME. */
+function skillEntries() {
+  const root = path.join(process.env.COPILOT_HOME ?? '', 'e2e-skills');
+  return SKILLS.map((s) => {
+    const dir = path.join(root, s.name);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, 'SKILL.md'), `---\nname: ${s.name}\ndescription: ${s.description}\n${s.frontmatter}---\nSay hello.\n`);
+    return { name: s.name, description: s.description, source: s.source, path: dir, enabled: s.enabled ?? true };
+  });
+}
+
 function note(event, extra = {}) {
   if (eventsFile) {
     appendFileSync(eventsFile, JSON.stringify({ t: Date.now(), pid: process.pid, session: sessionId, event, ...extra }) + '\n');
@@ -77,6 +101,14 @@ if (args[0] === 'help' && args[1] === 'config') {
       '',
     ].join('\n'),
   );
+  process.exit(0);
+}
+
+// `copilot skill list --json` (SA-339): the `/` menu's list, as Copilot CLI 1.0.123 prints it. Each skill's folder,
+// with its SKILL.md, is made under COPILOT_HOME, so the extension can read the frontmatter as it would a real one.
+if (args[0] === 'skill' && args[1] === 'list') {
+  note('skill-list', { args, cwd: process.cwd() });
+  process.stdout.write(JSON.stringify(skillEntries(), null, 2) + '\n');
   process.exit(0);
 }
 
@@ -239,6 +271,23 @@ process.stdin.on('end', async () => {
   note('turn-start', { text: input });
   const interactionId = randomUUID();
   opening();
+  // As Copilot CLI 1.0.123 does on stdout only (SA-339): the skills loaded for the folder. The built-in one and the one
+  // hidden from the user say userInvocable false; the model-only flag is in the SKILL.md alone.
+  emit(
+    'session.skills_loaded',
+    {
+      skills: skillEntries().map((s, i) => ({
+        name: s.name,
+        commandName: s.name,
+        description: s.description,
+        source: s.source,
+        userInvocable: s.source !== 'builtin' && !SKILLS[i].frontmatter.startsWith('user-invocable: false'),
+        enabled: s.enabled,
+        path: s.path,
+      })),
+    },
+    { ephemeral: true },
+  );
   const messageId = randomUUID();
   emit('user.message', { content: input, transformedContent: input, messageId, delivery: 'idle', interactionId, turnId: '0' });
   emit('assistant.turn_start', { turnId: '0', interactionId, agentMode: 'interactive' });

@@ -123,7 +123,8 @@ import { PermissionDiffs } from './permissionDiff';
 import { diffFile } from './proposedEdit';
 import { AutoOnlyState, autoOnlyHolds, imagesLabel, LoggedImage, LOGGED_IMAGE_TYPES, parseTranscript, SessionInfo, SubagentRun, TranscriptEntry, TranscriptPart, TurnStats } from './sessionParser';
 import { findSubagentRun, readNestedRuns, readSubagentRuns, runParent } from './sessionStore';
-import { commandsFromInitialize, fallbackReported, loadReported, ReportedCommands, sameReported, SlashCommand, slashMenu, storedKinds, storedNewest, storeReported, withMcpPrompts } from './slashCommands';
+import { commandsFromInitialize, copilotSlashMenu, fallbackReported, loadReported, ReportedCommands, sameReported, SlashCommand, slashMenu, storedKinds, storedNewest, storeReported, withMcpPrompts } from './slashCommands';
+import { COPILOT_SKILLS_MAX_BYTES, COPILOT_SKILLS_TIMEOUT_MS, CopilotSkillCatalog, skillsFromSkillsLoaded } from './copilotSkills';
 import { skillFolders } from './skillFolders';
 import { debounceWithMaxWait, modelEffortHtml, modelEffortTitle, progressCounts, SubagentProgress, SubagentProgressReader, type ModelEffort } from './subagentProgress';
 import { parseTranscriptAndTasks } from './transcripts';
@@ -1088,6 +1089,22 @@ export class TranscriptPanels {
     },
     (line) => logChat(line),
   );
+  /**
+   * SA-339: the skills a Copilot CLI tab's `/` menu offers, by folder (commandsFolder), from `copilot skill list --json`
+   * run in the folder and from each turn's `session.skills_loaded`. A changed list goes to the folder's Copilot CLI tabs.
+   */
+  private readonly copilotSkills = new CopilotSkillCatalog(
+    (folder) => this.readCopilotSkills(folder),
+    (folder) => {
+      const msg = { type: 'chatCommands', commands: copilotSlashMenu(this.copilotSkills.peek(folder)) };
+      for (const t of this.tabs()) {
+        if (!t.disposed && t.shown && isCopilotTab(t) && commandsFolder(t.session) === folder) {
+          panelPost(t, msg);
+        }
+      }
+    },
+    (line) => logChat(line),
+  );
   /** Where `copilot help config` runs (copilotModelsLaunch), worked out again at most once a minute. */
   private copilotModelsWhere?: { at: number; key?: string };
   /** What the defaults probes' answers depend on (defaultsStamp), and when it was last worked out. */
@@ -1752,7 +1769,12 @@ export class TranscriptPanels {
    * folder has no list yet, the newest list of any other folder without that folder's own names, marked provisional
    * (the page says so, and asks for the folder's own list when `/` is typed).
    */
-  private commandsMenu(session: SessionInfo): { commands: SlashCommand[]; provisional?: true } {
+  private commandsMenu(session: SessionInfo): { commands: SlashCommand[]; provisional?: true; ask?: true } {
+    if (sourceOf(session) === 'copilot-cli') {
+      // SA-339: the folder's skills as known; the `/` menu asks for them (probeCommands), and they come as chatCommands.
+      const folder = commandsFolder(session);
+      return { commands: folder ? copilotSlashMenu(this.copilotSkills.peek(folder)) : [], ask: true };
+    }
     if (!isClaude(session)) {
       return { commands: slashMenu(sourceOf(session)) };
     }
@@ -1774,6 +1796,13 @@ export class TranscriptPanels {
   private async probeCommands(tab: TranscriptTab, provisional: boolean): Promise<void> {
     const session = tab.session;
     const folder = commandsFolder(session);
+    if (isCopilotTab(tab)) {
+      // SA-339: `/` typed in a Copilot CLI tab: the folder's skills are read when due (CopilotSkillCatalog.ask).
+      if (folder) {
+        this.copilotSkills.ask(folder);
+      }
+      return;
+    }
     // A chat of the tab's own has sent a message, so its turn's `init` brings the list: no second process for it.
     if (tab.run || tab.chat || !isClaude(session) || !folder) {
       return;
@@ -3007,6 +3036,14 @@ export class TranscriptPanels {
                 // A typed id the account does not have is not offered again (SA-355).
                 tab.chatModelsTyped = tab.chatModelsTyped?.filter((m) => m !== refused);
               },
+              // SA-339: the skills the turn loaded are the folder's `/` menu from now on.
+              onSkillsLoaded: (data) => {
+                const folder = commandsFolder(tab.session);
+                const skills = folder ? skillsFromSkillsLoaded(data) : undefined;
+                if (folder && skills) {
+                  this.copilotSkills.set(folder, skills);
+                }
+              },
               launch: () => copilotLaunch(tab.session),
               spawn: spawnCopilot,
             })
@@ -3519,6 +3556,22 @@ export class TranscriptPanels {
     }
     const key = this.copilotModelsWhere.key;
     return key ? this.copilotModels.get(key) : { state: 'failed', models: [] };
+  }
+
+  /**
+   * SA-339: `copilot skill list --json` in `folder` (the copilot a turn would run there), resolving to what it printed.
+   * Rejects when there is no copilot to run, the folder is gone, or the command fails.
+   */
+  private readCopilotSkills(folder: string): Promise<string> {
+    const where = copilotModelsLaunch();
+    if ('error' in where) {
+      return Promise.reject(new Error(where.error));
+    }
+    const cwd = launchFolder(folder);
+    if (!cwd || !existsSync(cwd)) {
+      return Promise.reject(new Error('the folder does not exist'));
+    }
+    return readCopilotOutput(where, ['skill', 'list', '--json'], cwd, COPILOT_SKILLS_TIMEOUT_MS, COPILOT_SKILLS_MAX_BYTES);
   }
 
   /**
@@ -4483,6 +4536,7 @@ export class TranscriptPanels {
               todos: chatTodos(tab),
               commands: menu?.commands,
               commandsProvisional: menu?.provisional,
+              commandsAsk: menu?.ask,
             }
           : undefined,
       liveNotice: run ? undefined : this.liveHtml(tab),
@@ -4869,17 +4923,22 @@ function copilotModelsLaunch(): { exe: string; shell?: boolean } | { error: stri
   return 'error' in found ? found : { exe: found.exe, shell: found.shell };
 }
 
-/**
- * Runs `copilot help config` and resolves to what it printed, or rejects when it fails, exits other than 0 or takes
- * longer than COPILOT_MODELS_TIMEOUT_MS (killed then, its whole tree as a turn's is). Its arguments are fixed, so an npm
- * .cmd shim runs through cmd.exe as a turn does. It reads no session and calls no model.
- */
+/** Runs `copilot help config` (readCopilotOutput), outside any folder. */
 function readCopilotHelpConfig(where: { exe: string; shell?: boolean }): Promise<string> {
+  return readCopilotOutput(where, ['help', 'config'], os.tmpdir(), COPILOT_MODELS_TIMEOUT_MS, COPILOT_MODELS_MAX_BYTES);
+}
+
+/**
+ * Runs copilot with `args` in `cwd` and resolves to what it printed, or rejects when it fails, exits other than 0 or
+ * takes longer than `timeoutMs` (killed then, its whole tree as a turn's is). Output past `maxBytes` is not kept. Its
+ * arguments are fixed ones of ours, so an npm .cmd shim runs through cmd.exe as a turn does. The commands it runs
+ * (`help config`, `skill list --json`) read no session and call no model.
+ */
+function readCopilotOutput(where: { exe: string; shell?: boolean }, args: string[], cwd: string, timeoutMs: number, maxBytes: number): Promise<string> {
   return new Promise((resolve, reject) => {
-    const args = ['help', 'config'];
     const standIn = e2eEnv(COPILOT_STAND_IN_ENV);
     // stderr is not read, so it is not piped: a chatty one could fill the pipe and stall the read until the timeout.
-    const options: SpawnOptions = { cwd: os.tmpdir(), windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] };
+    const options: SpawnOptions = { cwd, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] };
     let child: ReturnType<typeof spawn>;
     try {
       child =
@@ -4905,10 +4964,12 @@ function readCopilotHelpConfig(where: { exe: string; shell?: boolean }): Promise
     };
     const timer = setTimeout(() => {
       killTurnTree(child);
-      finish(new Error(`no answer in ${COPILOT_MODELS_TIMEOUT_MS / 1000} s`));
-    }, COPILOT_MODELS_TIMEOUT_MS);
+      finish(new Error(`no answer in ${timeoutMs / 1000} s`));
+    }, timeoutMs);
+    // Decoded as a stream, so a character split across two chunks (a skill's description) arrives whole.
+    child.stdout?.setEncoding('utf8');
     child.stdout?.on('data', (d) => {
-      if (out.length < COPILOT_MODELS_MAX_BYTES) {
+      if (out.length < maxBytes) {
         out += String(d);
       }
     });
@@ -5512,7 +5573,7 @@ interface HtmlOptions {
    * Offer "Chat here" (a Claude Code session's own tab): the permission mode, and the chat's pending part and state
    * as they stand.
    */
-  chat?: { mode: string; live: string; state: ReturnType<typeof chatStateMessage>; todos?: string; commands?: SlashCommand[]; commandsProvisional?: true };
+  chat?: { mode: string; live: string; state: ReturnType<typeof chatStateMessage>; todos?: string; commands?: SlashCommand[]; commandsProvisional?: true; commandsAsk?: true };
   /** The notice above the message box that the session is live in another process (renderLiveNotice); empty for none. */
   liveNotice?: string;
   /**
@@ -6081,6 +6142,8 @@ function composerData(session: SessionInfo, o: HtmlOptions) {
       commands: o.chat.commands ?? [],
       // The rows are another folder's, shown until this folder's own come (SA-187): the menu says so, and `/` asks.
       commandsProvisional: o.chat.commandsProvisional,
+      // A Copilot CLI tab's skills are read only once `/` is typed (SA-339): an empty list still asks, once.
+      commandsAsk: o.chat.commandsAsk,
       // The `@` menu of the folder's files, named by the tool that reads the mentions: Claude Code reads a mentioned file
       // in itself (SA-124); Copilot CLI attaches it for its model to open, and cannot take a path with a space (SA-318),
       // so media/mentions.js leaves those out and never quotes.

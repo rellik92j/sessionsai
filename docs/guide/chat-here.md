@@ -369,7 +369,13 @@ Use the arrow keys and Enter or Tab, or click, to put a command in place of what
 - Once a folder's list is known, it is remembered, also in new windows, and each message a chat sends brings it up to date. Before the first message, the list shows the remembered one straight away, and the first time you open it for that folder in a window it is checked in the background, so a skill you have added since shows within a few seconds, without sending anything.
 - Before a folder's first message, the skills of your installed Claude Code plugins (`/plugin:skill`) are already marked as skills, as are your own, your project's and the skills claude.ai syncs for you, so a `/` later in the message offers them too.
 - Commands Claude Code marks as terminal commands are marked "terminal": some still work here, and the others say so in the reply.
-- Copilot CLI sessions have no list.
+
+### In a Copilot CLI session
+
+GitHub Copilot CLI runs no slash command sent from Chat here, so the list has your skills only: your project's and your own, each marked as a skill. Copilot loads a skill you name in the message, at the start or later on, as in "tidy this up following /my-style". It's Copilot's model that loads it, not a command that runs, so the reply decides how it follows it.
+
+- Left out: Copilot CLI's built-in skills, skills turned off in its settings, and skills whose `SKILL.md` says `disable-model-invocation: true` (Copilot runs those only when you type them in its own terminal) or `user-invocable: false`.
+- The first time you type `/` in a folder, Copilot CLI is asked for the list in the background, without starting a session or sending anything, and the menu opens within a few seconds. Each message a chat sends brings the list up to date, and after ten minutes the next `/` asks again, so a skill you add shows. If Copilot CLI cannot be asked, there is no list, and the **SessionsAI Chat** output channel says why.
 
 ## @-mentions: the @ menu
 
