@@ -1742,6 +1742,23 @@ const copilotUsers = (ctx) =>
     .filter((l) => l.includes('"type":"user.message"'))
     .map((l) => JSON.parse(l).data.content);
 const starts = (ctx) => events(ctx.s, ctx.id).filter((e) => e.event === 'start');
+/**
+ * The chat bar after a turn. The long-lived runtime (SA-395) is still up between turns, as a Claude Code chat's process
+ * is, so the bar says "Ready · Last turn …"; with a process per message it says "Last turn …".
+ */
+const LAST_TURN = /^(Ready · )?Last turn \d/;
+/** The tool modes need the runtime's permission answers to show: a message with "edit" makes the stand-in ask for a write. */
+const toolNotes = (ctx, id = ctx.id) => events(ctx.s, id).filter((e) => e.event === 'tool');
+/** Makes the stand-in's runtime report protocol `version`, so the chat falls back to a process per message, for `fn`. */
+async function withRuntimeProtocol(ctx, version, fn) {
+  const file = path.join(ctx.s.copilot, 'e2e-runtime-protocol.txt');
+  writeFileSync(file, String(version));
+  try {
+    return await fn();
+  } finally {
+    rmSync(file, { force: true });
+  }
+}
 const toastText = (ctx) => ctx.page.locator('.notifications-toasts .notification-toast').allTextContents().then((t) => t.join('\n'));
 
 // ---------- Continue in terminal and back (SA-218) ----------
@@ -2264,7 +2281,7 @@ const COPILOT_SCENARIOS = [
       assert(!(await liveText(ctx)).includes(LAST_LINE), 'the whole reply showed at once instead of streaming in');
       assert(/Copilot is working/.test(await chatState(ctx)), `the chat bar says "${await chatState(ctx)}"`);
       await waitFor('the finished reply in the logged conversation', () => logged(ctx, LAST_LINE), 30_000);
-      await waitFor('the chat bar to show the last turn', async () => /^Last turn \d/.test(await chatState(ctx)));
+      await waitFor('the chat bar to show the last turn', async () => LAST_TURN.test(await chatState(ctx)));
       await waitFor('the pending part to empty', async () => !(await liveText(ctx)).includes(LAST_LINE));
     },
   },
@@ -2316,9 +2333,10 @@ const COPILOT_SCENARIOS = [
       await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
       await send(await transcript(ctx), 'And twelve more.');
       await waitFor('the second turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 2, 30_000);
+      // SA-395: both turns go to one long-lived runtime process, which resumed the session once, for the first.
       const [a, b] = starts(ctx);
-      assert(a && b && a.pid !== b.pid, 'each message was not its own process');
-      assert(a.args[0] === `--resume=${ctx.id}` && b.args[0] === a.args[0], `the turns resumed ${a.args[0]} and ${b?.args[0]}`);
+      assert(a && b && a.runtime && a.pid === b.pid, `the turns ran in ${JSON.stringify([a, b].map((s) => s && { pid: s.pid, runtime: s.runtime }))}`);
+      assert(a.args[0] === `--resume=${ctx.id}` && !b.args.some((x) => x.startsWith('--resume')), `the turns started with ${JSON.stringify([a.args, b.args])}`);
       const users = copilotUsers(ctx);
       assert(JSON.stringify(users.slice(-2)) === JSON.stringify(['Tell me twelve lines.', 'And twelve more.']), `the session log has ${JSON.stringify(users)}`);
       await waitFor('both prompts in the logged conversation', async () => (await logged(ctx, 'Tell me twelve lines.')) && (await logged(ctx, 'And twelve more.')), 15_000);
@@ -2355,11 +2373,11 @@ const COPILOT_SCENARIOS = [
       await waitFor('the first prompt in the logged conversation', () => logged(made, first), 15_000);
       await waitFor('the tab to be titled by the first prompt', async () => (await tab(made).count()) === 1, 10_000);
       await sidebar(made);
-      // The second message resumes the session the first one started.
+      // The second message goes on in the session the first one started, in the same runtime process (SA-395).
       await send(await transcript(made), 'And a second message.');
       await waitFor('the second turn to end', () => events(ctx.s, made.id).filter((e) => e.event === 'turn-end').length === 2, 30_000);
       const turns = events(ctx.s, made.id).filter((e) => e.event === 'start');
-      assert(turns.length === 2 && turns[1].args[0] === `--resume=${made.id}`, `the turns started with ${JSON.stringify(turns.map((t) => t.args))}`);
+      assert(turns.length === 2 && turns[1].session === made.id && turns[1].pid === turns[0].pid && !turns[1].newSession, `the turns started with ${JSON.stringify(turns)}`);
       const users = copilotUsers(made);
       assert(JSON.stringify(users) === JSON.stringify([first, 'And a second message.']), `the new session's log has ${JSON.stringify(users)}`);
       await waitFor('both prompts in the logged conversation', async () => (await logged(made, first)) && (await logged(made, 'And a second message.')), 15_000);
@@ -2385,13 +2403,15 @@ const COPILOT_SCENARIOS = [
       );
       await pickChatOption(await newCopilotSessionTab(ctx), 'model', 'e2e-model-two');
       await waitFor('the model chip to show the pick', async () => (await chatPicker(await newCopilotSessionTab(ctx), 'model')).value === 'e2e-model-two', 5_000);
-      const first = 'Start a Copilot session on a picked model.';
+      // "edit" makes the stand-in ask for a write, which Allow edits lets run (SA-395: the chat answers it by the mode).
+      const first = 'Start a Copilot session on a picked model and edit a file.';
       await send(await newCopilotSessionTab(ctx), first);
       const start = await waitFor('a copilot turn with no --resume', () => events(ctx.s).find((e) => e.i >= since && e.event === 'start'), 15_000);
       assert(!start.args.some((a) => a.startsWith('--resume')), `started with ${JSON.stringify(start.args)}`);
-      assert(start.args.includes('--allow-tool=write'), `the mode did not apply: ${JSON.stringify(start.args)}`);
       assert(start.args.at(-1) === '--model=e2e-model-two', `the model did not apply: ${JSON.stringify(start.args)}`);
       const made = { ...ctx, id: start.session, title: first };
+      const tool = await waitEvent(ctx.s, made.id, 'tool', undefined, 15_000);
+      assert(tool.allowed === true, `the mode did not apply: the write was answered ${tool.answer}`);
       await waitEvent(ctx.s, made.id, 'turn-end', undefined, 30_000);
       await waitFor('the tab to become the new session', () => frameWith(ctx.page, `body[data-session="copilot-cli:${made.id}"] #composer`, 'the new session tab', 1_000).then(Boolean, () => false), 20_000, 300);
       const p = await chatPicker(await transcript(made), 'model');
@@ -2411,12 +2431,16 @@ const COPILOT_SCENARIOS = [
       const { pid } = starts(ctx)[0];
       await click(ctx, '#chat-stop');
       await waitFor('the chat bar to say the turn stopped', async () => /Last turn stopped/.test(await chatState(ctx)), 10_000);
-      await waitFor("the turn's process to be gone", () => pidGone(pid), 10_000);
+      // SA-395: Stop asks the runtime to abort the turn; the runtime itself stays up for the next message.
+      const aborted = await waitEvent(ctx.s, ctx.id, 'aborted', undefined, 10_000);
+      assert(aborted.taken === true && aborted.pid === pid, `the abort: ${JSON.stringify(aborted)}`);
+      assert(!pidGone(pid), 'Stop ended the runtime');
       assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-end'), 'the turn ran to its end after Stop');
       assert(!logText(ctx.s, ctx.id, COPILOT).includes(LAST_LINE), 'the reply ran to the end after Stop');
-      // The chat goes on: the next message is a new turn.
+      // The chat goes on: the next message is a new turn, in the same process.
       await send(await transcript(ctx), 'Tell me twelve lines again.');
       await waitFor('a new turn to start', () => starts(ctx).length === 2, 10_000);
+      assert(starts(ctx)[1].pid === pid, 'the next turn started another process');
     },
   },
   {
@@ -2462,7 +2486,9 @@ const COPILOT_SCENARIOS = [
       // Both come back, the one that was running first, as they were typed.
       const both = `${held}\n\n${queued}`;
       await waitFor('both messages to come back to the box', async () => (await composerText(ctx)) === both, 10_000);
-      await waitFor("the turn's process to be gone", () => pidGone(pid), 10_000);
+      // SA-395: the runtime aborts the turn before it takes the message, and stays up.
+      const aborted = await waitEvent(ctx.s, ctx.id, 'aborted', undefined, 10_000);
+      assert(aborted.taken === false && aborted.pid === pid && !pidGone(pid), `the abort: ${JSON.stringify(aborted)}`);
       await waitFor('the chat bar to say the turn stopped', async () => /Last turn stopped/.test(await chatState(ctx)), 10_000);
       const live = await liveText(ctx);
       assert(!live.includes(held) && !live.includes(queued), `the pending part still shows a message: ${JSON.stringify(live)}`);
@@ -2635,21 +2661,22 @@ const COPILOT_SCENARIOS = [
       assert(shown.value === 'read' && shown.name === 'Tool permissions: Read only', `read only is not the default: ${JSON.stringify(shown)}`);
       // Copilot CLI has the permission, model (SA-334) and effort (SA-338) pickers.
       assert(!!(await frame.$('#chat-model')) && !!(await frame.$('#chat-effort')), 'a Copilot CLI tab has no model or no effort picker');
-      // Allow edits: the call runs.
+      // Allow edits: the call runs. SA-395: the runtime asks the chat, which answers by the mode.
       await pickChatOption(frame, 'mode', 'edits');
       await send(frame, 'Make an edit.');
       const first = await waitEvent(ctx.s, ctx.id, 'start');
-      assert(first.args.includes('--allow-tool=write') && !first.args.includes('--allow-all-tools'), `started with ${JSON.stringify(first.args)}`);
+      assert(first.runtime, `started with ${JSON.stringify(first)}`);
       const allowed = await waitEvent(ctx.s, ctx.id, 'tool');
-      assert(allowed.allowed === true, 'the edit was declined with Allow edits');
+      assert(allowed.allowed === true, `the edit was answered ${allowed.answer} with Allow edits`);
       await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
-      // Read only: the same call is declined, and the tab says what would let it run.
+      // Read only: the same call is declined, in the same process, and the tab says what would let it run.
       await pickChatOption(await transcript(ctx), 'mode', 'read');
       await send(await transcript(ctx), 'Make an edit again.');
       await waitFor('a second turn', () => starts(ctx).length === 2, 10_000);
-      assert(!starts(ctx)[1].args.some((a) => a.startsWith('--allow')), `read only started with ${JSON.stringify(starts(ctx)[1].args)}`);
+      assert(starts(ctx)[1].pid === first.pid, 'the mode change started another process');
       await waitFor('the declined call to be noted in the tab', async () => /Declined apply_patch.*"Allow edits"/.test(await liveText(ctx)), 10_000);
-      assert(events(ctx.s, ctx.id).filter((e) => e.event === 'tool')[1]?.allowed === false, 'the edit ran in read only');
+      const declined = toolNotes(ctx)[1];
+      assert(declined?.allowed === false && declined.answer === 'user-not-available', `the edit in read only: ${JSON.stringify(declined)}`);
     },
   },
   {
@@ -2663,8 +2690,8 @@ const COPILOT_SCENARIOS = [
       assert((await chatPicker(frame, 'mode')).value === 'read', 'read only is not the default');
       const shown = await pickModeAndSendAtOnce(frame, 'edits', 'Make an edit.');
       assert(shown === 'edits', `right after the pick the chip showed ${shown}`);
-      const first = await waitEvent(ctx.s, ctx.id, 'start');
-      assert(first.args.includes('--allow-tool=write'), `started with ${JSON.stringify(first.args)}`);
+      const tool = await waitEvent(ctx.s, ctx.id, 'tool', undefined, 15_000);
+      assert(tool.allowed === true, `the write was answered ${tool.answer}: the turn did not run in Allow edits`);
       assert((await chatPicker(await transcript(ctx), 'mode')).value === 'edits', 'the chip left Allow edits');
       await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
     },
@@ -2721,10 +2748,14 @@ const COPILOT_SCENARIOS = [
         await chatHere(frame);
         await send(frame, 'Hello before the terminal.');
         await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
-        await waitFor('the turn to be over in the tab', async () => /^Last turn \d/.test(await chatState(ctx)), 10_000);
+        await waitFor('the turn to be over in the tab', async () => LAST_TURN.test(await chatState(ctx)), 10_000);
         await (await transcript(ctx)).fill('#composer-input', kept);
         const resumed = await copilotToTerminal(ctx);
         assert(!resumed.argv.includes('--model'), `a model was passed: ${JSON.stringify(resumed.argv)}`);
+        // SA-395: the tab's runtime was shut down first, so only the terminal has the session.
+        const runtime = starts(ctx)[0].pid;
+        await waitEvent(ctx.s, ctx.id, 'exit', (e) => e.pid === runtime, 10_000);
+        await waitFor('the runtime to be gone', () => pidGone(runtime), 10_000);
         assert(!(await ctx.page.locator('.monaco-dialog-box').count()), 'a modal asked between turns');
         assert((await composerText(ctx)) === kept, `the box holds "${await composerText(ctx)}"`);
         assert((await copilotTerminalTab(ctx).count()) === 1, 'no terminal tab named for GitHub Copilot CLI');
@@ -2851,10 +2882,10 @@ const COPILOT_SCENARIOS = [
       assert(one.selected && /\(last used\)/.test(one.text) && one.detail === 'e2e-model-one', `the last model's entry: ${JSON.stringify(one)}`);
       assert(entries.every((e) => !e.disabled), `an entry cannot be picked: ${JSON.stringify(entries)}`);
       assert(events(ctx.s).some((e) => e.event === 'help'), 'help config was not read');
-      // Nothing picked: the last model goes.
+      // Nothing picked: the last model goes. SA-395: the resumed session is on it already, so the runtime is not told again.
       await send(await transcript(ctx), 'Tell me twelve lines.');
       const first = await waitEvent(ctx.s, ctx.id, 'start');
-      assert(first.args.at(-1) === '--model=e2e-model-one', `started with ${JSON.stringify(first.args)}`);
+      assert(first.model === 'e2e-model-one' && !first.args.some((a) => a.startsWith('--model')), `started with ${JSON.stringify(first)}`);
       await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
       // Another model, with the chat in the tab: the next message runs on it.
       await pickChatOption(await transcript(ctx), 'model', 'e2e-model-two');
@@ -3093,30 +3124,65 @@ const COPILOT_SCENARIOS = [
   {
     // SA-338: a level Copilot CLI refuses. With no model picked, the stand-in runs on its own default, Auto, and refuses
     // any level as Copilot CLI 1.0.123 does (plain text on stderr, exit 1, the message not taken). The tab says so, the
-    // message goes back to the box, the chip goes back to Default, and sending again passes no level and works.
+    // message goes back to the box, the chip goes back to Default, and sending again passes no level and works. Only a
+    // process per message refuses it: the runtime (SA-395) takes Auto and drops the level, so this runs in the fallback.
     name: 'copilot-effort-refused',
     source: COPILOT,
     prompt: 'E2E Copilot a refused effort',
+    run: (ctx) => withRuntimeProtocol(ctx, 5, () => effortRefused(ctx)),
+  },
+  {
+    // SA-395: a Copilot CLI whose runtime speaks a protocol version Chat here has not been tested with. The tab says so
+    // once, the runtime goes, and every message runs in a process of its own, as before the runtime, resuming the session.
+    name: 'copilot-runtime-fallback',
+    source: COPILOT,
+    prompt: 'E2E Copilot runtime protocol not tested',
     async run(ctx) {
-      const text = 'Try a level Auto refuses.';
-      const frame = await openTranscript(ctx);
-      await chatHere(frame);
-      await pickChatOption(await transcript(ctx), 'effort', 'medium');
-      await waitFor('the chip to show Medium', async () => (await chatPicker(await transcript(ctx), 'effort')).name === 'Effort: Medium', 5_000);
-      await send(await transcript(ctx), text);
-      await waitEvent(ctx.s, ctx.id, 'effort-refused', (e) => e.effort === 'medium', 10_000);
-      await waitFor('the error in the tab', async () => /Copilot CLI refused the reasoning effort medium/.test(await liveText(ctx)), 10_000);
-      await waitFor('the message back in the box', async () => (await composerText(ctx)) === text, 5_000);
-      await waitFor('the chip back on Default', async () => (await chatPicker(await transcript(ctx), 'effort')).name === 'Effort: Default', 5_000);
-      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-start'), 'the refused turn took the message');
-      await (await transcript(ctx)).press('#composer-input', 'Enter');
-      await waitFor('a second turn', () => starts(ctx).length === 2, 10_000);
-      assert(!starts(ctx)[1].args.some((a) => a.startsWith('--reasoning-effort')), `started with ${JSON.stringify(starts(ctx)[1].args)}`);
-      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 30_000);
-      assert(copilotUsers(ctx).at(-1) === text, `the log has ${JSON.stringify(copilotUsers(ctx).at(-1))}`);
+      await withRuntimeProtocol(ctx, 5, async () => {
+        const since = eventMark(ctx);
+        const frame = await openTranscript(ctx);
+        await chatHere(frame);
+        await send(frame, 'Tell me twelve lines.');
+        const rt = await waitFor('the runtime to start', () => events(ctx.s).find((e) => e.i >= since && e.event === 'runtime-start'), 15_000);
+        assert(rt.protocolVersion === 5 && rt.args.includes('--headless'), `the runtime: ${JSON.stringify(rt)}`);
+        const first = await waitEvent(ctx.s, ctx.id, 'start', undefined, 15_000);
+        assert(!first.runtime && first.pid !== rt.pid, `the first turn ran in ${JSON.stringify(first)}`);
+        assert(JSON.stringify(first.args) === JSON.stringify([`--resume=${ctx.id}`, '--output-format', 'json', '--stream', 'on']), `started with ${JSON.stringify(first.args)}`);
+        const FALLBACK = /speaks version 5 of its runtime protocol, which Chat here has not been tested with, so each message runs in a Copilot CLI process of its own/;
+        await waitFor('the tab to say why', async () => FALLBACK.test(await liveText(ctx)), 10_000);
+        await waitFor('the runtime to be gone', () => pidGone(rt.pid), 10_000);
+        await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+        await waitFor('the chat bar to show the last turn, with no process up', async () => /^Last turn \d/.test(await chatState(ctx)), 10_000);
+        // The second message is a process of its own too, and no runtime is tried again.
+        await send(await transcript(ctx), 'And twelve more.');
+        await waitFor('the second turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 2, 30_000);
+        const [a, b] = starts(ctx);
+        assert(!b.runtime && b.pid !== a.pid && b.args[0] === `--resume=${ctx.id}`, `the second turn: ${JSON.stringify(b)}`);
+        assert(events(ctx.s).filter((e) => e.i >= since && e.event === 'runtime-start').length === 1, 'the runtime was tried again');
+      });
     },
   },
 ];
+
+/** copilot-effort-refused's body, run in the per-message fallback. */
+async function effortRefused(ctx) {
+  const text = 'Try a level Auto refuses.';
+  const frame = await openTranscript(ctx);
+  await chatHere(frame);
+  await pickChatOption(await transcript(ctx), 'effort', 'medium');
+  await waitFor('the chip to show Medium', async () => (await chatPicker(await transcript(ctx), 'effort')).name === 'Effort: Medium', 5_000);
+  await send(await transcript(ctx), text);
+  await waitEvent(ctx.s, ctx.id, 'effort-refused', (e) => e.effort === 'medium', 10_000);
+  await waitFor('the error in the tab', async () => /Copilot CLI refused the reasoning effort medium/.test(await liveText(ctx)), 10_000);
+  await waitFor('the message back in the box', async () => (await composerText(ctx)) === text, 5_000);
+  await waitFor('the chip back on Default', async () => (await chatPicker(await transcript(ctx), 'effort')).name === 'Effort: Default', 5_000);
+  assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-start'), 'the refused turn took the message');
+  await (await transcript(ctx)).press('#composer-input', 'Enter');
+  await waitFor('a second turn', () => starts(ctx).length === 2, 10_000);
+  assert(!starts(ctx)[1].args.some((a) => a.startsWith('--reasoning-effort')), `started with ${JSON.stringify(starts(ctx)[1].args)}`);
+  await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 30_000);
+  assert(copilotUsers(ctx).at(-1) === text, `the log has ${JSON.stringify(copilotUsers(ctx).at(-1))}`);
+}
 
 /**
  * A Copilot CLI session whose folder name has a `&`, which Windows allows. Its id is that name, and cmd.exe would run

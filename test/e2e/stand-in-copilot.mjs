@@ -319,7 +319,8 @@ process.stdin.on('end', async () => {
  *
  * Notes: `runtime-start` (once per process), then per message `start` with `runtime: true` and `args` written as the
  * per-message flags the turn's requests amount to (`--resume=<id>` when the turn resumed the session, `--model=` and
- * `--reasoning-effort=` when it set them), so the scenarios read both modes alike; `turn-start`, `tool` (allowed: the
+ * `--reasoning-effort=` when it set them), so the scenarios read both modes alike, and `model`, the model the turn runs
+ * on; `turn-start`, `tool` (allowed: the
  * chat's answer to the write's permission request), `turn-end` for a turn that ran to its end, `aborted` for one
  * session.abort ended, `model-refused`, and `exit` when the runtime is shut down. A killed runtime notes nothing more.
  */
@@ -384,7 +385,7 @@ async function runtimeMain() {
   async function runTurn(prompt) {
     const model = current?.model ?? modelOfLog();
     const flags = [...pending.filter((a) => a.startsWith('--resume=')), '--output-format', 'json', '--stream', 'on', ...pending.filter((a) => !a.startsWith('--resume='))];
-    note('start', { args: flags, runtime: true, session: sid, ...(pending.newSession ? { newSession: true } : {}) });
+    note('start', { args: flags, runtime: true, model, session: sid, ...(pending.newSession ? { newSession: true } : {}) });
     pending = [];
     aborted = false;
     if (REFUSED_MODELS.includes(model)) {

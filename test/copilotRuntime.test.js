@@ -326,6 +326,41 @@ test('ending the chat detaches the session and shuts the runtime down; one that 
   }
 });
 
+test('Stop It Now (Resume, Continue in terminal) and closing the tab mid-turn, or while starting, leave no runtime running', async () => {
+  const runtime = () =>
+    fakeRuntime({
+      ...ready,
+      'session.resume': {},
+      'session.send': {},
+      'session.abort': (p, c) => (setImmediate(() => c.event({ type: 'session.idle', data: { aborted: true } })), { success: true }),
+      'session.detach': { success: true },
+      'runtime.shutdown': (p, c) => (setImmediate(() => c.emit('exit', 0, null)), null),
+    });
+  for (const how of ['stopNow', 'dispose']) {
+    const child = runtime();
+    const { chat } = makeChat(child);
+    chat.send('long one');
+    await settle();
+    child.event({ type: 'user.message', id: 'rec-u', data: { content: 'long one' } });
+    let ended = false;
+    void (how === 'stopNow' ? chat.stopNow() : chat.dispose(0)).then(() => (ended = true));
+    await settle(12);
+    assert.deepEqual(child.methods().slice(-3), ['session.abort', 'session.detach', 'runtime.shutdown'], how);
+    assert.equal(child.killed, 0, `${how}: it shut down by itself`);
+    assert.ok(ended && !chat.active && chat.pid === undefined, `${how}: nothing holds the session`);
+  }
+  // Still starting: the runtime is killed at once, since nothing was sent.
+  const starting = fakeRuntime({ connect: 'hang' });
+  const { chat } = makeChat(starting);
+  chat.send('early');
+  await settle();
+  let ended = false;
+  void chat.stopNow().then(() => (ended = true));
+  await settle();
+  assert.equal(starting.killed, 1);
+  assert.ok(ended && !chat.active);
+});
+
 test('the runtime dying mid-turn ends the turn with an error; the next message starts a new one', async () => {
   const procs = [];
   const spawn = () => {
