@@ -127,7 +127,11 @@ Windows is where it has been run. The harness has a POSIX terminal stub too, but
   installed extension (`e2eEnv` in `src/e2eEnv.ts`). A script that loads it any other way gets the real `claude` and
   `copilot`, the system's file manager for Reveal Log, and the system's managed settings.
 - **The clipboard** is the real one. `copied(ctx, copy)` in `harness.mjs` empties it, runs the step that copies, and
-  reads it back in VS Code's main process (`ctx.app`, Playwright's Electron app).
+  reads it back in VS Code's main process (`ctx.app`, Playwright's Electron app). It is shared with every other e2e
+  run on the machine, so a run in another worktree can write it between a scenario's write and its paste. Paste as
+  Plain Text (`pastePlainTextFromMenu` in `scenarios/chat.mjs`) writes the clipboard again right before it clicks,
+  and tries a paste that went wrong again, up to three times. Scenarios that paste with Ctrl+V do not, so they can
+  still fail while another run copies or pastes.
 - `claudeSessions.closeTranscriptOnResume` is off, so the transcript tab stays open after its Resume or Open in chat
   button, and a scenario can check what is left in it.
 - `claudeSessions.chatEditorContext` is off, so a file or diff editor an earlier scenario opened never adds an

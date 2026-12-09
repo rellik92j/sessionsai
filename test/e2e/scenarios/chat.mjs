@@ -2224,8 +2224,12 @@ const COPILOT_SCENARIOS = [
       await waitFor('the cells in the box as text', async () => (await composerText(ctx)) === CELLS_IN_BOX, 5_000);
       assert(!(await composerNote(ctx)), `a note showed: "${await composerNote(ctx)}"`);
       // The right-click can move the cursor; the second paste goes at the end.
-      await pastePlainTextFromMenu(ctx, () => frame.$eval('#composer-input', (el) => el.setSelectionRange(el.value.length, el.value.length)));
-      await waitFor('the cells pasted a second time', async () => (await composerText(ctx)) === CELLS_IN_BOX + CELLS_IN_BOX, 5_000);
+      await pastePlainTextFromMenu(ctx, {
+        text: CELLS_IN_BOX,
+        select: [CELLS_IN_BOX.length, CELLS_IN_BOX.length],
+        want: CELLS_IN_BOX + CELLS_IN_BOX,
+        what: 'the cells pasted a second time',
+      });
       assert(!(await composerNote(ctx)), `a note showed: "${await composerNote(ctx)}"`);
       assert(!events(ctx.s, ctx.id).some((e) => !isExtensionTrace(e)), 'Copilot was started');
     },
@@ -2990,14 +2994,49 @@ async function closeMenu(ctx) {
   await ctx.page.locator('.monaco-menu').first().waitFor({ state: 'hidden', timeout: 10_000 }).catch(() => undefined);
 }
 
-/** Right-clicks the message box and picks Paste as Plain Text; `before` runs while the menu shows. */
-async function pastePlainTextFromMenu(ctx, before) {
-  const rows = await rightClickRows(ctx, await transcript(ctx), '#composer-input');
-  const at = rows.indexOf('Paste as Plain Text');
-  assert(at > 0 && rows[at - 1] === 'Paste', `the message box's menu is ${JSON.stringify(rows)}: Paste as Plain Text should follow Paste`);
-  await before?.();
-  const item = ctx.page.locator('.monaco-menu .action-item').filter({ has: ctx.page.locator('.action-label', { hasText: /^\s*Paste as Plain Text\s*$/ }) }).first();
-  await clickMenuItem(item, { what: 'Paste as Plain Text in the message box menu' });
+/** The text on the real clipboard, read in VS Code's main process. */
+const clipboardText = (ctx) => ctx.app.evaluate(({ clipboard }) => clipboard.readText());
+
+/**
+ * Right-clicks the message box, picks Paste as Plain Text with Excel's cells on the clipboard, and waits up to 5 s for
+ * the box to read `want` (`what` names that wait). While the menu shows, the box is set to `text` with `select`
+ * ([start, end]) selected, since the right-click can move the cursor; this is done in the page, so the focus stays and
+ * the menu with it.
+ *
+ * The clipboard is the system's, shared with every other e2e run on the machine. A run in another worktree that
+ * writes it between this one's write and the paste puts its own text in the box, or nothing when it emptied it to
+ * check a copy (SA-271). So the cells are written again right before the click, and a paste that does not end as
+ * `want` is tried again from `text` and `select`, up to three times, saying each time what the clipboard held.
+ */
+async function pastePlainTextFromMenu(ctx, { text, select, want, what }) {
+  const frame = await transcript(ctx);
+  for (let attempt = 1; ; attempt++) {
+    const rows = await rightClickRows(ctx, frame, '#composer-input');
+    const at = rows.indexOf('Paste as Plain Text');
+    assert(at > 0 && rows[at - 1] === 'Paste', `the message box's menu is ${JSON.stringify(rows)}: Paste as Plain Text should follow Paste`);
+    await frame.$eval(
+      '#composer-input',
+      (el, [value, [start, end]]) => {
+        if (el.value !== value) {
+          el.value = value;
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        el.setSelectionRange(start, end);
+      },
+      [text, select],
+    );
+    await excelClipboard(ctx);
+    const item = ctx.page.locator('.monaco-menu .action-item').filter({ has: ctx.page.locator('.action-label', { hasText: /^\s*Paste as Plain Text\s*$/ }) }).first();
+    await clickMenuItem(item, { what: 'Paste as Plain Text in the message box menu' });
+    try {
+      await waitFor(what, async () => (await composerText(ctx)) === want, 5_000);
+      return;
+    } catch (err) {
+      const held = await clipboardText(ctx);
+      if (attempt === 3) throw new Error(`${err.message} (tried ${attempt} times; the clipboard now holds ${JSON.stringify(held)})`);
+      console.log(`    ${what}: the box holds ${JSON.stringify(await composerText(ctx))} and the clipboard ${JSON.stringify(held)}; trying again (another run may have written the clipboard)`);
+    }
+  }
 }
 
 // ---------- the scenarios ----------
@@ -3364,18 +3403,14 @@ const SCENARIOS = [
       const empty = await box();
       assert(!empty.send, 'Send is on with an empty box');
       // Into the empty box: the text, as typing it would (Send comes on, the box grows to its two lines).
-      await pastePlainTextFromMenu(ctx);
-      await waitFor('the cells in the box as text', async () => (await composerText(ctx)) === CELLS_IN_BOX, 5_000);
+      await pastePlainTextFromMenu(ctx, { text: '', select: [0, 0], want: CELLS_IN_BOX, what: 'the cells in the box as text' });
       const filled = await box();
       assert(filled.send && filled.height > empty.height, `after the paste the box is ${JSON.stringify(filled)}, before ${JSON.stringify(empty)}`);
       assert((await thumbnails(ctx)).length === 0, 'the picture was attached');
       // Over a selection: it replaces it, and the cursor ends after the text.
       await frame.fill('#composer-input', 'Before CUT after');
-      await pastePlainTextFromMenu(ctx, () =>
-        frame.$eval('#composer-input', (el) => el.setSelectionRange(el.value.indexOf('CUT'), el.value.indexOf('CUT') + 3)),
-      );
-      const want = `Before ${CELLS_IN_BOX} after`;
-      await waitFor('the selection replaced', async () => (await composerText(ctx)) === want, 5_000);
+      const cut = 'Before '.length;
+      await pastePlainTextFromMenu(ctx, { text: 'Before CUT after', select: [cut, cut + 3], want: `Before ${CELLS_IN_BOX} after`, what: 'the selection replaced' });
       const caret = await frame.$eval('#composer-input', (el) => [el.selectionStart, el.selectionEnd]);
       assert(caret[0] === `Before ${CELLS_IN_BOX}`.length && caret[1] === caret[0], `the cursor is at ${JSON.stringify(caret)}`);
       assert((await thumbnails(ctx)).length === 0, 'the picture was attached');
