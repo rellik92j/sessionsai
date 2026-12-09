@@ -2720,8 +2720,10 @@ const COPILOT_SCENARIOS = [
       await pickChatOption(await transcript(ctx), 'model', 'e2e-refused');
       await send(await transcript(ctx), text);
       await waitEvent(ctx.s, ctx.id, 'model-refused', undefined, 10_000);
-      await waitFor('the error in the tab', async () => /Copilot CLI refused the model e2e-refused on this account/.test(await liveText(ctx)), 10_000);
-      assert(/is not available/.test(await liveText(ctx)), `the tab shows: ${await liveText(ctx)}`);
+      // A log read can move the CLI's error line from the pending part into the logged conversation, so look at the whole tab.
+      const tabText = async () => (await transcript(ctx)).$eval('body', (el) => el.textContent || '');
+      await waitFor('the error in the tab', async () => /Copilot CLI refused the model e2e-refused on this account/.test(await tabText()), 10_000);
+      await waitFor('the CLI error in the tab', async () => /is not available/.test(await tabText()), 5_000);
       await waitFor('the message back in the box', async () => (await composerText(ctx)) === text, 5_000);
       await waitFor('the chip back on Auto', async () => (await chatPicker(await transcript(ctx), 'model')).name === 'Model: Auto', 5_000);
       assert(/refused e2e-refused/.test((await chatPicker(await transcript(ctx), 'model')).title), 'the tooltip does not say what was refused');
