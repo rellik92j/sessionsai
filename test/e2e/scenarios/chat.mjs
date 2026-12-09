@@ -2060,12 +2060,8 @@ const REWIND_SCENARIOS = [
         await waitFor(`"${text}" in the logged conversation`, () => logged(ctx, text), 30_000);
         await waitFor('the chat to be idle', async () => /^Ready/.test(await chatState(ctx)), 30_000);
       }
-      // The `/` menu can stay open over the conversation once the command has gone (SA-332's discovered item); it is
-      // not what this scenario is about, so it is closed before the Rewind button below it is clicked.
-      if (await slashOpen(ctx)) {
-        await (await transcript(ctx)).press('#composer-input', 'Escape');
-        await waitFor('the / menu to close', async () => !(await slashOpen(ctx)), 3_000);
-      }
+      // The `/` menu closes once the command has gone (SA-409), so it does not cover the Rewind button below it.
+      assert(!(await slashOpen(ctx)), 'the / menu is still open over the conversation after the command was sent');
       const records = () => logText(ctx.s, ctx.id).split('\n').filter(Boolean).map((l) => JSON.parse(l));
       const commandRecord = records().find((r) => r.type === 'user' && typeof r.message?.content === 'string' && r.message.content.includes(`<command-name>${command}</command-name>`));
       assert(commandRecord, `the command is not logged as one: ${logText(ctx.s, ctx.id).slice(-600)}`);
@@ -6321,7 +6317,22 @@ const SCENARIOS = [
       await waitFor('the menu to open for /e2e-skill', () => slashOpen(ctx), 3_000);
       await f.press('#composer-input', 'Enter');
       await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.i >= since && e.text === '/e2e-skill', 15_000);
+      // Once it has gone the box is empty, and the menu is closed with it, not left open over the conversation (SA-409).
+      await waitFor('the box to empty once /e2e-skill is sent', async () => (await composerText(ctx)) === '', 10_000);
+      await waitFor('the menu to close once /e2e-skill is sent', async () => !(await slashOpen(ctx)), 3_000);
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.i >= since && e.how === 'completed', 20_000);
+      assert(!(await slashOpen(ctx)), 'the menu opened again after /e2e-skill was sent');
+      // The same with the menu closed first (Escape): Enter sends, and the menu does not come back once the box is empty.
+      const later = eventMark(ctx);
+      await f.fill('#composer-input', '/e2e-command');
+      await waitFor('the menu to open for /e2e-command', () => slashOpen(ctx), 3_000);
+      await f.press('#composer-input', 'Escape');
+      await waitFor('Escape to close the menu', async () => !(await slashOpen(ctx)), 3_000);
+      await f.press('#composer-input', 'Enter');
+      await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.i >= later && e.text === '/e2e-command', 15_000);
+      await waitFor('the box to empty once /e2e-command is sent', async () => (await composerText(ctx)) === '', 10_000);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.i >= later && e.how === 'completed', 20_000);
+      assert(!(await slashOpen(ctx)), 'the menu opened after /e2e-command was sent');
     },
   },
   {

@@ -1651,7 +1651,8 @@
      */
     function slashTyped() {
       if (!slashBox || !slashText || target !== 'here' || !slashCommands.length) return null;
-      if (input.selectionStart !== input.selectionEnd) return null;
+      // The box holds just a message on its way (SA-409): the Enter that sent it must not open the menu again over it.
+      if (input.selectionStart !== input.selectionEnd || unchanged()) return null;
       const m = slashText.slashAt(input.value, input.selectionStart);
       if (!m || (m.start > 0 && !slashCommands.some((c) => c.midMessage))) return null;
       return { start: m.start, query: m.query.toLowerCase() };
@@ -1864,7 +1865,8 @@
     /** The mention the cursor is at the end of (`{ start, query }`), when the box offers the menu; else null. */
     function mentionTyped() {
       if (!mentionBox || !mentions || target !== 'here' || !(chat && chat.mentions)) return null;
-      if (input.selectionStart !== input.selectionEnd) return null;
+      // As for the / menu: not over a message on its way.
+      if (input.selectionStart !== input.selectionEnd || unchanged()) return null;
       return mentions.mentionAt(input.value, input.selectionStart);
     }
 
@@ -2026,6 +2028,10 @@
         // A chip dismissed for that message shows again for the next one.
         dismissedCtx = 0;
         renderContext();
+        // The box changed with no input event: the / and @ menus follow what it holds now, closed once it is empty
+        // (SA-409).
+        renderSlash();
+        renderMention();
         saveDraft();
         note('');
         renderImages();
