@@ -382,6 +382,31 @@ session refuses a pasted or dropped image with a note in the box, and sends noth
 Sending them would also need the image written to a file first, which the chat does not do today. Until a run with a
 model that takes images shows it working, the box says plainly that only Claude Code sessions take images.
 
+## Images in the log (SA-341)
+
+Checked against GitHub Copilot CLI 1.0.123 on 2026-12-08, in a throwaway folder and session, deleted afterwards: a
+100-byte PNG sent with `--attachment`, the prompt on stdin, `--output-format json`. The bundled
+`schemas/session-events.schema.json` of 1.0.93 through 1.0.123 has the same fields.
+
+- **The bytes are in the log.** Before the prompt, a `session.binary_asset` record:
+  `data: { assetId: "sha256:…", type: "image", mimeType: "image/png", byteLength, data: "<base64>" }`.
+- **The attachment points at it.** The `user.message` has
+  `attachments: [{ type: "file", path, displayName, assetId, mimeType, byteLength }]`. The schema says `assetId`,
+  `mimeType` and `byteLength` are set "when the file's bytes are interned to an asset (post-resize for images)", and
+  `omittedReason` (`too_large`, `asset_unavailable`, `unsupported_format`) when they are not. SA-74's 1.0.116 record had
+  only `type`, `path` and `displayName`.
+- **A blob attachment** (`type: "blob"`, `mimeType`, inline `data` or an `assetId`) is in the schema, likely for a
+  pasted image. No log seen so far has one.
+
+The transcript (`parseCopilotTranscript`, `copilotPromptImages`) keeps a prompt's image attachments on `entry.images`:
+a file attachment whose `mimeType` is an image, or with none whose path ends in `.png`, `.jpg`, `.jpeg`, `.gif` or
+`.webp`, and a blob whose `mimeType` is an image. Other attachments (text files, folders, selections) are left out, as
+are a subagent's (`agentId`). The thumbnail reads the bytes from the asset's line, checked by record `id` and
+`assetId`, or from the blob on the prompt's own line. When the log has none, it reads the attached file: an absolute
+path with one of those extensions, at most 20 MB, and starting with a PNG, JPEG, GIF or WebP signature. The webview
+gets only a `data:` URI, so it needs no file access. The interactive CLI's paste label in `content` is not known; if it
+names the image, the transcript shows it beside the thumbnail.
+
 ## `/clear`: sent as a message, same session (SA-129)
 
 Checked against GitHub Copilot CLI 1.0.117 on 2026-11-29, in a throwaway folder and session, deleted afterwards. The

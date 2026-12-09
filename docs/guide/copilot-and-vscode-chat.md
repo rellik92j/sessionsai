@@ -32,7 +32,8 @@ A Copilot CLI session shows its tokens and an estimated cost, from the AI credit
 
 - **Open in Claude Code Chat**.
 - Keep warm.
-- Images in transcripts.
+
+Images attached to a Copilot CLI prompt show as thumbnails in its transcript, as a Claude Code prompt's do (see [Images](transcripts.md#images)). VS Code chats show no images.
 
 **Rename Session…** works for Copilot CLI sessions as well, but not for VS Code chats. See [Rename a session](sidebar-and-search.md#rename-a-session).
 

@@ -333,11 +333,18 @@ const MAX_IMAGE_REQUEST = 48;
 /** An image larger than this is not sent to the page: its thumbnail keeps the placeholder. */
 const MAX_SHOWN_IMAGE_BYTES = 20 * 1024 * 1024;
 
-/** The id a prompt image's thumbnail carries: its line and block in the log. */
-const imageId = (im: LoggedImage) => `${im.line}.${im.block}`;
+/**
+ * The id a prompt image's thumbnail carries: its line and block in the log. For a Copilot CLI image, the prompt's line
+ * and the attachment's index, since one asset's line may hold the bytes of more than one prompt's image.
+ */
+const imageId = (im: LoggedImage) => `${im.copilot?.prompt ?? im.line}.${im.block}`;
 
-/** An image the transcript can draw: a type it takes, with bytes in the log. Others keep the placeholder. */
-const drawable = (im: LoggedImage) => im.bytes > 0 && im.bytes <= MAX_SHOWN_IMAGE_BYTES && LOGGED_IMAGE_TYPES.includes(im.mediaType);
+/**
+ * An image the transcript can draw: a type it takes, with bytes in the log, or (Copilot CLI, SA-341) a file to read
+ * them from, whose size is checked when it is read. Others keep the placeholder.
+ */
+const drawable = (im: LoggedImage) =>
+  (im.bytes > 0 || !!im.copilot?.path) && im.bytes <= MAX_SHOWN_IMAGE_BYTES && LOGGED_IMAGE_TYPES.includes(im.mediaType);
 
 /** The images the entries' prompts carry that the page may ask for, by thumbnail id. */
 export function promptImages(entries: readonly TranscriptEntry[]): Map<string, LoggedImage> {

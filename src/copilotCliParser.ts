@@ -3,10 +3,16 @@
 // No VS Code imports here so it can be unit-tested with plain Node.
 
 import {
+  LoggedImage,
   SessionInfo,
   TranscriptEntry,
   TranscriptPart,
+  base64ImageUri,
+  base64Size,
+  imagesLabel,
   joinSearchText,
+  marksImages,
+  numberedRecords,
   oneLine,
   parseTime,
   records,
@@ -232,6 +238,133 @@ function toolUse(id: unknown, name: unknown, args: unknown): ToolUsePart {
         ? { before: truncate(input.old_str), after: truncate(input.new_str) }
         : undefined,
   };
+}
+
+/** The image types a file attachment's extension names, for one logged with no `mimeType`. */
+const IMAGE_EXTENSIONS: Readonly<Record<string, string>> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+};
+
+/** The image type a path's extension names (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, any case), or undefined. */
+export function imageTypeOfPath(path: string): string | undefined {
+  const m = /\.[A-Za-z0-9]+$/.exec(path.trim());
+  return m ? IMAGE_EXTENSIONS[m[0].toLowerCase()] : undefined;
+}
+
+/** Where a `session.binary_asset` record is in the log, and how many bytes it holds. */
+type AssetRef = { line: number; offset: number; length: number; uuid?: string; mimeType?: string; bytes: number };
+
+/**
+ * The image attachments of a Copilot CLI `user.message`, in order (SA-341). Copilot CLI 1.0.93+ logs an attachment as
+ * `{ type: "file", path, displayName }`, and once its bytes are interned also `assetId`, `mimeType` and `byteLength`,
+ * the bytes themselves in a `session.binary_asset` record with that `assetId`. A `{ type: "blob", mimeType, data }`
+ * holds them inline. A file attachment is an image when its `mimeType` says so, or, with none, when its path's
+ * extension does; a blob when its `mimeType` does. Any other attachment (a text file, a folder, a selection, a GitHub
+ * reference) and any entry that is not an object are skipped. `assetId` is resolved later (resolveCopilotImages), since
+ * the asset may come after the message. `at` gives the prompt line's byte range, for an inline blob.
+ */
+function copilotPromptImages(attachments: unknown, line: number, uuid: unknown, at: () => { offset: number; length: number }): LoggedImage[] {
+  if (!Array.isArray(attachments)) {
+    return [];
+  }
+  const out: LoggedImage[] = [];
+  attachments.forEach((a, block) => {
+    if (!a || typeof a !== 'object' || Array.isArray(a)) {
+      return;
+    }
+    const mime = typeof a.mimeType === 'string' ? a.mimeType.trim().toLowerCase() : '';
+    const path = typeof a.path === 'string' && a.path.trim() ? a.path.trim() : undefined;
+    let mediaType: string | undefined;
+    if (a.type === 'file') {
+      mediaType = mime ? (mime.startsWith('image/') ? mime : undefined) : path ? imageTypeOfPath(path) : undefined;
+    } else if (a.type === 'blob') {
+      mediaType = mime.startsWith('image/') ? mime : undefined;
+    }
+    if (!mediaType) {
+      return;
+    }
+    const logged = typeof a.byteLength === 'number' && Number.isSafeInteger(a.byteLength) && a.byteLength >= 0 ? a.byteLength : 0;
+    const image: LoggedImage = { line, block, offset: 0, length: 0, mediaType, bytes: logged, copilot: { prompt: line } };
+    if (a.type === 'blob' && typeof a.data === 'string' && a.data) {
+      Object.assign(image, at());
+      image.bytes = base64Size(a.data);
+      image.copilot!.inline = true;
+      if (typeof uuid === 'string') {
+        image.uuid = uuid;
+      }
+    } else if (typeof a.assetId === 'string' && a.assetId) {
+      image.copilot!.assetId = a.assetId;
+    }
+    if (path) {
+      image.copilot!.path = path;
+    }
+    out.push(image);
+  });
+  return out;
+}
+
+/**
+ * Points each image whose bytes are an asset at that asset's record. One whose asset the log does not hold is left
+ * with no log range, to be read from its file if it names one.
+ */
+function resolveCopilotImages(images: readonly LoggedImage[], assets: ReadonlyMap<string, AssetRef>): void {
+  for (const image of images) {
+    const assetId = image.copilot?.assetId;
+    if (!assetId) {
+      continue;
+    }
+    const asset = assets.get(assetId);
+    if (!asset) {
+      delete image.copilot!.assetId;
+      continue;
+    }
+    image.line = asset.line;
+    image.offset = asset.offset;
+    image.length = asset.length;
+    if (asset.uuid !== undefined) {
+      image.uuid = asset.uuid;
+    }
+    image.bytes = asset.bytes || image.bytes;
+    // The asset's type is the one its bytes are read as.
+    if (asset.mimeType) {
+      image.mediaType = asset.mimeType;
+    }
+  }
+}
+
+/**
+ * One Copilot CLI prompt image (SA-341), as a `data:` URI, from the log line the parser found its bytes on: the
+ * `session.binary_asset` record with its `assetId`, or the prompt's own record for an inline blob. Undefined when that
+ * line no longer holds them (the log was rewritten: another record, id or asset there), or they are not an image the
+ * transcript draws, not well-formed base64, or larger than `maxBytes`.
+ */
+export function copilotImageFromLogLine(lineText: string, image: LoggedImage, maxBytes = Infinity): string | undefined {
+  const source = image.copilot;
+  if (!source || (!source.assetId && !source.inline)) {
+    return undefined;
+  }
+  let r: any;
+  try {
+    r = JSON.parse(lineText.trim());
+  } catch {
+    return undefined;
+  }
+  if (!r || typeof r !== 'object' || (image.uuid !== undefined && r.id !== image.uuid)) {
+    return undefined;
+  }
+  const d = r.data && typeof r.data === 'object' ? r.data : undefined;
+  if (!d) {
+    return undefined;
+  }
+  if (source.assetId) {
+    return r.type === 'session.binary_asset' && d.assetId === source.assetId ? base64ImageUri(d.mimeType, d.data, maxBytes) : undefined;
+  }
+  const a = r.type === 'user.message' && Array.isArray(d.attachments) ? d.attachments[image.block] : undefined;
+  return a && typeof a === 'object' && a.type === 'blob' ? base64ImageUri(a.mimeType, a.data, maxBytes) : undefined;
 }
 
 /**
@@ -612,12 +745,31 @@ export function parseCopilotTranscript(text: string): TranscriptEntry[] {
     }
   };
 
-  for (const r of records(text)) {
+  // The prompts' images (SA-341), and the image assets by assetId, resolved against each other after the loop.
+  const images: LoggedImage[] = [];
+  const assets = new Map<string, AssetRef>();
+  // Byte positions in the log, counted only up to the lines that hold image bytes, so a log without any costs nothing
+  // more (as parseTranscript does).
+  let bytesTo = { char: 0, byte: 0 };
+  const byteAt = (char: number) => {
+    bytesTo = { char, byte: bytesTo.byte + Buffer.byteLength(text.slice(bytesTo.char, char), 'utf8') };
+    return bytesTo.byte;
+  };
+
+  for (const { record: r, line, start: lineStart, end: lineEnd } of numberedRecords(text)) {
     if (!r || typeof r !== 'object' || typeof r.type !== 'string') {
       continue;
     }
     const d = r.data && typeof r.data === 'object' ? r.data : {};
     const ts = typeof r.timestamp === 'string' ? r.timestamp : undefined;
+    let at: { offset: number; length: number } | undefined;
+    const where = () => {
+      if (!at) {
+        const offset = byteAt(lineStart);
+        at = { offset, length: byteAt(lineEnd) - offset };
+      }
+      return at;
+    };
     const call = usage.add(r);
     if (call && !call.subagent && turn) {
       turn.nano += call.nano ?? 0;
@@ -631,11 +783,36 @@ export function parseCopilotTranscript(text: string): TranscriptEntry[] {
       }
     }
     switch (r.type) {
+      case 'session.binary_asset': {
+        // The bytes of an image attachment (SA-341): only where they are is kept, and read when shown.
+        const mime = typeof d.mimeType === 'string' ? d.mimeType.trim().toLowerCase() : '';
+        if (typeof d.assetId === 'string' && d.assetId && (d.type === 'image' || mime.startsWith('image/')) && !assets.has(d.assetId)) {
+          const asset: AssetRef = { line, ...where(), mimeType: mime || undefined, bytes: typeof d.data === 'string' ? base64Size(d.data) : 0 };
+          if (typeof r.id === 'string') {
+            asset.uuid = r.id;
+          }
+          assets.set(d.assetId, asset);
+        }
+        break;
+      }
       case 'user.message': {
         const content = typeof d.content === 'string' ? d.content.trim() : '';
         // A hidden skill injection is the skill's text, not a message: not shown, and not a prompt (SA-363).
-        if (content && !isHiddenSkillMessage(d)) {
-          const entry: TranscriptEntry = { role: 'user', timestamp: ts, parts: [{ kind: 'text', text: content }] };
+        if (isHiddenSkillMessage(d)) {
+          break;
+        }
+        // Its images (SA-341), not a subagent's: drawn as thumbnails, with a placeholder in the text as for Claude Code.
+        const shown = r.agentId ? [] : copilotPromptImages(d.attachments, line, r.id, where);
+        if (content || shown.length) {
+          const parts: TranscriptPart[] = [{ kind: 'text', text: content || imagesLabel(shown.length) }];
+          if (content && shown.length && !marksImages(content)) {
+            parts.push({ kind: 'text', text: imagesLabel(shown.length) });
+          }
+          const entry: TranscriptEntry = { role: 'user', timestamp: ts, parts };
+          if (shown.length) {
+            entry.images = shown;
+            images.push(...shown);
+          }
           entries.push(entry);
           // Any other `source` ("agent-<id>", ...) marks a message the CLI wrote, not one the user typed: it is shown,
           // but it is not a prompt.
@@ -782,6 +959,7 @@ export function parseCopilotTranscript(text: string): TranscriptEntry[] {
       }
     }
   }
+  resolveCopilotImages(images, assets);
   for (const t of turns) {
     if (t.requests) {
       t.entry.turn = {

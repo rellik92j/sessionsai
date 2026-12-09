@@ -243,8 +243,9 @@ export interface TranscriptEntry {
     stopped?: true;
   };
   /**
-   * On a user prompt: where each of its images sits in the log, in the order sent (Claude Code only). The bytes stay
-   * in the log; the transcript reads one when its thumbnail comes into view (readLoggedImages).
+   * On a user prompt: where each of its images sits in the log, in the order sent (Claude Code; Copilot CLI since
+   * SA-341, see LoggedImage's `copilot`). The bytes stay in the log; the transcript reads one when its thumbnail comes
+   * into view (readLoggedImages).
    */
   images?: LoggedImage[];
   /**
@@ -275,6 +276,25 @@ export interface LoggedImage {
   mediaType: string;
   /** The image's size in bytes, from its base64 length; 0 when the block has no base64 data. */
   bytes: number;
+  /**
+   * A Copilot CLI prompt's image attachment (SA-341), where the fields above mean: `line`, `offset`, `length` and
+   * `uuid` are the line and `id` of the record holding the bytes (a `session.binary_asset`, or the prompt's own
+   * `user.message` for an inline blob), or `length` 0 when the log holds none; `block` is the attachment's index in the
+   * prompt's `attachments`; `bytes` is the logged `byteLength`, or 0 when unknown.
+   */
+  copilot?: CopilotImageSource;
+}
+
+/** Where a Copilot CLI prompt image's bytes are: in the log, at the file the attachment names, or both. */
+export interface CopilotImageSource {
+  /** The prompt's `user.message` line, counted from 0, which with `block` names the thumbnail. */
+  prompt: number;
+  /** The `assetId` of the `session.binary_asset` record at `line` that holds the bytes. */
+  assetId?: string;
+  /** The bytes are in the attachment itself (`type: "blob"` with `data`), on the prompt's own line. */
+  inline?: true;
+  /** The file the attachment named, read when the log does not hold the bytes (an absolute path). */
+  path?: string;
 }
 
 /**
@@ -378,7 +398,7 @@ export const LOGGED_IMAGE_TYPES: readonly string[] = ['image/png', 'image/jpeg',
 const BASE64_DATA = /^[A-Za-z0-9+/]*={0,2}$/;
 
 /** The bytes a base64 string decodes to. */
-function base64Size(data: string): number {
+export function base64Size(data: string): number {
   const pad = data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0;
   return Math.max(0, Math.floor((data.length * 3) / 4) - pad);
 }
@@ -428,7 +448,18 @@ export function imageFromLogLine(lineText: string, image: LoggedImage, maxBytes 
   const source = Array.isArray(content) && content[image.block]?.type === 'image' ? content[image.block].source : undefined;
   const mediaType = source?.media_type;
   const data = source?.data;
-  if (source?.type !== 'base64' || typeof mediaType !== 'string' || !LOGGED_IMAGE_TYPES.includes(mediaType) || typeof data !== 'string') {
+  if (source?.type !== 'base64') {
+    return undefined;
+  }
+  return base64ImageUri(mediaType, data, maxBytes);
+}
+
+/**
+ * A `data:` URI for base64 image data as logged, or undefined when the type is not one the transcript draws, or the
+ * data is empty, not well-formed base64, or decodes to more than `maxBytes`.
+ */
+export function base64ImageUri(mediaType: unknown, data: unknown, maxBytes = Infinity): string | undefined {
+  if (typeof mediaType !== 'string' || !LOGGED_IMAGE_TYPES.includes(mediaType) || typeof data !== 'string') {
     return undefined;
   }
   if (!data || data.length % 4 !== 0 || base64Size(data) > maxBytes || !BASE64_DATA.test(data)) {
