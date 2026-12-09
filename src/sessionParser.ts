@@ -977,6 +977,8 @@ export function parseSession(
   const prompts: { text: string; uuid?: string }[] = [];
   /** Finds the turns a rewind took out of the conversation, as the transcript does. */
   const rewinds = new RewindIndex();
+  /** The main-thread record that returned each subagent's result, by agentId. */
+  const subagentOwners = new Map<string, string | undefined>();
   let customTitle: string | undefined;
   let aiTitle: string | undefined;
   let firstCommand: string | undefined;
@@ -1172,6 +1174,11 @@ export function parseSession(
       continue;
     }
 
+    // The record that brought a subagent's result back, so its reply leaves the search text if a rewind cuts that turn.
+    const spawned = owner ? str(r.toolUseResult?.agentId) : undefined;
+    if (spawned) {
+      subagentOwners.set(spawned, owner);
+    }
     if ((commitCalls.size || skillCalls.size) && Array.isArray(r.message?.content)) {
       for (const p of r.message.content) {
         if (p?.type !== 'tool_result') {
@@ -1237,9 +1244,11 @@ export function parseSession(
     }
     // The transcript shows each subagent's reply, so a search for it should find the session.
     if (run.reply) {
+      owner = run.agentId ? subagentOwners.get(run.agentId) : undefined;
       search(run.reply);
     }
   }
+  owner = undefined;
   info.usage = usage.summary();
   if (info.permissionMode === 'plan' && lastNonPlan) {
     info.modeBeforePlan = lastNonPlan;
@@ -1281,6 +1290,11 @@ export function parseSession(
     info.titleSource = 'ai';
   } else if (info.firstPrompt) {
     info.title = oneLine(info.firstPrompt);
+    info.titleSource = 'prompt';
+  } else if (prompts.length) {
+    // Rewound to the very first prompt and not prompted again: the session is still the one that prompt started (and
+    // paid for), so it keeps that title rather than reading as empty.
+    info.title = oneLine(prompts[0].text);
     info.titleSource = 'prompt';
   } else if (info.firstPeerMessage) {
     info.title = oneLine(`${info.firstPeerMessage.from}: ${info.firstPeerMessage.text}`);

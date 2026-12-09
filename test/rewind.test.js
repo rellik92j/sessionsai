@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { parseTranscript, parseSession } = require('../out/sessionParser');
 const { collectHandoffFacts, buildHandoff } = require('../out/handoff');
+const { isEmptySession } = require('../out/sources');
 
 // A conversation rewind never deletes from the log: the cut turns stay, and the next prompt is parented on the entry
 // kept before them. Claude Code follows the new branch only, so the transcript leaves the cut out, with one line where
@@ -339,9 +340,66 @@ test('a session rewound and not prompted again does not show the cut prompt as i
   assert.equal(first.lastPrompt, undefined);
   assert.equal(first.firstPrompt, undefined);
   assert.equal(first.usage.requests, 1);
+  // It keeps the title the first prompt gave it, and stays in the sidebar.
+  assert.equal(first.title, 'one');
+  assert.equal(first.titleSource, 'prompt');
+  assert.equal(isEmptySession(first), false);
+  // Taken back before any reply: nothing typed or answered is left, but the session still shows, under its prompt.
+  const unanswered = parseSession(
+    jsonl(user('u1', null, 'fix the login bug'), { type: 'last-prompt', lastPrompt: 'fix the login bug', rewound: true, cutUuid: 'u1' }),
+    'f',
+    'p',
+    's',
+  );
+  assert.equal(unanswered.promptCount, 0);
+  assert.equal(unanswered.assistantCount, 0);
+  assert.equal(unanswered.title, 'fix the login bug');
+  assert.equal(unanswered.titleSource, 'prompt');
+  assert.equal(isEmptySession(unanswered), false);
+  // A session with nothing in it is still empty.
+  assert.equal(isEmptySession(parseSession('', 'f', 'p', 's')), true);
   // A last-prompt record at a live entry is still the fallback when no prompt is read.
   const fallback = parseSession(jsonl(reply('a1', null, 'a'), { type: 'last-prompt', lastPrompt: 'typed elsewhere', leafUuid: 'a1' }), 'f', 'p', 's');
   assert.equal(fallback.lastPrompt, 'typed elsewhere');
+});
+
+test('a subagent run in a cut turn leaves the search text; one in a live turn stays', () => {
+  const call = (uuid, parentUuid, id) => ({
+    type: 'assistant',
+    uuid,
+    parentUuid,
+    message: { id: `m-${uuid}`, role: 'assistant', content: [{ type: 'tool_use', id, name: 'Agent', input: { prompt: 'look' } }] },
+  });
+  const result = (uuid, parentUuid, id, agentId) => ({
+    ...user(uuid, parentUuid, [{ type: 'tool_result', tool_use_id: id, content: 'done' }]),
+    toolUseResult: { agentId },
+  });
+  const run = (agentId, text) =>
+    jsonl(
+      { ...user(`${agentId}-1`, null, 'look'), isSidechain: true, agentId, sessionId: 's' },
+      { ...reply(`${agentId}-2`, `${agentId}-1`, text), isSidechain: true, agentId, sessionId: 's' },
+    );
+  const info = parseSession(
+    jsonl(
+      user('u1', null, 'one'),
+      call('a1', 'u1', 't1'),
+      result('r1', 'a1', 't1', 'live1'),
+      reply('a2', 'r1', 'a'),
+      user('u2', 'a2', 'two'),
+      call('a3', 'u2', 't2'),
+      result('r2', 'a3', 't2', 'cut1'),
+      { type: 'last-prompt', lastPrompt: 'two', rewound: true, cutUuid: 'u2', leafUuid: 'a2' },
+      user('u3', 'a2', 'three'),
+    ),
+    'f',
+    'p',
+    's',
+    [run('live1', 'kiwi found'), run('cut1', 'mango found')],
+  );
+  assert.match(info.searchText, /kiwi found/);
+  assert.doesNotMatch(info.searchText, /mango found/);
+  // Both runs still count toward usage (the live turn's reply, and each run's reply; the calls carry none).
+  assert.equal(info.usage.requests, 3);
 });
 
 test('a subagent\'s own log is read in file order, as before', () => {

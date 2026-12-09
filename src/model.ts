@@ -4,7 +4,7 @@ import { DATE_BUCKETS, dateBucket, isInside, normalizePath } from './format';
 import { evaluate, fieldsMatch, Query, snippet, sourceAllowed } from './query';
 import { SessionInfo } from './sessionParser';
 import { SessionStore, sortTime } from './sessionStore';
-import { isClaude, NO_FOLDER, sessionFolder, sessionKey, SessionSource, SOURCE_IDS, sourceOf } from './sources';
+import { isClaude, isEmptySession, NO_FOLDER, sessionFolder, sessionKey, SessionSource, SOURCE_IDS, sourceOf } from './sources';
 
 export type GroupBy = 'project' | 'date';
 
@@ -105,8 +105,7 @@ export class SessionModel {
       list = list.filter((s) => sources.has(sourceOf(s)));
     }
     if (this.hideEmpty) {
-      // A Claude Code session renamed before its first prompt is kept; an untouched chat with a title is not.
-      list = list.filter((s) => s.promptCount > 0 || s.assistantCount > 0 || (isClaude(s) && s.titleSource !== 'none'));
+      list = list.filter((s) => !isEmptySession(s));
     }
     if (workspaceOnly) {
       const folders = workspaceFolderPaths();
