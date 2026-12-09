@@ -1705,12 +1705,21 @@
       input.removeAttribute('aria-activedescendant');
     }
 
-    /** A `/word` typed with no rows yet, in a tab whose rows come only when asked: ask, once. */
+    /**
+     * A `/word` typed with no rows yet, in a tab whose rows come only when asked: ask, once for each `/` typed (SA-404:
+     * a tab that stays open asks again, and the extension decides whether a read is due).
+     */
+    let slashEmptyAsked = false;
     function askSlashEmpty() {
-      if (!slashAsk || slashChecked || slashCommands.length || !slashText || target !== 'here') return;
-      if (input.selectionStart !== input.selectionEnd || !slashText.slashAt(input.value, input.selectionStart)) return;
+      if (!slashAsk || slashCommands.length || !slashText || target !== 'here') return;
+      const at = input.selectionStart === input.selectionEnd ? slashText.slashAt(input.value, input.selectionStart) : null;
+      if (!at) {
+        slashEmptyAsked = false;
+        return;
+      }
+      if (slashEmptyAsked) return;
       vscode.postMessage({ command: 'slashCommands', provisional: false });
-      slashChecked = true;
+      slashEmptyAsked = true;
     }
 
     function renderSlash() {
@@ -1727,7 +1736,9 @@
       // Opened (not typed on): a provisional list asks for this folder's own, each time; this folder's stored list asks
       // once to be checked. The menu shows what it has meanwhile, and chatCommands updates it in place. The extension
       // runs one probe per folder at a time, and none once the tab's own chat has started.
-      if (slashQuery === null && (slashProvisional || !slashChecked)) {
+      // A Copilot CLI tab asks on every open (SA-404): CopilotSkillCatalog reads when due, so a list that went stale or
+      // a read that failed is tried again in a tab that stays open.
+      if (slashQuery === null && (slashAsk || slashProvisional || !slashChecked)) {
         vscode.postMessage({ command: 'slashCommands', provisional: slashProvisional });
         slashChecked = true;
       }

@@ -378,7 +378,7 @@ Use the arrow keys and Enter or Tab, or click, to put a command in place of what
 GitHub Copilot CLI runs no slash command sent from Chat here, so the list has your skills only: your project's and your own, each marked as a skill. Copilot loads a skill you name in the message, at the start or later on, as in "tidy this up following /my-style". It's Copilot's model that loads it, not a command that runs, so the reply decides how it follows it.
 
 - Left out: Copilot CLI's built-in skills, skills turned off in its settings, and skills whose `SKILL.md` says `disable-model-invocation: true` (Copilot runs those only when you type them in its own terminal) or `user-invocable: false`.
-- The first time you type `/` in a folder, Copilot CLI is asked for the list in the background, without starting a session or sending anything, and the menu opens within a few seconds. Each message a chat sends brings the list up to date, and after ten minutes the next `/` asks again, so a skill you add shows. If Copilot CLI cannot be asked, there is no list, and the **SessionsAI Chat** output channel says why.
+- The first time you type `/` in a folder, Copilot CLI is asked for the list in the background, without starting a session or sending anything, and the menu opens within a few seconds. Each message a chat sends brings the list up to date, and after ten minutes the next `/` asks again, in a tab that stays open too, so a skill you add shows. A list that could not be read is asked for again by the next `/` once a minute has passed. If Copilot CLI cannot be asked, there is no list, and the **SessionsAI Chat** output channel says why.
 
 ## @-mentions: the @ menu
 

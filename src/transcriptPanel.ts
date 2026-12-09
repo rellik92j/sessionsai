@@ -1,6 +1,6 @@
 import { execFile, spawn, type SpawnOptions } from 'child_process';
 import { createHash, randomBytes } from 'crypto';
-import { existsSync, statSync } from 'fs';
+import { existsSync, readFileSync, statSync } from 'fs';
 import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
@@ -1125,6 +1125,7 @@ export class TranscriptPanels {
       }
     },
     (line) => logChat(line),
+    e2eSkillsClock(),
   );
   /** Where `copilot help config` runs (copilotModelsLaunch), worked out again at most once a minute. */
   private copilotModelsWhere?: { at: number; key?: string };
@@ -4991,6 +4992,29 @@ function resolveEnv() {
  * in production mode (e2eEnv, SA-256).
  */
 const COPILOT_STAND_IN_ENV = 'SESSIONSAI_E2E_COPILOT';
+
+/**
+ * End-to-end tests only (SA-404): a file holding a number of milliseconds that the skill catalog's clock runs ahead by,
+ * so a scenario can age the list past its ten minutes without waiting. Ignored in production mode (e2eEnv), and with no
+ * file or no number the clock is the real one.
+ */
+const SKILLS_CLOCK_ENV = 'SESSIONSAI_E2E_SKILLS_CLOCK';
+
+function e2eSkillsClock(): (() => number) | undefined {
+  const file = e2eEnv(SKILLS_CLOCK_ENV);
+  if (!file) {
+    return undefined;
+  }
+  return () => {
+    let ahead = 0;
+    try {
+      ahead = Number(readFileSync(file, 'utf8').trim()) || 0;
+    } catch {
+      // No file yet: the real clock.
+    }
+    return Date.now() + ahead;
+  };
+}
 
 /**
  * Starts one Copilot CLI turn: copilot.exe without a shell, or an npm .cmd shim through cmd.exe (its arguments are
