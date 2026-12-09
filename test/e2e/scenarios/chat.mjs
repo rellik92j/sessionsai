@@ -2462,8 +2462,8 @@ const COPILOT_SCENARIOS = [
       assert(JSON.stringify(modes) === JSON.stringify(['Read only', 'Allow edits', 'Allow all tools']), `the picker offers ${JSON.stringify(modes)}`);
       const shown = await chatPicker(frame, 'mode');
       assert(shown.value === 'read' && shown.name === 'Tool permissions: Read only', `read only is not the default: ${JSON.stringify(shown)}`);
-      // Copilot CLI has the permission and model pickers (SA-334), and no effort picker.
-      assert(!!(await frame.$('#chat-model')) && !(await frame.$('#chat-effort')), 'a Copilot CLI tab has no model picker, or offers an effort picker');
+      // Copilot CLI has the permission, model (SA-334) and effort (SA-338) pickers.
+      assert(!!(await frame.$('#chat-model')) && !!(await frame.$('#chat-effort')), 'a Copilot CLI tab has no model or no effort picker');
       // Allow edits: the call runs.
       await pickChatOption(frame, 'mode', 'edits');
       await send(frame, 'Make an edit.');
@@ -2848,6 +2848,82 @@ const COPILOT_SCENARIOS = [
       await chipOn('e2e-typed-model');
       const after = (await chatPickerEntries(await transcript(ctx), 'model')).map((e) => e.value);
       assert(after.includes('e2e-typed-model') && !after.includes('e2e-typed-refused') && after.at(-1) === ':other', `the list after: ${JSON.stringify(after)}`);
+    },
+  },
+  {
+    // SA-338: the effort chip in a Copilot CLI tab. It starts on Default and lists Copilot CLI's seven levels; a pick
+    // goes as --reasoning-effort from the next message, and Default passes none. With the model on Auto the chip is
+    // greyed out (its tooltip says why, and it opens no list) and no level is passed.
+    name: 'copilot-effort-pick',
+    source: COPILOT,
+    prompt: 'E2E Copilot pick the effort',
+    async run(ctx) {
+      const effortOf = (args) => args.filter((a) => a.startsWith('--reasoning-effort'));
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await waitFor('the effort chip', async () => (await chatPicker(await transcript(ctx), 'effort')).name === 'Effort: Default', 10_000);
+      const entries = await chatPickerEntries(await transcript(ctx), 'effort');
+      assert(
+        JSON.stringify(entries.map((e) => e.value)) === JSON.stringify(['', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']),
+        `the list: ${JSON.stringify(entries)}`,
+      );
+      assert(entries[0].selected && entries.every((e) => !e.disabled), `the entries: ${JSON.stringify(entries)}`);
+      // The stand-in's own default model is Auto, which takes no level: an explicit model first.
+      await pickChatOption(await transcript(ctx), 'model', 'e2e-model-one');
+      await pickChatOption(await transcript(ctx), 'effort', 'high');
+      await waitFor('the chip to show High', async () => (await chatPicker(await transcript(ctx), 'effort')).name === 'Effort: High', 5_000);
+      await send(await transcript(ctx), 'Tell me twelve lines.');
+      const first = await waitEvent(ctx.s, ctx.id, 'start');
+      assert(JSON.stringify(effortOf(first.args)) === '["--reasoning-effort=high"]', `started with ${JSON.stringify(first.args)}`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+      // Default: no --reasoning-effort at all.
+      await pickChatOption(await transcript(ctx), 'effort', '');
+      await waitFor('the chip to show Default', async () => (await chatPicker(await transcript(ctx), 'effort')).name === 'Effort: Default', 5_000);
+      await send(await transcript(ctx), 'And twelve more.');
+      await waitFor('a second turn', () => starts(ctx).length === 2, 10_000);
+      assert(effortOf(starts(ctx)[1].args).length === 0, `Default started with ${JSON.stringify(starts(ctx)[1].args)}`);
+      await waitFor('the second turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 2, 30_000);
+      // A level, then Auto: the chip greys out, keeps the level, opens no list, and the turn passes no level.
+      await pickChatOption(await transcript(ctx), 'effort', 'low');
+      await pickChatOption(await transcript(ctx), 'model', 'auto');
+      const chip = '#chat-effort';
+      await waitFor('the chip to grey out', async () => (await (await transcript(ctx)).$eval(chip, (b) => b.getAttribute('aria-disabled'))) === 'true', 5_000);
+      const off = await chatPicker(await transcript(ctx), 'effort');
+      assert(off.value === 'low' && /Auto picks its own effort level/.test(off.title), `the greyed-out chip: ${JSON.stringify(off)}`);
+      // Forced: Playwright counts an aria-disabled button as not enabled and would wait for it.
+      await (await transcript(ctx)).click(chip, { force: true });
+      assert(await (await transcript(ctx)).$eval('#chat-pick-menu', (m) => m.hidden), 'a greyed-out chip opened its list');
+      await send(await transcript(ctx), 'And twelve on Auto.');
+      await waitFor('a third turn', () => starts(ctx).length === 3, 10_000);
+      const third = starts(ctx)[2].args;
+      assert(third.includes('--model=auto') && effortOf(third).length === 0, `Auto started with ${JSON.stringify(third)}`);
+      await waitFor('the third turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 3, 30_000);
+    },
+  },
+  {
+    // SA-338: a level Copilot CLI refuses. With no model picked, the stand-in runs on its own default, Auto, and refuses
+    // any level as Copilot CLI 1.0.123 does (plain text on stderr, exit 1, the message not taken). The tab says so, the
+    // message goes back to the box, the chip goes back to Default, and sending again passes no level and works.
+    name: 'copilot-effort-refused',
+    source: COPILOT,
+    prompt: 'E2E Copilot a refused effort',
+    async run(ctx) {
+      const text = 'Try a level Auto refuses.';
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await pickChatOption(await transcript(ctx), 'effort', 'medium');
+      await waitFor('the chip to show Medium', async () => (await chatPicker(await transcript(ctx), 'effort')).name === 'Effort: Medium', 5_000);
+      await send(await transcript(ctx), text);
+      await waitEvent(ctx.s, ctx.id, 'effort-refused', (e) => e.effort === 'medium', 10_000);
+      await waitFor('the error in the tab', async () => /Copilot CLI refused the reasoning effort medium/.test(await liveText(ctx)), 10_000);
+      await waitFor('the message back in the box', async () => (await composerText(ctx)) === text, 5_000);
+      await waitFor('the chip back on Default', async () => (await chatPicker(await transcript(ctx), 'effort')).name === 'Effort: Default', 5_000);
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-start'), 'the refused turn took the message');
+      await (await transcript(ctx)).press('#composer-input', 'Enter');
+      await waitFor('a second turn', () => starts(ctx).length === 2, 10_000);
+      assert(!starts(ctx)[1].args.some((a) => a.startsWith('--reasoning-effort')), `started with ${JSON.stringify(starts(ctx)[1].args)}`);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 30_000);
+      assert(copilotUsers(ctx).at(-1) === text, `the log has ${JSON.stringify(copilotUsers(ctx).at(-1))}`);
     },
   },
 ];

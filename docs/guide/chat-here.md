@@ -123,7 +123,7 @@ Background subagents or shells that are still running don't stop a rewind. The d
 
 ## Step out to a terminal and back
 
-Some things are easier in the CLI's own terminal, such as a slash command Chat here doesn't run. To carry on there, open the ⌃ menu next to **Send** and pick **Continue in terminal**. It's there for Claude Code and GitHub Copilot CLI sessions. The chat ends and the session resumes in a terminal. A Claude Code session gets the model and effort you picked in the tab. A Copilot CLI session gets the model its model picker shows, or starts on Copilot CLI's own model setting when the picker is on Default. If a reply is still running, you're asked whether to wait for it or stop it first. The transcript tab stays open, and anything in the message box stays there, unsent.
+Some things are easier in the CLI's own terminal, such as a slash command Chat here doesn't run. To carry on there, open the ⌃ menu next to **Send** and pick **Continue in terminal**. It's there for Claude Code and GitHub Copilot CLI sessions. The chat ends and the session resumes in a terminal. A Claude Code session gets the model and effort you picked in the tab. A Copilot CLI session gets the model its model picker shows, or starts on Copilot CLI's own model setting when the picker is on Default; the effort level picked in the tab doesn't carry over. If a reply is still running, you're asked whether to wait for it or stop it first. The transcript tab stays open, and anything in the message box stays there, unsent.
 
 A Copilot CLI session starts with the `claudeSessions.copilotCommand` setting, as **Resume** does. If Copilot CLI can't start, the session comes back to the tab with a note that names that setting.
 
@@ -318,7 +318,7 @@ Nothing runs until you send that first message, so closing the tab before then l
 
 ### A new GitHub Copilot CLI session
 
-**New Session, Chat Here (GitHub Copilot CLI)**, in the sidebar's **…** menu or the Command Palette, does the same for a brand-new Copilot CLI session. The folder is chosen the same way, and there is no agent step. The tab's tool button and model button work as in any [Copilot CLI chat](#chat-with-a-copilot-cli-session): what you pick before the first message applies to it.
+**New Session, Chat Here (GitHub Copilot CLI)**, in the sidebar's **…** menu or the Command Palette, does the same for a brand-new Copilot CLI session. The folder is chosen the same way, and there is no agent step. The tab's tool, model and effort buttons work as in any [Copilot CLI chat](#chat-with-a-copilot-cli-session): what you pick before the first message applies to it.
 
 Nothing runs until you send the first message. That message starts Copilot CLI in the folder with no session to resume, so Copilot CLI makes a new one. Once it has taken your message, the tab becomes that session's transcript, named after your first prompt, and the session shows in the sidebar (when its Copilot CLI chip is on). Every later message continues that session.
 
@@ -416,6 +416,14 @@ Next to the permission button, a second button picks the model. It starts on the
 The list is every model that Copilot CLI version knows, and your account may not have them all. If Copilot CLI refuses a model, listed or typed, the tab shows its error and puts your message back in the box. Copilot CLI keeps a refused model as the session's model, so **Default** would be refused too. The button goes back to the model of the chat's last turn that worked, or else to the model the session was on before, and its tooltip names the refused model, so you can send again at once. It never goes back to a model Copilot CLI already refused: with no other model to go back to, it is on **Default** and the tab asks you to pick another model. When Copilot CLI has refused other models on the session and only Auto has worked since, the open list and the button's tooltip say your account may allow only Auto. The list still offers every model, and the note goes away once another model works. If the list can't be read (no `copilot` on the PATH, say), the button offers Default, Auto and the session's own model only. SessionsAI tries to read the list again a minute later, the next time a Copilot CLI tab needs it.
 
 Each message runs its own process, so a change applies from your next message, even while Copilot is replying, and you can go back to **Default** at any time. The pick belongs to the tab and doesn't change your Copilot CLI settings. Hover the button to see which model Copilot answered with last, which is useful with **Auto**.
+
+### Which effort level Copilot uses
+
+A third button, next to the model, picks the reasoning effort: **Default**, **None**, **Minimal**, **Low**, **Medium**, **High**, **Extra high** or **Max**, the levels `copilot --reasoning-effort` takes. **Default** passes no level, so Copilot CLI's own `effortLevel` setting decides, or else the model's own default. A level you pick applies from your next message and stays picked for the tab. It doesn't change your Copilot CLI settings.
+
+The button always starts on **Default**. The level the session's last reply ran at is marked **(last used)** in its list, but isn't picked for you.
+
+Which levels a model takes depends on the model, and **Auto** takes none. While the model button is on **Auto**, the effort button is greyed out and no level is passed; a level you picked before stays and applies again once you pick another model. If Copilot CLI refuses a level, for example because your own Copilot CLI model setting is Auto and the model button is on **Default**, the tab shows its error, puts your message back in the box and sets the effort button back to **Default**, so you can send again at once.
 
 ### What it needs
 

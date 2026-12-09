@@ -1403,13 +1403,13 @@ test('Copilot CLI and VS Code Chat sessions: source chips, filters, search, tran
     assert.deepEqual(copilotBox.targets.map((x) => x.id).slice(0, 2), ['here', 'copilot-cli']);
     assert.equal(copilotBox.chat.mode, 'read');
     assert.deepEqual(copilotBox.chat.modes.map((m) => m.id), ['read', 'edits', 'all']);
-    // A model picker (SA-334), whose list comes with the chat state; no effort picker, which is Claude Code's alone.
+    // A model picker (SA-334), whose list comes with the chat state, and an effort picker with Copilot CLI's levels (SA-338).
     assert.deepEqual(copilotBox.chat.models, []);
     assert.equal(copilotBox.chat.modelsFor, 'copilot');
     assert.match(html, /class="chat-pick" id="chat-model"[^>]*data-role="Model"/);
     assert.match(html, /class="chat-pick" id="chat-mode"[^>]*data-role="Tool permissions"/);
-    assert.equal(copilotBox.chat.efforts, null);
-    assert.doesNotMatch(html, /id="chat-effort"/);
+    assert.deepEqual(copilotBox.chat.efforts, ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+    assert.match(html, /class="chat-pick" id="chat-effort"[^>]*data-role="Effort"/);
     assert.equal(copilotBox.chat.tool, 'GitHub Copilot CLI');
     assert.equal(copilotBox.chat.assistant, 'Copilot');
     // A VS Code chat has no CLI to run here: not offered, and refused if asked for.
@@ -3358,7 +3358,7 @@ process.stdin.on('end', () => {
     await state.commands['claudeSessions.openTranscript']({ sessionKey: `copilot-cli:${ID}` });
     const panel = state.panels[0];
     assert.match(panel.webview.html, /class="chat-pick" id="chat-model"[^>]*data-role="Model"/);
-    assert.doesNotMatch(panel.webview.html, /id="chat-effort"/);
+    assert.match(panel.webview.html, /id="chat-effort"/);
     const posted = (type) => state.panelPosts.filter((m) => m.type === type);
     const lastState = () => posted('chatState').at(-1);
 
@@ -3404,6 +3404,15 @@ process.stdin.on('end', () => {
     await turnDone(3);
     assert.equal(modelArg(2), undefined);
     assert.deepEqual(spawned[2].args, [`--resume=${ID}`, '--output-format', 'json', '--stream', 'on']);
+
+    // SA-338: the effort picker starts on Default, takes Copilot CLI's own levels, and nothing else.
+    assert.equal(lastState().effort, '');
+    await panel.onMessage({ command: 'chatEffort', effort: 'minimal' });
+    assert.equal(lastState().effort, 'minimal');
+    await panel.onMessage({ command: 'chatEffort', effort: 'ultra' });
+    assert.equal(lastState().effort, 'minimal');
+    await panel.onMessage({ command: 'chatEffort', effort: '' });
+    assert.equal(lastState().effort, '');
 
     // An id that cannot go on a command line is not taken, and the tab says why.
     state.panelPosts.length = 0;
