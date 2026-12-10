@@ -10,6 +10,10 @@ It does not change `vault-integration.md`; a later item folds these results in.
 Node 24.18 on PATH, Windows 11, on 2026-12-09. The vault server and core were bundled from the todo-vault repo at
 commit `8ee3d14` (0.9.0), which was only read.
 
+Checks 3 and 5 were run later (SA-426, same day) with a downloaded Node 20.20.2 and VS Code 1.90.0, both
+checksum-verified, from one temp folder that was deleted afterwards. The server and core were bundled again the same way
+from the todo-vault repo at commit `b88e0ab` (still 0.9.0), which was only read.
+
 ## 1. Results
 
 | # | Check | Result |
@@ -19,9 +23,9 @@ commit `8ee3d14` (0.9.0), which was only read.
 | | ... with `--strict-mcp-config` | Only the `--mcp-config` server starts, under either name. Every other MCP server the user has is dropped too: plugins and claude.ai connectors included. |
 | 2 | VS Code's executable, `ELECTRON_RUN_AS_NODE=1` | Runs the bundled server. Also when Claude Code starts it from an `--mcp-config` whose `command` is `Code.exe`. |
 | | `node` on PATH | Runs it. |
-| 3 | The bundle on Node 20 | **Not run.** A Node 20 binary was downloaded and checksum-verified, but this session's permission check refused to run a downloaded executable. A scan of the bundle found no API newer than Node 20 (section 5). |
+| 3 | The bundle on Node 20 | Runs. On Node 20.20.2 the server answered `initialize`, `tools/list`, `vault_list_projects` and `vault_ready`, and wrote and committed an item; the bundled core made a vault and an item. VS Code 1.90's own executable (Node 20.9.0) ran the server too (section 5). |
 | 4 | Copilot CLI, one run's MCP server | Yes: `--additional-mcp-config <json>` or `@<file>`. On a name clash, it wins over the user and workspace config. |
-| 5 | VS Code 1.90 and `contributes.mcpServerDefinitionProviders` | **Not run**, for the same reason as check 3. VS Code 1.90's source reads only the contribution points it has registered and does not validate `contributes` keys (section 7). |
+| 5 | VS Code 1.90 and `contributes.mcpServerDefinitionProviders` | Activates and ignores the key. A throwaway extension with it activated on `onStartupFinished` in VS Code 1.90.0, and no log mentions the key or warns about the manifest. `vscode.lm` is there, without `registerMcpServerDefinitionProvider` (section 7). |
 
 ## 2. Setup
 
@@ -124,8 +128,28 @@ SessionsAI already runs a Node script this way: the e2e stand-in for `claude` is
 VS Code 1.90, the oldest version SessionsAI supports (`engines.vscode` `^1.90.0`), ships Electron 29 with Node 20.9.0
 (its release notes). VS Code 1.101, the first with `registerMcpServerDefinitionProvider`, ships Node 22.15.1.
 
-The official `node-v20.20.2-win-x64.zip` was downloaded into the temp folder and matched the SHA-256 in `SHASUMS256.txt`,
-but the session's permission check refused to run it, so the bundle never ran on Node 20. What was checked instead:
+The official `node-v20.20.2-win-x64.zip` from nodejs.org matched the SHA-256 in its `SHASUMS256.txt`. Run from the
+temp folder:
+
+- **The core.** A script `require`d the bundled core with Node 20.20.2, made a vault with `Vault.init`, created project
+  `SPIKE` and item `SPIKE-1`, opened the vault again with `Vault.open`, and loaded it: 1 project, 1 item, no invalid
+  files.
+- **The server.** The stdio client from section 4 started the bundled server (version shim as in section 2) with the
+  Node 20.20.2 `node.exe`. It answered as on Node 24: `initialize` with server `todo-vault-mcp-server` 0.9.0, `tools/list`
+  with 36 tools, `vault_list_projects` with `SPIKE`, and `vault_ready` with `SPIKE-1`.
+- **A write.** The vault was made a git repository with a local identity and the server started again with
+  `VAULT_GIT=1`. A `vault_create_item` call answered `Created SPIKE-2.`, and the repository's log has the server's
+  commit (`Add SPIKE-2: …`).
+- **VS Code 1.90's executable.** `Code.exe` from the VS Code 1.90.0 zip, with `ELECTRON_RUN_AS_NODE=1`, reports Node
+  20.9.0 and Electron 29.4.0. Started by the same client, it ran the server and answered `initialize`, `tools/list` (36
+  tools), `vault_list_projects` and `vault_ready` the same way. It writes the same Crashpad line to stderr at start as
+  the newer `Code.exe` in section 4.
+
+So this build of the server needs nothing newer than Node 20. The todo-vault packages still declare `node >=22`, so a
+later version could start using a Node 22 API, and esbuild's `--target` would not catch it: `--target` lowers syntax,
+it does not check APIs. A scan like the one below narrows it down; a run on Node 20 settles it.
+
+What SA-423 checked before the run, still true:
 
 - esbuild built the bundle for `--target=node20` with no warning, so no syntax was left that Node 20 cannot parse.
 - A text scan of the bundle found none of the Node 21+ or ES2024+ APIs it looked for: `fs.glob`,
@@ -136,10 +160,6 @@ but the session's permission check refused to run it, so the bundle never ran on
   none.
 - The todo-vault packages declare `node >=22`, but their comments give the reason as the test scripts' globs, not the
   runtime code.
-
-A scan is not a run. To run it: put a Node 20 binary in a temp folder, then start the bundled server with it through a
-stdio client (`initialize`, `tools/list`, a `vault_ready` call on a throwaway vault), and `require` the bundled core to
-`Vault.init` a vault and create an item.
 
 ## 6. Check 4: Copilot CLI
 
@@ -160,8 +180,36 @@ cmd.exe something to rewrite, so the `@<file>` form is the one to use there.
 
 ## 7. Check 5: VS Code 1.90 and `contributes.mcpServerDefinitionProviders`
 
-Not run: it needs a downloaded VS Code 1.90 started once, which the same permission check would refuse. From VS Code
-1.90's source (tag `1.90.0`):
+The official `VSCode-win32-x64-1.90.0.zip` matched the `sha256hash` that VS Code's update service gives for it
+(`update.code.visualstudio.com/api/versions/1.90.0/win32-x64-archive/stable`). The throwaway extension's `package.json`
+had `engines.vscode` `^1.90.0`, `activationEvents` `["onStartupFinished"]`, `main`, and:
+
+```json
+"contributes": { "mcpServerDefinitionProviders": [ { "id": "sa426.vault", "label": "SA-426 probe vault" } ] }
+```
+
+Its `activate` wrote a marker file with `vscode.version`, the Node and Electron versions, and whether
+`vscode.lm.registerMcpServerDefinitionProvider` exists. VS Code 1.90.0's `Code.exe` was started once on an empty folder
+with `--extensionDevelopmentPath` on the extension, a temp `--user-data-dir` and `--extensions-dir`, the switches
+`e2e.md`'s harness passes, and every `VSCODE_*` and `ELECTRON_*` variable removed. The process tree was closed after
+the marker appeared. No settings file was written.
+
+- **It activated**, 10 s after start. The extension host log has
+  `ExtensionService#_doActivateExtension sa426.sa426-probe, startup: false, activationEvent: 'onStartupFinished'`.
+- **No warning about the manifest.** No log in the user-data folder (main, shared process, renderer, extension host)
+  names `mcpServerDefinitionProviders` or `contributes`, or has a warning or error about the extension. The renderer
+  log has only `Loading development extension at …`.
+- **The marker:** `vscodeVersion` `1.90.0`, Node `20.9.0`, Electron `29.4.0`, `vscode.lm` present,
+  `registerMcpServerDefinitionProvider` absent. So an extension that supports 1.90 has to check for the function
+  before it calls it.
+- Two lines in the main log are not about the extension: `Error mutex already exists`, most likely because the
+  installed VS Code this session ran in already held the named mutex VS Code creates for its Windows installer, and
+  the update service saying updates are disabled. `--no-cached-data` is unknown to 1.90, which says so and passes it
+  on.
+
+Only 1.90 was started, not 1.91 to 1.100.
+
+What VS Code 1.90's source (tag `1.90.0`) shows, which the run agrees with:
 
 - `AbstractExtensionService._doHandleExtensionPoints` loops over the registered extension points
   (`ExtensionsRegistry.getExtensionPoints()`) and hands each one the extensions whose `contributes` has its name. An
@@ -173,12 +221,8 @@ Not run: it needs a downloaded VS Code 1.90 started once, which the same permiss
 - Activation depends on `activationEvents` (and those VS Code derives from contributions it knows), not on
   `contributes`.
 
-So 1.90 most likely activates such an extension and ignores the key. The run that would settle it: a throwaway
-extension whose `package.json` has `engines.vscode` `^1.90.0`, an `onStartupFinished` activation event,
-`contributes.mcpServerDefinitionProviders` with one id, and an `activate` that writes a marker file; start the
-downloaded 1.90 once with a temp `--user-data-dir`, a temp `--extensions-dir` and `--extensionDevelopmentPath` on that
-folder, with `VSCODE_*` and `ELECTRON_*` variables removed (as `e2e.md` isolates its windows), and check for the marker
-and for a manifest warning in the extension host log.
+Not checked: the extension was loaded with `--extensionDevelopmentPath`, not installed from a `.vsix`. Installing
+reads the same manifest through the same validator, so it is not expected to differ.
 
 ## 8. What this means for the options
 
@@ -205,10 +249,11 @@ and for a manifest warning in the extension host log.
 
 **Which Node:** VS Code's own executable (`process.execPath` with `ELECTRON_RUN_AS_NODE=1`). It ran the server, is
 always there, and is what SessionsAI's e2e stand-in already uses; `node` on PATH also works but is not on every
-machine. Two things stay open:
+machine.
 
-- Node 20, if SessionsAI keeps `^1.90.0`: run check 3 first, or start the server only where `process.versions.node`
-  is 22 or later and fall back to `node` on PATH otherwise.
+- Node 20 is fine for this build: the server ran on Node 20.20.2 and under VS Code 1.90's own `Code.exe` (check 3), so
+  SessionsAI can keep `^1.90.0` without a Node version gate. A later server version could still use a Node 22 API,
+  which esbuild would not flag, so a server update wants the Node 20 run again.
 - Untested: on Windows a running `Code.exe` cannot be replaced, so a vault server started from it by a long-lived
   Claude session might hold up a VS Code update until that session ends.
 
@@ -217,5 +262,5 @@ server (SessionsAI in option 1, the companion in option 2) builds the entry: the
 extension, `process.execPath`, and the env above; SessionsAI passes it under `agent-vault`. In option 2 that is the
 companion's `mcpServer()`. Because the `.vsix` path changes with each version, the entry is built when each session
 starts, never stored in the user's config. Registering the server for VS Code's own chat
-(`registerMcpServerDefinitionProvider`) is separate and needs 1.101; whether 1.90 to 1.100 accepts the manifest key is
-check 5, still to run.
+(`registerMcpServerDefinitionProvider`) is separate and needs 1.101. VS Code 1.90 activates an extension with the
+manifest key and ignores it (check 5), and has no `registerMcpServerDefinitionProvider`, so the call needs a guard.
