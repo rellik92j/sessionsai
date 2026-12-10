@@ -2228,6 +2228,42 @@ test('SA-332: a slash command renders with the id Claude Code knows it by, and n
   }
 });
 
+test('SA-408: a prompt taken into a running turn renders a Rewind button on its source_uuid, marked mid-turn', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-mid-turn-rewind-'));
+  const projectsDir = path.join(root, 'claude');
+  const ID = '5a332100-aaaa-4000-8000-000000000001';
+  try {
+    fs.mkdirSync(path.join(projectsDir, 'C--work-sample'), { recursive: true });
+    fs.copyFileSync(path.join(__dirname, 'fixtures', 'claude-code', 'rewind-latest-queued.jsonl'), path.join(projectsDir, 'C--work-sample', `${ID}.jsonl`));
+    relocate(projectsDir, 'C:\\work\\sample', path.join(root, 'sample'));
+    const state = {
+      projectsDir,
+      config: { copilotDir: path.join(root, 'none'), vscodeUserDir: path.join(root, 'none') },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+      infos: [],
+    };
+    await activateWithSidebar(state);
+    await state.commands['claudeSessions.openTranscript']({ sessionKey: `claude:${ID}` });
+    const html = state.panels[0].webview.html;
+    const users = [...html.matchAll(/<div class="msg user" id="msg-\d+" data-seen="([^"]*)"><div class="msg-meta">([\s\S]*?)<\/div><div class="bubble">([\s\S]*?)<\/div>/g)];
+    assert.equal(users.length, 3);
+    const queued = users[2];
+    assert.equal(queued[1], '5a332100-0000-4000-8000-0000000000cc');
+    assert.match(queued[2], /data-rewind="5a332100-0000-4000-8000-0000000000cc" data-mid-turn="1"/);
+    assert.match(queued[2], /sent mid-turn/);
+    // A typed prompt's button is not marked.
+    assert.match(users[1][2], /data-rewind="5a332100-0000-4000-8000-000000000003" title=/);
+    assert.deepEqual(state.errors, []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('an Edit or Write the user changed before allowing it renders what ran, with a note (SA-157)', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-user-modified-'));
   const projectsDir = path.join(root, 'claude');

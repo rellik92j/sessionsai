@@ -1892,15 +1892,18 @@ const loggedPrompts = async (ctx) =>
     prompts: [...document.querySelectorAll('.conversation .msg.user:not(.chat-pending) .bubble')].map((b) => (b.textContent || '').trim()),
     rewound: [...document.querySelectorAll('.conversation .divider.system')].some((d) => /Rewound/.test(d.textContent || '')),
   }));
-/** Presses Rewind on the logged prompt with `needle`, waits for the confirm, and returns its text and buttons. */
-async function rewindConfirmShown(ctx, needle) {
+/**
+ * Presses Rewind on the logged prompt with `needle`, waits for the confirm, and returns its text and buttons. `title`:
+ * the confirm's question (a prompt taken into a running turn asks about "this message").
+ */
+async function rewindConfirmShown(ctx, needle, title = 'Rewind to before this prompt?') {
   await waitInTranscript(ctx, rewindButton(needle), `the Rewind button on "${needle}"`, 15_000);
   let shown;
   await waitFor(`Rewind on "${needle}" to be offered`, async () => (shown = await rewindShown(ctx, needle))?.shown && !shown.disabled, 15_000).catch((e) => {
     throw new Error(`${e.message}: ${JSON.stringify(shown)}`);
   });
   await click(ctx, rewindButton(needle));
-  const box = await modal(ctx, 'Rewind to before this prompt?');
+  const box = await modal(ctx, title);
   const buttons = (await box.locator('.monaco-button').allTextContents()).map((t) => t.trim()).filter(Boolean);
   return { box, text: (await box.textContent()) || '', buttons };
 }
@@ -2098,6 +2101,56 @@ const REWIND_SCENARIOS = [
         return l.rewound && !l.prompts.some((p) => p.includes(second) || p.includes(command)) && l.prompts.some((p) => p.includes(first));
       }, 15_000);
       await waitFor('the cut prompt back in the box', async () => (await composerText(ctx)) === second, 5_000);
+      await (await transcript(ctx)).fill('#composer-input', '');
+    },
+  },
+  {
+    // A message sent with Send now while a tool ran, taken into that turn (SA-408): it has a Rewind button. The confirm
+    // offers Conversation Only, with why the code can't go back, and no dry run is asked for. The rewind names the
+    // message's source_uuid; the stand-in cuts at its attachment, as Claude Code does. The message and the rest of the
+    // reply leave the transcript for the Rewound line, the prompt that started the turn stays, and the message is back
+    // in the box.
+    name: 'rewind-mid-turn-prompt',
+    prompt: 'E2E rewind a message taken into a running turn',
+    async run(ctx) {
+      const prompt = 'Run a long tool call, please.';
+      const now = 'Also say how long it took.';
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, prompt);
+      await waitEvent(ctx.s, ctx.id, 'tool-running', undefined, 15_000);
+      await send(await transcript(ctx), now);
+      await waitFor(`"${now}" to show as queued`, async () => (await queuedShown(ctx)).some((t) => t.includes(now)), 5_000);
+      await queuedAction(ctx, now, 'send');
+      await waitEvent(ctx.s, ctx.id, 'joined-turn', (e) => e.text === now, 15_000);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+      await waitFor('the chat to be idle', async () => /^Ready/.test(await chatState(ctx)), 30_000);
+      const attachment = logText(ctx.s, ctx.id)
+        .split('\n')
+        .filter(Boolean)
+        .map((l) => JSON.parse(l))
+        .find((r) => r.type === 'attachment' && r.attachment?.type === 'queued_command' && JSON.stringify(r.attachment.prompt).includes(now));
+      assert(attachment?.attachment.source_uuid, 'the message was not logged as taken into the turn');
+      const source = attachment.attachment.source_uuid;
+      await waitFor('the message drawn from the log', async () => (await userBubbles(ctx, now)) === 1 && !(await liveText(ctx)).includes(now), 15_000);
+      const button = await (await transcript(ctx)).evaluate((t) => {
+        const b = [...document.querySelectorAll('.conversation .msg.user:not(.chat-pending)')].find((m) => (m.textContent || '').includes(t))?.querySelector('.msg-rewind');
+        return b ? { rewind: b.dataset.rewind, midTurn: b.dataset.midTurn } : null;
+      }, now);
+      assert(button?.rewind === source && button.midTurn === '1', `the message's Rewind button: ${JSON.stringify(button)}, source_uuid ${source}`);
+      const { box, text, buttons } = await rewindConfirmShown(ctx, now, 'Rewind to before this message?');
+      assert(text.includes('Claude Code keeps file checkpoints only for the prompt that starts a turn'), `the confirm says: ${text}`);
+      assert(JSON.stringify(buttons.filter((b) => b !== 'Cancel')) === JSON.stringify(['Conversation Only']), `the buttons: ${buttons.join(', ')}`);
+      await box.locator('.monaco-button', { hasText: 'Conversation Only' }).first().click();
+      await waitEvent(ctx.s, ctx.id, 'rewind', (e) => e.phase === 'done', 15_000);
+      assert(!rewindEvents(ctx).some((e) => e.event === 'rewind-files'), 'a files request was sent for a mid-turn message');
+      const conv = events(ctx.s, ctx.id).find((e) => e.event === 'rewind-conversation');
+      assert(conv?.rewound === true && conv.target === source && conv.lastSeen === source && conv.cutUuid === attachment.uuid, `the conversation rewind: ${JSON.stringify(conv)}`);
+      await waitFor('the message to leave the transcript for the Rewound line, the prompt staying', async () => {
+        const l = await loggedPrompts(ctx);
+        return l.rewound && !l.prompts.some((p) => p.includes(now)) && l.prompts.some((p) => p.includes(prompt));
+      }, 15_000);
+      await waitFor('the message back in the box', async () => (await composerText(ctx)) === now, 5_000);
       await (await transcript(ctx)).fill('#composer-input', '');
     },
   },

@@ -412,3 +412,85 @@ test('a subagent\'s own log is read in file order, as before', () => {
   );
   assert.ok(!parseTranscript(log, { sidechain: true }).some((e) => e.role === 'system'));
 });
+
+// SA-408: a rewind to a prompt taken into a running turn. Claude Code 2.1.340 takes the queued_command's source_uuid
+// as the target and writes the marker's cutUuid as the attachment record's own uuid; the next prompt is parented on
+// the tool result before it. Record shapes from a probe of 2.1.340; text, ids and paths made up.
+const MID_TURN = fixture('rewound-queued-prompt.jsonl');
+
+test('SA-408: a rewind to a prompt taken mid-turn leaves it and the rest of that turn out, keeping what came before', () => {
+  const entries = parseTranscript(MID_TURN);
+  assert.deepEqual(shape(entries), [
+    ['user', 'Remember the word apple. Reply ok.'],
+    ['assistant', 'ok'],
+    ['user', 'Write notes.txt with the word one, then run `sleep 12`, then reply ok.'],
+    ['assistant', 'Write | Bash'],
+    ['system', 'Rewound: 1 later prompt left out of the conversation'],
+    ['user', 'Which words do you remember? Reply in one line.'],
+    ['assistant', 'apple, and notes.txt was created with one.'],
+  ]);
+  // The turn the line was taken into keeps the requests made after it: they were made for that prompt.
+  const typed = entries.filter((e) => e.role === 'user')[1];
+  assert.equal(typed.turn.requests, 4);
+  assert.ok(!entries.some((e) => e.queued), 'the queued line is still shown');
+});
+
+test('SA-408: the marker alone cuts the mid-turn prompt, before the next prompt is written', () => {
+  const lines = MID_TURN.trimEnd().split('\n');
+  const marker = lines.findIndex((l) => /"rewound":true/.test(l));
+  const upTo = shape(parseTranscript(lines.slice(0, marker + 1).join('\n') + '\n'));
+  assert.deepEqual(upTo.slice(-2), [
+    ['assistant', 'Write | Bash'],
+    ['system', 'Rewound: 1 later prompt left out of the conversation'],
+  ]);
+  // Before the marker the line shows, with its Rewind target.
+  const before = parseTranscript(lines.slice(0, marker).join('\n') + '\n').find((e) => e.queued);
+  assert.equal(before.uuid, '5a408000-0000-4000-8000-0000000000cc');
+  assert.equal(before.midTurn, true);
+});
+
+test('SA-408: the sidebar, search and handoff leave the cut mid-turn prompt out', () => {
+  const info = parseSession(MID_TURN, 'f', 'p', '5a408000-aaaa-4000-8000-000000000001');
+  assert.equal(info.promptCount, 3);
+  assert.equal(info.lastPrompt, 'Which words do you remember? Reply in one line.');
+  assert.doesNotMatch(info.searchText, /cherry/);
+  const facts = collectHandoffFacts(MID_TURN);
+  assert.equal(facts.lastPrompt, 'Which words do you remember? Reply in one line.');
+  assert.doesNotMatch(buildHandoff(SESSION, facts, '/w'), /cherry|now says two/);
+});
+
+// The 2.1.292 shape: a prompt queued mid-turn, then repeated by a user record that starts its own turn. buildTranscript
+// shows it once, so a cut holding both counts it once (review of SA-408). A typed prompt and reply are put before it,
+// then a rewind to its first prompt and a new prompt on that reply.
+const REPEATED_QUEUED = (() => {
+  const lines = fixture('queued-then-own-turn.jsonl')
+    .trimEnd()
+    .split('\n')
+    .map((l) => JSON.parse(l));
+  lines[0].parentUuid = 'r1';
+  return jsonl(
+    user('u1', null, 'Remember the word apple. Reply ok.'),
+    reply('r1', 'u1', 'ok'),
+    ...lines,
+    { type: 'last-prompt', lastPrompt: 'Run the shell command `sleep 10`, then reply ok.', leafUuid: 'r1', rewound: true, cutUuid: lines[0].uuid },
+    user('u9', 'r1', 'Which word do you remember?'),
+    reply('r9', 'u9', 'apple'),
+  );
+})();
+
+test('SA-408 review: a queued prompt its own user record repeats counts once on the Rewound line', () => {
+  assert.deepEqual(shape(parseTranscript(REPEATED_QUEUED)), [
+    ['user', 'Remember the word apple. Reply ok.'],
+    ['assistant', 'ok'],
+    ['system', 'Rewound: 2 later prompts left out of the conversation'],
+    ['user', 'Which word do you remember?'],
+    ['assistant', 'apple'],
+  ]);
+});
+
+test('SA-408 review: a queued prompt no record repeats still counts beside the typed prompts in its cut', () => {
+  // The same log with the later prompt's words changed: three prompts were sent, and all three are counted.
+  const log = REPEATED_QUEUED.replace('"content":"Then list the files here."', '"content":"And show the sizes."');
+  assert.notEqual(log, REPEATED_QUEUED);
+  assert.equal(shape(parseTranscript(log)).find(([role]) => role === 'system')[1], 'Rewound: 3 later prompts left out of the conversation');
+});

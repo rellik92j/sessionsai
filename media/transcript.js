@@ -3557,7 +3557,8 @@
 
   // ---------- Rewind on a prompt (SA-324) ----------
 
-  // Each Claude Code prompt with a record of its own has a Rewind button in its header row, shown only in a tab that can
+  // Each Claude Code prompt with a record of its own, and each prompt taken into a running turn (SA-408), has a Rewind
+  // button in its header row, shown only in a tab that can
   // Chat here (`body.rewind-on`), on hover or focus. While a rewind cannot go it is greyed out, and its tooltip says why.
   // The chat state says which (`rewindOffered`, `rewindWhy`); the buttons drawn since take it too.
   // (rewindState and REWIND_TITLE are declared at the top: the chat state can come before this part of the page runs.)
@@ -3576,7 +3577,7 @@
     const b = e.target.closest('button.msg-rewind');
     if (!b || !rewindState.offered || rewindState.why) return;
     const msg = b.closest('.msg.user');
-    // The latest prompt the page shows, as Claude Code knows it: a slash command and a prompt sent mid-turn count too, and
+    // The latest prompt the page shows, as Claude Code knows it: a slash command counts too (it has no button), and
     // Claude Code refuses a rewind that names an older one (docs/dev/rewind-and-checkpoints.md section 7, SA-332). A page
     // drawn before entries carried it falls back to the latest Rewind button.
     const known = document.querySelectorAll('.msg.user[data-seen]');
@@ -3587,7 +3588,9 @@
     const images = msg ? Array.from(msg.querySelectorAll('.prompt-image[data-image]'), (t) => t.dataset.image) : [];
     // Greyed out at once; the next chat state says whether it may be pressed again.
     syncRewind({ offered: true, why: 'A rewind is already under way' });
-    vscode.postMessage({ command: 'chatRewind', uuid: b.dataset.rewind, seen, prompt, images });
+    // A prompt taken into a running turn has no file checkpoint: the confirm offers only the conversation (SA-408).
+    const midTurn = b.dataset.midTurn === '1';
+    vscode.postMessage({ command: 'chatRewind', uuid: b.dataset.rewind, seen, prompt, images, midTurn });
   });
 
   // ---------- live updates ----------

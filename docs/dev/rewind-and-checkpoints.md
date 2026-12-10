@@ -282,11 +282,37 @@ case below, and exited. A fresh `--resume` process, with no turn, then sent `rew
   carry `source_uuid`.
 - **A queued prompt can be a rewind target.** In a fresh process, `rewind_conversation` with both `target_message_uuid`
   and `last_seen` set to an absorbed prompt's `source_uuid` rewound (`prefillText` was the queued line), and the next
-  turn knew only the prompts before it. Chat here does not offer it yet: such a prompt sits inside the turn it was
-  taken into, and has no Rewind button.
+  turn knew only the prompts before it. Chat here offers it since SA-408 (below).
 
 So the transcript gives every user entry the id Claude Code knows it by (`seen`: a prompt's uuid, a command's
 `<command-name>` record's uuid, a queued prompt's `source_uuid`), and the page sends the last one it shows. A prompt
 queued and then repeated by a user record gets that record's uuid as well, and with it a Rewind button. Not probed: a
 task notification that starts its own turn, a terminal `!` command, and a peer message between turns. None of them
 gets a `seen` id.
+
+### Rewinding to a prompt taken into a running turn (SA-408)
+
+Probed on `2.1.340` (haiku, a new throwaway folder, the same flags as SA-332), in one process: "Remember apple"; then
+"Write notes.txt = one, then `sleep 12`, then reply ok", and during the Bash call "Edit notes.txt to two, remember
+cherry", which was taken into the turn (Claude edited the file to `two`). SA-332's surviving fresh-process log has the
+same shapes.
+
+- **The cut in the log.** `rewind_conversation` with `target_message_uuid` and `last_seen_user_message_uuid` both the
+  queued line's `source_uuid` answered `rewound: true`, `prefillText` the queued line, and `removedUserMessageUuids`
+  listing the attachment's uuid and the `source_uuid`. The `last-prompt` marker it wrote has `cutUuid` = **the
+  `queued_command` attachment record's own uuid**, not the `source_uuid`; `leafUuid` is the tool result before the
+  attachment, and `lastPrompt` is the text of the typed prompt that started the turn. The next prompt is parented on
+  that tool result. The next turn knew apple and "create notes.txt = one", and nothing of cherry or two. So the
+  parser's marked rule finds the cut by record uuid as for any rewind, and the shape rule finds it as well (the new
+  prompt's parent had the attachment as an earlier child).
+- **No code rewind to that point.** A `rewind_files` dry run with the `source_uuid` answered `canRewind: false, "No
+  file checkpoint found for this message."`, and so did one with the attachment's uuid. A queued line gets no
+  `file-history-snapshot`, and the Edit it caused wrote no `file-history-delta` (the file was already tracked under
+  the turn's snapshot). Only the typed prompt that started the turn has a checkpoint, and restoring to it also undoes
+  the turn's earlier Write. The conversation rewind left notes.txt at `two`.
+
+So the transcript gives a prompt taken in mid-turn (main log only) a Rewind button on its `source_uuid`, marked
+mid-turn: no dry run is made, and the confirm offers only Conversation Only, saying why. The Rewound line counts the
+line as a later prompt; the cost of the rest of that turn stays with the typed prompt that started it. Not probed: a
+line taken in between two tool calls of a subagent (it has no button), and a `/compact` between the line and the
+rewind.

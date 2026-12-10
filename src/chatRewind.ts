@@ -24,6 +24,10 @@ export const REWIND_CODE = 'Code Only';
 /** What the message box says when `/rewind` is typed in it (SA-330): Claude Code does not run it here. */
 export const REWIND_COMMAND_NOTICE = 'Use the Rewind button on a prompt to rewind here.';
 
+/** Why a prompt taken into a running turn offers no code rewind (SA-408). */
+export const MID_TURN_NO_CODE =
+  "Code can't be restored to that point: Claude Code keeps file checkpoints only for the prompt that starts a turn. Code Only on that prompt undoes the whole turn's file changes.";
+
 /** The most files the confirm lists by name. */
 const MAX_LISTED_FILES = 10;
 /** How much of the prompt's first line the confirm quotes. */
@@ -60,10 +64,13 @@ const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? o
  * Conversation and Code is offered only when the dry run says the files can go back and some changed; otherwise only
  * Conversation Only, with the reason in the detail. `background`: subagents and shells of the session still running,
  * whose results land after the rewind.
+ *
+ * `dry` undefined: a prompt taken into a running turn (SA-408). It has no file checkpoint of its own, so no dry run is
+ * made and only Conversation Only is offered, with why.
  */
 export function rewindConfirm(
   prompt: string,
-  dry: RewindFilesReply,
+  dry: RewindFilesReply | undefined,
   folder: string | undefined,
   background = 0,
 ): { message: string; detail: string; buttons: string[] } {
@@ -73,10 +80,16 @@ export function rewindConfirm(
   if (quote) {
     lines.push(`“${quote}”`, '');
   }
-  lines.push('The conversation goes back to before this prompt, and the prompt goes back in the message box to edit and send again.');
-  const code = dry.canRewind && dry.filesChanged.length > 0;
-  if (code) {
+  const code = !!dry && dry.canRewind && dry.filesChanged.length > 0;
+  if (!dry) {
     lines.push(
+      'This message was sent while Claude was working. The conversation goes back to just before Claude read it, partway through that turn: what Claude did earlier in the turn stays. The message goes back in the message box to edit and send again.',
+      '',
+      MID_TURN_NO_CODE,
+    );
+  } else if (code) {
+    lines.push(
+      'The conversation goes back to before this prompt, and the prompt goes back in the message box to edit and send again.',
       '',
       `Conversation and Code also puts back ${plural(dry.filesChanged.length, 'file')} Claude changed since (+${dry.insertions} −${dry.deletions} lines):`,
       ...dry.filesChanged.slice(0, MAX_LISTED_FILES).map((f) => `  ${shownPath(f, folder)}`),
@@ -85,15 +98,17 @@ export function rewindConfirm(
       '',
       'Code Only puts back the files and leaves the conversation as it is.',
     );
-  } else if (dry.canRewind) {
-    lines.push('', 'Claude changed no files since this prompt.');
   } else {
-    lines.push('', noCodeReason(dry.error));
+    lines.push(
+      'The conversation goes back to before this prompt, and the prompt goes back in the message box to edit and send again.',
+      '',
+      dry.canRewind ? 'Claude changed no files since this prompt.' : noCodeReason(dry.error),
+    );
   }
   if (background > 0) {
     lines.push('', `${plural(background, 'background task')} of this session ${background === 1 ? 'is' : 'are'} still running: ${background === 1 ? 'its result lands' : 'their results land'} after the rewind.`);
   }
-  return { message: 'Rewind to before this prompt?', detail: lines.join('\n'), buttons: code ? [REWIND_BOTH, REWIND_CONVERSATION, REWIND_CODE] : [REWIND_CONVERSATION] };
+  return { message: dry ? 'Rewind to before this prompt?' : 'Rewind to before this message?', detail: lines.join('\n'), buttons: code ? [REWIND_BOTH, REWIND_CONVERSATION, REWIND_CODE] : [REWIND_CONVERSATION] };
 }
 
 /**

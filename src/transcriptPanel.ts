@@ -2772,9 +2772,9 @@ export class TranscriptPanels {
           break;
         case 'chatRewind':
           // Rewind on a prompt (SA-324): the prompt's uuid, the latest prompt the page shows, the prompt's text, and its
-          // images' thumbnail ids (SA-330).
+          // images' thumbnail ids (SA-330), and whether it was taken into a running turn (SA-408).
           if (typeof msg.uuid === 'string' && msg.uuid) {
-            await this.chatRewind(tab, msg.uuid, typeof msg.seen === 'string' && msg.seen ? msg.seen : undefined, typeof msg.prompt === 'string' ? msg.prompt : '', msg.images);
+            await this.chatRewind(tab, msg.uuid, typeof msg.seen === 'string' && msg.seen ? msg.seen : undefined, typeof msg.prompt === 'string' ? msg.prompt : '', msg.images, msg.midTurn === true);
           }
           break;
         case 'checkLimits':
@@ -3259,9 +3259,10 @@ export class TranscriptPanels {
    * the files after, as tested (docs/dev/rewind-and-checkpoints.md). The cut prompt's text and images go back in the
    * box. Code Only (SA-330) sends only the files' request and leaves the conversation and the box alone. Refused,
    * with the reason in the chat, when it cannot go (rewindState), also when that changed between the confirm and the
-   * request (ClaudeChat checks again before writing).
+   * request (ClaudeChat checks again before writing). `midTurn`: a prompt taken into a running turn (SA-408), which has
+   * no file checkpoint, so no dry run is made and the confirm offers Conversation Only.
    */
-  private async chatRewind(tab: TranscriptTab, uuid: string, seen: string | undefined, prompt: string, imageIds: unknown): Promise<void> {
+  private async chatRewind(tab: TranscriptTab, uuid: string, seen: string | undefined, prompt: string, imageIds: unknown, midTurn = false): Promise<void> {
     const state = this.rewindState(tab);
     if (!state.offered) {
       return;
@@ -3286,7 +3287,7 @@ export class TranscriptPanels {
       if (!(chat instanceof ClaudeChat) || !(await chat.readyForRewind())) {
         return;
       }
-      const dry = await chat.rewindFiles(uuid, true);
+      const dry = midTurn ? undefined : await chat.rewindFiles(uuid, true);
       if (tab.disposed) {
         return;
       }
@@ -3298,13 +3299,13 @@ export class TranscriptPanels {
       }
       const background = unorphaned(tab.tasks ?? [], this.holders(tab.session)).length;
       const ask = rewindConfirm(prompt, dry, tab.session.cwd, background);
-      e2eRecord({ event: 'rewind', session: tab.session.id, phase: 'confirm', buttons: ask.buttons, files: dry.filesChanged.length, canRewind: dry.canRewind });
+      e2eRecord({ event: 'rewind', session: tab.session.id, phase: 'confirm', buttons: ask.buttons, files: dry?.filesChanged.length ?? 0, canRewind: dry?.canRewind ?? false, midTurn });
       const pick = await vscode.window.showWarningMessage(ask.message, { modal: true, detail: ask.detail }, ...ask.buttons);
       if (!pick || tab.disposed) {
         return;
       }
-      if (pick === REWIND_CODE) {
-        // Code Only (SA-330): the files alone; the transcript and the box stay as they are.
+      if (pick === REWIND_CODE && dry) {
+        // Code Only (SA-330): the files alone; the transcript and the box stay as they are. Never offered mid-turn.
         const files = await chat.rewindFiles(uuid, false);
         const done = rewindCodeNotice(files, dry.filesChanged.length);
         chat.rewindNotice(done.text, done.tone);
@@ -6181,9 +6182,11 @@ function renderEntry(
         : '';
     // Rewind (SA-324): on a Claude Code prompt with a record of its own, outside a subagent's run. The page shows it only
     // in a tab that can Chat here, and greys it out with the reason while a rewind cannot go (rewindState).
-    const rewind = e.uuid && !speakers ? `<button type="button" class="msg-rewind" data-rewind="${escapeHtml(e.uuid)}" title="${REWIND_TITLE}" aria-label="${REWIND_TITLE}"><i class="codicon codicon-discard"></i></button>` : '';
-    // What Claude Code knows this entry by as the latest prompt seen, which a rewind names (SA-332): a command and a
-    // prompt sent mid-turn have no Rewind button but still count.
+    // A prompt taken into a running turn has one too (SA-408), marked so the confirm offers only the conversation.
+    const midTurn = e.midTurn ? ' data-mid-turn="1"' : '';
+    const rewind = e.uuid && !speakers ? `<button type="button" class="msg-rewind" data-rewind="${escapeHtml(e.uuid)}"${midTurn} title="${REWIND_TITLE}" aria-label="${REWIND_TITLE}"><i class="codicon codicon-discard"></i></button>` : '';
+    // What Claude Code knows this entry by as the latest prompt seen, which a rewind names (SA-332): a command has no
+    // Rewind button but still counts.
     const seen = e.seen && !speakers ? ` data-seen="${escapeHtml(e.seen)}"` : '';
     return body
       ? `<div class="msg user" id="msg-${index}"${seen}><div class="msg-meta">${rewind}${turnChip(e.turn)}${queued}${escapeHtml(speakers?.user ?? 'You')} ${time(e.timestamp)}</div><div class="bubble">${body}</div></div>`
