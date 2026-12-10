@@ -80,6 +80,32 @@ test('local agent files, scratch files and sources are refused', async () => {
   assert.deepEqual(problems, leaks.map((f) => `should not ship: ${f}`));
 });
 
+test('the vault embed files the manifest lists are required, but its type declarations must not ship', async () => {
+  const { packageProblems, vaultRequired, REQUIRED } = await load();
+  const manifest = JSON.stringify({
+    manifestVersion: 1,
+    files: ['THIRD-PARTY-NOTICES.txt', 'a.cjs', 'a.d.cts', 'b.cjs'].map((name) => ({ name, bytes: 1, sha256: '0'.repeat(64) })),
+  });
+  const vault = vaultRequired(manifest);
+  assert.deepEqual(vault, [
+    'vendor/vault/embed-manifest.json',
+    'vendor/vault/THIRD-PARTY-NOTICES.txt',
+    'vendor/vault/a.cjs',
+    'vendor/vault/b.cjs',
+  ]);
+  const required = [...REQUIRED, ...vault];
+  assert.deepEqual(packageProblems([...GOOD, ...vault], [], required), []);
+  assert.deepEqual(
+    packageProblems([...GOOD, ...vault.filter((f) => !f.endsWith('NOTICES.txt') && !f.endsWith('b.cjs'))], [], required),
+    ['missing from the package: vendor/vault/THIRD-PARTY-NOTICES.txt', 'missing from the package: vendor/vault/b.cjs'],
+  );
+  assert.deepEqual(packageProblems([...GOOD, ...vault, 'vendor/vault/a.d.cts'], [], required), [
+    'should not ship: vendor/vault/a.d.cts',
+  ]);
+  // No committed manifest: the manifest and the notices are still demanded, so packaging stops.
+  assert.deepEqual(vaultRequired(undefined), ['vendor/vault/embed-manifest.json', 'vendor/vault/THIRD-PARTY-NOTICES.txt']);
+});
+
 test('any other gitignored file is refused, but the bundle and kept node_modules files are not', async () => {
   const { packageProblems } = await load();
   const problems = packageProblems([...GOOD, 'notes.local.txt'], [...GOOD_IGNORED, 'notes.local.txt']);
