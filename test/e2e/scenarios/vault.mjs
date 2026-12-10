@@ -328,7 +328,11 @@ const scenarios = [
         await waitFor('the item to open in the preview tab', async () => (await tab.locator('.italic').count()) > 0, 5_000).catch(async () => {
           throw new Error(`the tab is not a preview: ${await tab.innerHTML()}`);
         });
-        // Read-only for the session: typing says so, and changes nothing.
+        // Read-only for the session: the mark is set just after the tab opens (the command acts on the active editor),
+        // so wait for the tab's lock badge before typing; then typing says so, and changes nothing.
+        await waitFor('the tab to show the read-only lock badge', async () => (await tab.locator('[class*="monaco-decoration-iconBadge"]').count()) > 0, 10_000).catch(async () => {
+          throw new Error(`the tab shows no read-only badge: ${await tab.innerHTML()}`);
+        });
         const editor = ctx.page.locator('.part.editor .editor-instance .monaco-editor').first();
         await editor.click();
         await ctx.page.keyboard.type('x');

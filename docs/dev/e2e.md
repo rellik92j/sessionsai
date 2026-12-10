@@ -940,7 +940,7 @@ total counts.
 | `vault-live-update` | A second VaultService in the runner, as an agent outside VS Code, creates a ready item and moves DEMO-4 to in review; the view shows both without a reload, then shows the vault as it was once they are put back. |
 | `vault-no-folder` | With the folder setting empty: "No agent vault folder is set", no filter box, and Open Setting opens the Settings editor on the folder setting. |
 | `vault-not-a-vault` | A folder with no `items`: the view shows the host's reason and Open Setting. |
-| `vault-open-item` | Clicking a row opens `DEMO-4.md` in the preview tab (italic), read-only for the session: typing shows VS Code's read-only message, the tab is not dirty and the file is unchanged. A second row takes over the preview tab. |
+| `vault-open-item` | Clicking a row opens `DEMO-4.md` in the preview tab (italic), read-only for the session: once the tab shows its lock badge (the mark lands just after the tab opens), typing shows VS Code's read-only message, the tab is not dirty and the file is unchanged. A second row takes over the preview tab. |
 
 ## Writing a scenario
 
