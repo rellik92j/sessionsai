@@ -40,7 +40,7 @@ Every SessionsAI setting starts with `claudeSessions.`. Open them with **Setting
 
 | Setting | Default | Description |
 | --- | --- | --- |
-| `claudeSessions.agentVault.folder` | `""` | Your agent vault's folder, with `PROTOCOL.md` at its root. Empty means none. User settings only. |
+| `claudeSessions.agentVault.folder` | `""` | Your agent vault's folder, with `PROTOCOL.md` at its root. Empty means none. The **Agent Vault** view shows its items. User settings only. See [The Agent Vault view](agent-vault.md#the-agent-vault-view). |
 | `claudeSessions.agentVault.giveToSessions` | `false` | Give the Claude Code and GitHub Copilot CLI sessions SessionsAI starts the agent vault MCP server that comes with SessionsAI, as `agent-vault`, for that folder. Turning it on gives the server to both tools' sessions. This replaces any `agent-vault` server in your own Claude Code or Copilot CLI config for those sessions; sessions you start yourself and a copied resume command keep your config. User settings only. See [The agent vault server](agent-vault.md). |
 
 ## Keep warm

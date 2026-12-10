@@ -9,7 +9,7 @@ import type {
   VaultService,
   VaultSnapshot,
 } from '../vendor/vault/host.cjs';
-import type { TRANSITIONS } from '../vendor/vault/rules.cjs';
+import type { boardColumns, isClosed, STATUSES, TRANSITIONS } from '../vendor/vault/rules.cjs';
 import { FolderProbe, vaultFolderProblem, vaultFolderState, VaultFolderState } from './vaultServer';
 
 /**
@@ -26,10 +26,18 @@ import { FolderProbe, vaultFolderProblem, vaultFolderState, VaultFolderState } f
 export const BUNDLED_HOST_PATH = 'vendor/vault/host.cjs';
 export const BUNDLED_RULES_PATH = 'vendor/vault/rules.cjs';
 
+/** What rules.cjs exports that the host and the vault views use. Every call into it runs in the extension host. */
+export interface VaultRules {
+  TRANSITIONS: typeof TRANSITIONS;
+  STATUSES: typeof STATUSES;
+  boardColumns: typeof boardColumns;
+  isClosed: typeof isClosed;
+}
+
 /** What the two bundled files export that the host uses. */
 export interface VaultModules {
   host: { VaultService: typeof VaultService };
-  rules: { TRANSITIONS: typeof TRANSITIONS };
+  rules: VaultRules;
 }
 
 /** Structurally a `vscode.Disposable`. */
@@ -202,7 +210,8 @@ export class AgentVaultHost {
 
   /**
    * The ready set: what `vault_ready` lists, by core's own `isReady` and in its work order (due date, priority, key).
-   * `total` counts them all when there are more than `limit`.
+   * `total` counts them all when there are more than `limit`. The one place the views get the ready set from, so core's
+   * `VaultService.prime` can take its place here alone once the bundle has it.
    */
   ready(project?: string, limit = 500): { total: number; items: Item[] } {
     return this.open().listItems({ ...(project ? { project } : {}), ready: true, sort: 'work', limit });
@@ -231,6 +240,20 @@ export class AgentVaultHost {
   /** Whether the item is ready, by core's rule. False for a key that names nothing. */
   isReady(key: string): boolean {
     return this.open().read((v) => v.hasItem(key) && v.isReady(v.getItem(key)));
+  }
+
+  /** The item's file in the open vault, for any key (whether or not an item has it). */
+  itemPath(key: string): string {
+    return this.open().read((v) => v.itemPath(key));
+  }
+
+  /** rules.cjs as the host loaded it, for the views' ordering and grouping. Only while the vault is open. */
+  rules(): VaultRules {
+    this.open();
+    if (!this.modules) {
+      throw new Error('The agent vault is not open: the bundle is not loaded.');
+    }
+    return this.modules.rules;
   }
 
   /** The statuses the workflow lets an item move to from `status`. */

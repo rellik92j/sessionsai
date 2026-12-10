@@ -1,0 +1,253 @@
+/* The Agent Vault view. Built on the sessions list's look (sidebar.css): the same search box, chips and empty states. */
+:root {
+  --radius: 8px;
+  --subtle: color-mix(in srgb, var(--vscode-foreground) 6%, transparent);
+  --subtle-2: color-mix(in srgb, var(--vscode-foreground) 10%, transparent);
+  --hairline: color-mix(in srgb, var(--vscode-foreground) 9%, transparent);
+  --muted: var(--vscode-descriptionForeground);
+  --accent: var(--vscode-button-background);
+  --accent-fg: var(--vscode-button-foreground);
+}
+
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body {
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  color: var(--vscode-foreground);
+  background: var(--vscode-sideBar-background);
+  font-family: var(--vscode-font-family);
+  font-size: var(--vscode-font-size, 13px);
+}
+#app { display: flex; flex-direction: column; height: 100vh; }
+button { font: inherit; color: inherit; }
+.codicon { font-size: 14px; }
+:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: -1px; }
+
+/* ---------- toolbar ---------- */
+
+.toolbar {
+  flex: none;
+  padding: 10px 10px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-bottom: 1px solid transparent;
+}
+.toolbar[hidden] { display: none; }
+body.scrolled .toolbar { border-bottom-color: var(--hairline); }
+
+.search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 4px 0 9px;
+  border-radius: var(--radius);
+  background: var(--vscode-input-background);
+  border: 1px solid var(--vscode-input-border, var(--hairline));
+  color: var(--muted);
+}
+.search:focus-within { border-color: var(--vscode-focusBorder); box-shadow: 0 0 0 1px var(--vscode-focusBorder); }
+.search input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--vscode-input-foreground);
+  font: inherit;
+}
+.search input::placeholder { color: var(--vscode-input-placeholderForeground); }
+.search .clear[hidden] { display: none; }
+
+.icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  flex: none;
+}
+.icon-btn:hover { color: var(--vscode-foreground); background: var(--vscode-toolbar-hoverBackground, var(--subtle-2)); }
+
+.projects { display: flex; gap: 4px; flex-wrap: wrap; }
+.projects[hidden] { display: none; }
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--hairline);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 11px;
+}
+.chip:hover { color: var(--vscode-foreground); background: var(--subtle); }
+.chip[aria-pressed='true'] { color: var(--accent-fg); background: var(--accent); border-color: transparent; }
+.chip .n { opacity: 0.75; font-variant-numeric: tabular-nums; }
+
+.summary { font-size: 11px; color: var(--muted); padding: 0 2px; min-height: 14px; }
+.summary:empty { display: none; }
+
+/* ---------- list ---------- */
+
+.list { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 2px 0 16px; }
+
+.group { margin-bottom: 2px; }
+.group-header {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 5px 10px 5px 6px;
+  border: none;
+  background: var(--vscode-sideBar-background);
+  cursor: pointer;
+  text-align: left;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.group-header:hover { color: var(--vscode-foreground); }
+.group-header .twisty { font-size: 12px; }
+.group-header .n {
+  margin-left: auto;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--subtle-2);
+  font-weight: normal;
+  letter-spacing: 0;
+  font-variant-numeric: tabular-nums;
+}
+.s-ready .group-header > .codicon:not(.twisty) { color: var(--vscode-charts-green, #89d185); }
+.s-in_progress .group-header > .codicon:not(.twisty) { color: var(--vscode-charts-blue, #3794ff); }
+.s-in_review .group-header > .codicon:not(.twisty) { color: var(--vscode-charts-purple, #b180d7); }
+.s-blocked .group-header > .codicon:not(.twisty) { color: var(--vscode-charts-orange, #d18616); }
+
+.none { padding: 2px 10px 6px 30px; font-size: 12px; color: var(--muted); }
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  min-height: 24px;
+  padding: 2px 10px 2px 14px;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+  white-space: nowrap;
+}
+.row:hover { background: var(--vscode-list-hoverBackground, var(--subtle)); }
+.row:focus-visible { background: var(--vscode-list-focusBackground, var(--subtle-2)); }
+.row .type { flex: none; color: var(--muted); }
+.row .type.t-bug { color: var(--vscode-charts-red, #f14c4c); }
+.row .type.t-epic { color: var(--vscode-charts-purple, #b180d7); }
+.row .type.t-story { color: var(--vscode-charts-green, #89d185); }
+.row .prio { flex: none; display: inline-flex; width: 14px; justify-content: center; }
+.row .prio.p-highest, .row .prio.p-high { color: var(--vscode-charts-red, #f14c4c); }
+.row .prio.p-low, .row .prio.p-lowest { color: var(--vscode-charts-blue, #3794ff); }
+.row .key { flex: none; color: var(--muted); font-variant-numeric: tabular-nums; font-size: 12px; }
+.row .text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.row .waiting, .row .assignee {
+  flex: 0 1 auto;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 16px;
+  overflow: hidden;
+}
+.row .waiting span, .row .assignee span { overflow: hidden; text-overflow: ellipsis; }
+.row .waiting .codicon, .row .assignee .codicon { font-size: 12px; flex: none; }
+.row .waiting {
+  color: var(--vscode-charts-orange, #d18616);
+  background: color-mix(in srgb, var(--vscode-charts-orange, #d18616) 14%, transparent);
+}
+.row .assignee { color: var(--muted); background: var(--subtle); max-width: 40%; }
+
+.row.skeleton { pointer-events: none; padding: 6px 14px; }
+.row.skeleton div {
+  height: 10px;
+  width: 85%;
+  border-radius: 4px;
+  background: linear-gradient(90deg, var(--subtle) 0%, var(--subtle-2) 50%, var(--subtle) 100%);
+  background-size: 200% 100%;
+  animation: shimmer 1.2s infinite linear;
+}
+.row.skeleton:nth-child(even) div { width: 60%; }
+@keyframes shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
+
+.errors {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 2px 10px 6px;
+  font-size: 12px;
+  color: var(--vscode-editorWarning-foreground, var(--muted));
+}
+
+/* ---------- states ---------- */
+
+.empty { display: flex; flex-direction: column; align-items: center; text-align: center; padding: 36px 24px; color: var(--muted); }
+.empty-icon {
+  display: grid;
+  place-items: center;
+  width: 52px;
+  height: 52px;
+  border-radius: 16px;
+  margin-bottom: 12px;
+  background: var(--subtle-2);
+  color: var(--vscode-foreground);
+}
+.empty-icon .codicon { font-size: 24px; }
+.empty h3 { margin: 0 0 4px; font-size: 13px; color: var(--vscode-foreground); }
+.empty p { margin: 0; font-size: 12px; line-height: 1.5; max-width: 260px; overflow-wrap: anywhere; }
+.empty .actions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: center; }
+.btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 10px;
+  padding: 5px 14px;
+  border: none;
+  border-radius: 6px;
+  background: var(--accent);
+  color: var(--accent-fg);
+  cursor: pointer;
+}
+.btn:hover { background: var(--vscode-button-hoverBackground); }
+
+/* Reduced motion follows VS Code's Reduce Motion (workbench.reduceMotion), as in sidebar.css. */
+body.reduce-motion-on, body.reduce-motion-on *, body.reduce-motion-on *::before, body.reduce-motion-on *::after {
+  animation: none !important; transition: none !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  body:not(.reduce-motion-off), body:not(.reduce-motion-off) *, body:not(.reduce-motion-off) *::before, body:not(.reduce-motion-off) *::after {
+    animation: none !important; transition: none !important;
+  }
+}
+
+/* A narrow view: the chips show their icons only. */
+@media (max-width: 230px) {
+  .row .assignee span, .row .waiting span { display: none; }
+}

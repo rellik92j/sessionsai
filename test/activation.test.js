@@ -296,7 +296,8 @@ function fakeVscode(state) {
         return task({ report() {} }, token);
       },
       setStatusBarMessage() {},
-      showTextDocument: async () => undefined,
+      // Each call is kept in state.shownDocuments; state.showTextDocument, when a test sets it, gives the editor.
+      showTextDocument: async (doc, options) => ((state.shownDocuments ??= []).push({ doc, options }), state.showTextDocument?.(doc, options)),
       // Tests answer quick picks by setting state.pick to a function of the items and options.
       showQuickPick: async (items, options) => state.pick?.(items, options),
       // A quick pick built by hand is answered the same way: state.pick gets its items and { title, placeHolder,
@@ -916,6 +917,132 @@ test('the --agent agent is a label on the sidebar card, the transcript header an
     assert.deepEqual(state.errors, []);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('the Agent Vault view (SA-434): its page, the vault held only while visible, its rows, and a row opened read-only', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-vault-view-'));
+  const projectsDir = path.join(root, 'claude');
+  const noSources = path.join(root, 'none');
+  const vault = path.join(root, 'vault');
+  const { VaultService } = require(path.join(__dirname, '..', 'vendor', 'vault', 'host.cjs'));
+  const svc = new VaultService({ log: () => undefined });
+  try {
+    await svc.init(vault);
+    await svc.createProject({ key: 'DEMO', name: 'Demo' });
+    await svc.createItem({ project: 'DEMO', summary: 'Synthetic ready thing' });
+    await svc.createItem({ project: 'DEMO', summary: 'Synthetic taken thing', assignee: 'ext-worker@a-branch' });
+    await svc.stopWatching();
+    fs.writeFileSync(path.join(vault, 'PROTOCOL.md'), '# Protocol\n');
+    writeSession(path.join(projectsDir, 'C--work-demo'), 'vault-0001', [
+      { type: 'user', message: { content: 'Plan the work' }, cwd: path.join(root, 'demo'), timestamp: '2026-11-19T09:00:00.000Z' },
+    ]);
+    const state = {
+      projectsDir,
+      config: { copilotDir: noSources, vscodeUserDir: noSources, 'agentVault.folder': vault },
+      providers: {},
+      commands: {},
+      panels: [],
+      panelPosts: [],
+      errors: [],
+      terminals: [],
+    };
+    const { vscode } = await activateWithSidebar(state);
+    const provider = state.providers['claudeSessions.vault'];
+    assert.ok(provider, 'the Agent Vault view is registered');
+    assert.ok(state.commands['claudeSessions.vault.openItem'], 'and its open command');
+    // Contributed beside Sessions, collapsed until opened, and the command kept out of the palette (it needs a key).
+    const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8')).contributes;
+    assert.deepEqual(manifest.views.claudeSessions.map((v) => v.id), ['claudeSessions.list', 'claudeSessions.vault']);
+    assert.equal(manifest.views.claudeSessions[1].visibility, 'collapsed');
+    assert.equal(manifest.menus.commandPalette.find((m) => m.command === 'claudeSessions.vault.openItem')?.when, 'false');
+
+    const posted = [];
+    let send;
+    let visibility;
+    const view = {
+      visible: false,
+      webview: { ...vscode._webview(posted), onDidReceiveMessage: (f) => ((send = f), { dispose() {} }) },
+      onDidChangeVisibility: (f) => ((visibility = f), { dispose() {} }),
+      onDidDispose: () => ({ dispose() {} }),
+      show() {},
+    };
+    provider.resolveWebviewView(view);
+    const html = view.webview.html;
+    const csp = /http-equiv="Content-Security-Policy" content="([^"]*)"/.exec(html)?.[1] ?? '';
+    assert.match(csp, /default-src 'none'/);
+    assert.match(csp, /script-src 'nonce-/);
+    assert.doesNotMatch(html, /unsafe-inline/);
+    assert.match(html, /codicon\.css/);
+    assert.match(html, /tooltip\.css/);
+    assert.match(html, /src="[^"]*tooltip\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*vaultFilter\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*vault\.js"/);
+    assert.match(html, /<body class="reduce-motion-[a-z]+"/);
+
+    // Resolved while hidden (a collapsed view is never resolved at all): the vault is not opened.
+    send({ type: 'ready' });
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(posted.filter((m) => m.type === 'state' && m.state.kind === 'open').length, 0);
+
+    // Shown: it opens the vault and posts the rows.
+    view.visible = true;
+    visibility();
+    send({ type: 'ready' });
+    const open = () => posted.filter((m) => m.type === 'state' && m.state.kind === 'open').pop();
+    await waitFor(() => open(), 'the view to post the open vault');
+    const model = open().state.model;
+    assert.deepEqual(model.ready.map((r) => r.key), ['DEMO-1']);
+    assert.deepEqual(model.groups.find((g) => g.status === 'todo').rows.map((r) => [r.key, r.assignee]), [['DEMO-1', undefined], ['DEMO-2', 'ext-worker@a-branch']]);
+    assert.equal(view.description, '1 ready');
+
+    // A row opens its file in the preview tab, then marked read-only for the session.
+    let readonly = 0;
+    state.commands['workbench.action.files.setActiveEditorReadonlyInSession'] = () => readonly++;
+    state.showTextDocument = (doc) => (state.activeTextEditor = { document: { uri: doc } });
+    send({ type: 'open', key: 'DEMO-1' });
+    await waitFor(() => readonly === 1, 'the opened item to be marked read-only');
+    const shown = state.shownDocuments.at(-1);
+    assert.equal(shown.doc.fsPath, path.join(vault, 'items', 'DEMO-1.md'));
+    assert.deepEqual(shown.options, { preview: true });
+
+    // Another editor in front once it opened: that one is not marked.
+    state.showTextDocument = () => (state.activeTextEditor = { document: { uri: vscode.Uri.file(path.join(root, 'other.md')) } });
+    await state.commands['claudeSessions.vault.openItem']('DEMO-2');
+    assert.equal(readonly, 1);
+    // A key that names nothing opens nothing.
+    const before = state.shownDocuments.length;
+    await state.commands['claudeSessions.vault.openItem']('DEMO-99');
+    assert.equal(state.shownDocuments.length, before);
+
+    // Hidden again: the page is gone until it says ready, so nothing more is posted to it.
+    view.visible = false;
+    visibility();
+    const count = posted.length;
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(posted.length, count);
+
+    // The no-vault states, and the setting the page's button opens.
+    let openedSetting;
+    state.commands['workbench.action.openSettings'] = (q) => (openedSetting = q);
+    send({ type: 'openSetting' });
+    assert.equal(openedSetting, 'claudeSessions.agentVault.folder');
+    delete state.config['agentVault.folder'];
+    state.changeConfig('agentVault.folder');
+    view.visible = true;
+    visibility();
+    send({ type: 'ready' });
+    await waitFor(() => posted.at(-1)?.state?.kind === 'none', 'the no-folder state');
+    assert.match(posted.at(-1).state.reason, /empty/);
+    assert.equal(view.description, undefined);
+    state.config['agentVault.folder'] = projectsDir;
+    state.changeConfig('agentVault.folder');
+    await waitFor(() => posted.at(-1)?.state?.kind === 'refused', 'the not-a-vault state');
+    assert.match(posted.at(-1).state.reason, /not a vault/);
+    view.visible = false;
+    visibility();
+    assert.deepEqual(state.errors, []);
+  } finally {
+    await svc.stopWatching();
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
