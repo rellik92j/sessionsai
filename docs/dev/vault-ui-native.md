@@ -1,0 +1,365 @@
+# The vault UI in SessionsAI: embed the React renderer, or build it natively
+
+Investigation for SA-428 under epic SA-419. The user picked option 1 of [`vault-integration.md`](vault-integration.md):
+one extension, with a copied build of the vault's bundles from a pinned todo-vault tag. That leaves one question open:
+where the vault UI inside SessionsAI comes from. This note compares three routes, lists the views the user's workflow
+needs, and ends with a recommendation, a build order and the questions only the user can answer.
+
+**Read against:** the todo-vault repo at commit `b88e0ab` (desktop 0.9.0, tiptap 3.31.3, React 19.3, dnd-kit 6.3.1)
+and SessionsAI `dev` at `43e41ba` (0.6.100), on 2026-12-09. The todo-vault repo was only read. One measurement was
+made outside both repos (section 5.4). Nothing was run in a VS Code window for this note; the webview findings it relies
+on come from SA-424's spike ([`vault-webview-spike.md`](vault-webview-spike.md)). Paths are relative to the todo-vault
+repo unless they start with `src/`, `media/`, `test/` or `docs/` (SessionsAI).
+
+## 1. Summary
+
+- **The desktop UI does not show what the user reviews most.** The React renderer has no ready set, no
+  `dependsOn` (neither shown nor editable), and nothing that singles out a `HANDOFF` comment (checked by search across
+  `apps/desktop/src/renderer` and `src/shared`). The core has all three (`isReady`, `dependencies`, `dependents`, and
+  `sessionStart`, the code behind `vault_prime`). So whichever route is taken, those views are new UI, written either in
+  React in TV or natively in SA.
+- **A good part of the renderer serves features the agent vault does not use in VS Code.** Agenda, calendar, trash,
+  the scratch pad's promote flow and the draft-from-a-sentence settings come to about 1,200 of its 12,900 lines of
+  TypeScript (16,300 with CSS), and the Jira screens to 2,175 more. The user opens only the agent vault in VS Code,
+  where items have no due date unless the user gives one and nothing is deleted (`PROTOCOL.md`).
+- **Effort, UI part only, beyond what TV-48 already plans:**
+
+  | Route | SA PRs | TV PRs | Total |
+  |---|---|---|---|
+  | 1. Embed the React renderer | 5 to 7 | 5 to 8 | 10 to 15 |
+  | 2. Native SessionsAI views, must-have set | 7 to 9 | 0 to 1 | 7 to 10 |
+  | 2. Native, must-have set plus Jira push | 10 to 13 | 0 to 1 | 10 to 14 |
+  | 3. Hybrid (native beside sessions, embedded renderer for the rest) | 7 to 10 | 4 to 8 | 11 to 18 |
+
+- **Recommendation: route 2, native views, built in waves.** It matches the rest of SessionsAI, needs no renderer
+  changes in TV, keeps SessionsAI's CSP and keyboard as they are, and puts the reviewing views next to the sessions
+  they review. The costs are the ones listed in section 6: no rich-text editor in the first wave, the board's drag and
+  drop written by hand or left out, Jira push to rebuild, and a second UI over the vault that has to follow TV's new
+  features. If the user wants every desktop feature in VS Code from day one, route 1 is the cheaper way to get that.
+  Route 3 costs the most and is only worth it if both of those are wanted.
+
+## 2. The user's workflow, and what it needs
+
+From the decisions recorded on SA-419 (User, in chat, 2026-12-09):
+
+- The user uses only the agent vault. A VS Code vault UI opens only the agent vault; the personal vault stays in the
+  desktop app.
+- Both UIs stay editable. There is no read-only mode for now (TV-7 is on hold).
+- The desktop app stays, for the personal vault and as a fallback for the agent vault.
+- The Jira push comes into VS Code, with credentials in `SecretStorage`. Draft-from-a-sentence stays desktop-only.
+- Today the user mainly reviews the agents' work: the ready set, items by status, an item's detail with its
+  description, comments and HANDOFFs, its links and PRs, and its dependencies.
+
+So the must-have bar is "review comfortably, and make the edits a reviewer makes": change a status, add a comment,
+fix a field, follow a link to a PR. Writing long descriptions, planning epics and housekeeping are done by the agents
+through the MCP server, or by the user in the desktop app.
+
+## 3. The three routes
+
+### 3.1 Route 1: embed the React renderer
+
+SA-424's route. The renderer runs in a webview panel behind a `window.vault` shim over `postMessage`; the host side is
+the desktop's `VaultService`, which TV-49 moves to a host-neutral `packages/host` and TV-51 bundles.
+
+- **Reuses:** all of the renderer's views and their logic (`ordering.ts`, `item-form.ts`, `history-format.ts`,
+  `@shared/links`), the tiptap editor and its mapping to the core's description grammar, dnd-kit on the board, the
+  command palette, the Jira screens, and the desktop's 22 Playwright e2e files, which keep testing the renderer
+  in Electron.
+- **Rewrites or adds in TV:** the seven renderer changes in the spike's section 5 (theme from the host, TV-44's
+  editor styles, TV-45's links, the empty-path guard (TV-43), drops without paths, keyboard, state across a reload);
+  the renderer bundle in the embed target and its CI smoke test; and the ready set and dependency views the user's
+  workflow needs, which the renderer lacks (section 1).
+- **Adds in SA:** the handler map and shim (about 250 lines in the spike), the panel and its CSP, no-op keybindings
+  for the keys VS Code also binds, the Jira host calls over `SecretStorage`, and e2e scenarios for the bridge.
+- **Effort:** TV 5 to 8 PRs (theme 1; TV-44, TV-45 and the reload state 1 to 2; drops 1; keyboard 0 to 1; renderer
+  bundle and CI 1; ready set and dependencies in React 1 to 2). SA 5 to 7 PRs (bridge, panel and CSP 1 to 2;
+  keybindings 1; Jira host 1; e2e 2 to 3). Total 10 to 15. The spike's 6 to 9 did not count the missing views, the
+  renderer bundle in the embed target, or Jira.
+- **Size:** about +285 KB gzipped to the `.vsix` for the renderer (918 KB minified JavaScript and 39 KB CSS, from the
+  spike).
+
+### 3.2 Route 2: native SessionsAI views
+
+Vault views written the way SessionsAI writes its own: a webview view in the SessionsAI side bar (like
+`src/sidebarView.ts` with `media/sidebar.js`) and an editor panel for an item (like `src/overviewPanel.ts`), plain
+TypeScript building HTML on the host or DOM in `media/*.js`, `@vscode/codicons`, `markdown-it` for descriptions and
+comments (`src/markdown.ts`), the shared tooltip module, `getState`/`setState` for view state, and VS Code's own
+QuickPick, input boxes and commands wherever a page control is not needed. The host side is the same `VaultService`
+bundle route 1 uses (TV-49, TV-51), called directly from the extension host with no message bridge.
+
+- **Reuses:** the core and `VaultService` from the embed bundle; the core's `isReady`, `dependencies`, `dependents`,
+  `sessionStart`, `classifyLinkTarget` and the description grammar; SessionsAI's page conventions, CSP, tooltip
+  module, picker pattern and e2e harness.
+- **Rewrites:** every view it offers, in SA. Logic that lives in the renderer today, not in the core (`ordering.ts`
+  for the board's rank order, `item-form.ts`, `history-format.ts`, `@shared/links`), is either moved into the core or
+  the host package by TV (0 to 1 PR) or written again in SA. Moving it is better: it is the drift the core's
+  `description.ts` comment warns about.
+- **Effort:** the must-have set in section 4 is 7 to 9 SA PRs. TV adds 0 to 1 (the logic move above). Jira push adds 3
+  to 4 SA PRs (section 5.8). The nice-to-have views are 1 PR each, listed in section 4.
+- **Size:** a few tens of KB of SA code; the renderer bundle is not shipped. Rich editing later would add about 120
+  KB gzipped (section 5.4).
+
+### 3.3 Route 3: hybrid
+
+Native views for what sits beside sessions: an items view in the SessionsAI side bar with the ready set and items by
+status, a read-only quick look at an item (description, latest HANDOFF, links, dependencies), and the item on a
+session's row. The embedded renderer opens for anything else: full editing, the board, Jira, the scratch pad,
+history.
+
+- **Reuses:** route 1's reuse, plus SessionsAI's conventions for the native part.
+- **Rewrites:** route 1's TV changes, except that the ready set and dependencies could stay native-only (saving 1 to
+  2 TV PRs); route 1's SA bridge and keybindings; and the native list and quick look.
+- **Effort:** SA 7 to 10 (route 1's 5 to 7, plus the native list and quick look 2 to 3), TV 4 to 7 (route 1's,
+  without the ready set and dependencies in React, plus 0 to 1 for the logic move the native part also wants), or 5 to
+  8 with the ready set in React as well. Total 11 to 18.
+- **Two UIs inside SessionsAI** that look different from each other: a reviewer moves from a codicon list into a page
+  with its own fonts, glyphs and tooltips. Each side carries its own e2e.
+
+### 3.4 Common to every route
+
+These are not part of the comparison and are counted in none of the figures above: the core and server embed and the
+sync script (TV-40, TV-48's children, and SA's sync item), the Jira host code made host-neutral in TV for the Jira
+push (section 5.7, 1 PR), the MCP server passed to SessionsAI's sessions, and the
+integration ideas in [`vault-integration.md`](vault-integration.md) section 5 (the session's item on its row and in
+the transcript header, its latest HANDOFF in Session details, "start a worker on this item"). Those last ones are
+native SessionsAI UI in every route, because they live in SessionsAI's own pages, so some native vault UI is built
+whichever route is picked.
+
+## 4. Views and actions for the native route
+
+From the desktop app's screens (`apps/desktop/src/renderer/src`, line counts with CSS excluded). **Must** = needed for
+the workflow in section 2; **nice** = useful, after the must-have set; **skip** = not for the agent vault in VS Code,
+or already covered by VS Code or the desktop app.
+
+| Desktop screen or action | Lines | Class | In SessionsAI |
+|---|---|---|---|
+| Ready set (not in the desktop app) | none | **Must** | A section at the top of the items view: `sessionStart`'s ready rows in work order, with what each is waiting on hidden behind a count |
+| Items by status: board columns (`Board.tsx`) or the backlog table (`BacklogTable.tsx`, `App.tsx`) | 548, 145 | **Must** (the grouping), **nice** (the board's layout) | The items view groups rows by status (in progress, in review, blocked, todo; done and disregard collapsed), with a project filter and a text filter, as the sessions list does |
+| Board drag and drop (dnd-kit): status change across columns, rank within one | in `Board.tsx` | **Nice** | Status changes through a picker first; drag later if wanted (section 5.3) |
+| Backlog tree (parent and child, collapse), bulk bar (`BulkBar.tsx`) | 261 | **Nice** | Children are shown in the item panel; bulk edit later |
+| Item detail, read (`ItemDetail.tsx`): summary, fields, description, children, linked from, attachments | 1,240 | **Must** | An editor panel per item: fields as chips, description through `markdown-it`, children and backlinks as rows that open their item |
+| Dependencies and dependents (not in the desktop app) | none | **Must** | Two rows of keys with status, in the panel and on the item's row as a "waiting on N" chip |
+| Comments, read, with HANDOFFs set apart | in `ItemDetail.tsx` | **Must** | Newest first or oldest first, the latest HANDOFF pinned at the top of the panel |
+| Add a comment | in `ItemDetail.tsx` | **Must** | A `textarea` like the transcript's composer, with the author set by a setting (the protocol's `author` field) |
+| Links, read and open: PRs, branches, files, items (`ItemDetail.tsx` link rows) | in `ItemDetail.tsx` | **Must** | `url` through `env.openExternal` with the core's scheme allowlist; `file` and `folder` through `vscode.open` and `revealFileInOS`; `item` opens that item |
+| Links, add, remove, relabel (`LinkLabelEditor`) | in `ItemDetail.tsx` | **Nice** | Input boxes and a QuickPick of link types |
+| Field edits: status, priority, assignee, labels, summary (`Editable.tsx`, `ItemFormFields.tsx`) | 576, 241 | **Must** | Status and priority through QuickPicks offering only the moves the workflow allows; assignee and labels through input boxes with the known values; summary inline |
+| Field edits: parent, category, reporter, dates, cadence, estimate | in `ItemDetail.tsx` | **Nice** | Same pickers |
+| Dependencies, edit | none | **Nice** | QuickPick of keys, through `addDependencies` |
+| Description editing (`RichEditor.tsx`, tiptap) | 452 | **Must** as markdown text, **nice** as rich text | A markdown `textarea` with the rendered view beside or after it (section 5.4) |
+| Create an item (`CreateDialog.tsx`) | 189 | **Nice** | The agents create almost everything; a short QuickPick and input box flow later |
+| Search everything (`CommandPalette.tsx`, Ctrl+K) | 399 | **Nice**, cheap | A command with a QuickPick over keys and summaries, bindable by the user |
+| Scratch pad (`ScratchPage.tsx`, `ScratchSection.tsx`, `PromotePanel.tsx`) | 825 | **Nice** (read the `friction:` notes), **skip** (promote) | A read-only list first |
+| History (`History.tsx`, per item and whole vault) | 321 | **Nice** per item, **skip** whole vault | A collapsed section in the item panel |
+| Agenda, calendar (`Agenda.tsx`, `CalendarView.tsx`) | 383 | **Skip** | The protocol sets no due dates unless the user gives one, and recurring items are never claimable work |
+| Trash, restore (`TrashPanel.tsx`) | 111 | **Skip** | The protocol never deletes; the desktop app keeps it |
+| Projects: create, edit, move, hide (`ProjectDialog.tsx`, `HiddenPanel.tsx`) | 271 | **Skip** (manage), **must** (filter by project) | The project filter only |
+| Jira: settings, mapping, push (`JiraSettings.tsx`, `JiraMapping.tsx`, `JiraMappingExtras.tsx`, `JiraValueField.tsx`, `JiraPush.tsx`) | 2,175 | Decided in by the user, not part of the review workflow | Push in a later wave; mapping could stay in the desktop app (section 5.8, question 3) |
+| Vault folder, welcome, turn on history (`Welcome.tsx`, `HistorySetup.tsx`) | 172 | **Must** (the folder), **skip** (the rest) | A setting for the agent vault's folder, refusing a folder that is not a vault |
+| Claude key, draft-from-a-sentence (`ClaudeSettings.tsx`, `promote.ts`) | 269 | **Skip** | Desktop-only, decided |
+| Theme toggle, shortcut help, paste split (`theme.ts`, `ShortcutHelp.tsx`, `PastePrompt.tsx`, `usePasteSplit.ts`, `paste.ts`) | 312 | **Skip** | VS Code owns the theme and keybindings |
+
+**The must-have set, estimated:**
+
+1. Vault host service in SA: the folder setting, open and watch through `VaultService`, writes serialized, and a
+   refusal for a folder that is not a vault (1 PR).
+2. Items view in the SessionsAI side bar: ready set, items by status, project and text filters, open an item (1 to 2).
+3. Item panel, read: fields, description, comments with the HANDOFF pinned, links, dependencies, children, backlinks
+   (2).
+4. Item panel, edits: status, priority, assignee, labels, summary, a comment, the description as markdown (2).
+5. E2e support: a seeded throwaway vault in the sandbox and a `vault` area in `test/e2e/run.mjs` (1, with each PR
+   above adding its own scenarios).
+
+About 7 to 9 SA PRs, plus 0 to 1 TV PR for the logic move.
+
+## 5. Each route against the questions in the item
+
+### 5.1 Look and feel against the rest of SessionsAI
+
+- **Route 1.** The renderer has its own design: `system-ui` 13 px on `body`, its own palette in `index.css` (3,400
+  lines), Unicode glyphs for icons rather than codicons, and 79 `title` attributes that Chromium shows as native
+  tooltips. The spike's bridge stylesheet maps its tokens onto VS Code's colours, so the theme follows VS Code, but the
+  fonts, spacing, icons and controls stay the desktop's. SessionsAI's tooltip module (`media/tooltip.js`) could be
+  loaded into the page, since it takes over any `title`, but it is SA code inside a TV page, and its e2e checks
+  (`docs/dev/tooltips.md`) would not cover the renderer's markup. High-contrast themes need a hue set of their own.
+- **Route 2.** Matches by construction: `--vscode-font-family`, codicons, the shared tooltip module with
+  `data-hover-delay`, VS Code's QuickPick and input boxes, the theme's colours and high contrast with no mapping.
+- **Route 3.** The native part matches; the embedded part looks like route 1. The seam is visible each time a review
+  turns into an edit.
+
+### 5.2 The e2e cost in SessionsAI's harness
+
+SessionsAI's harness (`test/e2e/harness.mjs`, about 300 scenarios in six areas) drives webviews through Playwright
+frames in a sandboxed VS Code, and seeds everything a scenario reads.
+
+- **Every route** needs a seeded throwaway vault in the sandbox and a setting pointing at it, the way
+  `CLAUDE_CONFIG_DIR` is seeded today (about 1 PR).
+- **Route 1.** SA's scenarios test the bridge, the panel, the keybinding no-ops and the host calls (2 to 3 PRs); the
+  renderer's own behaviour stays covered by TV's 22 desktop e2e files. The catch is coupling: SA's scenarios select
+  elements in a page TV writes, so a renderer change at a new tag can turn SA's e2e red with nothing to fix in SA's
+  repo. Either SA's scenarios touch the renderer as little as possible, or TV keeps a set of stable `data-` hooks as
+  part of the embed contract.
+- **Route 2.** Each view PR adds its own scenarios, as SA's UI PRs do today, with SA's selectors; nothing depends on
+  TV's markup. The e2e cost is part of the 7 to 9 PRs, not on top of them.
+- **Route 3.** Both.
+
+### 5.3 The board's drag and drop
+
+- **Route 1.** dnd-kit (React only, `@dnd-kit/core` has React as a peer) works as on the desktop. The spike did not try
+  a drag in the webview; it is the first thing route 1's e2e has to prove. A drag from VS Code's Explorer never reaches
+  a webview (spike, section 3.5), but that only matters for files, not cards.
+- **Route 2.** The must-have set has no drag: status moves through a QuickPick that offers only legal moves, which is
+  what the desktop's dimmed columns express. If a board is wanted later (nice), there are two ways:
+  - HTML5 drag and drop or pointer events in `media/`, with the desktop's rules (legal moves only, no cross-project
+    drop, rank from the neighbours, `ordering.ts` from the core once moved) written again: 1 to 2 PRs, with
+    keyboard moves for accessibility;
+  - a VS Code `TreeView` with a `TreeDragAndDropController` (in the API well before 1.90, SessionsAI's floor):
+    status groups as tree nodes, drag between them for a transition, native keyboard and theme. It gives a list, not
+    columns, and a tree in a side bar is a different style from SessionsAI's webview sidebar. Not tried.
+- **Route 3.** The board is in the embedded part, as route 1.
+
+### 5.4 The rich-text editing tiptap gives today
+
+The desktop edits descriptions and comments in tiptap through `RichEditor.tsx`, which maps tiptap's document to and
+from the core's description grammar (`todo-vault/description`), and falls back to markdown source when the text does
+not round-trip (`isLosslessDescription`). The file on disk is markdown either way.
+
+- **Route 1.** Kept as it is, once TV-44 removes the injected `<style>` (or the CSP keeps `'unsafe-inline'`).
+- **Route 2.** The must-have set edits markdown as text, in a `textarea` like the transcript's composer, with the
+  rendered view beside it. The user reviews more than writes, and the agents write descriptions through the MCP
+  server, so this is the main thing route 2 gives up. Rich editing later is possible without React: tiptap is
+  framework-neutral. `@tiptap/core` with `@tiptap/starter-kit`, bundled with SessionsAI's esbuild for the browser,
+  minified, came to 380 KB (120 KB gzipped), measured in a temp folder against the todo-vault repo's installed
+  packages. It would need the `docFromBlocks` and `blocksFromDoc` mapping, which lives in `RichEditor.tsx` today, moved
+  into the core so both UIs share it (1 TV PR), and tiptap's base styles in a stylesheet, as TV-44 does, to keep
+  SessionsAI's CSP free of `'unsafe-inline'` (SA's own pages have none today).
+- **Route 3.** Rich editing in the embedded part; the native part only reads.
+
+### 5.5 Keyboard conflicts (SA-424 section 3.4)
+
+- **Route 1.** The renderer binds Ctrl+K (search) and Ctrl+B (bold), which VS Code also takes; Ctrl+B in the editor
+  toggles VS Code's side bar and loses what is typed next. It also binds bare letters (`n`, `j`, `k`, `x`, `t`, `1` to
+  `6`), which are fine in a webview but are not VS Code's way. Fix: other keys in the webview build, or SA contributes
+  no-op keybindings with `when: activeWebviewPanelId == '<panel id>'` for the conflicting keys. Either way TV and SA
+  agree on a key list and keep it in step.
+- **Route 2.** No conflict by construction: actions are commands, and keys are contributed keybindings with `when`
+  clauses, listed in VS Code's Keyboard Shortcuts editor and rebindable there. In-page keys are the ones SessionsAI's
+  pages already use (arrows, Enter, Escape in pickers and lists).
+- **Route 3.** Route 1's conflicts, in the embedded panel only.
+
+### 5.6 Two UIs over one vault drifting apart
+
+The vault already has three writers that must agree: the desktop app, the MCP server and the CLI. A second UI, and a
+fourth writer, is the question here.
+
+- **Route 1.** One UI codebase. Features TV adds reach SessionsAI at the next tag SA syncs; the risk moves to the
+  bridge (a new `VaultApi` method needs a handler in SA's map before the feature works) and to the host differences
+  (theme, keys, drops). A typed `VaultApi` in the embed bundle lets SA's build fail on a method it does not handle.
+- **Route 2.** Two UIs. When TV adds a field, a status, a link type or a view, the desktop has it and SessionsAI does
+  not until an SA PR follows. What limits the damage:
+  - all reads and writes go through the core's `Item` type and `VaultService`, so SessionsAI never parses files and
+    never writes a shape the core rejects; a field it does not know is kept on every write, because the core writes
+    it;
+  - rules that are logic, not layout (rank order, legal transitions, the link scheme allowlist, the description
+    grammar), live in the core or the host package, where both UIs call them (the 0 to 1 TV PR in section 3.2);
+  - the native UI's scope is the review workflow, not the whole app, so most of TV's new features (agenda, calendar,
+    personal-vault features) need nothing in SA;
+  - an "Open in the vault app" action on an item, as a fallback for anything the native UI does not show. The desktop
+    app cannot be told which item to open today (`vault-integration.md`, proposed TV item 4), so this opens the app
+    only, unless that TV item is filed.
+  The cost that remains: a vault change that matters to reviewing (a new field the user wants to see) needs one SA PR
+  per such change. The TV orchestrator's plan-first contract for `VaultApi` and the host service (SA-419, the TV
+  orchestrator's comment) is the natural place to flag those.
+- **Route 3.** Both kinds of drift, for the native part and the bridge.
+
+### 5.7 What changes in TV's work
+
+| TV work | Route 1 | Route 2 | Route 3 |
+|---|---|---|---|
+| TV-40, TV-49, TV-50, TV-51, TV-52 (core, server and host embed) | Needed | Needed | Needed |
+| Renderer bundle in the embed target, and its CI smoke test | Needed | **Not needed**: the embed target ships no renderer | Needed |
+| TV-44 (tiptap base styles in `index.css`, CSP without `'unsafe-inline'`) | Needed, or SA's panel keeps `'unsafe-inline'` | Not needed for SA. Still a small desktop hardening if TV wants it | Needed, as route 1 |
+| TV-45 (every item-view link through `openTarget`) | Needed (links open twice otherwise) | Not needed for SA. Still closes the desktop's two-allowlists gap (its own description says so) | Needed |
+| Theme from the host (spike item 1, not filed) | Needed | Not needed | Needed |
+| Keyboard in a host that binds keys (spike item 6, not filed) | Needed | Not needed | Needed |
+| State across a reload (spike item 7, not filed) | Needed, or `retainContextWhenHidden` | Not needed | Needed |
+| Drops without paths (spike item 5, not filed) | Needed for attaching by drop | Not needed: attaching is a command and a file dialog, or an Explorer context menu | Needed |
+| TV-43 (empty path in `attachPaths`) | Needed | Desktop bug, still worth fixing | Needed |
+| Ready set and dependencies in the React UI | Needed for the user's workflow | Not needed (native) | Optional |
+| Renderer-only logic moved into the core or host (`ordering.ts`, `item-form.ts`, link rules, `RichEditor.tsx`'s mapping) | Not needed | Wanted (0 to 1 PR; the mapping only if rich editing comes later) | Wanted for the native part |
+| Jira host code (`apps/desktop/src/main/jira-*.ts`, credentials) in the host package | Needed for Jira in VS Code | Needed for Jira in VS Code | Needed |
+
+The last row is a gap in TV-48 as filed: TV-49 moves `VaultService`, but the Jira handlers, mapping and credentials
+live beside it in `apps/desktop/src/main` (`index.ts` lines 530 to 635 and the `jira-*.ts` modules). Whatever the
+route, bringing the Jira push into VS Code needs that code host-neutral too.
+
+### 5.8 Jira push
+
+The user decided the Jira push comes into VS Code. It is the largest single block of desktop UI (2,175 lines), and
+the push itself is host code (`jiraPreviewPush`, `jiraPush`, `jiraMarkInSync`).
+
+- **Route 1** gets the screens with the renderer; SA adds the host calls over `SecretStorage` (1 PR), and TV makes the
+  Jira host code host-neutral (section 5.7).
+- **Route 2** splits it. The mapping is saved in the vault's `jira-map.yaml`, so a mapping made in the desktop app
+  applies in VS Code. A native push needs: credentials in `SecretStorage` through input boxes and a connection test (1
+  PR), a push preview listing what would change, with the fields the mapping marks "ask" as input boxes and progress
+  through `withProgress` (1 to 2), and mark-in-sync and the uncertain-match resolution (1). 3 to 4 SA PRs, with the
+  mapping screens left in the desktop app. A native mapping editor would add 2 to 3 more.
+- **Route 3** gets the screens through the embedded part.
+
+## 6. Recommendation
+
+**Route 2: native SessionsAI views, in waves.**
+
+1. **The workflow it serves is narrow and is SessionsAI's own.** The user reviews agents' work. The views for that
+   (ready set, items by status, dependencies, the latest HANDOFF) are missing from the renderer anyway, and they sit
+   best beside the sessions that produced the work: in the same side bar, with the item's sessions one click away.
+2. **It costs less for what the user uses.** 7 to 9 PRs, nearly all in SA, for the must-have set, against 10 to 15
+   across both repos for route 1, much of which goes into making a desktop UI behave inside VS Code (theme, keys,
+   drops, links, CSP, reload) and into features the agent vault does not use.
+3. **It keeps SessionsAI consistent and its tests its own.** Codicons, the tooltip module, VS Code's pickers and
+   keybindings, a CSP with no `'unsafe-inline'`, and e2e scenarios that do not break when TV changes its markup.
+4. **It shrinks TV's share to the host and server**, which TV-48 already plans. TV-44 and TV-45 become ordinary
+   desktop work, to keep or drop on their own merits, and the embed target ships no renderer bundle.
+
+What the user gives up with route 2, at least for a while: rich-text editing (markdown text instead), the board's
+drag and drop (a status picker instead), everything in the "nice" and "skip" rows, and the Jira mapping screens
+(made in the desktop app). The desktop app stays and covers all of those for the agent vault.
+
+Choose **route 1** instead if the user wants the whole desktop UI in VS Code from the start, including the board, rich
+editing and Jira mapping, and accepts a UI that looks like the desktop app inside SessionsAI. Choose **route 3** only
+if the user wants both the native review views and the full desktop UI in VS Code; it costs the most and carries both
+kinds of drift.
+
+### Proposed build order for the UI part (route 2)
+
+The orchestrator files these under SA-419 once the user picks. They depend on TV-49 and TV-51 (the host bundle) and on
+SA's sync item.
+
+1. **SA:** vault host service: the agent vault folder setting, open and watch through the embedded `VaultService`,
+   refuse a folder that is not a vault; e2e support for a seeded throwaway vault (a `vault` area).
+2. **SA:** items view in the SessionsAI side bar: ready set, items by status, project and text filters.
+3. **SA:** item panel, read: fields, description, comments with the latest HANDOFF pinned, links opened through the
+   allowlist, dependencies and dependents, children, backlinks.
+4. **SA:** item panel, edits: status and priority pickers with legal moves only, assignee, labels, summary, add a
+   comment, description as markdown text.
+5. **SA:** the session's item on its sidebar row and in the transcript header, and the item's sessions in its panel
+   (`vault-integration.md` section 5; shared with every route).
+6. **TV (if wanted):** move the rank order, link rules and form rules the renderer keeps to itself into the core or
+   the host package, so both UIs call one copy. Can run beside 2 to 4.
+7. **TV:** make the Jira host code host-neutral beside `VaultService` (extends TV-48).
+8. **SA:** Jira push: credentials, preview, push, mark in sync (3 to 4 PRs).
+9. **Later, as asked:** search everything (QuickPick), links and dependencies editing, create an item, scratch notes
+   (read), per-item history, a board, rich-text editing (with `RichEditor.tsx`'s mapping moved into the core first).
+
+## 7. Questions for the user
+
+1. **Which route?** Native views for reviewing (route 2, recommended), the desktop UI embedded whole (route 1), or
+   both (route 3)?
+2. **Is markdown text enough for editing a description in VS Code,** with rich editing left to the desktop app or a
+   later item? (Route 2 only.)
+3. **Jira in VS Code: push only, or the mapping too?** The mapping is saved in the vault, so it could stay a
+   desktop-app task while pushing moves to VS Code. And is the agent vault pushed to Jira today at all?
+4. **Board or list?** Is a status-grouped list with a status picker enough, or is the drag-and-drop board part of how
+   you review? (Route 2 only.)
+5. **TV-44 and TV-45:** if route 2 is picked, keep them as desktop hardening, or close them?
