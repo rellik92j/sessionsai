@@ -141,10 +141,12 @@ export function makeSandbox(sessions) {
     `import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';\n` +
       `const argv = process.argv.slice(2);\n` +
       `const record = (e) => appendFileSync(${JSON.stringify(s.events)}, JSON.stringify({ t: Date.now(), ...e }) + '\\n');\n` +
-      // The agent vault server's config file (SA-430), read as the command starts, as Claude Code reads it.
-      `const mcpAt = argv.indexOf('--mcp-config');\n` +
+      // The agent vault server's config file, read as the command starts: Claude Code's `--mcp-config <file>` (SA-430),
+      // or Copilot CLI's `--additional-mcp-config @<file>` (SA-431), noted with the flag it came in.
+      `const mcpFlag = ['--mcp-config', '--additional-mcp-config'].find((f) => argv.includes(f));\n` +
+      `const mcpAt = mcpFlag ? argv.indexOf(mcpFlag) : -1;\n` +
       `let mcpConfig;\n` +
-      `if (mcpAt >= 0) { try { const c = JSON.parse(readFileSync(argv[mcpAt + 1], 'utf8')); mcpConfig = { file: argv[mcpAt + 1], servers: Object.keys(c.mcpServers ?? {}), agentVault: c.mcpServers?.['agent-vault'] }; } catch (err) { mcpConfig = { file: argv[mcpAt + 1], error: err.message }; } }\n` +
+      `if (mcpAt >= 0) { const raw = argv[mcpAt + 1] ?? ''; const file = mcpFlag === '--additional-mcp-config' ? raw.replace(/^@/, '') : raw; try { const c = JSON.parse(readFileSync(file, 'utf8')); mcpConfig = { flag: mcpFlag, raw, file, servers: Object.keys(c.mcpServers ?? {}), agentVault: c.mcpServers?.['agent-vault'] }; } catch (err) { mcpConfig = { flag: mcpFlag, raw, file, error: err.message }; } }\n` +
       `record({ event: 'terminal-resume', args: argv.join(' '), argv, cwd: process.cwd(), ...(mcpConfig ? { mcpConfig } : {}) });\n` +
       `console.log('stand-in claude terminal', argv.join(' ').slice(0, 200));\n` +
       `const resumeAt = argv.indexOf('--resume');\n` +

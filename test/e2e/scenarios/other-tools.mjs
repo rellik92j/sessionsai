@@ -14,7 +14,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { assert, clickCardAction, clickMenuItem, copied, events, frameWith, isExtensionTrace, logPath, selectText, waitFor, sidebar } from '../harness.mjs';
-import { CHAT_HERE_CONTINUE_TIP, withSetting } from './resume.mjs';
+import { assertVaultEntry, CHAT_HERE_CONTINUE_TIP, withAgentVault, withSetting } from './resume.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const DAY = 24 * 3600 * 1000;
@@ -1125,6 +1125,31 @@ const scenarios = [
         for (const want of [FIRST_PROMPT, SECOND_PROMPT]) assert(handoff.includes(want), `the handoff does not carry the prompt "${want}"`);
         assert(call.argv.includes('--add-dir'), 'the new session is not given access to the handoff folder');
       }));
+    },
+  },
+  {
+    // SA-431: with the agent vault server on, the new Copilot CLI session gets it first, and the id it will have
+    // (`--session-id`), so Session details can name the server.
+    name: 'vault-server-copilot-continue',
+    prompt: 'E2E other tools copilot continue with the vault server',
+    async run(ctx) {
+      await withAgentVault(ctx, (dir) =>
+        withSetting(ctx, 'continueInNewSessionTarget', 'sameTool', () => withEveryTool(ctx, async (side) => {
+          await searchShows(side, 'source:copilot otools', [COPILOT]);
+          const before = events(ctx.s).filter((e) => e.event === 'terminal-resume').length;
+          await cardMenu(ctx, side, COPILOT, 'Continue in New Session');
+          const call = await waitFor(
+            'the terminal to start a new Copilot session',
+            () => events(ctx.s).filter((e) => e.event === 'terminal-resume').slice(before).find((e) => e.argv.includes(`Continued: ${COPILOT_TITLE}`)),
+            20_000,
+          );
+          const shown = JSON.stringify(call.argv);
+          assert(call.argv[0] === '--additional-mcp-config' && /^@.*agent-vault-[0-9a-f]{12}\.json$/.test(call.argv[1] ?? ''), `the terminal ran ${shown}`);
+          assert(call.argv[2] === '--session-id' && /^[0-9a-f-]{36}$/.test(call.argv[3] ?? ''), `the new session was not given its id: ${shown}`);
+          assert(!call.argv.includes('--resume'), `Continue resumed the session instead of starting a new one: ${shown}`);
+          assertVaultEntry(call.mcpConfig, dir, 'Continue in New Session in Copilot CLI');
+        })),
+      );
     },
   },
   {

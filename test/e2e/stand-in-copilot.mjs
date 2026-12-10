@@ -15,6 +15,9 @@
 // session.model_change to the log. A `--reasoning-effort=` on a turn that runs on Auto (SA-338) fails the same way,
 // with Copilot CLI's plain-text refusal on stderr, noting `effort-refused`.
 //
+// `--additional-mcp-config @<file>` (SA-431, the agent vault server) is read and noted as `mcpConfig` on `start` and
+// `runtime-start`, and its agent-vault server is reported pending, then connected, as Copilot CLI reports it.
+//
 // With no `--resume=` (New Session, Chat Here, SA-336) it starts a new session, as Copilot CLI 1.0.123 does in prompt
 // mode: a new id, its session-state folder, and a `session.start` naming it (with `selectedModel`, the --model passed
 // or auto) in place of `session.resume`; the `result` line names it too. A refused --model still makes the session.
@@ -55,6 +58,36 @@ const sessionId = resumed || (newSession ? randomUUID() : '');
 const eventsFile = process.env.SESSIONSAI_E2E_EVENTS;
 const logFile = path.join(process.env.COPILOT_HOME ?? '', 'session-state', sessionId, 'events.jsonl');
 const writesAllowed = args.includes('--allow-all-tools') || args.includes('--allow-tool=write');
+
+/**
+ * The `--additional-mcp-config @<file>` the process was started with (SA-431): the agent vault server's entry, read
+ * from the file as Copilot CLI reads it, so the `start` and `runtime-start` notes show what arrived. Noted as
+ * `{ raw, servers, agentVault }`, or `{ raw, error }` for a value that is not `@` and a readable JSON file (a value
+ * still in quotes would be one); none without the flag. No server is started.
+ */
+const MCP_CONFIG = (() => {
+  const at = args.indexOf('--additional-mcp-config');
+  if (at < 0) return undefined;
+  const raw = args[at + 1] ?? '';
+  try {
+    if (!raw.startsWith('@')) throw new Error('not an @<file> value');
+    const config = JSON.parse(readFileSync(raw.slice(1), 'utf8'));
+    return { raw, servers: Object.keys(config.mcpServers ?? {}), agentVault: config.mcpServers?.['agent-vault'] };
+  } catch (err) {
+    return { raw, error: err.message };
+  }
+})();
+const mcpNote = MCP_CONFIG ? { mcpConfig: MCP_CONFIG } : {};
+
+/**
+ * As Copilot CLI 1.0.123 reports a server from --additional-mcp-config once the session starts it (SA-431's probe):
+ * ephemeral `session.mcp_server_status_changed` records, pending then connected, config source `user`.
+ */
+function mcpStatus(send) {
+  if (!MCP_CONFIG?.agentVault) return;
+  send('session.mcp_server_status_changed', { serverName: 'agent-vault', status: 'pending' }, { ephemeral: true });
+  send('session.mcp_server_status_changed', { serverName: 'agent-vault', status: 'connected', configSource: 'user' }, { ephemeral: true });
+}
 
 /**
  * The skills this "Copilot CLI" knows (SA-339): two the `/` menu offers, and one each of what it leaves out (a skill
@@ -176,7 +209,7 @@ if (args.includes('--headless')) {
   await new Promise(() => undefined);
 }
 
-note('start', { args, ...(newSession ? { newSession: true } : {}) });
+note('start', { args, ...mcpNote, ...(newSession ? { newSession: true } : {}) });
 if (newSession) {
   mkdirSync(path.dirname(logFile), { recursive: true });
   writeFileSync(path.join(path.dirname(logFile), 'workspace.yaml'), `id: ${sessionId}\ncwd: ${process.cwd()}\n`);
@@ -335,6 +368,7 @@ process.stdin.on('end', async () => {
   note('turn-start', { text: input });
   const interactionId = randomUUID();
   opening();
+  mcpStatus(emit);
   // As Copilot CLI 1.0.123 does on stdout only (SA-339): the skills loaded for the folder. The built-in one and the one
   // hidden from the user say userInvocable false; the model-only flag is in the SKILL.md alone.
   emit(
@@ -391,7 +425,9 @@ async function runtimeMain() {
   const home = process.env.COPILOT_HOME ?? '';
   const protocolFile = path.join(home, 'e2e-runtime-protocol.txt');
   const protocolVersion = existsSync(protocolFile) ? Number(readFileSync(protocolFile, 'utf8').trim()) : 4;
-  note('runtime-start', { args, protocolVersion });
+  note('runtime-start', { args, protocolVersion, ...mcpNote });
+  /** The servers connect at the session's first send, as 1.0.123's do (lazily). */
+  let mcpStarted = false;
   let sid = '';
   let file = '';
   let last = null;
@@ -461,8 +497,12 @@ async function runtimeMain() {
   async function runTurn(prompt) {
     const model = current?.model ?? modelOfLog();
     const flags = [...pending.filter((a) => a.startsWith('--resume=')), '--output-format', 'json', '--stream', 'on', ...pending.filter((a) => !a.startsWith('--resume='))];
-    note('start', { args: flags, runtime: true, model, session: sid, ...(pending.newSession ? { newSession: true } : {}) });
+    note('start', { args: flags, runtime: true, model, session: sid, ...mcpNote, ...(pending.newSession ? { newSession: true } : {}) });
     pending = [];
+    if (!mcpStarted) {
+      mcpStarted = true;
+      mcpStatus(event);
+    }
     aborted = false;
     if (REFUSED_MODELS.includes(model)) {
       event('session.error', { errorType: 'query', message: `Execution failed: Model "${model}" is not available.` });

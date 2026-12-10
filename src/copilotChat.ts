@@ -671,6 +671,14 @@ export interface CopilotChatOptions {
    * session's folder, which the tab's `/` menu follows.
    */
   onSkillsLoaded?: (data: unknown) => void;
+  /**
+   * Arguments that go first on every process the chat starts, the runtime and each process per message alike (SA-431:
+   * the agent vault server's `--additional-mcp-config`). Asked at each start, so a changed setting applies to the next
+   * process; `shell` says the process starts through cmd.exe, which quotes nothing.
+   */
+  startArgs?: (shell: boolean) => string[];
+  /** A `session.mcp_server_status_changed` record (SA-431), with its `data` as written: an MCP server's status. */
+  onMcpStatus?: (ev: unknown) => void;
   spawn: CopilotSpawner;
   /**
    * Run every turn through one long-lived runtime process (SA-395), falling back to a process per message when its
@@ -1200,6 +1208,28 @@ export class CopilotChat implements SessionChat {
     this.live.markSent();
   }
 
+  /** startArgs for a process starting now; [] when there are none, or when asking for them failed (logged). */
+  private leadArgs(shell: boolean): string[] {
+    try {
+      return this.opts.startArgs?.(shell) ?? [];
+    } catch (err) {
+      this.opts.log(`startArgs: ${err instanceof Error ? err.message : String(err)}`);
+      return [];
+    }
+  }
+
+  /** Passes an MCP server's status record to onMcpStatus; a failing hook is logged, never the turn's end. */
+  private noteMcpStatus(ev: unknown): void {
+    if (obj(ev)?.type !== 'session.mcp_server_status_changed') {
+      return;
+    }
+    try {
+      this.opts.onMcpStatus?.(ev);
+    } catch (err) {
+      this.opts.log(`session.mcp_server_status_changed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
   /** A process per message: the next message runs as `copilot … --output-format json` with the message on stdin. */
   private pumpProcess(): void {
     const where = this.opts.launch();
@@ -1209,7 +1239,7 @@ export class CopilotChat implements SessionChat {
     }
     const text = this.queue.shift()!;
     this.beginTurn(text);
-    const args = copilotChatArgs(this.sessionId, this.mode, this.turnModel, this.turnEffort);
+    const args = [...this.leadArgs(!!where.shell), ...copilotChatArgs(this.sessionId, this.mode, this.turnModel, this.turnEffort)];
     this.opts.log(`Starting: ${where.exe} ${args.join(' ')}${where.cwd ? ` (in ${where.cwd})` : ''}${where.shell ? ' through cmd.exe' : ''}`);
     let child: ChatChild;
     try {
@@ -1432,6 +1462,7 @@ export class CopilotChat implements SessionChat {
     if (obj(ev)?.type === 'session.resume') {
       this.turnSessionModel = str(obj(obj(ev)?.data)?.selectedModel)?.trim() || undefined;
     }
+    this.noteMcpStatus(ev);
     if (obj(ev)?.type === 'session.skills_loaded') {
       try {
         this.opts.onSkillsLoaded?.(obj(ev)?.data);
@@ -1575,10 +1606,11 @@ export class CopilotChat implements SessionChat {
       this.failStart(where.error, false);
       return;
     }
-    this.opts.log(`Starting the runtime: ${where.exe} ${RUNTIME_ARGS.join(' ')}${where.cwd ? ` (in ${where.cwd})` : ''}${where.shell ? ' through cmd.exe' : ''}`);
+    const args = [...this.leadArgs(!!where.shell), ...RUNTIME_ARGS];
+    this.opts.log(`Starting the runtime: ${where.exe} ${args.join(' ')}${where.cwd ? ` (in ${where.cwd})` : ''}${where.shell ? ' through cmd.exe' : ''}`);
     let child: ChatChild;
     try {
-      child = this.opts.spawn(where.exe, [...RUNTIME_ARGS], where.cwd, !!where.shell);
+      child = this.opts.spawn(where.exe, args, where.cwd, !!where.shell);
     } catch (err) {
       this.failStart((err as Error).message);
       return;
@@ -1807,6 +1839,8 @@ export class CopilotChat implements SessionChat {
       this.answerPermission(sessionId ?? this.rtSession?.id, obj(ev.data));
     }
     if (!this.busy) {
+      // A server's state can change between turns too (one that fails later, say); during a turn handleRecord has it.
+      this.noteMcpStatus(ev);
       return;
     }
     if (ev.type === 'session.idle') {

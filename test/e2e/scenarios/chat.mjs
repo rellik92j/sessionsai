@@ -3475,6 +3475,110 @@ const COPILOT_SCENARIOS = [
       assert(!p.hidden && /2 of 4 done/.test(p.head), `after the turn the panel is ${JSON.stringify(p)}`);
     },
   },
+  // ---------- the agent vault server for Copilot CLI (SA-431) ----------
+  {
+    // The runtime gets `--additional-mcp-config @<file>` first, the stand-in reports the server connected, and Session
+    // details names the bundled server's version and build.
+    name: 'vault-server-copilot-chat-here',
+    source: COPILOT,
+    prompt: 'E2E Copilot chat with the agent vault server',
+    run: (ctx) =>
+      withAgentVault(ctx, async (dir) => {
+        const since = eventMark(ctx);
+        const frame = await openTranscript(ctx);
+        await chatHere(frame);
+        await send(frame, 'Say ok quickly.');
+        const rt = await waitFor('the runtime to start', () => events(ctx.s).find((e) => e.i >= since && e.event === 'runtime-start'), 15_000);
+        assert(rt.args[0] === '--additional-mcp-config' && /^@.*agent-vault-[0-9a-f]{12}\.json$/.test(rt.args[1] ?? ''), `the runtime started with ${JSON.stringify(rt.args)}`);
+        assert(JSON.stringify(rt.args.slice(2)) === JSON.stringify(['--headless', '--no-auto-update', '--stdio']), `the runtime started with ${JSON.stringify(rt.args)}`);
+        assertVaultEntry(rt.mcpConfig, dir, 'Copilot Chat here');
+        await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+        const manifest = JSON.parse(readFileSync(path.join(import.meta.dirname, '..', '..', '..', 'vendor', 'vault', 'embed-manifest.json'), 'utf8'));
+        await openSide(ctx);
+        const row = async () => (await transcript(ctx)).$eval('#side-body', (b) => b.querySelector('details[data-section="vault"] .side-row')?.textContent ?? '').catch(() => '');
+        await waitFor('the Agent vault row in Session details', async () => (await row()).includes(`Bundled vault server ${manifest.version} (${manifest.sha.slice(0, 7)})`), 20_000);
+        const text = await row();
+        assert(text.includes(dir), `the row does not name the vault folder: ${text}`);
+        // The stand-in reported it connected, which the row does not tag.
+        assert(!/pending|failed/.test(text), `the row has a status: ${text}`);
+      }),
+  },
+  {
+    // A runtime this chat has not been tested with: each message's own process gets the flag too.
+    name: 'vault-server-copilot-per-message',
+    source: COPILOT,
+    prompt: 'E2E Copilot chat per message with the agent vault server',
+    run: (ctx) =>
+      withAgentVault(ctx, (dir) =>
+        withRuntimeProtocol(ctx, 5, async () => {
+          const frame = await openTranscript(ctx);
+          await chatHere(frame);
+          await send(frame, 'Say ok quickly.');
+          const first = await waitEvent(ctx.s, ctx.id, 'start', (e) => !e.runtime, 15_000);
+          assert(first.args[0] === '--additional-mcp-config' && first.args[1]?.startsWith('@') && first.args[2] === `--resume=${ctx.id}`, `the turn started with ${JSON.stringify(first.args)}`);
+          assertVaultEntry(first.mcpConfig, dir, 'Copilot Chat here, a process per message');
+          await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+        }),
+      ),
+  },
+  {
+    name: 'vault-server-copilot-off',
+    source: COPILOT,
+    prompt: 'E2E Copilot chat with the agent vault server off',
+    run: (ctx) =>
+      withAgentVault(
+        ctx,
+        async () => {
+          const since = eventMark(ctx);
+          const frame = await openTranscript(ctx);
+          await chatHere(frame);
+          await send(frame, 'Say ok quickly.');
+          const rt = await waitFor('the runtime to start', () => events(ctx.s).find((e) => e.i >= since && e.event === 'runtime-start'), 15_000);
+          assert(!rt.args.includes('--additional-mcp-config') && !rt.mcpConfig, `the runtime got the server with the switch off: ${JSON.stringify(rt.args)}`);
+          await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+          // Resume from the sidebar types the plain line, once the tab's chat has ended.
+          await sidebarMenu(ctx, 'Resume Session');
+          const box = await modal(ctx, 'is being chatted with in its transcript tab');
+          await box.locator('.monaco-button', { hasText: 'End Chat and Resume' }).click();
+          const term = await waitEvent(ctx.s, ctx.id, 'terminal-resume', undefined, 20_000);
+          assert(JSON.stringify(term.argv) === JSON.stringify(['--resume', ctx.id]), `the terminal ran ${JSON.stringify(term.argv)}`);
+        },
+        { on: false },
+      ),
+  },
+  {
+    // Resume from the sidebar types `copilot --additional-mcp-config "@<file>" --resume <id>`: the shell takes the quotes.
+    name: 'vault-server-copilot-terminal-resume',
+    source: COPILOT,
+    prompt: 'E2E Copilot resume with the agent vault server',
+    run: (ctx) =>
+      withAgentVault(ctx, async (dir) => {
+        await sidebarMenu(ctx, 'Resume Session');
+        const term = await waitEvent(ctx.s, ctx.id, 'terminal-resume', undefined, 20_000);
+        assert(term.argv[0] === '--additional-mcp-config' && /^@.*agent-vault-[0-9a-f]{12}\.json$/.test(term.argv[1] ?? ''), `the terminal ran ${JSON.stringify(term.argv)}`);
+        assert(JSON.stringify(term.argv.slice(2)) === JSON.stringify(['--resume', ctx.id]), `the terminal ran ${JSON.stringify(term.argv)}`);
+        assertVaultEntry(term.mcpConfig, dir, 'Copilot Resume');
+      }),
+  },
+  {
+    // Continue in terminal (the ⌃ menu): Copilot CLI is the terminal's own process, with the flag first.
+    name: 'vault-server-copilot-continue-in-terminal',
+    source: COPILOT,
+    prompt: 'E2E Copilot continue in terminal with the agent vault server',
+    run: (ctx) =>
+      withAgentVault(ctx, (dir) =>
+        withTerminalStayingUp(ctx, async () => {
+          const frame = await openTranscript(ctx);
+          await chatHere(frame);
+          const resumed = await copilotToTerminal(ctx);
+          assert(resumed.argv[0] === '--additional-mcp-config' && /^@.*agent-vault-[0-9a-f]{12}\.json$/.test(resumed.argv[1] ?? ''), `the terminal ran ${JSON.stringify(resumed.argv)}`);
+          assertVaultEntry(resumed.mcpConfig, dir, 'Copilot Continue in terminal');
+          await click(ctx, BACK_BUTTON);
+          await waitEvent(ctx.s, ctx.id, 'terminal-exit', undefined, 10_000);
+          await backInChat(ctx);
+        }),
+      ),
+  },
 ];
 
 /** copilot-effort-refused's body, run in the per-message fallback. */
@@ -4535,7 +4639,7 @@ const SCENARIOS = [
         ctx,
         async (dir) => {
           // The switch went on with the folder already set: the extension said why, once.
-          await waitFor('the warning that the folder is not a vault', async () => /did not give Claude Code the agent vault server.*is not a vault/s.test(await toastText(ctx)), 10_000);
+          await waitFor('the warning that the folder is not a vault', async () => /did not give its sessions the agent vault server.*is not a vault/s.test(await toastText(ctx)), 10_000);
           const frame = await openTranscript(ctx);
           await chatHere(frame);
           await send(frame, 'Say ok quickly.');

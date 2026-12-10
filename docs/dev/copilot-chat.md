@@ -165,7 +165,8 @@ that the log does not keep. `--stream on` (the default) adds the deltas. What th
 | `result` | Last line: `sessionId`, `exitCode`, and usage totals that are running totals for the session, not this turn. |
 
 Everything else (`session.mcp_*`, `session.skills_loaded`, `model.call_*`, `session.usage_checkpoint`,
-`assistant.idle`, ...) is skipped, as is any type the chat does not know and any line that is not JSON. The usage the
+`assistant.idle`, ...) is skipped by the chat's view (the tab reads `session.skills_loaded` for its `/` menu, and the
+agent-vault server's `session.mcp_server_status_changed` for Session details: see "The agent vault server" below), as is any type the chat does not know and any line that is not JSON. The usage the
 log records is read from `events.jsonl` afterwards, as for any session (next section).
 
 ## Usage records (SA-340)
@@ -1000,6 +1001,47 @@ so and tells the user to let the reply finish or stop it in the terminal, then t
 **Unverified (CLI 1.0.122, 2026-12-07):** what Copilot CLI does with `/exit` typed while a turn is running (whether it
 queues it, ignores it, or exits). `copilot help commands` lists `/exit`, and the e2e stand-in exits on it, but it has
 not been tried against a running turn of the real CLI.
+
+## The agent vault server (SA-431)
+
+With `claudeSessions.agentVault.giveToSessions` on, every Copilot CLI process SessionsAI starts gets the bundled vault
+server as `agent-vault`, as Claude Code's do (SA-430): `--additional-mcp-config @<file>`, first on the command line,
+naming the same content-addressed config file under the extension's global storage (`src/vaultServer.ts`,
+`src/vaultInjection.ts`). The `@` form keeps JSON off a command line a shell shim could rewrite.
+
+- **Where:** the Chat here runtime and each process per message (`CopilotChatOptions.startArgs`, asked at every start);
+  Resume, Send to a terminal and Continue in New Session in Copilot CLI (typed lines); Continue in terminal (the
+  terminal's own process). Not Copy Resume Command, `help config` or `skill list`.
+- **Quoting:** through an npm `.cmd` shim (`shell: true`) Node joins the arguments with spaces and quotes nothing, so the
+  value goes as `"@<path>"` and only after `unsafeShellPath` passes it; `copilot.exe` gets a plain `@<path>`. A typed line
+  always has `"@<path>"`, since a bare `@word` is splatting in PowerShell. A Continue in terminal argument is checked too
+  (a `.cmd` shim runs through cmd.exe) and the terminal quotes a path with a space itself.
+- **New sessions** from Continue in New Session get `--session-id <uuid>` with the flag, so the server is recorded
+  under the id the session will have.
+- **Status:** `session.mcp_server_status_changed` records (`copilotAgentVaultStatus`) set the Session details row's
+  status, as Claude Code's `init` does.
+
+**Checked 2026-12-10 with Copilot CLI 1.0.123 on Windows** (the user's own Copilot CLI home, a throwaway folder and a
+throwaway vault, one premium request; the two session folders and six process logs the runs wrote were deleted
+afterwards):
+
+- `copilot --additional-mcp-config @<file> mcp list` lists the server under "User servers" as `agent-vault (local)`.
+  The flag must come before the `mcp` subcommand. Copilot CLI takes type `stdio` (or `local`), so the entry is the one
+  Claude Code gets.
+- **The headless runtime applies it.** `copilot --additional-mcp-config @<file> --headless --no-auto-update --stdio`,
+  `connect`, then `session.create` with no MCP field: `session.mcp.list` (an RPC the runtime answers) lists
+  `{ name: "agent-vault", status: "connected" }`, and the session gets two ephemeral events,
+  `session.mcp_server_status_changed` `{ serverName: "agent-vault", status: "pending" }` then
+  `{ …, status: "connected", configSource: "user" }`. No `mcpServers` field in `session.create` is needed. The servers
+  start lazily: here on the `session.mcp.list` call, in a chat at its first send.
+- **Prompt mode:** the same records on stdout, plus `session.mcp_server_tools_loaded` `{ serverName, toolCount: 36 }`.
+  With `--available-tools agent-vault --allow-tool agent-vault` and `--model=auto`, the model called
+  `agent-vault-vault_list_projects` (`tool.execution_start` has `mcpServerName: "agent-vault"`,
+  `mcpConfigSource: "user"`) and answered with the throwaway vault's one project key. `result.usage.premiumRequests`
+  was 1. Two runs before it with a named model failed "not available" and cost nothing.
+- `--session-id <uuid>` on a new session makes the session under that id (its session-state folder has that name), as
+  1.0.123's help says. `--resume` is documented for existing sessions only.
+- Shapes are in `test/fixtures/copilot-mcp-status/` (synthetic ids and text).
 
 ## Long-lived modes: ACP and the SDK runtime (SA-344)
 

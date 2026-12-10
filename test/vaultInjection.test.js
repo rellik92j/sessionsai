@@ -1,4 +1,4 @@
-// SA-430: when the Claude Code processes SessionsAI starts get the bundled agent vault server, and what is said when
+// SA-430, SA-431: when the Claude Code and Copilot CLI processes SessionsAI starts get the bundled agent vault server, and what is said when
 // they don't. out/vaultInjection.js against a fake vscode module: settings, warnings and globalState.
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -271,6 +271,53 @@ test('records: two windows recording at the same time keep both, and each sees t
     await a.record('../x', { version: '0.10.0', folder: '/v', at: 3 });
     assert.equal(a.lookup('../x')?.at, 3);
     assert.deepEqual(fs.readdirSync(path.join(t.root, 'storage', 'agent-vault-sessions')).sort(), ['aaaa-1.json', 'bbbb-2.json']);
+  } finally {
+    t.done();
+  }
+});
+
+// SA-431: Copilot CLI's Chat here starts its process at once and reads the config from a file.
+test('fileNow: the same content-addressed file as file(), written at once; nothing while off or before the question is answered', async () => {
+  const t = setup({ 'agentVault.giveToSessions': true });
+  try {
+    t.state.settings['agentVault.folder'] = t.vault(true);
+    const now = t.inj.fileNow();
+    assert.ok(now, 'written synchronously');
+    assert.ok(fs.existsSync(now.path));
+    assert.equal(fs.readFileSync(now.path, 'utf8'), t.inj.inline().json);
+    assert.equal((await t.inj.file()).path, now.path, 'file() names the same file');
+    assert.equal(t.inj.fileNow().path, now.path, 'and writing it again keeps it');
+    assert.equal(now.record.folder, t.state.settings['agentVault.folder']);
+    t.state.settings['agentVault.giveToSessions'] = false;
+    assert.equal(t.inj.fileNow(), undefined);
+    assert.deepEqual(t.state.warnings, []);
+  } finally {
+    t.done();
+  }
+  const u = setup({ 'agentVault.giveToSessions': true });
+  try {
+    u.state.settings['agentVault.folder'] = u.vault(false);
+    // Like inline(): a vault with no PROTOCOL.md gets nothing this time, and the question is asked meanwhile.
+    assert.equal(u.inj.fileNow(), undefined);
+    await flush();
+    assert.equal(u.state.warnings.length, 1);
+    assert.equal(u.state.warnings[0].modal, true);
+    assert.match(u.state.warnings[0].text, /Give it to sessions anyway\?/);
+  } finally {
+    u.done();
+  }
+});
+
+test('the warnings name no single tool, and an unsafe config path is said once', async () => {
+  const t = setup({ 'agentVault.giveToSessions': true });
+  try {
+    t.state.settings['agentVault.folder'] = path.join(t.root, 'gone');
+    t.inj.fileNow();
+    assert.match(t.state.warnings[0].text, /^SessionsAI did not give its sessions the agent vault server\. .*does not exist/);
+    t.inj.unsafePath('C:\\a&b\\agent-vault-000000000000.json', '&');
+    t.inj.unsafePath('C:\\a&b\\agent-vault-000000000000.json', '&');
+    assert.equal(t.state.warnings.length, 2);
+    assert.match(t.state.warnings[1].text, /has "&", which a shell could act on, so it is not put on a command line\./);
   } finally {
     t.done();
   }

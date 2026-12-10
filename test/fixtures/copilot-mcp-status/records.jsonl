@@ -1,0 +1,7 @@
+{"type":"session.mcp_server_status_changed","data":{"serverName":"agent-vault","status":"pending"},"ephemeral":true,"id":"mcp-0001","timestamp":"2026-12-10T10:00:00.100Z","parentId":"ns-0001"}
+{"type":"session.mcp_server_status_changed","data":{"serverName":"agent-vault","status":"connected","configSource":"user"},"ephemeral":true,"id":"mcp-0002","timestamp":"2026-12-10T10:00:00.300Z","parentId":"ns-0001"}
+{"type":"session.mcp_server_status_changed","data":{"serverName":"github-mcp-server","status":"connected","configSource":"builtin"},"ephemeral":true,"id":"mcp-0003","timestamp":"2026-12-10T10:00:00.400Z","parentId":"ns-0001"}
+{"type":"session.mcp_server_tools_loaded","data":{"serverName":"agent-vault","toolCount":36},"ephemeral":true,"id":"mcp-0004","timestamp":"2026-12-10T10:00:00.310Z","parentId":"ns-0001"}
+{"type":"session.mcp_server_status_changed","data":{"serverName":"agent-vault","status":"failed","configSource":"user","someNewField":{"x":1}},"ephemeral":true,"id":"mcp-0005","timestamp":"2026-12-10T10:05:00.000Z","parentId":"ns-0001"}
+{"type":"session.mcp_server_status_changed","data":{"serverName":"agent-vault"},"ephemeral":true,"id":"mcp-0006","timestamp":"2026-12-10T10:05:00.100Z","parentId":"ns-0001"}
+{"type":"session.mcp_server_status_changed","data":"agent-vault connected","ephemeral":true,"id":"mcp-0007","timestamp":"2026-12-10T10:05:00.200Z","parentId":"ns-0001"}

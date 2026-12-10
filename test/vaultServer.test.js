@@ -7,6 +7,10 @@ const {
   AGENT_VAULT_SERVER,
   agentVaultEntry,
   agentVaultStatus,
+  copilotAgentVaultStatus,
+  copilotMcpConfigArgs,
+  copilotMcpConfigTyped,
+  copilotResumeLineWithConfig,
   embedVersionLabel,
   isMcpConfigFileName,
   mcpConfigArgs,
@@ -20,6 +24,7 @@ const {
   withVaultRecord,
 } = require('../out/vaultServer');
 const { claudeNewSessionArgs, claudeResumeArgs, claudeStartArgs } = require('../out/agents');
+const { copilotChatArgs, copilotTerminalArgs } = require('../out/copilotChat');
 const Module = require('module');
 
 /** out/transcriptPanel.js, loaded against a stand-in for the vscode module that it only needs at load time. */
@@ -90,6 +95,39 @@ test('Resume types --mcp-config with the quoted file before --resume', () => {
     resumeLineWithConfig('claude', 'C:\\Users\\u\\AppData\\mcp\\agent-vault-0123456789ab.json', 'id-1'),
     'claude --mcp-config "C:\\Users\\u\\AppData\\mcp\\agent-vault-0123456789ab.json" --resume id-1',
   );
+});
+
+// SA-431: Copilot CLI takes the same file through --additional-mcp-config @<file>.
+test('Copilot CLI: --additional-mcp-config @<file> first, quoted only through a shell, and always quoted when typed', () => {
+  const file = 'C:\\Users\\a b\\AppData\\mcp\\agent-vault-0123456789ab.json';
+  assert.deepEqual(copilotMcpConfigArgs(file), ['--additional-mcp-config', `@${file}`]);
+  assert.deepEqual(copilotMcpConfigArgs(file, { quoted: false }), ['--additional-mcp-config', `@${file}`]);
+  assert.deepEqual(copilotMcpConfigArgs(file, { quoted: true }), ['--additional-mcp-config', `"@${file}"`]);
+  // PowerShell splats a bare @word, so a typed line quotes it.
+  assert.equal(copilotMcpConfigTyped(file), `--additional-mcp-config "@${file}"`);
+  assert.equal(copilotResumeLineWithConfig('copilot', file, 'id-1'), `copilot --additional-mcp-config "@${file}" --resume id-1`);
+  // The flag goes first on the per-message and the runtime lines, never just before a variadic flag's values.
+  const perMessage = [...copilotMcpConfigArgs(file), ...copilotChatArgs('id-1', 'edits', 'gpt-x', 'high')];
+  assert.deepEqual(perMessage.slice(0, 2), copilotMcpConfigArgs(file));
+  assert.match(perMessage[2], /^--/);
+  assert.deepEqual([...copilotMcpConfigArgs(file), ...copilotTerminalArgs('id-1', 'gpt-x')], ['--additional-mcp-config', `@${file}`, '--resume', 'id-1', '--model', 'gpt-x']);
+  // No flag that would drop the user's other servers.
+  assert.ok(!perMessage.some((a) => /disable-mcp|strict/.test(a)));
+});
+
+test("Copilot CLI's server status records: agent-vault's status, and nothing for other servers or shapes", () => {
+  const records = fs
+    .readFileSync(path.join(__dirname, 'fixtures', 'copilot-mcp-status', 'records.jsonl'), 'utf8')
+    .split('\n')
+    .filter((l) => l.trim())
+    .map((l) => JSON.parse(l));
+  assert.deepEqual(
+    records.map((r) => copilotAgentVaultStatus(r)),
+    ['pending', 'connected', undefined, undefined, 'failed', undefined, undefined],
+  );
+  for (const odd of [undefined, null, 'x', 3, [], { type: 'session.mcp_server_status_changed' }, { type: 'other', data: { serverName: 'agent-vault', status: 'connected' } }]) {
+    assert.equal(copilotAgentVaultStatus(odd), undefined, JSON.stringify(odd));
+  }
 });
 
 test('the vault folder check: empty, relative, missing, a file, no items folder, no PROTOCOL.md, an agent vault', () => {
@@ -203,7 +241,7 @@ test("Session details' Agent vault row names the version and build, the folder, 
   assert.match(row, /Bundled vault server 0\.10\.0 \(ad60785\)/);
   assert.match(row, /\/vaults\/&lt;agent&gt;/);
   assert.match(row, /last started by SessionsAI/);
-  assert.match(row, /replaces any agent-vault server in your own Claude Code config/);
+  assert.match(row, /Claude Code and GitHub Copilot CLI processes SessionsAI starts, it replaces any agent-vault server in your own Claude Code or Copilot CLI config/);
   assert.ok(!/side-tag/.test(vaultServerRow({ ...rec, status: 'connected' })));
   assert.match(vaultServerRow({ ...rec, status: 'failed' }), /side-tag[^>]*>failed</);
   const ins = { changed: [], commits: [], unresolvedCommits: [], pullRequests: [], todos: [], skills: [], commands: [], subagents: [], mcpServers: [], web: [], read: [], tools: [], failedTools: 0, prompts: [] };

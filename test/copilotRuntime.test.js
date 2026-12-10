@@ -292,6 +292,91 @@ test('an untested protocol version, or a runtime that fails its handshake, falls
   }
 });
 
+// SA-431: the agent vault server's --additional-mcp-config goes first on every process, the runtime and per message.
+test('startArgs go first on the runtime and on each process per message, asked again at each start with whether a shell runs it', async () => {
+  const lead = ['--additional-mcp-config', '@C:\\s\\agent-vault-0123456789ab.json'];
+  const asked = [];
+  const startArgs = (shell) => {
+    asked.push(shell);
+    return lead;
+  };
+  // The runtime.
+  const child = fakeRuntime({ ...ready, 'session.resume': {}, 'session.send': {} });
+  const { chat, calls } = makeChat(child, { startArgs, launch: () => ({ exe: 'copilot.cmd', cwd: path.resolve('/w/proj'), shell: true }) });
+  chat.send('one');
+  await settle();
+  assert.deepEqual(calls.spawned.map((s) => s.args), [[...lead, ...RUNTIME_ARGS]]);
+  assert.deepEqual(asked, [true]);
+  assert.ok(calls.log.some((l) => l.includes(`${lead.join(' ')} --headless`)), 'the log names them');
+  // A runtime that falls back: the per-message process gets them too.
+  const runtime = fakeRuntime({ connect: { ok: true, protocolVersion: 5 } });
+  const turns = [];
+  const spawn = (args) => {
+    if (args.includes('--headless')) {
+      return runtime;
+    }
+    const c = new EventEmitter();
+    c.stdout = new EventEmitter();
+    c.stderr = new EventEmitter();
+    c.stdin = { write: () => true, end: () => undefined, on: () => undefined };
+    c.kill = () => undefined;
+    turns.push(args);
+    return c;
+  };
+  asked.length = 0;
+  const fb = makeChat(spawn, { startArgs });
+  fb.chat.send('hello');
+  await settle();
+  assert.equal(turns.length, 1);
+  assert.deepEqual(turns[0].slice(0, 3), [...lead, '--resume=sess-1']);
+  assert.deepEqual(asked, [false, false], 'asked for the runtime, then for the process');
+  // None, or a hook that throws: the lines are as before.
+  const plain = fakeRuntime({ ...ready, 'session.resume': {}, 'session.send': {} });
+  const p = makeChat(plain, {
+    startArgs: () => {
+      throw new Error('no');
+    },
+  });
+  p.chat.send('x');
+  await settle();
+  assert.deepEqual(p.calls.spawned.map((s) => s.args), [[...RUNTIME_ARGS]]);
+});
+
+test("onMcpStatus gets each server's status record, during a turn and between turns", async () => {
+  const records = fs
+    .readFileSync(path.join(__dirname, 'fixtures', 'copilot-mcp-status', 'records.jsonl'), 'utf8')
+    .split('\n')
+    .filter((l) => l.trim())
+    .map((l) => JSON.parse(l));
+  const child = fakeRuntime({ ...ready, 'session.resume': {}, 'session.send': {} });
+  const seen = [];
+  const { chat } = makeChat(child, { onMcpStatus: (ev) => seen.push(ev.data?.status ?? ev.data) });
+  chat.send('one');
+  await settle();
+  child.event(records[0]);
+  child.event(records[1]);
+  child.event(records[3]);
+  child.event({ type: 'session.idle', data: {} });
+  await settle();
+  assert.ok(!chat.status.busy);
+  child.event(records[4]);
+  await settle();
+  assert.deepEqual(seen, ['pending', 'connected', 'failed'], 'tools_loaded is not a status record');
+  // A hook that throws costs nothing but a log line.
+  const c2 = fakeRuntime({ ...ready, 'session.resume': {}, 'session.send': {} });
+  const t2 = makeChat(c2, {
+    onMcpStatus: () => {
+      throw new Error('bad hook');
+    },
+  });
+  t2.chat.send('two');
+  await settle();
+  c2.event(records[1]);
+  await settle();
+  assert.ok(t2.calls.log.some((l) => /bad hook/.test(l)));
+  assert.ok(t2.chat.status.busy, 'the turn goes on');
+});
+
 test('Stop asks the runtime to abort; a turn not ended ABORT_WAIT_MS later has its process killed', async () => {
   const child = fakeRuntime({ ...ready, 'session.resume': {}, 'session.send': {}, 'session.abort': { success: true } });
   const { chat, fire, calls } = makeChat(child);
