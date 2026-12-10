@@ -101,7 +101,7 @@ bundle route 1 uses (TV-49, TV-51), called directly from the extension host with
   module, picker pattern and e2e harness.
 - **Rewrites:** every view it offers, in SA. Logic that lives in the desktop app today, not in the core (`ordering.ts`
   for the board's rank order, `item-form.ts`, `history-format.ts`, `@shared/links`), is either moved into the core or
-  the host package by TV (the logic move, 1 to 2 PRs) or written again in SA. Moving it is better: it is the drift the
+  the host package by TV (the logic move, 1 to 2 PRs, filed as TV-55 and TV-56) or written again in SA. Moving it is better: it is the drift the
   core's `description.ts` comment warns about. The link rules are part of it: the allowlist (`ALLOWED_EXTERNAL_SCHEMES`
   and `openTarget`'s refused file types) is desktop main-process code, not renderer code, so it has to move before a
   native view can call it (TV orchestrator's review of this note).

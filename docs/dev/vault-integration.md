@@ -254,7 +254,7 @@ message bridge and no renderer. The MCP server ships in the `.vsix` as its own f
 - **Rewrites:** the views, in SA, in SessionsAI's style (a side bar view and an item panel); the host side as
   direct calls into `VaultService`; secrets onto `SecretStorage` when Jira comes back; and the logic the desktop keeps
   in its main process or renderer (rank order, form rules, the link scheme allowlist) moved into the core or host
-  package by TV, so both UIs call one copy (the logic move, not filed).
+  package by TV, so both UIs call one copy (the logic move: TV-55 in core, TV-56 for the desktop).
 - **Where the code lives: a copied build.** SessionsAI needs the vault's built code at build time and in CI, from a
   clean checkout, and the todo-vault packages are not on npm.
   - **TV builds an "embed" target** and attaches it to a tag or release: `mcp-server.cjs`, the core and host
@@ -290,7 +290,7 @@ message bridge and no renderer. The MCP server ships in the `.vsix` as its own f
     bundled server) and SA-431 (the same for Copilot CLI).
   - *UI, route 2:* SA-433 to SA-438 (section 6, steps 7 and 8). TV's share is 1 to 2 PRs, the logic move (rank order,
     form rules, and the link allowlist: `ALLOWED_EXTERNAL_SCHEMES` and `openTarget`'s refused file types, which live
-    in the desktop's main process), plus 1 later for the rich editor's mapping. Not filed. TV-44 and TV-45 are not
+    in the desktop's main process), plus 1 later for the rich editor's mapping. Filed as TV-55 and TV-56. TV-44 and TV-45 are not
     needed by SA; the TV orchestrator's view is to keep them as desktop hardening. The route 1 figures (a renderer
     bundle, 10 to 15 PRs) are in `vault-ui-native.md` for comparison.
   - *Jira, not needed yet.* The agent vault is not pushed to Jira today, so the push is left for later. The TV half
@@ -576,7 +576,8 @@ orchestrator. Each step names its keys.
    the item panel, edits (status and priority pickers with legal moves only, fields, a comment, the description as
    markdown text). No renderer, so the webview spike's findings on theme, CSP, keys, drops and state do not apply to
    these views. They stay in [`vault-webview-spike.md`](vault-webview-spike.md) for the route not taken, and for a rich
-   editor later. The logic move in TV (rank order, form rules, the link allowlist) is not filed.
+   editor later. The logic move in TV (rank order, form rules, the link allowlist) is TV-55 (core, plan-first) and
+   TV-56 (the desktop switches to it); SA-435 depends on TV-55.
 8. **SA, route 2:** the items beside sessions (section 5): SA-437, the item chip on sidebar rows and in the transcript
    header, and an item's sessions in its panel; SA-438, "Start a worker on this item". The latest `HANDOFF` in Session
    details and the item a running agent claimed are in section 5 and not yet an item of their own.
@@ -604,8 +605,8 @@ orchestrator. Each step names its keys.
 - **TV-53 and TV-54** (filed): move the Jira push host code into `packages/host`. Not needed by SA until Jira comes
   back ("not needed yet", 4.10).
 - **The logic move** (rank order, form rules, and the link allowlist from the desktop's main process and renderer into
-  the core or host package, so both UIs call one copy): **not filed.** The orchestrator asked TV to file it
-  (SA-419). It is 1 to 2 TV PRs, with 1 more later for the rich editor's mapping.
+  the core or host package, so both UIs call one copy): filed as **TV-55** (core,
+  plan-first) and **TV-56** (the desktop switches to it). SA-435 depends on TV-55. It is 1 to 2 TV PRs, with 1 more later for the rich editor's mapping.
 - **`packages/ui` extraction** (the renderer and `src/shared` into a shared workspace): only for the renderer route,
   which was not chosen. Not filed. This is the first version's item 3, narrowed.
 - **Let a second launch of the desktop app open an item by key:** not filed, only for option 3 and for an "Open in the
