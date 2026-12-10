@@ -5,6 +5,7 @@
 import * as path from 'path';
 import { ASK_SKIP_MESSAGE, DENY_MESSAGE, denyNoteMessage, ENDED_DENY_MESSAGE, MAX_DENY_NOTE_CHARS, ownDenyMessage, PLAN_DENY_MESSAGE, STOP_DENY_MESSAGE, USER_DENY_MESSAGE } from './denyMessages';
 import { KEPT_MESSAGE, type EditedAnswer } from './proposedEdit';
+import { hookRun, hookText, type HookRun, isSessionStart } from './loggedHooks';
 import { toolHint } from './sessionParser';
 import { splitIdeContext } from './editorContext';
 import { CommandDetail, commandsFromInit, detailsFromInitialize, initializeLine, mcpDetailsFromCommandsChanged, ReportedCommands, withDetails } from './slashCommands';
@@ -982,9 +983,11 @@ export type LivePiece =
     }
   /**
    * Something the log does not record in this form: a declined request, a failed turn, a crash. `hook`: a hook's run
-   * (doc section 17), drawn as a small hook notice rather than a plain one.
+   * (doc section 17), drawn as a small hook notice rather than a plain one. `startHooks`: one start's SessionStart
+   * hooks, drawn as one collapsed row (SA-417), which goes at the log read that drops the bubble `owner` names (by id):
+   * the log has the hooks before that prompt, so the logged reply shows the same row in the same place by then.
    */
-  | { kind: 'notice'; id: number; text: string; tone: 'error' | 'info'; expire?: boolean; hook?: HookRun }
+  | { kind: 'notice'; id: number; text: string; tone: 'error' | 'info'; expire?: boolean; hook?: HookRun; startHooks?: HookRun[]; owner?: number }
   /** A permission request waiting for (or answered by) the user: a card with Allow and Deny. */
   | PermissionPiece;
 
@@ -1028,71 +1031,14 @@ export interface PermissionPiece {
   expire?: boolean;
 }
 
-/** How one hook's run ended, as the chat shows it (doc section 17). */
-export interface HookRun {
-  /** Claude Code's name for it: the hook event, with the matcher for a tool event (`PreToolUse:Bash`). */
-  name: string;
-  /**
-   * `blocked`: it stopped what it ran for (exit code 2, or a block or deny in the JSON it printed). `failed`: it went
-   * wrong without blocking (another exit code). `ran`: it ran and printed something.
-   */
-  outcome: 'blocked' | 'failed' | 'ran';
-  /** What it said: the reason in its JSON, else stderr for a block or failure and stdout otherwise. Clipped. */
-  detail?: string;
-  exitCode?: number;
-}
-
-/** The most of a hook's output a notice shows. */
-export const MAX_HOOK_DETAIL = 600;
+// Hook runs as the chat shows them: in loggedHooks.ts, which the transcript shares (SA-417).
+export { hookRun, hookText, MAX_HOOK_DETAIL, type HookRun } from './loggedHooks';
 
 function jsonObject(text: string): Record<string, unknown> | undefined {
   try {
     return obj(JSON.parse(text));
   } catch {
     return undefined;
-  }
-}
-
-/**
- * A `system`/`hook_response` event as the chat shows it, or undefined for one that ran fine and said nothing (most of
- * them: a notice for every quiet Stop or prompt hook would bury the reply). `hook_started` is never shown: only how a
- * run ended says anything.
- */
-export function hookRun(ev: Record<string, unknown>): HookRun | undefined {
-  if (ev.type !== 'system' || ev.subtype !== 'hook_response') {
-    return undefined;
-  }
-  const name = str(ev.hook_name)?.trim() || str(ev.hook_event)?.trim() || 'A';
-  const exitCode = typeof ev.exit_code === 'number' ? ev.exit_code : undefined;
-  const stdout = (str(ev.stdout) ?? '').trim();
-  const stderr = (str(ev.stderr) ?? '').trim();
-  const output = (str(ev.output) ?? '').trim();
-  const clip = (s: string | undefined) => (!s ? undefined : s.length > MAX_HOOK_DETAIL ? `${s.slice(0, MAX_HOOK_DETAIL).trimEnd()}…` : s);
-  // A hook may answer in JSON on stdout with exit code 0: a block or a deny there stops things as exit code 2 does.
-  const json = stdout.startsWith('{') ? jsonObject(stdout) : undefined;
-  const specific = obj(json?.hookSpecificOutput);
-  const jsonBlocks = !!json && (json.decision === 'block' || json.continue === false || specific?.permissionDecision === 'deny');
-  if (exitCode === 2 || jsonBlocks) {
-    const reason = jsonBlocks ? (str(json?.reason) ?? str(json?.stopReason) ?? str(specific?.permissionDecisionReason) ?? str(json?.systemMessage))?.trim() : undefined;
-    return { name, outcome: 'blocked', detail: clip(reason || stderr || output), exitCode };
-  }
-  if (ev.outcome === 'error' || ev.outcome === 'cancelled' || (exitCode !== undefined && exitCode !== 0)) {
-    return { name, outcome: 'failed', detail: clip(stderr || output || stdout), exitCode };
-  }
-  const said = json ? str(json.systemMessage)?.trim() : stdout;
-  return said ? { name, outcome: 'ran', detail: clip(said), exitCode } : undefined;
-}
-
-/** A hook notice's words, which are also what a screen reader hears. */
-export function hookText(h: HookRun): string {
-  const who = `${h.name} hook`;
-  switch (h.outcome) {
-    case 'blocked':
-      return `${who} blocked this${h.detail ? `: ${h.detail}` : '.'}`;
-    case 'failed':
-      return `${who} failed${h.exitCode !== undefined ? ` (exit code ${h.exitCode})` : ''}${h.detail ? `: ${h.detail}` : '.'}`;
-    default:
-      return `${who}: ${h.detail ?? ''}`;
   }
 }
 
@@ -1419,7 +1365,11 @@ export class LiveChat {
   addUser(text: string, queued: boolean, images = 0, context?: string): void {
     // A new turn clears errors and notes from earlier ones; one queued behind a running turn leaves that turn's alone.
     if (!queued) {
-      this.pieces = this.pieces.filter((p) => p.kind !== 'notice' && !(p.kind === 'permission' && p.state !== 'pending'));
+      // A SessionStart row stays while its bubble does (startHook).
+      const users = new Set(this.pieces.filter((p) => p.kind === 'user').map((p) => p.id));
+      this.pieces = this.pieces.filter(
+        (p) => (p.kind !== 'notice' || (!!p.startHooks && p.owner !== undefined && users.has(p.owner))) && !(p.kind === 'permission' && p.state !== 'pending'),
+      );
     }
     this.pieces.push({ kind: 'user', id: this.nextId++, text, images: images || undefined, context: context || undefined, queued: queued || undefined, sentAt: queued ? undefined : Date.now() });
   }
@@ -1492,6 +1442,7 @@ export class LiveChat {
   dropEarly(): number[] {
     const ids = this.pendingEarly();
     this.pieces = this.pieces.filter((p) => !ids.includes(p.id));
+    this.dropOrphanStartHooks();
     return ids;
   }
 
@@ -1510,6 +1461,7 @@ export class LiveChat {
     }
     this.settled.splice(0, Math.max(0, this.settled.length - MAX_SETTLED));
     this.pieces = this.pieces.filter((p) => !ids.includes(p.id));
+    this.dropOrphanStartHooks();
   }
 
   /** The texts of messages settleEarly took as answered with no replay seen: one that comes late is not another's. */
@@ -1521,6 +1473,7 @@ export class LiveChat {
   /** Nothing reached Claude (the process would not start): every message not yet in the log goes. */
   dropUnsent(): void {
     this.pieces = this.pieces.filter((p) => !(p.kind === 'user' && !p.uuid));
+    this.dropOrphanStartHooks();
   }
 
   notice(text: string, tone: 'error' | 'info'): void {
@@ -1861,7 +1814,40 @@ export class LiveChat {
     if (!run) {
       return false;
     }
+    if (isSessionStart(run.name)) {
+      return this.startHook(run);
+    }
     this.pieces.push({ kind: 'notice', id: this.nextId++, text: hookText(run), tone: run.outcome === 'ran' ? 'info' : 'error', hook: run });
+    return true;
+  }
+
+  /**
+   * A SessionStart hook's run (SA-417). Claude Code runs them as the process starts, before it reads the message the
+   * chat started it for, and sends each as it finishes. They gather in one row after that message's bubble, the
+   * bubble they go with: the log records them just before it, so the log read that drops the bubble shows the row in
+   * the logged reply instead, in the same place. It does not go when the turn ends, so nothing above the reader moves
+   * then. A start with no bubble before it (a compaction mid-turn) goes with its turn, as other hook lines that only
+   * said something do.
+   */
+  private startHook(run: HookRun): boolean {
+    let owner: number | undefined;
+    let row: Extract<LivePiece, { kind: 'notice' }> | undefined;
+    for (let i = this.pieces.length - 1; i >= 0; i--) {
+      const p = this.pieces[i];
+      if (p.kind === 'notice' && p.startHooks && !row && i === this.pieces.length - 1) {
+        // The row this start's earlier hooks made: nothing came after it yet.
+        row = p;
+      }
+      if (p.kind === 'user' && !p.queued) {
+        owner = p.id;
+        break;
+      }
+    }
+    if (row) {
+      row.startHooks!.push(run);
+      return true;
+    }
+    this.pieces.push({ kind: 'notice', id: this.nextId++, text: '', tone: 'info', startHooks: [run], owner });
     return true;
   }
 
@@ -1894,8 +1880,13 @@ export class LiveChat {
       if ('streaming' in p) {
         p.streaming = false;
       }
-      // What never got a uuid goes at the next log read: the log has the turn by then. So do the turn's cards.
-      if (p.kind === 'permission' || (p.kind !== 'notice' && !p.uuid) || (p.kind === 'notice' && p.hook?.outcome === 'ran')) {
+      // What never got a uuid goes at the next log read: the log has the turn by then. So do the turn's cards. A
+      // SessionStart row goes with its bubble, not here (startHook), unless it has none.
+      if (
+        p.kind === 'permission' ||
+        (p.kind !== 'notice' && !p.uuid) ||
+        (p.kind === 'notice' && (p.hook?.outcome === 'ran' || (!!p.startHooks && p.owner === undefined)))
+      ) {
         p.expire = true;
       }
     }
@@ -1943,8 +1934,18 @@ export class LiveChat {
       }
       return !p.expire;
     });
+    this.dropOrphanStartHooks();
     this.reportUnlogged(logText);
     return this.pieces.length !== before;
+  }
+
+  /**
+   * A SessionStart row whose bubble went (logged, or taken back) goes with it (startHook): by the read that drops the
+   * bubble, the log has the hooks that came before it, and the logged reply shows them in the row's place.
+   */
+  private dropOrphanStartHooks(): void {
+    const users = new Set(this.pieces.filter((p) => p.kind === 'user').map((p) => p.id));
+    this.pieces = this.pieces.filter((p) => !(p.kind === 'notice' && p.startHooks && p.owner !== undefined && !users.has(p.owner)));
   }
 
   /**

@@ -2064,7 +2064,8 @@ and a `Stop` hook that printed a line. Four throwaway sessions; their logs, proj
   `"non_execution_kind":"permission-rule"`. The `result` lists it in `permission_denials`. Claude read the reason and
   said in its reply that a hook had blocked the command.
 - Nothing about hooks goes to the session's log beyond the error tool result, so the log alone cannot say a hook ran.
-  (2.1.333 adds a field to that result's record; see the next part.)
+  (2.1.333 adds a field to that result's record; see the next part. SessionStart hooks are logged in 2.1.340; see
+  "SessionStart hooks" below.)
 
 #### A hook that refuses in JSON (SA-141)
 
@@ -2099,6 +2100,57 @@ sessions, one each for `hookSpecificOutput.permissionDecision: "deny"` (with a `
 
 `continue: false`, which stops Claude rather than refusing one call, was not tried.
 
+#### SessionStart hooks: when they come, and the log (SA-417)
+
+Tested on 2026-12-09 against `2.1.340`, the native `claude.exe` on Windows 11, `haiku`, with the chat's own flags plus
+`--include-hook-events`, `--setting-sources project` and `--strict-mcp-config`, in a throwaway folder: once with three
+SessionStart hooks that finished after about 0.3 s, 0.9 s and 1.8 s and a prompt asking for two Bash calls and then a
+word, and once with four: exit code 1, JSON with a `systemMessage`, JSON with only `additionalContext`, and exit code 2.
+Startup, resume and compact records from Chat here sessions' own logs (`entrypoint: "sdk-cli"`) were read as well.
+
+- **On stdout** every SessionStart `hook_response` comes right after the process starts, before the turn's `init` and
+  before the prompt's replay, in the order the hooks **finish**, not the order they are listed in. Chat here starts the
+  process when a message is sent, so they arrive after that message's bubble and before Claude's first word.
+- **In the log** each run is an `attachment` record, written as it finishes, in the same order:
+
+  ```json
+  {"type":"attachment","attachment":{"type":"hook_success","hookName":"SessionStart:startup","toolUseID":"<id>","hookEvent":"SessionStart","content":"<stdout, or a <persisted-output> 2 KB preview>","stdout":"<all of it>","stderr":"","exitCode":0,"command":"<command>","durationMs":492,"hookKinds":["ProjectHookText"]},"uuid":"<uuid>","…":"…"}
+  {"type":"attachment","attachment":{"type":"hook_non_blocking_error","hookName":"SessionStart:startup","toolUseID":"<id>","hookEvent":"SessionStart","stderr":"Failed with non-blocking status code: <stderr, or No stderr output>","stdout":"<stdout>","exitCode":1,"command":"<command>","durationMs":362},"…":"…"}
+  {"type":"attachment","attachment":{"type":"hook_cancelled","hookName":"SessionStart:startup","toolUseID":"<id>","hookEvent":"SessionStart","command":"<command>","durationMs":2333,"timedOut":true,"timeoutMs":2000},"…":"…"}
+  ```
+
+  Every hook of one start shares the `toolUseID`. A stderr may instead start `[<command>]: `. Exit code 2 is a
+  `hook_non_blocking_error` too: SessionStart cannot block. A JSON `systemMessage` adds a `hook_system_message`
+  (`content`) beside its `hook_success`, and JSON `additionalContext` a `hook_additional_context`; both say again what
+  the `hook_success` has. The record uuids differ from the stream's `hook_response` uuids.
+- **Where in the log:** a new session's come first in the file (`parentUuid` null for the first); a resume's and a
+  compaction's just before the next `user` record. So by the time the prompt's record is logged, its start's hooks are.
+
+### What the chat and the transcript do with SessionStart hooks (SA-417)
+
+One start's SessionStart hooks are one collapsed row at the head of the reply, "SessionStart hooks (3)", or "(3, 1
+failed)" when any failed, which opens to each hook's line in the order they finished (`renderStartHooks` in
+`src/loggedHooks.ts`). The same markup live and logged, so the log taking over moves nothing and changes no size:
+
+- **Logged** (`parseTranscript`): `hook_success`, `hook_non_blocking_error` and `hook_cancelled` attachments whose
+  hook is a SessionStart one (main thread only) are read by the same rule as `hookRun` (`loggedStartHook`), from the
+  full `stdout`, with Claude Code's stderr prefixes and its `No stderr output` taken off, so a hook says the same words
+  on both sides. A quiet hook, or one with only `additionalContext`, shows nothing. They are kept until the next prompt
+  or command, whose reply then opens with them (an assistant entry with a `hooks` part is placed as soon as the prompt
+  is, and Claude's records join it; the entry takes the time of Claude's first record, not the prompt's). In a forked
+  log, a `<synthetic>` "No response requested." that lands first in that entry is still dropped when the other
+  branch's answer comes, and the row moves to the head of that answer. A later start before any prompt replaces an earlier one (a different
+  `toolUseID`); a start with no prompt after it shows nothing yet. This holds for every session, run in a terminal too.
+- **Live** (`LiveChat.startHook`): SessionStart `hook_response`s gather in one row after the newest sent bubble,
+  whose id it keeps. The row goes at the log read that drops that bubble, since the log then has its hooks too, and
+  never at the turn's `result`. A SessionStart exit code 2 reads "failed (exit code 2)", not "blocked this", as the log
+  has it. A start with no bubble before it (a compaction in the middle of a turn) goes with its turn, as other hook
+  lines that only printed something do; its logged row then appears at the next prompt, a small move in a rare case.
+- **The page** keeps a row the user opened open (`hooksOpen` in `media/transcript.js`, by `data-hooks-key`, a hash of
+  the lines), when the live reply is drawn again and when the logged row takes the live one's place.
+
+Other hooks (PreToolUse, UserPromptSubmit, Stop, …) keep their own lines as item 1 below says.
+
 ### The to-do list
 
 **In this build neither to-do tool is on by default.** With `haiku` and no settings, `init`'s `tools` listed neither
@@ -2132,7 +2184,7 @@ The `TaskCreate` result's `tool_use_result` is `{"task":{"id":"1","subject":…}
 ### What the chat does with this (SA-121)
 
 1. **Hook notices.** `chatArgs` passes `--include-hook-events`. Each `hook_response` is read by `hookRun` in
-   `src/claudeChat.ts`: exit code 2, or a block or deny in JSON on stdout, is **blocked**; another non-zero exit code,
+   `src/loggedHooks.ts` (SessionStart ones go in their start's row instead, see above): exit code 2, or a block or deny in JSON on stdout, is **blocked**; another non-zero exit code,
    or an `error` or `cancelled` outcome, is **failed**; exit code 0 with something printed **ran**. A hook that ran and
    printed nothing is not shown, since a notice for every quiet `Stop` or prompt hook would bury the reply.
    `hook_started` is never shown. The notice is one small line where it happened in the reply: "PreToolUse:Bash hook

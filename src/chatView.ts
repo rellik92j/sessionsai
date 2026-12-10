@@ -24,6 +24,7 @@ import { FromSettings, SettingsSource, SOURCE_NAMES } from './claudeSettings';
 import { COPILOT_MODES, CopilotMode } from './copilotChat';
 import { shortArgs, type SessionSource } from './sessionParser';
 import { escapeHtml, formatUsd } from './format';
+import { renderHookLine, renderStartHooks } from './loggedHooks';
 import { diffFile } from './proposedEdit';
 import { Todo, TodoStatus, TodoTracker } from './insights';
 import { renderMarkdown } from './markdown';
@@ -410,10 +411,12 @@ function renderPiece(p: LivePiece, activeRequest?: string, cardDiff?: (requestId
       return `<div class="chat-tool${p.status === 'denied' ? ' denied' : ''}"><i class="codicon codicon-tools tool-icon"></i><span class="tool-name">${escapeHtml(p.name)}</span><span class="tool-hint">${escapeHtml(p.hint ?? '')}</span><i class="codicon codicon-${s.icon} status ${s.cls}" title="${s.title}"></i></div>`;
     }
     case 'notice':
+      if (p.startHooks) {
+        // One collapsed row, drawn as the logged reply draws it, so the log's copy takes its place unchanged (SA-417).
+        return renderStartHooks(p.startHooks);
+      }
       if (p.hook) {
-        // Small, and not an alert: the reply goes on around it. A block names the hook, so the user knows where to look.
-        const icon = p.hook.outcome === 'blocked' ? 'circle-slash' : p.hook.outcome === 'failed' ? 'warning' : 'zap';
-        return `<div class="chat-hook ${p.hook.outcome}" role="status" title="${escapeHtml(`A ${p.hook.name} hook from your Claude Code settings`)}"><i class="codicon codicon-${icon}"></i><span>${escapeHtml(p.text)}</span></div>`;
+        return renderHookLine(p.hook);
       }
       return `<div class="chat-notice ${p.tone}" role="${p.tone === 'error' ? 'alert' : 'status'}"><i class="codicon codicon-${p.tone === 'error' ? 'error' : 'info'}"></i><span>${escapeHtml(p.text)}</span></div>`;
     case 'permission':

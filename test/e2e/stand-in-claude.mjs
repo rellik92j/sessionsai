@@ -74,6 +74,8 @@
 // come before the record is written, so the chat can only find the prompt in the log by its text.
 // A message that starts with one of SKILLS is logged and echoed as the command's tags, with the skill's text after it
 // as a meta record, as Claude Code does.
+// While <CLAUDE_CONFIG_DIR>/e2e-session-start-hooks lists hooks, each process runs them as its SessionStart hooks
+// before its first turn (sessionStartHooks, SA-417).
 // "lingering" in a message (either script) makes the process wait LINGER_MS after its last turn ends and stdin has
 // closed, before it exits: a window in which the reply is over but the process is still there.
 // An interrupt control request stops either script where it is, as Claude Code does.
@@ -1224,6 +1226,55 @@ const TODO_STEP_MS = 1500;
 /** How long a `slowly` hook runs: long enough for the extension to read the log while it does. */
 const HOOK_RUN_MS = 4000;
 
+/** Whether this process has run its SessionStart hooks (once, before its first turn). */
+let startHooksRun = false;
+
+/**
+ * The SessionStart hooks <CLAUDE_CONFIG_DIR>/e2e-session-start-hooks lists (SA-417), a JSON array of
+ * `{ stdout, stderr, exitCode, ms }`, run as Claude Code runs a start's hooks: all at once before the first turn's init,
+ * each `hook_started` at once, and each `hook_response` after its `ms`, so they finish in their own order. Each is
+ * logged as it finishes, before the prompt's record, in the shape Claude Code 2.1.340 logs (doc section 17): a
+ * `hook_success`, or for a non-zero exit code a `hook_non_blocking_error` whose stderr carries Claude Code's prefix.
+ * Every hook of the start shares one `toolUseID`. Named `SessionStart:startup` for a new session, `:resume` otherwise.
+ * Noted as `session-start-hooks` (`count`). Without the file, nothing happens.
+ */
+async function sessionStartHooks() {
+  if (startHooksRun) {
+    return;
+  }
+  startHooksRun = true;
+  let hooks;
+  try {
+    hooks = JSON.parse(readFileSync(path.join(process.env.CLAUDE_CONFIG_DIR ?? '', 'e2e-session-start-hooks'), 'utf8'));
+  } catch {
+    return;
+  }
+  if (!Array.isArray(hooks) || !hooks.length) {
+    return;
+  }
+  const name = newSession ? 'SessionStart:startup' : 'SessionStart:resume';
+  const start = randomUUID();
+  const ids = hooks.map(() => randomUUID());
+  ids.forEach((id) => out({ type: 'system', subtype: 'hook_started', hook_id: id, hook_name: name, hook_event: 'SessionStart', uuid: randomUUID(), session_id: sessionId }));
+  await Promise.all(
+    hooks.map(async (h, i) => {
+      const ms = Number(h.ms) || 0;
+      await sleep(ms);
+      const stdout = String(h.stdout ?? '');
+      const stderr = String(h.stderr ?? '');
+      const exitCode = Number(h.exitCode ?? 0);
+      const command = `node hooks/start-${i + 1}.js`;
+      out({ type: 'system', subtype: 'hook_response', hook_id: ids[i], hook_name: name, hook_event: 'SessionStart', output: stdout + stderr, stdout, stderr, exit_code: exitCode, outcome: exitCode === 0 ? 'success' : 'error', uuid: randomUUID(), session_id: sessionId });
+      const attachment =
+        exitCode === 0
+          ? { type: 'hook_success', hookName: name, toolUseID: start, hookEvent: 'SessionStart', content: stdout.trim(), stdout, stderr, exitCode, command, durationMs: ms, hookKinds: ['ProjectHookText'] }
+          : { type: 'hook_non_blocking_error', hookName: name, toolUseID: start, hookEvent: 'SessionStart', stderr: `Failed with non-blocking status code: ${stderr.trim() || 'No stderr output'}`, stdout, exitCode, command, durationMs: ms };
+      logRecord({ type: 'attachment', attachment });
+    }),
+  );
+  note('session-start-hooks', { count: hooks.length });
+}
+
 /** One tool call and its result, logged and on stdout as Claude Code sends them. */
 function toolCall(messageId, toolUseId, name, input, toolResult, extra = {}) {
   stream({ type: 'message_start', message: { id: messageId, role: 'assistant', model, content: [] } }, messageId);
@@ -1953,6 +2004,7 @@ async function runTurn(text, blocks, composed = false) {
     lingering = true;
   }
   ensureLog();
+  await sessionStartHooks();
   out({
     type: 'system',
     subtype: 'init',

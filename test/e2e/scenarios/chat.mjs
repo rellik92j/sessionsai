@@ -4780,6 +4780,122 @@ const SCENARIOS = [
     },
   },
   {
+    // SA-417: a start's SessionStart hooks are one collapsed row at the head of the reply, live and logged alike, so
+    // neither a log read in the middle of a multi-step turn nor the turn's end moves it or changes its size.
+    name: 'session-start-hooks-stay',
+    prompt: 'E2E SessionStart hooks stay in place',
+    async run(ctx) {
+      const hooksFile = path.join(ctx.s.claudeConfig, 'e2e-session-start-hooks');
+      const protocol = ['Protocol: keep every note short.', ...Array.from({ length: 12 }, (_, i) => `Rule ${i + 1}: date each note.`)].join('\n');
+      // They finish out of the order they are listed in: the usage line first, then the failed lint, then the protocol.
+      writeFileSync(
+        hooksFile,
+        JSON.stringify([
+          { stdout: `${protocol}\n`, ms: 900 },
+          { stdout: 'Usage: 12% of the 5-hour window.\n', ms: 200 },
+          { stderr: 'lint: not found\n', exitCode: 1, ms: 550 },
+        ]),
+      );
+      try {
+        /** The row(s) on the page: where each is (live or logged), whether open, and its place and size. */
+        const rows = async () =>
+          (await transcript(ctx)).evaluate(() =>
+            [...document.querySelectorAll('details.chat-start-hooks')].map((d) => {
+              const box = d.getBoundingClientRect();
+              // From the top of the conversation, so following the newest line (which scrolls) does not count as a move.
+              const top = document.querySelector('.msg')?.getBoundingClientRect().top ?? 0;
+              return { live: !!d.closest('#chat-live'), open: d.open, label: d.querySelector('summary')?.textContent || '', y: Math.round(box.top - top), h: Math.round(box.height) };
+            }),
+          );
+        const frame = await openTranscript(ctx);
+        await chatHere(frame);
+        // The live row shows only until the read that logs the prompt, so the page watches for it from before the send.
+        const liveSeen = (await transcript(ctx))
+          .evaluate(
+            () =>
+              new Promise((resolve) => {
+                const look = () => document.querySelector('#chat-live details.chat-start-hooks');
+                const seen = new MutationObserver(() => {
+                  const d = look();
+                  if (d && /\(3, 1 failed\)/.test(d.textContent || '')) {
+                    seen.disconnect();
+                    resolve({ open: d.open, label: d.querySelector('summary')?.textContent || '' });
+                  }
+                });
+                seen.observe(document.body, { childList: true, subtree: true, characterData: true });
+                setTimeout(() => {
+                  seen.disconnect();
+                  resolve('never shown');
+                }, 30_000);
+              }),
+          )
+          .catch((err) => `the page was rebuilt before it showed: ${err.message}`);
+        await send(frame, 'Make a todo list of the notes.');
+        const started = await waitEvent(ctx.s, ctx.id, 'session-start-hooks');
+        assert(started.count === 3, `the stand-in ran ${started.count} hooks`);
+        const live = await liveSeen;
+        assert(live?.open === false && live.label === 'SessionStart hooks (3, 1 failed)', `the live row: ${JSON.stringify(live)}`);
+        // Mid-turn: the first step is logged, and so is the row, in the logged reply's head.
+        await waitEvent(ctx.s, ctx.id, 'todo-write');
+        await waitFor('the row in the logged reply', async () => {
+          const r = await rows();
+          return r.length === 1 && !r[0].live;
+        }, 15_000);
+        // The read that logged the prompt drew its bubble and the reply as new messages, which rise 4px into place over
+        // 0.3s (.msg.new, as every newly logged message does), carrying the row with them. Measured mid-rise, the row
+        // would seem to move by the end of the turn when it did not, so the place is taken once they have settled.
+        await waitFor('the newly logged messages to settle', async () =>
+          (await transcript(ctx)).evaluate(() => !document.getAnimations().some((a) => a.animationName === 'rise' && a.playState === 'running')),
+        5_000);
+        assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-end'), 'the turn ended before the row was measured mid-turn');
+        const [mid] = await rows();
+        assert(!mid.open && mid.label === 'SessionStart hooks (3, 1 failed)', `the logged row mid-turn: ${JSON.stringify(mid)}`);
+        // From here to the end, every change to the page is checked: one row, logged, collapsed, never moved or resized.
+        await (await transcript(ctx)).evaluate(() => {
+          const top = () => document.querySelector('.msg')?.getBoundingClientRect().top ?? 0;
+          window.__startHooks = [];
+          const look = () => {
+            const all = [...document.querySelectorAll('details.chat-start-hooks')];
+            const d = all[0];
+            const box = d?.getBoundingClientRect();
+            window.__startHooks.push(d ? `${all.length} ${!!d.closest('#chat-live')} ${d.open} ${Math.round(box.top - top())} ${Math.round(box.height)}` : '0');
+          };
+          window.__startHooksWatch = new MutationObserver(look);
+          window.__startHooksWatch.observe(document.body, { childList: true, subtree: true, attributes: true, characterData: true });
+        });
+        await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+        const [atEnd] = await rows();
+        await waitFor('the reply in the logged conversation', () => logged(ctx, 'All three steps are done.'), 20_000);
+        await waitFor('the chat to be ready again', async () => /^Ready/.test(await chatState(ctx)));
+        const [last] = await rows();
+        const seen = await (await transcript(ctx)).evaluate(() => {
+          window.__startHooksWatch.disconnect();
+          return [...new Set(window.__startHooks)];
+        });
+        const want = `1 false false ${mid.y} ${mid.h}`;
+        assert(JSON.stringify([atEnd, last]) === JSON.stringify([mid, mid]), `the row moved: mid-turn ${JSON.stringify(mid)}, at the turn end ${JSON.stringify(atEnd)}, after ${JSON.stringify(last)}`);
+        assert(seen.every((s) => s === want), `the row while the turn ended (count live open y h): ${JSON.stringify(seen)}, not only "${want}"`);
+        // Opened, it lists each hook in the order they finished, the failed one marked.
+        await (await transcript(ctx)).click('details.chat-start-hooks > summary');
+        await waitFor('the row to open', async () => (await rows())[0]?.open === true, 5_000);
+        const lines = await (await transcript(ctx)).$$eval('details.chat-start-hooks .chat-hook', (els) => els.map((e) => `${e.className} | ${e.textContent}`));
+        const name = lines[0]?.match(/\| (SessionStart:\w+) hook/)?.[1];
+        assert(name === 'SessionStart:resume' || name === 'SessionStart:startup', `the lines: ${JSON.stringify(lines)}`);
+        assert(
+          JSON.stringify(lines) ===
+            JSON.stringify([
+              `chat-hook ran | ${name} hook: Usage: 12% of the 5-hour window.`,
+              `chat-hook failed | ${name} hook failed (exit code 1): lint: not found`,
+              `chat-hook ran | ${name} hook: ${protocol}`,
+            ]),
+          `the lines, in finish order: ${JSON.stringify(lines)}`,
+        );
+      } finally {
+        rmSync(hooksFile, { force: true });
+      }
+    },
+  },
+  {
     name: 'usage-limits',
     prompt: 'E2E plan usage limits',
     async run(ctx) {

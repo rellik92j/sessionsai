@@ -36,6 +36,27 @@
     scroller.scrollBy({ top: dy / zoomFactor(), behavior });
   }
 
+  // A start's SessionStart hooks row (SA-417) the user opened stays open in this tab: when the live reply is drawn
+  // again, and when the logged reply's row, with the same key, takes the live one's place.
+  const hooksOpen = new Set();
+  document.addEventListener(
+    'toggle',
+    (e) => {
+      const d = e.target;
+      if (!(d instanceof HTMLDetailsElement) || !d.matches('.chat-start-hooks') || !d.dataset.hooksKey) return;
+      if (d.open) hooksOpen.add(d.dataset.hooksKey);
+      else hooksOpen.delete(d.dataset.hooksKey);
+    },
+    true,
+  );
+  /** Opens again the rows the user had open, in what was just drawn. */
+  function keepHooksOpen(root) {
+    if (!hooksOpen.size || !root) return;
+    root.querySelectorAll('details.chat-start-hooks[data-hooks-key]').forEach((d) => {
+      if (hooksOpen.has(d.dataset.hooksKey)) d.open = true;
+    });
+  }
+
   /** Where the header ends when the pin button has pinned it, in the window's pixels; 0 when it isn't pinned. */
   function pinnedBottom() {
     if (!document.body.classList.contains('header-pinned')) return 0;
@@ -1020,6 +1041,7 @@
       const kept = askKeep();
       const noted = noteKeep();
       patchLive(html);
+      keepHooksOpen(chatLive);
       askRestore(kept);
       noteRestore(noted);
       syncAskCards();
@@ -3613,6 +3635,7 @@
     const following = fromBottom() <= AT_BOTTOM;
     const added = u.patch ? patchBlocks(u.patch) : 0;
     if (u.patch) {
+      keepHooksOpen(document.body);
       syncRewind();
       watchImages();
       syncAskCards();

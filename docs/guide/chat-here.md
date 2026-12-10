@@ -353,6 +353,8 @@ The transcript does the same for sessions run in a terminal: a call a `PreToolUs
 
 Lines for blocked and failed hooks stay until your next message, so you can still see why something stopped after Claude has replied.
 
+What your `SessionStart` hooks print when a session starts, resumes or is compacted is one collapsed row at the top of Claude's reply, such as "SessionStart hooks (3)". Click it, or press Enter or Space on it, to see each hook's line, in the order the hooks finished. If one failed, the row says so, for example "SessionStart hooks (3, 1 failed)". The row appears in every transcript, sessions run in a terminal included, and in Chat here it stays in the same place while Claude works and after the reply ends.
+
 Hook lines need Claude Code 2.1.89 or later; with an older Claude Code the chat works as before, just without them.
 
 ## /clear

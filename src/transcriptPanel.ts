@@ -131,6 +131,7 @@ import { canOpenEditDiff, changesByFile, editDiffCalls, editDiffTitle, readEditS
 import { fixImageRanges, readLoggedImages } from './loggedImages';
 import { renderLoggedAsk } from './loggedQuestions';
 import { renderLoggedPlan } from './loggedPlans';
+import { renderStartHooks } from './loggedHooks';
 import { renderMarkdown } from './markdown';
 import { projectName, projectPath, SessionModel } from './model';
 import { PermissionDiffs } from './permissionDiff';
@@ -5960,6 +5961,9 @@ function renderParts(parts: TranscriptPart[], role: 'assistant' | 'user' | 'peer
       out.push(`<div class="md">${renderMarkdown(p.text, role === 'assistant' ? 'assistant' : 'user')}</div>`);
     } else if (p.kind === 'thinking' && showThinking) {
       out.push(`<details class="thinking"><summary><i class="codicon codicon-lightbulb"></i>Thinking</summary><div class="md">${renderMarkdown(p.text)}</div></details>`);
+    } else if (p.kind === 'hooks') {
+      // A start's SessionStart hooks: one collapsed row, as Chat here showed it live (SA-417).
+      out.push(renderStartHooks(p.hooks));
     } else if (p.kind === 'tool_result') {
       out.push(`<details class="tool"><summary><i class="codicon codicon-output tool-icon"></i><span class="tool-name">Tool result</span><span class="tool-hint"></span></summary><div class="tool-body"><pre>${escapeHtml(p.text)}</pre></div></details>`);
     }
