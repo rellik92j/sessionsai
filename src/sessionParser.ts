@@ -2088,8 +2088,16 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
       if (!owner || owner === turn) {
         target = entries[entries.length - 1];
         if (target?.role === 'assistant') {
+          // The SessionStart hooks row placed at the prompt (SA-417) holds nothing of Claude's yet: this record is the
+          // reply's first, so the reply shows its time, and a placeholder here stays removable as one of its own would.
+          const hooksOnly = target.parts.every((p) => p.kind === 'hooks');
           target.parts.push(...parts);
-          if (owner?.synthetic === target && !synthetic) {
+          if (hooksOnly) {
+            target.timestamp = r.timestamp;
+            if (owner && synthetic) {
+              owner.synthetic = target;
+            }
+          } else if (owner?.synthetic === target && !synthetic) {
             owner.synthetic = undefined;
           }
         } else {
@@ -2115,6 +2123,11 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
           const at = entries.indexOf(owner.synthetic);
           if (at >= 0) {
             entries.splice(at, 1);
+          }
+          // A SessionStart hooks row that led the placeholder leads the real answer instead (SA-417).
+          const hooks = owner.synthetic.parts.filter((p) => p.kind === 'hooks');
+          if (hooks.length) {
+            target.parts.unshift(...hooks);
           }
           owner.synthetic = undefined;
         }

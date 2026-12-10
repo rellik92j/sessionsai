@@ -4788,6 +4788,12 @@ const SCENARIOS = [
           const r = await rows();
           return r.length === 1 && !r[0].live;
         }, 15_000);
+        // The read that logged the prompt drew its bubble and the reply as new messages, which rise 4px into place over
+        // 0.3s (.msg.new, as every newly logged message does), carrying the row with them. Measured mid-rise, the row
+        // would seem to move by the end of the turn when it did not, so the place is taken once they have settled.
+        await waitFor('the newly logged messages to settle', async () =>
+          (await transcript(ctx)).evaluate(() => !document.getAnimations().some((a) => a.animationName === 'rise' && a.playState === 'running')),
+        5_000);
         assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-end'), 'the turn ended before the row was measured mid-turn');
         const [mid] = await rows();
         assert(!mid.open && mid.label === 'SessionStart hooks (3, 1 failed)', `the logged row mid-turn: ${JSON.stringify(mid)}`);

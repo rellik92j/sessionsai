@@ -2137,7 +2137,9 @@ failed)" when any failed, which opens to each hook's line in the order they fini
   full `stdout`, with Claude Code's stderr prefixes and its `No stderr output` taken off, so a hook says the same words
   on both sides. A quiet hook, or one with only `additionalContext`, shows nothing. They are kept until the next prompt
   or command, whose reply then opens with them (an assistant entry with a `hooks` part is placed as soon as the prompt
-  is, and Claude's records join it). A later start before any prompt replaces an earlier one (a different
+  is, and Claude's records join it; the entry takes the time of Claude's first record, not the prompt's). In a forked
+  log, a `<synthetic>` "No response requested." that lands first in that entry is still dropped when the other
+  branch's answer comes, and the row moves to the head of that answer. A later start before any prompt replaces an earlier one (a different
   `toolUseID`); a start with no prompt after it shows nothing yet. This holds for every session, run in a terminal too.
 - **Live** (`LiveChat.startHook`): SessionStart `hook_response`s gather in one row after the newest sent bubble,
   whose id it keeps. The row goes at the log read that drops that bubble, since the log then has its hooks too, and

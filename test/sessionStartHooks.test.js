@@ -81,6 +81,13 @@ test('the row is there as soon as the prompt is logged, before Claude says anyth
   assert.deepEqual(parseTranscript(logUpTo(linesThrough(PROMPT_UUID) - 1)), []);
 });
 
+test('the reply led by the row shows the time of Claude\'s first record, not the prompt\'s', () => {
+  const [prompt, reply] = parseTranscript(logUpTo(linesThrough(FIRST_STEP_UUID)));
+  assert.equal(prompt.timestamp, '2026-12-01T09:00:04.800Z');
+  assert.equal(reply.timestamp, '2026-12-01T09:00:05.200Z');
+  assert.equal(parseTranscript(logText).find((e) => e.role === 'assistant').timestamp, '2026-12-01T09:00:05.200Z');
+});
+
 test('a log with no SessionStart hooks parses as before', () => {
   const blocked = fs.readFileSync(path.join(__dirname, 'fixtures', 'claude-code', 'hook-blocked.jsonl'), 'utf8');
   assert.ok(!parseTranscript(blocked).some((e) => e.parts.some((p) => p.kind === 'hooks')));
