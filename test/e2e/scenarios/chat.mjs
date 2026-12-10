@@ -3829,6 +3829,20 @@ async function boxHasKeyboard(ctx, what, caret) {
   assert(/^IFRAME\.webview/.test(active ?? ''), `${what}: the workbench gave the keyboard to ${active}`);
 }
 
+/**
+ * The command the active editor group's split button runs now: "Split Editor Right", or "Split Editor Down" while VS
+ * Code thinks Alt is held (its toolbars swap in their Alt commands then).
+ */
+const splitButton = (ctx) =>
+  ctx.page.evaluate(() => {
+    for (const el of document.querySelectorAll('.editor-group-container.active .editor-actions .action-label')) {
+      const label = `${el.getAttribute('aria-label') || ''} ${el.getAttribute('title') || ''}`.trim();
+      const m = /^Split Editor (Right|Down)/.exec(label);
+      if (m) return m[0];
+    }
+    return null;
+  });
+
 const KEYBOARD_SCENARIOS = [
   {
     // Send now, Allow on a permission card, and Deny with note's Deny each turn off the button that had the keyboard;
@@ -3891,8 +3905,16 @@ const KEYBOARD_SCENARIOS = [
         i.setSelectionRange(3, 5);
       });
       await waitForKeyboard(ctx, () => transcript(ctx), 'the transcript page to have the keyboard', Date.now());
+      const splitBefore = await splitButton(ctx);
+      assert(splitBefore === 'Split Editor Right', `before the switch the split button is ${splitBefore}`);
       await leaveWindowAndReturn(ctx, { altHeld: true, frame: () => transcript(ctx) });
+      // VS Code saw Alt come up: no key has been pressed since, and its split button is not stuck on its Alt command.
+      const splitAfter = await splitButton(ctx);
+      assert(splitAfter === 'Split Editor Right', `after the switch with Alt held VS Code still thinks Alt is down: the split button is ${splitAfter}`);
       await boxHasKeyboard(ctx, 'after a window switch with Alt held', [3, 5]);
+      await new Promise((r) => setTimeout(r, 1_000));
+      const splitLater = await splitButton(ctx);
+      assert(splitLater === 'Split Editor Right', `a second after the switch the split button is ${splitLater}`);
       await ctx.page.keyboard.type('X');
       await waitFor('the typing to replace the selection', async () => (await composerText(ctx)) === 'HelX world', 5_000);
       // Without Alt too.
@@ -3927,9 +3949,23 @@ const KEYBOARD_SCENARIOS = [
       await frame.fill('#composer-input', 'Draft');
       await frame.focus('#composer-input');
       await waitForKeyboard(ctx, () => transcript(ctx), 'the transcript page to have the keyboard', Date.now());
+      // A return by a click in the conversation whose press reaches the page before the window's focus: the press puts
+      // the keyboard where the user clicked (the page's body, for text), and the box does not take it back. The press is
+      // made in the page while away, since one sent by the test waits for the window's focus and comes after it.
+      await leaveWindowAndReturn(ctx, {
+        frame: () => transcript(ctx),
+        whileAway: async () =>
+          (await transcript(ctx)).evaluate(() => {
+            const p = [...document.querySelectorAll('.conversation .msg.assistant .md p')].find((el) => el.textContent.includes('Ready when you are'));
+            p.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, composed: true }));
+            document.activeElement?.blur();
+          }),
+      });
+      let k = await pageKeyboard(ctx);
+      assert(k.what === 'body', `after a return by a click in the conversation, the keyboard is on ${k.what}, not where the click put it`);
       // A passage selected with the mouse in the conversation, for Quote in reply.
       await (await transcript(ctx)).locator('.conversation .msg.assistant .md p', { hasText: 'Ready when you are' }).first().click({ clickCount: 3 });
-      let k = await pageKeyboard(ctx);
+      k = await pageKeyboard(ctx);
       assert(k.what === 'body' && /Ready when you are/.test(k.selected), `the selection was not made: ${JSON.stringify(k)}`);
       await leaveWindowAndReturn(ctx, { altHeld: true, frame: () => transcript(ctx) });
       k = await pageKeyboard(ctx);

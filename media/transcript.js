@@ -2177,18 +2177,19 @@
     // The window lost the focus (alt-tab) with the keyboard in the box: when it comes back and the keyboard has landed
     // on the page's body rather than back in the box, the box takes it, with the selection it had (SA-416). Not when the
     // keyboard was elsewhere in the page (find box, a menu, a selected passage), nor when the return came with a click
-    // in the page, which puts the keyboard where the user chose. The record is for one return only.
+    // in the page, which puts the keyboard where the user chose. The record is for one return only. A click is noted
+    // from the moment the window is left, since one that brings the window back can come before or after its focus.
     {
       let away = null;
       let pressed = false;
       window.addEventListener('blur', () => {
         away = document.activeElement === input ? { start: input.selectionStart, end: input.selectionEnd } : null;
+        pressed = false;
       });
       document.addEventListener('pointerdown', () => (pressed = true), true);
       window.addEventListener('focus', () => {
         const kept = away;
         away = null;
-        pressed = false;
         if (!kept) return;
         setTimeout(() => {
           const a = document.activeElement;
@@ -2741,20 +2742,39 @@
   postFocus();
 
   // Alt-tab away and back (SA-416): VS Code's webview host hands every key on to the workbench, which saw the Alt go
-  // down as the window was left. The Alt coming up after the return completed a lone Alt press for the workbench, and
-  // its title bar's menu took the keyboard from the page. An Alt release whose press the page did not see since it last
-  // got the focus stops here, so it is never handed on. An Alt pressed and released in the page goes on as before, so
-  // Alt still focuses the menu bar, and a chord (Alt+key) is untouched: only the bare Alt key's release is held back.
+  // down as the window was left. The Alt coming up after the return completes a lone Alt press for the workbench, and
+  // its title bar's menu takes the keyboard from the page. That release still has to reach the workbench: held back, VS
+  // Code would go on thinking Alt is down (its toolbars would show and run their Alt commands, Split Editor Down for
+  // Split Editor Right) until the next key. And the page cannot make the workbench see anything else first, since it
+  // drops key events a script made. So the release goes on, and when the page then loses the keyboard straight away, it
+  // takes it back to where it was; the menu bar lets go once it loses the focus. A release whose press the page saw
+  // (Alt pressed and released in the page) is left alone, so Alt still focuses the menu bar, and a chord (Alt+key) is
+  // untouched. A key or a click in the page before the blur means the user has moved on, and nothing is taken back.
   {
+    // How long after a late Alt release losing the keyboard still counts as the menu bar taking it.
+    const ALT_ECHO_MS = 400;
     let altDown = false;
+    let echo = null;
     window.addEventListener('focus', () => (altDown = false));
-    window.addEventListener('blur', () => (altDown = false));
+    window.addEventListener('blur', () => {
+      altDown = false;
+      const was = echo;
+      echo = null;
+      if (!was || Date.now() - was.at > ALT_ECHO_MS) return;
+      setTimeout(() => {
+        if (document.hasFocus()) return;
+        window.focus();
+        if (was.el && was.el !== document.body && was.el.isConnected && !was.el.disabled) was.el.focus({ preventScroll: true });
+      }, 0);
+    });
     window.addEventListener('keydown', (e) => {
+      echo = null;
       if (e.key === 'Alt') altDown = true;
     }, true);
+    window.addEventListener('pointerdown', () => (echo = null), true);
     window.addEventListener('keyup', (e) => {
       if (e.key !== 'Alt') return;
-      if (!altDown) e.stopImmediatePropagation();
+      echo = altDown ? null : { at: Date.now(), el: document.activeElement };
       altDown = false;
     }, true);
   }

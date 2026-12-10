@@ -610,10 +610,11 @@ async function focusWindow(ctx) {
  * With `altHeld`, Alt goes down in whatever has the keyboard before the window is left and comes up only after the
  * return, as it does when the user holds Alt through the switch: that release is what VS Code's title bar took as a
  * lone Alt press and focused its menu. `frame` is the page that should lose and get back the window's focus, waited on
- * both ways; without it the steps are only paced. Resolves once the release (if any) is done and the workbench has had
- * a moment to act on it.
+ * both ways; without it the steps are only paced. `whileAway` runs once the window is left and before it is focused
+ * again, for input that reaches the page first, as a mouse press does when a click brings the window back. Resolves
+ * once the release (if any) is done and the workbench has had a moment to act on it.
  */
-export async function leaveWindowAndReturn(ctx, { altHeld = false, frame } = {}) {
+export async function leaveWindowAndReturn(ctx, { altHeld = false, frame, whileAway } = {}) {
   const pageFocused = async () => (await frame()).evaluate(() => document.hasFocus());
   if (altHeld) await ctx.page.keyboard.down('Alt');
   try {
@@ -624,6 +625,7 @@ export async function leaveWindowAndReturn(ctx, { altHeld = false, frame } = {})
     });
     if (frame) await waitFor('the page to lose the window focus', async () => !(await pageFocused()), 5_000);
     else await new Promise((r) => setTimeout(r, 500));
+    if (whileAway) await whileAway();
     await focusWindow(ctx);
     if (frame) await waitFor('the page to get the window focus back', pageFocused, 5_000);
     else await new Promise((r) => setTimeout(r, 500));
