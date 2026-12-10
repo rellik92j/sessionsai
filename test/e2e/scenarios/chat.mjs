@@ -5,7 +5,7 @@
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { assert, chatHere, chatPicker, chatPickerEntries, chatPickerText, click, clickMenuItem, events, frameWith, isExtensionTrace, logPath, logText, logged, MARKDOWN_PREVIEW, markdownPreviewOpen, modal, openChatPicker, openCommandPalette, openTranscript, pickChatOption, pickModeAndSendAtOnce, resetWorkbench, send, sidebar, sidebarMenu, tab, textDiffShows, tooltipDelay, tooltipState, transcript, waitEvent, waitFor, waitForKeyboard, waitInTranscript, withEditorAssociations, withTerminalStayingUp } from '../harness.mjs';
-import { sendChecked } from '../harness.mjs';
+import { leaveWindowAndReturn, sendChecked, workbenchActive } from '../harness.mjs';
 
 const FIRST_LINE = 'Line 2 of the stand-in reply.';
 const LAST_LINE = 'Line 12 of the stand-in reply. Done.';
@@ -3840,8 +3840,389 @@ const queuedButtons = async (ctx, text) =>
     return m ? [...m.querySelectorAll('button[data-queued]')].map((b) => b.dataset.queued) : [];
   }, text);
 
+// ---------- the keyboard stays in the chat (SA-416) ----------
+
+/** What has the keyboard in the transcript page: its id or tag, its selection if a text field, and the page's selected text. */
+const pageKeyboard = async (ctx) =>
+  (await transcript(ctx)).evaluate(() => {
+    const a = document.activeElement;
+    const what = !a || a === document.body ? 'body' : a.id ? `#${a.id}` : a.matches('input[data-deny-text]') ? 'note' : a.tagName.toLowerCase();
+    return { what, start: a?.selectionStart ?? null, end: a?.selectionEnd ?? null, selected: window.getSelection().toString().trim() };
+  });
+
+/**
+ * Gives `selector` in the pending part the keyboard and clicks it, in one step in the page, as a mouse click on it does
+ * (a click focuses a button first); then reports what has the keyboard a frame later. Throws if it is not there or off.
+ */
+const focusAndClick = async (ctx, selector, text) =>
+  (await transcript(ctx)).evaluate(
+    async ([sel, want]) => {
+      const scope = want ? [...document.querySelectorAll('#chat-live .chat-pending.queued')].find((el) => (el.querySelector('.bubble')?.textContent || '').includes(want)) : document;
+      const b = scope?.querySelector(sel);
+      if (!b || b.disabled) return `no ${sel} to press`;
+      b.focus();
+      if (document.activeElement !== b) return `${sel} did not take the keyboard`;
+      b.click();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const a = document.activeElement;
+      return !a || a === document.body ? 'body' : a.id ? `#${a.id}` : a.tagName.toLowerCase();
+    },
+    [selector, text],
+  );
+
+/** Waits until the chat has no turn running and nothing queued. */
+const chatIdle = (ctx, timeout = 60_000) => waitFor('the chat to be idle', async () => /^(Ready|Last turn)/.test(await chatState(ctx)), timeout);
+
+/** The transcript page has the keyboard, the workbench's own focus is on its webview (not the menu bar), and the box has `caret`. */
+async function boxHasKeyboard(ctx, what, caret) {
+  const k = await pageKeyboard(ctx);
+  assert(k.what === '#composer-input', `${what}: the keyboard is on ${k.what}, not the box`);
+  if (caret) assert(k.start === caret[0] && k.end === caret[1], `${what}: the box's selection is ${k.start}-${k.end}, not ${caret[0]}-${caret[1]}`);
+  const active = await workbenchActive(ctx);
+  assert(/^IFRAME\.webview/.test(active ?? ''), `${what}: the workbench gave the keyboard to ${active}`);
+}
+
+/**
+ * The command the active editor group's split button runs now: "Split Editor Right", or "Split Editor Down" while VS
+ * Code thinks Alt is held (its toolbars swap in their Alt commands then).
+ */
+const splitButton = (ctx) =>
+  ctx.page.evaluate(() => {
+    for (const el of document.querySelectorAll('.editor-group-container.active .editor-actions .action-label')) {
+      const label = `${el.getAttribute('aria-label') || ''} ${el.getAttribute('title') || ''}`.trim();
+      const m = /^Split Editor (Right|Down)/.exec(label);
+      if (m) return m[0];
+    }
+    return null;
+  });
+
+const KEYBOARD_SCENARIOS = [
+  {
+    // Send now, Allow on a permission card, and Deny with note's Deny each turn off the button that had the keyboard;
+    // the box takes it, so the next key typed goes there (SA-416). Deny with note's own text field keeps it while open.
+    name: 'send-now-then-type',
+    prompt: 'E2E type straight after Send now',
+    async run(ctx) {
+      const early = 'Send this one now.';
+      const after = 'Then this one.';
+      await queueBehindReply(ctx, [early, after], undefined, 'Tell me twelve lines, slowly.');
+      await waitForKeyboard(ctx, () => transcript(ctx), 'the transcript page to have the keyboard', Date.now());
+      const landed = await focusAndClick(ctx, 'button[data-queued="send"]', early);
+      assert(landed === '#composer-input', `after Send now the keyboard is on ${landed}, not the box`);
+      await ctx.page.keyboard.type('Typed after Send now');
+      await waitFor('the typing to land in the box', async () => (await composerText(ctx)) === 'Typed after Send now', 5_000);
+      // Away to another window and back: still in the box, at the end of what was typed.
+      await leaveWindowAndReturn(ctx, { frame: () => transcript(ctx) });
+      await boxHasKeyboard(ctx, 'after Send now and a window switch', [20, 20]);
+      await ctx.page.keyboard.type('!');
+      await waitFor('the typing after the return to land in the box', async () => (await composerText(ctx)) === 'Typed after Send now!', 5_000);
+      await (await transcript(ctx)).fill('#composer-input', '');
+      await chatIdle(ctx);
+
+      // Allow on a permission card.
+      await send(await transcript(ctx), 'Run a command that needs permission.');
+      await waitEvent(ctx.s, ctx.id, 'permission-asked');
+      await waitInTranscript(ctx, '#chat-live .chat-permission.active button[data-perm="allow"]');
+      const afterAllow = await focusAndClick(ctx, '#chat-live .chat-permission.active button[data-perm="allow"]');
+      assert(afterAllow === '#composer-input', `after Allow the keyboard is on ${afterAllow}, not the box`);
+      await waitEvent(ctx.s, ctx.id, 'permission-answered', (e) => e.behavior === 'allow', 5_000);
+      await chatIdle(ctx);
+
+      // Deny with note: its field has the keyboard while open; once its deny is sent, the box has it.
+      const asked = events(ctx.s, ctx.id).filter((e) => e.event === 'permission-asked').length;
+      await send(await transcript(ctx), 'Run a command that needs permission.');
+      await waitFor('a second permission request', () => events(ctx.s, ctx.id).filter((e) => e.event === 'permission-asked').length > asked, 20_000);
+      const card = '#chat-live .chat-permission.active';
+      await waitInTranscript(ctx, `${card} button[data-deny-note="open"]`);
+      await click(ctx, `${card} button[data-deny-note="open"]`);
+      await waitFor('the note field to have the keyboard', async () => (await pageKeyboard(ctx)).what === 'note', 5_000);
+      await ctx.page.keyboard.type('Use the scratch folder.');
+      await ctx.page.keyboard.press('Enter');
+      await waitEvent(ctx.s, ctx.id, 'permission-answered', (e) => e.behavior === 'deny', 5_000);
+      await waitFor('the box to have the keyboard after the note was sent', async () => (await pageKeyboard(ctx)).what === '#composer-input', 5_000);
+      await chatIdle(ctx);
+    },
+  },
+  {
+    // Alt held through a switch to another window and back, as alt-tab does (SA-416). Before, the Alt coming up after
+    // the return reached VS Code as a lone Alt press, and the title bar's menu took the keyboard from the box.
+    name: 'window-return-keeps-caret',
+    prompt: 'E2E keep the caret in the box across a window switch',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await frame.fill('#composer-input', 'Hello world');
+      await frame.evaluate(() => {
+        const i = document.getElementById('composer-input');
+        i.focus();
+        i.setSelectionRange(3, 5);
+      });
+      await waitForKeyboard(ctx, () => transcript(ctx), 'the transcript page to have the keyboard', Date.now());
+      const splitBefore = await splitButton(ctx);
+      assert(splitBefore === 'Split Editor Right', `before the switch the split button is ${splitBefore}`);
+      // Every time the title bar's menu takes the keyboard, however briefly: none is a flash of "File" on return.
+      await ctx.page.evaluate(() => {
+        window.__e2eMenubarFocus = [];
+        document.addEventListener('focusin', (e) => e.target.closest?.('.menubar') && window.__e2eMenubarFocus.push(e.target.className), true);
+      });
+      await leaveWindowAndReturn(ctx, { altHeld: true, frame: () => transcript(ctx) });
+      const flashed = await ctx.page.evaluate(() => window.__e2eMenubarFocus);
+      assert(flashed.length === 0, `the menu bar took the keyboard on return with Alt held: ${JSON.stringify(flashed)}`);
+      // VS Code saw Alt come up: no key has been pressed since, and its split button is not stuck on its Alt command.
+      const splitAfter = await splitButton(ctx);
+      assert(splitAfter === 'Split Editor Right', `after the switch with Alt held VS Code still thinks Alt is down: the split button is ${splitAfter}`);
+      await boxHasKeyboard(ctx, 'after a window switch with Alt held', [3, 5]);
+      await new Promise((r) => setTimeout(r, 1_000));
+      const splitLater = await splitButton(ctx);
+      assert(splitLater === 'Split Editor Right', `a second after the switch the split button is ${splitLater}`);
+      await ctx.page.keyboard.type('X');
+      await waitFor('the typing to replace the selection', async () => (await composerText(ctx)) === 'HelX world', 5_000);
+      // Without Alt too.
+      await leaveWindowAndReturn(ctx, { frame: () => transcript(ctx) });
+      await boxHasKeyboard(ctx, 'after a window switch', [4, 4]);
+      // An Alt chord typed in the box afterwards reaches the page as before, and leaves the keyboard there.
+      await (await transcript(ctx)).evaluate(() => {
+        window.__e2eChord = [];
+        window.addEventListener('keydown', (e) => e.altKey && e.key !== 'Alt' && window.__e2eChord.push(e.key), true);
+      });
+      await ctx.page.keyboard.press('Alt+KeyK');
+      await new Promise((r) => setTimeout(r, 300));
+      assert(JSON.stringify(await (await transcript(ctx)).evaluate(() => window.__e2eChord)) === '["k"]', 'Alt+K did not reach the page');
+      await boxHasKeyboard(ctx, 'after Alt+K');
+      // A lone Alt pressed and released in the page still gives VS Code's menu bar the keyboard; Escape gives it back.
+      await ctx.page.keyboard.press('Alt');
+      await waitFor('a lone Alt to focus the menu bar', async () => /menubar/.test((await workbenchActive(ctx)) ?? ''), 3_000).catch(async (err) => {
+        throw new Error(`${err.message}; the workbench's focus is on ${await workbenchActive(ctx)}`);
+      });
+      await ctx.page.keyboard.press('Escape');
+      await waitFor('Escape to leave the menu bar', async () => !/menubar/.test((await workbenchActive(ctx)) ?? ''), 3_000);
+    },
+  },
+  {
+    // A window switch never pulls the keyboard into the box when it was elsewhere (SA-416): a passage selected in the
+    // conversation, VS Code's find widget on the page, another editor.
+    name: 'window-return-leaves-other-focus',
+    prompt: 'E2E leave the keyboard where it was across a window switch',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await frame.fill('#composer-input', 'Draft');
+      await frame.focus('#composer-input');
+      await waitForKeyboard(ctx, () => transcript(ctx), 'the transcript page to have the keyboard', Date.now());
+      // A return by a click in the conversation whose press reaches the page before the window's focus: the press puts
+      // the keyboard where the user clicked (the page's body, for text), and the box does not take it back. The press is
+      // made in the page while away, since one sent by the test waits for the window's focus and comes after it.
+      await leaveWindowAndReturn(ctx, {
+        frame: () => transcript(ctx),
+        whileAway: async () =>
+          (await transcript(ctx)).evaluate(() => {
+            const p = [...document.querySelectorAll('.conversation .msg.assistant .md p')].find((el) => el.textContent.includes('Ready when you are'));
+            p.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, composed: true }));
+            document.activeElement?.blur();
+          }),
+      });
+      let k = await pageKeyboard(ctx);
+      assert(k.what === 'body', `after a return by a click in the conversation, the keyboard is on ${k.what}, not where the click put it`);
+      // A passage selected with the mouse in the conversation, for Quote in reply.
+      await (await transcript(ctx)).locator('.conversation .msg.assistant .md p', { hasText: 'Ready when you are' }).first().click({ clickCount: 3 });
+      k = await pageKeyboard(ctx);
+      assert(k.what === 'body' && /Ready when you are/.test(k.selected), `the selection was not made: ${JSON.stringify(k)}`);
+      await leaveWindowAndReturn(ctx, { altHeld: true, frame: () => transcript(ctx) });
+      k = await pageKeyboard(ctx);
+      assert(k.what === 'body', `after a window switch with a passage selected, the keyboard is on ${k.what}`);
+      assert(/Ready when you are/.test(k.selected), `the selected passage was lost: ${JSON.stringify(k.selected)}`);
+      assert(/^IFRAME\.webview/.test((await workbenchActive(ctx)) ?? ''), `the workbench gave the keyboard to ${await workbenchActive(ctx)}`);
+
+      // VS Code's find widget on the page.
+      await (await transcript(ctx)).focus('#composer-input');
+      await ctx.page.keyboard.press('Control+F');
+      const findFocused = async () => /input|textarea/i.test((await workbenchActive(ctx)) ?? '') && !!(await ctx.page.evaluate(() => document.activeElement?.closest('.simple-find-part, .find-widget')));
+      await waitFor('the find widget to have the keyboard', findFocused, 5_000).catch(async (err) => {
+        throw new Error(`${err.message}; the workbench's focus is on ${await workbenchActive(ctx)}`);
+      });
+      await leaveWindowAndReturn(ctx);
+      assert(await findFocused(), `after a window switch from the find widget, the workbench's focus is on ${await workbenchActive(ctx)}`);
+      await ctx.page.keyboard.press('Escape');
+
+      // Another editor in front.
+      await (await transcript(ctx)).focus('#composer-input');
+      await openUntitledFile(ctx);
+      const editorFocused = async () => !!(await ctx.page.evaluate(() => document.activeElement?.closest('.monaco-editor')));
+      await waitFor('the new editor to have the keyboard', editorFocused, 10_000);
+      await leaveWindowAndReturn(ctx);
+      assert(await editorFocused(), `after a window switch from another editor, the workbench's focus is on ${await workbenchActive(ctx)}`);
+      assert(!(await (await transcript(ctx)).evaluate(() => document.hasFocus())), 'the transcript page took the keyboard from the other editor');
+    },
+  },
+  {
+    // Straight after an alt-held return the user moves the keyboard in the workbench (to the activity bar here), and it
+    // stays there (SA-416): nothing in the page takes it back, with the title bar's Alt focus on (the default) or off
+    // (`window.customMenuBarAltFocus`, where the late Alt release never moves the keyboard at all).
+    name: 'window-return-then-workbench-focus',
+    prompt: 'E2E move the keyboard in the workbench straight after a window switch',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      const check = async (what) => {
+        await (await transcript(ctx)).focus('#composer-input');
+        await waitForKeyboard(ctx, () => transcript(ctx), 'the transcript page to have the keyboard', Date.now());
+        let moved;
+        await leaveWindowAndReturn(ctx, { altHeld: true, frame: () => transcript(ctx), afterRelease: async () => (moved = await focusActivityBar(ctx)) });
+        assert(moved, `${what}: the activity bar did not take the keyboard straight after the return (${await workbenchActive(ctx)})`);
+        await new Promise((r) => setTimeout(r, 800));
+        const active = await workbenchActive(ctx);
+        assert(await ctx.page.evaluate(() => !!document.activeElement?.closest('.part.activitybar')), `${what}: the keyboard moved to the activity bar went to ${active}`);
+        assert(!(await (await transcript(ctx)).evaluate(() => document.hasFocus())), `${what}: the transcript page took the keyboard back from the activity bar`);
+        const split = await splitButton(ctx);
+        assert(split === 'Split Editor Right', `${what}: VS Code still thinks Alt is down, the split button is ${split}`);
+      };
+      await check('with the title bar taking Alt');
+      await withMenuBarAltFocus(ctx, false, () => check('with window.customMenuBarAltFocus off'));
+    },
+  },
+  {
+    // An Alt release the page never saw pressed, where VS Code does not think Alt is down (SA-416): it must not become
+    // a lone Alt press for VS Code, whose menu bar would then take the keyboard from the page. (A) after a return without
+    // Alt held, as alt-tab back looks after leaving by a taskbar click; (A2) with no window switch at all; (B) Alt
+    // pressed while the workbench had the keyboard, and the page given it while Alt is still down.
+    name: 'alt-release-without-press',
+    prompt: 'E2E an Alt release the page never saw pressed',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await frame.fill('#composer-input', 'Hello world');
+      await watchWorkbenchAlt(ctx);
+      const check = async (what, before) => {
+        const f = await transcript(ctx);
+        await f.evaluate(() => {
+          const i = document.getElementById('composer-input');
+          i.focus();
+          i.setSelectionRange(2, 2);
+        });
+        await waitForKeyboard(ctx, () => transcript(ctx), 'the transcript page to have the keyboard', Date.now());
+        const split = await splitButton(ctx);
+        assert(split === 'Split Editor Right', `${what}: before, the split button is ${split}`);
+        await ctx.page.evaluate(() => window.__e2eAlt.reset());
+        await before();
+        await ctx.page.keyboard.up('Alt');
+        await new Promise((r) => setTimeout(r, 500));
+        const seen = await ctx.page.evaluate(() => window.__e2eAlt.read());
+        assert(seen.menubar.length === 0, `${what}: the menu bar took the keyboard: ${JSON.stringify(seen.menubar)}`);
+        const after = await splitButton(ctx);
+        assert(after === 'Split Editor Right', `${what}: VS Code thinks Alt is down, the split button is ${after}`);
+        await boxHasKeyboard(ctx, what, [2, 2]);
+        console.log(`    ${what}: Split Editor Down showed ${seen.down.length ? seen.down.map((ms) => `${ms.toFixed(1)} ms`).join(', ') : 'never'}`);
+      };
+      // Each case is checked even when one before it failed, so one run says which of them hold.
+      const failed = [];
+      const each = async (what, before) => {
+        try {
+          await check(what, before);
+        } catch (err) {
+          failed.push(err.message);
+          if (/menubar/.test((await workbenchActive(ctx)) ?? '')) await ctx.page.keyboard.press('Escape');
+        }
+      };
+      await each('(A) after a return without Alt', () => leaveWindowAndReturn(ctx, { frame: () => transcript(ctx) }));
+      await each('(A2) with no window switch', async () => undefined);
+      await each('(B) Alt pressed in the workbench', async () => {
+        assert(await focusActivityBar(ctx), `the activity bar did not take the keyboard (${await workbenchActive(ctx)})`);
+        await ctx.page.keyboard.down('Alt');
+        await (await transcript(ctx)).focus('#composer-input');
+        await waitFor('the page to take the keyboard with Alt down', async () => (await transcript(ctx)).evaluate(() => document.hasFocus()), 5_000);
+        await new Promise((r) => setTimeout(r, 200));
+      });
+      assert(failed.length === 0, failed.join('; '));
+    },
+  },
+];
+
+/**
+ * Records in the workbench, from `window.__e2eAlt.reset()` until `read()`: each time the title bar's menu takes the
+ * keyboard, however briefly, and how long each spell of the split button showing its Alt command (Split Editor Down)
+ * lasted, in ms. A spell still running at `read()` counts up to then.
+ */
+const watchWorkbenchAlt = (ctx) =>
+  ctx.page.evaluate(() => {
+    let menubar = [];
+    let down = [];
+    let since = null;
+    const label = () => {
+      for (const el of document.querySelectorAll('.editor-group-container.active .editor-actions .action-label')) {
+        const m = /^Split Editor (Right|Down)/.exec(`${el.getAttribute('aria-label') || ''} ${el.getAttribute('title') || ''}`.trim());
+        if (m) return m[1];
+      }
+      return null;
+    };
+    const look = () => {
+      const isDown = label() === 'Down';
+      if (isDown && since === null) since = performance.now();
+      else if (!isDown && since !== null) {
+        down.push(performance.now() - since);
+        since = null;
+      }
+    };
+    document.addEventListener('focusin', (e) => e.target.closest?.('.menubar') && menubar.push(e.target.className), true);
+    new MutationObserver(look).observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['aria-label', 'title', 'class'] });
+    window.__e2eAlt = {
+      reset() {
+        menubar = [];
+        down = [];
+        since = null;
+        look();
+      },
+      read() {
+        look();
+        return { menubar, down: since === null ? down : [...down, performance.now() - since] };
+      },
+    };
+  });
+
+/** Gives the keyboard to the activity bar's first item, as a click on it does; true once it has it. */
+const focusActivityBar = (ctx) =>
+  ctx.page.evaluate(() => {
+    const item = document.querySelector('.part.activitybar li.action-item');
+    item?.focus();
+    return !!item && document.activeElement === item;
+  });
+
+/**
+ * Runs `fn` with the user setting `window.customMenuBarAltFocus` at `value`, then removes it again. VS Code has read the
+ * change once a lone Alt pressed in the transcript page focuses the menu bar or not, as the value says.
+ */
+async function withMenuBarAltFocus(ctx, value, fn) {
+  const file = path.join(ctx.s.userData, 'User', 'settings.json');
+  const set = async (v) => {
+    const settings = JSON.parse(readFileSync(file, 'utf8'));
+    if (v === undefined) delete settings['window.customMenuBarAltFocus'];
+    else settings['window.customMenuBarAltFocus'] = v;
+    writeFileSync(file, JSON.stringify(settings, null, 2));
+    const want = v ?? true;
+    await waitFor(
+      `VS Code to read window.customMenuBarAltFocus = ${want}`,
+      async () => {
+        await (await transcript(ctx)).focus('#composer-input');
+        await ctx.page.keyboard.press('Alt');
+        await new Promise((r) => setTimeout(r, 200));
+        const menu = /menubar/.test((await workbenchActive(ctx)) ?? '');
+        if (menu) await ctx.page.keyboard.press('Escape');
+        return menu === want;
+      },
+      30_000,
+      500,
+    );
+  };
+  await set(value);
+  try {
+    await fn();
+  } finally {
+    await set(undefined);
+  }
+}
+
 const SCENARIOS = [
   ...QUEUED_SCENARIOS,
+  ...KEYBOARD_SCENARIOS,
   {
     name: 'paste-image',
     prompt: 'E2E paste an image into Chat here',

@@ -1085,6 +1085,19 @@
       if (part) liveSent.delete(part);
     }
 
+    /**
+     * A button in the pending part that was just pressed and turned off (Send now, a permission card's answer, Send
+     * answers) had the keyboard, and Chromium takes it away from a disabled element, leaving it on the page's body: the
+     * next key typed went nowhere, even after the window lost and got back the focus (SA-416). The box takes it then,
+     * with its caret where it was. Anything else that still has the keyboard (an input the card opened) keeps it.
+     */
+    function keepKeyboardInChat() {
+      const a = document.activeElement;
+      if (a && a !== document.body && a.isConnected && !a.disabled) return;
+      if (input.disabled) return;
+      input.focus({ preventScroll: true });
+    }
+
     /** The to-do panel: hidden when the extension sends no list, folded to its head line when the user folded it. */
     function renderTodos(html) {
       if (!chatTodos) return;
@@ -1152,6 +1165,7 @@
       if (!b || b.disabled) return;
       card.querySelectorAll('.perm-actions button, input').forEach((x) => (x.disabled = true));
       liveTouched(card);
+      keepKeyboardInChat();
       b.dataset.sent = '1';
       if (how === 'submit') vscode.postMessage({ command: 'chatAnswer', requestId: card.dataset.request, picks: askPicks(card) });
       else vscode.postMessage({ command: 'chatPermission', requestId: card.dataset.request, allow: false });
@@ -1216,6 +1230,7 @@
       if (!b || b.disabled || !note) return;
       card.querySelectorAll('.perm-actions button, .perm-note button, .perm-note input').forEach((x) => (x.disabled = true));
       liveTouched(card);
+      keepKeyboardInChat();
       b.dataset.sent = '1';
       vscode.postMessage({ command: 'chatDenyNote', requestId: card.dataset.request, note });
     }
@@ -1236,6 +1251,7 @@
         if (!b || b.disabled) return;
         b.closest('.queued-actions')?.querySelectorAll('button').forEach((x) => (x.disabled = true));
         liveTouched(b);
+        keepKeyboardInChat();
         vscode.postMessage({ command: 'chatQueued', action: b.dataset.queued, id: Number(b.dataset.id) });
       });
       // Allow / Allow for this session / Always allow / Deny on a permission card. The buttons go inactive at once; the
@@ -1245,6 +1261,7 @@
         if (!b || b.disabled) return;
         b.closest('.perm-actions')?.querySelectorAll('button').forEach((x) => (x.disabled = true));
         liveTouched(b);
+        keepKeyboardInChat();
         const perm = b.dataset.perm;
         vscode.postMessage({
           command: 'chatPermission',
@@ -1264,6 +1281,7 @@
         if (b.dataset.permDiff === 'allow') {
           b.closest('.chat-permission')?.querySelectorAll('.perm-actions button').forEach((x) => (x.disabled = true));
           liveTouched(b);
+          keepKeyboardInChat();
         }
         vscode.postMessage({ command: 'chatDiff', requestId: b.dataset.request, action: b.dataset.permDiff });
       });
@@ -2178,6 +2196,32 @@
       };
     }
 
+    // The window lost the focus (alt-tab) with the keyboard in the box: when it comes back and the keyboard has landed
+    // on the page's body rather than back in the box, the box takes it, with the selection it had (SA-416). Not when the
+    // keyboard was elsewhere in the page (find box, a menu, a selected passage), nor when the return came with a click
+    // in the page, which puts the keyboard where the user chose. The record is for one return only. A click is noted
+    // from the moment the window is left, since one that brings the window back can come before or after its focus.
+    {
+      let away = null;
+      let pressed = false;
+      window.addEventListener('blur', () => {
+        away = document.activeElement === input ? { start: input.selectionStart, end: input.selectionEnd } : null;
+        pressed = false;
+      });
+      document.addEventListener('pointerdown', () => (pressed = true), true);
+      window.addEventListener('focus', () => {
+        const kept = away;
+        away = null;
+        if (!kept) return;
+        setTimeout(() => {
+          const a = document.activeElement;
+          if (pressed || (a && a !== document.body) || input.disabled) return;
+          input.focus({ preventScroll: true });
+          if (kept.start != null) input.setSelectionRange(kept.start, kept.end);
+        }, 0);
+      });
+    }
+
     // The cache can lapse while the tab is open, which changes the default.
     setInterval(describe, 30_000);
     // A new session's tab that has just taken its session: what was typed in its box moves to the session's key.
@@ -2718,6 +2762,47 @@
   window.addEventListener('focus', postFocus);
   window.addEventListener('blur', postFocus);
   postFocus();
+
+  // Alt-tab away and back (SA-416): VS Code's webview host hands every key on to the workbench, which saw the Alt go
+  // down as the window was left. The Alt coming up after the return completes a lone Alt press for the workbench, and
+  // its title bar's menu took the keyboard from the page. The release itself has to reach the workbench, or VS Code
+  // goes on thinking Alt is down (its toolbars show and run their Alt commands, Split Editor Down for Split Editor Right)
+  // until the next key. What makes it a lone Alt press is that no other key went down between the press and the
+  // release; the workbench forgets the press on a key down that is not a new modifier. So just before such a late
+  // release goes on, the page hands the workbench two key downs of no key at all, with Alt held (the host passes on key
+  // events a script makes in an extension's webview). The page cannot tell whether the workbench thinks Alt is down:
+  // a release the page never saw pressed also comes after a return without Alt held, or when Alt went down in the
+  // workbench before the page took the keyboard. If it does not, the first one is the Alt press for it, and the second
+  // makes it forget that press; if it does, both make it forget. Either way the release clears Alt and the menu bar
+  // stays as it was; where Alt was not down, the toolbars show their Alt commands only until the release lands, a
+  // moment later. Nothing takes the keyboard anywhere, so whatever the user does next in the workbench is left alone.
+  // The two keys reach VS Code as "Alt+unknown", which runs no command: they show in its keyboard shortcuts
+  // troubleshooting log, and end a chord typed half way (Ctrl+K pending) as any other key would. A release whose press
+  // the page saw (Alt pressed and released in the page) is untouched, so a lone Alt still focuses the menu bar, and a
+  // chord (Alt+key) is untouched.
+  {
+    let altDown = false;
+    window.addEventListener('focus', () => (altDown = false));
+    window.addEventListener('blur', () => (altDown = false));
+    window.addEventListener(
+      'keydown',
+      (e) => {
+        if (e.isTrusted && e.key === 'Alt') altDown = true;
+      },
+      true,
+    );
+    window.addEventListener(
+      'keyup',
+      (e) => {
+        if (!e.isTrusted || e.key !== 'Alt') return;
+        const late = !altDown;
+        altDown = false;
+        if (!late) return;
+        for (let i = 0; i < 2; i++) window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Unidentified', altKey: true }));
+      },
+      true,
+    );
+  }
 
   let zoomBadge;
   let zoomBadgeTimer;

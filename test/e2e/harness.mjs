@@ -603,6 +603,51 @@ async function focusWindow(ctx) {
 }
 
 /**
+ * Leaves the scenario's VS Code window for another and comes back, as alt-tab does (SA-416). A small window of the
+ * scenario's own Electron takes the OS focus, then VS Code's window gets it back and the small window is closed. A real
+ * OS Alt+Tab is not driven, since it would take over the desktop of whoever runs the tests.
+ *
+ * With `altHeld`, Alt goes down in whatever has the keyboard before the window is left and comes up only after the
+ * return, as it does when the user holds Alt through the switch: that release is what VS Code's title bar took as a
+ * lone Alt press and focused its menu. `frame` is the page that should lose and get back the window's focus, waited on
+ * both ways; without it the steps are only paced. `whileAway` runs once the window is left and before it is focused
+ * again, for input that reaches the page first, as a mouse press does when a click brings the window back.
+ * `afterRelease` runs straight after Alt comes up (after the return, without `altHeld`), for what the user does at
+ * once. Resolves once that is done and the workbench has had a moment to act on it.
+ */
+export async function leaveWindowAndReturn(ctx, { altHeld = false, frame, whileAway, afterRelease } = {}) {
+  const pageFocused = async () => (await frame()).evaluate(() => document.hasFocus());
+  if (altHeld) await ctx.page.keyboard.down('Alt');
+  try {
+    await ctx.app.evaluate(({ BrowserWindow }) => {
+      const w = new BrowserWindow({ width: 240, height: 120, x: 40, y: 40, show: true, title: 'e2e away', webPreferences: { sandbox: true } });
+      globalThis.__e2eAway = w;
+      w.focus();
+    });
+    if (frame) await waitFor('the page to lose the window focus', async () => !(await pageFocused()), 5_000);
+    else await new Promise((r) => setTimeout(r, 500));
+    if (whileAway) await whileAway();
+    await focusWindow(ctx);
+    if (frame) await waitFor('the page to get the window focus back', pageFocused, 5_000);
+    else await new Promise((r) => setTimeout(r, 500));
+  } finally {
+    await ctx.app
+      .evaluate(() => {
+        globalThis.__e2eAway?.destroy();
+        globalThis.__e2eAway = undefined;
+      })
+      .catch(() => undefined);
+    if (altHeld) await ctx.page.keyboard.up('Alt');
+  }
+  if (afterRelease) await afterRelease();
+  await new Promise((r) => setTimeout(r, 300));
+}
+
+/** The element of the workbench (not of any webview) that has the keyboard, as `TAG.class`; `IFRAME.webview` when a webview does. */
+export const workbenchActive = (ctx) =>
+  ctx.page.evaluate(() => (document.activeElement ? `${document.activeElement.tagName}.${String(document.activeElement.className).slice(0, 80)}` : null));
+
+/**
  * Why a page has or has not the keyboard, for an error message (SA-274). `windowFocused` is whether the scenario's VS
  * Code window has the OS focus now, as Electron's main process sees it. The workbench's own page cannot say: under
  * Playwright its `document.hasFocus()` stays true, and so does `vscode.window.state.focused`, while another window has
