@@ -372,6 +372,9 @@ config entry. The spike confirmed it works under the name `agent-vault` (section
 is a vault), and needs an off switch; the rules are in 4.6. Every `claude` SessionsAI starts, a resumed session
 included, needs the flag again (inferred from the flag, not tested with `--resume`).
 
+Built for Claude Code in SA-430 and for Copilot CLI in SA-431, which passes the same config file as
+`--additional-mcp-config @<file>`; the Copilot CLI checks are in `docs/dev/copilot-chat.md`, "The agent vault server".
+
 Rejected: serving the desktop renderer to VS Code's Simple Browser from a local HTTP server. It would need an HTTP
 API with authentication over the vault, which is what the MCP server's comment warns against, and gives nothing a
 webview does not.

@@ -1,5 +1,5 @@
 import { randomBytes } from 'crypto';
-import { readdirSync, readFileSync, statSync } from 'fs';
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'fs';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import * as vscode from 'vscode';
@@ -37,10 +37,16 @@ const PERSONAL_OK_KEY = 'agentVault.personalOk';
 /** A config file another window wrote this recently is never pruned: a claude it started may not have read it yet. */
 const PRUNE_AFTER_MS = 10 * 60 * 1000;
 
-/** What a Claude Code process starting now is given: the config's JSON and what to remember about it. */
+/** What a process starting now is given: the config's JSON and what to remember about it. */
 export interface VaultInjectionValue {
   json: string;
   record: Omit<VaultServerRecord, 'status'>;
+}
+
+/** The config written to a file, for the terminal commands and Copilot CLI: its path and what to remember about it. */
+export interface VaultConfigFile {
+  path: string;
+  record: VaultInjectionValue['record'];
 }
 
 const probe = {
@@ -64,7 +70,7 @@ export function personalVaultConfirmed(globalState: Pick<vscode.Memento, 'get'> 
 }
 
 /**
- * The agent vault's MCP server for the Claude Code processes SessionsAI starts (SA-430): built from the settings at
+ * The agent vault's MCP server for the Claude Code (SA-430) and Copilot CLI (SA-431) processes SessionsAI starts: built from the settings at
  * each start, never cached across starts, and nothing at all while `agentVault.giveToSessions` is off. A folder that is
  * not an agent vault gets no server, and the user's own `agent-vault` entry, if any, applies; why is said once per
  * window for each folder and reason, and logged at every start.
@@ -98,7 +104,7 @@ export class VaultInjection {
     this.said.add(key);
     const OPEN = 'Open Settings';
     void Promise.resolve(
-      vscode.window.showWarningMessage(`SessionsAI did not give Claude Code the agent vault server. ${text}`, OPEN),
+      vscode.window.showWarningMessage(`SessionsAI did not give its sessions the agent vault server. ${text}`, OPEN),
     ).then((choice) => {
       if (choice === OPEN) {
         void vscode.commands.executeCommand('workbench.action.openSettings', `${CONFIG}.agentVault`);
@@ -122,7 +128,7 @@ export class VaultInjection {
           {
             modal: true,
             detail:
-              'The Claude Code sessions SessionsAI starts would get it as their agent-vault MCP server, in place of any agent-vault server in your own Claude Code config. An agent vault has PROTOCOL.md at its root.',
+              'The Claude Code and GitHub Copilot CLI sessions SessionsAI starts would get it as their agent-vault MCP server, in place of any agent-vault server in your own Claude Code or GitHub Copilot CLI config. An agent vault has PROTOCOL.md at its root.',
           },
           USE,
         ),
@@ -211,45 +217,92 @@ export class VaultInjection {
    * so two windows never half-write one file a starting claude reads), after the personal-vault question if it is
    * due. Undefined when nothing is to be given.
    */
-  async file(): Promise<{ path: string; record: VaultInjectionValue['record'] } | undefined> {
+  async file(): Promise<VaultConfigFile | undefined> {
     let r = this.resolve();
     if (r && 'ask' in r) {
       const folder = r.ask;
       r = (await this.askPersonal(folder)) ? this.build(folder) : undefined;
     }
-    if (!r) {
-      return undefined;
-    }
+    return r ? this.write(r) : undefined;
+  }
+
+  /**
+   * The same file as file(), written at once, for Copilot CLI's Chat here (SA-431), which starts its process at once and
+   * reads the config from a file: like inline(), a vault waiting for the personal-vault question gets nothing this time,
+   * and the question is asked meanwhile. The file is a few hundred bytes, so the synchronous write costs nothing.
+   */
+  fileNow(): VaultConfigFile | undefined {
+    const r = this.inline();
+    return r ? this.write(r, true) : undefined;
+  }
+
+  /**
+   * Writes `r`'s config file under the extension's global storage, content-addressed, so two windows never half-write
+   * one file a starting process reads, then prunes older ones. Synchronous for fileNow, otherwise not.
+   */
+  private write(r: VaultInjectionValue, sync: true): VaultConfigFile | undefined;
+  private write(r: VaultInjectionValue): Promise<VaultConfigFile | undefined>;
+  private write(r: VaultInjectionValue, sync = false): VaultConfigFile | undefined | Promise<VaultConfigFile | undefined> {
     const storage = this.context.globalStorageUri?.fsPath;
     if (!storage) {
       this.log('Agent vault server: no global storage folder to write its config in.');
-      return undefined;
+      return sync ? undefined : Promise.resolve(undefined);
     }
     const dir = path.join(storage, 'mcp');
     const file = path.join(dir, mcpConfigFileName(r.json));
-    try {
-      await fs.mkdir(dir, { recursive: true });
-      const now = new Date();
-      if (probe.isFile(file)) {
-        // Fresh again, so another window's pruning leaves it alone.
-        await fs.utimes(file, now, now);
-      } else {
-        const tmp = `${file}.${randomBytes(4).toString('hex')}.tmp`;
-        await fs.writeFile(tmp, r.json, 'utf8');
-        await fs.rename(tmp, file).catch(async (err) => {
-          await fs.rm(tmp, { force: true });
-          // Another window wrote the same content first.
-          if (!probe.isFile(file)) {
-            throw err;
-          }
-        });
-      }
-      await this.prune(dir, path.basename(file));
-    } catch (err) {
+    const failed = (err: unknown) => {
       this.sayOnce('write', `Its config file could not be written: ${(err as Error).message}`);
       return undefined;
+    };
+    const done = { path: file, record: r.record };
+    if (sync) {
+      try {
+        mkdirSync(dir, { recursive: true });
+        const now = new Date();
+        if (probe.isFile(file)) {
+          utimesSync(file, now, now);
+        } else {
+          const tmp = `${file}.${randomBytes(4).toString('hex')}.tmp`;
+          writeFileSync(tmp, r.json, 'utf8');
+          try {
+            renameSync(tmp, file);
+          } catch (err) {
+            rmSync(tmp, { force: true });
+            if (!probe.isFile(file)) {
+              throw err;
+            }
+          }
+        }
+      } catch (err) {
+        return failed(err);
+      }
+      void this.prune(dir, path.basename(file));
+      return done;
     }
-    return { path: file, record: r.record };
+    return (async () => {
+      try {
+        await fs.mkdir(dir, { recursive: true });
+        const now = new Date();
+        if (probe.isFile(file)) {
+          // Fresh again, so another window's pruning leaves it alone.
+          await fs.utimes(file, now, now);
+        } else {
+          const tmp = `${file}.${randomBytes(4).toString('hex')}.tmp`;
+          await fs.writeFile(tmp, r.json, 'utf8');
+          await fs.rename(tmp, file).catch(async (err) => {
+            await fs.rm(tmp, { force: true });
+            // Another window wrote the same content first.
+            if (!probe.isFile(file)) {
+              throw err;
+            }
+          });
+        }
+        await this.prune(dir, path.basename(file));
+      } catch (err) {
+        return failed(err);
+      }
+      return done;
+    })();
   }
 
   /** Removes older config files: the server's path or the folder changed since they were written. */
@@ -266,9 +319,15 @@ export class VaultInjection {
     }
   }
 
-  /** Resume types the config file's path into a shell, and `ch` in it is one a shell could act on: said once. */
+  /**
+   * The config file's path goes on a command line a shell reads (Resume types it; a Copilot CLI .cmd shim runs through
+   * cmd.exe), and `ch` in it is one a shell could act on: said once.
+   */
   unsafePath(file: string, ch: string): void {
-    this.sayOnce(`unsafe:${folderKey(file)}`, `Its config file's path, ${file}, has "${ch}", which a shell could act on, so Resume does not type it.`);
+    this.sayOnce(
+      `unsafe:${folderKey(file)}`,
+      `Its config file's path, ${file}, has "${ch}", which a shell could act on, so it is not put on a command line.`,
+    );
   }
 
   /** A setting changed: say now, once, what a start would say, and ask the personal-vault question if it is due. */

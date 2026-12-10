@@ -76,6 +76,7 @@ import {
   isCopilotMode,
   isCopilotModel,
   unsafeCopilotModel,
+  unsafeShellPath,
 } from './copilotChat';
 import { COPILOT_MODELS_MAX_BYTES, COPILOT_MODELS_TIMEOUT_MS, CopilotModelCatalog, type CopilotModelList } from './copilotModels';
 import { shortModelName } from './modelNames';
@@ -171,7 +172,7 @@ import { LimitsView, limitsView, mergeLimits, normalizeLimits, UsageLimits } fro
 import { spendLimit, SpendView, spendView } from './apiSpend';
 import { openTextDiff } from './textDiff';
 import { filePathOf } from './tools';
-import { AGENT_VAULT_SERVER, embedVersionLabel, mcpConfigArgs, VaultServerRecord } from './vaultServer';
+import { AGENT_VAULT_SERVER, copilotAgentVaultStatus, copilotMcpConfigArgs, embedVersionLabel, mcpConfigArgs, VaultServerRecord } from './vaultServer';
 
 type ToolPart = Extract<TranscriptPart, { kind: 'tool_use' }>;
 
@@ -991,6 +992,13 @@ export interface VaultServerHooks {
    * only what an earlier start already allowed, and logs otherwise.
    */
   inline(opts?: { quiet?: boolean }): { json: string; record: Omit<VaultServerRecord, 'status'> } | undefined;
+  /**
+   * For a Copilot CLI process starting now (SA-431): the same config written to a file, whose path goes in
+   * `--additional-mcp-config @<file>`, and what to remember about it; undefined as for inline.
+   */
+  fileNow?(): { path: string; record: Omit<VaultServerRecord, 'status'> } | undefined;
+  /** The config file's path has `ch`, which a shell could act on, so it is not put on a command line: said once. */
+  unsafePath?(file: string, ch: string): void;
   /** Remembers that session `id` was started with the server, or the server's status its chat's `init` reported. */
   record(id: string, rec: Partial<VaultServerRecord>): void;
   /** What was remembered about session `id`, for Session details. */
@@ -1683,9 +1691,13 @@ export class TranscriptPanels {
     return out;
   }
 
-  /** The agent vault server SessionsAI last started the tab's session with (SA-430); none for a run or a new session's tab. */
+  /**
+   * The agent vault server SessionsAI last started the tab's session with (SA-430, Copilot CLI since SA-431); none for a
+   * run, a new session's tab, or a VS Code chat.
+   */
   private vaultServerFor(tab: TranscriptTab): VaultServerRecord | undefined {
-    return tab.run || tab.draft || !isClaude(tab.session) ? undefined : this.hooks.vaultServer?.lookup(tab.session.id);
+    const cli = isClaude(tab.session) || sourceOf(tab.session) === 'copilot-cli';
+    return tab.run || tab.draft || !cli ? undefined : this.hooks.vaultServer?.lookup(tab.session.id);
   }
 
   /**
@@ -3132,10 +3144,45 @@ export class TranscriptPanels {
               // A new session's tab starts one (no --resume), or resumes the one its earlier chat started (SA-336).
               sessionId: tab.draft ? tab.draft.sessionId : session.id,
               onSessionId: (id) => {
+                if (vaultStart) {
+                  this.hooks.vaultServer?.record(id, { ...vaultStart, status: vaultStatus });
+                }
                 if (tab.draft && !tab.draft.sessionId) {
                   tab.draft.sessionId = id;
                   // Its log is on disk by now: the model reads it, and the tab takes it (adopt).
                   void this.model.reload();
+                }
+              },
+              // SA-431: the runtime and each process per message get the agent vault server, as Claude's do (SA-430).
+              startArgs: (shell) => {
+                const file = this.hooks.vaultServer?.fileNow?.();
+                vaultStart = undefined;
+                vaultStatus = undefined;
+                if (!file) {
+                  return [];
+                }
+                // Through cmd.exe the path is one argument only in double quotes, and only if cmd.exe acts on nothing in it.
+                const unsafe = shell ? unsafeShellPath(file.path) : undefined;
+                if (unsafe !== undefined) {
+                  this.hooks.vaultServer?.unsafePath?.(file.path, unsafe);
+                  return [];
+                }
+                vaultStart = file.record;
+                const id = chatSessionId();
+                if (id) {
+                  this.hooks.vaultServer?.record(id, { ...file.record, status: undefined });
+                }
+                return copilotMcpConfigArgs(file.path, { quoted: shell });
+              },
+              onMcpStatus: (ev) => {
+                const status = copilotAgentVaultStatus(ev);
+                if (!vaultStart || !status) {
+                  return;
+                }
+                vaultStatus = status;
+                const id = chatSessionId();
+                if (id) {
+                  this.hooks.vaultServer?.record(id, { status });
                 }
               },
               mode: isCopilotMode(mode) ? mode : DEFAULT_COPILOT_MODE,
@@ -6871,19 +6918,19 @@ const SHOW_EDITS_TITLE = "Show this session's edits: the file before the session
 /** The tooltip of the Files changed heading's Review all changes. */
 const REVIEW_ALL_TITLE = "Review all changes: every file's whole change in this session in one multi-file diff, from the session's log";
 
-/** The tooltip of Session details' Agent vault row (SA-430). */
+/** The tooltip of Session details' Agent vault row (SA-430, SA-431). */
 export const VAULT_SERVER_TITLE =
   `SessionsAI started this session with the agent vault MCP server bundled in the extension, as ${AGENT_VAULT_SERVER}. ` +
-  `For the Claude Code processes SessionsAI starts, it replaces any ${AGENT_VAULT_SERVER} server in your own Claude Code config. ` +
+  `For the Claude Code and GitHub Copilot CLI processes SessionsAI starts, it replaces any ${AGENT_VAULT_SERVER} server in your own Claude Code or Copilot CLI config. ` +
   'Turn it off with the claudeSessions.agentVault.giveToSessions setting.';
 
 /**
  * Session details' Agent vault row (SA-430): the bundled server's version and build, so a difference from the user's
  * own clone of the vault can be seen, the vault folder, and when SessionsAI last started the session with it. A status
- * other than connected, from a Chat here process's `init`, is said too.
+ * other than connected, from a Chat here process (Claude Code's `init`, Copilot CLI's server status record), is said too.
  */
 export function vaultServerRow(v: VaultServerRecord): string {
-  const status = v.status && v.status !== 'connected' ? `<span class="side-tag" title="What Claude Code reported for the server when the chat last started">${escapeHtml(v.status)}</span>` : '';
+  const status = v.status && v.status !== 'connected' ? `<span class="side-tag" title="What the session's CLI reported for the server in its last Chat here process">${escapeHtml(v.status)}</span>` : '';
   const sub = `${escapeHtml(v.folder)} · last started by SessionsAI ${escapeHtml(formatDateTime(v.at))}`;
   return `<li><div class="side-row static vault-server" title="${escapeHtml(VAULT_SERVER_TITLE)}"><span class="side-main">Bundled vault server ${escapeHtml(embedVersionLabel(v))}</span>${status}<span class="side-sub">${sub}</span></div></li>`;
 }

@@ -631,7 +631,7 @@
           "type": "boolean",
           "default": false,
           "scope": "machine",
-          "markdownDescription": "Give the Claude Code sessions SessionsAI starts (**Chat here**, **Resume**, **Continue**, **Send**, **New Claude Code Session**) the agent vault MCP server bundled with SessionsAI, as `agent-vault`, for the folder in `#claudeSessions.agentVault.folder#`. **This replaces any `agent-vault` server in your own Claude Code config** for those sessions. Sessions you start yourself, and a copied resume command, keep your own config."
+          "markdownDescription": "Give the Claude Code and GitHub Copilot CLI sessions SessionsAI starts (**Chat here**, **Resume**, **Continue**, **Send**, **New Claude Code Session**) the agent vault MCP server bundled with SessionsAI, as `agent-vault`, for the folder in `#claudeSessions.agentVault.folder#`. Turning it on gives the server to both tools' sessions. **This replaces any `agent-vault` server in your own Claude Code or Copilot CLI config** for those sessions. Sessions you start yourself, and a copied resume command, keep your own config."
         },
         "claudeSessions.apiSpendLimitUsd": {
           "type": "number",

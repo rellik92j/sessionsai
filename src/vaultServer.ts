@@ -2,9 +2,9 @@ import { createHash } from 'crypto';
 import * as path from 'path';
 
 /**
- * The agent vault's MCP server for the Claude Code processes SessionsAI starts (SA-430, option 5 of
- * docs/dev/vault-integration.md). Pure: no vscode import, so the tests run it as it is. SA-431 (Copilot CLI) and SA-433
- * (the vault views) build on these names, so keep them stable.
+ * The agent vault's MCP server for the Claude Code (SA-430) and GitHub Copilot CLI (SA-431) processes SessionsAI starts
+ * (option 5 of docs/dev/vault-integration.md). Pure: no vscode import, so the tests run it as it is. SA-433 (the vault
+ * views) builds on these names, so keep them stable.
  */
 
 /** The server's name in every config: the tools stay `mcp__agent-vault__*`, as PROTOCOL.md and the role files name them. */
@@ -76,7 +76,10 @@ export function vaultFolderProblem(state: VaultFolderState, dir: string): string
   }
 }
 
-/** A stdio server entry as Claude Code's `--mcp-config` takes it. */
+/**
+ * A stdio server entry as Claude Code's `--mcp-config` takes it. Copilot CLI's `--additional-mcp-config` takes the same
+ * file: its local servers have type `local` or `stdio` under `mcpServers` (`copilot help mcp`, 1.0.123).
+ */
 export interface McpStdioEntry {
   type: 'stdio';
   command: string;
@@ -112,6 +115,46 @@ export function mcpConfigJson(entry: McpStdioEntry): string {
  */
 export function mcpConfigArgs(value: string): string[] {
   return ['--mcp-config', value];
+}
+
+/**
+ * `--additional-mcp-config @<file>` for a Copilot CLI process (SA-431). Copilot CLI 1.0.123 takes one config per flag
+ * (the flag may repeat), and on a name clash it wins over the user's, the workspace's and plugins' servers. The `@`
+ * form names a file, so no JSON goes on a command line a shell shim could rewrite. It goes first, as mcpConfigArgs
+ * does: `--allow-tool`, `--available-tools` and `--deny-tool` are variadic in Copilot CLI.
+ *
+ * `quoted` is for a process started through a shell (an npm .cmd shim run with `shell: true`, where Node joins the
+ * arguments with spaces and quotes nothing): the value goes in double quotes, so a path with a space stays one
+ * argument. The caller has checked the path with unsafeShellPath then. Without a shell the value is passed as it is.
+ */
+export function copilotMcpConfigArgs(file: string, opts?: { quoted?: boolean }): string[] {
+  return ['--additional-mcp-config', opts?.quoted ? `"@${file}"` : `@${file}`];
+}
+
+/**
+ * `--additional-mcp-config "@<file>"` as typed into a terminal's shell: always in double quotes, since a bare `@word` is
+ * splatting in PowerShell. The caller has checked the path with unsafeShellPath.
+ */
+export function copilotMcpConfigTyped(file: string): string {
+  return `--additional-mcp-config "@${file}"`;
+}
+
+/**
+ * The agent-vault server's status in one Copilot CLI session record, or undefined when the record is not about it.
+ * Copilot CLI 1.0.123 reports each server's state as an ephemeral `session.mcp_server_status_changed` record (on a
+ * turn's stdout and as a runtime `session.event`): `{ serverName, status }`, status `pending`, then `connected` or
+ * `failed`. Any other shape is skipped.
+ */
+export function copilotAgentVaultStatus(ev: unknown): string | undefined {
+  if (!ev || typeof ev !== 'object') {
+    return undefined;
+  }
+  const e = ev as { type?: unknown; data?: unknown };
+  if (e.type !== 'session.mcp_server_status_changed' || !e.data || typeof e.data !== 'object') {
+    return undefined;
+  }
+  const d = e.data as { serverName?: unknown; status?: unknown };
+  return d.serverName === AGENT_VAULT_SERVER && typeof d.status === 'string' && d.status ? d.status : undefined;
 }
 
 /** The server's version and build, from embed-manifest.json. */
@@ -158,6 +201,11 @@ export function isMcpConfigFileName(name: string): boolean {
  */
 export function resumeLineWithConfig(command: string, configFile: string, sessionId: string): string {
   return `${command} --mcp-config "${configFile}" --resume ${sessionId}`;
+}
+
+/** The line Resume types for a Copilot CLI session with the server (SA-431): the config first, then `--resume`. */
+export function copilotResumeLineWithConfig(command: string, configFile: string, sessionId: string): string {
+  return `${command} ${copilotMcpConfigTyped(configFile)} --resume ${sessionId}`;
 }
 
 /** What SessionsAI remembers about a session it started with the server, for Session details. */

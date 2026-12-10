@@ -41,8 +41,15 @@ import { terminalCommandParts } from './terminalCommand';
 import { keptWarmStatus, keptWarmSummary } from './keepWarmView';
 import { ComposerTarget, logChat, registerEditContentProvider, registerGitContentProvider, timeOfDay, TranscriptPanels } from './transcriptPanel';
 import { AgentVaultHost, BUNDLED_HOST_PATH, BUNDLED_RULES_PATH, VaultModules } from './vaultHost';
-import { personalVaultConfirmed, VaultInjection } from './vaultInjection';
-import { mcpConfigArgs, resumeLineWithConfig, VAULT_FOLDER_SETTING } from './vaultServer';
+import { personalVaultConfirmed, VaultConfigFile, VaultInjection } from './vaultInjection';
+import {
+  copilotMcpConfigArgs,
+  copilotMcpConfigTyped,
+  copilotResumeLineWithConfig,
+  mcpConfigArgs,
+  resumeLineWithConfig,
+  VAULT_FOLDER_SETTING,
+} from './vaultServer';
 
 const CONFIG = 'claudeSessions';
 const CLAUDE_CODE_EXTENSION = 'anthropic.claude-code';
@@ -325,11 +332,14 @@ export function activate(context: vscode.ExtensionContext): void {
   };
   // Claude Code's registry of running processes, beside the projects folder: which sessions are open where.
   const live = new LiveSessions(() => registryDirFor(store.projectsDir));
-  // The agent vault's MCP server for the Claude Code processes started from here (SA-430); nothing while it is off.
+  // The agent vault's MCP server for the Claude Code (SA-430) and Copilot CLI (SA-431) processes started from here;
+  // nothing while it is off.
   const vault = new VaultInjection(context, logChat);
   const transcripts = new TranscriptPanels(context.extensionUri, hasClaudeCode, model, composerTarget, {
     vaultServer: {
       inline: (opts) => vault.inline(opts),
+      fileNow: () => vault.fileNow(),
+      unsafePath: (file, ch) => vault.unsafePath(file, ch),
       record: (id, rec) => void vault.record(id, rec),
       lookup: (id) => vault.lookup(id),
     },
@@ -740,7 +750,7 @@ export function activate(context: vscode.ExtensionContext): void {
     const cwd = resumeFolder(session);
     // The agent vault server's config file, whose path is typed into the shell too (SA-430). Copy Resume Command does
     // not get it: a copied line runs with the user's own config.
-    const line = isClaude(session) ? await vaultResumeLine(session) : undefined;
+    const line = await vaultResumeLine(session);
     const terminal = vscode.window.createTerminal(
       claudeTerminalOptions(
         `${tool} · ${session.title.slice(0, 40)}`,
@@ -755,11 +765,11 @@ export function activate(context: vscode.ExtensionContext): void {
   };
 
   /**
-   * The line Resume types for a Claude Code session given the agent vault server (SA-430), after recording it; or
-   * undefined for the plain resume command: the server is off, or its config file's path has a character a shell
-   * could act on (unsafeShellPath), which is said once and logged.
+   * The agent vault server's config file for a line typed into a shell, or for a terminal whose process may be a .cmd
+   * shim that cmd.exe runs (SA-430, SA-431); undefined while the server is off, or when the file's path has a character
+   * a shell could act on (unsafeShellPath), which is said once and logged.
    */
-  const vaultResumeLine = async (session: SessionInfo): Promise<string | undefined> => {
+  const vaultShellFile = async (): Promise<VaultConfigFile | undefined> => {
     const file = await vault.file();
     if (!file) {
       return undefined;
@@ -769,7 +779,26 @@ export function activate(context: vscode.ExtensionContext): void {
       vault.unsafePath(file.path, unsafe);
       return undefined;
     }
+    return file;
+  };
+
+  /**
+   * The line Resume types for a Claude Code (SA-430) or Copilot CLI (SA-431) session given the agent vault server, after
+   * recording it; or undefined for the plain resume command (see vaultShellFile).
+   */
+  const vaultResumeLine = async (session: SessionInfo): Promise<string | undefined> => {
+    const claude = isClaude(session);
+    if (!claude && sourceOf(session) !== 'copilot-cli') {
+      return undefined;
+    }
+    const file = await vaultShellFile();
+    if (!file) {
+      return undefined;
+    }
     void vault.record(session.id, file.record);
+    if (!claude) {
+      return copilotResumeLineWithConfig(config().get<string>('copilotCommand', 'copilot') || 'copilot', file.path, session.id);
+    }
     const command = config().get<string>('claudeCommand', 'claude') || 'claude';
     return resumeLineWithConfig(command, file.path, session.id);
   };
@@ -787,6 +816,20 @@ export function activate(context: vscode.ExtensionContext): void {
     const id = sessionId ?? randomUUID();
     void vault.record(id, file.record);
     return { lead: mcpConfigArgs(file.path), sessionId: sessionId ? undefined : id };
+  };
+
+  /**
+   * `--additional-mcp-config @<file>` for a Copilot CLI terminal started as its own process (SA-431), recorded under
+   * `sessionId`, or [] while the server is off. Copilot CLI is often an npm .cmd shim that cmd.exe runs, so the path is
+   * checked as for a typed line (vaultShellFile); the terminal quotes an argument with a space itself.
+   */
+  const vaultCopilotTerminalArgs = async (sessionId: string): Promise<string[]> => {
+    const file = await vaultShellFile();
+    if (!file) {
+      return [];
+    }
+    void vault.record(sessionId, file.record);
+    return copilotMcpConfigArgs(file.path);
   };
 
   /**
@@ -860,7 +903,13 @@ export function activate(context: vscode.ExtensionContext): void {
         prompt = `My next message is in ${file}. Read it and do what it asks.`;
       }
       const command = config().get<string>('copilotCommand', 'copilot') || 'copilot';
+      // The agent vault server (SA-431), first: Copilot CLI's --allow-tool and friends are variadic.
+      const vaultFile = await vaultShellFile();
+      if (vaultFile) {
+        void vault.record(session.id, vaultFile.record);
+      }
       const args = [
+        ...(vaultFile ? [copilotMcpConfigTyped(vaultFile.path)] : []),
         '--resume',
         session.id,
         ...extra,
@@ -913,7 +962,7 @@ export function activate(context: vscode.ExtensionContext): void {
     // (copilotTerminalArgs); it has no effort to pass yet.
     const args = claude
       ? claudeResumeArgs(session.id, overrides, undefined, (await vaultTerminalArgs(session.id)).lead)
-      : copilotTerminalArgs(session.id, overrides.model);
+      : [...(await vaultCopilotTerminalArgs(session.id)), ...copilotTerminalArgs(session.id, overrides.model)];
     // Where the transcript is now, after any question above: an editor terminal goes in the group beside it (SA-219);
     // with terminalLocation `panel` it goes in the panel.
     const terminal = resumeTerminal(session, cwd, args, besideTranscript(transcript?.()));
@@ -1165,7 +1214,15 @@ export function activate(context: vscode.ExtensionContext): void {
     // unsafeShellPath, a model id is letters, digits, . _ -, and copilotSessionName keeps no quote.
     const quote = (s: string) => `"${s}"`;
     const command = config().get<string>('copilotCommand', 'copilot') || 'copilot';
+    // The agent vault server (SA-431). The new session is given its id (`--session-id <uuid>`, which 1.0.123 documents as
+    // setting a new session's UUID), so Session details can name the server it was started with.
+    const vaultFile = await vaultShellFile();
+    const newId = vaultFile ? randomUUID() : undefined;
+    if (vaultFile && newId) {
+      void vault.record(newId, vaultFile.record);
+    }
     const args = [
+      ...(vaultFile && newId ? [copilotMcpConfigTyped(vaultFile.path), '--session-id', newId] : []),
       '--add-dir',
       quote(dir),
       ...(overrides.model ? ['--model', quote(overrides.model)] : []),
