@@ -114,6 +114,7 @@ See [`docs/dev/e2e.md`](docs/dev/e2e.md) for how it stays isolated, the stand-in
 - [`rewind-and-checkpoints.md`](docs/dev/rewind-and-checkpoints.md): what Chat here could offer of the terminal's `/rewind`, and file checkpoints over stream-json.
 - [`copilot-chat.md`](docs/dev/copilot-chat.md): Copilot CLI's JSON output, stdin prompts and tool allowances.
 - [`keep-alive.md`](docs/dev/keep-alive.md): keeping a session's prompt cache warm.
+- [`vault-integration.md`](docs/dev/vault-integration.md): bringing the agent vault and its UI into VS Code beside SessionsAI, the options and a recommendation.
 - [`e2e.md`](docs/dev/e2e.md): the end-to-end tests.
 - [`tooltips.md`](docs/dev/tooltips.md): the webviews' shared tooltip, and the rule for new UI (write `title`).
 - [`screenshots.md`](docs/dev/screenshots.md): retaking the screenshots in `docs/images/`.
