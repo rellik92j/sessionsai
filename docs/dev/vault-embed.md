@@ -80,5 +80,9 @@ activation, and making it loads nothing.
 - **Writes** go through `VaultService`, which queues them and reloads before writing, so fields SessionsAI does not
   know are kept. There is no comment write yet: `VaultService.addComment` takes no author, and a comment signed "me"
   breaks the vault protocol's signing rule.
+- **The views call rules.cjs in the extension host.** `rules.cjs` is CommonJS and the webview pages load no bundle,
+  so the Agent Vault view (`src/vaultView.ts`, `src/vaultItems.ts`) groups and orders the rows with
+  `AgentVaultHost.rules()` (`boardColumns`, `isClosed`) and posts them ready to draw. Its ready set comes from
+  `AgentVaultHost.ready()` alone, so core's `VaultService.prime` can replace that one method when the bundle has it.
 - **Synced folders.** The host calls `useSyncedRoots` with the `OneDrive`, `OneDriveCommercial` and
   `OneDriveConsumer` environment variables, so a later attach can link a OneDrive file rather than copy it.

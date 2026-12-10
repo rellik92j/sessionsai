@@ -522,7 +522,7 @@ that its `pid` is gone instead.
 ## Areas
 
 Scenarios are grouped by what they exercise, one module per area in `test/e2e/scenarios/`: `chat`, `transcript`,
-`sidebar`, `resume`, `overview` and `other-tools`. The runner finds areas by file name, so an
+`sidebar`, `resume`, `overview`, `other-tools` and `vault`. The runner finds areas by file name, so an
 area's name is its file name and no list needs editing. Two people adding scenarios to different areas never touch the
 same file. Shared steps (`openTranscript`, `chatHere`, `send`, `click`, `sidebarMenu`, `openCommandPalette`, `modal`, `assert`, `waitFor`,
 `waitEvent`, ...) live in `harness.mjs`; a helper only one area uses stays in that area's module.
@@ -922,6 +922,25 @@ in the shapes of `test/fixtures/copilot-cli-subagents`): an `explore` run that s
 
 Not covered: what Continue in a new chat does in VS Code Chat itself (chat is off in the test window), and Open Folder in
 New Window (it would open a second window).
+
+Area `vault`, `test/e2e/scenarios/vault.mjs`, the guide's "The Agent Vault view". Its `seed` builds a throwaway vault,
+`vault-view` in the sandbox, with the bundled core (`vendor/vault/host.cjs`) in the runner's Node, so its files are
+core's own format: project `DEMO` with an item in every status, two ready items, one waiting on an open item and one
+on a key that names nothing (its item deleted), an umbrella and an assigned to-do; `OTHER` with one ready story; and
+`ARC`, archived. The folder setting is never set for the whole run: each scenario sets
+`claudeSessions.agentVault.folder` itself with `withSetting` and removes it, so the vault scenarios of `chat` and
+`resume` are unaffected. The view is shown with the palette's Focus on Agent Vault View. Rows are found by key, never by
+total counts.
+
+| Name | What it checks |
+|---|---|
+| `vault-ready-set` | The Ready section lists exactly the ready set core gives for the seeded vault (`listItems({ ready: true, sort: 'work' })` run in the runner), in that order; the not-ready items (waiting, umbrella, assigned) are not in it; its count and the view's "N ready" description agree. |
+| `vault-status-groups` | The groups in order (Ready, In Progress, In Review, Blocked, To Do, Done, Disregard) with their counts; Done and Disregard collapsed with no rows drawn, and Done opening and closing on a click; projects in order within To Do; no archived item or chip. A row's type and priority icons, its assignee chip (the role, the full name in its tooltip), and "waiting on 1" with each key and its status, or "no such item", in the tooltip. |
+| `vault-filters` | Text narrows the rows (by assignee in any case, by key, by a label and a summary word together), an empty group is hidden, no match shows Nothing matches, Esc clears; the OTHER chip shows OTHER alone and All restores; the filter text survives the side bar being hidden and the view shown again (`getState`). |
+| `vault-live-update` | A second VaultService in the runner, as an agent outside VS Code, creates a ready item and moves DEMO-4 to in review; the view shows both without a reload, then shows the vault as it was once they are put back. |
+| `vault-no-folder` | With the folder setting empty: "No agent vault folder is set", no filter box, and Open Setting opens the Settings editor on the folder setting. |
+| `vault-not-a-vault` | A folder with no `items`: the view shows the host's reason and Open Setting. |
+| `vault-open-item` | Clicking a row opens `DEMO-4.md` in the preview tab (italic), read-only for the session: typing shows VS Code's read-only message, the tab is not dirty and the file is unchanged. A second row takes over the preview tab. |
 
 ## Writing a scenario
 

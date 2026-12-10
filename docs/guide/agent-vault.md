@@ -45,3 +45,16 @@ SessionsAI checks the folder before every start. If it is not given the server, 
 Turn off `claudeSessions.agentVault.giveToSessions`, or empty `claudeSessions.agentVault.folder`. The next process started gets no server. A Chat here chat that is already running keeps its own until its process ends; for Copilot CLI that can be when the tab closes, since one process may serve the whole tab.
 
 Both settings can be set only in your user settings, not in a workspace's `.vscode/settings.json`, so a folder you open cannot point your sessions at another vault.
+
+## The Agent Vault view
+
+The **Agent Vault** view sits in the SessionsAI side bar under **Sessions**. It starts collapsed: click its title to open it. It shows the vault in `claudeSessions.agentVault.folder`, whether or not `giveToSessions` is on, and it reads the vault only while it is open.
+
+- **Ready** comes first: the items an agent could pick up next, in the order agents take them. These are the same items the vault server's `vault_ready` lists. The view's title shows how many there are, such as "3 ready".
+- Below Ready, the items are grouped by status: **In Progress**, **In Review**, **Blocked** and **To Do**. **Done** and **Disregard** start collapsed. Within a group, items are in project order, then in the order they were ranked on the board.
+- Each row shows the item's type and priority icons, its key and summary, and who it is assigned to. The assignee chip shows the role, such as `ext-worker`, and its tooltip shows the full name. An item that waits on other items that are still open shows a **waiting on N** chip, whose tooltip lists each one with its status.
+- Type in the filter box to show only the items whose key, summary, assignee, labels or category contain every word you type. **Esc** clears it. With more than one project, chips under the box show one project or several, as the source chips in **Sessions** do. Items in archived projects are not shown.
+- The view follows the vault as agents write to it, so you don't need to refresh it.
+- Click a row, or press **Enter** on it, to open the item's file in a preview tab. The tab is read-only, since agents write the vault and you review it. The arrow keys move between rows, and **Left** and **Right** close and open a group.
+
+If no folder is set, or the folder isn't a vault, the view says so and offers **Open Setting**. If the vault could not be opened, it shows the error with **Retry**. If some files in the vault could not be read, a line at the top says how many.

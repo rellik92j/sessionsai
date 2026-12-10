@@ -37,6 +37,7 @@ import { canRename, canResumeIn, continueFolderWarning, CONTINUE_TARGETS, Contin
 import { parseTranscriptFor } from './transcripts';
 import { OverviewPanel } from './overviewPanel';
 import { SidebarView } from './sidebarView';
+import { OPEN_VAULT_ITEM_COMMAND, VaultView } from './vaultView';
 import { terminalCommandParts } from './terminalCommand';
 import { keptWarmStatus, keptWarmSummary } from './keepWarmView';
 import { ComposerTarget, logChat, registerEditContentProvider, registerGitContentProvider, timeOfDay, TranscriptPanels } from './transcriptPanel';
@@ -532,6 +533,12 @@ export function activate(context: vscode.ExtensionContext): void {
       webviewOptions: { retainContextWhenHidden: true },
     }),
   );
+  // The Agent Vault view (SA-434): it holds the vault only while visible, so a collapsed view loads nothing.
+  const vaultView = new VaultView(context.extensionUri, agentVaultHost, logChat);
+  context.subscriptions.push(
+    vscode.window.registerWebviewViewProvider(VaultView.viewId, vaultView),
+    vscode.commands.registerCommand(OPEN_VAULT_ITEM_COMMAND, (key: unknown) => vaultView.openItem(key)),
+  );
 
   // The registry changes when a process starts, exits cleanly, or goes busy or idle; a crashed process leaves its file
   // behind, which only the timer's pid check notices.
@@ -619,6 +626,7 @@ export function activate(context: vscode.ExtensionContext): void {
       if (e.affectsConfiguration('workbench.reduceMotion')) {
         transcripts.applyReduceMotion();
         sidebar.applyReduceMotion();
+        vaultView.applyReduceMotion();
       }
       if (!e.affectsConfiguration(CONFIG)) {
         return;

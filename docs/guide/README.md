@@ -10,7 +10,7 @@ SessionsAI lists your Claude Code, GitHub Copilot CLI and VS Code Chat sessions 
 | [Continuing sessions](continuing-sessions.md) | Resume, Continue in New Session, continuing in another tool, model or agent, starting a new session, copying the resume command, and replying from the transcript |
 | [Chat here](chat-here.md) | Chatting with a session in its transcript tab: queued messages, messaging a background agent, Stop and End chat, permission modes and cards, model, effort, notifications, images and Paste as Plain Text, the open file and selected lines, Quote in reply, Remote Control, new sessions, the to-do list, hooks, `/clear`, the `/` menu, the `@` menu, and Copilot CLI chats |
 | [Copilot CLI and VS Code Chat](copilot-and-vscode-chat.md) | Source chips, resuming and continuing these sessions, what is for Claude Code only, and where the sessions are read from |
-| [The agent vault server](agent-vault.md) | Giving the Claude Code and Copilot CLI sessions SessionsAI starts the agent vault's MCP server, what it replaces, and turning it off |
+| [The agent vault server](agent-vault.md) | Giving the Claude Code and Copilot CLI sessions SessionsAI starts the agent vault's MCP server, what it replaces, and turning it off; the Agent Vault view of the ready set and the items by status |
 | [Settings](settings.md) | Every setting, with its default |
 | [Pre-release versions](pre-release-versions.md) | Trying new features before they reach a regular release, and switching back |
 

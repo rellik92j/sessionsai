@@ -38,6 +38,12 @@
           "type": "webview",
           "id": "claudeSessions.list",
           "name": "Sessions"
+        },
+        {
+          "type": "webview",
+          "id": "claudeSessions.vault",
+          "name": "Agent Vault",
+          "visibility": "collapsed"
         }
       ]
     },
@@ -139,6 +145,11 @@
       {
         "command": "claudeSessions.openRawFile",
         "title": "Open Raw Log",
+        "category": "SessionsAI"
+      },
+      {
+        "command": "claudeSessions.vault.openItem",
+        "title": "Open Agent Vault Item",
         "category": "SessionsAI"
       },
       {
@@ -347,6 +358,10 @@
         },
         {
           "command": "claudeSessions.copyId",
+          "when": "false"
+        },
+        {
+          "command": "claudeSessions.vault.openItem",
           "when": "false"
         },
         {
@@ -625,7 +640,7 @@
           "type": "string",
           "default": "",
           "scope": "machine",
-          "markdownDescription": "The folder of your agent vault: the one agents track their work in, with `PROTOCOL.md` at its root. Empty means none. Used by `#claudeSessions.agentVault.giveToSessions#`."
+          "markdownDescription": "The folder of your agent vault: the one agents track their work in, with `PROTOCOL.md` at its root. Empty means none. The **Agent Vault** view shows its items, and `#claudeSessions.agentVault.giveToSessions#` uses it too."
         },
         "claudeSessions.agentVault.giveToSessions": {
           "type": "boolean",
