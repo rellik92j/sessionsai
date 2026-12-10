@@ -68,7 +68,7 @@ Your GitHub Copilot CLI sessions and VS Code Chat conversations are listed next 
 
 ## Install
 
-You need **VS Code 1.90 or newer**. To resume, continue and chat with Claude Code sessions, you also need the **[Claude Code CLI](https://docs.claude.com/en/docs/claude-code/setup)**, so that `claude` runs in a terminal.
+You need **VS Code 1.123 or newer**. To resume, continue and chat with Claude Code sessions, you also need the **[Claude Code CLI](https://docs.claude.com/en/docs/claude-code/setup)**, so that `claude` runs in a terminal.
 
 The other tools are optional. Their sessions are listed whenever their logs are on your machine, but to resume or continue them you need:
 

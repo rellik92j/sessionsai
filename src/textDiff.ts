@@ -8,8 +8,8 @@ import * as vscode from 'vscode';
  * The options `vscode.diff` takes: VS Code's TextDocumentShowOptions and `override`. `vscode.diff` converts its options
  * with the extension host's TextEditorOpenOptions, which declares `override?: boolean` and turns any boolean into the
  * default editor's id (`default`, the id `vscode.openWith` documents as VS Code's default text editor). The editor
- * resolver then opens that editor rather than the one an association names. VS Code 1.90, the oldest this extension
- * runs on, already does this. The public typings leave `override` out, hence this type.
+ * resolver then opens that editor rather than the one an association names. The oldest supported version already does
+ * this. The public typings leave `override` out, hence this type.
  */
 type DiffOptions = vscode.TextDocumentShowOptions & { override?: boolean };
 

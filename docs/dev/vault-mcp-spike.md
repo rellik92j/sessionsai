@@ -10,6 +10,9 @@ It does not change `vault-integration.md`; a later item folds these results in.
 Node 24.18 on PATH, Windows 11, on 2026-12-09. The vault server and core were bundled from the todo-vault repo at
 commit `8ee3d14` (0.9.0), which was only read.
 
+Since SA-441, SessionsAI's floor is VS Code 1.123 with Node 24 (`vault-integration.md` section 7); the VS Code 1.90 and
+Node 20 findings below are a record of the old floor.
+
 Checks 3 and 5 were run later (SA-426, same day) with a downloaded Node 20.20.2 and VS Code 1.90.0, both
 checksum-verified, from one temp folder that was deleted afterwards. The server and core were bundled again the same way
 from the todo-vault repo at commit `b88e0ab` (still 0.9.0), which was only read.

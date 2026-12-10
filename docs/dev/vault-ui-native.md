@@ -225,7 +225,7 @@ frames in a sandboxed VS Code, and seeds everything a scenario reads.
   - HTML5 drag and drop or pointer events in `media/`, with the desktop's rules (legal moves only, no cross-project
     drop, rank from the neighbours, `ordering.ts` from the core once moved) written again: 1 to 2 PRs, with
     keyboard moves for accessibility;
-  - a VS Code `TreeView` with a `TreeDragAndDropController` (in the API well before 1.90, SessionsAI's floor):
+  - a VS Code `TreeView` with a `TreeDragAndDropController` (in the API well before 1.123, SessionsAI's floor):
     status groups as tree nodes, drag between them for a transition, native keyboard and theme. It gives a list, not
     columns, and a tree in a side bar is a different style from SessionsAI's webview sidebar. Not tried.
 - **Route 3.** The board is in the embedded part, as route 1.
