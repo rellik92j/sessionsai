@@ -21,6 +21,8 @@ And so does every Copilot CLI process SessionsAI starts:
 - **Chat here**, whether the tab runs one long-lived Copilot CLI process or a process for each message.
 - **Resume**, **Continue in terminal**, **Send** to a terminal, and **Continue in New Session** in Copilot CLI.
 
+This was tested with Copilot CLI 1.0.123. SessionsAI gives Copilot CLI the server with its `--additional-mcp-config` option, and names a new session with `--session-id`, and it does not check your Copilot CLI's version first. An older Copilot CLI without those options fails to start once the switch is on: update Copilot CLI, or turn the switch off.
+
 Sessions you continue in the Claude Code extension's own chat, or in VS Code Chat, do not get it.
 
 ## What it replaces
