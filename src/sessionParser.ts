@@ -1640,9 +1640,14 @@ interface RewoundGroup {
  *   being written after it is a second writer on the same session, not a rewind, and is kept.
  */
 class RewindIndex {
-  private readonly records = new Map<string, { parent?: string; at: number; kind: ChainKind }>();
+  private readonly records = new Map<string, { parent?: string; at: number; kind: ChainKind; repeatedBy?: string }>();
   private readonly children = new Map<string, string[]>();
   private readonly marked: string[] = [];
+  /**
+   * Prompts queued mid-turn since the last prompt or command, paired with a user record repeating one as
+   * buildTranscript pairs them: such a record starts its own turn, so a cut holding both counts the prompt once.
+   */
+  private queued: { uuid: string; text: string }[] = [];
   private count = 0;
 
   add(r: any): void {
@@ -1660,7 +1665,18 @@ class RewindIndex {
       return;
     }
     const parent = chainParent(r);
-    this.records.set(r.uuid, { parent, at, kind: chainKind(r) });
+    const kind = chainKind(r);
+    this.records.set(r.uuid, { parent, at, kind });
+    if (kind === 'queued') {
+      this.queued.push({ uuid: r.uuid, text: queuedPrompt(r)!.text });
+    } else if (kind === 'prompt' || kind === 'command') {
+      const c = kind === 'prompt' ? classifyUserContent(r.message?.content) : undefined;
+      const repeats = c?.kind === 'prompt' ? this.queued.find((q) => q.text === c.text) : undefined;
+      if (repeats) {
+        this.records.get(repeats.uuid)!.repeatedBy = r.uuid;
+      }
+      this.queued = [];
+    }
     if (parent) {
       const list = this.children.get(parent);
       if (list) {
@@ -1727,9 +1743,14 @@ class RewindIndex {
         continue;
       }
       const group: RewoundGroup = { prompts: 0, visible: false, shown: false };
-      for (const id of this.subtree(root)) {
-        const kind = this.records.get(id)?.kind;
-        if (kind === 'prompt' || kind === 'command' || kind === 'queued') {
+      const ids = this.subtree(root);
+      const inCut = new Set(ids);
+      for (const id of ids) {
+        const rec = this.records.get(id);
+        const kind = rec?.kind;
+        // A queued prompt repeated by a user record in the same cut is that record's prompt, already counted.
+        const counted = kind === 'queued' ? !(rec!.repeatedBy && inCut.has(rec!.repeatedBy)) : kind === 'prompt' || kind === 'command';
+        if (counted) {
           group.prompts++;
         }
         group.visible ||= kind !== undefined && kind !== 'other';
