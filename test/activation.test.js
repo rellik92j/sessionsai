@@ -12298,3 +12298,263 @@ test('a Copilot CLI session shows its estimated cost on the card and in the head
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+/**
+ * SA-449: a temp folder with an agent vault (items/ and PROTOCOL.md), a Copilot CLI session for the terminal paths, one
+ * for Chat here, and a Claude Code session; the extension's global storage is `storageName` under it, so a test can give
+ * the config file's path a character a shell acts on.
+ */
+function vaultFlagFixture(prefix, storageName) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const repo = path.join(root, 'repo');
+  const copilotDir = path.join(root, 'copilot');
+  const projectsDir = path.join(root, 'claude');
+  const vault = path.join(root, 'vault');
+  const storage = path.join(root, storageName);
+  const tmp = path.join(root, 'tmp');
+  const ID = 'c449c449-1111-4222-8333-944455556666';
+  const CHAT_ID = 'c449c449-2222-4333-8444-a55566667777';
+  const CLAUDE_ID = 'aaaa-4490';
+  fs.mkdirSync(repo);
+  fs.mkdirSync(tmp);
+  fs.mkdirSync(path.join(vault, 'items'), { recursive: true });
+  fs.writeFileSync(path.join(vault, 'PROTOCOL.md'), '# Protocol\n');
+  const t0 = new Date(Date.now() - 600_000).toISOString();
+  for (const id of [ID, CHAT_ID]) {
+    const dir = path.join(copilotDir, 'session-state', id);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'workspace.yaml'), `id: ${id}\ncwd: ${repo}\nsummary: "Copilot vault flag ${id.slice(-4)}"\n`);
+    const file = path.join(dir, 'events.jsonl');
+    fs.writeFileSync(
+      file,
+      [
+        { type: 'session.start', data: { sessionId: id, version: 1, producer: 'copilot-agent', copilotVersion: '1.0.123', context: { cwd: repo } }, id: 'e-1', timestamp: t0 },
+        { type: 'user.message', data: { content: 'Start the vault flag check' }, id: 'e-2', timestamp: t0 },
+        { type: 'assistant.message', data: { messageId: 'm0', content: 'Ready.', toolRequests: [] }, id: 'e-3', timestamp: t0 },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join('\n') + '\n',
+    );
+    const old = new Date(Date.now() - 600_000);
+    fs.utimesSync(file, old, old);
+  }
+  writeSession(path.join(projectsDir, 'repo'), CLAUDE_ID, [{ type: 'user', message: { content: 'A Claude Code session' }, cwd: repo, timestamp: t0 }]);
+  const state = {
+    projectsDir,
+    globalStorage: storage,
+    memento: {},
+    config: {
+      copilotDir,
+      vscodeUserDir: path.join(root, 'none'),
+      copilotCommand: 'copilot',
+      claudeCommand: 'claude',
+      'agentVault.folder': vault,
+      'agentVault.giveToSessions': true,
+    },
+    providers: {},
+    commands: {},
+    panels: [],
+    panelPosts: [],
+    errors: [],
+    terminals: [],
+    infos: [],
+  };
+  // The config file SessionsAI wrote, once there is one.
+  const configFile = () => {
+    const dir = path.join(storage, 'mcp');
+    const names = fs.existsSync(dir) ? fs.readdirSync(dir).filter((n) => /^agent-vault-[0-9a-f]{12}\.json$/.test(n)) : [];
+    return names.length === 1 ? path.join(dir, names[0]) : undefined;
+  };
+  return { root, repo, storage, tmp, ID, CHAT_ID, CLAUDE_ID, state, configFile };
+}
+
+/** Points os.tmpdir() at `dir` (Continue in Copilot CLI and Send write their files there); returns the undo. */
+function useTmpDir(dir) {
+  const saved = { TMPDIR: process.env.TMPDIR, TEMP: process.env.TEMP, TMP: process.env.TMP };
+  process.env.TMPDIR = process.env.TEMP = process.env.TMP = dir;
+  return () => {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) {
+        delete process.env[k];
+      } else {
+        process.env[k] = v;
+      }
+    }
+  };
+}
+
+const escapeRegExp = (s) => s.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&');
+
+test('Send to a terminal for a Copilot CLI session types --additional-mcp-config "@<file>" first, then --resume (SA-449)', async () => {
+  const f = vaultFlagFixture('claude-sessions-copilot-vault-send-', 'storage');
+  const undoTmp = useTmpDir(f.tmp);
+  try {
+    const { vscode } = await activateWithSidebar(f.state);
+    const warnings = [];
+    vscode.window.showWarningMessage = async (m) => (warnings.push(m), undefined);
+    const session = { sessionKey: `copilot-cli:${f.ID}` };
+    const send = async (text, pickModel, picks = []) => {
+      const answers = [...picks];
+      f.state.pick = (items) => {
+        const value = answers.shift();
+        return items.find((i) => i.value === value);
+      };
+      const before = f.state.terminals.length;
+      assert.equal(await f.state.commands['claudeSessions.sendMessage'](session, text, 'copilot-cli', 'same', pickModel), true);
+      assert.equal(f.state.terminals.length, before + 1, 'a new terminal');
+      const t = f.state.terminals.at(-1);
+      // Ended, so the next Send opens a new terminal rather than typing into this one.
+      t.terminal.exitStatus = { code: 0 };
+      return t;
+    };
+
+    // A short plain message: the flag, then --resume, then the message.
+    let t = await send('next step', false);
+    const file = f.configFile();
+    assert.ok(file, 'the config file is written under global storage');
+    assert.equal(t.sent, `copilot --additional-mcp-config "@${file}" --resume ${f.ID} -i "next step"`);
+    assert.equal(t.shellArgs, undefined, 'typed into the shell');
+    const entry = JSON.parse(fs.readFileSync(file, 'utf8')).mcpServers['agent-vault'];
+    assert.equal(entry.type, 'stdio');
+    assert.equal(entry.env.VAULT_DIR, f.state.config['agentVault.folder']);
+
+    // A message that goes through a file, with a model and a level picked: the flag still comes first, before --resume,
+    // --add-dir, --model and --reasoning-effort (Copilot CLI's --allow-tool and friends are variadic).
+    // Other model, typed in its box.
+    f.state.input = () => 'gpt-example-6.2-sol';
+    t = await send('Say "next"', true, ['\0other', 'low']);
+    assert.match(t.sent, new RegExp(`^copilot --additional-mcp-config "@${escapeRegExp(file)}" --resume ${f.ID} --add-dir "[^"]+" --model "gpt-example-6\\.2-sol" --reasoning-effort low -i "`));
+    assert.equal((t.sent.match(/--additional-mcp-config/g) ?? []).length, 1, 'once');
+
+    // Turned off: the plain line, with no flag.
+    f.state.config['agentVault.giveToSessions'] = false;
+    t = await send('plain again', false);
+    assert.equal(t.sent, `copilot --resume ${f.ID} -i "plain again"`);
+    assert.deepEqual(warnings, []);
+    assert.deepEqual(f.state.errors, []);
+    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
+  } finally {
+    undoTmp();
+    fs.rmSync(f.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test('a config file path a shell could act on drops --additional-mcp-config: Chat here through a .cmd shim, Resume, Send, Continue in terminal and Continue in Copilot CLI; said once (SA-449)', async () => {
+  // `&` chains a command in cmd.exe, and unsafeShellPath refuses it on every platform.
+  const f = vaultFlagFixture('claude-sessions-copilot-vault-unsafe-', 'storage&x');
+  const undoTmp = useTmpDir(f.tmp);
+  // A Chat here process exits at once, before any handshake: only its command line matters here.
+  const exitAtOnce = path.join(f.root, 'exit.js');
+  fs.writeFileSync(exitAtOnce, 'process.exit(1);\n');
+  // On Windows, an npm-style shim: Chat here runs it through cmd.exe (shell: true), so its path must pass unsafeShellPath.
+  const shim = path.join(f.root, 'bin', 'copilot.cmd');
+  fs.mkdirSync(path.dirname(shim));
+  fs.writeFileSync(shim, '@exit /b 1\r\n');
+  const cp = require('child_process');
+  const realSpawn = cp.spawn;
+  const chats = [];
+  cp.spawn = (exe, args, opts) => {
+    const copilot = exe === process.execPath || exe === `"${shim}"`;
+    const chat = Array.isArray(args) && (args.includes('--headless') || args.some((a) => String(a).startsWith('--resume=')));
+    if (!copilot || !chat) {
+      return realSpawn(exe, args, opts);
+    }
+    const child = realSpawn(process.execPath, [exitAtOnce], { ...opts, shell: false });
+    chats.push({ exe, args, shell: !!opts?.shell, child });
+    return child;
+  };
+  const unsafeWarnings = (warnings) => warnings.filter((m) => /config file's path, .* has "&", which a shell could act on/.test(m));
+  try {
+    f.state.config.copilotCommand = process.execPath;
+    const { vscode } = await activateWithSidebar(f.state);
+    const warnings = [];
+    vscode.window.showWarningMessage = async (m) => (warnings.push(m), undefined);
+
+    // Chat here with Copilot CLI as an executable: no shell, so the path is one argument whatever it holds, and the flag
+    // is given, unquoted, first.
+    await f.state.commands['claudeSessions.openTranscript']({ sessionKey: `copilot-cli:${f.CHAT_ID}` });
+    const panel = f.state.panels.at(-1);
+    const chatSend = async (text) => {
+      const before = chats.length;
+      f.state.panelPosts.length = 0;
+      await panel.onMessage({ command: 'chatSend', text, permissionMode: 'read' });
+      await waitFor(() => chats.length > before, 'a Chat here process');
+      await waitFor(() => chats.every((c) => c.child.exitCode !== null || c.child.signalCode !== null), 'the Chat here processes to exit');
+      await waitFor(() => f.state.panelPosts.filter((m) => m.type === 'chatState').at(-1)?.busy === false, 'the turn to end');
+      return chats.slice(before);
+    };
+    let started = await chatSend('hello');
+    const file = f.configFile();
+    assert.ok(file, 'the config file is written');
+    assert.ok(file.includes('&'), 'under a path with "&"');
+    for (const c of started) {
+      assert.equal(c.shell, false);
+      assert.deepEqual(c.args.slice(0, 2), ['--additional-mcp-config', `@${file}`], c.args.join(' '));
+    }
+    assert.deepEqual(unsafeWarnings(warnings), [], 'nothing refused without a shell');
+
+    if (process.platform === 'win32') {
+      // Through the .cmd shim: cmd.exe would act on "&", so no flag at all, and the rest of the command line as before.
+      f.state.config.copilotCommand = shim;
+      started = await chatSend('again');
+      assert.ok(started.length > 0);
+      for (const c of started) {
+        assert.equal(c.exe, `"${shim}"`);
+        assert.equal(c.shell, true);
+        assert.ok(!c.args.includes('--additional-mcp-config'), c.args.join(' '));
+        assert.ok(!c.args.some((a) => String(a).includes(file)), 'the path is on no argument');
+      }
+      assert.equal(unsafeWarnings(warnings).length, 1, 'the refusal is said');
+    }
+
+    // The terminal paths: each gets its plain command line, with no flag and no path.
+    f.state.config.copilotCommand = 'copilot';
+    const newTerminal = async (run) => {
+      const before = f.state.terminals.length;
+      assert.ok(await run(), 'started');
+      assert.equal(f.state.terminals.length, before + 1, 'a new terminal');
+      const t = f.state.terminals.at(-1);
+      t.terminal.exitStatus = { code: 0 };
+      const line = t.sent ?? t.shellArgs.join(' ');
+      assert.doesNotMatch(line, /--additional-mcp-config|--mcp-config/);
+      assert.ok(!line.includes(file), 'the path is not on the command line');
+      return t;
+    };
+    const session = { sessionKey: `copilot-cli:${f.ID}` };
+    // Resume (sidebar).
+    let t = await newTerminal(() => f.state.commands['claudeSessions.resume'](session));
+    assert.equal(t.sent, `copilot --resume ${f.ID}`);
+    // Send to a terminal.
+    t = await newTerminal(() => f.state.commands['claudeSessions.sendMessage'](session, 'next step', 'copilot-cli', 'same', false));
+    assert.equal(t.sent, `copilot --resume ${f.ID} -i "next step"`);
+    // Continue in New Session, to GitHub Copilot CLI: no flag, and no --session-id, which is there only to record it.
+    const answers = ['copilot-cli', undefined, undefined];
+    f.state.pick = (items) => {
+      const value = answers.shift();
+      return items.find((i) => i.value === value);
+    };
+    t = await newTerminal(() => f.state.commands['claudeSessions.continueInNewSessionWithModel'](session));
+    assert.match(t.sent, /^copilot --add-dir "[^"]+" --name "Continued: /);
+    assert.doesNotMatch(t.sent, /--session-id/);
+    // Continue in terminal, from the Chat here tab's ⌃ menu: Copilot CLI is the terminal's own process, which may be a
+    // .cmd shim, so the same check.
+    f.state.config.copilotCommand = process.execPath;
+    t = await newTerminal(async () => (await panel.onMessage({ command: 'chatToTerminal' }), true));
+    assert.equal(t.shellPath, process.execPath);
+    assert.deepEqual(t.shellArgs, ['--resume', f.CHAT_ID]);
+    // Claude Code's Resume types its line too (SA-430): plain as well.
+    t = await newTerminal(() => f.state.commands['claudeSessions.resume']({ sessionKey: `claude:${f.CLAUDE_ID}` }));
+    assert.match(t.sent, new RegExp(`^claude .*--resume ${f.CLAUDE_ID}`));
+
+    // Said once in the window, naming the path and the character, however many starts it refused.
+    const said = unsafeWarnings(warnings);
+    assert.equal(said.length, 1, warnings.join('\n'));
+    assert.ok(said[0].includes(file));
+    assert.deepEqual(f.state.errors, []);
+    await require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
+  } finally {
+    cp.spawn = realSpawn;
+    undoTmp();
+    await stopStandInsAndRemove(f.root, chats.map((c) => c.child));
+  }
+});
