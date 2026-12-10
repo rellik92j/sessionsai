@@ -46,6 +46,15 @@ const folderKey = (dir: string) => {
 };
 
 /**
+ * Whether the user chose Use It for `folder`, a vault with no PROTOCOL.md. One answer covers both the sessions given
+ * the vault server and the vault views (SA-433): it is the same folder and the same setting.
+ */
+export function personalVaultConfirmed(globalState: Pick<vscode.Memento, 'get'> | undefined, folder: string): boolean {
+  const ok = globalState?.get<string[]>(PERSONAL_OK_KEY);
+  return Array.isArray(ok) && ok.includes(folderKey(folder));
+}
+
+/**
  * The agent vault's MCP server for the Claude Code processes SessionsAI starts (SA-430): built from the settings at
  * each start, never cached across starts, and nothing at all while `agentVault.giveToSessions` is off. A folder that is
  * not an agent vault gets no server, and the user's own `agent-vault` entry, if any, applies; why is said once per
@@ -86,8 +95,7 @@ export class VaultInjection {
   }
 
   private personalOk(folder: string): boolean {
-    const ok = this.context.globalState?.get<string[]>(PERSONAL_OK_KEY);
-    return Array.isArray(ok) && ok.includes(folderKey(folder));
+    return personalVaultConfirmed(this.context.globalState, folder);
   }
 
   /** Asks once per window whether a vault with no PROTOCOL.md is to be given to sessions; true for Use It, remembered. */

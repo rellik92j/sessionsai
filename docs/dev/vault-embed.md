@@ -59,3 +59,26 @@ endings and breaks the hashes.
 `.vscodeignore` leaves out the `.d.cts` files. `scripts/check-package.mjs` reads the committed `embed-manifest.json`
 and fails packaging if the manifest, the notices or any file the manifest lists (other than the type files) is missing
 from the `.vsix`, or if a type file would ship.
+
+## Using `host.cjs` in the extension host
+
+`src/vaultHost.ts` (`AgentVaultHost`) is the one place that loads `host.cjs`. There is one per window, made at
+activation, and making it loads nothing.
+
+- **Loaded on first use.** The first `acquire()` that has a vault to open `require`s `host.cjs` and `rules.cjs` from
+  the extension's folder by a computed path, so esbuild leaves them out of `dist/extension.js`. The activation test
+  checks that neither is loaded at activation and that the bundle holds no `VaultService`.
+- **Types only from the `.d.cts` files.** `src/vaultHost.ts` imports the named types (`Item`, `Status`, `VaultService`
+  and the rest) with `import type` from `../vendor/vault/host.cjs` and `rules.cjs`. Both compilers erase those imports;
+  a value import there would pull the whole core into the bundle.
+- **The folder.** The same `claudeSessions.agentVault.folder` setting and check as the vault server. A folder with no
+  `PROTOCOL.md` opens only if the user already chose Use It for it; nothing here asks. A refused folder leaves the host
+  in state `refused`, with the reason the views show.
+- **Watching.** A view holds the vault with `acquire()` and disposes the hold when it stops needing it. The vault is
+  opened, and watched, while at least one hold is out. The last release, a change of the folder setting, `dispose()`
+  and the extension's `deactivate` each call `stopWatching()`.
+- **Writes** go through `VaultService`, which queues them and reloads before writing, so fields SessionsAI does not
+  know are kept. There is no comment write yet: `VaultService.addComment` takes no author, and a comment signed "me"
+  breaks the vault protocol's signing rule.
+- **Synced folders.** The host calls `useSyncedRoots` with the `OneDrive`, `OneDriveCommercial` and
+  `OneDriveConsumer` environment variables, so a later attach can link a OneDrive file rather than copy it.

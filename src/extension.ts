@@ -40,8 +40,9 @@ import { SidebarView } from './sidebarView';
 import { terminalCommandParts } from './terminalCommand';
 import { keptWarmStatus, keptWarmSummary } from './keepWarmView';
 import { ComposerTarget, logChat, registerEditContentProvider, registerGitContentProvider, timeOfDay, TranscriptPanels } from './transcriptPanel';
-import { VaultInjection } from './vaultInjection';
-import { mcpConfigArgs, resumeLineWithConfig } from './vaultServer';
+import { AgentVaultHost, BUNDLED_HOST_PATH, BUNDLED_RULES_PATH, VaultModules } from './vaultHost';
+import { personalVaultConfirmed, VaultInjection } from './vaultInjection';
+import { mcpConfigArgs, resumeLineWithConfig, VAULT_FOLDER_SETTING } from './vaultServer';
 
 const CONFIG = 'claudeSessions';
 const CLAUDE_CODE_EXTENSION = 'anthropic.claude-code';
@@ -355,6 +356,21 @@ export function activate(context: vscode.ExtensionContext): void {
     editsFolder: context.globalStorageUri && path.join(context.globalStorageUri.fsPath, 'proposed-edits'),
   });
   disposeChats = () => transcripts.dispose();
+  // The agent vault for the vault views (SA-433): one per window. Creating it loads nothing; host.cjs is required from
+  // the extension's folder on the first view's acquire(), and the vault is watched only while a view holds it.
+  agentVaultHost = new AgentVaultHost({
+    load: (): VaultModules => ({
+      host: require(path.join(context.extensionUri.fsPath, BUNDLED_HOST_PATH)),
+      rules: require(path.join(context.extensionUri.fsPath, BUNDLED_RULES_PATH)),
+    }),
+    folder: () => vscode.workspace.getConfiguration(CONFIG).get<string>(VAULT_FOLDER_SETTING, '') ?? '',
+    probe: {
+      isDirectory: (p) => !!statSync(p, { throwIfNoEntry: false })?.isDirectory(),
+      isFile: (p) => !!statSync(p, { throwIfNoEntry: false })?.isFile(),
+    },
+    personalOk: (folder) => personalVaultConfirmed(context.globalState, folder),
+    log: logChat,
+  });
   const overview = new OverviewPanel(context.extensionUri, model);
 
   /**
@@ -625,6 +641,9 @@ export function activate(context: vscode.ExtensionContext): void {
       }
       if (e.affectsConfiguration(`${CONFIG}.agentVault`)) {
         vault.settingsChanged();
+      }
+      if (e.affectsConfiguration(`${CONFIG}.${VAULT_FOLDER_SETTING}`)) {
+        agentVaultHost?.folderChanged();
       }
       if (
         e.affectsConfiguration(`${CONFIG}.projectsDir`) ||
@@ -1952,10 +1971,15 @@ async function searchSessions(model: SessionModel): Promise<void> {
 
 /** Ends the transcript tabs' chat processes; set by activate. */
 let disposeChats: (() => Promise<void>) | undefined;
+/** The window's agent vault for the vault views (SA-433, SA-434 on). */
+let agentVaultHost: AgentVaultHost | undefined;
 
 /** The window is closing: every chat process gets its stdin closed, and is killed if it does not exit in time. */
 export function deactivate(): Promise<void> | undefined {
   const done = disposeChats?.();
   disposeChats = undefined;
-  return done;
+  // The agent vault's watcher stops here too (SA-433).
+  const host = agentVaultHost?.dispose();
+  agentVaultHost = undefined;
+  return done || host ? Promise.all([done, host]).then(() => undefined) : undefined;
 }

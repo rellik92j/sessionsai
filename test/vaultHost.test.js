@@ -1,0 +1,372 @@
+// SA-433: the agent vault opened in the extension host through the bundled VaultService (vendor/vault/host.cjs). Each
+// test makes a throwaway vault in a temp folder with that same bundled core, so every rule checked here is core's own.
+// All items are synthetic.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { AgentVaultHost, BUNDLED_HOST_PATH, BUNDLED_RULES_PATH, syncedRootsFromEnv } = require('../out/vaultHost');
+
+const EXT = path.join(__dirname, '..');
+const HOST = path.join(EXT, BUNDLED_HOST_PATH);
+const RULES = path.join(EXT, BUNDLED_RULES_PATH);
+const { VaultService } = require(HOST);
+
+const temps = [];
+test.after(() => {
+  for (const d of temps) {
+    fs.rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+const tempDir = () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'sessionsai-vault-host-'));
+  temps.push(d);
+  return d;
+};
+
+/**
+ * An agent vault (PROTOCOL.md at its root) with project SA and these items:
+ * SA-1 done; SA-2 depends on SA-1 (met); SA-3 depends on SA-4 (unmet); SA-4 high priority; SA-5 labelled umbrella;
+ * SA-6 assigned. So the ready set is SA-4 then SA-2.
+ */
+async function makeVault({ protocol = true } = {}) {
+  const root = tempDir();
+  const svc = new VaultService({ log: () => undefined });
+  try {
+    await svc.init(root);
+    await svc.createProject({ key: 'SA', name: 'Synthetic' });
+    await svc.createItem({ project: 'SA', summary: 'Finished work', status: 'done' });
+    await svc.createItem({ project: 'SA', summary: 'Waits on finished work', dependsOn: ['SA-1'] });
+    await svc.createItem({ project: 'SA', summary: 'Waits on open work' });
+    await svc.createItem({ project: 'SA', summary: 'Open work', priority: 'high' });
+    await svc.updateItem('SA-3', { dependsOn: ['SA-4'] });
+    await svc.createItem({ project: 'SA', summary: 'Gathers others', labels: ['umbrella'] });
+    await svc.createItem({ project: 'SA', summary: 'Taken', assignee: 'someone@else' });
+  } finally {
+    await svc.stopWatching();
+  }
+  if (protocol) {
+    fs.writeFileSync(path.join(root, 'PROTOCOL.md'), '# Protocol\n');
+  }
+  return root;
+}
+
+const probe = {
+  isDirectory: (p) => !!fs.statSync(p, { throwIfNoEntry: false })?.isDirectory(),
+  isFile: (p) => !!fs.statSync(p, { throwIfNoEntry: false })?.isFile(),
+};
+
+/** A host on `folder` (changeable through `setup.folder`), counting how often it loads the bundle. */
+function makeHost(folder, { personalOk = () => false, load } = {}) {
+  const setup = { folder, loads: 0, logs: [] };
+  setup.host = new AgentVaultHost({
+    load: () => {
+      setup.loads++;
+      return load ? load() : { host: require(HOST), rules: require(RULES) };
+    },
+    folder: () => setup.folder,
+    probe,
+    personalOk,
+    log: (line) => setup.logs.push(line),
+    env: {},
+  });
+  hosts.push(setup.host);
+  return setup;
+}
+// A test that fails part-way still stops its watchers, so the process can exit.
+const hosts = [];
+test.afterEach(async () => {
+  await Promise.all(hosts.splice(0).map((h) => h.dispose()));
+});
+
+/** The service's own watcher, read through its private field so no test waits on timing to know. */
+const serviceWatcher = (host) => host.service?.watcher;
+
+function waitFor(cond, what, ms = 10000) {
+  return new Promise((resolve, reject) => {
+    const start = Date.now();
+    const tick = () => {
+      if (cond()) {
+        return resolve();
+      }
+      if (Date.now() - start > ms) {
+        return reject(new Error(`timed out waiting for ${what}`));
+      }
+      setTimeout(tick, 25);
+    };
+    tick();
+  });
+}
+
+test('a folder that is not an agent vault is refused, and host.cjs is never loaded', async () => {
+  const notVault = tempDir();
+  const cases = [
+    ['', 'empty'],
+    ['relative/folder', 'not-absolute'],
+    [path.join(notVault, 'nothing-here'), 'missing'],
+    [notVault, 'not-a-vault'],
+  ];
+  for (const [folder, kind] of cases) {
+    const s = makeHost(folder);
+    const hold = s.host.acquire();
+    const state = await s.host.whenSettled();
+    assert.equal(state.kind, 'refused', folder);
+    assert.equal(state.folderState, kind);
+    assert.ok(state.reason.length > 0, 'the views can say why');
+    assert.equal(s.loads, 0, `${kind}: host.cjs not loaded`);
+    assert.equal(s.host.loaded, false);
+    assert.equal(s.host.watching, false);
+    assert.throws(() => s.host.ready(), /not open/);
+    hold.dispose();
+    await s.host.dispose();
+  }
+});
+
+test("a vault with no PROTOCOL.md opens only once the user chose Use It for it (SA-430's confirmation)", async () => {
+  const root = await makeVault({ protocol: false });
+  const refused = makeHost(root);
+  refused.host.acquire();
+  const state = await refused.host.whenSettled();
+  assert.equal(state.kind, 'refused');
+  assert.equal(state.folderState, 'no-protocol');
+  assert.match(state.reason, /PROTOCOL\.md/);
+  assert.equal(refused.loads, 0);
+  await refused.host.dispose();
+
+  const asked = [];
+  const confirmed = makeHost(root, { personalOk: (f) => (asked.push(f), f === root) });
+  confirmed.host.acquire();
+  assert.deepEqual(await confirmed.host.whenSettled(), { kind: 'open', root: path.resolve(root) });
+  assert.deepEqual(asked, [root]);
+  await confirmed.host.dispose();
+});
+
+test('creating the host loads nothing; the first acquire loads the bundle once and opens the vault', async () => {
+  const root = await makeVault();
+  const s = makeHost(root);
+  assert.equal(s.loads, 0);
+  assert.deepEqual(s.host.state, { kind: 'closed' });
+  const states = [];
+  s.host.onDidChangeState((st) => states.push(st.kind));
+
+  const a = s.host.acquire();
+  const b = s.host.acquire();
+  assert.deepEqual(await s.host.whenSettled(), { kind: 'open', root: path.resolve(root) });
+  assert.deepEqual(states, ['opening', 'open']);
+  assert.equal(s.loads, 1);
+  assert.equal(s.host.watching, true);
+  assert.ok(serviceWatcher(s.host), 'the service watches the vault');
+
+  const snap = await s.host.snapshot();
+  assert.deepEqual(
+    snap.items.map((i) => i.key).sort(),
+    ['SA-1', 'SA-2', 'SA-3', 'SA-4', 'SA-5', 'SA-6'],
+  );
+  assert.deepEqual(snap.projects.map((p) => p.key), ['SA']);
+  a.dispose();
+  b.dispose();
+  await s.host.dispose();
+});
+
+test("the ready set, dependencies, dependents and moves are core's own", async () => {
+  const root = await makeVault();
+  const s = makeHost(root);
+  s.host.acquire();
+  await s.host.whenSettled();
+
+  const ready = s.host.ready('SA');
+  assert.equal(ready.total, 2);
+  // Work order: priority (SA-4 is high), then key.
+  assert.deepEqual(ready.items.map((i) => i.key), ['SA-4', 'SA-2']);
+  assert.deepEqual(s.host.ready().items.map((i) => i.key), ['SA-4', 'SA-2']);
+  // The same answer the core gives directly.
+  assert.deepEqual(
+    s.host.service.read((v) => v.listItems({ ready: true }).items.map((i) => i.key)),
+    ['SA-4', 'SA-2'],
+  );
+  assert.equal(s.host.isReady('SA-2'), true);
+  assert.equal(s.host.isReady('SA-3'), false, 'waits on SA-4');
+  assert.equal(s.host.isReady('SA-5'), false, 'an umbrella');
+  assert.equal(s.host.isReady('SA-6'), false, 'assigned');
+  assert.equal(s.host.isReady('SA-99'), false, 'no such item');
+
+  assert.deepEqual(
+    s.host.dependencies('SA-3').map((d) => [d.key, d.item?.status]),
+    [['SA-4', 'todo']],
+  );
+  assert.deepEqual(s.host.dependents('SA-4').map((i) => i.key), ['SA-3']);
+  assert.deepEqual(s.host.dependencies('SA-99'), []);
+  assert.equal(s.host.item('SA-4').summary, 'Open work');
+  assert.equal(s.host.item('SA-99'), undefined);
+  assert.deepEqual(s.host.related('SA-4').backlinks.map((i) => i.key), ['SA-3']);
+
+  assert.ok(s.host.allowedMoves('todo').includes('in_progress'));
+  assert.ok(!s.host.allowedMoves('todo').includes('in_review'), 'todo cannot go straight to in_review');
+  await s.host.dispose();
+});
+
+test('a write goes through the service, is on disk, and shows in the next read and snapshot', async () => {
+  const root = await makeVault();
+  const s = makeHost(root);
+  s.host.acquire();
+  await s.host.whenSettled();
+
+  const changed = [];
+  s.host.onChanged((snap) => changed.push(snap));
+  const item = await s.host.transition('SA-4', 'in_progress');
+  assert.equal(item.status, 'in_progress');
+  assert.deepEqual(s.host.ready().items.map((i) => i.key), ['SA-2']);
+  assert.equal((await s.host.snapshot()).items.find((i) => i.key === 'SA-4').status, 'in_progress');
+  assert.match(fs.readFileSync(s.host.service.itemPath('SA-4'), 'utf8'), /status: in_progress/);
+  // The watcher sees this window's own write too.
+  await waitFor(() => changed.some((snap) => snap.items.find((i) => i.key === 'SA-4')?.status === 'in_progress'), 'onChanged');
+
+  // A move the workflow does not allow is core's refusal, unchanged.
+  await assert.rejects(s.host.transition('SA-2', 'in_review'));
+
+  const linked = await s.host.addLink('SA-2', { type: 'url', target: 'https://example.com/a', label: 'one' });
+  assert.equal(linked.links.length, 1);
+  const relabelled = await s.host.relabelLink('SA-2', { type: 'url', target: 'https://example.com/a', label: 'one' }, 'two');
+  assert.equal(relabelled.links[0].label, 'two');
+  const unlinked = await s.host.removeLink('SA-2', { type: 'url', target: 'https://example.com/a', label: 'two' });
+  assert.equal(unlinked.links.length, 0);
+  assert.equal(typeof s.host.addComment, 'undefined', 'no comment writes until the host takes an author');
+  await s.host.dispose();
+});
+
+test('a field SessionsAI does not know survives a write', async () => {
+  const root = await makeVault();
+  const s = makeHost(root);
+  s.host.acquire();
+  await s.host.whenSettled();
+  const file = s.host.service.itemPath('SA-2');
+  // As a newer build would write it: a field this core has no name for.
+  fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(/^---\r?\n/, '---\nfutureField: keep-me\n'));
+
+  const updated = await s.host.updateItem('SA-2', { priority: 'low', addLabels: ['x'] });
+  assert.equal(updated.priority, 'low');
+  assert.deepEqual(updated.labels, ['x']);
+  const text = fs.readFileSync(file, 'utf8');
+  assert.match(text, /futureField: keep-me/);
+  assert.match(text, /priority: low/);
+  await s.host.dispose();
+});
+
+test('an edit from outside reaches onChanged while a view holds the vault', async () => {
+  const root = await makeVault();
+  const s = makeHost(root);
+  s.host.acquire();
+  await s.host.whenSettled();
+  const seen = [];
+  s.host.onChanged((snap) => seen.push(snap));
+
+  // Another writer: an agent's MCP server, say.
+  const other = new VaultService({ log: () => undefined });
+  await other.open(root);
+  await other.stopWatching();
+  await other.updateItem('SA-2', { summary: 'Renamed elsewhere' });
+  await waitFor(() => seen.some((snap) => snap.items.find((i) => i.key === 'SA-2')?.summary === 'Renamed elsewhere'), 'the outside edit');
+  assert.equal(s.host.item('SA-2').summary, 'Renamed elsewhere');
+  await s.host.dispose();
+});
+
+test('the last release stops the watcher; the next acquire opens and watches again', async () => {
+  const root = await makeVault();
+  const s = makeHost(root);
+  const a = s.host.acquire();
+  const b = s.host.acquire();
+  await s.host.whenSettled();
+  assert.ok(serviceWatcher(s.host));
+
+  a.dispose();
+  a.dispose(); // a second dispose of the same hold counts once
+  await s.host.whenSettled();
+  assert.equal(s.host.state.kind, 'open', 'one holder is left');
+  assert.ok(serviceWatcher(s.host));
+
+  b.dispose();
+  assert.deepEqual(await s.host.whenSettled(), { kind: 'closed' });
+  assert.equal(s.host.watching, false);
+  assert.equal(serviceWatcher(s.host), undefined, "the service's watcher is closed");
+  assert.throws(() => s.host.ready(), /no view holds it/);
+
+  s.host.acquire();
+  assert.equal((await s.host.whenSettled()).kind, 'open');
+  assert.ok(serviceWatcher(s.host));
+  assert.equal(s.loads, 1, 'the bundle is loaded once per window');
+  await s.host.dispose();
+});
+
+test('a change of the folder setting stops the old vault and opens the new one for the holders', async () => {
+  const first = await makeVault();
+  const second = await makeVault();
+  const s = makeHost(first);
+  s.host.acquire();
+  await s.host.whenSettled();
+  const oldWatcher = serviceWatcher(s.host);
+
+  s.folder = second;
+  s.host.folderChanged();
+  assert.deepEqual(await s.host.whenSettled(), { kind: 'open', root: path.resolve(second) });
+  assert.notEqual(serviceWatcher(s.host), oldWatcher);
+  assert.equal((await s.host.snapshot()).root, path.resolve(second));
+
+  // To a folder that is not a vault: refused, and nothing is watched.
+  s.folder = tempDir();
+  s.host.folderChanged();
+  assert.equal((await s.host.whenSettled()).folderState, 'not-a-vault');
+  assert.equal(s.host.watching, false);
+  assert.equal(serviceWatcher(s.host), undefined);
+  await s.host.dispose();
+
+  // With nobody holding it, a folder change opens nothing.
+  const idle = makeHost(first);
+  idle.folder = second;
+  idle.host.folderChanged();
+  assert.deepEqual(await idle.host.whenSettled(), { kind: 'closed' });
+  assert.equal(idle.loads, 0);
+  await idle.host.dispose();
+});
+
+test('dispose stops the watcher and refuses later holders', async () => {
+  const root = await makeVault();
+  const s = makeHost(root);
+  s.host.acquire();
+  await s.host.whenSettled();
+  await s.host.dispose();
+  assert.deepEqual(s.host.state, { kind: 'closed' });
+  assert.equal(s.host.watching, false);
+  assert.equal(serviceWatcher(s.host), undefined);
+  assert.throws(() => s.host.acquire(), /disposed/);
+});
+
+test('a bundle that fails to load leaves the host failed, saying why', async () => {
+  const root = await makeVault();
+  const s = makeHost(root, {
+    load: () => {
+      throw new Error('synthetic: no host.cjs');
+    },
+  });
+  s.host.acquire();
+  const state = await s.host.whenSettled();
+  assert.equal(state.kind, 'failed');
+  assert.match(state.message, /no host\.cjs/);
+  assert.throws(() => s.host.snapshot(), /could not be opened/);
+  await s.host.dispose();
+});
+
+test('the OneDrive roots come from the environment, absolute and once each', () => {
+  const base = path.resolve(os.tmpdir(), 'od');
+  assert.deepEqual(syncedRootsFromEnv({}), []);
+  assert.deepEqual(
+    syncedRootsFromEnv({
+      OneDrive: base,
+      OneDriveConsumer: base + path.sep,
+      OneDriveCommercial: 'relative\\path',
+      Other: path.resolve(os.tmpdir(), 'other'),
+    }),
+    [base],
+  );
+  assert.deepEqual(syncedRootsFromEnv({ OneDriveCommercial: path.join(base, 'Work'), OneDrive: '  ' }), [path.join(base, 'Work')]);
+});
