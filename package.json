@@ -621,6 +621,18 @@
           "default": true,
           "markdownDescription": "Send the open file and the selected lines with a **Chat here** message in a Claude Code session, as Claude Code's own VS Code integration does. A chip above the message box shows what goes, and its **×** leaves it out of the next message. What is sent: the file's path, and for a selection its line numbers and its text, up to 20,000 characters. Nothing is sent with a slash command or a message with an `@` mention."
         },
+        "claudeSessions.agentVault.folder": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "markdownDescription": "The folder of your agent vault: the one agents track their work in, with `PROTOCOL.md` at its root. Empty means none. Used by `#claudeSessions.agentVault.giveToSessions#`."
+        },
+        "claudeSessions.agentVault.giveToSessions": {
+          "type": "boolean",
+          "default": false,
+          "scope": "machine",
+          "markdownDescription": "Give the Claude Code sessions SessionsAI starts (**Chat here**, **Resume**, **Continue**, **Send**, **New Claude Code Session**) the agent vault MCP server bundled with SessionsAI, as `agent-vault`, for the folder in `#claudeSessions.agentVault.folder#`. **This replaces any `agent-vault` server in your own Claude Code config** for those sessions. Sessions you start yourself, and a copied resume command, keep your own config."
+        },
         "claudeSessions.apiSpendLimitUsd": {
           "type": "number",
           "default": 0,

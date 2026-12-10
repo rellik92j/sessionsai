@@ -6,6 +6,7 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSyn
 import path from 'node:path';
 import { assert, chatHere, chatPicker, chatPickerEntries, chatPickerText, click, clickMenuItem, events, frameWith, isExtensionTrace, logPath, logText, logged, MARKDOWN_PREVIEW, markdownPreviewOpen, modal, openChatPicker, openCommandPalette, openTranscript, pickChatOption, pickModeAndSendAtOnce, resetWorkbench, send, sidebar, sidebarMenu, tab, textDiffShows, tooltipDelay, tooltipState, transcript, waitEvent, waitFor, waitForKeyboard, waitInTranscript, withEditorAssociations, withTerminalStayingUp } from '../harness.mjs';
 import { leaveWindowAndReturn, sendChecked, workbenchActive } from '../harness.mjs';
+import { assertVaultEntry, withAgentVault } from './resume.mjs';
 
 const FIRST_LINE = 'Line 2 of the stand-in reply.';
 const LAST_LINE = 'Line 12 of the stand-in reply. Done.';
@@ -4485,6 +4486,67 @@ const SCENARIOS = [
       await ctx.page.keyboard.press('Escape');
       assert(!rows.some((r) => /Paste as Plain Text/.test(r.text)), `the palette lists ${JSON.stringify(rows.map((r) => r.text))}`);
     },
+  },
+  // ---------- the agent vault server (SA-430) ----------
+  {
+    name: 'vault-server-chat-here',
+    prompt: 'E2E chat with the agent vault server',
+    run: (ctx) =>
+      withAgentVault(ctx, async (dir) => {
+        const frame = await openTranscript(ctx);
+        await chatHere(frame);
+        await send(frame, 'Say ok quickly.');
+        const start = await waitEvent(ctx.s, ctx.id, 'start');
+        // Inline JSON, first on the line: `--mcp-config` is variadic.
+        assert(start.args[0] === '--mcp-config' && start.args[1].trim().startsWith('{'), `the chat started with ${JSON.stringify(start.args.slice(0, 3))}`);
+        assert(!start.args.includes('--strict-mcp-config'), 'the chat was started with --strict-mcp-config');
+        assertVaultEntry(start.mcpConfig, dir, 'Chat here');
+        await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+        // Session details names the bundled server's version and build.
+        const manifest = JSON.parse(readFileSync(path.join(import.meta.dirname, '..', '..', '..', 'vendor', 'vault', 'embed-manifest.json'), 'utf8'));
+        await openSide(ctx);
+        const row = async () => (await transcript(ctx)).$eval('#side-body', (b) => b.querySelector('details[data-section="vault"] .side-row')?.textContent ?? '').catch(() => '');
+        await waitFor('the Agent vault row in Session details', async () => (await row()).includes(`Bundled vault server ${manifest.version} (${manifest.sha.slice(0, 7)})`), 20_000);
+        assert((await row()).includes(dir), `the row does not name the vault folder: ${await row()}`);
+      }),
+  },
+  {
+    name: 'vault-server-off',
+    prompt: 'E2E chat with the agent vault server off',
+    run: (ctx) =>
+      withAgentVault(
+        ctx,
+        async () => {
+          const frame = await openTranscript(ctx);
+          await chatHere(frame);
+          await send(frame, 'Say ok quickly.');
+          const start = await waitEvent(ctx.s, ctx.id, 'start');
+          assert(!start.args.includes('--mcp-config') && !start.mcpConfig, `the chat got --mcp-config with the switch off: ${JSON.stringify(start.args.slice(0, 3))}`);
+          await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+        },
+        { on: false },
+      ),
+  },
+  {
+    name: 'vault-server-not-a-vault',
+    prompt: 'E2E chat when the agent vault folder is not a vault',
+    run: (ctx) =>
+      withAgentVault(
+        ctx,
+        async (dir) => {
+          // The switch went on with the folder already set: the extension said why, once.
+          await waitFor('the warning that the folder is not a vault', async () => /did not give Claude Code the agent vault server.*is not a vault/s.test(await toastText(ctx)), 10_000);
+          const frame = await openTranscript(ctx);
+          await chatHere(frame);
+          await send(frame, 'Say ok quickly.');
+          const start = await waitEvent(ctx.s, ctx.id, 'start');
+          assert(!start.args.includes('--mcp-config'), `the chat got --mcp-config for ${dir}, which is not a vault`);
+          await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+          const warned = (await toastText(ctx)).split('is not a vault').length - 1;
+          assert(warned === 1, `the warning showed ${warned} times`);
+        },
+        { vault: false },
+      ),
   },
   {
     name: 'stream',

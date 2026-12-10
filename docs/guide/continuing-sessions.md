@@ -73,7 +73,7 @@ To start one in a SessionsAI tab instead, use **New Session, Chat Here** (see [C
 
 ## Copy the resume command or the log
 
-- **Copy Resume Command** copies the line that resumes the session in a terminal of your own, such as `cd "<folder>" && claude --resume <id>` (or the Copilot CLI one).
+- **Copy Resume Command** copies the line that resumes the session in a terminal of your own, such as `cd "<folder>" && claude --resume <id>` (or the Copilot CLI one). It runs with your own Claude Code config, without the [agent vault server](agent-vault.md) SessionsAI gives the sessions it starts.
 - **Copy Log Path** copies the full path of the session's log file.
 - **Reveal Log in File Explorer** shows that file in your system's file manager.
 

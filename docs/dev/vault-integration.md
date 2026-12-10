@@ -565,7 +565,7 @@ orchestrator. Each step names its keys.
    and SA-433 opens the agent vault in the extension host through the bundled `VaultService`. **Jira is not needed
    yet** (4.10): the secrets part waits. TV-53 and TV-54, which move the Jira push host code (`jira-push.ts` and its
    neighbours) into `packages/host`, are filed, and SA does not need them until Jira comes back.
-6. **SA, SA-430 and SA-431:** the MCP server for the sessions SessionsAI starts (option 5), under `agent-vault`
+6. **SA, SA-430 (done: `claudeSessions.agentVault.folder` and `.giveToSessions`, `src/vaultServer.ts`) and SA-431:** the MCP server for the sessions SessionsAI starts (option 5), under `agent-vault`
    (SA-430 for Claude sessions, SA-431 for Copilot CLI), with the rules in 4.6:
    `VAULT_GIT=1` always, `VAULT_DIR` checked first, `ELECTRON_RUN_AS_NODE=1` with VS Code's executable, a setting to
    turn it off, the server's version and build named in the session's details, and a config file path for the
@@ -642,9 +642,15 @@ the webview spike in VS Code 1.150.0. Answered:
   declares it and ignored the key; `registerMcpServerDefinitionProvider` was absent (spike section 7). Every VS Code
   from 1.101 has the function, so at the 1.123 floor a call to it needs no guard.
 
+- **`--resume` and `--session-id` with `--mcp-config` (SA-430):** run in Claude Code 2.1.341, with a throwaway
+  `CLAUDE_CONFIG_DIR` and a throwaway vault, haiku and `-p`. `--mcp-config <file> --session-id <uuid> … --name <n> <prompt>`
+  started a session with that id (its log is `<uuid>.jsonl`, with the name as its custom title), and
+  `--mcp-config <file> --resume <uuid> … <prompt>` resumed it. Both listed `agent-vault` as `connected`, `source:
+  dynamic`, and read the throwaway vault. `--mcp-config` is variadic (`<configs...>`), so SessionsAI puts it first,
+  never just before a positional prompt.
+
 Still open:
 
-- **`--resume` with `--mcp-config`:** inferred (the flag belongs to the process), not tested.
 - **A held update on Windows:** whether a vault server started from `Code.exe` by a long-lived Claude session blocks a
   VS Code update. Untested.
 - **The board's drag and drop (dnd-kit) in a webview,** and the no-op `when` keybindings for Ctrl+K and Ctrl+B: neither

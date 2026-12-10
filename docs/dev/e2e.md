@@ -97,7 +97,9 @@ Windows is where it has been run. The harness has a POSIX terminal stub too, but
   `copilotCommand` for a Copilot CLI session), which the sandbox sets to a stub (`terminal-stub.mjs`, run by a copy of
   Node's own executable, since a `.cmd` file cannot take a multi-line argument). It appends a `terminal-resume` line to
   the events file with `argv` (each argument, so a multi-line handoff arrives whole), `args` (the same joined by
-  spaces) and `cwd` (the folder it started in), and does nothing else. The sandbox path must contain no space. A
+  spaces) and `cwd` (the folder it started in), and does nothing else. Given `--mcp-config <file>` (the agent vault
+  server, SA-430), it also reads that file and records it as `mcpConfig` (`file`, `servers`, `agentVault`), as the
+  stand-in `claude` records an inline one in its `start` note. Neither starts a server. The sandbox path must contain no space. A
   scenario run inside `withTerminalStayingUp(ctx, fn)` makes a run with `--resume` stay up instead, as Claude Code at its
   prompt would, for Continue in terminal (SA-218): it writes a `<pid>.json` registry entry (status `idle`) in the
   sandbox's `CLAUDE_CONFIG_DIR/sessions` and records `terminal-up` (with `pid` and `entry`, the file's path; a scenario
@@ -108,7 +110,7 @@ Windows is where it has been run. The harness has a POSIX terminal stub too, but
   "Open in chat" button). Its `claude-vscode.editor.open` command only appends a `claude-code-open` line (with the
   session id) to the events file; it opens nothing. It is also how a scenario knows VS Code has read a setting it
   wrote to settings.json: once started, and on every change, it appends a `settings` line whose `values` are the
-  `claudeSessions.*` user settings as VS Code sees them (by name under the section, unset ones left out). The chat
+  `claudeSessions.*` user settings as VS Code sees them (by name under the section, a sub-section's by its dotted name such as `agentVault.folder`, unset ones left out). The chat
   area's `setSetting` waits for the line with the new value, never for a fixed time. A change to
   `workbench.editorAssociations` gets an `editor-associations` line (`values`, the user setting), which
   `withEditorAssociations(ctx, associations, fn)` in `harness.mjs` waits for the same way: it sets the associations,
@@ -569,6 +571,9 @@ the `copilot-` scenarios, which set `source: 'copilot-cli'`):
 
 | Name | What it checks |
 |---|---|
+| `vault-server-chat-here` | A throwaway agent vault in the sandbox (`items/` and `PROTOCOL.md`), with `claudeSessions.agentVault.folder` naming it and `agentVault.giveToSessions` on (SA-430; `withAgentVault` in `scenarios/resume.mjs`). A Chat here turn: the stand-in's `start` has `--mcp-config` first, as inline JSON, and no `--strict-mcp-config`; its parsed config (`mcpConfig`) is one `agent-vault` stdio server run by VS Code's executable with `vendor/vault/mcp-server.cjs`, and env exactly `VAULT_DIR` (the folder), `VAULT_GIT=1` and `ELECTRON_RUN_AS_NODE=1`. After the turn, Session details has an Agent vault row naming the bundled server's version and build from `vendor/vault/embed-manifest.json`, and the folder. |
+| `vault-server-off` | The same vault with the switch off: the Chat here process gets no `--mcp-config`. |
+| `vault-server-not-a-vault` | The folder setting naming a folder with no `items/`, then the switch turned on: one warning toast says SessionsAI did not give Claude Code the server because the folder is not a vault. A Chat here turn then gets no `--mcp-config`, and the warning is not shown again. |
 | `stream` | Open a transcript from the sidebar, pick Chat here in the ⌃ menu, send; the reply streams into the pending part (part of it shows before the rest), then lands in the logged conversation and the chat bar says Ready. |
 | `todo-panel` | The to-do panel above the chat bar is hidden until Claude writes a list. A `todo` turn's first list shows "0 of 3 done", the item in progress in the head, and the three items with their status. Clicking the head folds the list away, and it stays folded through the next list ("1 of 3 done"), though that one redraws the page; clicking again unfolds it. With every item done it still shows while the turn runs, then hides once the turn is over. |
 | `foreground-subagent-card` | A `foreground subagent` turn, mid-turn, before the main log has the Agent call's result: the logged subagent card says "Running · Bash: wc -l stand-in-notes.txt" with a running pill, not "No reply recorded.", and the Agent call's row shows Running, not the empty circle. Once the result is logged, the card shows the reply ("The stand-in notes have three lines.") with no running state left, the row shows Succeeded, and the chat bar says Ready. |
@@ -828,6 +833,8 @@ Search Sessions… (whose rows have a Resume button).
 | `send-with-model-and-effort`, `send-with-model-effort-and-agent` | Send with a model and effort…: two steps for the same session (no agent), three for a handoff, and the flags come before the message. |
 | `send-with-model-cancel` | Cancelling either step opens nothing and leaves the message in the box. |
 | `send-to-claude-code-chat` | Send to the Claude Code chat: this session with the message in its input box, then a new chat with a handoff ending in it; the box empties each time. |
+| `vault-server-terminal-resume` | With a throwaway agent vault given to sessions (`withAgentVault`, SA-430): Resume Session from the sidebar menu types `--mcp-config "<file>" --resume <id>`, the file an `agent-vault-<12 hex>.json` under the extension's storage, and the terminal stub's parsed `mcpConfig` is the same entry `vault-server-chat-here` checks. |
+| `vault-server-new-session-terminal` | The same, for New Claude Code Session… from the palette with every default: the arguments are exactly `--mcp-config <file> --session-id <uuid>`, so the session's id is known before Claude Code writes anything, and the file holds the entry. |
 | `new-session-palette`, `new-session-sidebar-plus` | New Claude Code Session… from the palette and the sidebar's +: the folder, model, effort and agent pickers (a blank session is not offered a session model), the flags only (no prompt, no name), the folder; all defaults pass no arguments. |
 | `new-session-cancel` | Escape at the folder, model, effort and agent steps opens nothing. |
 

@@ -231,6 +231,12 @@ export interface KeepWarmDeps {
   state(sessionId: string): SessionCacheState | undefined;
   /** Where its ping process starts: claude.exe and the session's own folder. */
   launch(sessionId: string): ReturnType<ChatOptions['launch']>;
+  /**
+   * Options that go first on a ping's command line, asked at each ping: the agent vault server's `--mcp-config` while
+   * the chats get it (SA-430). A ping must start with the same tools and server instructions as the session's own
+   * processes, or it warms a different cache prefix. Each such ping starts one short-lived server.
+   */
+  startArgs?(sessionId: string): readonly string[];
   spawn: Spawner;
   shared: SharedState;
   log(line: string): void;
@@ -841,6 +847,7 @@ export class KeepWarm {
     const r: OneShotResult = await runOneShot({
       sessionId: e.sessionId,
       launch: () => this.deps.launch(e.sessionId),
+      startArgs: () => this.deps.startArgs?.(e.sessionId) ?? [],
       spawn: this.deps.spawn,
       log: this.deps.log,
       text: pingText(n, now),

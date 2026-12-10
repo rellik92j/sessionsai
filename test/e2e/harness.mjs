@@ -138,10 +138,14 @@ export function makeSandbox(sessions) {
   s.terminalStayUp = path.join(s.bin, 'terminal-stay-up');
   writeFileSync(
     stubScript,
-    `import { appendFileSync, existsSync, rmSync, writeFileSync } from 'node:fs';\n` +
+    `import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';\n` +
       `const argv = process.argv.slice(2);\n` +
       `const record = (e) => appendFileSync(${JSON.stringify(s.events)}, JSON.stringify({ t: Date.now(), ...e }) + '\\n');\n` +
-      `record({ event: 'terminal-resume', args: argv.join(' '), argv, cwd: process.cwd() });\n` +
+      // The agent vault server's config file (SA-430), read as the command starts, as Claude Code reads it.
+      `const mcpAt = argv.indexOf('--mcp-config');\n` +
+      `let mcpConfig;\n` +
+      `if (mcpAt >= 0) { try { const c = JSON.parse(readFileSync(argv[mcpAt + 1], 'utf8')); mcpConfig = { file: argv[mcpAt + 1], servers: Object.keys(c.mcpServers ?? {}), agentVault: c.mcpServers?.['agent-vault'] }; } catch (err) { mcpConfig = { file: argv[mcpAt + 1], error: err.message }; } }\n` +
+      `record({ event: 'terminal-resume', args: argv.join(' '), argv, cwd: process.cwd(), ...(mcpConfig ? { mcpConfig } : {}) });\n` +
       `console.log('stand-in claude terminal', argv.join(' ').slice(0, 200));\n` +
       `const resumeAt = argv.indexOf('--resume');\n` +
       `if (resumeAt >= 0 && existsSync(${JSON.stringify(s.terminalStayUp)})) {\n` +
