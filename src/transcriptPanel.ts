@@ -171,6 +171,7 @@ import { LimitsView, limitsView, mergeLimits, normalizeLimits, UsageLimits } fro
 import { spendLimit, SpendView, spendView } from './apiSpend';
 import { openTextDiff } from './textDiff';
 import { filePathOf } from './tools';
+import { AGENT_VAULT_SERVER, embedVersionLabel, mcpConfigArgs, VaultServerRecord } from './vaultServer';
 
 type ToolPart = Extract<TranscriptPart, { kind: 'tool_use' }>;
 
@@ -977,6 +978,22 @@ export interface ChatHooks {
   windowId?: string;
   /** Where Edit, then allow keeps its editable copies of Claude's proposals (SA-123). A temp folder when not given. */
   editsFolder?: string;
+  /** The agent vault's MCP server for the Claude Code processes the chats and keep-warm start (SA-430). */
+  vaultServer?: VaultServerHooks;
+}
+
+/** What the transcript tabs need from the extension for the agent vault server (SA-430). */
+export interface VaultServerHooks {
+  /**
+   * For a Claude Code process starting now: the inline `--mcp-config` JSON and what to remember about it, or undefined
+   * when it gets none (the switch is off, or the folder is not an agent vault yet, which this says once). Asked at each
+   * start, so a changed setting applies to the next process.
+   */
+  inline(): { json: string; record: Omit<VaultServerRecord, 'status'> } | undefined;
+  /** Remembers that session `id` was started with the server, or the server's status its chat's `init` reported. */
+  record(id: string, rec: Partial<VaultServerRecord>): void;
+  /** What was remembered about session `id`, for Session details. */
+  lookup(id: string): VaultServerRecord | undefined;
 }
 
 /** A chat's permission cards still waiting, oldest first: only the first can be answered. */
@@ -1050,7 +1067,7 @@ const KEEP_WARM_CLOSE_WAIT_MS = 3_000;
 let chatLog: vscode.OutputChannel | undefined;
 
 /** The chat processes' stderr, starts and exits, in an output channel made on first use. */
-function logChat(line: string): void {
+export function logChat(line: string): void {
   try {
     chatLog ??= vscode.window.createOutputChannel?.('SessionsAI Chat');
     chatLog?.appendLine(`[${new Date().toLocaleTimeString()}] ${line}`);
@@ -1295,6 +1312,11 @@ export class TranscriptPanels {
       launch: (id) => {
         const s = this.model.find(id);
         return s ? chatLaunch(s) : { error: 'The session is no longer there.' };
+      },
+      // The same agent vault server as the session's chat gets, only while it gets one (SA-430).
+      startArgs: () => {
+        const inline = this.hooks.vaultServer?.inline();
+        return inline ? mcpConfigArgs(inline.json) : [];
       },
       spawn: (exe, args, cwd) => {
         const child = spawnChat(exe, args, cwd);
@@ -1659,6 +1681,11 @@ export class TranscriptPanels {
     return out;
   }
 
+  /** The agent vault server SessionsAI last started the tab's session with (SA-430); none for a run or a new session's tab. */
+  private vaultServerFor(tab: TranscriptTab): VaultServerRecord | undefined {
+    return tab.run || tab.draft || !isClaude(tab.session) ? undefined : this.hooks.vaultServer?.lookup(tab.session.id);
+  }
+
   /**
    * Brings the details panel's subagent rows (and the notice's steps) up to date after a subagent's log grew, without
    * reading the session's own log again: only what each subagent log gained is read.
@@ -1675,7 +1702,7 @@ export class TranscriptPanels {
           return;
         }
         const progress = await this.subagentProgress(tab, tab.insights);
-        const side = renderSideSections(tab.insights, projectPath(tab.session), progress);
+        const side = renderSideSections(tab.insights, projectPath(tab.session), progress, this.vaultServerFor(tab));
         if (side !== tab.sideHtml) {
           tab.sideHtml = side;
           panelPost(tab, { type: 'update', side });
@@ -3091,6 +3118,11 @@ export class TranscriptPanels {
       const effortSeed = seedEffort(tab, shownDefaults(tab, probed));
       // SA-371: how far the tab's copy of the log went when the chat's current turn started (none before its first).
       let turn: { seen?: number } | undefined;
+      // SA-430: the agent vault server the running process was started with, if any, and the status its init reported.
+      // A new session has no id until its first init, which comes before onSessionId, so both wait for it there.
+      let vaultStart: Omit<VaultServerRecord, 'status'> | undefined;
+      let vaultStatus: string | undefined;
+      const chatSessionId = () => (tab.draft ? tab.draft.sessionId : session.id);
       tab.chat =
         sourceOf(session) === 'copilot-cli'
           ? new CopilotChat({
@@ -3152,10 +3184,34 @@ export class TranscriptPanels {
               // A new session's tab starts one (no --resume), or resumes the one its earlier chat started.
               sessionId: tab.draft ? tab.draft.sessionId : session.id,
               onSessionId: (id) => {
+                if (vaultStart) {
+                  this.hooks.vaultServer?.record(id, { ...vaultStart, status: vaultStatus });
+                }
                 if (tab.draft && !tab.draft.sessionId) {
                   tab.draft.sessionId = id;
                   // Its log is on disk by now (doc section 15): the model reads it, and the tab takes it (adopt).
                   void this.model.reload();
+                }
+              },
+              // Each process gets the agent vault server again, built from the settings as they are now (SA-430).
+              startArgs: () => {
+                const inline = this.hooks.vaultServer?.inline();
+                vaultStart = inline?.record;
+                vaultStatus = undefined;
+                const id = chatSessionId();
+                if (inline && id) {
+                  this.hooks.vaultServer?.record(id, { ...inline.record, status: undefined });
+                }
+                return inline ? mcpConfigArgs(inline.json) : [];
+              },
+              onInit: (init) => {
+                if (!vaultStart || !init.agentVault) {
+                  return;
+                }
+                vaultStatus = init.agentVault;
+                const id = chatSessionId();
+                if (id) {
+                  this.hooks.vaultServer?.record(id, { status: init.agentVault });
                 }
               },
               mode: isPermissionMode(mode) ? mode : 'ask',
@@ -4805,6 +4861,7 @@ export class TranscriptPanels {
       highlight: tab.highlight,
       preview: tab.preview,
       insights,
+      vaultServer: this.vaultServerFor(tab),
       subagentProgress,
       hasClaudeCode: this.hasClaudeCode(),
       cspSource: webview.cspSource,
@@ -5864,6 +5921,8 @@ interface HtmlOptions {
   limits?: { view?: LimitsView; checking?: boolean; spend?: SpendView };
   /** What the session did, for the side panel; collected from `entries` when omitted. */
   insights?: SessionInsights;
+  /** The agent vault server SessionsAI last started the session with, for the side panel (SA-430). */
+  vaultServer?: VaultServerRecord;
   /** Search words for transcript.js to mark. */
   highlight?: string[];
   /** Shown in the shared preview tab: offer "Keep open". */
@@ -6810,11 +6869,28 @@ const SHOW_EDITS_TITLE = "Show this session's edits: the file before the session
 /** The tooltip of the Files changed heading's Review all changes. */
 const REVIEW_ALL_TITLE = "Review all changes: every file's whole change in this session in one multi-file diff, from the session's log";
 
+/** The tooltip of Session details' Agent vault row (SA-430). */
+export const VAULT_SERVER_TITLE =
+  `SessionsAI started this session with the agent vault MCP server bundled in the extension, as ${AGENT_VAULT_SERVER}. ` +
+  `For the Claude Code processes SessionsAI starts, it replaces any ${AGENT_VAULT_SERVER} server in your own Claude Code config. ` +
+  'Turn it off with the claudeSessions.agentVault.giveToSessions setting.';
+
+/**
+ * Session details' Agent vault row (SA-430): the bundled server's version and build, so a difference from the user's
+ * own clone of the vault can be seen, the vault folder, and when SessionsAI last started the session with it. A status
+ * other than connected, from a Chat here process's `init`, is said too.
+ */
+export function vaultServerRow(v: VaultServerRecord): string {
+  const status = v.status && v.status !== 'connected' ? `<span class="side-tag" title="What Claude Code reported for the server when the chat last started">${escapeHtml(v.status)}</span>` : '';
+  const sub = `${escapeHtml(v.folder)} · last started by SessionsAI ${escapeHtml(formatDateTime(v.at))}`;
+  return `<li><div class="side-row static vault-server" title="${escapeHtml(VAULT_SERVER_TITLE)}"><span class="side-main">Bundled vault server ${escapeHtml(embedVersionLabel(v))}</span>${status}<span class="side-sub">${sub}</span></div></li>`;
+}
+
 /**
  * The session's side panel: what it changed and committed, what it used, and its prompts to jump between.
  * Every list comes from the transcript, so it shows what the log records, not what is on disk now.
  */
-export function renderSideSections(ins: SessionInsights, cwd: string, progress?: Map<string, RowProgress>): string {
+export function renderSideSections(ins: SessionInsights, cwd: string, progress?: Map<string, RowProgress>, vault?: VaultServerRecord): string {
   const fileRow = (f: FileTouch, changed: boolean) => {
     const rel = shortPath(f.path, cwd);
     const name = rel.split('/').pop() ?? rel;
@@ -6982,6 +7058,7 @@ export function renderSideSections(ins: SessionInsights, cwd: string, progress?:
     sideSection('commands', 'terminal', 'Slash commands', ins.commands.map(named)),
     subagentsSection(),
     sideSection('mcp', 'plug', 'MCP servers', ins.mcpServers.map(named)),
+    sideSection('vault', 'database', 'Agent vault', vault ? [vaultServerRow(vault)] : []),
     sideSection(
       'web',
       'globe',
@@ -7140,7 +7217,7 @@ export function pageParts(session: SessionInfo, entries: TranscriptEntry[], o: H
     strip,
     toolCount,
     toolLabel: toolLabelText(toolCount),
-    side: renderSideSections(o.insights ?? collectInsights(entries), projectPath(session), o.subagentProgress),
+    side: renderSideSections(o.insights ?? collectInsights(entries), projectPath(session), o.subagentProgress, sub ? undefined : o.vaultServer),
     composer: composer && { context: composer.context, cacheExpires: composer.cacheExpires, contextTokens: composer.contextTokens },
     shape: JSON.stringify([!!usage, toolCount > 0, !!strip]),
   };

@@ -137,16 +137,24 @@ export function claudeOverrideArgs(overrides: Overrides): string[] {
 }
 
 /**
+ * `lead` in the builders below: options that go first on the command line, such as `--mcp-config <file>` (SA-430).
+ * They always come before another option, never just before a positional, since `--mcp-config` is variadic and would
+ * take a prompt after it as one more config. `sessionId`: the id a new session is started with (`--session-id`), so
+ * SessionsAI knows it before Claude Code has written anything.
+ */
+const sessionIdArgs = (sessionId: string | undefined) => (sessionId ? ['--session-id', sessionId] : []);
+
+/**
  * Arguments that start a blank Claude Code session: the overrides and nothing else, so the CLI opens waiting for the
  * first prompt, and Claude Code names the session itself as it does for one started by hand.
  */
-export function claudeStartArgs(overrides: Overrides): string[] {
-  return claudeOverrideArgs(overrides);
+export function claudeStartArgs(overrides: Overrides, lead: readonly string[] = [], sessionId?: string): string[] {
+  return [...lead, ...sessionIdArgs(sessionId), ...claudeOverrideArgs(overrides)];
 }
 
 /** Arguments that start a new Claude Code session named `name` with `prompt` as its first message. */
-export function claudeNewSessionArgs(overrides: Overrides, name: string, prompt: string): string[] {
-  return [...claudeOverrideArgs(overrides), '--name', name, prompt];
+export function claudeNewSessionArgs(overrides: Overrides, name: string, prompt: string, lead: readonly string[] = [], sessionId?: string): string[] {
+  return [...lead, ...sessionIdArgs(sessionId), ...claudeOverrideArgs(overrides), '--name', name, prompt];
 }
 
 /**
@@ -154,6 +162,6 @@ export function claudeNewSessionArgs(overrides: Overrides, name: string, prompt:
  * its prompt (Continue in terminal, SA-218). No `--agent`: Claude Code 2.1.332 accepts it alongside `--resume` but
  * ignores it (an unknown agent name isn't even rejected), so offering it would promise something that doesn't happen.
  */
-export function claudeResumeArgs(id: string, overrides: Overrides, message?: string): string[] {
-  return ['--resume', id, ...claudeOverrideArgs({ ...overrides, agent: undefined }), ...(message === undefined ? [] : [message])];
+export function claudeResumeArgs(id: string, overrides: Overrides, message?: string, lead: readonly string[] = []): string[] {
+  return [...lead, '--resume', id, ...claudeOverrideArgs({ ...overrides, agent: undefined }), ...(message === undefined ? [] : [message])];
 }

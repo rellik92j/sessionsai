@@ -36,6 +36,13 @@ Every SessionsAI setting starts with `claudeSessions.`. Open them with **Setting
 | `claudeSessions.chatEditorContext` | `true` | Send the open file and the selected lines with a Chat here message in a Claude Code session, shown first as a chip above the message box whose **×** leaves it out of the next message. What is sent: the file's path, and for a selection its line numbers and text, up to 20,000 characters. Nothing goes with a slash command or an `@` mention. See [The open file and selected lines](chat-here.md#the-open-file-and-selected-lines). |
 | `claudeSessions.chatNotifications` | `true` | Notify when a Chat here reply finishes or a permission, plan or question card is waiting, while its transcript tab isn't the active tab of a focused window. The notification's **Show** button brings the tab back. |
 
+## Agent vault
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `claudeSessions.agentVault.folder` | `""` | Your agent vault's folder, with `PROTOCOL.md` at its root. Empty means none. User settings only. |
+| `claudeSessions.agentVault.giveToSessions` | `false` | Give the Claude Code sessions SessionsAI starts the agent vault MCP server that comes with SessionsAI, as `agent-vault`, for that folder. This replaces any `agent-vault` server in your own Claude Code config for those sessions; sessions you start yourself and a copied resume command keep your config. User settings only. See [The agent vault server](agent-vault.md). |
+
 ## Keep warm
 
 | Setting | Default | Description |

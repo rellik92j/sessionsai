@@ -11,6 +11,7 @@ import { splitIdeContext } from './editorContext';
 import { CommandDetail, commandsFromInit, detailsFromInitialize, initializeLine, mcpDetailsFromCommandsChanged, ReportedCommands, withDetails } from './slashCommands';
 import { accountFromInitialize, accountFromInitKeySource, BillingInfo, billingFrom, LoginAccount, noApiKeyInUse } from './loginBilling';
 import { limitsFromRateLimitEvent, limitsFromUsageReply, UsageLimits, usageRequestLine } from './usageLimits';
+import { agentVaultStatus } from './vaultServer';
 
 /**
  * The permission modes the chat's picker offers. `ask` and `deny` both run Claude Code in its `default` mode and differ
@@ -1064,7 +1065,7 @@ export interface TurnEnd {
 export interface ApplyResult {
   reply?: string;
   turnEnd?: TurnEnd;
-  init?: { permissionMode?: string; model?: string; sessionId?: string; commands?: ReportedCommands; apiKeySource?: string };
+  init?: { permissionMode?: string; model?: string; sessionId?: string; commands?: ReportedCommands; apiKeySource?: string; agentVault?: string };
   /** A main-thread `assistant` event's usage: what that API request read from and wrote to the prompt cache. */
   request?: RequestUsage;
   /** The process answered one of the chat's own control requests (`control_response`). */
@@ -1545,6 +1546,8 @@ export class LiveChat {
               ...(sessionId ? { sessionId } : {}),
               ...(commands ? { commands } : {}),
               ...(str(ev.apiKeySource) ? { apiKeySource: str(ev.apiKeySource) } : {}),
+              // The agent-vault server's status, for Session details (SA-430).
+              ...(agentVaultStatus(ev.mcp_servers) ? { agentVault: agentVaultStatus(ev.mcp_servers) } : {}),
             },
           };
         }
@@ -2220,12 +2223,18 @@ export interface ChatOptions {
    */
   extraArgs?: string[];
   /**
+   * Asked at every start, for options that go first on its command line: the agent vault server's `--mcp-config`
+   * (SA-430), built again each time so a changed setting applies to the next process. `--mcp-config` is variadic, so
+   * these go before chatArgs' first option, never last.
+   */
+  startArgs?: () => readonly string[];
+  /**
    * Every permission request is declined at once with this message, whatever the mode: no card is ever shown. For a
    * run nobody watches (a keep-warm ping).
    */
   declineAll?: string;
   /** A process reported its `init`: the model it runs on, so a caller can stopNow() a run on the wrong one. */
-  onInit?: (init: { permissionMode?: string; model?: string }) => void;
+  onInit?: (init: { permissionMode?: string; model?: string; agentVault?: string }) => void;
   /** A turn ended: its result, the model `init` reported, and the usage of each API request it made. */
   onTurnEnd?: (turn: TurnReport) => void;
   /**
@@ -3472,6 +3481,7 @@ export class ClaudeChat implements SessionChat {
     const exe = where.exe;
     const hookEvents = !noHookEvents.has(exe);
     const args = [
+      ...(this.opts.startArgs?.() ?? []),
       ...chatArgs(this.sessionId, this.following ? undefined : this.mode, this.pickedModel, this.opts.agent, hookEvents, this.pickedEffort, this.opts.name),
       ...(this.opts.extraArgs ?? []),
     ];
@@ -4136,6 +4146,8 @@ export interface OneShotOptions {
   text: string;
   /** Appended to chatArgs; ONE_SHOT_ARGS when not given. */
   extraArgs?: readonly string[];
+  /** Put before chatArgs, as ChatOptions' startArgs: a keep-warm ping's `--mcp-config`, the same as its chat's (SA-430). */
+  startArgs?: () => readonly string[];
   /** Asked when `init` arrives: a reason to stop the run (the model is not the session's), or undefined to go on. */
   checkInit?: (init: { permissionMode?: string; model?: string }) => string | undefined;
   /** Stops the run when no `result` has come by then. */
@@ -4199,6 +4211,7 @@ export function runOneShot(o: OneShotOptions): Promise<OneShotResult> {
       fileCheckpoints: false,
       log: o.log,
       extraArgs: [...(o.extraArgs ?? ONE_SHOT_ARGS)],
+      startArgs: o.startArgs,
       declineAll: ONE_SHOT_DENY_MESSAGE,
       onUnsent: () => undefined,
       onChange: () => {

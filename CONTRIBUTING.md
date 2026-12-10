@@ -67,6 +67,7 @@ Everything the extension runs is bundled into `dist/extension.js` by esbuild. Th
 | `src/tooltips.ts`, `media/tooltip.*` | The tooltips of all three webviews, shown from each element's `title` (see `docs/dev/tooltips.md`) |
 | `src/handoff.ts` | The prompt that starts Continue in New Session |
 | `src/agents.ts` | The Claude Code agents a new session can start as, and the `claude` arguments that launch it |
+| `src/vaultServer.ts`, `src/vaultInjection.ts` | The bundled agent vault MCP server for the Claude Code processes SessionsAI starts: the vault folder check, the `agent-vault` entry and `--mcp-config`, the config file, and what Session details names |
 | `src/keepWarm.ts`, `src/keepWarmView.ts` | Keep prompt cache warm: the refresh schedule, spend cap and cross-window claims, and what the transcript's cache tile, the menu and the status bar show |
 
 ## Settings and their defaults

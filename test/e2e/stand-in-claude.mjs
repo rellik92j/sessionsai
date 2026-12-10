@@ -166,6 +166,22 @@ const MCP_PROMPTS = args.includes('--strict-mcp-config')
         },
       })),
     );
+/**
+ * The `--mcp-config` the process was started with (SA-430): the agent vault server's entry, inline JSON or a file's
+ * path, parsed so the `start` note shows what arrived. Noted as `{ servers, agentVault }`, or `{ error }` for a value
+ * that is not JSON; none without the flag. No server is started.
+ */
+const MCP_CONFIG = (() => {
+  const at = args.indexOf('--mcp-config');
+  if (at < 0) return undefined;
+  const value = args[at + 1] ?? '';
+  try {
+    const config = JSON.parse(value.trim().startsWith('{') ? value : readFileSync(value, 'utf8'));
+    return { servers: Object.keys(config.mcpServers ?? {}), agentVault: config.mcpServers?.['agent-vault'] };
+  } catch (err) {
+    return { error: err.message };
+  }
+})();
 const userSettings = readSettings(path.join(process.env.CLAUDE_CONFIG_DIR ?? '', 'settings.json'));
 // A `setMode` grant (Allow for this session) changes it for the rest of the process, as Claude Code does.
 let permissionMode = args.includes('--permission-mode')
@@ -2071,6 +2087,8 @@ async function runTurn(text, blocks, composed = false) {
     claude_code_version: VERSION,
     cwd,
     ...(apiBilled() ? { apiKeySource: API_ACCOUNT.apiKeySource } : {}),
+    // As Claude Code lists a server from --mcp-config (vault-mcp-spike.md section 3): connected, source dynamic.
+    ...(MCP_CONFIG?.agentVault ? { mcp_servers: [{ name: 'agent-vault', status: 'connected', source: 'dynamic' }] } : {}),
   });
   // A message that starts with one of the skills is logged and replayed as the command's tags, not as typed, and the
   // skill's text follows it as a meta record (doc section 1).
@@ -2266,7 +2284,7 @@ function onLine(line) {
   }
 }
 
-note('start', { args });
+note('start', { args, ...(MCP_CONFIG ? { mcpConfig: MCP_CONFIG } : {}) });
 let buf = '';
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', (chunk) => {
