@@ -632,7 +632,7 @@ the webview spike in VS Code 1.150.0. Answered:
 - **A view in SessionsAI's activity bar container:** another extension can add one, and it falls back to the Explorer
   when SessionsAI is absent (webview spike section 3.7).
 - **The Node and VS Code floor (SA-441):** SessionsAI's floor is VS Code 1.123 (`engines.vscode` `^1.123.0`), the
-  first release on Node 24: Electron 42.3.0 with Node 24.15.0 in the desktop extension host, and Node 24.15.0 in the
+  first release on Node 24: Electron 42.2.0 with Node 24.15.0 in the desktop extension host, and Node 24.15.0 in the
   remote server (SSH, WSL, Codespaces). The extension bundle targets `node24`, and so does the vault embed bundle
   (TV-51, synced by SA-429). The runs below are history from the old floor.
 - **Node 20 (SA-426, old floor):** the bundled server and core ran on Node 20.20.2 and under VS Code 1.90's own
