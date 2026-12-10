@@ -6,6 +6,7 @@ import { UsageCollector, UsageSummary } from './usage';
 import { answerLoggedAsk, ASK_TOOL_NAME, LoggedAsk, loggedAsk } from './loggedQuestions';
 import { LoggedPlan, loggedPlan, PLAN_TOOL_NAME, settleLoggedPlan } from './loggedPlans';
 import { denialNote, isUserDenial } from './denyMessages';
+import { HookRun, loggedStartHook } from './loggedHooks';
 import { IdeContext, ideContextPlaceholder, splitIdeContext } from './editorContext';
 
 export type TitleSource = 'custom' | 'ai' | 'prompt' | 'command' | 'none';
@@ -180,7 +181,12 @@ export type TranscriptPart =
        */
       plan?: LoggedPlan;
     }
-  | { kind: 'tool_result'; text: string; isError: boolean };
+  | { kind: 'tool_result'; text: string; isError: boolean }
+  /**
+   * One start's SessionStart hooks that said something, in the order they finished, at the head of the reply to the
+   * prompt after that start (Claude Code only, SA-417). Drawn as one collapsed row, as Chat here draws them live.
+   */
+  | { kind: 'hooks'; hooks: HookRun[] };
 
 /** What answering one prompt took: every request until the next prompt (subagents not included). */
 export interface TurnStats {
@@ -1954,6 +1960,9 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
     }
   };
 
+  // The SessionStart hooks logged since the last prompt, by start (SA-417): the next prompt's reply opens with them.
+  let startHooks: { start: string; hooks: HookRun[] } | undefined;
+
   // In a subagent's own log: its SubagentHandback calls, shown as its reply, whose "delivered" results are dropped.
   const handbackCalls = new Set<string>();
 
@@ -2120,6 +2129,22 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
       continue;
     }
 
+    if (r.type === 'attachment' && !options.sidechain) {
+      // A SessionStart hook's run: kept for the reply to the next prompt, whose head shows the start's hooks (SA-417).
+      // Claude Code logs them as each finishes, before that prompt: first in the file for a new session, just before
+      // the next prompt for a resume or a compaction. A start with no prompt after it shows nothing; a later start
+      // before any prompt takes its place, as a new process's hooks are the ones its first reply follows.
+      const hook = loggedStartHook(r.attachment);
+      if (hook) {
+        if (!startHooks || startHooks.start !== hook.start) {
+          startHooks = { start: hook.start, hooks: [] };
+        }
+        if (hook.run) {
+          startHooks.hooks.push(hook.run);
+        }
+        continue;
+      }
+    }
     if (r.type === 'attachment' || (r.type === 'user' && r.isMeta)) {
       // A subagent's reply reaching this session: shown where it arrived, between what Claude did before and after.
       const msg = parseAgentMessage(r);
@@ -2306,6 +2331,12 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
     if (typeof r.uuid === 'string') {
       owners.set(r.uuid, turn);
     }
+    // The hooks of the start before this prompt open its reply, before Claude's first word is logged, so the row is
+    // there as soon as the prompt is: the reply's records are merged into this entry as they come.
+    if (startHooks?.hooks.length) {
+      place({ role: 'assistant', timestamp: r.timestamp, parts: [{ kind: 'hooks', hooks: startHooks.hooks }] }, turn);
+    }
+    startHooks = undefined;
   }
   endTurns();
   // A call whose result was never logged (interrupted): its run goes right after the call.

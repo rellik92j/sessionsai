@@ -1578,6 +1578,28 @@ body.has-composer .fab { bottom: calc(var(--composer-h, 110px) + 12px); }
 .chat-hook.blocked .codicon { color: var(--red); }
 .chat-hook.failed { border-left-color: var(--vscode-charts-yellow, #cca700); }
 .chat-hook.failed .codicon { color: var(--vscode-charts-yellow, #cca700); }
+/*
+ * A start's SessionStart hooks (SA-417): one collapsed row at the head of the reply, the same live and logged, so the
+ * log taking over moves nothing. Open, it lists each hook's line.
+ */
+.chat-start-hooks { margin: 4px 0; font-size: 12px; color: var(--muted); }
+.chat-start-hooks > summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border-left: 2px solid var(--hairline);
+  line-height: 1.45;
+  cursor: pointer;
+  list-style: none;
+}
+.chat-start-hooks > summary::-webkit-details-marker { display: none; }
+.chat-start-hooks > summary .codicon { flex: none; font-size: 13px; }
+.chat-start-hooks > summary::after { content: '\203A'; margin-left: 2px; }
+.chat-start-hooks[open] > summary::after { transform: rotate(90deg); }
+.chat-start-hooks.failed > summary { border-left-color: var(--vscode-charts-yellow, #cca700); }
+.chat-start-hooks.failed > summary .codicon { color: var(--vscode-charts-yellow, #cca700); }
+.chat-start-hooks-list { padding-left: 10px; }
 
 /* Claude's to-do list, with the message box at the bottom: a head line that folds it, and a list that scrolls when long. */
 .chat-todos {
