@@ -266,23 +266,32 @@ as its own file. The user chose this option on 2026-12-09, with a copied build (
     - *npm* (publish `todo-vault` and a UI package): public semver promises and UI packaging work, for one consumer.
     - *A pinned-commit fetch* (SessionsAI fetches TV's sources at a commit): the **fallback** if attaching the embed
       build to a tag or release proves awkward.
-    - *A git submodule* and *merging the repos:* the TV orchestrator ranked both below the copied build. The
-      per-option reasons were relayed in summary only. For merging, the desktop app stays, so it would mean two copies
-      of the vault code (a fork).
+    - *A git submodule:* it works badly with agent worktrees. Each worktree needs `submodule update`, and the pin hides
+      inside a gitlink.
+    - *Merging the repos:* it puts both into one workspace, and merges CI, releases, role files and vault projects (SA
+      and TV) for no gain over the copied build. Not now.
 - **Size:** about +600 KB to the `.vsix` (minified MCP server 180 KB, minified UI 285 KB, core in the extension host
   135 KB, all gzipped), so from 621 KB (0.6.100) to about 1.2 MB. Loading the core lazily from its own `dist/` file on
   first use would keep the 1.5 MB `dist/extension.js` from growing for users who never open a vault.
-- **Effort, revised after the spikes and the decision:** about 14 to 20 PRs on the React-renderer route (pending
+- **Effort, revised after the spikes and the decision:** about 16 to 22 PRs on the React-renderer route (pending
   SA-428, which may change the UI part).
-  - *Not UI:* TV-40, moving `VaultService` into a host-neutral module, and the embed target with its CI job and smoke
-    test (3 to 4, TV); the sync script and generated folder (1, SA); the MCP server wiring (1 to 2, SA); packaging
-    checks (1, SA).
+  - *Not UI:* 5 in TV, filed under TV-48: TV-40 (version), TV-49 (`VaultService` into `packages/host`), TV-50 (the
+    desktop switches to it; two PRs because core lands before desktop), TV-51 (the embed target) and TV-52 (the CI job,
+    smoke test and tag attachment). In SA: the sync script and generated folder (1); the MCP server wiring (1 to 2);
+    packaging checks (1).
   - *UI, renderer route:* 6 to 9 from the webview spike, with e2e at the top of its range because the board's dnd-kit
-    drag and drop was not tried. It adds 1 if the renderer and `src/shared` are extracted into a `packages/ui`
+    drag and drop was not tried. TV-44 and TV-45 (two small desktop PRs, held on SA-428) count only on this route. It
+    adds 1 if the renderer and `src/shared` are extracted into a `packages/ui`
     workspace, which the TV review called a maintainability choice and not a need: the spike built the renderer in
     place with `--tsconfig=apps/desktop/tsconfig.web.json`.
-  - *Jira:* about 2 to 3 more (an estimate, not measured: credentials on `SecretStorage`, the settings, mapping and
-    push screens through the bridge, and their e2e). The spike left the Jira calls stubbed.
+  - *Jira:* about 1 more in TV and 2 to 3 in SA (an estimate, not measured). The push code lives in the desktop app,
+    not the core: the core has the client and mapping helpers, but the push orchestration is
+    `apps/desktop/src/main/jira-push.ts` (about 537 lines, importing `app` from `electron`), with `jira-mapping.ts`,
+    `jira-credential.ts` and `jira-names.ts` beside it and `secrets.ts` on `safeStorage`, about 1,000 lines in all.
+    The TV half moves that code into `packages/host` behind a host-supplied path and secret store, the same pattern as
+    TV-49 but outside its scope. It is plan-first under the contract rule and not filed. The SA half is credentials on
+    `SecretStorage`, the settings, mapping and push screens through the bridge, and their e2e. The spike left the Jira
+    calls stubbed.
 
 ### 4.2 Option 2: a companion extension (considered, not chosen)
 
@@ -481,7 +490,7 @@ two carries them is for that item to settle.
 | Vault code consumed by | A copied build, pinned to a TV tag (chosen) | Workspace sibling | CLI or bundled core |
 | Releases of the vault UI | SessionsAI's (release-manager) | TV's | TV's |
 | MCP server from the extension | Yes | Yes | No |
-| Effort | 14 to 20 PRs with Jira (4.1) | 11 to 15 PRs, TV's share since put higher (4.2) | 4 to 7 PRs |
+| Effort | 16 to 22 PRs with Jira (4.1) | 11 to 15 PRs, TV's share since put higher (4.2) | 4 to 7 PRs |
 | Main risk | SA owns a 13,000-line React UI it did not write | Second publish pipeline and e2e harness in TV | Does not meet "contained within SessionsAI" |
 
 ## 5. What the integration adds beyond moving the UI
@@ -536,7 +545,9 @@ whose shape depends on where the UI comes from (the vault's React renderer, Sess
    attached to. `VaultApi`, the host service and the MCP server's args and env become a plan-first contract.
 4. **SA:** the sync script (like `scripts/sync-prices.mjs`) pinned to a TV tag, the `linguist-generated` folder.
 5. **SA:** the vault folder setting (agent vault only: it refuses or warns on the personal vault) and the extension
-   host's vault service on the copied code, with Jira and secrets on `SecretStorage`.
+   host's vault service on the copied code, with Jira and secrets on `SecretStorage`. The Jira part depends on a TV
+   item that moves the push code (`jira-push.ts` and its neighbours) into `packages/host` behind a host-supplied path
+   and secret store (plan-first, not filed).
 6. **SA:** the MCP server for the sessions SessionsAI starts (option 5), under `agent-vault`, with the rules in 4.6:
    `VAULT_GIT=1` always, `VAULT_DIR` checked first, `ELECTRON_RUN_AS_NODE=1` with VS Code's executable, a setting to
    turn it off, the server's version and build named in the session's details, and a config file path for the
@@ -574,7 +585,8 @@ whose shape depends on where the UI comes from (the vault's React renderer, Sess
 - **TV-45** (filed): open every link in the item view through `openTarget`'s scheme allowlist, and stop a handled
   click from also reaching the host.
 - **Embed target:** move `VaultService` into a host-neutral module, add the embed build, its CI job and smoke test, and
-  the tagging rule (step 3 above). Not filed. It replaces the first version's item 2, `apps/vscode`, which was
+  the tagging rule (step 3 above). Filed as TV-48, with children TV-40, TV-49, TV-50, TV-51 and TV-52 (4.1). It
+  replaces the first version's item 2, `apps/vscode`, which was
   option 2's companion.
 - **`packages/ui` extraction** (the renderer and `src/shared` into a shared workspace): optional, +1 PR, a
   maintainability choice and not a need. The webview spike built the renderer in place with
