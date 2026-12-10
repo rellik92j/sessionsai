@@ -1621,7 +1621,7 @@ const chainKind = (r: any): ChainKind => {
  * The record a main-thread record follows on from. A compact boundary starts a new chain: its `parentUuid` is null and
  * its `logicalParentUuid` names the record it continues from, so a rewind to a prompt before it takes it out too.
  */
-const chainParent = (r: any): string | undefined => {
+export const chainParent = (r: any): string | undefined => {
   if (typeof r.parentUuid === 'string' && r.parentUuid) {
     return r.parentUuid;
   }

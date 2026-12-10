@@ -24,6 +24,8 @@ const {
   REWIND_BOTH,
   REWIND_CONVERSATION,
   REWIND_CODE,
+  REWIND_STOP_FIRST,
+  stopFirstRefusal,
 } = require('../out/chatRewind');
 const { isRewindCommand, isClearCommand } = require('../out/claudeChat');
 const { parseTranscript } = require('../out/sessionParser');
@@ -103,6 +105,7 @@ test('replies as Claude Code gives them: a dry run, a refusal with or without dr
     rewound: false,
     removedUserMessageUuids: [],
     error: 'stale target',
+    reason: 'stale_target',
   });
   assert.equal(rewindConversationReply({ requestId: 'r', ok: false, error: 'rewind_conversation: target_message_uuid must be a string' }).rewound, false);
 });
@@ -245,15 +248,79 @@ test('SA-408: a message taken into a running turn offers only Conversation Only,
   assert.match(ask.detail, /what Claude did earlier in the turn stays/);
   assert.match(ask.detail, /Claude Code keeps file checkpoints only for the prompt that starts a turn/);
   assert.doesNotMatch(ask.detail, /Claude changed no files|made before SessionsAI/);
-  // Background tasks are still named.
-  assert.match(rewindConfirm('p', undefined, '/w', 1).detail, /1 background task of this session is still running/);
+  // Background tasks are still named, as of this message (SA-421).
+  const bg = rewindConfirm('p', undefined, '/w', { cutAgents: 0, cutShells: 1, kept: 1 });
+  assert.match(bg.detail, /1 background shell started since this message keeps running after the rewind/);
+  assert.match(bg.detail, /1 background task started before this message keeps running, and its result goes to the rewound conversation\./);
+  assert.deepEqual(bg.buttons, [REWIND_CONVERSATION, REWIND_STOP_FIRST]);
+  assert.equal(bg.stopThen, REWIND_CONVERSATION);
 });
 
-test('background tasks still running are named in the confirm', () => {
-  const one = rewindConfirm('p', { canRewind: true, filesChanged: [], insertions: 0, deletions: 0 }, '/w', 1);
-  assert.match(one.detail, /1 background task of this session is still running: its result lands after the rewind\./);
-  const two = rewindConfirm('p', { canRewind: true, filesChanged: [], insertions: 0, deletions: 0 }, '/w', 2);
-  assert.match(two.detail, /2 background tasks of this session are still running: their results land after the rewind\./);
+test('SA-421: with no background tasks the confirm says nothing of them and offers no Stop Them and Rewind', () => {
+  for (const dry of [undefined, { canRewind: true, filesChanged: [], insertions: 0, deletions: 0 }, { canRewind: true, filesChanged: ['/w/a'], insertions: 1, deletions: 0 }]) {
+    for (const ask of [rewindConfirm('p', dry, '/w'), rewindConfirm('p', dry, '/w', { cutAgents: 0, cutShells: 0, kept: 0 })]) {
+      assert.doesNotMatch(ask.detail, /background/);
+      assert.ok(!ask.buttons.includes(REWIND_STOP_FIRST));
+      assert.equal(ask.stopThen, undefined);
+    }
+  }
+});
+
+test('SA-421: tasks started before the prompt keep running and report to the rewound conversation; nothing is stopped', () => {
+  const one = rewindConfirm('p', { canRewind: true, filesChanged: [], insertions: 0, deletions: 0 }, '/w', { cutAgents: 0, cutShells: 0, kept: 1 });
+  assert.match(one.detail, /\n\n1 background task started before this prompt keeps running, and its result goes to the rewound conversation\.$/);
+  assert.deepEqual(one.buttons, [REWIND_CONVERSATION]);
+  assert.equal(one.stopThen, undefined);
+  const two = rewindConfirm('p', { canRewind: true, filesChanged: ['/w/a'], insertions: 1, deletions: 0 }, '/w', { cutAgents: 0, cutShells: 0, kept: 2 });
+  assert.match(two.detail, /2 background tasks started before this prompt keep running, and their results go to the rewound conversation\./);
+  // With code to put back, the files they change later are not.
+  assert.match(two.detail, /Files a background task changes after the rewind are not put back\.$/);
+  assert.deepEqual(two.buttons, [REWIND_BOTH, REWIND_CONVERSATION, REWIND_CODE]);
+});
+
+test('SA-421: tasks from the cut turns: Claude Code stops the agents, Stop Them and Rewind is offered for the shells', () => {
+  // Agents only: Claude Code stops them, so there is nothing for the button to stop.
+  const agents = rewindConfirm('p', { canRewind: true, filesChanged: ['/w/a'], insertions: 1, deletions: 0 }, '/w', { cutAgents: 2, cutShells: 0, kept: 0 });
+  assert.match(agents.detail, /Claude Code stops the 2 background agents started since this prompt when the conversation goes back\. Code Only leaves them running\./);
+  assert.deepEqual(agents.buttons, [REWIND_BOTH, REWIND_CONVERSATION, REWIND_CODE]);
+  // Shells: they keep running, so the button is offered last, rewinding as the first button does.
+  const shells = rewindConfirm('p', { canRewind: true, filesChanged: ['/w/a'], insertions: 1, deletions: 0 }, '/w', { cutAgents: 1, cutShells: 2, kept: 1 });
+  assert.deepEqual(shells.buttons, [REWIND_BOTH, REWIND_CONVERSATION, REWIND_CODE, REWIND_STOP_FIRST]);
+  assert.equal(shells.stopThen, REWIND_BOTH);
+  assert.match(shells.detail, /Claude Code stops the 1 background agent started since this prompt when the conversation goes back\. Code Only leaves it running\./);
+  assert.match(shells.detail, /2 background shells started since this prompt keep running after the rewind, and report to a Claude that no longer knows about them\. Stop Them and Rewind stops them first, then rewinds the conversation and code\./);
+  assert.match(shells.detail, /1 background task started before this prompt keeps running/);
+  // No code to put back: the button rewinds the conversation, and Code Only is not mentioned.
+  const conv = rewindConfirm('p', { canRewind: true, filesChanged: [], insertions: 0, deletions: 0 }, '/w', { cutAgents: 1, cutShells: 1, kept: 0 });
+  assert.deepEqual(conv.buttons, [REWIND_CONVERSATION, REWIND_STOP_FIRST]);
+  assert.equal(conv.stopThen, REWIND_CONVERSATION);
+  assert.match(conv.detail, /1 background shell started since this prompt keeps running after the rewind, and reports to a Claude that no longer knows about it\. Stop Them and Rewind stops it first, then rewinds the conversation\./);
+  assert.doesNotMatch(conv.detail, /Code Only|not put back/);
+});
+
+test('SA-421: what the chat says when Stop Them and Rewind stopped the shells but the rewind could not go', () => {
+  assert.equal(
+    stopFirstRefusal(2, 'Wait for Claude to finish, or press Stop'),
+    'Stopped 2 background shells, but the rewind could not go: Wait for Claude to finish, or press Stop. The conversation and files are as they were.',
+  );
+  assert.equal(stopFirstRefusal(0, 'commands queued.'), 'The rewind could not go: commands queued. The conversation and files are as they were.');
+});
+
+test('SA-421: waitForRewind waits out a turn Claude Code starts by itself, and gives up at its cap', async () => {
+  const { chat } = makeChat();
+  // Nothing refuses: it resolves at once, with no turn to watch for.
+  assert.equal(await chat.waitForRewind(0, 1000, 5), undefined);
+  // A turn starts a little after the stops and ends a little later.
+  let refusal;
+  chat.rewindRefusal = () => refusal;
+  setTimeout(() => (refusal = REWIND_BUSY_REASON), 20);
+  setTimeout(() => (refusal = undefined), 80);
+  const started = Date.now();
+  assert.equal(await chat.waitForRewind(200, 2000, 5), undefined);
+  assert.ok(Date.now() - started >= 75, 'it waited for the turn to end');
+  // A turn that does not end: the refusal still standing at the cap.
+  refusal = REWIND_BUSY_REASON;
+  assert.equal(await chat.waitForRewind(0, 60, 5), REWIND_BUSY_REASON);
 });
 
 test('what the chat says after a rewind', () => {

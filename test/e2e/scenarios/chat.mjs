@@ -2206,24 +2206,76 @@ const REWIND_SCENARIOS = [
     },
   },
   {
-    // Background shells still running while the chat is idle: Rewind is offered, and the confirm says their results
-    // land after it.
+    // Background shells started before the prompt, still running while the chat is idle: Rewind is offered, the
+    // confirm says they keep running and report to the rewound conversation (SA-421), and offers no Stop Them and
+    // Rewind, which is only for tasks from the turns the rewind cuts.
     name: 'rewind-background-tasks-warned',
     prompt: 'E2E rewind with background shells still running',
     async run(ctx) {
       const frame = await openTranscript(ctx);
       await chatHere(frame);
-      const prompt = 'Start two background shells to watch the notes.';
-      await send(frame, prompt);
+      await send(frame, 'Start two background shells to watch the notes.');
       await waitEvent(ctx.s, ctx.id, 'shells-running', undefined, 20_000);
       await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 20_000);
       await waitFor('the two shells in the Live notice', async () => (await (await transcript(ctx)).locator('#live-elsewhere:not([hidden]) .live-tasks li').count()) === 2, 15_000);
       await waitFor('the chat to be idle', async () => /^Ready/.test(await chatState(ctx)), 15_000);
-      const { box, text } = await rewindConfirmShown(ctx, prompt);
-      assert(text.includes('2 background tasks of this session are still running: their results land after the rewind.'), `the confirm says: ${text}`);
+      const prompt = 'Remember the word apple.';
+      await send(await transcript(ctx), prompt);
+      await waitFor('the second turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 2, 20_000);
+      await waitFor(`"${prompt}" in the logged conversation`, () => logged(ctx, prompt), 15_000);
+      await waitFor('the chat to be idle', async () => /^Ready/.test(await chatState(ctx)), 15_000);
+      const { box, text, buttons } = await rewindConfirmShown(ctx, prompt);
+      assert(text.includes('2 background tasks started before this prompt keep running, and their results go to the rewound conversation.'), `the confirm says: ${text}`);
+      assert(!buttons.includes('Stop Them and Rewind'), `the buttons: ${buttons.join(', ')}`);
       await box.locator('.monaco-button', { hasText: 'Cancel' }).first().click();
       await waitFor('the confirm to close', async () => !(await box.isVisible()), 5_000);
       assert(!events(ctx.s, ctx.id).some((e) => e.event === 'rewind-conversation'), 'Cancel rewound the conversation');
+    },
+  },
+  {
+    // SA-421: a background agent and two background shells started in the turns a rewind cuts. The confirm says Claude
+    // Code stops the agent and the shells keep running, and offers Stop Them and Rewind. Picked, it stops the two
+    // shells (stop_task each), then rewinds the conversation (no files changed, so Conversation Only); the stand-in
+    // stops the agent as Claude Code does, with nothing in the main log. The Live notice then lists nothing: the agent
+    // whose launch was cut shows as ended. The prompt is back in the box.
+    name: 'rewind-stop-background-then-rewind',
+    prompt: 'E2E stop background tasks, then rewind',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      const prompt = 'Start a messageable agent to watch the notes.';
+      await send(frame, prompt);
+      const { agentId } = await waitEvent(ctx.s, ctx.id, 'subagent-running', undefined, 20_000);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 20_000);
+      await waitFor('the chat to be idle', async () => /^Ready/.test(await chatState(ctx)), 15_000);
+      await send(await transcript(ctx), 'Start two background shells to watch the notes.');
+      const { taskIds } = await waitEvent(ctx.s, ctx.id, 'shells-running', undefined, 20_000);
+      await waitFor('the second turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 2, 20_000);
+      const listed = async () => (await transcript(ctx)).locator('#live-elsewhere:not([hidden]) .live-tasks li').count();
+      await waitFor('the agent and the two shells in the Live notice', async () => (await listed()) === 3, 15_000);
+      await waitFor('the chat to be idle', async () => /^Ready/.test(await chatState(ctx)), 15_000);
+      const { box, text, buttons } = await rewindConfirmShown(ctx, prompt);
+      assert(text.includes('Claude Code stops the 1 background agent started since this prompt when the conversation goes back.'), `the confirm says: ${text}`);
+      assert(text.includes('2 background shells started since this prompt keep running after the rewind'), `the confirm says: ${text}`);
+      assert(text.includes('Stop Them and Rewind stops them first, then rewinds the conversation.'), `the confirm says: ${text}`);
+      assert(JSON.stringify(buttons.filter((b) => b !== 'Cancel')) === JSON.stringify(['Conversation Only', 'Stop Them and Rewind']), `the buttons: ${buttons.join(', ')}`);
+      await box.locator('.monaco-button', { hasText: 'Stop Them and Rewind' }).first().click();
+      const done = await waitEvent(ctx.s, ctx.id, 'rewind', (e) => e.phase === 'done', 20_000);
+      assert(done.stopped === 2, `the rewind's record: ${JSON.stringify(done)}`);
+      // The order the stand-in got them in: both shells' stops, then the conversation, which stopped the agent.
+      const order = events(ctx.s, ctx.id)
+        .filter((e) => ['stop-task', 'rewind-conversation', 'rewind-stopped-agent', 'rewind-files'].includes(e.event))
+        .map((e) => (e.event === 'stop-task' ? `stop:${e.taskId}` : e.event === 'rewind-stopped-agent' ? `agent:${e.agentId}` : e.event === 'rewind-files' ? `files${e.dryRun ? '-dry' : ''}` : 'conversation'));
+      const want = ['files-dry', ...taskIds.map((id) => `stop:${id}`), 'conversation', `agent:${agentId}`];
+      assert(JSON.stringify([...order.slice(0, 1), ...order.slice(1, 3).sort(), ...order.slice(3)]) === JSON.stringify([...want.slice(0, 1), ...want.slice(1, 3).sort(), ...want.slice(3)]), `the stand-in got: ${order.join(', ')}`);
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'stopped-turn-start'), 'the agent stopped by the rewind started a turn');
+      await waitFor('the Live notice to list nothing', async () => (await listed()) === 0, 15_000);
+      await waitFor('both prompts to leave the transcript for the Rewound line', async () => {
+        const l = await loggedPrompts(ctx);
+        return l.rewound && !l.prompts.some((p) => p.includes(prompt) || p.includes('background shells'));
+      }, 15_000);
+      await waitFor('the prompt back in the box', async () => (await composerText(ctx)) === prompt, 5_000);
+      await (await transcript(ctx)).fill('#composer-input', '');
     },
   },
   {

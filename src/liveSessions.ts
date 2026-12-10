@@ -2,7 +2,7 @@ import { execFile } from 'child_process';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import { escapeHtml, formatDateTime } from './format';
-import { parseAgentMessage, records } from './sessionParser';
+import { chainParent, parseAgentMessage, records } from './sessionParser';
 import { shellStopButtonHtml, stopButtonHtml } from './runMessage';
 import { modelEffortHtml, type ModelEffort } from './subagentProgress';
 
@@ -324,15 +324,44 @@ function notificationText(r: any): string | undefined {
 export interface TaskTracker {
   add(record: any): void;
   tasks(): RunningTask[];
-  /** How many launched tasks the log has seen end: by notification, hand-back or stop. */
+  /** How many launched tasks the log has seen end: by notification, hand-back, stop, or a rewind that cut its launch. */
   ended(): number;
+  /**
+   * The ids of the tasks still listed whose launch a conversation rewind to `target` would cut (SA-421): launched in
+   * the turns from that prompt on, along its branch. `target` is a prompt's uuid, or for a prompt taken into a running
+   * turn the `source_uuid` of its `queued_command` attachment, where such a rewind cuts. Empty when the log has neither.
+   */
+  launchedFrom(target: string): Set<string>;
 }
 
 /** `sidechain`: the log is a subagent's own, whose records are all sidechain records; otherwise those are skipped. */
 export function trackTasks(options: { sidechain?: boolean } = {}): TaskTracker {
   const calls = new Map<string, { name: unknown; input: any }>();
-  type Tracked = RunningTask & { toolUseId?: string; waitingNote?: string; afterHandback?: boolean; resumedAt?: number };
+  type Tracked = RunningTask & { toolUseId?: string; waitingNote?: string; afterHandback?: boolean; resumedAt?: number; launchUuid?: string };
   const tasks = new Map<string, Tracked>();
+  /** The main thread's records by the one each follows on from (chainParent), for the subtree a rewind cuts. */
+  const children = new Map<string, string[]>();
+  const known = new Set<string>();
+  /** A prompt taken into a running turn: its `queued_command` attachment's uuid, by the attachment's `source_uuid`. */
+  const queuedAt = new Map<string, string>();
+  /** The uuids under `root`, itself included. */
+  const subtree = (root: string): Set<string> => {
+    const out = new Set<string>();
+    const stack = [root];
+    while (stack.length) {
+      const id = stack.pop()!;
+      if (!out.has(id)) {
+        out.add(id);
+        stack.push(...(children.get(id) ?? []));
+      }
+    }
+    return out;
+  };
+  /** The listed tasks launched in the subtree of `root`, of `kind` when given. */
+  const launchedUnder = (root: string, kind?: RunningTask['kind']): Tracked[] => {
+    const cut = subtree(root);
+    return [...tasks.values()].filter((t) => (!kind || t.kind === kind) && t.launchUuid !== undefined && cut.has(t.launchUuid));
+  };
   /**
    * The tasks that ended, kept so a "was resumed by the user" notice can list one again, and whether a hand-back ended
    * it last. One listed again stays here too.
@@ -391,6 +420,32 @@ export function trackTasks(options: { sidechain?: boolean } = {}): TaskTracker {
     task.resumedAt !== undefined && at !== undefined && at <= task.resumedAt;
   const add = (r: any) => {
     if (!r || typeof r !== 'object' || (r.isSidechain && !options.sidechain)) {
+      return;
+    }
+    if (typeof r.uuid === 'string' && r.uuid && !known.has(r.uuid)) {
+      known.add(r.uuid);
+      const parent = chainParent(r);
+      if (parent) {
+        const list = children.get(parent);
+        if (list) {
+          list.push(r.uuid);
+        } else {
+          children.set(parent, [r.uuid]);
+        }
+      }
+      const source = r.type === 'attachment' && r.attachment?.type === 'queued_command' ? str(r.attachment.source_uuid) : undefined;
+      if (source && !queuedAt.has(source)) {
+        queuedAt.set(source, r.uuid);
+      }
+    }
+    if (r.type === 'last-prompt') {
+      // A conversation rewind (SA-421): Claude Code stops the background agents launched in the turns it cut, and writes
+      // nothing else of it in this log. Background shells launched there run on, as do tasks from the turns it kept.
+      if (r.rewound === true && typeof r.cutUuid === 'string' && r.cutUuid) {
+        for (const t of launchedUnder(r.cutUuid, 'agent')) {
+          end(t.id, undefined);
+        }
+      }
       return;
     }
     const content = r.message?.content;
@@ -487,6 +542,7 @@ export function trackTasks(options: { sidechain?: boolean } = {}): TaskTracker {
             description: str(result.description) ?? str(call!.input.description),
             since: time(r.timestamp),
             toolUseId: p.tool_use_id,
+            launchUuid: str(r.uuid),
           });
         }
       } else if (str(result.backgroundTaskId)) {
@@ -500,6 +556,7 @@ export function trackTasks(options: { sidechain?: boolean } = {}): TaskTracker {
           ...(full ? { command: full } : {}),
           since: time(r.timestamp),
           toolUseId: p.tool_use_id,
+          launchUuid: str(r.uuid),
         });
       } else if (isStopTool(call?.name) && !p.is_error) {
         end(str(result.task_id) ?? str(result.shell_id) ?? str(call!.input.task_id) ?? str(call!.input.shell_id), time(r.timestamp));
@@ -514,9 +571,22 @@ export function trackTasks(options: { sidechain?: boolean } = {}): TaskTracker {
         // A record of a shape this does not know is skipped.
       }
     },
-    tasks: () => [...tasks.values()].map(({ toolUseId: _, waitingNote: _n, afterHandback: _h, resumedAt: _r, ...t }) => t),
+    tasks: () => [...tasks.values()].map(({ toolUseId: _, waitingNote: _n, afterHandback: _h, resumedAt: _r, launchUuid: _l, ...t }) => t),
     ended: () => ended,
+    launchedFrom: (target) => {
+      const root = known.has(target) ? target : queuedAt.get(target);
+      return new Set(root ? launchedUnder(root).map((t) => t.id) : []);
+    },
   };
+}
+
+/** `TaskTracker.launchedFrom` over a whole log: the listed tasks a conversation rewind to `target` would cut (SA-421). */
+export function tasksLaunchedFrom(log: string, target: string): Set<string> {
+  const tracker = trackTasks();
+  for (const r of records(log)) {
+    tracker.add(r);
+  }
+  return tracker.launchedFrom(target);
 }
 
 /**

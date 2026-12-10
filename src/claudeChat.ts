@@ -694,6 +694,8 @@ export interface RewindConversationReply {
   prefillText?: string;
   removedUserMessageUuids: string[];
   error?: string;
+  /** A refusal's code, as Claude Code gives it (`turn_running`, `commands_queued`, `stale_target`, …). */
+  reason?: string;
 }
 
 /** A `rewind_files` reply as the chat reads it; a refusal (`subtype: "error"`) is one that cannot rewind. */
@@ -712,7 +714,8 @@ export function rewindConversationReply(c: ControlReply): RewindConversationRepl
   const r = c.response;
   const removed = Array.isArray(r?.removedUserMessageUuids) ? r.removedUserMessageUuids.filter((u): u is string => typeof u === 'string') : [];
   if (!c.ok || r?.rewound !== true) {
-    return { rewound: false, removedUserMessageUuids: [], error: (c.ok ? str(r?.error) : c.error) || 'Claude Code could not rewind the conversation.' };
+    const reason = c.ok ? str(r?.reason) : undefined;
+    return { rewound: false, removedUserMessageUuids: [], error: (c.ok ? str(r?.error) : c.error) || 'Claude Code could not rewind the conversation.', ...(reason ? { reason } : {}) };
   }
   return { rewound: true, prefillText: str(r.prefillText) ?? undefined, removedUserMessageUuids: removed };
 }
@@ -2975,6 +2978,25 @@ export class ClaudeChat implements SessionChat {
       return REWIND_IN_FLIGHT_REASON;
     }
     return undefined;
+  }
+
+  /**
+   * Waits for a rewind to be able to go (SA-421): first up to `startMs` for a turn Claude Code may start by itself
+   * (after a task was stopped, or for queued commands) to show, then until nothing refuses a rewind (rewindRefusal),
+   * `capMs` at most in all. Resolves the refusal still standing at the cap, or undefined when a rewind can go.
+   */
+  async waitForRewind(startMs: number, capMs: number, pollMs = 100): Promise<string | undefined> {
+    const started = Date.now();
+    const sleep = () => new Promise<void>((resolve) => setTimeout(resolve, pollMs));
+    while (Date.now() - started < startMs && !this.rewindRefusal()) {
+      await sleep();
+    }
+    let why = this.rewindRefusal();
+    while (why && why !== REWIND_ENDING_REASON && Date.now() - started < capMs) {
+      await sleep();
+      why = this.rewindRefusal();
+    }
+    return why;
   }
 
   /**
