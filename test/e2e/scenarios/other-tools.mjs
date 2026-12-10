@@ -11,6 +11,7 @@
 
 import { appendFileSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { assert, clickCardAction, clickMenuItem, copied, events, frameWith, isExtensionTrace, logPath, selectText, waitFor, sidebar } from '../harness.mjs';
 import { CHAT_HERE_CONTINUE_TIP, withSetting } from './resume.mjs';
@@ -309,6 +310,59 @@ function writeCopilotSubagents(s, folder) {
   utimesSync(file, new Date(start + 63_000), new Date(start + 63_000));
 }
 
+// A Copilot CLI session whose to-dos are in its session.db (SA-389), the table as Copilot CLI 1.0.123 makes it
+// (test/fixtures/copilot-cli-todos), written through the sql tool. Its title and text avoid the other sessions' words.
+const TODOS = 'e2e0070a-0000-4000-8000-000000000389';
+const TODOS_TITLE = 'Otodos Copilot poem plan';
+const TODOS_PROMPT = 'Otodos plan a short poem with to-dos';
+const todosDb = (s) => path.join(s.copilot, 'session-state', TODOS, 'session.db');
+const todosLog = (s) => path.join(s.copilot, 'session-state', TODOS, 'events.jsonl');
+const TODOS_SQL = readFileSync(new URL('../../fixtures/copilot-cli-todos/schema.sql', import.meta.url), 'utf8');
+
+/** Writes the session's to-do database from scratch: `rows` as [id, title, status]. */
+function writeTodosDb(s, rows) {
+  rmSync(todosDb(s), { force: true });
+  const db = new DatabaseSync(todosDb(s));
+  try {
+    db.exec(TODOS_SQL);
+    const add = db.prepare("INSERT INTO todos (id, title, status, created_at) VALUES (?, ?, ?, '2026-12-01 10:00:00')");
+    for (const r of rows) add.run(...r);
+  } finally {
+    db.close();
+  }
+}
+
+const TODO_ROWS = [
+  ['pick-topic', 'Otodos pick a topic', 'done'],
+  ['draft-lines', 'Otodos draft the lines', 'in_progress'],
+  ['polish', 'Otodos polish the wording', 'blocked'],
+  ['read-aloud', 'Otodos read it aloud', 'pending'],
+];
+
+function writeCopilotTodos(s, folder) {
+  const dir = path.join(s.copilot, 'session-state', TODOS);
+  mkdirSync(dir, { recursive: true });
+  const start = NOW - DAY - 3 * 3600 * 1000;
+  const at = (sec) => new Date(start + sec * 1000).toISOString();
+  let n = 0;
+  const rec = (sec, type, data) => ({ type, data, id: `od${String(++n).padStart(4, '0')}`, timestamp: at(sec) });
+  const query = "INSERT INTO todos (id, title, status) VALUES ('pick-topic', 'Otodos pick a topic', 'done'), ('draft-lines', 'Otodos draft the lines', 'in_progress');";
+  const sql = { toolCallId: 'call_sql_1', name: 'sql', arguments: { description: 'Plan the poem', query }, type: 'function' };
+  const records = [
+    rec(0, 'session.start', { sessionId: TODOS, version: 1, producer: 'copilot-agent', copilotVersion: '1.0.123', context: { cwd: folder } }),
+    rec(5, 'user.message', { content: TODOS_PROMPT, attachments: [] }),
+    rec(6, 'assistant.message', { messageId: 'm1', model: 'claude-sonnet-4.5', content: '', toolRequests: [sql] }),
+    rec(6, 'tool.execution_start', { toolCallId: sql.toolCallId, toolName: 'sql', arguments: sql.arguments }),
+    rec(7, 'tool.execution_complete', { toolCallId: sql.toolCallId, success: true, result: { content: '2 row(s) inserted. Last inserted row ID: 2.' }, toolTelemetry: { properties: { queryType: 'INSERT' } } }),
+    rec(8, 'assistant.message', { messageId: 'm2', model: 'claude-sonnet-4.5', content: 'Otodos the plan is in place.', toolRequests: [] }),
+  ];
+  const file = path.join(dir, 'events.jsonl');
+  writeFileSync(file, records.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  writeFileSync(path.join(dir, 'workspace.yaml'), [`id: ${TODOS}`, `cwd: ${folder}`, `summary: "${TODOS_TITLE}"`, `created_at: ${at(0)}`, `updated_at: ${at(8)}`, ''].join('\n'));
+  writeTodosDb(s, TODO_ROWS);
+  utimesSync(file, new Date(start + 8_000), new Date(start + 8_000));
+}
+
 /** Writes the sessions into the sandbox. Run by the runner once, before VS Code starts. */
 function seed(s) {
   const cli = path.join(s.dir, 'work', 'otools-cli');
@@ -317,7 +371,9 @@ function seed(s) {
   const rename = path.join(s.dir, 'work', 'orename-cli');
   const images = path.join(s.dir, 'work', 'oimages-cli');
   const subagents = path.join(s.dir, 'work', 'osubagents-cli');
+  const todos = path.join(s.dir, 'work', 'otodos-cli');
   mkdirSync(subagents, { recursive: true });
+  mkdirSync(todos, { recursive: true });
   mkdirSync(cli, { recursive: true });
   mkdirSync(chat, { recursive: true });
   mkdirSync(usage, { recursive: true });
@@ -329,6 +385,7 @@ function seed(s) {
   writeCopilotRename(s, rename);
   writeCopilotImages(s, images);
   writeCopilotSubagents(s, subagents);
+  writeCopilotTodos(s, todos);
 }
 
 // ---------- steps ----------
@@ -817,6 +874,65 @@ const scenarios = [
           await closeTab(ctx.page, 'Subagent: Watch the build').catch(() => undefined);
           await closeTab(ctx.page, 'explore: Find the line reader').catch(() => undefined);
           await closeTab(ctx.page, SUBAGENTS_TITLE).catch(() => undefined);
+        }
+      });
+    },
+  },
+  {
+    // SA-389: a Copilot CLI session's to-dos, which Copilot CLI keeps in the session's session.db, show in Session
+    // details' To-dos with their four states (Blocked as well), and follow the database when the log changes.
+    name: 'other-tools-copilot-todos',
+    prompt: 'E2E other tools copilot todos',
+    async run(ctx) {
+      const log = todosLog(ctx.s);
+      const original = readFileSync(log, 'utf8');
+      await withEveryTool(ctx, async (side) => {
+        await searchShows(side, 'source:copilot otodos', [TODOS]);
+        const frame = await open(ctx, side, TODOS, TODOS_TITLE);
+        try {
+          if (!(await frame.$eval('body', (b) => b.classList.contains('side-open')))) await frame.click('#side-toggle');
+          await waitFor('the details panel', async () => frame.isVisible('#side-body'));
+          const section = '#side-body details[data-section="todos"]';
+          const read = () =>
+            frame.evaluate((sel) => {
+              const s = document.querySelector(sel);
+              if (!s) return undefined;
+              return {
+                head: (s.querySelector('summary')?.textContent || '').replace(/\s+/g, ' ').trim(),
+                groups: [...s.querySelectorAll('.side-group-head')].map((h) => h.textContent),
+                rows: [...s.querySelectorAll('.side-row.todo')].map((r) => {
+                  const state = ['done', 'active', 'pending', 'blocked'].find((c) => r.classList.contains(c));
+                  return `${state}:${r.querySelector('.codicon')?.getAttribute('title') || r.querySelector('.codicon')?.getAttribute('data-tip')}:${r.querySelector('.side-main')?.textContent}`;
+                }),
+              };
+            }, section);
+          let w;
+          await waitFor('the To-dos section', async () => !!(w = await read()), 10_000).catch((e) => {
+            throw new Error(`${e.message}: ${JSON.stringify(w)}`);
+          });
+          assert(/1 of 4 done/.test(w.head), `the To-dos head reads "${w.head}"`);
+          // The one in progress first, under In progress; the rest, Blocked among them, under Others.
+          const want = [
+            'active:In progress:Otodos draft the lines',
+            'done:Done:Otodos pick a topic',
+            'blocked:Blocked:Otodos polish the wording',
+            'pending:Not started:Otodos read it aloud',
+          ];
+          assert(JSON.stringify(w.rows) === JSON.stringify(want), `the to-do rows read ${JSON.stringify(w.rows)}`);
+          assert(JSON.stringify(w.groups) === '["In progress1","Others3"]', `the groups read ${JSON.stringify(w.groups)}`);
+          const blockedIcon = await frame.$eval(`${section} .side-row.todo.blocked .codicon`, (el) => [...el.classList].includes('codicon-circle-slash'));
+          assert(blockedIcon, 'the blocked to-do has no circle-slash icon');
+          // Copilot CLI marks two done and logs its sql call: the list follows the database.
+          writeTodosDb(ctx.s, TODO_ROWS.map(([id, title, status]) => [id, title, id === 'draft-lines' || id === 'polish' ? 'done' : status]));
+          appendFileSync(log, JSON.stringify({ type: 'tool.execution_complete', data: { toolCallId: 'call_sql_2', success: true, result: { content: '2 row(s) updated.' } }, id: 'od-touch-1', timestamp: new Date().toISOString() }) + '\n');
+          await waitFor('the list to follow the database', async () => /3 of 4 done/.test((w = await read())?.head ?? ''), 10_000).catch((e) => {
+            throw new Error(`${e.message}: ${JSON.stringify(w)}`);
+          });
+          assert(!w.rows.some((r) => r.startsWith('blocked:')), `a to-do is still blocked: ${JSON.stringify(w.rows)}`);
+        } finally {
+          writeFileSync(log, original);
+          writeTodosDb(ctx.s, TODO_ROWS);
+          await closeTab(ctx.page, TODOS_TITLE).catch(() => undefined);
         }
       });
     },

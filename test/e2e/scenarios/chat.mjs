@@ -3422,6 +3422,58 @@ const COPILOT_SCENARIOS = [
       });
     },
   },
+  {
+    // SA-389: a Copilot CLI tab's to-do panel. Copilot CLI keeps the list in the session's session.db, written through
+    // its sql tool, and says only that it changed (session.todos_changed). The panel shows the list, names Copilot,
+    // shows Blocked, and follows a change mid-turn before the sql call has completed in the log.
+    name: 'copilot-todos-panel',
+    source: COPILOT,
+    prompt: 'E2E Copilot follows its to-do list',
+    async run(ctx) {
+      const panel = async () =>
+        (await transcript(ctx)).evaluate(() => {
+          const el = document.getElementById('chat-todos');
+          return el
+            ? {
+                hidden: el.hidden || getComputedStyle(el).display === 'none',
+                label: el.getAttribute('aria-label') || '',
+                title: (() => { const h = el.querySelector('.todos-head'); return h?.getAttribute('title') || h?.getAttribute('data-tip') || ''; })(),
+                head: el.querySelector('.todos-head')?.textContent || '',
+                items: [...el.querySelectorAll('.todos-list li')].map((li) => `${li.className.replace('todo ', '')}: ${li.querySelector('.codicon')?.getAttribute('title') || li.querySelector('.codicon')?.getAttribute('data-tip')}: ${li.textContent}`),
+              }
+            : null;
+        });
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      const before = await panel();
+      assert(before && before.hidden, `the to-do panel is missing or showed before there was a list: ${JSON.stringify(before)}`);
+      assert(before.label === "Copilot's to-do list", `the panel is labelled "${before.label}"`);
+      await send(frame, 'Plan the poem with todos.');
+      let p;
+      await waitFor('the first list in the panel', async () => {
+        p = await panel();
+        return !p.hidden && /1 of 4 done/.test(p.head);
+      }, 20_000).catch((e) => {
+        throw new Error(`${e.message}: ${JSON.stringify(p)}`);
+      });
+      assert(p.title === "Show or hide Copilot's to-do list", `the head's tooltip reads "${p.title}"`);
+      assert(/Draft the lines/.test(p.head), `the head says "${p.head}", not what Copilot is on`);
+      const first = ['done: Done: Pick a topic', 'active: In progress: Draft the lines', 'blocked: Blocked: Polish the wording', 'pending: Not started: Read it aloud'];
+      assert(JSON.stringify(p.items) === JSON.stringify(first), `the list is ${JSON.stringify(p.items)}`);
+      // The second sql call changes the database and holds its completion: the panel follows session.todos_changed.
+      await waitEvent(ctx.s, ctx.id, 'todos', (e) => e.step === 2 && e.phase === 'changed', 20_000);
+      await waitFor('the second list', async () => /2 of 4 done/.test((p = await panel()).head), 4_000).catch((e) => {
+        throw new Error(`${e.message}: ${JSON.stringify(p)}`);
+      });
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'todos' && e.step === 2 && e.phase === 'complete'), 'the panel changed only once the sql call had completed');
+      assert(/Polish the wording/.test(p.head), `the head says "${p.head}"`);
+      // Not all done: the list stays once the turn is over.
+      await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 40_000);
+      await waitFor('the chat bar to show the last turn', async () => LAST_TURN.test(await chatState(ctx)), 15_000);
+      p = await panel();
+      assert(!p.hidden && /2 of 4 done/.test(p.head), `after the turn the panel is ${JSON.stringify(p)}`);
+    },
+  },
 ];
 
 /** copilot-effort-refused's body, run in the per-message fallback. */

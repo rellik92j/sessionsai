@@ -534,7 +534,8 @@ export function renderLive(
 }
 
 /**
- * Claude's to-do list as it stands now: the list the log leaves (`base`, todoTracker), carried on through the chat's
+ * The chat's to-do list as it stands now: the list the log leaves (`base`, todoTracker; for Copilot CLI, the list its
+ * to-do database holds, SA-389), carried on through the chat's
  * calls the log does not have yet. A TodoWrite replaces the list, TaskCreate and TaskUpdate change one item (doc
  * section 17). A call still streaming in has no whole input yet, and a failed or declined one changed nothing. A call
  * the log already has is skipped: a log read can land after the log records the call but before stdout's `assistant`
@@ -561,21 +562,22 @@ const TODO_ICON: Record<TodoStatus, { icon: string; label: string }> = {
   done: { icon: 'pass-filled', label: 'Done' },
   active: { icon: 'circle-large-filled', label: 'In progress' },
   pending: { icon: 'circle-large-outline', label: 'Not started' },
+  blocked: { icon: 'circle-slash', label: 'Blocked' },
 };
 
 /**
- * The to-do panel above the message box: its head (how many are done, and what Claude is on now), which folds the list
- * away, then the list. Empty, so the panel hides, when there is no list, and when every item is done once the turn is
- * over: a finished list has nothing more to follow.
+ * The to-do panel above the message box: its head (how many are done, and what the agent is on now), which folds the
+ * list away, then the list. Empty, so the panel hides, when there is no list, and when every item is done once the turn
+ * is over: a finished list has nothing more to follow. `who` names whose list it is, Claude's or Copilot's.
  */
-export function renderTodos(todos: readonly Todo[], busy: boolean): string {
+export function renderTodos(todos: readonly Todo[], busy: boolean, who = CLAUDE_SPEAKER.name): string {
   if (!todos.length || (!busy && todos.every((t) => t.status === 'done'))) {
     return '';
   }
   const done = todos.filter((t) => t.status === 'done').length;
   const now = todos.find((t) => t.status === 'active');
   const head =
-    `<button class="todos-head" data-todos="toggle" aria-expanded="true" aria-controls="chat-todos-list" title="Show or hide Claude's to-do list">` +
+    `<button class="todos-head" data-todos="toggle" aria-expanded="true" aria-controls="chat-todos-list" title="Show or hide ${escapeHtml(who)}'s to-do list">` +
     `<i class="codicon codicon-checklist"></i><span class="todos-title">To-dos</span><span class="todos-progress">${done} of ${todos.length} done</span>` +
     (now ? `<span class="todos-now">${escapeHtml(now.text)}</span>` : '') +
     `<i class="codicon codicon-chevron-down todos-chevron"></i></button>`;

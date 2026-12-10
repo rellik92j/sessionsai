@@ -535,6 +535,75 @@ What SessionsAI does with them (`parseCopilotTranscript`):
 - Stopping one run, or sending one a message, is not offered: a `copilot -p` process per message has no way to reach
   a running subagent. The run's tab turns its box and **Stop** off and says why.
 
+## To-do lists (SA-389)
+
+**Checked 2026-12-09 with GitHub Copilot CLI 1.0.123 on Windows**: one throwaway `--output-format json --stream on`
+turn in a temp folder, model `auto` (it picked `mai-code-2-flash`), one premium request, asking for three to-dos set
+done, in progress and blocked. The session folder, its process log and the temp folder were deleted afterwards;
+`~/.copilot/session-store.db` may still list the session.
+
+**Where the list lives.** Not in `events.jsonl`. The model keeps it with its `sql` tool, in
+`session-state/<id>/session.db`, a SQLite file made for the session (none of eight earlier local sessions, none of which had used `sql`, had one).
+`sqlite_master` held, as Copilot CLI created it (copied in `test/fixtures/copilot-cli-todos/schema.sql`):
+
+```sql
+CREATE TABLE todos (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        description TEXT,
+        status TEXT DEFAULT 'pending' CHECK(status IN ('pending', 'in_progress', 'done', 'blocked')),
+        created_at TEXT DEFAULT (datetime('now')),
+        updated_at TEXT DEFAULT (datetime('now'))
+    )
+CREATE TABLE todo_deps (
+        todo_id TEXT NOT NULL,
+        depends_on TEXT NOT NULL,
+        PRIMARY KEY (todo_id, depends_on),
+        FOREIGN KEY (todo_id) REFERENCES todos(id),
+        FOREIGN KEY (depends_on) REFERENCES todos(id)
+    )
+```
+
+`PRAGMA journal_mode` was `delete` (a rollback journal, not WAL). The model wrote one multi-row
+`INSERT INTO todos (id, title, description, status) VALUES (…), (…), (…)` with kebab-case ids; `created_at` is
+`YYYY-MM-DD HH:MM:SS` UTC and the same for rows one statement made. The database stayed after the process exited.
+
+**What the stream says.** The `sql` call is an ordinary tool call: `assistant.message.toolRequests[]` with
+`name: "sql"`, `arguments: { description, query }`, then `tool.execution_start` (same arguments), then
+`tool.execution_complete` with `result.content` ("3 row(s) inserted. Last inserted row ID: 3."), `result.detailedContent`
+("SQL: <query>\n\n<content>") and `toolTelemetry` (`properties.queryType: "INSERT"`, `restrictedProperties.query`,
+`metrics.rowsAffected`). Between start and complete came `session.todos_changed`, **ephemeral and with `data: {}`**:
+it says the list changed, not what it now is. Prompt mode's stdout carries it, and so does the SDK runtime's
+`session.event` stream (every record goes through the same `handleRecord`). The older `update_todo` tool (a markdown
+checklist in the log) is still read where a session used it.
+
+**How SessionsAI reads it** (`src/copilotTodos.ts`, `readCopilotTodos`):
+
+- With Node's built-in `node:sqlite`, `require`d on first use. esbuild leaves it alone (a `node:` builtin). VS Code
+  1.148.0, 1.149.0 and 1.149.1 (Electron 43, Node 24.22) have it with no warning, checked by running `Code.exe` with
+  `ELECTRON_RUN_AS_NODE`. VS Code 1.90 (Electron 29, Node 20), which `engines.vscode` still allows, has none, and Node
+  22 before 22.13 had it only behind `--experimental-sqlite`: there the `require` throws and no Copilot CLI to-do list
+  shows (the `update_todo` list still does). The first VS Code release with it was not pinned down.
+- **Never writes.** A file whose first 16 bytes are not `SQLite format 3\0` is not opened. A database whose header says
+  WAL (byte 18 is 2) with no `-wal` file beside it is opened as `file:…?immutable=1`: checked under Electron 43, a plain
+  read-only open of such a database creates empty `-wal` and `-shm` files, and `immutable` creates none. Anything else
+  (the rollback journal Copilot CLI uses, or WAL with a writer live and its files already there) is opened
+  `readOnly: true` with a 50 ms busy timeout, which uses SQLite's own locks and creates no file. A read-only open refuses
+  writes ("attempt to write a readonly database").
+- Only the columns that are there are read (`pragma_table_info('todos')`), since the model writes the SQL: `title`, else
+  `id`, as the text, `status` mapped `pending`/`in_progress`/`done`/`blocked` to Not started / In progress / Done /
+  Blocked (anything else is Not started), ordered by `created_at, rowid`, at most 500 rows. `description` and
+  `todo_deps` are not shown.
+- No database, no `todos` table, or an error: no list. A busy or mid-write read keeps the last list read and tries
+  again next time. The result is cached on the size and time of the database and its `-wal` / `-journal`, so a page
+  re-render with nothing changed opens nothing.
+- Session details' To-dos and the Chat here to-do panel use the database's list whenever there is one, else the log's
+  `update_todo` list. The panel reads the database again when `CopilotLive.todosChanged` (the count of
+  `session.todos_changed` records) has moved, and every log change re-renders the tab, which reads it too.
+
+Not checked: whether a subagent's to-dos go to the same database (a `session.todos_changed` with an `agentId` re-reads
+it anyway), whether `update_todo` is still offered to the model alongside `sql`, and macOS or Linux.
+
 ## `/clear`: sent as a message, same session (SA-129)
 
 Checked against GitHub Copilot CLI 1.0.117 on 2026-11-29, in a throwaway folder and session, deleted afterwards. The

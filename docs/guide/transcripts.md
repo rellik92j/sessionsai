@@ -96,6 +96,8 @@ Subagents are listed in the order they started. Each list in Session details sho
 
 The To-dos list works the same way. To-dos are listed in the order Claude wrote them, and while one is in progress the list splits in two: **In progress** at the top, and **Others** below it with the rest, done or not started, in their order. So the to-do Claude is on now is never behind **Show N more**, however long the list. Rows stay where they are while the pointer or keyboard focus is in the list, and move once you leave it.
 
+A GitHub Copilot CLI session's to-dos come from the small database Copilot CLI keeps in the session's folder, which SessionsAI only reads. They can also be **Blocked**, which shows with its own icon and is listed under **Others**. This needs a recent VS Code; see [The to-do list](chat-here.md#the-to-do-list).
+
 Hover a changed file for three actions:
 
 - **Compare with before the session** compares the file at the last commit before the session started with the file as it is now. It needs the file to be in a git repository, and anything changed since the session (by you, or by a later session) shows as well. Without a repository it shows the session's edits instead.
