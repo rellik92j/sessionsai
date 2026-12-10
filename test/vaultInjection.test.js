@@ -175,13 +175,102 @@ test('a vault with no PROTOCOL.md: asked once in a modal; Cancel gives nothing, 
   }
 });
 
-test('records: a start is remembered for Session details, a status merged into it', () => {
+test('records: a start is remembered for Session details, a status merged into it', async () => {
   const t = setup({ 'agentVault.giveToSessions': true });
   try {
     t.inj.record('s1', { version: '0.10.0', sha: 'abc', folder: '/v', at: 5 });
-    t.inj.record('s1', { status: 'failed' });
+    const written = t.inj.record('s1', { status: 'failed' });
+    // Seen at once in this window, before the file is written.
     assert.deepEqual(t.inj.lookup('s1'), { version: '0.10.0', sha: 'abc', folder: '/v', at: 5, status: 'failed' });
     assert.equal(t.inj.lookup('s2'), undefined);
+    // A status for a session never recorded is dropped.
+    await t.inj.record('s2', { status: 'connected' });
+    assert.equal(t.inj.lookup('s2'), undefined);
+    await written;
+    const file = path.join(t.root, 'storage', 'agent-vault-sessions', 's1.json');
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { version: '0.10.0', sha: 'abc', folder: '/v', at: 5, status: 'failed' });
+  } finally {
+    t.done();
+  }
+});
+
+// SA-447: a keep-warm ping nobody is watching never opens the modal or a warning.
+test('a quiet start (keep-warm) never asks or warns: it gets only what an earlier start allowed, and logs otherwise', async () => {
+  const t = setup({ 'agentVault.giveToSessions': true }, 'Use It');
+  try {
+    // A vault with no PROTOCOL.md nobody has confirmed: no modal, nothing given, a line in the log.
+    const v = t.vault(false);
+    t.state.settings['agentVault.folder'] = v;
+    assert.equal(t.inj.inline({ quiet: true }), undefined);
+    await flush();
+    assert.deepEqual(t.state.warnings, []);
+    assert.equal(t.logs.length, 1);
+    assert.match(t.logs[0], /not given to this process until .* is confirmed/);
+    // Not a vault, empty, missing: logged, never a warning, and a later interactive start still says it once.
+    for (const folder of [path.join(t.root, 'gone'), '']) {
+      t.state.settings['agentVault.folder'] = folder;
+      assert.equal(t.inj.inline({ quiet: true }), undefined);
+    }
+    assert.deepEqual(t.state.warnings, []);
+    assert.equal(t.logs.length, 3);
+    assert.equal(t.inj.inline(), undefined);
+    assert.equal(t.state.warnings.length, 1, 'the quiet start did not use up the warning');
+    // An interactive start confirms the folder (Use It); from then on a quiet start gets it, still without a word.
+    t.state.settings['agentVault.folder'] = v;
+    assert.ok(await t.inj.file());
+    assert.equal(t.state.warnings.length, 2);
+    const quiet = t.inj.inline({ quiet: true });
+    assert.ok(quiet);
+    assert.equal(JSON.parse(quiet.json).mcpServers['agent-vault'].env.VAULT_DIR, v);
+    assert.equal(t.state.warnings.length, 2);
+  } finally {
+    t.done();
+  }
+  // An agent vault (PROTOCOL.md present) needs no question, so a quiet start gets it straight away.
+  const u = setup({ 'agentVault.giveToSessions': true });
+  try {
+    u.state.settings['agentVault.folder'] = u.vault(true);
+    assert.ok(u.inj.inline({ quiet: true }));
+    assert.deepEqual(u.state.warnings, []);
+  } finally {
+    u.done();
+  }
+});
+
+// SA-447: two windows share globalStorage, but each writes globalState whole, so one list lost records.
+test('records: two windows recording at the same time keep both, and each sees the other', async () => {
+  const t = setup({ 'agentVault.giveToSessions': true });
+  try {
+    // A second window: the same global storage, its own VaultInjection.
+    const { VaultInjection } = load(t.state);
+    const shared = { get: (k) => t.memento[k], update: async (k, v) => void (t.memento[k] = v) };
+    const ctx = { extensionUri: { fsPath: EXT }, globalStorageUri: { fsPath: path.join(t.root, 'storage') }, globalState: shared };
+    const a = new VaultInjection(ctx, () => undefined);
+    const b = new VaultInjection(ctx, () => undefined);
+    // Interleaved: each window records before the other's write has landed.
+    const writes = [
+      a.record('aaaa-1', { version: '0.10.0', folder: '/v', at: 1 }),
+      b.record('bbbb-2', { version: '0.10.0', folder: '/v', at: 2 }),
+      a.record('aaaa-1', { status: 'connected' }),
+      b.record('bbbb-2', { status: 'failed' }),
+    ];
+    await Promise.all(writes);
+    // A third window, started after both, reads both records.
+    const c = new VaultInjection(ctx, () => undefined);
+    assert.deepEqual(c.lookup('aaaa-1'), { version: '0.10.0', folder: '/v', at: 1, status: 'connected' });
+    assert.deepEqual(c.lookup('bbbb-2'), { version: '0.10.0', folder: '/v', at: 2, status: 'failed' });
+    // And each window sees the other's.
+    assert.equal(a.lookup('bbbb-2')?.status, 'failed');
+    assert.equal(b.lookup('aaaa-1')?.status, 'connected');
+    // Nothing goes to the one globalState list any more.
+    assert.equal(t.memento['agentVault.sessions'], undefined);
+    // A record SA-430 left in that list is still read.
+    t.memento['agentVault.sessions'] = { old: { version: '0.9.0', folder: '/w', at: 0 } };
+    assert.equal(c.lookup('old')?.version, '0.9.0');
+    // An id that is not a plain name is kept in memory only, never used as a file name.
+    await a.record('../x', { version: '0.10.0', folder: '/v', at: 3 });
+    assert.equal(a.lookup('../x')?.at, 3);
+    assert.deepEqual(fs.readdirSync(path.join(t.root, 'storage', 'agent-vault-sessions')).sort(), ['aaaa-1.json', 'bbbb-2.json']);
   } finally {
     t.done();
   }
