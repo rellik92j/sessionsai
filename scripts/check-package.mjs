@@ -8,7 +8,7 @@
 //   node scripts/check-package.mjs [--list]      --list prints every packaged file first
 
 import { execFileSync } from 'node:child_process';
-import { readdirSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -28,8 +28,12 @@ export const REQUIRED = [
   'node_modules/@vscode/codicons/dist/codicon.ttf',
 ];
 
-/** Sources, tests, tooling, coverage reports, local agent files and scratch output: none of it belongs in the .vsix. */
-export const FORBIDDEN = /^(src|test|scripts|out|docs|coverage|\.claude|\.github|\.vscode|\.tmp|drafts|releases)\/|\.map$|\.ts$|\.vsix$/;
+/**
+ * Sources, tests, tooling, coverage reports, local agent files and scratch output: none of it belongs in the .vsix.
+ * Type declarations, including the vault's host.d.cts and rules.d.cts, are only for compiling.
+ */
+export const FORBIDDEN =
+  /^(src|test|scripts|out|docs|coverage|\.claude|\.github|\.vscode|\.tmp|drafts|releases)\/|\.map$|\.ts$|\.d\.[cm]ts$|\.vsix$/;
 
 /** Gitignored paths that are meant to ship: the bundle and the runtime files kept from node_modules. */
 export const IGNORED_BUT_SHIPPED = /^(dist|node_modules)\//;
@@ -92,6 +96,34 @@ function mediaFiles() {
     .map((d) => path.relative(ROOT, path.join(d.parentPath ?? d.path, d.name)).replace(/\\/g, '/'));
 }
 
+/** The vault's embed folder, written by scripts/sync-vault.mjs (docs/dev/vault-embed.md). */
+export const VAULT_DIR = 'vendor/vault';
+
+/**
+ * The vault embed files that must ship, read from the committed embed-manifest.json rather than a fixed list, so a
+ * file a newer release adds is covered without editing this script: the manifest, the notices, and every file it
+ * lists except the type declarations, which FORBIDDEN keeps out. `manifestText` is the manifest's contents, or
+ * undefined when there is none; then only the manifest and the notices are demanded, so both are reported missing.
+ */
+export function vaultRequired(manifestText) {
+  const required = [`${VAULT_DIR}/embed-manifest.json`, `${VAULT_DIR}/THIRD-PARTY-NOTICES.txt`];
+  if (manifestText === undefined) return required;
+  for (const { name } of JSON.parse(manifestText).files ?? []) {
+    const file = `${VAULT_DIR}/${name}`;
+    if (!FORBIDDEN.test(file) && !required.includes(file)) required.push(file);
+  }
+  return required;
+}
+
+/** The committed embed-manifest.json's text, or undefined when there is none. */
+function vaultManifestText() {
+  try {
+    return readFileSync(path.join(ROOT, VAULT_DIR, 'embed-manifest.json'), 'utf8');
+  } catch {
+    return undefined;
+  }
+}
+
 async function main() {
   const { listFiles } = createRequire(import.meta.url)('@vscode/vsce');
   const files = (await listFiles({ cwd: ROOT })).map((f) => f.replace(/\\/g, '/'));
@@ -100,7 +132,8 @@ async function main() {
   const ignored = gitIgnored(files);
   if (!ignored) console.warn('check-package: git is not available, so only the fixed patterns were checked.');
 
-  const problems = packageProblems(files, ignored, [...REQUIRED, ...mediaFiles()]);
+  const required = [...REQUIRED, ...mediaFiles(), ...vaultRequired(vaultManifestText())];
+  const problems = packageProblems(files, ignored, required);
   if (problems.length) {
     for (const p of problems) console.error(`::error::${p}`);
     console.error(`check-package: ${problems.length} problem(s) in the .vsix file list. Fix .vscodeignore and try again.`);

@@ -1,0 +1,61 @@
+# The vault embed bundles in `vendor/vault/`
+
+SessionsAI ships the agent vault's MCP server and host code as pre-built files. The todo-vault repo builds and
+smoke-tests them, and attaches them to the GitHub release of each `v*` tag. SessionsAI copies one release's files into
+`vendor/vault/` and commits them. The decision behind this (one extension, copied build) is in
+[`vault-integration.md`](vault-integration.md).
+
+## What is in the folder
+
+`scripts/sync-vault.mjs` writes these files. `embed-manifest.json` lists the others, so always go by the manifest
+rather than this table.
+
+| File | What it is | In the `.vsix` |
+| --- | --- | --- |
+| `mcp-server.cjs` | The vault's MCP server, with everything bundled in. Runs as `node mcp-server.cjs [vaultDir]`, or under VS Code's own runtime with `ELECTRON_RUN_AS_NODE=1`. | yes |
+| `host.cjs` | The vault's `VaultService`, its only runtime export. | yes |
+| `rules.cjs` | Pure ordering, form, link-row and open-target rules plus the vault's constants. It has no Node built-ins, so it also works inside a webview bundle. | yes |
+| `host.d.cts`, `rules.d.cts` | TypeScript types for `host.cjs` and `rules.cjs`, kept beside them so TypeScript finds them. | no, they are only for compiling |
+| `THIRD-PARTY-NOTICES.txt` | The licences of every package bundled into the files above. It travels with them. | yes |
+| `embed-manifest.json` | `manifestVersion`, `version`, `sha`, `dirty`, `builtAt`, `node`, and `files: [{ name, bytes, sha256 }]`. | yes |
+
+The full contract (exports, manifest fields, Node target) is `EMBED.md` in the todo-vault repo.
+
+## Where the release is pinned
+
+The tag is in `package.json`:
+
+```json
+"todoVault": { "release": "v0.10.0" }
+```
+
+A test checks that the committed folder is that release: the manifest's `version` matches the tag, every file's size
+and SHA-256 match the manifest, and no file the manifest does not list is in the folder.
+
+## Moving to a new vault release
+
+1. Change `todoVault.release` in `package.json` to the new tag, for example `v0.11.0`.
+2. Run `node scripts/sync-vault.mjs`. No token is needed: both repos are public.
+3. Run `npm test`, and `npx vsce ls` to see what the `.vsix` would contain.
+4. Commit `package.json` and `vendor/vault/` together.
+
+The script downloads `embed-manifest.json` from the release first, then every file it lists, from
+`https://github.com/rellik92j/todo-vault/releases/download/<tag>/<name>`. It checks each file's size and SHA-256
+against the manifest, and writes only when every file checks out. On a missing file, a mismatch, a manifest for a
+different version than the tag, or a manifest it does not understand, it stops and leaves `vendor/vault/` as it was.
+When it does write, it replaces the folder's contents, so a file a newer release drops does not linger.
+
+It ignores manifest fields it does not know, and refuses a `manifestVersion` higher than the one it knows (1). todo-vault
+raises `manifestVersion` only when it renames or removes a file or field. Adding one does not raise it. If the script
+refuses a newer `manifestVersion`, read todo-vault's `EMBED.md` for what changed, update `scripts/sync-vault.mjs` and
+`scripts/check-package.mjs` to match, and raise `KNOWN_MANIFEST_VERSION`.
+
+Never edit the files by hand or commit a local build: the test above fails on any byte that differs from the manifest.
+`.gitattributes` marks the folder `linguist-generated` (folded in GitHub diffs) and `-text`, so git never rewrites line
+endings and breaks the hashes.
+
+## Packaging
+
+`.vscodeignore` leaves out the `.d.cts` files. `scripts/check-package.mjs` reads the committed `embed-manifest.json`
+and fails packaging if the manifest, the notices or any file the manifest lists (other than the type files) is missing
+from the `.vsix`, or if a type file would ship.

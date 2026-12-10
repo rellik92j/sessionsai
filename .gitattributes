@@ -1,0 +1,4 @@
+# The agent vault's embed bundles, copied from a todo-vault release by scripts/sync-vault.mjs (docs/dev/vault-embed.md).
+# Generated, so GitHub folds them in diffs and leaves them out of the language stats. -text keeps git from changing
+# their line endings on a Windows checkout, which would break the sizes and SHA-256 hashes embed-manifest.json lists.
+vendor/vault/** linguist-generated -text
