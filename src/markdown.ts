@@ -29,7 +29,23 @@ const assistantMd = new MarkdownIt({ html: false, linkify: true, breaks: false, 
 // Prompts are typed by hand, so single newlines are meaningful.
 const userMd = new MarkdownIt({ html: false, linkify: true, breaks: true, highlight });
 
-for (const md of [assistantMd, userMd]) {
+// The agent vault's item panel (SA-435): the same, except an image is drawn as a link to it, since the panel's page
+// loads no images (its CSP has no img-src). The link opens through the panel's own URL rule, like any other.
+const vaultMd = new MarkdownIt({ html: false, linkify: true, breaks: false, highlight });
+const vaultUserMd = new MarkdownIt({ html: false, linkify: true, breaks: true, highlight });
+for (const md of [vaultMd, vaultUserMd]) {
+  md.renderer.rules.image = (tokens, idx) => {
+    const token = tokens[idx];
+    const src = String(token.attrGet('src') ?? '');
+    const alt = token.children?.length ? token.children.map((c) => c.content).join('') : token.content;
+    return (
+      `<a href="${escapeHtml(src)}" title="${escapeHtml(src)}" class="md-image">` +
+      `<i class="codicon codicon-file-media"></i>${escapeHtml(alt || src)}</a>`
+    );
+  };
+}
+
+for (const md of [assistantMd, userMd, vaultMd, vaultUserMd]) {
   // markdown-it wraps highlight() output in another <pre> unless it already starts with "<pre"; return ours as-is.
   md.renderer.rules.fence = (tokens, idx) => highlight(tokens[idx].content.replace(/\n$/, ''), tokens[idx].info || '');
   const defaultLink = md.renderer.rules.link_open ?? ((tokens, idx, options, _env, self) => self.renderToken(tokens, idx, options));
@@ -41,6 +57,11 @@ for (const md of [assistantMd, userMd]) {
 
 export function renderMarkdown(text: string, kind: 'assistant' | 'user' = 'assistant'): string {
   return (kind === 'user' ? userMd : assistantMd).render(text);
+}
+
+/** As renderMarkdown, with images drawn as links (the vault item panel loads no images). */
+export function renderVaultMarkdown(text: string, kind: 'assistant' | 'user' = 'assistant'): string {
+  return (kind === 'user' ? vaultUserMd : vaultMd).render(text);
 }
 
 export function highlightCode(code: string, lang: string): string {

@@ -8,7 +8,7 @@ import { buildVaultView, VaultViewModel } from './vaultItems';
 
 /** The setting the view's no-vault states open. */
 export const VAULT_FOLDER_SETTING_ID = 'claudeSessions.agentVault.folder';
-/** Opens a row's item. Takes the key alone, so the item panel (SA-435) can change what it opens without the view. */
+/** Opens an item's panel (SA-435): a row's key, or with none, a key typed into an input box. */
 export const OPEN_VAULT_ITEM_COMMAND = 'claudeSessions.vault.openItem';
 
 /** What the page is told about the vault: not open (and why), opening, or open with the rows. */
@@ -83,37 +83,6 @@ export class VaultView implements vscode.WebviewViewProvider {
   /** Applies a changed `workbench.reduceMotion` to the page without reloading it. */
   applyReduceMotion(): void {
     this.view?.webview.postMessage({ type: 'reduceMotion', value: reduceMotionSetting() });
-  }
-
-  /**
-   * Opens the item's file read-only: in the preview tab, so a run of clicks does not pile up tabs, then marked
-   * read-only for this session, as agents write the vault and the user reviews it. Until the item panel (SA-435).
-   */
-  async openItem(key: unknown): Promise<void> {
-    if (typeof key !== 'string' || !key) {
-      return;
-    }
-    let file: string;
-    try {
-      if (!this.host.item(key)) {
-        void vscode.window.showWarningMessage(`The agent vault has no item ${key}.`);
-        return;
-      }
-      file = this.host.itemPath(key);
-    } catch (err) {
-      void vscode.window.showWarningMessage(`Could not open ${key}: ${message(err)}`);
-      return;
-    }
-    const uri = vscode.Uri.file(file);
-    const doc = await vscode.workspace.openTextDocument(uri);
-    const editor = await vscode.window.showTextDocument(doc, { preview: true });
-    // The command acts on the active editor: only run it when that is the one just opened.
-    const active = vscode.window.activeTextEditor ?? editor;
-    if (active?.document.uri.toString() === uri.toString()) {
-      await vscode.commands.executeCommand('workbench.action.files.setActiveEditorReadonlyInSession');
-    } else {
-      this.log(`Agent vault: ${key} opened, but another editor was active, so it was not marked read-only.`);
-    }
   }
 
   /** Holds the vault while the view shows, and lets it go when it is hidden or disposed. */

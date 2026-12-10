@@ -85,5 +85,11 @@ activation, and making it loads nothing.
   `AgentVaultHost.rules()` (`boardColumns`, `isClosed`) and posts them ready to draw. Its ready set comes from
   `AgentVaultHost.ready()` alone, so core's `VaultService.prime` (in the bundle since v0.11.0) can replace that one
   method.
+- **The item panel opens links through rules.cjs.** `src/vaultOpen.ts` sends a URL to `classifyOpen` alone, so the
+  schemes allowed are core's `ALLOWED_EXTERNAL_SCHEMES`. A `file` or `folder` path first meets SessionsAI's own guard
+  (a `:` anywhere but a leading drive letter, a relative path, or a network path is refused), then `classifyOpen`. The
+  guard runs first so NTFS stream names stay refused whatever the pinned release says about them (v0.10.0 let them
+  through; TV-71 fixed it in v0.11.0). The HANDOFF check in `src/vaultItemModel.ts` is a copy of core's `isHandoff`,
+  which rules.cjs does not export yet (TV-77); switch to the export once the pin moves to a release that has it.
 - **Synced folders.** The host calls `useSyncedRoots` with the `OneDrive`, `OneDriveCommercial` and
   `OneDriveConsumer` environment variables, so a later attach can link a OneDrive file rather than copy it.

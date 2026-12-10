@@ -1,0 +1,398 @@
+import { randomBytes } from 'crypto';
+import { appendFileSync, statSync } from 'fs';
+import * as vscode from 'vscode';
+import { e2eEnv, e2eRecord } from './e2eEnv';
+import { renderVaultMarkdown } from './markdown';
+import { reduceMotionClass, reduceMotionSetting } from './motion';
+import { hoverDelayAttr } from './tooltips';
+import type { AgentVaultHost, Disposable } from './vaultHost';
+import { buildItemModel, ItemPanelModel, panelTitle, parseItemKey, sameModel } from './vaultItemModel';
+import { decideOpen, OpenKind } from './vaultOpen';
+import { pageStateFor, VAULT_FOLDER_SETTING_ID, VaultPageState } from './vaultView';
+
+/**
+ * End-to-end tests only (docs/dev/e2e.md): a file the item panel appends a `vault-open-external` line to instead of
+ * opening a URL in the browser, which the test window cannot see or close. Ignored in production mode (e2eEnv).
+ */
+const OPEN_EXTERNAL_STAND_IN_ENV = 'SESSIONSAI_E2E_OPEN_EXTERNAL';
+
+/** The codicon for each item type, as the Agent Vault view's rows use them. */
+export const TYPE_ICONS: Record<string, string> = {
+  epic: 'rocket',
+  story: 'bookmark',
+  task: 'tasklist',
+  bug: 'bug',
+  subtask: 'list-tree',
+};
+
+/** What the page is told: the item, the item gone from the vault, or the vault not open (and why). */
+export type ItemPageState = Exclude<VaultPageState, { kind: 'open' }> | { kind: 'open'; model: ItemPanelModel } | { kind: 'gone'; key: string };
+
+export interface VaultItemPanelsDeps {
+  extensionUri: vscode.Uri;
+  host: AgentVaultHost;
+  log: (line: string) => void;
+  /** Shows a folder (or a file) selected in the system's file manager; the extension's own, which e2e records. */
+  revealInOS: (file: string) => Promise<void>;
+}
+
+const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+/**
+ * The agent vault's item panels (SA-435): one editor panel per item, opened from a row of the Agent Vault view or
+ * from the palette's Open Agent Vault Item…, and revealed when that item's panel is already open. Each holds the
+ * vault (`AgentVaultHost.acquire()`) only while it is visible, and redraws when its item, or anything it shows,
+ * changes on disk. Reading only: edits are SA-436.
+ */
+export class VaultItemPanels {
+  private readonly panels = new Map<string, ItemPanel>();
+
+  constructor(private readonly deps: VaultItemPanelsDeps) {
+    deps.host.onDidChangeState(() => this.refresh());
+    deps.host.onChanged(() => this.refresh());
+  }
+
+  /** The keys of the panels open now, for tests. */
+  get openKeys(): string[] {
+    return [...this.panels.keys()];
+  }
+
+  /** Opens the item's panel, or reveals it when it is already open. The key is not checked here. */
+  open(key: string): void {
+    const existing = this.panels.get(key);
+    if (existing) {
+      existing.reveal();
+      return;
+    }
+    const panel = new ItemPanel(key, this.deps, (k) => this.open(k), () => this.panels.delete(key));
+    this.panels.set(key, panel);
+  }
+
+  /**
+   * The command: a key from a row (or another caller), or, with none, one typed into an input box. The key is
+   * checked against the vault first, so a key that names nothing opens no panel and says so.
+   */
+  async openCommand(arg: unknown): Promise<void> {
+    let key: string | undefined;
+    if (typeof arg === 'string' && arg) {
+      key = parseItemKey(arg) ?? arg;
+    } else {
+      const typed = await vscode.window.showInputBox({
+        title: 'Open Agent Vault Item',
+        prompt: 'The key of an item in the agent vault',
+        placeHolder: 'SA-123',
+        validateInput: (v) => (!v.trim() || parseItemKey(v) ? undefined : 'A key is a project key, a dash and a number, such as SA-123.'),
+      });
+      key = typed === undefined ? undefined : parseItemKey(typed);
+    }
+    if (!key) {
+      return;
+    }
+    if (this.panels.has(key)) {
+      this.open(key);
+      return;
+    }
+    // The view may be collapsed, so nothing holds the vault: hold it just long enough to check the key.
+    const hold = this.deps.host.acquire();
+    try {
+      const state = await this.deps.host.whenSettled();
+      if (state.kind !== 'open') {
+        const page = pageStateFor(state);
+        const why = page.kind === 'failed' ? page.message : page.kind === 'none' || page.kind === 'refused' ? page.reason : 'it is still opening.';
+        void vscode.window.showWarningMessage(`Could not open ${key}: the agent vault is not open. ${why}`);
+        return;
+      }
+      if (!this.deps.host.item(key)) {
+        void vscode.window.showWarningMessage(`The agent vault has no item ${key}.`);
+        return;
+      }
+      this.open(key);
+    } catch (err) {
+      void vscode.window.showWarningMessage(`Could not open ${key}: ${message(err)}`);
+    } finally {
+      hold.dispose();
+    }
+  }
+
+  /** Applies a changed `workbench.reduceMotion` to every open panel. */
+  applyReduceMotion(): void {
+    for (const p of this.panels.values()) {
+      p.applyReduceMotion();
+    }
+  }
+
+  private refresh(): void {
+    for (const p of this.panels.values()) {
+      void p.post();
+    }
+  }
+}
+
+/** One item's panel. */
+class ItemPanel {
+  private readonly panel: vscode.WebviewPanel;
+  private pageReady = false;
+  private hold: Disposable | undefined;
+  /** Bumped by each post, so a slower earlier one never overwrites a later one. */
+  private posts = 0;
+  /** What the page shows now, to skip a post that would draw the same page. */
+  private last: ItemPageState | undefined;
+  /** The model the page's link and attachment indexes refer to. */
+  private model: ItemPanelModel | undefined;
+  private disposed = false;
+
+  constructor(
+    private readonly key: string,
+    private readonly deps: VaultItemPanelsDeps,
+    private readonly openItem: (key: string) => void,
+    onDispose: () => void,
+  ) {
+    const codicons = vscode.Uri.joinPath(deps.extensionUri, 'node_modules', '@vscode', 'codicons', 'dist');
+    const media = vscode.Uri.joinPath(deps.extensionUri, 'media');
+    let summary: string | undefined;
+    let type: string | undefined;
+    try {
+      const item = deps.host.state.kind === 'open' ? deps.host.item(key) : undefined;
+      summary = item?.summary;
+      type = item?.type;
+    } catch {
+      // Not open yet: the title follows once it is.
+    }
+    this.panel = vscode.window.createWebviewPanel('claudeSessions.vaultItem', panelTitle(key, summary), vscode.ViewColumn.Active, {
+      enableScripts: true,
+      localResourceRoots: [codicons, media],
+    });
+    this.panel.iconPath = new vscode.ThemeIcon(TYPE_ICONS[type ?? ''] ?? 'note');
+    this.panel.webview.html = this.html(this.panel.webview, codicons, media);
+    this.panel.webview.onDidReceiveMessage((msg) => void this.onMessage(msg));
+    this.panel.onDidChangeViewState(() => {
+      // Hidden, the page is gone (no retainContextWhenHidden) and comes back with a new `ready`.
+      if (!this.panel.visible) {
+        this.pageReady = false;
+      }
+      this.syncHold();
+    });
+    this.panel.onDidDispose(() => {
+      this.disposed = true;
+      this.pageReady = false;
+      this.syncHold();
+      onDispose();
+    });
+    this.syncHold();
+  }
+
+  reveal(): void {
+    this.panel.reveal();
+  }
+
+  applyReduceMotion(): void {
+    void this.panel.webview.postMessage({ type: 'reduceMotion', value: reduceMotionSetting() });
+  }
+
+  /** Holds the vault while the panel shows, and lets it go when it is hidden or closed. */
+  private syncHold(): void {
+    if (!this.disposed && this.panel.visible) {
+      this.hold ??= this.deps.host.acquire();
+    } else if (this.hold) {
+      this.hold.dispose();
+      this.hold = undefined;
+    }
+  }
+
+  /** Builds the page's state from the vault as it is now and posts it, unless the page already shows that. */
+  async post(): Promise<void> {
+    if (this.disposed || !this.pageReady) {
+      return;
+    }
+    const n = ++this.posts;
+    const host = this.deps.host;
+    let state: ItemPageState;
+    if (host.state.kind === 'open') {
+      try {
+        const item = host.item(this.key);
+        if (!item) {
+          state = { kind: 'gone', key: this.key };
+        } else {
+          const model = buildItemModel(item, {
+            dependencies: host.dependencies(this.key),
+            dependents: host.dependents(this.key),
+            related: host.related(this.key),
+            parent: item.parent ? host.item(item.parent) : undefined,
+            rules: host.rules(),
+            render: renderVaultMarkdown,
+          });
+          state = { kind: 'open', model };
+          this.panel.title = panelTitle(this.key, item.summary);
+          this.panel.iconPath = new vscode.ThemeIcon(TYPE_ICONS[item.type] ?? 'note');
+        }
+      } catch (err) {
+        this.deps.log(`Agent vault item ${this.key}: ${message(err)}`);
+        state = { kind: 'failed', message: message(err) };
+      }
+    } else {
+      state = pageStateFor(host.state) as ItemPageState;
+    }
+    if (n !== this.posts || sameModel(state, this.last)) {
+      return;
+    }
+    this.last = state;
+    if (state.kind === 'open') {
+      this.model = state.model;
+    }
+    void this.panel.webview.postMessage({ type: 'state', state });
+  }
+
+  private async onMessage(msg: any): Promise<void> {
+    switch (msg?.type) {
+      case 'ready':
+        this.pageReady = true;
+        this.last = undefined;
+        await this.post();
+        break;
+      case 'openItem':
+        if (typeof msg.key === 'string') {
+          await this.openOther(msg.key);
+        }
+        break;
+      case 'openLink':
+        await this.openLink(msg.i);
+        break;
+      case 'openAttachment':
+        await this.openAttachment(msg.i);
+        break;
+      case 'openHref':
+        if (typeof msg.href === 'string') {
+          await this.openTarget('external', msg.href);
+        }
+        break;
+      case 'copy':
+        if (typeof msg.text === 'string') {
+          await vscode.env.clipboard.writeText(msg.text);
+        }
+        break;
+      case 'openSetting':
+        void vscode.commands.executeCommand('workbench.action.openSettings', VAULT_FOLDER_SETTING_ID);
+        break;
+      case 'retry':
+        this.deps.host.folderChanged();
+        break;
+    }
+  }
+
+  private async openOther(key: string): Promise<void> {
+    try {
+      if (this.deps.host.item(key)) {
+        this.openItem(key);
+        return;
+      }
+      void vscode.window.showWarningMessage(`The agent vault has no item ${key}.`);
+    } catch (err) {
+      void vscode.window.showWarningMessage(`Could not open ${key}: ${message(err)}`);
+    }
+  }
+
+  private async openLink(i: unknown): Promise<void> {
+    const link = typeof i === 'number' ? this.model?.links[i] : undefined;
+    if (!link) {
+      return;
+    }
+    switch (link.type) {
+      case 'url':
+        return this.openTarget('external', link.target);
+      case 'file':
+        return this.openTarget('file', link.target);
+      case 'folder':
+        return this.openTarget('folder', link.target);
+      case 'item':
+        return this.openOther(link.target);
+      default:
+        // A note is text, and an Outlook id's scheme is not one the vault opens: the page offers Copy instead.
+        return;
+    }
+  }
+
+  private async openAttachment(i: unknown): Promise<void> {
+    const att = typeof i === 'number' ? this.model?.attachments[i] : undefined;
+    if (!att) {
+      return;
+    }
+    let file: string;
+    try {
+      file = this.deps.host.resolveAttachment(att.path);
+    } catch (err) {
+      void vscode.window.showWarningMessage(`Could not open ${att.name}: ${message(err)}`);
+      return;
+    }
+    await this.openTarget('file', file);
+  }
+
+  /** Opens a URL, a file or a folder, if the rules allow it; otherwise says why. */
+  private async openTarget(kind: OpenKind, target: string): Promise<void> {
+    let rules;
+    try {
+      rules = this.deps.host.rules();
+    } catch (err) {
+      void vscode.window.showWarningMessage(`Could not open ${target}: ${message(err)}`);
+      return;
+    }
+    const verdict = decideOpen(target, kind, rules);
+    e2eRecord({ event: 'vault-open', kind, target, ok: verdict.ok });
+    if (!verdict.ok) {
+      this.deps.log(`Agent vault item ${this.key}: did not open ${target}. ${verdict.reason}`);
+      void vscode.window.showWarningMessage(verdict.reason);
+      return;
+    }
+    try {
+      if (kind === 'external') {
+        const record = e2eEnv(OPEN_EXTERNAL_STAND_IN_ENV);
+        if (record) {
+          appendFileSync(record, JSON.stringify({ t: Date.now(), event: 'vault-open-external', url: target }) + '\n');
+          return;
+        }
+        await vscode.env.openExternal(vscode.Uri.parse(target, true));
+        return;
+      }
+      const stat = statSync(target, { throwIfNoEntry: false });
+      if (!stat) {
+        void vscode.window.showWarningMessage(`${target} no longer exists.`);
+        return;
+      }
+      if (kind === 'folder') {
+        await this.deps.revealInOS(target);
+      } else if (stat.isDirectory()) {
+        void vscode.window.showWarningMessage(`${target} is a folder, not a file.`);
+      } else {
+        await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(target));
+      }
+    } catch (err) {
+      void vscode.window.showWarningMessage(`Could not open ${target}: ${message(err)}`);
+    }
+  }
+
+  private html(webview: vscode.Webview, codicons: vscode.Uri, media: vscode.Uri): string {
+    const nonce = randomBytes(16).toString('base64');
+    const csp = [
+      "default-src 'none'",
+      `style-src ${webview.cspSource}`,
+      `font-src ${webview.cspSource}`,
+      `script-src 'nonce-${nonce}'`,
+    ].join('; ');
+    const uri = (base: vscode.Uri, file: string) => webview.asWebviewUri(vscode.Uri.joinPath(base, file));
+    return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="${csp}">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<link rel="stylesheet" href="${uri(codicons, 'codicon.css')}">
+<link rel="stylesheet" href="${uri(media, 'vaultItem.css')}">
+<link rel="stylesheet" href="${uri(media, 'tooltip.css')}">
+</head>
+<body class="${reduceMotionClass()}"${hoverDelayAttr()}>
+<div id="app" data-key="${this.key.replace(/[^A-Z0-9-]/gi, '')}"></div>
+<script nonce="${nonce}" src="${uri(media, 'tooltip.js')}"></script>
+<script nonce="${nonce}" src="${uri(media, 'vaultItem.js')}"></script>
+</body>
+</html>`;
+  }
+}
