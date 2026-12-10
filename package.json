@@ -19,7 +19,7 @@
   ],
   "main": "./dist/extension.js",
   "todoVault": {
-    "release": "v0.10.0"
+    "release": "v0.11.0"
   },
   "activationEvents": [],
   "contributes": {

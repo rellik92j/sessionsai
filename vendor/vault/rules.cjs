@@ -350,7 +350,7 @@ function classifyOpen(target) {
     }
     return { allowed: true };
   }
-  const windowsName = windowsBaseName(target.value);
+  const windowsName = withoutStream(windowsBaseName(target.value));
   const windowsExt = extensionOf(windowsName.replace(/[. ]+$/, ""));
   if (EXECUTABLE_EXTENSIONS.has(windowsExt))
     return refuseExecutable(windowsName, windowsExt);
@@ -388,6 +388,11 @@ function baseName(root, value, separator) {
       segments.push(segment);
   }
   return segments[segments.length - 1] ?? "";
+}
+function withoutStream(name) {
+  const file = name.replace(/^[A-Za-z]:/, "");
+  const colon = file.indexOf(":");
+  return colon === -1 ? file : file.slice(0, colon);
 }
 function extensionOf(name) {
   const dot = name.lastIndexOf(".");

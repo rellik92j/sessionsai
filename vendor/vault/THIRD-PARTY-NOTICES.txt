@@ -28,7 +28,7 @@ SOFTWARE.
 The bundles and declarations also contain the following packages, under the licenses below.
 
 ==============================================================================
-@modelcontextprotocol/sdk@1.30.1 (MIT), in mcp-server.cjs
+@modelcontextprotocol/sdk@1.32.2 (MIT), in mcp-server.cjs
 ==============================================================================
 
 MIT License
@@ -158,7 +158,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-fast-uri@3.1.8 (BSD-3-Clause), in mcp-server.cjs
+fast-uri@3.1.9 (BSD-3-Clause), in mcp-server.cjs
 ==============================================================================
 
 Copyright (c) 2011-2021, Gary Court until https://github.com/garycourt/uri-js/commit/a1acf730b4bba3f1097c9f52e7d9d3aba8cdcaae
@@ -263,7 +263,7 @@ TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
 THIS SOFTWARE.
 
 ==============================================================================
-zod@3.25.76 (MIT), in host.cjs, host.d.cts, mcp-server.cjs, rules.d.cts
+zod@4.6.7 (MIT), in host.cjs, host.d.cts, mcp-server.cjs, rules.d.cts
 ==============================================================================
 
 MIT License

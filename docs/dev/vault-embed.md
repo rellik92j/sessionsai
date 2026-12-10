@@ -26,7 +26,7 @@ The full contract (exports, manifest fields, Node target) is `EMBED.md` in the t
 The tag is in `package.json`:
 
 ```json
-"todoVault": { "release": "v0.10.0" }
+"todoVault": { "release": "v0.11.0" }
 ```
 
 A test checks that the committed folder is that release: the manifest's `version` matches the tag, every file's size
@@ -34,7 +34,7 @@ and SHA-256 match the manifest, and no file the manifest does not list is in the
 
 ## Moving to a new vault release
 
-1. Change `todoVault.release` in `package.json` to the new tag, for example `v0.11.0`.
+1. Change `todoVault.release` in `package.json` to the new tag, for example `v0.12.0`.
 2. Run `node scripts/sync-vault.mjs`. No token is needed: both repos are public.
 3. Run `npm test`, and `npx vsce ls` to see what the `.vsix` would contain.
 4. Commit `package.json` and `vendor/vault/` together.
@@ -83,6 +83,7 @@ activation, and making it loads nothing.
 - **The views call rules.cjs in the extension host.** `rules.cjs` is CommonJS and the webview pages load no bundle,
   so the Agent Vault view (`src/vaultView.ts`, `src/vaultItems.ts`) groups and orders the rows with
   `AgentVaultHost.rules()` (`boardColumns`, `isClosed`) and posts them ready to draw. Its ready set comes from
-  `AgentVaultHost.ready()` alone, so core's `VaultService.prime` can replace that one method when the bundle has it.
+  `AgentVaultHost.ready()` alone, so core's `VaultService.prime` (in the bundle since v0.11.0) can replace that one
+  method.
 - **Synced folders.** The host calls `useSyncedRoots` with the `OneDrive`, `OneDriveCommercial` and
   `OneDriveConsumer` environment variables, so a later attach can link a OneDrive file rather than copy it.
