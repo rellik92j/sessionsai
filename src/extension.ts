@@ -328,8 +328,8 @@ export function activate(context: vscode.ExtensionContext): void {
   const vault = new VaultInjection(context, logChat);
   const transcripts = new TranscriptPanels(context.extensionUri, hasClaudeCode, model, composerTarget, {
     vaultServer: {
-      inline: () => vault.inline(),
-      record: (id, rec) => vault.record(id, rec),
+      inline: (opts) => vault.inline(opts),
+      record: (id, rec) => void vault.record(id, rec),
       lookup: (id) => vault.lookup(id),
     },
     rememberTarget: (s, target) => void context.globalState?.update(composerKey(s), target),
@@ -750,7 +750,7 @@ export function activate(context: vscode.ExtensionContext): void {
       vault.unsafePath(file.path, unsafe);
       return undefined;
     }
-    vault.record(session.id, file.record);
+    void vault.record(session.id, file.record);
     const command = config().get<string>('claudeCommand', 'claude') || 'claude';
     return resumeLineWithConfig(command, file.path, session.id);
   };
@@ -766,7 +766,7 @@ export function activate(context: vscode.ExtensionContext): void {
       return { lead: [] };
     }
     const id = sessionId ?? randomUUID();
-    vault.record(id, file.record);
+    void vault.record(id, file.record);
     return { lead: mcpConfigArgs(file.path), sessionId: sessionId ? undefined : id };
   };
 

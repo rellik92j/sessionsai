@@ -1,5 +1,5 @@
 import { randomBytes } from 'crypto';
-import { readFileSync, statSync } from 'fs';
+import { readdirSync, readFileSync, statSync } from 'fs';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import * as vscode from 'vscode';
@@ -16,13 +16,22 @@ import {
   VAULT_FOLDER_SETTING,
   vaultFolderProblem,
   vaultFolderState,
+  VAULT_RECORDS_MAX,
   VaultServerRecord,
   withVaultRecord,
 } from './vaultServer';
 
 const CONFIG = 'claudeSessions';
-/** Where the sessions started with the server are remembered (globalState), for Session details in every window. */
+/**
+ * Where SA-430's first build remembered the sessions started with the server (globalState). Only read now, for records
+ * written before SA-447: an extension's globalState is one value each window writes whole, so two windows recording at
+ * once could lose one window's record.
+ */
 const RECORDS_KEY = 'agentVault.sessions';
+/** The folder under the extension's global storage with one record file per session, `<id>.json` (SA-447). */
+const RECORDS_DIR = 'agent-vault-sessions';
+/** A session id a record file may be named after: no separators, dots or anything else a path could act on. */
+const RECORD_ID = /^[A-Za-z0-9_-]{1,128}$/;
 /** Folders with no PROTOCOL.md the user chose Use It for (globalState), so they are not asked about again. */
 const PERSONAL_OK_KEY = 'agentVault.personalOk';
 /** A config file another window wrote this recently is never pruned: a claude it started may not have read it yet. */
@@ -68,10 +77,13 @@ export class VaultInjection {
     return { on: c.get<boolean>(GIVE_TO_SESSIONS_SETTING, false) === true, folder: (c.get<string>(VAULT_FOLDER_SETTING, '') ?? '').trim() };
   }
 
-  /** Says `text` in a warning once per window for `key`, with a button to the settings; logs it every time. */
-  private sayOnce(key: string, text: string): void {
+  /**
+   * Says `text` in a warning once per window for `key`, with a button to the settings; logs it every time. `quiet`
+   * (keep-warm pings, which nobody is watching) only logs.
+   */
+  private sayOnce(key: string, text: string, quiet = false): void {
     this.log(`Agent vault server: not given to this process. ${text}`);
-    if (this.said.has(key)) {
+    if (quiet || this.said.has(key)) {
       return;
     }
     this.said.add(key);
@@ -132,10 +144,10 @@ export class VaultInjection {
   }
 
   /** The value for `folder`, which has passed the checks; undefined, after saying why, when the bundle is missing. */
-  private build(folder: string): VaultInjectionValue | undefined {
+  private build(folder: string, quiet = false): VaultInjectionValue | undefined {
     const serverPath = path.join(this.context.extensionUri.fsPath, BUNDLED_SERVER_PATH);
     if (!probe.isFile(serverPath)) {
-      this.sayOnce(`no-server`, `The bundled server is missing from the extension (${serverPath}).`);
+      this.sayOnce(`no-server`, `The bundled server is missing from the extension (${serverPath}).`, quiet);
       return undefined;
     }
     const v = this.embedVersion();
@@ -149,31 +161,38 @@ export class VaultInjection {
    * The value now, or 'ask' for a vault with no PROTOCOL.md not yet confirmed (the question is asked, and nothing is
    * given until it is answered Use It), or undefined.
    */
-  private resolve(): VaultInjectionValue | { ask: string } | undefined {
+  private resolve(quiet = false): VaultInjectionValue | { ask: string } | undefined {
     const { on, folder } = this.settings();
     if (!on) {
       return undefined;
     }
     const state = vaultFolderState(folder, probe);
     if (state === 'ok' || (state === 'no-protocol' && this.personalOk(folder))) {
-      return this.build(folder);
+      return this.build(folder, quiet);
     }
     if (state === 'no-protocol') {
       return { ask: folder };
     }
-    this.sayOnce(`${state}:${folderKey(folder || '.')}`, vaultFolderProblem(state, folder) ?? '');
+    this.sayOnce(`${state}:${folderKey(folder || '.')}`, vaultFolderProblem(state, folder) ?? '', quiet);
     return undefined;
   }
 
   /**
    * For Chat here and keep-warm, which start their process at once: a vault waiting for the personal-vault question
    * gets nothing this time, and the question is asked meanwhile.
+   *
+   * `quiet` is for keep-warm pings (SA-447), which nobody is watching: they get only what needs no question (an agent
+   * vault, or a folder already confirmed with Use It) and never open the modal or a warning. Anything else is logged,
+   * and the ping gets nothing.
    */
-  inline(): VaultInjectionValue | undefined {
-    const r = this.resolve();
+  inline(opts?: { quiet?: boolean }): VaultInjectionValue | undefined {
+    const quiet = opts?.quiet === true;
+    const r = this.resolve(quiet);
     if (r && 'ask' in r) {
       this.log(`Agent vault server: not given to this process until ${r.ask} is confirmed (it has no PROTOCOL.md).`);
-      void this.askPersonal(r.ask);
+      if (!quiet) {
+        void this.askPersonal(r.ask);
+      }
       return undefined;
     }
     return r;
@@ -252,14 +271,97 @@ export class VaultInjection {
     }
   }
 
-  record(id: string, rec: Partial<VaultServerRecord>): void {
-    const all = this.context.globalState?.get<Record<string, VaultServerRecord>>(RECORDS_KEY);
-    void this.context.globalState?.update(RECORDS_KEY, withVaultRecord(all && typeof all === 'object' ? all : undefined, id, rec));
+  /** This window's records, oldest first: what it recorded or read, so a lookup right after a record sees it. */
+  private readonly records = new Map<string, VaultServerRecord>();
+  /** This window's record writes, one after another, so a status never lands before the start it belongs to. */
+  private writes: Promise<void> = Promise.resolve();
+
+  private recordsDir(): string | undefined {
+    const storage = this.context.globalStorageUri?.fsPath;
+    return storage ? path.join(storage, RECORDS_DIR) : undefined;
   }
 
-  lookup(id: string): VaultServerRecord | undefined {
-    const all = this.context.globalState?.get<Record<string, VaultServerRecord>>(RECORDS_KEY);
-    const r = all && typeof all === 'object' ? all[id] : undefined;
-    return r && typeof r.version === 'string' && typeof r.folder === 'string' && typeof r.at === 'number' ? r : undefined;
+  private remember(id: string, r: VaultServerRecord): void {
+    this.records.delete(id);
+    this.records.set(id, r);
+    if (this.records.size > VAULT_RECORDS_MAX) {
+      this.records.delete(this.records.keys().next().value as string);
+    }
   }
+
+  /** Session `id`'s record from its file, or else from the globalState list SA-430 wrote; undefined when neither has one. */
+  private stored(id: string): VaultServerRecord | undefined {
+    const dir = this.recordsDir();
+    if (dir && RECORD_ID.test(id)) {
+      try {
+        const r = validRecord(JSON.parse(readFileSync(path.join(dir, `${id}.json`), 'utf8')));
+        if (r) {
+          return r;
+        }
+      } catch {
+        // No file, or an unreadable one: fall back to the old list.
+      }
+    }
+    const all = this.context.globalState?.get<Record<string, VaultServerRecord>>(RECORDS_KEY);
+    return validRecord(all && typeof all === 'object' ? all[id] : undefined);
+  }
+
+  /**
+   * Remembers that session `id` was started with the server, or the server's status its chat's `init` reported. Each
+   * session has a file of its own under the extension's global storage (SA-447), so windows recording different
+   * sessions at the same moment never write the same file and no window's record is lost. Resolves once it is written.
+   */
+  record(id: string, rec: Partial<VaultServerRecord>): Promise<void> {
+    const before = this.records.get(id) ?? this.stored(id);
+    const merged = withVaultRecord(before ? { [id]: before } : undefined, id, rec)[id];
+    if (!merged) {
+      // A status for a session never recorded: nothing to attach it to.
+      return this.writes;
+    }
+    this.remember(id, merged);
+    const dir = this.recordsDir();
+    if (!dir || !RECORD_ID.test(id)) {
+      return this.writes;
+    }
+    this.writes = this.writes.then(async () => {
+      const file = path.join(dir, `${id}.json`);
+      const tmp = `${file}.${randomBytes(4).toString('hex')}.tmp`;
+      try {
+        await fs.mkdir(dir, { recursive: true });
+        await fs.writeFile(tmp, JSON.stringify(this.records.get(id) ?? merged), 'utf8');
+        await fs.rename(tmp, file);
+        await this.pruneRecords(dir);
+      } catch (err) {
+        await fs.rm(tmp, { force: true }).catch(() => undefined);
+        this.log(`Agent vault server: the record for session ${id} could not be written: ${(err as Error).message}`);
+      }
+    });
+    return this.writes;
+  }
+
+  /** Keeps the newest VAULT_RECORDS_MAX record files; the oldest go first. */
+  private async pruneRecords(dir: string): Promise<void> {
+    const names = readdirSync(dir).filter((n) => n.endsWith('.json'));
+    if (names.length <= VAULT_RECORDS_MAX) {
+      return;
+    }
+    const aged = names.map((n) => ({ n, at: statSync(path.join(dir, n), { throwIfNoEntry: false })?.mtimeMs ?? 0 }));
+    aged.sort((a, b) => b.at - a.at);
+    for (const { n } of aged.slice(VAULT_RECORDS_MAX)) {
+      await fs.rm(path.join(dir, n), { force: true }).catch(() => undefined);
+    }
+  }
+
+  /** What was remembered about session `id`, in this window or another, for Session details. */
+  lookup(id: string): VaultServerRecord | undefined {
+    // Read from disk when this window has not recorded it: another window may have since.
+    return this.records.get(id) ?? this.stored(id);
+  }
+}
+
+function validRecord(r: unknown): VaultServerRecord | undefined {
+  const v = r as VaultServerRecord | undefined;
+  return v && typeof v === 'object' && typeof v.version === 'string' && typeof v.folder === 'string' && typeof v.at === 'number'
+    ? v
+    : undefined;
 }

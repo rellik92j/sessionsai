@@ -987,9 +987,10 @@ export interface VaultServerHooks {
   /**
    * For a Claude Code process starting now: the inline `--mcp-config` JSON and what to remember about it, or undefined
    * when it gets none (the switch is off, or the folder is not an agent vault yet, which this says once). Asked at each
-   * start, so a changed setting applies to the next process.
+   * start, so a changed setting applies to the next process. `quiet` (keep-warm pings) never asks or warns: it gets
+   * only what an earlier start already allowed, and logs otherwise.
    */
-  inline(): { json: string; record: Omit<VaultServerRecord, 'status'> } | undefined;
+  inline(opts?: { quiet?: boolean }): { json: string; record: Omit<VaultServerRecord, 'status'> } | undefined;
   /** Remembers that session `id` was started with the server, or the server's status its chat's `init` reported. */
   record(id: string, rec: Partial<VaultServerRecord>): void;
   /** What was remembered about session `id`, for Session details. */
@@ -1313,9 +1314,10 @@ export class TranscriptPanels {
         const s = this.model.find(id);
         return s ? chatLaunch(s) : { error: 'The session is no longer there.' };
       },
-      // The same agent vault server as the session's chat gets, only while it gets one (SA-430).
+      // The same agent vault server as the session's chat gets, only while it gets one (SA-430). Quiet: a ping nobody
+      // is watching never opens the personal-vault question or a warning (SA-447).
       startArgs: () => {
-        const inline = this.hooks.vaultServer?.inline();
+        const inline = this.hooks.vaultServer?.inline({ quiet: true });
         return inline ? mcpConfigArgs(inline.json) : [];
       },
       spawn: (exe, args, cwd) => {

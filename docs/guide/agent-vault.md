@@ -30,6 +30,8 @@ SessionsAI checks the folder before every start. If it is not given the server, 
 - The folder is not a vault: it has no `items` folder.
 - The vault has no `PROTOCOL.md`, so it may be your personal vault rather than an agent vault. SessionsAI asks before it gives such a vault to sessions, and remembers **Use It** for that folder.
 
+**Keep prompt cache warm** never asks or warns: its refreshes get the server only when a chat start would get it without a question, and otherwise go without it. The reason is written to the **SessionsAI Chat** output channel.
+
 ## Turning it off
 
 Turn off `claudeSessions.agentVault.giveToSessions`, or empty `claudeSessions.agentVault.folder`. The next process started gets no server; a Chat here chat that is already running keeps its own until its process ends.
