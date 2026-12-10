@@ -3907,7 +3907,14 @@ const KEYBOARD_SCENARIOS = [
       await waitForKeyboard(ctx, () => transcript(ctx), 'the transcript page to have the keyboard', Date.now());
       const splitBefore = await splitButton(ctx);
       assert(splitBefore === 'Split Editor Right', `before the switch the split button is ${splitBefore}`);
+      // Every time the title bar's menu takes the keyboard, however briefly: none is a flash of "File" on return.
+      await ctx.page.evaluate(() => {
+        window.__e2eMenubarFocus = [];
+        document.addEventListener('focusin', (e) => e.target.closest?.('.menubar') && window.__e2eMenubarFocus.push(e.target.className), true);
+      });
       await leaveWindowAndReturn(ctx, { altHeld: true, frame: () => transcript(ctx) });
+      const flashed = await ctx.page.evaluate(() => window.__e2eMenubarFocus);
+      assert(flashed.length === 0, `the menu bar took the keyboard on return with Alt held: ${JSON.stringify(flashed)}`);
       // VS Code saw Alt come up: no key has been pressed since, and its split button is not stuck on its Alt command.
       const splitAfter = await splitButton(ctx);
       assert(splitAfter === 'Split Editor Right', `after the switch with Alt held VS Code still thinks Alt is down: the split button is ${splitAfter}`);
@@ -3994,7 +4001,75 @@ const KEYBOARD_SCENARIOS = [
       assert(!(await (await transcript(ctx)).evaluate(() => document.hasFocus())), 'the transcript page took the keyboard from the other editor');
     },
   },
+  {
+    // Straight after an alt-held return the user moves the keyboard in the workbench (to the activity bar here), and it
+    // stays there (SA-416): nothing in the page takes it back, with the title bar's Alt focus on (the default) or off
+    // (`window.customMenuBarAltFocus`, where the late Alt release never moves the keyboard at all).
+    name: 'window-return-then-workbench-focus',
+    prompt: 'E2E move the keyboard in the workbench straight after a window switch',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      const check = async (what) => {
+        await (await transcript(ctx)).focus('#composer-input');
+        await waitForKeyboard(ctx, () => transcript(ctx), 'the transcript page to have the keyboard', Date.now());
+        let moved;
+        await leaveWindowAndReturn(ctx, { altHeld: true, frame: () => transcript(ctx), afterRelease: async () => (moved = await focusActivityBar(ctx)) });
+        assert(moved, `${what}: the activity bar did not take the keyboard straight after the return (${await workbenchActive(ctx)})`);
+        await new Promise((r) => setTimeout(r, 800));
+        const active = await workbenchActive(ctx);
+        assert(await ctx.page.evaluate(() => !!document.activeElement?.closest('.part.activitybar')), `${what}: the keyboard moved to the activity bar went to ${active}`);
+        assert(!(await (await transcript(ctx)).evaluate(() => document.hasFocus())), `${what}: the transcript page took the keyboard back from the activity bar`);
+        const split = await splitButton(ctx);
+        assert(split === 'Split Editor Right', `${what}: VS Code still thinks Alt is down, the split button is ${split}`);
+      };
+      await check('with the title bar taking Alt');
+      await withMenuBarAltFocus(ctx, false, () => check('with window.customMenuBarAltFocus off'));
+    },
+  },
 ];
+
+/** Gives the keyboard to the activity bar's first item, as a click on it does; true once it has it. */
+const focusActivityBar = (ctx) =>
+  ctx.page.evaluate(() => {
+    const item = document.querySelector('.part.activitybar li.action-item');
+    item?.focus();
+    return !!item && document.activeElement === item;
+  });
+
+/**
+ * Runs `fn` with the user setting `window.customMenuBarAltFocus` at `value`, then removes it again. VS Code has read the
+ * change once a lone Alt pressed in the transcript page focuses the menu bar or not, as the value says.
+ */
+async function withMenuBarAltFocus(ctx, value, fn) {
+  const file = path.join(ctx.s.userData, 'User', 'settings.json');
+  const set = async (v) => {
+    const settings = JSON.parse(readFileSync(file, 'utf8'));
+    if (v === undefined) delete settings['window.customMenuBarAltFocus'];
+    else settings['window.customMenuBarAltFocus'] = v;
+    writeFileSync(file, JSON.stringify(settings, null, 2));
+    const want = v ?? true;
+    await waitFor(
+      `VS Code to read window.customMenuBarAltFocus = ${want}`,
+      async () => {
+        await (await transcript(ctx)).focus('#composer-input');
+        await ctx.page.keyboard.press('Alt');
+        await new Promise((r) => setTimeout(r, 200));
+        const menu = /menubar/.test((await workbenchActive(ctx)) ?? '');
+        if (menu) await ctx.page.keyboard.press('Escape');
+        return menu === want;
+      },
+      30_000,
+      500,
+    );
+  };
+  await set(value);
+  try {
+    await fn();
+  } finally {
+    await set(undefined);
+  }
+}
 
 const SCENARIOS = [
   ...QUEUED_SCENARIOS,

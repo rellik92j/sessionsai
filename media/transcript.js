@@ -2743,40 +2743,36 @@
 
   // Alt-tab away and back (SA-416): VS Code's webview host hands every key on to the workbench, which saw the Alt go
   // down as the window was left. The Alt coming up after the return completes a lone Alt press for the workbench, and
-  // its title bar's menu takes the keyboard from the page. That release still has to reach the workbench: held back, VS
-  // Code would go on thinking Alt is down (its toolbars would show and run their Alt commands, Split Editor Down for
-  // Split Editor Right) until the next key. And the page cannot make the workbench see anything else first, since it
-  // drops key events a script made. So the release goes on, and when the page then loses the keyboard straight away, it
-  // takes it back to where it was; the menu bar lets go once it loses the focus. A release whose press the page saw
-  // (Alt pressed and released in the page) is left alone, so Alt still focuses the menu bar, and a chord (Alt+key) is
-  // untouched. A key or a click in the page before the blur means the user has moved on, and nothing is taken back.
+  // its title bar's menu took the keyboard from the page. The release itself has to reach the workbench, or VS Code
+  // goes on thinking Alt is down (its toolbars show and run their Alt commands, Split Editor Down for Split Editor Right)
+  // until the next key. What makes it a lone Alt press is that no other key went down between the press and the
+  // release; the workbench forgets the press on any key down. So just before such a late release goes on, the page
+  // hands the workbench a key down of no key at all, with Alt held (the host passes on key events a script makes in an
+  // extension's webview): the press is forgotten, the release clears Alt, and the menu bar stays as it was. Nothing
+  // takes the keyboard anywhere, so whatever the user does next in the workbench is left alone. A release whose press
+  // the page saw (Alt pressed and released in the page) is untouched, so a lone Alt still focuses the menu bar, and a
+  // chord (Alt+key) is untouched.
   {
-    // How long after a late Alt release losing the keyboard still counts as the menu bar taking it.
-    const ALT_ECHO_MS = 400;
     let altDown = false;
-    let echo = null;
     window.addEventListener('focus', () => (altDown = false));
-    window.addEventListener('blur', () => {
-      altDown = false;
-      const was = echo;
-      echo = null;
-      if (!was || Date.now() - was.at > ALT_ECHO_MS) return;
-      setTimeout(() => {
-        if (document.hasFocus()) return;
-        window.focus();
-        if (was.el && was.el !== document.body && was.el.isConnected && !was.el.disabled) was.el.focus({ preventScroll: true });
-      }, 0);
-    });
-    window.addEventListener('keydown', (e) => {
-      echo = null;
-      if (e.key === 'Alt') altDown = true;
-    }, true);
-    window.addEventListener('pointerdown', () => (echo = null), true);
-    window.addEventListener('keyup', (e) => {
-      if (e.key !== 'Alt') return;
-      echo = altDown ? null : { at: Date.now(), el: document.activeElement };
-      altDown = false;
-    }, true);
+    window.addEventListener('blur', () => (altDown = false));
+    window.addEventListener(
+      'keydown',
+      (e) => {
+        if (e.isTrusted && e.key === 'Alt') altDown = true;
+      },
+      true,
+    );
+    window.addEventListener(
+      'keyup',
+      (e) => {
+        if (!e.isTrusted || e.key !== 'Alt') return;
+        const late = !altDown;
+        altDown = false;
+        if (late) window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Unidentified', altKey: true }));
+      },
+      true,
+    );
   }
 
   let zoomBadge;
