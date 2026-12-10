@@ -712,6 +712,8 @@ function rewindConversation(requestId, target, lastSeen) {
     reply({ rewound: false, prefillText: null, precedingAssistantUuid: null, error, reason });
   };
   if (busy || turn) return refuse('turn_running', 'turn running');
+  // A turn waiting to start (a stopped agent's, a report's) refuses it too, as Claude Code 2.1.340 does (SA-421).
+  if (queue.length) return refuse('commands_queued', 'commands queued');
   const records = readFileSync(logFile, 'utf8')
     .split('\n')
     .flatMap((l) => {
@@ -745,6 +747,20 @@ function rewindConversation(requestId, target, lastSeen) {
   // The marker's cutUuid is the cut record's own uuid: for a mid-turn prompt, the attachment's, not the source_uuid.
   appendFileSync(logFile, JSON.stringify({ type: 'last-prompt', lastPrompt: prefillText, leafUuid: lastUuid, explicit: true, rewound: true, cutUuid: cut.uuid, sessionId }) + '\n');
   note('rewind-conversation', { target, lastSeen: lastSeen ?? null, rewound: true, removed: removed.length, midTurn: !!queued, cutUuid: cut.uuid });
+  // Background agents launched in the cut turns are stopped, as Claude Code 2.1.340 stops them (SA-421): their task
+  // events, their own log as a stopped run's, and nothing in the main log, no turn. Background shells launched there,
+  // and anything launched before the target, run on.
+  for (const r of records.slice(at)) {
+    const agentId = r.type === 'user' && r.toolUseResult?.status === 'async_launched' ? r.toolUseResult.agentId : undefined;
+    const stop = agentId ? stoppable.get(agentId) : undefined;
+    if (!stop) continue;
+    stoppable.delete(agentId);
+    out({ type: 'system', subtype: 'task_updated', task_id: agentId, patch: { status: 'killed' }, uuid: randomUUID(), session_id: sessionId });
+    out({ type: 'system', subtype: 'task_notification', task_id: agentId, status: 'stopped', summary: 'Agent was stopped', uuid: randomUUID(), session_id: sessionId });
+    out({ type: 'system', subtype: 'background_tasks_changed', tasks: [...shells].map(([id, s]) => ({ task_id: id, task_type: 'local_bash', description: s.description })), uuid: randomUUID(), session_id: sessionId });
+    note('rewind-stopped-agent', { agentId });
+    stop(true);
+  }
   reply({ rewound: true, targetMessageUuid: target, prefillText, precedingAssistantUuid: lastUuid, removedUserMessageUuids: removed, firstRemovedUuids: [target], lastKeptUuids: lastUuid ? [lastUuid] : [] });
 }
 
@@ -1888,9 +1904,14 @@ async function messageableAgentReply(started, n, quick) {
     { log: { toolUseResult: { status: 'async_launched', agentId } }, out: { tool_use_result: { status: 'async_launched', agentId } } },
   );
   launched();
-  // stop_task (SA-280) stops it where it is; the main session then runs a turn by itself to say so (stoppedTurn).
+  // stop_task (SA-280) stops it where it is; the main session then runs a turn by itself to say so (stoppedTurn). A
+  // conversation rewind that cuts its launch stops it `silent`ly (SA-421): no turn, nothing in the main log.
   let stopped = false;
-  stoppable.set(agentId, () => (stopped = true));
+  let silent = false;
+  stoppable.set(agentId, (quiet) => {
+    stopped = true;
+    silent = !!quiet;
+  });
   const wait = async () => {
     for (let waited = 0; waited < MESSAGEABLE_STEP_MS && !stopped; waited += 100) {
       await sleep(100);
@@ -1900,7 +1921,8 @@ async function messageableAgentReply(started, n, quick) {
   const stop = () => {
     writeStopped(sidechain, current, path.join(dir, `agent-${agentId}.meta.json`));
     inbox.delete(agentId);
-    note('subagent-stopped', { agentId });
+    note('subagent-stopped', { agentId, ...(silent ? { byRewind: true } : {}) });
+    if (silent) return;
     queue.push({ stoppedNote: { agentId, toolUseId, description } });
     void pump();
   };

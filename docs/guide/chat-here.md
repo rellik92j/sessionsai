@@ -122,7 +122,13 @@ Rewind is greyed out, and its tooltip says why, while:
 - the session is open in a terminal (use `/rewind` there) or in another Claude Code process.
 - another rewind is under way. Messages you send meanwhile stay in the box.
 
-Background subagents or shells that are still running don't stop a rewind. The dialog says they are still running: their results reach the conversation after the rewind. With Remote Control on, the claude.ai page may need a reload to show the rewind.
+Background subagents or shells that are still running don't stop a rewind. The dialog says what happens to each of them:
+
+- **Agents started since the prompt** are stopped by Claude Code when the conversation goes back. They don't report back, and the notice above the message box no longer lists them. **Code Only** leaves them running.
+- **Shells started since the prompt** (a watcher, a dev server) keep running. When one ends, its result reaches a Claude that no longer knows it started it. The dialog then also offers **Stop Them and Rewind**: it stops those shells, as each one's own **Stop** does, and then rewinds as the first button would (**Conversation and Code** when it's offered, otherwise **Conversation Only**). If the rewind still can't go after the stops, the chat says so and the conversation and files stay as they were.
+- **Agents and shells started before the prompt** keep running, and their results reach the rewound conversation. **Stop Them and Rewind** doesn't stop them. Use their own **Stop** if you want them gone.
+
+Files a background task changes after a rewind are not put back by it. With Remote Control on, the claude.ai page may need a reload to show the rewind.
 
 Typing `/rewind` in the message box doesn't rewind: Claude Code doesn't run it outside a terminal. It stays in the box, and the chat says to use the Rewind button on a prompt.
 

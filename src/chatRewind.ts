@@ -20,6 +20,22 @@ export const REWIND_BOTH = 'Conversation and Code';
 export const REWIND_CONVERSATION = 'Conversation Only';
 /** Only the files go back (SA-330): the conversation, the transcript and the message box stay as they are. */
 export const REWIND_CODE = 'Code Only';
+/**
+ * Stops the background tasks started in the turns the rewind cuts that Claude Code leaves running, then rewinds as the
+ * first button does (SA-421). Offered only when there are some.
+ */
+export const REWIND_STOP_FIRST = 'Stop Them and Rewind';
+
+/**
+ * The session's background tasks still running when Rewind is pressed, by what a conversation rewind does to them
+ * (SA-421, docs/dev/rewind-and-checkpoints.md): those started in the turns it cuts are agents, which Claude Code stops
+ * itself, or shells, which it leaves running; those started before the prompt keep running.
+ */
+export interface RewindBackground {
+  cutAgents: number;
+  cutShells: number;
+  kept: number;
+}
 
 /** What the message box says when `/rewind` is typed in it (SA-330): Claude Code does not run it here. */
 export const REWIND_COMMAND_NOTICE = 'Use the Rewind button on a prompt to rewind here.';
@@ -62,8 +78,9 @@ const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? o
 /**
  * The confirm for a rewind (a VS Code modal): the question, its detail, and the buttons offered, the default first.
  * Conversation and Code is offered only when the dry run says the files can go back and some changed; otherwise only
- * Conversation Only, with the reason in the detail. `background`: subagents and shells of the session still running,
- * whose results land after the rewind.
+ * Conversation Only, with the reason in the detail. `background`: the session's background tasks still running
+ * (SA-421): the detail says which Claude Code stops, which keep running, and where their results go. With shells
+ * started in the cut turns, Stop Them and Rewind is offered last; it rewinds as the first button does (`stopThen`).
  *
  * `dry` undefined: a prompt taken into a running turn (SA-408). It has no file checkpoint of its own, so no dry run is
  * made and only Conversation Only is offered, with why.
@@ -72,8 +89,8 @@ export function rewindConfirm(
   prompt: string,
   dry: RewindFilesReply | undefined,
   folder: string | undefined,
-  background = 0,
-): { message: string; detail: string; buttons: string[] } {
+  background: RewindBackground = { cutAgents: 0, cutShells: 0, kept: 0 },
+): { message: string; detail: string; buttons: string[]; stopThen?: string } {
   const first = prompt.trim().split(/\r?\n/)[0] ?? '';
   const quote = first.length > MAX_QUOTE ? `${first.slice(0, MAX_QUOTE - 1)}…` : first;
   const lines: string[] = [];
@@ -105,10 +122,62 @@ export function rewindConfirm(
       dry.canRewind ? 'Claude changed no files since this prompt.' : noCodeReason(dry.error),
     );
   }
-  if (background > 0) {
-    lines.push('', `${plural(background, 'background task')} of this session ${background === 1 ? 'is' : 'are'} still running: ${background === 1 ? 'its result lands' : 'their results land'} after the rewind.`);
+  const buttons = code ? [REWIND_BOTH, REWIND_CONVERSATION, REWIND_CODE] : [REWIND_CONVERSATION];
+  const stopThen = background.cutShells > 0 ? buttons[0] : undefined;
+  lines.push(...backgroundLines(background, dry ? 'prompt' : 'message', code, stopThen));
+  if (stopThen) {
+    buttons.push(REWIND_STOP_FIRST);
   }
-  return { message: dry ? 'Rewind to before this prompt?' : 'Rewind to before this message?', detail: lines.join('\n'), buttons: code ? [REWIND_BOTH, REWIND_CONVERSATION, REWIND_CODE] : [REWIND_CONVERSATION] };
+  return {
+    message: dry ? 'Rewind to before this prompt?' : 'Rewind to before this message?',
+    detail: lines.join('\n'),
+    buttons,
+    ...(stopThen ? { stopThen } : {}),
+  };
+}
+
+/**
+ * The confirm's lines about background tasks still running (SA-421), as the probe found Claude Code treats them
+ * (docs/dev/rewind-and-checkpoints.md): agents started in the cut turns are stopped by the conversation rewind, shells
+ * started there run on and report to a Claude that no longer knows them, and tasks started before the prompt run on and
+ * report to the rewound conversation. `what`: "prompt", or "message" for one taken into a running turn; `code`: Code
+ * Only is offered; `stopThen`: the rewind Stop Them and Rewind does, when it is offered.
+ */
+function backgroundLines(b: RewindBackground, what: string, code: boolean, stopThen: string | undefined): string[] {
+  const lines: string[] = [];
+  const is = (n: number, one: string, many: string) => (n === 1 ? one : many);
+  if (b.cutAgents > 0) {
+    const it = is(b.cutAgents, 'it', 'them');
+    lines.push(
+      `Claude Code stops the ${plural(b.cutAgents, 'background agent')} started since this ${what} when the conversation goes back.${code ? ` Code Only leaves ${it} running.` : ''}`,
+    );
+  }
+  if (b.cutShells > 0) {
+    const n = b.cutShells;
+    const it = is(n, 'it', 'them');
+    const kind = stopThen === REWIND_BOTH ? 'the conversation and code' : 'the conversation';
+    lines.push(
+      `${plural(n, 'background shell')} started since this ${what} ${is(n, 'keeps', 'keep')} running after the rewind, and ${is(n, 'reports', 'report')} to a Claude that no longer knows about ${it}. ${REWIND_STOP_FIRST} stops ${it} first, then rewinds ${kind}.`,
+    );
+  }
+  if (b.kept > 0) {
+    lines.push(
+      `${plural(b.kept, 'background task')} started before this ${what} ${is(b.kept, 'keeps', 'keep')} running, and ${is(b.kept, 'its result goes', 'their results go')} to the rewound conversation.`,
+    );
+  }
+  if (code && (b.cutShells > 0 || b.kept > 0 || b.cutAgents > 0)) {
+    lines.push('Files a background task changes after the rewind are not put back.');
+  }
+  return lines.length ? ['', ...lines] : [];
+}
+
+/**
+ * What the chat says when Stop Them and Rewind stopped the tasks but the rewind could not go (SA-421): `stopped` tasks
+ * were stopped, and the conversation and files are as they were.
+ */
+export function stopFirstRefusal(stopped: number, why: string): string {
+  const reason = why.trim().replace(/\.?\s*$/, '.');
+  return `${stopped ? `Stopped ${plural(stopped, 'background shell')}, but the rewind` : 'The rewind'} could not go: ${reason} The conversation and files are as they were.`;
 }
 
 /**

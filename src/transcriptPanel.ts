@@ -50,12 +50,14 @@ import {
   REWIND_CODE,
   REWIND_COMMAND_NOTICE,
   REWIND_ELSEWHERE_REASON,
+  REWIND_STOP_FIRST,
   REWIND_TERMINAL_REASON,
   REWIND_TITLE,
   rewindCodeNotice,
   rewindConfirm,
   rewindDoneNotice,
   rewoundImages,
+  stopFirstRefusal,
 } from './chatRewind';
 import { hoverDelay, hoverDelayAttr } from './tooltips';
 import { ReduceMotion, reduceMotionClass, reduceMotionSetting } from './motion';
@@ -124,7 +126,7 @@ import {
   toDurationId,
   usd,
 } from './keepWarmView';
-import { LiveProcess, liveProc, LiveSessions, LiveTaskProgress, liveTasks, liveWarning, readRunningTasks, renderLiveNotice, RunningTask, SessionLive, settleWaitingFromDisk, tasksOf, trackTasks, unorphaned, whereLive } from './liveSessions';
+import { LiveProcess, liveProc, LiveSessions, LiveTaskProgress, liveTasks, liveWarning, readRunningTasks, renderLiveNotice, RunningTask, SessionLive, settleWaitingFromDisk, tasksLaunchedFrom, tasksOf, trackTasks, unorphaned, whereLive } from './liveSessions';
 import { launchFolder } from './launchFolder';
 import { changeCounts, editChange, renderChange } from './lineDiff';
 import { canOpenEditDiff, changesByFile, editDiffCalls, editDiffTitle, readEditSides, readWholeChange, readWholeChanges, wholeChangeTitle } from './loggedEdits';
@@ -3261,7 +3263,9 @@ export class TranscriptPanels {
    * box. Code Only (SA-330) sends only the files' request and leaves the conversation and the box alone. Refused,
    * with the reason in the chat, when it cannot go (rewindState), also when that changed between the confirm and the
    * request (ClaudeChat checks again before writing). `midTurn`: a prompt taken into a running turn (SA-408), which has
-   * no file checkpoint, so no dry run is made and the confirm offers Conversation Only.
+   * no file checkpoint, so no dry run is made and the confirm offers Conversation Only. With background shells started
+   * in the turns the rewind cuts, Stop Them and Rewind (SA-421) stops them first, then rewinds as the first button does;
+   * if the rewind still can't go, the chat says so and the conversation stays as it was.
    */
   private async chatRewind(tab: TranscriptTab, uuid: string, seen: string | undefined, prompt: string, imageIds: unknown, midTurn = false): Promise<void> {
     const state = this.rewindState(tab);
@@ -3298,12 +3302,41 @@ export class TranscriptPanels {
         chat.rewindNotice(`Can't rewind now: ${now}.`, 'error');
         return;
       }
-      const background = unorphaned(tab.tasks ?? [], this.holders(tab.session)).length;
-      const ask = rewindConfirm(prompt, dry, tab.session.cwd, background);
-      e2eRecord({ event: 'rewind', session: tab.session.id, phase: 'confirm', buttons: ask.buttons, files: dry?.filesChanged.length ?? 0, canRewind: dry?.canRewind ?? false, midTurn });
-      const pick = await vscode.window.showWarningMessage(ask.message, { modal: true, detail: ask.detail }, ...ask.buttons);
-      if (!pick || tab.disposed) {
+      // The background tasks still running, by what a conversation rewind does to them (SA-421): those launched in the
+      // turns it cuts are found on the log's branch from this prompt on.
+      const running = unorphaned(tab.tasks ?? [], this.holders(tab.session));
+      const cutIds = running.length ? tasksLaunchedFrom(await fs.readFile(tab.session.filePath, 'utf8').catch(() => ''), uuid) : new Set<string>();
+      if (tab.disposed) {
         return;
+      }
+      const cut = running.filter((t) => cutIds.has(t.id));
+      const cutShells = cut.filter((t) => t.kind === 'shell');
+      const background = { cutAgents: cut.length - cutShells.length, cutShells: cutShells.length, kept: running.length - cut.length };
+      const ask = rewindConfirm(prompt, dry, tab.session.cwd, background);
+      e2eRecord({ event: 'rewind', session: tab.session.id, phase: 'confirm', buttons: ask.buttons, files: dry?.filesChanged.length ?? 0, canRewind: dry?.canRewind ?? false, midTurn, background });
+      const asked = await vscode.window.showWarningMessage(ask.message, { modal: true, detail: ask.detail }, ...ask.buttons);
+      if (!asked || tab.disposed) {
+        return;
+      }
+      let pick = asked;
+      let stopped: number | undefined;
+      if (asked === REWIND_STOP_FIRST && ask.stopThen) {
+        // Stop Them and Rewind (SA-421): the shells from the cut turns are stopped as each one's own Stop does, then the
+        // rewind goes as the first button's, once Claude Code has finished any turn of its own the stops started.
+        stopped = await this.stopForRewind(tab, chat, cutShells);
+        if (tab.disposed) {
+          return;
+        }
+        const why = await chat.waitForRewind(0, STOP_THEN_REWIND_CAP_MS);
+        if (tab.disposed) {
+          return;
+        }
+        if (why) {
+          chat.rewindNotice(stopFirstRefusal(stopped, why), 'error');
+          e2eRecord({ event: 'rewind', session: tab.session.id, phase: 'refused', pick: asked, why });
+          return;
+        }
+        pick = ask.stopThen;
       }
       if (pick === REWIND_CODE && dry) {
         // Code Only (SA-330): the files alone; the transcript and the box stay as they are. Never offered mid-turn.
@@ -3320,15 +3353,30 @@ export class TranscriptPanels {
       if (tab.disposed) {
         return;
       }
-      const conversation = await chat.rewindConversation(uuid, seen);
+      let conversation = await chat.rewindConversation(uuid, seen);
+      if (!conversation.rewound && stopped !== undefined && (conversation.reason === 'commands_queued' || conversation.reason === 'turn_running')) {
+        // A turn Claude Code runs by itself after a stop (as for a stopped agent) refuses the rewind until it ends: once
+        // it has, the rewind is tried again, once.
+        e2eRecord({ event: 'rewind', session: tab.session.id, phase: 'retry', reason: conversation.reason });
+        const why = await chat.waitForRewind(STOP_THEN_REWIND_START_MS, STOP_THEN_REWIND_CAP_MS);
+        if (tab.disposed) {
+          return;
+        }
+        if (why) {
+          chat.rewindNotice(stopFirstRefusal(stopped, why), 'error');
+          return;
+        }
+        conversation = await chat.rewindConversation(uuid, seen);
+      }
       if (!conversation.rewound) {
-        chat.rewindNotice(`Could not rewind: ${(conversation.error ?? '').replace(/\.?\s*$/, '.')}`, 'error');
+        const error = (conversation.error ?? '').replace(/\.?\s*$/, '.');
+        chat.rewindNotice(stopped !== undefined ? stopFirstRefusal(stopped, error) : `Could not rewind: ${error}`, 'error');
         return;
       }
       const files = pick === REWIND_BOTH ? await chat.rewindFiles(uuid, false) : undefined;
       const done = rewindDoneNotice(files, images.images.length, images.missing);
       chat.rewindNotice(done.text, done.tone);
-      e2eRecord({ event: 'rewind', session: tab.session.id, phase: 'done', pick, files: files?.canRewind, images: images.images.length });
+      e2eRecord({ event: 'rewind', session: tab.session.id, phase: 'done', pick: asked, files: files?.canRewind, images: images.images.length, ...(stopped !== undefined ? { stopped } : {}) });
       if ((conversation.prefillText || images.images.length) && !tab.disposed) {
         // The cut prompt, to edit and send again, ahead of anything already typed (as Edit on a queued message), with
         // its images (SA-330).
@@ -4053,6 +4101,32 @@ export class TranscriptPanels {
       }, STOPPING_HOLD_MS).unref?.();
     }
     this.refreshStops(session);
+  }
+
+  /**
+   * Stop Them and Rewind's stops (SA-421): each of `shells` stopped by the chat as its own Stop Shell does (stopTask),
+   * all at once, its row saying "Stopping…" meanwhile. Resolves how many Claude Code said it stopped.
+   */
+  private async stopForRewind(tab: TranscriptTab, chat: ClaudeChat, shells: RunningTask[]): Promise<number> {
+    const session = tab.session;
+    const keys = shells.map((t) => `${sessionKey(session)}#${t.id}`);
+    keys.forEach((k) => this.shellStopping.add(k));
+    this.refreshStops(session);
+    e2eRecord({ event: 'rewind', session: session.id, phase: 'stop', taskIds: shells.map((t) => t.id) });
+    const results = await Promise.all(shells.map((t) => chat.stopTask(t.id)));
+    results.forEach((r, i) => {
+      if (r === 'not-running') {
+        this.shellStopping.delete(keys[i]);
+      }
+    });
+    // Stopped: "Stopping…" stays until the main log's next read drops the row, or for a few seconds at most.
+    setTimeout(() => {
+      if (keys.map((k) => this.shellStopping.delete(k)).some(Boolean)) {
+        this.refreshStops(session);
+      }
+    }, STOPPING_HOLD_MS).unref?.();
+    this.refreshStops(session);
+    return results.filter((r) => r === 'stopped').length;
   }
 
   /** Every open tab of the session draws its subagents' and shells' Stops again: one was pressed, or settled (SA-280). */
@@ -6050,6 +6124,13 @@ function runningKey(entries: readonly TranscriptEntry[], progress: ReadonlyMap<s
 
 /** How long a subagent Claude Code said it stopped keeps its "Stopping…" if its logs do not say so first (SA-280). */
 const STOPPING_HOLD_MS = 10_000;
+
+/**
+ * Stop Them and Rewind (SA-421): how long to watch for a turn Claude Code starts by itself after the stops, or when it
+ * refused the rewind for queued commands, and how long at most to wait for that turn to end before giving up.
+ */
+const STOP_THEN_REWIND_START_MS = 3_000;
+const STOP_THEN_REWIND_CAP_MS = 60_000;
 
 /** What a stopped subagent's card says in place of its reply (SA-280). */
 const STOPPED_LABEL = 'Stopped before it replied.';

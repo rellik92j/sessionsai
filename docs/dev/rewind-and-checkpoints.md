@@ -316,3 +316,41 @@ mid-turn: no dry run is made, and the confirm offers only Conversation Only, say
 line as a later prompt; the cost of the rest of that turn stays with the typed prompt that started it. Not probed: a
 line taken in between two tool calls of a subagent (it has no button), and a `/compact` between the line and the
 rewind.
+
+### Background agents and shells still running at a rewind (SA-421)
+
+Probed on `2.1.340` (native build, Windows), in throwaway folders under the temp folder: haiku, `--setting-sources
+project --strict-mcp-config`, hooks off, `CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=1`, Chat here's stream-json flags
+plus `--replay-user-messages`, and a `sleeper` agent from `--agents` that waits 30 s and then writes files. Turn 1
+writes notes.txt = one, turn 2 overwrites it with two. Seven runs. Claude Code now blocks a subagent's plain `sleep N`
+Bash call ("Blocked: standalone sleep"), so the wait was a `node -e setTimeout` call.
+
+- **`rewind_conversation` stops background agents launched in the turns it cuts.** Right after the reply, stdout gets
+  `task_updated` (killed), `task_notification` with status `stopped`, and `background_tasks_changed` without the agent.
+  No turn follows, and **nothing is written to the main log**: no `<task-notification>`, no `enqueue`. The agent's own
+  log ends with the harness's "[Request interrupted by user]" row, and its meta file says `"finished": true` (not
+  `stoppedByUser`). Seen twice.
+- **Background shells launched in the cut turns are not stopped.** One ran to its end, and its `<task-notification>`
+  started a turn on the new branch, where Claude said it had not started it.
+- **Agents launched in kept turns keep running.** Nothing shows on stdout at the rewind. The report lands on the new
+  leaf (the notification's user record is parented on the kept entry) and Claude reads it in context.
+- **Files.** The file restore happens at the request. An agent from a kept turn that writes afterwards wins: after a
+  Conversation and Code rewind put notes.txt back to `one`, the agent wrote it 25 s later, and both its writes stayed.
+  A write landing during the restore itself was not timed. `rewind_files` is not refused while a turn runs (it went
+  through during Claude Code's own turn for a hand-back); `rewind_conversation` is (`turn_running`).
+- **Stop, then rewind.** Stopping a background agent makes Claude Code run a turn by itself ("the sleeper agent has
+  stopped"); a `rewind_conversation` sent straight after the stop is refused with reason `commands_queued`. Once that
+  turn's `result` was in, the same rewind went through (and cut that turn too). Stopping an idle background shell
+  starts no turn: a rewind 2 s later went through, and the queued notification was dropped.
+
+What the extension does with it:
+
+- `trackTasks` (`src/liveSessions.ts`) ends an agent whose launch record lies in a `rewound` marker's `cutUuid`
+  subtree, since the main log never says so. Shells stay listed. So the Live notice, the confirm's count, the agent's
+  Stop and its run's message box all treat it as ended, also after a rewind done in a terminal.
+- The confirm splits the running tasks by whether their launch lies on the branch the rewind cuts
+  (`tasksLaunchedFrom`, the same subtree rule): agents there are stopped by Claude Code, shells there keep running, and
+  anything from before the prompt keeps running and reports to the rewound conversation. With cut-turn shells it
+  offers **Stop Them and Rewind**: `stop_task` for each of those shells, a wait until nothing refuses a rewind, then
+  the first button's rewind. A `commands_queued` or `turn_running` refusal is retried once, after the turn Claude Code
+  runs by itself has ended (60 s at most). Tasks from kept turns are never stopped by it (the user's call).
