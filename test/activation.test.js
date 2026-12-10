@@ -237,6 +237,8 @@ function fakeVscode(state) {
         const panel = { webview: webview(state.panelPosts), reveal() {}, title: '' };
         panel.onDidDispose = (f) => ((panel.dispose = f), disposable);
         panel.webview.onDidReceiveMessage = (f) => ((panel.onMessage = f), disposable);
+        // A test sets panel.visible and calls panel.viewState() as if the panel were hidden or shown.
+        panel.onDidChangeViewState = (f) => ((panel.viewState = f), disposable);
         state.panels.push(panel);
         // A test can change a new panel before the extension uses it (make setting its page take time, say).
         state.onPanel?.(panel);
@@ -920,7 +922,53 @@ test('the --agent agent is a label on the sidebar card, the transcript header an
   }
 });
 
-test('the Agent Vault view (SA-434): its page, the vault held only while visible, its rows, and a row opened read-only', async () => {
+test('an item panel holds the vault only while it is visible, and one hold at most (SA-435)', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-vault-panel-'));
+  const state = { config: {}, providers: {}, commands: {}, panels: [], panelPosts: [], errors: [], terminals: [] };
+  const vscode = fakeVscode(state);
+  const originalLoad = Module._load;
+  Module._load = function (request, ...rest) {
+    return request === 'vscode' ? vscode : originalLoad.call(this, request, ...rest);
+  };
+  try {
+    const { VaultItemPanels } = require('../out/vaultItemPanel');
+    let holds = 0;
+    let most = 0;
+    const host = {
+      state: { kind: 'closed' },
+      acquire() {
+        most = Math.max(most, ++holds);
+        let held = true;
+        return { dispose: () => held && ((held = false), holds--) };
+      },
+      onDidChangeState: () => ({ dispose() {} }),
+      onChanged: () => ({ dispose() {} }),
+    };
+    state.onPanel = (p) => (p.visible = true);
+    const panels = new VaultItemPanels({ extensionUri: vscode.Uri.file(root), host, log() {}, revealInOS: async () => {} });
+    panels.open('DEMO-1');
+    assert.equal(holds, 1);
+    const p = state.panels[0];
+    p.visible = false;
+    p.viewState();
+    assert.equal(holds, 0);
+    p.visible = true;
+    p.viewState();
+    p.viewState();
+    assert.equal(holds, 1);
+    panels.open('DEMO-1');
+    assert.equal(state.panels.length, 1, 'an open item is revealed, not opened twice');
+    p.dispose();
+    assert.equal(holds, 0);
+    assert.equal(most, 1);
+    assert.deepEqual(panels.openKeys, []);
+  } finally {
+    Module._load = originalLoad;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('the Agent Vault view (SA-434): its page, the vault held only while visible, its rows, and a row opening the item panel (SA-435)', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-vault-view-'));
   const projectsDir = path.join(root, 'claude');
   const noSources = path.join(root, 'none');
@@ -932,6 +980,12 @@ test('the Agent Vault view (SA-434): its page, the vault held only while visible
     await svc.createProject({ key: 'DEMO', name: 'Demo' });
     await svc.createItem({ project: 'DEMO', summary: 'Synthetic ready thing' });
     await svc.createItem({ project: 'DEMO', summary: 'Synthetic taken thing', assignee: 'ext-worker@a-branch' });
+    // For the item panel (SA-435): a HANDOFF, a URL, a stream path the guard refuses, and an item link.
+    await svc.updateItem('DEMO-1', { description: '## Synthetic\n\nSee [the page](https://example.com/page).' });
+    await svc.addComment('DEMO-1', 'HANDOFF\nState: synthetic');
+    await svc.addLink('DEMO-1', { type: 'url', target: 'https://example.com/x', label: 'PR #1' });
+    await svc.addLink('DEMO-1', { type: 'file', target: 'C:\\x\\evil.exe::$DATA' });
+    await svc.addLink('DEMO-1', { type: 'item', target: 'DEMO-2' });
     await svc.stopWatching();
     fs.writeFileSync(path.join(vault, 'PROTOCOL.md'), '# Protocol\n');
     writeSession(path.join(projectsDir, 'C--work-demo'), 'vault-0001', [
@@ -951,11 +1005,11 @@ test('the Agent Vault view (SA-434): its page, the vault held only while visible
     const provider = state.providers['claudeSessions.vault'];
     assert.ok(provider, 'the Agent Vault view is registered');
     assert.ok(state.commands['claudeSessions.vault.openItem'], 'and its open command');
-    // Contributed beside Sessions, collapsed until opened, and the command kept out of the palette (it needs a key).
+    // Contributed beside Sessions, collapsed until opened; the command is in the palette once a vault folder is set.
     const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8')).contributes;
     assert.deepEqual(manifest.views.claudeSessions.map((v) => v.id), ['claudeSessions.list', 'claudeSessions.vault']);
     assert.equal(manifest.views.claudeSessions[1].visibility, 'collapsed');
-    assert.equal(manifest.menus.commandPalette.find((m) => m.command === 'claudeSessions.vault.openItem')?.when, 'false');
+    assert.equal(manifest.menus.commandPalette.find((m) => m.command === 'claudeSessions.vault.openItem')?.when, "config.claudeSessions.agentVault.folder != ''");
 
     const posted = [];
     let send;
@@ -994,24 +1048,70 @@ test('the Agent Vault view (SA-434): its page, the vault held only while visible
     assert.deepEqual(model.groups.find((g) => g.status === 'todo').rows.map((r) => [r.key, r.assignee]), [['DEMO-1', undefined], ['DEMO-2', 'ext-worker@a-branch']]);
     assert.equal(view.description, '1 ready');
 
-    // A row opens its file in the preview tab, then marked read-only for the session.
-    let readonly = 0;
-    state.commands['workbench.action.files.setActiveEditorReadonlyInSession'] = () => readonly++;
-    state.showTextDocument = (doc) => (state.activeTextEditor = { document: { uri: doc } });
+    // A row opens the item's panel (SA-435), not its file.
+    state.onPanel = (p) => (p.visible = true);
+    const warnings = [];
+    vscode.window.showWarningMessage = async (m) => void warnings.push(m);
+    const external = [];
+    vscode.env.openExternal = async (u) => void external.push(u.fsPath);
     send({ type: 'open', key: 'DEMO-1' });
-    await waitFor(() => readonly === 1, 'the opened item to be marked read-only');
-    const shown = state.shownDocuments.at(-1);
-    assert.equal(shown.doc.fsPath, path.join(vault, 'items', 'DEMO-1.md'));
-    assert.deepEqual(shown.options, { preview: true });
+    await waitFor(() => state.panels.length === 1, 'the item panel to open');
+    const panel = state.panels[0];
+    assert.equal(panel.iconPath.id, 'tasklist');
+    assert.equal(state.shownDocuments?.length ?? 0, 0, 'no editor was opened');
+    const panelHtml = panel.webview.html;
+    const panelCsp = /http-equiv="Content-Security-Policy" content="([^"]*)"/.exec(panelHtml)?.[1] ?? '';
+    assert.match(panelCsp, /default-src 'none'/);
+    assert.match(panelCsp, /script-src 'nonce-/);
+    assert.doesNotMatch(panelCsp, /img-src/);
+    assert.doesNotMatch(panelHtml, /unsafe-inline/);
+    assert.match(panelHtml, /src="[^"]*tooltip\.js"><\/script>\s*<script nonce="[^"]*" src="[^"]*vaultItem\.js"/);
+    assert.match(panelHtml, /<body class="reduce-motion-[a-z]+"/);
+    await panel.onMessage({ type: 'ready' });
+    const itemState = (key) => state.panelPosts.filter((m) => m.type === 'state' && m.state.kind === 'open' && m.state.model.key === key).pop();
+    await waitFor(() => itemState('DEMO-1'), 'the panel to post the item');
+    const item = itemState('DEMO-1').state.model;
+    assert.equal(panel.title, 'DEMO-1 Synthetic ready thing');
+    assert.equal(item.pinned, 0);
+    assert.equal(item.comments[0].handoff, true);
+    assert.match(item.descriptionHtml, /<h2>Synthetic<\/h2>/);
+    assert.deepEqual(item.links.map((l) => [l.type, l.status]), [['url', undefined], ['file', undefined], ['item', 'todo']]);
+    assert.deepEqual(item.backlinks, []);
 
-    // Another editor in front once it opened: that one is not marked.
-    state.showTextDocument = () => (state.activeTextEditor = { document: { uri: vscode.Uri.file(path.join(root, 'other.md')) } });
-    await state.commands['claudeSessions.vault.openItem']('DEMO-2');
-    assert.equal(readonly, 1);
-    // A key that names nothing opens nothing.
-    const before = state.shownDocuments.length;
+    // The same row again reveals the panel rather than opening a second one.
+    send({ type: 'open', key: 'DEMO-1' });
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(state.panels.length, 1);
+
+    // Links: the URL opens; the stream path is refused before anything opens; the item link opens its panel.
+    await panel.onMessage({ type: 'openLink', i: 0 });
+    assert.deepEqual(external, ['https://example.com/x']);
+    await panel.onMessage({ type: 'openLink', i: 1 });
+    assert.match(warnings.at(-1), /colon/);
+    await panel.onMessage({ type: 'openHref', href: 'command:workbench.action.quit' });
+    assert.equal(external.length, 1, 'a command: link in markdown was opened');
+    await panel.onMessage({ type: 'openHref', href: 'https://example.com/page' });
+    assert.deepEqual(external, ['https://example.com/x', 'https://example.com/page']);
+    await panel.onMessage({ type: 'openLink', i: 99 });
+    await panel.onMessage({ type: 'openLink', i: 2 });
+    assert.equal(state.panels.length, 2);
+    await state.panels[1].onMessage({ type: 'ready' });
+    await waitFor(() => itemState('DEMO-2'), 'the item link to open DEMO-2\'s panel');
+    assert.equal(state.panels[1].title, 'DEMO-2 Synthetic taken thing');
+    state.panels[1].dispose();
+
+    // From the palette: a typed key in any case; a key that names nothing opens nothing and says so.
+    state.input = () => 'demo-2';
+    await state.commands['claudeSessions.vault.openItem']();
+    assert.equal(state.panels.length, 3);
     await state.commands['claudeSessions.vault.openItem']('DEMO-99');
-    assert.equal(state.shownDocuments.length, before);
+    assert.equal(state.panels.length, 3);
+    assert.equal(warnings.at(-1), 'The agent vault has no item DEMO-99.');
+    state.panels[2].dispose();
+    // Hidden, then closed: the panel lets the vault go.
+    panel.visible = false;
+    panel.viewState();
+    panel.dispose();
 
     // Hidden again: the page is gone until it says ready, so nothing more is posted to it.
     view.visible = false;

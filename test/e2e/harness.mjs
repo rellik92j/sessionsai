@@ -244,6 +244,8 @@ function vscodeEnv(s) {
     SESSIONSAI_E2E_EVENTS: s.events,
     // Reveal Log appends a `reveal-log` line here instead of opening the system's file manager.
     SESSIONSAI_E2E_REVEAL: s.events,
+    // The agent vault's item panel appends a `vault-open-external` line here instead of opening a URL (SA-435).
+    SESSIONSAI_E2E_OPEN_EXTERNAL: s.events,
     // The extension reads managed settings here instead of the system's folder; the folder is not made until a
     // scenario writes one, so the others have none, as before.
     SESSIONSAI_E2E_MANAGED_SETTINGS: s.managed,

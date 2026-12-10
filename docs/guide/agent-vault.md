@@ -57,6 +57,29 @@ The **Agent Vault** view sits in the SessionsAI side bar under **Sessions**. It 
 - Each row shows the item's type and priority icons, its key and summary, and who it is assigned to. The assignee chip shows the role, such as `ext-worker`, and its tooltip shows the full name. An item that waits on other items that are still open shows a **waiting on N** chip, whose tooltip lists each one with its status.
 - Type in the filter box to show only the items whose key, summary, assignee, labels or category contain every word you type. **Esc** clears it. With more than one project, chips under the box show one project or several, as the source chips in **Sessions** do. Items in archived projects are not shown.
 - The view follows the vault as agents write to it, so you don't need to refresh it.
-- Click a row, or press **Enter** on it, to open the item's file in a preview tab. The tab is read-only, since agents write the vault and you review it. The arrow keys move between rows, and **Left** and **Right** close and open a group.
+- Click a row, or press **Enter** on it, to open the item in its own panel (see below). The arrow keys move between rows, and **Left** and **Right** close and open a group.
 
 If no folder is set, or the folder isn't a vault, the view says so and offers **Open Setting**. If the vault could not be opened, it shows the error with **Retry**. If some files in the vault could not be read, a line at the top says how many.
+
+## The item panel
+
+Each vault item opens in an editor tab of its own, for reading and reviewing. Open one by clicking a row in the **Agent Vault** view, or run **SessionsAI: Open Agent Vault Item…** from the Command Palette and type its key, such as `SA-123` (any case). The command shows once a vault folder is set. If the item's panel is already open, its tab comes to the front.
+
+From top to bottom, the panel shows:
+
+- **The key and summary**, with the fields as chips: type, status, priority, assignee, reporter, category, labels, parent, and start and due dates. Hover over the key to see when the item was created and last changed. Click the parent chip to open the parent.
+- **The latest HANDOFF**, pinned above everything else, with its author and time. A HANDOFF is a comment whose first line is exactly `HANDOFF`, the same rule the vault server uses.
+- **Description**, rendered as Markdown. Images are shown as links, not loaded.
+- **Depends on** and **Needed by**: the items this one waits on, and the items that wait on it, each with its status. A dependency that is done or disregarded shows a check mark. A key that names no item says so.
+- **Children** and **Linked from**: the item's subtasks, and other items that link to it.
+- **Links** and **Attachments**.
+- **Comments**, oldest first, each with its author and time. Earlier HANDOFFs are marked **HANDOFF (earlier)**.
+
+Click any related item to open its panel. Click a section's title to collapse it. Links open this way:
+
+- A web link opens in your browser. Only `http`, `https` and `mailto` links open, the same ones the vault's own app opens. A link inside the description or a comment follows the same rule.
+- A file link opens the file in an editor tab, and a folder link shows the folder in your system's file manager. A path that isn't absolute, a network path, or a path with a colon anywhere but after its drive letter is refused, and so is a file the vault treats as a program (such as `.exe`, `.bat`, `.ps1` or `.js`). A refused link shows a message saying why.
+- An item link opens that item's panel.
+- A note is shown as text. An Outlook link shows its id with a copy button.
+
+The panel follows the item as agents write to it. If the item is deleted or moved to another project, the panel says it is no longer in the vault. The panel reads the vault only while its tab is showing.

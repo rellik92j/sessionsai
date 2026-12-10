@@ -9,7 +9,7 @@ import type {
   VaultService,
   VaultSnapshot,
 } from '../vendor/vault/host.cjs';
-import type { boardColumns, isClosed, STATUSES, TRANSITIONS } from '../vendor/vault/rules.cjs';
+import type { boardColumns, classifyOpen, isClosed, STATUSES, TRANSITIONS } from '../vendor/vault/rules.cjs';
 import { FolderProbe, vaultFolderProblem, vaultFolderState, VaultFolderState } from './vaultServer';
 
 /**
@@ -32,6 +32,8 @@ export interface VaultRules {
   STATUSES: typeof STATUSES;
   boardColumns: typeof boardColumns;
   isClosed: typeof isClosed;
+  /** Whether a link's target may be opened (the item panel, SA-435, after SessionsAI's own path guard). */
+  classifyOpen: typeof classifyOpen;
 }
 
 /** What the two bundled files export that the host uses. */
@@ -245,6 +247,11 @@ export class AgentVaultHost {
   /** The item's file in the open vault, for any key (whether or not an item has it). */
   itemPath(key: string): string {
     return this.open().read((v) => v.itemPath(key));
+  }
+
+  /** An attachment's stored path as an absolute path (core resolves one stored inside the vault against its folder). */
+  resolveAttachment(stored: string): string {
+    return this.open().resolveAttachment(stored);
   }
 
   /** rules.cjs as the host loaded it, for the views' ordering and grouping. Only while the vault is open. */

@@ -126,13 +126,18 @@ Windows is where it has been run. The harness has a POSIX terminal stub too, but
   manager in a test: when the environment variable `SESSIONSAI_E2E_REVEAL` names a file, the extension appends a
   `reveal-log` line (with `file`) there instead (`revealInOS` in `src/extension.ts`). The harness points it at the
   events file.
+- **A URL from the agent vault's item panel** never opens the browser in a test: when `SESSIONSAI_E2E_OPEN_EXTERNAL`
+  names a file, the panel appends a `vault-open-external` line (with `url`) there instead of calling
+  `env.openExternal` (`src/vaultItemPanel.ts`). The harness points it at the events file. Every link decision, allowed
+  or refused, is also written to the events file as a `vault-open` line (`kind`, `target`, `ok`). A file link runs for
+  real (`vscode.open`, an editor tab), and a folder link goes through Reveal Log's `revealInOS`.
 - **Managed settings** are never the system's (`C:\Program Files\ClaudeCode` and the like): the harness sets
   `SESSIONSAI_E2E_MANAGED_SETTINGS` to the sandbox's `managed-settings` folder (`s.managed`), and the extension reads
   `managed-settings.json` and `managed-settings.d/` there instead (`settingsFiles` in `src/claudeSettings.ts`). The
   folder does not exist until a scenario writes one, so every other scenario runs with no managed settings. A scenario
   that writes one removes it afterwards, as `claude-managed-effort-wins` does. The stand-in `claude`'s defaults probe
   reads it too, to report it as Claude Code's `policySettings` (SA-192); its chat processes do not.
-- **`SESSIONSAI_E2E_CLAUDE`, `SESSIONSAI_E2E_COPILOT`, `SESSIONSAI_E2E_REVEAL` and
+- **`SESSIONSAI_E2E_CLAUDE`, `SESSIONSAI_E2E_COPILOT`, `SESSIONSAI_E2E_REVEAL`, `SESSIONSAI_E2E_OPEN_EXTERNAL` and
   `SESSIONSAI_E2E_MANAGED_SETTINGS` count in development mode only.** The extension honours them only when VS Code
   loads it with `--extensionDevelopmentPath` (or as a test extension), as the harness does, and ignores them in an
   installed extension (`e2eEnv` in `src/e2eEnv.ts`). A script that loads it any other way gets the real `claude` and
@@ -927,7 +932,11 @@ Area `vault`, `test/e2e/scenarios/vault.mjs`, the guide's "The Agent Vault view"
 `vault-view` in the sandbox, with the bundled core (`vendor/vault/host.cjs`) in the runner's Node, so its files are
 core's own format: project `DEMO` with an item in every status, two ready items, one waiting on an open item and one
 on a key that names nothing (its item deleted), an umbrella and an assigned to-do; `OTHER` with one ready story; and
-`ARC`, archived. The folder setting is never set for the whole run: each scenario sets
+`ARC`, archived. For the item panel (the guide's "The item panel"), DEMO-4 also has a markdown description, labels,
+category, reporter and due date, a met dependency on DEMO-1, four comments with their authors (two HANDOFFs, written
+through core's `Vault.addComment`, which takes an author), one link of every kind (synthetic files in
+`vault-view-files` in the sandbox), and a taken to-do subtask, DEMO-14 (DEMO-13 was made and deleted, so an item link names a key with no item); DEMO-8 links to it. None of this changes an
+item's status, readiness or group. The folder setting is never set for the whole run: each scenario sets
 `claudeSessions.agentVault.folder` itself with `withSetting` and removes it, so the vault scenarios of `chat` and
 `resume` are unaffected. The view is shown with the palette's Focus on Agent Vault View. Rows are found by key, never by
 total counts.
@@ -940,7 +949,12 @@ total counts.
 | `vault-live-update` | A second VaultService in the runner, as an agent outside VS Code, creates a ready item and moves DEMO-4 to in review; the view shows both without a reload, then shows the vault as it was once they are put back. |
 | `vault-no-folder` | With the folder setting empty: "No agent vault folder is set", no filter box, and Open Setting opens the Settings editor on the folder setting. |
 | `vault-not-a-vault` | A folder with no `items`: the view shows the host's reason and Open Setting. |
-| `vault-open-item` | Clicking a row opens `DEMO-4.md` in the preview tab (italic), read-only for the session: once the tab shows its lock badge (the mark lands just after the tab opens), typing shows VS Code's read-only message, the tab is not dirty and the file is unchanged. A second row takes over the preview tab. |
+| `vault-open-item` | Clicking a row opens DEMO-4's item panel in one tab, and no `DEMO-4.md` editor; clicking it again opens no second tab; DEMO-7's row opens a panel of its own, with its summary. |
+| `vault-item-command` | With the folder set and the view not opened, the palette's Open Agent Vault Item…, given `demo-8`, opens DEMO-8's panel (In review); given `DEMO-99`, it shows "The agent vault has no item DEMO-99." and opens nothing. |
+| `vault-item-fields-and-handoff` | DEMO-4's chips (type, status, priority, assignee with its tooltip, label, category, reporter, start and due dates); the pinned card is the latest HANDOFF by place (its author, text, and the ISO time in its tooltip) and comes before the description; the comments in stored order, the older HANDOFF marked "HANDOFF (earlier)"; the description's heading, list and code block, and its image drawn as a link, not an image. |
+| `vault-item-related` | Depends on DEMO-1 (Done, met), Needed by DEMO-3, Children DEMO-14, Linked from DEMO-8 (not repeated as a dependent), and the item links' statuses including "no such item"; clicking DEMO-1 opens its panel; DEMO-11's dependency on the deleted DEMO-12 shows "no such item", unmet, and is not a button. |
+| `vault-item-links` | Each of DEMO-4's links, recorded and never run: the https link gives `vault-open-external`; `command:`, `evil.exe` and `evil.exe::$DATA` give a refused `vault-open` and no tab; the folder gives `reveal-log`; the description's link gives `vault-open-external`; a note and an Outlook id are not buttons; the synthetic file opens in an editor tab; back on the panel, the item link opens DEMO-7's panel. |
+| `vault-item-live` | An outside writer creates an item, which is opened from the view; it adds a HANDOFF comment and moves the item to in progress, and the pin and status chip update with no reload; it deletes the item, and the panel says it is no longer in the vault. |
 
 ## Writing a scenario
 

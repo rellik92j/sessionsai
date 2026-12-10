@@ -149,7 +149,7 @@
       },
       {
         "command": "claudeSessions.vault.openItem",
-        "title": "Open Agent Vault Item",
+        "title": "Open Agent Vault Item…",
         "category": "SessionsAI"
       },
       {
@@ -362,7 +362,7 @@
         },
         {
           "command": "claudeSessions.vault.openItem",
-          "when": "false"
+          "when": "config.claudeSessions.agentVault.folder != ''"
         },
         {
           "command": "claudeSessions.copyResumeCommand",

@@ -1,0 +1,323 @@
+// The agent vault's item panel (SA-435): draws the model VaultItemPanels posts (built in the extension host from core's
+// own answers) and sends back what to open. Links and attachments are sent by their index in the model, never by
+// value, so the page cannot ask for anything the item does not list; a link inside rendered markdown goes through the
+// host's URL rule.
+(function () {
+  const vscode = acquireVsCodeApi();
+  const saved = vscode.getState() || {};
+  /** Section key -> true when collapsed. */
+  const collapsed = saved.collapsed || {};
+  let scroll = saved.scroll || 0;
+  let state = null;
+  /** The last item drawn, kept under the "no longer in the vault" notice. */
+  let lastModel = null;
+
+  const TYPE_ICONS = { epic: 'rocket', story: 'bookmark', task: 'tasklist', bug: 'bug', subtask: 'list-tree' };
+  const PRIORITY_ICONS = { highest: 'arrow-up', high: 'chevron-up', medium: 'dash', low: 'chevron-down', lowest: 'arrow-down' };
+  const STATUS_ICONS = {
+    todo: 'circle-large-outline',
+    in_progress: 'play-circle',
+    in_review: 'eye',
+    blocked: 'debug-pause',
+    done: 'pass',
+    disregard: 'circle-slash',
+  };
+  const STATUS_WORDS = { todo: 'To do', in_progress: 'In progress', in_review: 'In review', blocked: 'Blocked', done: 'Done', disregard: 'Disregarded' };
+  const LINK_ICONS = { url: 'link-external', file: 'file', folder: 'folder', item: 'link', outlook: 'mail', note: 'note' };
+  const cap = (s) => String(s).charAt(0).toUpperCase() + String(s).slice(1);
+  const statusWord = (s) => STATUS_WORDS[s] || cap(String(s).replace(/_/g, ' '));
+
+  const app = document.getElementById('app');
+  const save = () => vscode.setState({ collapsed, scroll });
+
+  const esc = (s) =>
+    String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+
+  /** A time as a short local date and time; the ISO time goes in the tooltip. */
+  function when(iso) {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return esc(iso);
+    const text = d.toLocaleString(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+    return `<time datetime="${esc(iso)}" title="${esc(iso)}">${esc(text)}</time>`;
+  }
+
+  // ---------- rendering ----------
+
+  function chip(cls, icon, text, tip) {
+    return `<span class="chip ${cls}" title="${esc(tip)}">${icon ? `<i class="codicon codicon-${icon}"></i>` : ''}<span>${esc(text)}</span></span>`;
+  }
+
+  function header(m) {
+    const f = m.fields;
+    const chips = [
+      chip(`type t-${esc(f.type)}`, TYPE_ICONS[f.type] || 'circle-outline', cap(f.type), `Type: ${cap(f.type)}`),
+      chip(`status s-${esc(f.status)}`, STATUS_ICONS[f.status] || 'circle-outline', statusWord(f.status), `Status: ${statusWord(f.status)}`),
+      chip(`prio p-${esc(f.priority)}`, PRIORITY_ICONS[f.priority], cap(f.priority), `Priority: ${cap(f.priority)}`),
+    ];
+    if (f.assignee) chips.push(chip('assignee', 'account', f.assignee, `Assignee: ${f.assignee}`));
+    if (f.reporter) chips.push(chip('reporter', 'person', f.reporter, `Reporter: ${f.reporter}`));
+    if (f.category) chips.push(chip('category', 'folder-library', f.category, `Category: ${f.category}`));
+    for (const l of f.labels) chips.push(chip('label', 'tag', l, `Label: ${l}`));
+    if (f.parent) {
+      const p = f.parent;
+      const tip = p.missing ? `Parent: ${p.key} (no such item)` : `Parent: ${p.key} ${p.summary}`;
+      chips.push(
+        `<button class="chip parent" data-item="${esc(p.key)}" title="${esc(tip)}"><i class="codicon codicon-arrow-up"></i><span>${esc(p.key)}</span></button>`,
+      );
+    }
+    if (f.startDate) chips.push(chip('date start', 'calendar', `Start ${f.startDate}`, `Start date: ${f.startDate}`));
+    if (f.dueDate) chips.push(chip('date due', 'watch', `Due ${f.dueDate}`, `Due date: ${f.dueDate}`));
+    if (f.cadence) chips.push(chip('cadence', 'sync', cap(f.cadence), `Repeats: ${f.cadence}`));
+    if (typeof f.estimate === 'number') chips.push(chip('estimate', 'dashboard', String(f.estimate), `Estimate: ${f.estimate}`));
+    const times = [f.created && `Created ${f.created}`, f.updated && `Updated ${f.updated}`].filter(Boolean).join('\n');
+    return `<header class="head">
+      <div class="title-line">
+        <span class="key" title="${esc(times || m.key)}">${esc(m.key)}</span>
+        <h1 class="summary">${esc(m.summary)}</h1>
+      </div>
+      <div class="chips" aria-label="Fields">${chips.join('')}</div>
+    </header>`;
+  }
+
+  function comment(c, i, pinned) {
+    const tag = c.handoff
+      ? i === pinned
+        ? '<span class="tag handoff" title="The latest HANDOFF, pinned at the top">HANDOFF</span>'
+        : '<span class="tag handoff earlier" title="An earlier HANDOFF; the latest is pinned at the top">HANDOFF (earlier)</span>'
+      : '';
+    return `<article class="comment${c.handoff ? ' is-handoff' : ''}" data-comment="${i}">
+      <div class="comment-head"><i class="codicon codicon-account"></i><span class="author">${esc(c.author)}</span>${when(c.at)}${tag}</div>
+      <div class="md">${c.html}</div>
+    </article>`;
+  }
+
+  function pinnedCard(m) {
+    if (m.pinned === null || m.pinned === undefined) return '';
+    const c = m.comments[m.pinned];
+    return `<section class="pinned" aria-label="Latest HANDOFF">
+      <div class="pinned-head"><i class="codicon codicon-pinned"></i><span class="label">Latest HANDOFF</span><span class="author">${esc(c.author)}</span>${when(c.at)}</div>
+      <div class="md">${c.html}</div>
+    </section>`;
+  }
+
+  /** One row naming another item; for a dependency, met or waiting. */
+  function relatedRow(r, dep) {
+    const status = r.missing ? 'no such item' : statusWord(r.status);
+    const icon = r.missing ? 'question' : STATUS_ICONS[r.status] || 'circle-outline';
+    const met = dep ? (r.met ? '<span class="met" title="Met: the item is closed"><i class="codicon codicon-check"></i></span>' : '<span class="unmet" title="Not met yet"><i class="codicon codicon-debug-pause"></i></span>') : '';
+    const tip = r.missing ? `${r.key}: no such item` : `${r.key}: ${r.summary} (${status})`;
+    const inner = `${met}<i class="codicon codicon-${TYPE_ICONS[r.type] || 'circle-outline'} type"></i>
+      <span class="rkey">${esc(r.key)}</span>
+      <span class="text">${esc(r.summary || '')}</span>
+      <span class="rstatus s-${esc(r.status || 'missing')}"><i class="codicon codicon-${icon}"></i><span>${esc(status)}</span></span>`;
+    return r.missing
+      ? `<div class="rel missing" data-rel="${esc(r.key)}" title="${esc(tip)}">${inner}</div>`
+      : `<button class="rel" data-item="${esc(r.key)}" data-rel="${esc(r.key)}" title="${esc(tip)}">${inner}</button>`;
+  }
+
+  function linkRow(l, i) {
+    const icon = LINK_ICONS[l.type] || 'link';
+    const label = l.label ? `<span class="llabel">${esc(l.label)}</span>` : '';
+    if (l.type === 'note') {
+      return `<div class="link note" data-link="${i}"><i class="codicon codicon-${icon}"></i>${label}<span class="ltext">${esc(l.target)}</span></div>`;
+    }
+    if (l.type === 'outlook') {
+      return `<div class="link outlook" data-link="${i}"><i class="codicon codicon-${icon}"></i>${label}<span class="ltext" title="${esc(l.target)}">${esc(l.target)}</span>
+        <button class="icon-btn" data-copy="${i}" title="Copy the Outlook id"><i class="codicon codicon-copy"></i></button></div>`;
+    }
+    const status =
+      l.type === 'item'
+        ? `<span class="rstatus s-${esc(l.status || 'missing')}">${esc(l.status ? statusWord(l.status) : 'no such item')}</span>`
+        : '';
+    const tip = l.type === 'url' ? `Open ${l.target}` : l.type === 'file' ? `Open ${l.target}` : l.type === 'folder' ? `Show ${l.target} in the file manager` : `Open ${l.target}`;
+    return `<button class="link t-${esc(l.type)}" data-link="${i}" title="${esc(tip)}"><i class="codicon codicon-${icon}"></i>${label}<span class="ltext">${esc(l.target)}</span>${status}</button>`;
+  }
+
+  function attachmentRow(a, i) {
+    const size = typeof a.bytes === 'number' ? `<span class="size">${esc(bytes(a.bytes))}</span>` : '';
+    return `<button class="link attachment" data-attachment="${i}" title="${esc(`Open ${a.path}`)}"><i class="codicon codicon-file-binary"></i><span class="ltext">${esc(a.name)}</span>${size}</button>`;
+  }
+
+  function bytes(n) {
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / 1024 / 1024).toFixed(1)} MB`;
+  }
+
+  function section(key, label, icon, count, body) {
+    const shut = !!collapsed[key];
+    return `<section class="sec" data-section="${esc(key)}">
+      <button class="sec-header" data-toggle="${esc(key)}" aria-expanded="${!shut}">
+        <i class="codicon codicon-chevron-${shut ? 'right' : 'down'} twisty"></i>
+        <i class="codicon codicon-${icon}"></i>
+        <span class="label">${esc(label)}</span>
+        ${count === null ? '' : `<span class="n">${count}</span>`}
+      </button>
+      ${shut ? '' : `<div class="sec-body">${body}</div>`}
+    </section>`;
+  }
+
+  function item(m) {
+    const parts = [header(m), pinnedCard(m)];
+    parts.push(section('description', 'Description', 'note', null, m.descriptionHtml ? `<div class="md">${m.descriptionHtml}</div>` : '<div class="none">No description.</div>'));
+    if (m.dependsOn.length) parts.push(section('dependsOn', 'Depends on', 'debug-pause', m.dependsOn.length, m.dependsOn.map((r) => relatedRow(r, true)).join('')));
+    if (m.dependents.length) parts.push(section('dependents', 'Needed by', 'debug-step-out', m.dependents.length, m.dependents.map((r) => relatedRow(r)).join('')));
+    if (m.children.length) parts.push(section('children', 'Children', 'list-tree', m.children.length, m.children.map((r) => relatedRow(r)).join('')));
+    if (m.backlinks.length) parts.push(section('backlinks', 'Linked from', 'references', m.backlinks.length, m.backlinks.map((r) => relatedRow(r)).join('')));
+    if (m.links.length) parts.push(section('links', 'Links', 'link', m.links.length, m.links.map(linkRow).join('')));
+    if (m.attachments.length) parts.push(section('attachments', 'Attachments', 'file-binary', m.attachments.length, m.attachments.map(attachmentRow).join('')));
+    parts.push(
+      section(
+        'comments',
+        'Comments',
+        'comment-discussion',
+        m.comments.length,
+        m.comments.length ? m.comments.map((c, i) => comment(c, i, m.pinned)).join('') : '<div class="none">No comments.</div>',
+      ),
+    );
+    return parts.join('');
+  }
+
+  function message(icon, title, body, actions) {
+    return `<div class="empty">
+      <div class="empty-icon"><i class="codicon codicon-${icon}"></i></div>
+      <h3>${esc(title)}</h3>
+      <p>${esc(body)}</p>
+      ${actions || ''}
+    </div>`;
+  }
+
+  const SETTING_BUTTON = '<button class="btn" data-action="openSetting"><i class="codicon codicon-gear"></i>Open Setting</button>';
+
+  function render() {
+    const kind = state?.kind;
+    if (!state || kind === 'opening') {
+      app.innerHTML = '<main class="page"><div class="skeleton"></div><div class="skeleton short"></div><div class="skeleton"></div></main>';
+      return;
+    }
+    if (kind === 'none') {
+      app.innerHTML = message('book', 'No agent vault folder is set', 'Set the folder of your agent vault to see its items.', SETTING_BUTTON);
+      return;
+    }
+    if (kind === 'refused') {
+      app.innerHTML = message('warning', 'The agent vault is not open', state.reason, SETTING_BUTTON);
+      return;
+    }
+    if (kind === 'failed') {
+      app.innerHTML = message(
+        'error',
+        'The agent vault could not be opened',
+        state.message,
+        `<div class="actions"><button class="btn" data-action="retry"><i class="codicon codicon-refresh"></i>Retry</button>${SETTING_BUTTON}</div>`,
+      );
+      return;
+    }
+    if (kind === 'gone') {
+      const notice = `<div class="gone" role="status"><i class="codicon codicon-warning"></i>${esc(state.key)} is no longer in the vault.</div>`;
+      app.innerHTML = `<main class="page is-gone">${notice}${lastModel ? `<div class="stale">${item(lastModel)}</div>` : ''}</main>`;
+      return;
+    }
+    lastModel = state.model;
+    app.innerHTML = `<main class="page${state.model.closed ? ' is-closed' : ''}">${item(state.model)}</main>`;
+  }
+
+  // ---------- input ----------
+
+  app.addEventListener('click', (e) => {
+    const a = e.target.closest('a[href]');
+    if (a) {
+      // Every link in rendered markdown goes through the host's URL rule; the webview never follows one itself.
+      e.preventDefault();
+      vscode.postMessage({ type: 'openHref', href: a.getAttribute('href') });
+      return;
+    }
+    const action = e.target.closest('[data-action]');
+    if (action) {
+      vscode.postMessage({ type: action.dataset.action });
+      return;
+    }
+    const copyCode = e.target.closest('.copy-code');
+    if (copyCode) {
+      const code = copyCode.closest('.code-block')?.querySelector('code');
+      if (code) vscode.postMessage({ type: 'copy', text: code.textContent });
+      return;
+    }
+    const copy = e.target.closest('[data-copy]');
+    if (copy) {
+      const l = state?.kind === 'open' ? state.model.links[Number(copy.dataset.copy)] : undefined;
+      if (l) vscode.postMessage({ type: 'copy', text: l.target });
+      return;
+    }
+    const toggle = e.target.closest('[data-toggle]');
+    if (toggle) {
+      const key = toggle.dataset.toggle;
+      collapsed[key] = !collapsed[key];
+      save();
+      render();
+      app.querySelector(`[data-toggle="${CSS.escape(key)}"]`)?.focus({ preventScroll: true });
+      return;
+    }
+    if (state?.kind !== 'open') return;
+    const it = e.target.closest('[data-item]');
+    if (it) {
+      vscode.postMessage({ type: 'openItem', key: it.dataset.item });
+      return;
+    }
+    const link = e.target.closest('button[data-link]');
+    if (link) {
+      vscode.postMessage({ type: 'openLink', i: Number(link.dataset.link) });
+      return;
+    }
+    const att = e.target.closest('[data-attachment]');
+    if (att) vscode.postMessage({ type: 'openAttachment', i: Number(att.dataset.attachment) });
+  });
+
+  window.addEventListener(
+    'scroll',
+    () => {
+      scroll = window.scrollY;
+      save();
+    },
+    { passive: true },
+  );
+
+  /** A selector that finds the focused control again after a redraw, or null. */
+  function focusKey(el) {
+    if (!el || el === document.body) return null;
+    for (const attr of ['data-toggle', 'data-link', 'data-attachment', 'data-copy']) {
+      if (el.hasAttribute?.(attr)) return `[${attr}="${CSS.escape(el.getAttribute(attr))}"]`;
+    }
+    if (el.hasAttribute?.('data-rel')) {
+      const sec = el.closest('[data-section]')?.dataset.section;
+      return `[data-section="${CSS.escape(sec || '')}"] [data-rel="${CSS.escape(el.getAttribute('data-rel'))}"]`;
+    }
+    if (el.classList?.contains('parent')) return '.chip.parent';
+    return null;
+  }
+
+  let restored = false;
+  window.addEventListener('message', (e) => {
+    const msg = e.data;
+    if (msg?.type === 'state') {
+      const y = window.scrollY;
+      const focused = focusKey(document.activeElement);
+      state = msg.state;
+      render();
+      if (focused) app.querySelector(focused)?.focus({ preventScroll: true });
+      // A live redraw keeps the reader where they were; the saved position comes back once, with the first item.
+      if (!restored && state.kind === 'open') {
+        restored = true;
+        window.scrollTo(0, scroll);
+      } else {
+        window.scrollTo(0, y);
+      }
+    } else if (msg?.type === 'reduceMotion') {
+      const value = msg.value === 'on' || msg.value === 'off' ? msg.value : 'auto';
+      document.body.classList.remove('reduce-motion-on', 'reduce-motion-off', 'reduce-motion-auto');
+      document.body.classList.add(`reduce-motion-${value}`);
+    }
+  });
+
+  render();
+  vscode.postMessage({ type: 'ready' });
+})();
