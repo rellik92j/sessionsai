@@ -117,6 +117,7 @@ See [`docs/dev/e2e.md`](docs/dev/e2e.md) for how it stays isolated, the stand-in
 - [`vault-integration.md`](docs/dev/vault-integration.md): bringing the agent vault and its UI into VS Code beside SessionsAI, the options, the decision (one extension, copied build) and the build order.
 - [`vault-mcp-spike.md`](docs/dev/vault-mcp-spike.md): what Claude Code and Copilot CLI do when SessionsAI hands a session a bundled vault MCP server.
 - [`vault-webview-spike.md`](docs/dev/vault-webview-spike.md): the vault's React UI running in a VS Code webview, and what broke.
+- [`vault-ui-native.md`](docs/dev/vault-ui-native.md): embedding the vault's React renderer or building native SessionsAI views, and the decision (native, a list, Jira later).
 - [`e2e.md`](docs/dev/e2e.md): the end-to-end tests.
 - [`tooltips.md`](docs/dev/tooltips.md): the webviews' shared tooltip, and the rule for new UI (write `title`).
 - [`screenshots.md`](docs/dev/screenshots.md): retaking the screenshots in `docs/images/`.
