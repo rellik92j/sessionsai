@@ -439,6 +439,11 @@ test('bundled extension activates, fills the sidebar, and renders a transcript',
     const globalState = { get: (k) => state.memento?.[k], update: async (k, v) => ((state.memento ??= {})[k] = v) };
     ext.activate({ subscriptions: [], extensionUri: vscode.Uri.file(extDir), globalState });
 
+    // SA-433: the agent vault's host code is neither bundled nor loaded at activation; a vault view loads it on first use.
+    const vaultFiles = /[\\/]vendor[\\/]vault[\\/](host|rules)\.cjs$/;
+    assert.deepEqual(Object.keys(require.cache).filter((f) => vaultFiles.test(f)), []);
+    assert.doesNotMatch(fs.readFileSync(bundle, 'utf8'), /var VaultService = class|chokidar/);
+
     const provider = state.providers['claudeSessions.list'];
     assert.ok(provider, 'sidebar webview provider registered');
 
