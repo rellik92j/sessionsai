@@ -11,7 +11,7 @@
     "url": "https://github.com/rellik92j/sessionsai.git"
   },
   "engines": {
-    "vscode": "^1.90.0"
+    "vscode": "^1.123.0"
   },
   "categories": [
     "AI",
@@ -725,13 +725,13 @@
     "test:e2e": "npm run bundle && node test/e2e/run.mjs",
     "screenshots": "npm run bundle && node scripts/screenshots.mjs",
     "package": "npm run compile && npm run bundle && vsce package --allow-missing-repository --out releases/",
-    "bundle": "esbuild src/extension.ts --bundle --platform=node --format=cjs --target=node20 --external:vscode --sourcemap --outfile=dist/extension.js",
+    "bundle": "esbuild src/extension.ts --bundle --platform=node --format=cjs --target=node24 --external:vscode --sourcemap --outfile=dist/extension.js",
     "vscode:prepublish": "npm run bundle && node scripts/check-package.mjs"
   },
   "devDependencies": {
     "@types/markdown-it": "^14.2.0",
-    "@types/node": "^20.0.0",
-    "@types/vscode": "^1.90.0",
+    "@types/node": "^24.0.0",
+    "@types/vscode": "^1.120.0",
     "@vscode/test-electron": "^3.1.0",
     "@vscode/vsce": "^3.0.0",
     "esbuild": "^0.28.2",

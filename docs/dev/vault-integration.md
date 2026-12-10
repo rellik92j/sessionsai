@@ -222,7 +222,8 @@ own `VaultService`, bundled unchanged (it has no Electron import).
 
 ### 3.4 VS Code APIs and the versions they need
 
-SessionsAI's `engines.vscode` is `^1.90.0`; the installed `@types/vscode` is 1.140.0. Checked against the published
+When this was checked, SessionsAI's `engines.vscode` was `^1.90.0`; it is now `^1.123.0` (SA-441). The installed
+`@types/vscode` is 1.140.0. Checked against the published
 `@types/vscode` 1.100.0 and 1.101.0:
 
 | API | First in | Note |
@@ -233,10 +234,8 @@ SessionsAI's `engines.vscode` is `^1.90.0`; the installed `@types/vscode` is 1.1
 | `Extension.exports`, `extensions.getExtension` | before 1.90 | How a companion hands SessionsAI an API. |
 | `extensionDependencies`, `extensionPack` | manifest fields | Not API: in `package.json`. Behaviour as the extension manifest reference describes it, not tried here. |
 
-Registering an MCP server therefore means raising `engines.vscode` to `^1.101.0`, or keeping 1.90 and calling the
-function only when `vscode.lm.registerMcpServerDefinitionProvider` exists. Whether VS Code 1.90 to 1.100 tolerates
-the unknown `contributes.mcpServerDefinitionProviders` point: VS Code 1.90's source ignores `contributes` keys it has
-no point for, so most likely yes, but it was not run (section 7, SA-426).
+With the floor at 1.123, `registerMcpServerDefinitionProvider` (1.101) is always present: registering an MCP server
+needs no guard and no further `engines.vscode` raise.
 
 ## 4. The options
 
@@ -552,7 +551,8 @@ The items below are filed: TV items under epic TV-48 by the TV orchestrator, SA 
 orchestrator. Each step names its keys.
 
 1. **Done, SA:** the MCP spike ([`vault-mcp-spike.md`](vault-mcp-spike.md)) and the webview spike
-   ([`vault-webview-spike.md`](vault-webview-spike.md)), and SA-426's Node 20 and VS Code 1.90 runs (section 7).
+   ([`vault-webview-spike.md`](vault-webview-spike.md)), and SA-426's Node 20 and VS Code 1.90 runs (section 7; the
+   floor is now VS Code 1.123 and Node 24, SA-441).
 2. **TV:** TV-40, the version injected at build time (a generated module before `tsc`, or esbuild replacing
    `version.ts`; section 3.2), so the server and core bundle into CommonJS with no shim.
 3. **TV:** move `VaultService` into a host-neutral module (TV-49, then TV-50 switches the desktop to it); the embed
@@ -631,12 +631,16 @@ the webview spike in VS Code 1.150.0. Answered:
   ([`vault-webview-spike.md`](vault-webview-spike.md) sections 3 and 5).
 - **A view in SessionsAI's activity bar container:** another extension can add one, and it falls back to the Explorer
   when SessionsAI is absent (webview spike section 3.7).
-- **Node 20 (SA-426):** the bundled server and core run on Node 20.20.2 and under VS Code 1.90's own `Code.exe` (Node
-  20.9.0), so SessionsAI can keep `^1.90.0` with no Node version gate ([`vault-mcp-spike.md`](vault-mcp-spike.md)
-  sections 5 and 8).
-- **VS Code 1.90 and `contributes.mcpServerDefinitionProviders` (SA-426):** 1.90 activates an extension that declares
-  it and ignores the key. `registerMcpServerDefinitionProvider` is absent in 1.90, so a call to it needs a guard
-  (spike section 7). It matters only if SessionsAI also registers the server for VS Code's chat.
+- **The Node and VS Code floor (SA-441):** SessionsAI's floor is VS Code 1.123 (`engines.vscode` `^1.123.0`), the
+  first release on Node 24: Electron 42.3.0 with Node 24.15.0 in the desktop extension host, and Node 24.15.0 in the
+  remote server (SSH, WSL, Codespaces). The extension bundle targets `node24`, and so does the vault embed bundle
+  (TV-51, synced by SA-429). The runs below are history from the old floor.
+- **Node 20 (SA-426, old floor):** the bundled server and core ran on Node 20.20.2 and under VS Code 1.90's own
+  `Code.exe` (Node 20.9.0), when the floor was `^1.90.0` ([`vault-mcp-spike.md`](vault-mcp-spike.md) sections 5
+  and 8). Not rerun on Node 24.
+- **VS Code 1.90 and `contributes.mcpServerDefinitionProviders` (SA-426, old floor):** 1.90 activated an extension that
+  declares it and ignored the key; `registerMcpServerDefinitionProvider` was absent (spike section 7). Every VS Code
+  from 1.101 has the function, so at the 1.123 floor a call to it needs no guard.
 
 Still open:
 
