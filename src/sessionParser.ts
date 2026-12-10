@@ -206,11 +206,18 @@ export interface TranscriptEntry {
    */
   queued?: true;
   /**
-   * On a user prompt with a record of its own in the main log (Claude Code only): that record's `uuid`, which Chat
-   * here's Rewind names (SA-324). Not on a prompt folded in mid-turn, a command, a hand-back or a subagent's prompt.
-   * A prompt queued mid-turn that a user record repeating it later started a turn for gets that record's.
+   * On a user prompt in the main log (Claude Code only): the id Chat here's Rewind names (SA-324). A prompt with a
+   * record of its own has that record's `uuid`. A prompt folded in mid-turn has the `source_uuid` its `queued_command`
+   * attachment names, which is not a log record's uuid but which Claude Code rewinds to (SA-408), and it is marked
+   * `midTurn`. A prompt queued mid-turn that a user record repeating it later started a turn for gets that record's.
+   * Not on a command, a hand-back or a subagent's prompt.
    */
   uuid?: string;
+  /**
+   * On a prompt folded into a running turn (Claude Code only, main log): its `uuid` is a mid-turn rewind target with
+   * no file checkpoint of its own, so Rewind offers only the conversation (SA-408).
+   */
+  midTurn?: true;
   /**
    * On a user entry in the main log (Claude Code only): the id Claude Code knows it by as the latest prompt the client
    * has seen (`last_seen_user_message_uuid`, SA-332). A typed prompt's is its `uuid`; a command's is its
@@ -1581,12 +1588,19 @@ export interface TranscriptOptions {
 /** A message the main session sent a running subagent; logged in the subagent's log as a meta user record. */
 const isCoordinatorMessage = (r: any) => r?.isMeta === true && r.origin?.kind === 'coordinator';
 
-/** What a main-thread record shows, as far as a rewind is concerned. */
-type ChainKind = 'prompt' | 'command' | 'reply' | 'other';
+/**
+ * What a main-thread record shows, as far as a rewind is concerned. 'queued': a prompt typed mid-turn and folded into
+ * the running turn (a `queued_command` attachment), which a rewind can cut at (SA-408). It counts as a prompt on the
+ * Rewound line, but it never starts a cut by the shape rule, since it opens no turn of its own.
+ */
+type ChainKind = 'prompt' | 'command' | 'queued' | 'reply' | 'other';
 const chainKind = (r: any): ChainKind => {
   if (r.type === 'user' && !r.isMeta && !r.isCompactSummary) {
     const c = classifyUserContent(r.message?.content);
     return c.kind === 'noise' ? 'other' : c.kind;
+  }
+  if (queuedPrompt(r)) {
+    return 'queued';
   }
   if (r.type === 'assistant' && Array.isArray(r.message?.content)) {
     const shows = r.message.content.some(
@@ -1715,7 +1729,7 @@ class RewindIndex {
       const group: RewoundGroup = { prompts: 0, visible: false, shown: false };
       for (const id of this.subtree(root)) {
         const kind = this.records.get(id)?.kind;
-        if (kind === 'prompt' || kind === 'command') {
+        if (kind === 'prompt' || kind === 'command' || kind === 'queued') {
           group.prompts++;
         }
         group.visible ||= kind !== undefined && kind !== 'other';
@@ -2162,6 +2176,9 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
         const source = r.attachment?.source_uuid;
         if (!options.sidechain && !r.isSidechain && typeof source === 'string' && source) {
           entry.seen = source;
+          // Claude Code rewinds to it by this id, cutting at the attachment (SA-408); it has no file checkpoint.
+          entry.uuid = source;
+          entry.midTurn = true;
         }
         if (queued.context) {
           entry.context = queued.context;
@@ -2277,6 +2294,7 @@ function buildTranscript(text: string, options: TranscriptOptions, index?: Rewin
       if (c.kind === 'prompt') {
         // A prompt queued mid-turn and repeated here starts its own turn, so it can be rewound to like a typed one.
         entry.uuid = own;
+        delete entry.midTurn;
       }
     }
     if (!repeated) {

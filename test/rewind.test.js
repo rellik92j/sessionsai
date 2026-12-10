@@ -412,3 +412,49 @@ test('a subagent\'s own log is read in file order, as before', () => {
   );
   assert.ok(!parseTranscript(log, { sidechain: true }).some((e) => e.role === 'system'));
 });
+
+// SA-408: a rewind to a prompt taken into a running turn. Claude Code 2.1.340 takes the queued_command's source_uuid
+// as the target and writes the marker's cutUuid as the attachment record's own uuid; the next prompt is parented on
+// the tool result before it. Record shapes from a probe of 2.1.340; text, ids and paths made up.
+const MID_TURN = fixture('rewound-queued-prompt.jsonl');
+
+test('SA-408: a rewind to a prompt taken mid-turn leaves it and the rest of that turn out, keeping what came before', () => {
+  const entries = parseTranscript(MID_TURN);
+  assert.deepEqual(shape(entries), [
+    ['user', 'Remember the word apple. Reply ok.'],
+    ['assistant', 'ok'],
+    ['user', 'Write notes.txt with the word one, then run `sleep 12`, then reply ok.'],
+    ['assistant', 'Write | Bash'],
+    ['system', 'Rewound: 1 later prompt left out of the conversation'],
+    ['user', 'Which words do you remember? Reply in one line.'],
+    ['assistant', 'apple, and notes.txt was created with one.'],
+  ]);
+  // The turn the line was taken into keeps the requests made after it: they were made for that prompt.
+  const typed = entries.filter((e) => e.role === 'user')[1];
+  assert.equal(typed.turn.requests, 4);
+  assert.ok(!entries.some((e) => e.queued), 'the queued line is still shown');
+});
+
+test('SA-408: the marker alone cuts the mid-turn prompt, before the next prompt is written', () => {
+  const lines = MID_TURN.trimEnd().split('\n');
+  const marker = lines.findIndex((l) => /"rewound":true/.test(l));
+  const upTo = shape(parseTranscript(lines.slice(0, marker + 1).join('\n') + '\n'));
+  assert.deepEqual(upTo.slice(-2), [
+    ['assistant', 'Write | Bash'],
+    ['system', 'Rewound: 1 later prompt left out of the conversation'],
+  ]);
+  // Before the marker the line shows, with its Rewind target.
+  const before = parseTranscript(lines.slice(0, marker).join('\n') + '\n').find((e) => e.queued);
+  assert.equal(before.uuid, '5a408000-0000-4000-8000-0000000000cc');
+  assert.equal(before.midTurn, true);
+});
+
+test('SA-408: the sidebar, search and handoff leave the cut mid-turn prompt out', () => {
+  const info = parseSession(MID_TURN, 'f', 'p', '5a408000-aaaa-4000-8000-000000000001');
+  assert.equal(info.promptCount, 3);
+  assert.equal(info.lastPrompt, 'Which words do you remember? Reply in one line.');
+  assert.doesNotMatch(info.searchText, /cherry/);
+  const facts = collectHandoffFacts(MID_TURN);
+  assert.equal(facts.lastPrompt, 'Which words do you remember? Reply in one line.');
+  assert.doesNotMatch(buildHandoff(SESSION, facts, '/w'), /cherry|now says two/);
+});

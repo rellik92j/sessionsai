@@ -560,7 +560,8 @@ function logRecord(rec) {
 // log gets the `last-prompt` record with `rewound: true` and `cutUuid`. As Claude Code 2.1.337 does, it refuses while a
 // turn runs, and refuses a prompt this process did not send ("stale target") unless the request names the latest prompt
 // the client has seen (`last_seen_user_message_uuid`). As 2.1.340 does, a `last_seen` that is not the latest prompt,
-// command or prompt taken in mid-turn is refused ("unseen later turn"), in this process too (SA-332). Noted as
+// command or prompt taken in mid-turn is refused ("unseen later turn"), in this process too (SA-332). A prompt taken in
+// mid-turn can be the target, by its `source_uuid`, cut at its attachment (SA-408); it has no file checkpoint. Noted as
 // `rewind-files` and `rewind-conversation`.
 
 // Read as Claude Code 2.1.337 reads its boolean variables: "1", "true", "yes" or "on", trimmed, in any case. The Agent
@@ -675,13 +676,25 @@ const NOT_TYPED = /^(<local-command-|<bash-|<task-notification>|<cross-session-m
  * running turn after it, that `queued_command`'s `source_uuid` (docs/dev/rewind-and-checkpoints.md section 7).
  * Undefined when the chain holds neither.
  */
+/** A record's `queued_command` attachment when it is a line the user typed mid-turn (not a peer's or a hand-back). */
+function humanQueued(r) {
+  const a = r?.type === 'attachment' ? r.attachment : undefined;
+  return a?.type === 'queued_command' && !a.isMeta && (a.origin == null || a.origin.kind === 'human') && typeof a.source_uuid === 'string' ? a : undefined;
+}
+
+/** A queued line's text: its `prompt`, a string or a block list. */
+function queuedText(prompt) {
+  if (typeof prompt === 'string') return prompt;
+  return Array.isArray(prompt) ? prompt.map((b) => (b?.type === 'text' ? b.text : '')).join('') : '';
+}
+
 function latestSeen(records) {
   const byUuid = new Map(records.filter((r) => typeof r?.uuid === 'string').map((r) => [r.uuid, r]));
   const visited = new Set();
   for (let r = byUuid.get(lastUuid); r && !visited.has(r.uuid); r = byUuid.get(r.parentUuid)) {
     visited.add(r.uuid);
-    const a = r.type === 'attachment' ? r.attachment : undefined;
-    if (a?.type === 'queued_command' && !a.isMeta && (a.origin == null || a.origin.kind === 'human') && typeof a.source_uuid === 'string') {
+    const a = humanQueued(r);
+    if (a) {
       return a.source_uuid;
     }
     const text = promptOf(r);
@@ -706,7 +719,10 @@ function rewindConversation(requestId, target, lastSeen) {
         return [];
       }
     });
-  const at = records.findIndex((r) => r.uuid === target && promptOf(r) !== undefined);
+  let at = records.findIndex((r) => r.uuid === target && promptOf(r) !== undefined);
+  // A prompt taken into a running turn is named by its `queued_command`'s `source_uuid`, and the cut is at that
+  // attachment record, as Claude Code 2.1.340 does it (SA-408, docs/dev/rewind-and-checkpoints.md section 7).
+  if (at < 0) at = records.findIndex((r) => typeof r.uuid === 'string' && humanQueued(r)?.source_uuid === target);
   if (at < 0) return refuse('target_not_found', 'target not found');
   if (!ownPrompts.has(target) && typeof lastSeen !== 'string') return refuse('stale_target', 'stale target');
   // A `last_seen` that is not the latest prompt is refused in this process too (Claude Code 2.1.340, SA-332).
@@ -718,11 +734,15 @@ function rewindConversation(requestId, target, lastSeen) {
     }
   }
   const cut = records[at];
-  const removed = records.slice(at).filter((r) => promptOf(r) !== undefined && r.uuid).map((r) => r.uuid);
-  const prefillText = promptOf(cut);
+  const queued = humanQueued(cut);
+  const removed = records
+    .slice(at)
+    .flatMap((r) => (promptOf(r) !== undefined && r.uuid ? [r.uuid] : humanQueued(r) && r.uuid ? [r.uuid, humanQueued(r).source_uuid] : []));
+  const prefillText = queued ? queuedText(queued.prompt) : promptOf(cut);
   lastUuid = cut.parentUuid ?? null;
-  appendFileSync(logFile, JSON.stringify({ type: 'last-prompt', lastPrompt: prefillText, leafUuid: lastUuid, explicit: true, rewound: true, cutUuid: target, sessionId }) + '\n');
-  note('rewind-conversation', { target, lastSeen: lastSeen ?? null, rewound: true, removed: removed.length });
+  // The marker's cutUuid is the cut record's own uuid: for a mid-turn prompt, the attachment's, not the source_uuid.
+  appendFileSync(logFile, JSON.stringify({ type: 'last-prompt', lastPrompt: prefillText, leafUuid: lastUuid, explicit: true, rewound: true, cutUuid: cut.uuid, sessionId }) + '\n');
+  note('rewind-conversation', { target, lastSeen: lastSeen ?? null, rewound: true, removed: removed.length, midTurn: !!queued, cutUuid: cut.uuid });
   reply({ rewound: true, targetMessageUuid: target, prefillText, precedingAssistantUuid: lastUuid, removedUserMessageUuids: removed, firstRemovedUuids: [target], lastKeptUuids: lastUuid ? [lastUuid] : [] });
 }
 

@@ -236,6 +236,19 @@ test('with no files changed, or no checkpoint, only Conversation Only is offered
   assert.equal(noCodeReason('Something new'), "Code can't be restored: Something new.");
 });
 
+test('SA-408: a message taken into a running turn offers only Conversation Only, and says why code cannot go back', () => {
+  const ask = rewindConfirm('Edit notes.txt to two.', undefined, '/w');
+  assert.deepEqual(ask.buttons, [REWIND_CONVERSATION]);
+  assert.equal(ask.message, 'Rewind to before this message?');
+  assert.match(ask.detail, /^“Edit notes\.txt to two\.”/);
+  assert.match(ask.detail, /sent while Claude was working/);
+  assert.match(ask.detail, /what Claude did earlier in the turn stays/);
+  assert.match(ask.detail, /Claude Code keeps file checkpoints only for the prompt that starts a turn/);
+  assert.doesNotMatch(ask.detail, /Claude changed no files|made before SessionsAI/);
+  // Background tasks are still named.
+  assert.match(rewindConfirm('p', undefined, '/w', 1).detail, /1 background task of this session is still running/);
+});
+
 test('background tasks still running are named in the confirm', () => {
   const one = rewindConfirm('p', { canRewind: true, filesChanged: [], insertions: 0, deletions: 0 }, '/w', 1);
   assert.match(one.detail, /1 background task of this session is still running: its result lands after the rewind\./);
@@ -300,14 +313,29 @@ test("SA-330: a rewound prompt's images come back from the log, as the message b
   assert.deepEqual(await rewoundImages(file, byId, undefined), { images: [], missing: 0 });
 });
 
-test('the transcript gives each typed prompt its log uuid, and none to a prompt sent mid-turn', () => {
+test("SA-408: a prompt taken in mid-turn with images gets them back after a rewind, read from its attachment's line", async () => {
+  const file = path.join(__dirname, 'fixtures', 'claude-code', 'send-now-image.jsonl');
+  const entries = parseTranscript(fs.readFileSync(file, 'utf8'));
+  const queued = entries.find((e) => e.queued && e.images?.length);
+  assert.ok(queued, 'the fixture has a queued prompt with images');
+  assert.equal(queued.midTurn, true);
+  assert.equal(typeof queued.uuid, 'string');
+  const byId = new Map(entries.flatMap((u) => u.images ?? []).map((im) => [`${im.line}.${im.block}`, im]));
+  const back = await rewoundImages(file, byId, queued.images.map((im) => `${im.line}.${im.block}`));
+  assert.equal(back.missing, 0);
+  assert.equal(back.images.length, queued.images.length);
+});
+
+test('the transcript gives each typed prompt its log uuid, and a prompt sent mid-turn its source_uuid (SA-408)', () => {
   const read = (name) => fs.readFileSync(path.join(__dirname, 'fixtures', 'claude-code', name), 'utf8');
   const rewound = parseTranscript(read('rewound-in-place.jsonl')).filter((e) => e.role === 'user');
   assert.ok(rewound.length >= 2);
   assert.ok(rewound.every((e) => /^7e000001-/.test(e.uuid)), JSON.stringify(rewound.map((e) => e.uuid)));
+  assert.ok(rewound.every((e) => e.midTurn === undefined));
   const queued = parseTranscript(read('queued-prompt.jsonl')).filter((e) => e.role === 'user');
-  assert.ok(queued.some((e) => e.queued && e.uuid === undefined), 'a prompt sent mid-turn has no uuid');
-  assert.ok(queued.some((e) => !e.queued && typeof e.uuid === 'string'));
+  // Changed on purpose from SA-332's "no uuid": a prompt taken in mid-turn is a rewind target too.
+  assert.ok(queued.some((e) => e.queued && e.uuid === 'c67799aa-6531-4e1e-8135-8257ee3e0b05' && e.midTurn === true), 'a prompt sent mid-turn has its source_uuid');
+  assert.ok(queued.some((e) => !e.queued && typeof e.uuid === 'string' && e.midTurn === undefined));
   // Assistant entries never carry one.
   assert.ok(parseTranscript(read('rewound-in-place.jsonl')).filter((e) => e.role !== 'user').every((e) => e.uuid === undefined));
 });
@@ -332,11 +360,13 @@ test('SA-332: a typed prompt is seen as its uuid, and a slash command as its <co
   assert.equal(lastSeen(users), '5a332000-0000-4000-8000-000000000009');
 });
 
-test("SA-332: a prompt taken in mid-turn is seen as its queued_command's source_uuid, with no Rewind button", () => {
+test("SA-332, SA-408: a prompt taken in mid-turn is seen and rewound to as its queued_command's source_uuid", () => {
   const entries = parseTranscript(readFixture('rewind-latest-queued.jsonl'));
   const queued = entries.find((e) => e.queued);
   assert.equal(queued.parts[0].text, 'Also remember the word cherry.');
-  assert.equal(queued.uuid, undefined);
+  // SA-332 gave it no uuid; SA-408 gives it a Rewind button, marked mid-turn.
+  assert.equal(queued.uuid, '5a332100-0000-4000-8000-0000000000cc');
+  assert.equal(queued.midTurn, true);
   assert.equal(queued.seen, '5a332100-0000-4000-8000-0000000000cc');
   assert.equal(lastSeen(entries), '5a332100-0000-4000-8000-0000000000cc');
   // The older fixture, from 2.1.292: the same rule.
@@ -353,6 +383,8 @@ test('SA-332: a queued prompt repeated by a user record that starts its own turn
   assert.equal(again.queued, true);
   assert.equal(again.uuid, '5a332200-0000-4000-8000-000000000006');
   assert.equal(again.seen, '5a332200-0000-4000-8000-000000000006');
+  // It starts a turn, with a checkpoint of its own: a full Rewind, not a mid-turn one (SA-408).
+  assert.equal(again.midTurn, undefined);
   assert.ok(again.turn, 'it still has the turn it started');
 });
 

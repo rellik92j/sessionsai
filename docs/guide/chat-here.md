@@ -113,6 +113,8 @@ When the conversation goes back, the prompt leaves the transcript, which shows a
 - A prompt sent before SessionsAI turned file checkpoints on for Chat here, or in a terminal session that had them off, has no copy of the files to go back to. The dialog says why, and only **Conversation Only** is offered.
 - With file checkpoints turned off for Claude Code itself (`CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING`, or a managed policy), the same.
 
+A message you sent while Claude was working, which Claude read during that turn (marked **sent mid-turn**), has a Rewind button too. The conversation goes back to just before Claude read it, partway through that turn: what Claude did earlier in the turn stays. Only **Conversation Only** is offered, because Claude Code keeps a copy of the files only for the prompt that starts a turn, not for the moment a message was read.
+
 Rewind is greyed out, and its tooltip says why, while:
 
 - Claude is working, or a permission card waits for your answer. Press **Stop**, or wait for the turn to end.
