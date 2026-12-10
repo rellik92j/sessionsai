@@ -9,8 +9,9 @@ records the decision, a build order and the questions that were put to the user.
 ([`vault-mcp-spike.md`](vault-mcp-spike.md) and [`vault-webview-spike.md`](vault-webview-spike.md)), the TV
 orchestrator reviewed the note and both spikes, and the user decided on 2026-12-09: **option 1, one extension, with a
 copied build** (section 6). The option 2 analysis stays in section 4 as the alternative that was considered. Where the
-code lives (4.1) and the build order (section 6) follow the decision. Where the UI itself comes from is still open
-(SA-428, section 8).
+code lives (4.1) and the build order (section 6) follow the decision. The UI route was then decided the same day, after
+SA-428 ([`vault-ui-native.md`](vault-ui-native.md)): **route 2, native SessionsAI views**, built in waves, with a list
+and not a board, and Jira in VS Code left for later (sections 6 and 8).
 
 **Read against:** the todo-vault repo at commit `8ee3d14` (version 0.9.0), SessionsAI 0.6.100, Claude Code 2.1.340,
 Node 24.18, Windows 11, on 2026-12-09. The todo-vault repo was only read. Its sources were bundled with esbuild into
@@ -34,6 +35,10 @@ changed in that repo. Paths below are relative to the todo-vault repo unless the
   the MCP server and the vault UI in its own `.vsix`. The todo-vault repo builds and smoke-tests an "embed" target and
   attaches it to a tag or release, and a SessionsAI sync script pulls a pinned tag into one generated folder. The TV
   orchestrator's reasons are in section 6. The desktop app stays, for the personal vault and as a fallback.
+- **UI route (user, in chat, 2026-12-09): route 2, native SessionsAI views, built in waves.** The embed target ships no
+  renderer. A status-grouped list with a picker offering only legal moves is enough, with no board for now.
+  Descriptions are edited as markdown text in the first wave, with rich text a later item. Jira in VS Code is not
+  needed yet. The reasoning is in [`vault-ui-native.md`](vault-ui-native.md).
 
 ## 2. What the vault is today
 
@@ -237,21 +242,23 @@ no point for, so most likely yes, but it was not run (section 7, SA-426).
 
 ### 4.1 Option 1: one extension (the decision)
 
-The vault core is bundled into SessionsAI. The vault UI runs in a SessionsAI webview panel, with `window.vault`
-replaced by a message bridge to a port of `VaultService` in the extension host. The MCP server ships in the `.vsix`
-as its own file. The user chose this option on 2026-12-09, with a copied build (below).
+The vault core is bundled into SessionsAI. The vault UI is native SessionsAI views (route 2, decided 2026-12-09,
+[`vault-ui-native.md`](vault-ui-native.md)) that call a `VaultService` in the extension host directly, with no
+message bridge and no renderer. The MCP server ships in the `.vsix` as its own file. The user chose this option on
+2026-12-09, with a copied build (below). The first version of this section assumed the React renderer behind a
+`window.vault` shim (route 1); the webview spike proved that works, and it was not chosen.
 
 - **Reuses:** the core as-is; `VaultService` with Electron removed (the spike bundled it unchanged: it has no
-  Electron import); the React UI as-is behind a `window.vault` shim, if SA-428 keeps it; the `VaultApi` types; the MCP
-  server, once its version is injected.
-- **Rewrites:** `src/main/index.ts`'s handlers against the VS Code APIs in section 2.4 (about 60 channels, mostly
-  one-line forwards; the spike's handler map was about 200 lines); the preload as a webview-side bridge (about 50
-  lines); secrets onto `SecretStorage`; the theme onto VS Code's theme variables; file drop (section 2.4); the
-  desktop's Playwright e2e scenarios onto SessionsAI's e2e harness.
+  Electron import); the `VaultApi` types; the MCP server, once its version is injected; SessionsAI's own page
+  conventions, codicons, tooltip module and e2e harness.
+- **Rewrites:** the views, in SA, in SessionsAI's style (a side bar view and an item panel); the host side as
+  direct calls into `VaultService`; secrets onto `SecretStorage` when Jira comes back; and the logic the desktop keeps
+  in its main process or renderer (rank order, form rules, the link scheme allowlist) moved into the core or host
+  package by TV, so both UIs call one copy (the logic move, not filed).
 - **Where the code lives: a copied build.** SessionsAI needs the vault's built code at build time and in CI, from a
   clean checkout, and the todo-vault packages are not on npm.
   - **TV builds an "embed" target** and attaches it to a tag or release: `mcp-server.cjs`, the core and host
-    `VaultService` as `.cjs`, and the renderer bundle (`.js` and `.css`) if SA-428 keeps the React renderer. TV CI
+    `VaultService` as `.cjs`, a notices file and `embed-manifest.json`. No renderer: route 2 does not need one. TV CI
     builds it and smoke-tests it (the server answers `initialize`, `tools/list` and `vault_ready` on a throwaway vault;
     the host module loads).
   - **SessionsAI syncs a pinned tag** with a script like `scripts/sync-prices.mjs`, into one folder marked
@@ -270,28 +277,30 @@ as its own file. The user chose this option on 2026-12-09, with a copied build (
       inside a gitlink.
     - *Merging the repos:* it puts both into one workspace, and merges CI, releases, role files and vault projects (SA
       and TV) for no gain over the copied build. Not now.
-- **Size:** about +600 KB to the `.vsix` (minified MCP server 180 KB, minified UI 285 KB, core in the extension host
-  135 KB, all gzipped), so from 621 KB (0.6.100) to about 1.2 MB. Loading the core lazily from its own `dist/` file on
-  first use would keep the 1.5 MB `dist/extension.js` from growing for users who never open a vault.
-- **Effort, revised after the spikes and the decision:** about 16 to 22 PRs on the React-renderer route (pending
-  SA-428, which may change the UI part).
-  - *Not UI:* 5 in TV, filed under TV-48: TV-40 (version), TV-49 (`VaultService` into `packages/host`), TV-50 (the
+- **Size:** about +300 KB to the `.vsix` on route 2 (minified MCP server 180 KB and core in the extension host 135 KB,
+  gzipped; the renderer's 285 KB is not shipped), so from 621 KB (0.6.100) to about 0.9 MB. Loading the core lazily
+  from its own `dist/` file on first use would keep the 1.5 MB `dist/extension.js` from growing for users who never
+  open a vault.
+- **Effort, after the decision:** about 8 to 11 PRs for the UI and the TV logic move
+  ([`vault-ui-native.md`](vault-ui-native.md) sections 1 and 3.2), plus the work that does not depend on the UI.
+  - *Not UI, TV:* filed under epic TV-48: TV-40 (version), TV-49 (`VaultService` into `packages/host`), TV-50 (the
     desktop switches to it; two PRs because core lands before desktop), TV-51 (the embed target) and TV-52 (the CI job,
-    smoke test and tag attachment). In SA: the sync script and generated folder (1); the MCP server wiring (1 to 2);
-    packaging checks (1).
-  - *UI, renderer route:* 6 to 9 from the webview spike, with e2e at the top of its range because the board's dnd-kit
-    drag and drop was not tried. TV-44 and TV-45 (two small desktop PRs, held on SA-428) count only on this route. It
-    adds 1 if the renderer and `src/shared` are extracted into a `packages/ui`
-    workspace, which the TV review called a maintainability choice and not a need: the spike built the renderer in
-    place with `--tsconfig=apps/desktop/tsconfig.web.json`.
-  - *Jira:* about 1 more in TV and 2 to 3 in SA (an estimate, not measured). The push code lives in the desktop app,
-    not the core: the core has the client and mapping helpers, but the push orchestration is
-    `apps/desktop/src/main/jira-push.ts` (about 537 lines, importing `app` from `electron`), with `jira-mapping.ts`,
-    `jira-credential.ts` and `jira-names.ts` beside it and `secrets.ts` on `safeStorage`, about 1,000 lines in all.
-    The TV half moves that code into `packages/host` behind a host-supplied path and secret store, the same pattern as
-    TV-49 but outside its scope. It is plan-first under the contract rule and not filed. The SA half is credentials on
-    `SecretStorage`, the settings, mapping and push screens through the bridge, and their e2e. The spike left the Jira
-    calls stubbed.
+    smoke test and tag attachment).
+  - *Not UI, SA, filed under SA-419:* SA-429 (the sync script and generated folder), SA-430 (Claude sessions get the
+    bundled server) and SA-431 (the same for Copilot CLI).
+  - *UI, route 2:* SA-433 to SA-438 (section 6, steps 7 and 8). TV's share is 1 to 2 PRs, the logic move (rank order,
+    form rules, and the link allowlist: `ALLOWED_EXTERNAL_SCHEMES` and `openTarget`'s refused file types, which live
+    in the desktop's main process), plus 1 later for the rich editor's mapping. Not filed. TV-44 and TV-45 are not
+    needed by SA; the TV orchestrator's view is to keep them as desktop hardening. The route 1 figures (a renderer
+    bundle, 10 to 15 PRs) are in `vault-ui-native.md` for comparison.
+  - *Jira, not needed yet.* The agent vault is not pushed to Jira today, so the push is left for later. The TV half
+    is filed anyway as TV-53 and TV-54 (the Jira push host code into `packages/host`); SA does not need them until Jira
+    comes back. When it does, the SA half is about 3 to 4 PRs (`vault-ui-native.md` section 5.8): credentials on
+    `SecretStorage`, a push preview and the push, mark in sync and the uncertain matches.
+    Background: the push code lives in the desktop app, not the core. The core has the client and mapping helpers,
+    but the push orchestration is `apps/desktop/src/main/jira-push.ts` (about 537 lines, importing `app` from
+    `electron`), with `jira-mapping.ts`, `jira-credential.ts` and `jira-names.ts` beside it and `secrets.ts` on
+    `safeStorage`, about 1,000 lines in all.
 
 ### 4.2 Option 2: a companion extension (considered, not chosen)
 
@@ -457,13 +466,14 @@ UI or a second process came up. What matters in practice:
 
 - no native modules: chokidar 4 is plain JavaScript, git is used from PATH, so one platform-neutral `.vsix` works;
 - `git` on PATH is a requirement to state on the listing (writes still work without it, history does not);
-- the `.vsix` size stays small (about 1.2 MB in option 1);
-- **Jira and the Claude key (decided, user, in chat, 2026-12-09):** "Jira in VS Code, draft-from-a-sentence
-  desktop-only". The Jira push comes into the VS Code UI, with its credentials in `SecretStorage` (the counterpart of
-  the desktop's `safeStorage`). Draft-from-a-sentence sends text to the Anthropic API with the user's own key, and
-  stays in the desktop app, so the VS Code build needs no Anthropic key and its listing makes no such claim. The Jira
-  push sends item text to the user's own Jira site, which the listing should say. The UI effort in 4.1 counts the
-  Jira screens;
+- the `.vsix` size stays small (about 0.9 MB in option 1 on route 2);
+- **Jira and the Claude key (user, in chat, 2026-12-09):** first "Jira in VS Code, draft-from-a-sentence
+  desktop-only", then, after SA-428: **Jira is not needed yet.** The agent vault is not pushed to Jira today, so Jira in
+  VS Code is left for later. This reverses the earlier decision for now; TV-53 and TV-54 are filed and SA does not need
+  them yet. Draft-from-a-sentence sends text to the Anthropic API with the user's own key, and stays in the desktop
+  app, so the VS Code build needs no Anthropic key and its listing makes no such claim. If Jira comes back, its push
+  sends item text to the user's own Jira site, which the listing should say, and its credentials go in
+  `SecretStorage` (the counterpart of the desktop's `safeStorage`). The effort in 4.1 does not count Jira;
 - an `extensionPack` member must itself be on the Marketplace.
 
 ### 4.11 The role files and `PROTOCOL.md`
@@ -486,12 +496,12 @@ two carries them is for that item to settle.
 |---|---|---|---|
 | Vault UI in VS Code | Yes | Yes | No |
 | Packaged with SessionsAI | One `.vsix` | Two, installed together by `extensionPack` | No |
-| SessionsAI `.vsix` | About 1.2 MB | About 625 KB (unchanged) | 625 to 760 KB |
+| SessionsAI `.vsix` | About 0.9 MB on route 2 (1.2 MB with the renderer) | About 625 KB (unchanged) | 625 to 760 KB |
 | Vault code consumed by | A copied build, pinned to a TV tag (chosen) | Workspace sibling | CLI or bundled core |
 | Releases of the vault UI | SessionsAI's (release-manager) | TV's | TV's |
 | MCP server from the extension | Yes | Yes | No |
-| Effort | 16 to 22 PRs with Jira (4.1) | 11 to 15 PRs, TV's share since put higher (4.2) | 4 to 7 PRs |
-| Main risk | SA owns a 13,000-line React UI it did not write | Second publish pipeline and e2e harness in TV | Does not meet "contained within SessionsAI" |
+| Effort | About 8 to 11 PRs for the UI on route 2, plus the non-UI work (4.1); 16 to 22 PRs in all on the renderer route with Jira | 11 to 15 PRs, TV's share since put higher (4.2) | 4 to 7 PRs |
+| Main risk | On route 2, a second UI that follows TV's new features; on the renderer route, SA owns a 13,000-line React UI it did not write | Second publish pipeline and e2e harness in TV | Does not meet "contained within SessionsAI" |
 
 ## 5. What the integration adds beyond moving the UI
 
@@ -528,51 +538,54 @@ vault):
 The user's own reasons, in chat: one extension is preferred, the vault's size in the `.vsix` (about 1.2 MB) is not a
 concern, and only the agent vault is used.
 
+**UI decision (user, in chat, 2026-12-09, after SA-428):** route 2, native SessionsAI views, built in waves
+([`vault-ui-native.md`](vault-ui-native.md)). The embed target ships no renderer. **List is enough:** a status-grouped
+list with a picker offering only legal moves, and no board for now. **Jira is not needed yet** (4.10). The first wave
+edits descriptions as markdown text, with rich text a later item.
+
 What stays as decided in section 8: agent vault only, the desktop app stays, the workflow is for anyone who installs
-SessionsAI, Jira comes into VS Code (draft-from-a-sentence stays desktop-only), and both UIs stay editable.
+SessionsAI, Jira in VS Code is left for later (draft-from-a-sentence stays desktop-only), and both UIs stay editable.
 
 ### Build order
 
-The orchestrator files these under SA-419 (SA items) or proposes them to TV (TV items). "Pending SA-428" marks a step
-whose shape depends on where the UI comes from (the vault's React renderer, SessionsAI-native views, or a hybrid).
+The items below are filed: TV items under epic TV-48 by the TV orchestrator, SA items under SA-419 by the
+orchestrator. Each step names its keys.
 
 1. **Done, SA:** the MCP spike ([`vault-mcp-spike.md`](vault-mcp-spike.md)) and the webview spike
-   ([`vault-webview-spike.md`](vault-webview-spike.md)). SA-426 still owes the Node 20 and VS Code 1.90 runs (section 7).
+   ([`vault-webview-spike.md`](vault-webview-spike.md)), and SA-426's Node 20 and VS Code 1.90 runs (section 7).
 2. **TV:** TV-40, the version injected at build time (a generated module before `tsc`, or esbuild replacing
    `version.ts`; section 3.2), so the server and core bundle into CommonJS with no shim.
-3. **TV:** move `VaultService` into a host-neutral module; the embed build target (`mcp-server.cjs`, core and host
-   `.cjs`, the renderer bundle if SA-428 keeps it) with a CI job and smoke test; the tag or release the build is
-   attached to. `VaultApi`, the host service and the MCP server's args and env become a plan-first contract.
-4. **SA:** the sync script (like `scripts/sync-prices.mjs`) pinned to a TV tag, the `linguist-generated` folder.
-5. **SA:** the vault folder setting (agent vault only: it refuses or warns on the personal vault) and the extension
-   host's vault service on the copied code, with Jira and secrets on `SecretStorage`. The Jira part depends on a TV
-   item that moves the push code (`jira-push.ts` and its neighbours) into `packages/host` behind a host-supplied path
-   and secret store (plan-first, not filed).
-6. **SA:** the MCP server for the sessions SessionsAI starts (option 5), under `agent-vault`, with the rules in 4.6:
+3. **TV:** move `VaultService` into a host-neutral module (TV-49, then TV-50 switches the desktop to it); the embed
+   build target (TV-51: `mcp-server.cjs`, `host.cjs`, a notices file and `embed-manifest.json`, no renderer) with a
+   CI job and smoke test, and the release the build is attached to (TV-52). `VaultApi`, the host service and the MCP
+   server's args and env become a plan-first contract.
+4. **SA, SA-429:** the sync script (like `scripts/sync-prices.mjs`) pinned to a TV release, the `linguist-generated`
+   folder.
+5. **SA:** the vault folder setting (agent vault only: it refuses or warns on the personal vault) is added by SA-430,
+   and SA-433 opens the agent vault in the extension host through the bundled `VaultService`. **Jira is not needed
+   yet** (4.10): the secrets part waits. TV-53 and TV-54, which move the Jira push host code (`jira-push.ts` and its
+   neighbours) into `packages/host`, are filed, and SA does not need them until Jira comes back.
+6. **SA, SA-430 and SA-431:** the MCP server for the sessions SessionsAI starts (option 5), under `agent-vault`
+   (SA-430 for Claude sessions, SA-431 for Copilot CLI), with the rules in 4.6:
    `VAULT_GIT=1` always, `VAULT_DIR` checked first, `ELECTRON_RUN_AS_NODE=1` with VS Code's executable, a setting to
    turn it off, the server's version and build named in the session's details, and a config file path for the
    terminal commands and Copilot CLI (`--additional-mcp-config @<file>`). Also a SessionStart-hook change so
    `vault-server-status` knows about injected servers (a later TV item).
-7. **SA, pending SA-428:** the vault panel and its bridge, CSP, theme, keyboard, state across hides, file drop, links,
-   the board, and the Jira screens, and e2e for them. On the React-renderer route the spike's findings apply:
-   - Theme: the light palette moves to a class set by the host (Electron from `getTheme`, the webview from
-     `body.vscode-light`); `tokens.test.ts` stays as it is; the VS Code bridge covers surface tokens only, mapped onto
-     `--vscode-*` variables. High contrast comes later.
-   - CSP: `style-src <cspSource> 'unsafe-inline'` until TV-44 lands, then `'unsafe-inline'` goes.
-   - Keyboard: the extension contributes no-op `when: activeWebviewPanelId == …` keybindings for Ctrl+K and Ctrl+B, not
-     a second key map. Zoom is VS Code's own.
-   - State: `getState` and `setState` rather than `retainContextWhenHidden`.
-   - Drops: copy in from the dropped bytes (a core entry point that attaches bytes is a contract change, so
-     plan-first), with an Explorer context-menu command, "Attach to vault item…", for linking a file in place.
-   - The vault view can join SessionsAI's activity bar container (`contributes.views` under `claudeSessions`).
-8. **SA, pending SA-428:** the items beside sessions (section 5): the item chip on sidebar rows and in the transcript
-   header, the latest `HANDOFF` in Session details, "Start a worker on this item", and the item a running agent claimed.
+7. **SA, route 2 (native views):** SA-433, the vault service in the extension host; SA-434, the sidebar view with the
+   ready set and items by status; SA-435, the item panel, read (the latest `HANDOFF` pinned, dependencies); SA-436,
+   the item panel, edits (status and priority pickers with legal moves only, fields, a comment, the description as
+   markdown text). No renderer, so the webview spike's findings on theme, CSP, keys, drops and state do not apply to
+   these views. They stay in [`vault-webview-spike.md`](vault-webview-spike.md) for the route not taken, and for a rich
+   editor later. The logic move in TV (rank order, form rules, the link allowlist) is not filed.
+8. **SA, route 2:** the items beside sessions (section 5): SA-437, the item chip on sidebar rows and in the transcript
+   header, and an item's sessions in its panel; SA-438, "Start a worker on this item". The latest `HANDOFF` in Session
+   details and the item a running agent claimed are in section 5 and not yet an item of their own.
 9. **SA:** packaging checks (`npx vsce ls`, `.vscodeignore`), third-party notices (4.9), and the listing's `git`
    requirement and Jira statement (4.10).
 10. **Last, SA and TV:** generic role templates, the protocol and the plugin or setup command (option 4), so the
     workflow reaches anyone who installs SessionsAI (4.11). Planned build work, no longer a question.
 
-### Proposed TV items
+### TV items
 
 - **TV-40** (filed, plan-first): bundle the MCP server and CLI into CommonJS without the version shim. Item 1 of the
   first version of this note.
@@ -580,22 +593,25 @@ whose shape depends on where the UI comes from (the vault's React renderer, Sess
   key; only `index.lock` contention remains, section 2.7). Item 5 of the first version.
 - **TV-43** (filed, light): stop a drop with no file path from linking the app's launch folder (`attachPaths` resolves
   `''` to the working folder). A desktop bug today.
-- **TV-44** (filed): load the editor's base styles from `index.css` (tiptap `injectCSS: false`) so the renderer's CSP
-  can drop `'unsafe-inline'`.
-- **TV-45** (filed): open every link in the item view through `openTarget`'s scheme allowlist, and stop a handled
-  click from also reaching the host.
+- **TV-44** (filed, held): load the editor's base styles from `index.css` (tiptap `injectCSS: false`) so the
+  renderer's CSP can drop `'unsafe-inline'`. Not needed by SA on route 2; the TV orchestrator's view is to keep it as
+  desktop hardening.
+- **TV-45** (filed, held): open every link in the item view through `openTarget`'s scheme allowlist, and stop a handled
+  click from also reaching the host. Same: kept as desktop hardening.
 - **Embed target:** move `VaultService` into a host-neutral module, add the embed build, its CI job and smoke test, and
   the tagging rule (step 3 above). Filed as TV-48, with children TV-40, TV-49, TV-50, TV-51 and TV-52 (4.1). It
-  replaces the first version's item 2, `apps/vscode`, which was
-  option 2's companion.
-- **`packages/ui` extraction** (the renderer and `src/shared` into a shared workspace): optional, +1 PR, a
-  maintainability choice and not a need. The webview spike built the renderer in place with
-  `--tsconfig=apps/desktop/tsconfig.web.json`. This is the first version's item 3, narrowed.
-- **Let a second launch of the desktop app open an item by key:** not filed, only for option 3. Item 4 of the first
-  version.
-- **Theme class, attach-from-bytes and state across hides:** renderer changes for the webview (theme as a class set by
-  the host; a core entry point that attaches bytes, plan-first; `getState`/`setState`). Not filed; they belong with
-  step 7 and wait for SA-428.
+  replaces the first version's item 2, `apps/vscode`, which was option 2's companion.
+- **TV-53 and TV-54** (filed): move the Jira push host code into `packages/host`. Not needed by SA until Jira comes
+  back ("not needed yet", 4.10).
+- **The logic move** (rank order, form rules, and the link allowlist from the desktop's main process and renderer into
+  the core or host package, so both UIs call one copy): **not filed.** The orchestrator asked TV to file it
+  (SA-419). It is 1 to 2 TV PRs, with 1 more later for the rich editor's mapping.
+- **`packages/ui` extraction** (the renderer and `src/shared` into a shared workspace): only for the renderer route,
+  which was not chosen. Not filed. This is the first version's item 3, narrowed.
+- **Let a second launch of the desktop app open an item by key:** not filed, only for option 3 and for an "Open in the
+  vault app" action. Item 4 of the first version.
+- **Theme class, attach-from-bytes and state across hides:** renderer changes for the webview. Not filed, and not
+  needed on route 2.
 
 ## 7. Open checks
 
@@ -614,25 +630,25 @@ the webview spike in VS Code 1.150.0. Answered:
   ([`vault-webview-spike.md`](vault-webview-spike.md) sections 3 and 5).
 - **A view in SessionsAI's activity bar container:** another extension can add one, and it falls back to the Explorer
   when SessionsAI is absent (webview spike section 3.7).
+- **Node 20 (SA-426):** the bundled server and core run on Node 20.20.2 and under VS Code 1.90's own `Code.exe` (Node
+  20.9.0), so SessionsAI can keep `^1.90.0` with no Node version gate ([`vault-mcp-spike.md`](vault-mcp-spike.md)
+  sections 5 and 8).
+- **VS Code 1.90 and `contributes.mcpServerDefinitionProviders` (SA-426):** 1.90 activates an extension that declares
+  it and ignores the key. `registerMcpServerDefinitionProvider` is absent in 1.90, so a call to it needs a guard
+  (spike section 7). It matters only if SessionsAI also registers the server for VS Code's chat.
 
 Still open:
 
-- **Node 20.** Whether the core and the server run on the Node of the oldest VS Code SessionsAI supports (1.90). The
-  bundle targets Node 20 and a scan found no newer API, but the run was refused by the permission check. SA-426, not
-  done yet.
-- **VS Code 1.90 and `contributes.mcpServerDefinitionProviders`.** 1.90's source ignores contribution keys it has no
-  point for, so it most likely activates the extension. Not run. SA-426, not done yet. It matters only if SessionsAI
-  also registers the server for VS Code's chat.
 - **`--resume` with `--mcp-config`:** inferred (the flag belongs to the process), not tested.
 - **A held update on Windows:** whether a vault server started from `Code.exe` by a long-lived Claude session blocks a
   VS Code update. Untested.
 - **The board's drag and drop (dnd-kit) in a webview,** and the no-op `when` keybindings for Ctrl+K and Ctrl+B: neither
-  was tried.
+  was tried, and neither is needed on route 2 (a list, no embedded renderer).
 - **A plugin's stdio server** pointing at a file inside the plugin (`${CLAUDE_PLUGIN_ROOT}`), for option 4. Not tried.
 
 ## 8. Questions for the user
 
-All five questions from the first version are answered (user, in chat, 2026-12-09), and the TV-7 decision is recorded.
+All five questions from the first version, and the UI question added since, are answered (user, in chat, 2026-12-09), and the TV-7 decision is recorded.
 
 1. **One `.vsix` or two?** Answered: **option 1, one extension, with a copied build.** The choice waited for the two
    spikes, and was made after the TV orchestrator's opinion (section 6).
@@ -641,12 +657,17 @@ All five questions from the first version are answered (user, in chat, 2026-12-0
 3. **Does the desktop app stay?** Answered: **it stays,** for the personal vault and as a fallback for the agent vault.
 4. **Who is the workflow for?** Answered: **anyone who installs SessionsAI.** Generic role templates and the plugin or
    setup command are planned build work (4.11, last step of the build order).
-5. **Jira and the Claude API key in VS Code?** Answered: **Jira only.** The Jira push comes into the VS Code UI with
-   credentials in `SecretStorage`. Draft-from-a-sentence, which needs the Anthropic API key, stays desktop-only (4.10).
+5. **Jira and the Claude API key in VS Code?** Answered: **Jira only**, and later revised to **Jira not needed yet**
+   (user, in chat, 2026-12-09, after SA-428): the agent vault is not pushed to Jira today. Draft-from-a-sentence, which
+   needs the Anthropic API key, stays desktop-only (4.10).
 
 **TV-7, read-only review mode:** answered as "both editable". No read-only mode for now, both UIs stay editable, and
 TV-7 stays on hold in TV.
 
-**Open:** where the vault UI in VS Code comes from: the vault's React renderer (proven in a webview by the webview
-spike), views written in SessionsAI's own webview style (plain TypeScript and HTML with codicons and markdown-it, no
-React), or a hybrid. SA-428 investigates it. Steps 7 and 8 of the build order wait for it.
+6. **Where does the vault UI in VS Code come from?** Answered (user, in chat, 2026-12-09, after SA-428): **route 2,
+   native SessionsAI views**, built in waves, and not the vault's React renderer (which the webview spike proved
+   works) or a hybrid. **List is enough:** a status-grouped list with a legal-moves picker, no board for now. The first
+   wave edits descriptions as markdown text, with rich text a later item. Steps 7 and 8 of the build order are SA-433
+   to SA-438. The reasoning is in [`vault-ui-native.md`](vault-ui-native.md).
+
+Nothing is open for the user now.

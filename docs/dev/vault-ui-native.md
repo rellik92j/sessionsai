@@ -11,6 +11,15 @@ made outside both repos (section 5.4). Nothing was run in a VS Code window for t
 on come from SA-424's spike ([`vault-webview-spike.md`](vault-webview-spike.md)). Paths are relative to the todo-vault
 repo unless they start with `src/`, `media/`, `test/` or `docs/` (SessionsAI).
 
+**Decision (user, in chat, 2026-12-09, after this note and the TV orchestrator's review): route 2, native SessionsAI
+views, built in waves. A status-grouped list with a legal-moves picker is enough, with no board for now. Jira in VS
+Code is left for later (not needed yet). The first wave edits descriptions as markdown text, with rich text a later
+item.** Its build items are SA-433 (the vault service in the extension host), SA-434 (the sidebar view), SA-435 (the
+item panel, read), SA-436 (the item panel, edits), SA-437 (session and item links both ways) and SA-438 (start a worker
+on an item). Sections 1 to 7 below are the analysis as written, with the TV review's corrections applied in sections 1,
+3.2, 5.6 and 5.7; the questions in section 7 are answered in [`vault-integration.md`](vault-integration.md)
+sections 6 and 8.
+
 ## 1. Summary
 
 - **The desktop UI does not show what the user reviews most.** The React renderer has no ready set, no
@@ -27,8 +36,8 @@ repo unless they start with `src/`, `media/`, `test/` or `docs/` (SessionsAI).
   | Route | SA PRs | TV PRs | Total |
   |---|---|---|---|
   | 1. Embed the React renderer | 5 to 7 | 5 to 8 | 10 to 15 |
-  | 2. Native SessionsAI views, must-have set | 7 to 9 | 0 to 1 | 7 to 10 |
-  | 2. Native, must-have set plus Jira push | 10 to 13 | 0 to 1 | 10 to 14 |
+  | 2. Native SessionsAI views, must-have set | 7 to 9 | 1 to 2 | 8 to 11 |
+  | 2. Native, must-have set plus Jira push | 10 to 13 | 1 to 2 | 11 to 15 |
   | 3. Hybrid (native beside sessions, embedded renderer for the rest) | 7 to 10 | 4 to 8 | 11 to 18 |
 
 - **Recommendation: route 2, native views, built in waves.** It matches the rest of SessionsAI, needs no renderer
@@ -90,12 +99,15 @@ bundle route 1 uses (TV-49, TV-51), called directly from the extension host with
 - **Reuses:** the core and `VaultService` from the embed bundle; the core's `isReady`, `dependencies`, `dependents`,
   `sessionStart`, `classifyLinkTarget` and the description grammar; SessionsAI's page conventions, CSP, tooltip
   module, picker pattern and e2e harness.
-- **Rewrites:** every view it offers, in SA. Logic that lives in the renderer today, not in the core (`ordering.ts`
+- **Rewrites:** every view it offers, in SA. Logic that lives in the desktop app today, not in the core (`ordering.ts`
   for the board's rank order, `item-form.ts`, `history-format.ts`, `@shared/links`), is either moved into the core or
-  the host package by TV (0 to 1 PR) or written again in SA. Moving it is better: it is the drift the core's
-  `description.ts` comment warns about.
-- **Effort:** the must-have set in section 4 is 7 to 9 SA PRs. TV adds 0 to 1 (the logic move above). Jira push adds 3
-  to 4 SA PRs (section 5.8). The nice-to-have views are 1 PR each, listed in section 4.
+  the host package by TV (the logic move, 1 to 2 PRs) or written again in SA. Moving it is better: it is the drift the
+  core's `description.ts` comment warns about. The link rules are part of it: the allowlist (`ALLOWED_EXTERNAL_SCHEMES`
+  and `openTarget`'s refused file types) is desktop main-process code, not renderer code, so it has to move before a
+  native view can call it (TV orchestrator's review of this note).
+- **Effort:** the must-have set in section 4 is 7 to 9 SA PRs. TV adds 1 to 2 (the logic move above), and 1 more later
+  if rich editing moves `RichEditor.tsx`'s mapping into the core, so about 8 to 11 PRs in all. Jira push adds 3 to 4 SA
+  PRs (section 5.8). The nice-to-have views are 1 PR each, listed in section 4.
 - **Size:** a few tens of KB of SA code; the renderer bundle is not shipped. Rich editing later would add about 120
   KB gzipped (section 5.4).
 
@@ -261,7 +273,9 @@ fourth writer, is the question here.
     never writes a shape the core rejects; a field it does not know is kept on every write, because the core writes
     it;
   - rules that are logic, not layout (rank order, legal transitions, the link scheme allowlist, the description
-    grammar), live in the core or the host package, where both UIs call them (the 0 to 1 TV PR in section 3.2);
+    grammar), live in the core or the host package, where both UIs call them (the logic move, 1 to 2 TV PRs, section
+    3.2). Some of this is not in the core today: the link allowlist (`ALLOWED_EXTERNAL_SCHEMES`, `openTarget`'s refused
+    file types) is desktop main-process code, so it moves in that same step;
   - the native UI's scope is the review workflow, not the whole app, so most of TV's new features (agenda, calendar,
     personal-vault features) need nothing in SA;
   - an "Open in the vault app" action on an item, as a fallback for anything the native UI does not show. The desktop
@@ -286,12 +300,14 @@ fourth writer, is the question here.
 | Drops without paths (spike item 5, not filed) | Needed for attaching by drop | Not needed: attaching is a command and a file dialog, or an Explorer context menu | Needed |
 | TV-43 (empty path in `attachPaths`) | Needed | Desktop bug, still worth fixing | Needed |
 | Ready set and dependencies in the React UI | Needed for the user's workflow | Not needed (native) | Optional |
-| Renderer-only logic moved into the core or host (`ordering.ts`, `item-form.ts`, link rules, `RichEditor.tsx`'s mapping) | Not needed | Wanted (0 to 1 PR; the mapping only if rich editing comes later) | Wanted for the native part |
-| Jira host code (`apps/desktop/src/main/jira-*.ts`, credentials) in the host package | Needed for Jira in VS Code | Needed for Jira in VS Code | Needed |
+| Desktop logic moved into the core or host (`ordering.ts`, `item-form.ts`, the link rules in desktop main, `RichEditor.tsx`'s mapping) | Not needed | Wanted (1 to 2 PRs; the mapping, 1 more, only if rich editing comes later) | Wanted for the native part |
+| Jira host code (`apps/desktop/src/main/jira-*.ts`, credentials) in the host package (TV-53, TV-54) | Needed for Jira in VS Code | Filed, but SA does not need it until Jira comes back (decided "not needed yet") | Needed |
 
-The last row is a gap in TV-48 as filed: TV-49 moves `VaultService`, but the Jira handlers, mapping and credentials
-live beside it in `apps/desktop/src/main` (`index.ts` lines 530 to 635 and the `jira-*.ts` modules). Whatever the
-route, bringing the Jira push into VS Code needs that code host-neutral too.
+The last row was a gap in TV-48 as first filed: TV-49 moves `VaultService`, but the Jira handlers, mapping and
+credentials live beside it in `apps/desktop/src/main` (`index.ts` lines 530 to 635 and the `jira-*.ts` modules).
+Whatever the route, bringing the Jira push into VS Code needs that code host-neutral too. TV filed TV-53 and TV-54 for
+it. The user then decided Jira is **not needed yet** (the agent vault is not pushed to Jira today), so SA does not
+need them until Jira comes back.
 
 ### 5.8 Jira push
 
