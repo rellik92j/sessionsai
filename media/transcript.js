@@ -2746,10 +2746,16 @@
   // its title bar's menu took the keyboard from the page. The release itself has to reach the workbench, or VS Code
   // goes on thinking Alt is down (its toolbars show and run their Alt commands, Split Editor Down for Split Editor Right)
   // until the next key. What makes it a lone Alt press is that no other key went down between the press and the
-  // release; the workbench forgets the press on any key down. So just before such a late release goes on, the page
-  // hands the workbench a key down of no key at all, with Alt held (the host passes on key events a script makes in an
-  // extension's webview): the press is forgotten, the release clears Alt, and the menu bar stays as it was. Nothing
-  // takes the keyboard anywhere, so whatever the user does next in the workbench is left alone. A release whose press
+  // release; the workbench forgets the press on a key down that is not a new modifier. So just before such a late
+  // release goes on, the page hands the workbench two key downs of no key at all, with Alt held (the host passes on key
+  // events a script makes in an extension's webview). The page cannot tell whether the workbench thinks Alt is down:
+  // a release the page never saw pressed also comes after a return without Alt held, or when Alt went down in the
+  // workbench before the page took the keyboard. If it does not, the first one is the Alt press for it, and the second
+  // makes it forget that press; if it does, both make it forget. Either way the release clears Alt and the menu bar
+  // stays as it was; where Alt was not down, the toolbars show their Alt commands only until the release lands, a
+  // moment later. Nothing takes the keyboard anywhere, so whatever the user does next in the workbench is left alone.
+  // The two keys reach VS Code as "Alt+unknown", which runs no command: they show in its keyboard shortcuts
+  // troubleshooting log, and end a chord typed half way (Ctrl+K pending) as any other key would. A release whose press
   // the page saw (Alt pressed and released in the page) is untouched, so a lone Alt still focuses the menu bar, and a
   // chord (Alt+key) is untouched.
   {
@@ -2769,7 +2775,8 @@
         if (!e.isTrusted || e.key !== 'Alt') return;
         const late = !altDown;
         altDown = false;
-        if (late) window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Unidentified', altKey: true }));
+        if (!late) return;
+        for (let i = 0; i < 2; i++) window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Unidentified', altKey: true }));
       },
       true,
     );

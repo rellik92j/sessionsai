@@ -4027,7 +4027,103 @@ const KEYBOARD_SCENARIOS = [
       await withMenuBarAltFocus(ctx, false, () => check('with window.customMenuBarAltFocus off'));
     },
   },
+  {
+    // An Alt release the page never saw pressed, where VS Code does not think Alt is down (SA-416): it must not become
+    // a lone Alt press for VS Code, whose menu bar would then take the keyboard from the page. (A) after a return without
+    // Alt held, as alt-tab back looks after leaving by a taskbar click; (A2) with no window switch at all; (B) Alt
+    // pressed while the workbench had the keyboard, and the page given it while Alt is still down.
+    name: 'alt-release-without-press',
+    prompt: 'E2E an Alt release the page never saw pressed',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await frame.fill('#composer-input', 'Hello world');
+      await watchWorkbenchAlt(ctx);
+      const check = async (what, before) => {
+        const f = await transcript(ctx);
+        await f.evaluate(() => {
+          const i = document.getElementById('composer-input');
+          i.focus();
+          i.setSelectionRange(2, 2);
+        });
+        await waitForKeyboard(ctx, () => transcript(ctx), 'the transcript page to have the keyboard', Date.now());
+        const split = await splitButton(ctx);
+        assert(split === 'Split Editor Right', `${what}: before, the split button is ${split}`);
+        await ctx.page.evaluate(() => window.__e2eAlt.reset());
+        await before();
+        await ctx.page.keyboard.up('Alt');
+        await new Promise((r) => setTimeout(r, 500));
+        const seen = await ctx.page.evaluate(() => window.__e2eAlt.read());
+        assert(seen.menubar.length === 0, `${what}: the menu bar took the keyboard: ${JSON.stringify(seen.menubar)}`);
+        const after = await splitButton(ctx);
+        assert(after === 'Split Editor Right', `${what}: VS Code thinks Alt is down, the split button is ${after}`);
+        await boxHasKeyboard(ctx, what, [2, 2]);
+        console.log(`    ${what}: Split Editor Down showed ${seen.down.length ? seen.down.map((ms) => `${ms.toFixed(1)} ms`).join(', ') : 'never'}`);
+      };
+      // Each case is checked even when one before it failed, so one run says which of them hold.
+      const failed = [];
+      const each = async (what, before) => {
+        try {
+          await check(what, before);
+        } catch (err) {
+          failed.push(err.message);
+          if (/menubar/.test((await workbenchActive(ctx)) ?? '')) await ctx.page.keyboard.press('Escape');
+        }
+      };
+      await each('(A) after a return without Alt', () => leaveWindowAndReturn(ctx, { frame: () => transcript(ctx) }));
+      await each('(A2) with no window switch', async () => undefined);
+      await each('(B) Alt pressed in the workbench', async () => {
+        assert(await focusActivityBar(ctx), `the activity bar did not take the keyboard (${await workbenchActive(ctx)})`);
+        await ctx.page.keyboard.down('Alt');
+        await (await transcript(ctx)).focus('#composer-input');
+        await waitFor('the page to take the keyboard with Alt down', async () => (await transcript(ctx)).evaluate(() => document.hasFocus()), 5_000);
+        await new Promise((r) => setTimeout(r, 200));
+      });
+      assert(failed.length === 0, failed.join('; '));
+    },
+  },
 ];
+
+/**
+ * Records in the workbench, from `window.__e2eAlt.reset()` until `read()`: each time the title bar's menu takes the
+ * keyboard, however briefly, and how long each spell of the split button showing its Alt command (Split Editor Down)
+ * lasted, in ms. A spell still running at `read()` counts up to then.
+ */
+const watchWorkbenchAlt = (ctx) =>
+  ctx.page.evaluate(() => {
+    let menubar = [];
+    let down = [];
+    let since = null;
+    const label = () => {
+      for (const el of document.querySelectorAll('.editor-group-container.active .editor-actions .action-label')) {
+        const m = /^Split Editor (Right|Down)/.exec(`${el.getAttribute('aria-label') || ''} ${el.getAttribute('title') || ''}`.trim());
+        if (m) return m[1];
+      }
+      return null;
+    };
+    const look = () => {
+      const isDown = label() === 'Down';
+      if (isDown && since === null) since = performance.now();
+      else if (!isDown && since !== null) {
+        down.push(performance.now() - since);
+        since = null;
+      }
+    };
+    document.addEventListener('focusin', (e) => e.target.closest?.('.menubar') && menubar.push(e.target.className), true);
+    new MutationObserver(look).observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['aria-label', 'title', 'class'] });
+    window.__e2eAlt = {
+      reset() {
+        menubar = [];
+        down = [];
+        since = null;
+        look();
+      },
+      read() {
+        look();
+        return { menubar, down: since === null ? down : [...down, performance.now() - since] };
+      },
+    };
+  });
 
 /** Gives the keyboard to the activity bar's first item, as a click on it does; true once it has it. */
 const focusActivityBar = (ctx) =>
