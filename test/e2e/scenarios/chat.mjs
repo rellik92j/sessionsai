@@ -4634,8 +4634,12 @@ const SCENARIOS = [
   {
     name: 'vault-server-not-a-vault',
     prompt: 'E2E chat when the agent vault folder is not a vault',
-    run: (ctx) =>
-      withAgentVault(
+    async run(ctx) {
+      // SessionsAI activates only when one of its views or commands is used, and the warning comes from its listener
+      // for setting changes. Run first in a window (`--only`), the switch went on before the extension was active, so
+      // nothing heard it (SA-448). Opening the sidebar activates it, as an earlier scenario in an area run already has.
+      await sidebar(ctx);
+      await withAgentVault(
         ctx,
         async (dir) => {
           // The switch went on with the folder already set: the extension said why, once.
@@ -4650,7 +4654,8 @@ const SCENARIOS = [
           assert(warned === 1, `the warning showed ${warned} times`);
         },
         { vault: false },
-      ),
+      );
+    },
   },
   {
     name: 'stream',
