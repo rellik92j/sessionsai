@@ -3,10 +3,11 @@
 //   node scripts/prune-worktrees.mjs              dry run: prints keep/remove and the reason, changes nothing
 //   node scripts/prune-worktrees.mjs --delete     removes what the dry run lists as remove
 //   --no-fetch                                    skip `git fetch --prune origin`
-//   --no-gh                                       skip the open-PR check (then every branch counts as having no PR)
+//   --min-age-hours N                             keep a worktree changed within N hours (default 6)
+//   --no-gh                                    skip the open-PR check (then every branch counts as having no PR)
 //
-// Run it from the main checkout. A worktree is kept if it has uncommitted changes to tracked files, is on a branch with
-// an open PR, is locked, or has commits that are on no remote and whose subject lines are not in origin/dev or
+// Run it from the main checkout. A worktree is kept if it has uncommitted changes or untracked files that are not
+// gitignored, was changed within --min-age-hours, is on a branch with an open PR, is locked, or has commits that are on no remote and whose subject lines are not in origin/dev or
 // origin/main (merge commits ignored, so a test merge or an earlier copy of merged work does not hold it back).
 
 import { execFileSync } from 'node:child_process';
@@ -68,9 +69,23 @@ function openPrBranches() {
   return new Set(JSON.parse(json).map((p) => p.headRefName));
 }
 
+/** The newest of the folder's mtime, the HEAD reflog entry and the index file's mtime, in ms. */
+function lastChange(wtPath) {
+  const times = [statSync(wtPath).mtimeMs];
+  try {
+    const gitDir = git(wtPath, ['rev-parse', '--absolute-git-dir']).trim();
+    try {
+      times.push(statSync(path.join(gitDir, 'index')).mtimeMs);
+    } catch {}
+    const ct = git(wtPath, ['log', '-g', '-1', '--format=%ct', 'HEAD']).trim();
+    if (ct) times.push(Number(ct) * 1000);
+  } catch {}
+  return Math.max(...times);
+}
+
 /**
  * Decides what to keep and what to remove. Changes nothing.
- * opts: { root, fetch = true, openBranches (Set, or a function returning one), cwd }
+ * opts: { root, fetch = true, minAgeHours = 6, now (ms), openBranches (Set, or a function returning one), cwd }
  */
 export function planPrune(opts) {
   const root = opts.root;
@@ -80,6 +95,9 @@ export function planPrune(opts) {
   const dir = path.join(main.path, '.claude', 'worktrees');
   const open = typeof opts.openBranches === 'function' ? opts.openBranches() : opts.openBranches || new Set();
   const merged = mergedSubjects(root);
+  const minAgeHours = opts.minAgeHours ?? 6;
+  const minAgeMs = minAgeHours * 3600000;
+  const now = opts.now ?? Date.now();
   const here = opts.cwd ? norm(git(opts.cwd, ['rev-parse', '--show-toplevel']).trim()) : '';
   const inDir = (p) => norm(p).startsWith(norm(dir) + '/');
 
@@ -102,9 +120,17 @@ export function planPrune(opts) {
       continue;
     }
     try {
-      if (git(wt.path, ['status', '--porcelain', '-uno']).trim()) {
+      // Read the times first: `git status` refreshes the index file, which would make every worktree look new.
+      const changedAt = lastChange(wt.path);
+      if (git(wt.path, ['status', '--porcelain']).trim()) {
         item.action = 'keep';
-        item.reason = 'uncommitted changes to tracked files';
+        item.reason = 'uncommitted changes, or untracked files that are not gitignored';
+        continue;
+      }
+      const ageMs = now - changedAt;
+      if (ageMs < minAgeMs) {
+        item.action = 'keep';
+        item.reason = `changed ${(ageMs / 3600000).toFixed(1)} h ago, within --min-age-hours ${minAgeHours}`;
         continue;
       }
       if (wt.branch && open.has(wt.branch)) {
@@ -228,6 +254,14 @@ export function formatPlan(plan) {
   return lines;
 }
 
+function ageArg(args) {
+  const i = args.indexOf('--min-age-hours');
+  if (i < 0) return 6;
+  const n = Number(args[i + 1]);
+  if (!Number.isFinite(n) || n < 0) throw new Error('--min-age-hours needs a number of hours, 0 or more');
+  return n;
+}
+
 async function main() {
   const args = process.argv.slice(2);
   const root = process.cwd();
@@ -235,6 +269,7 @@ async function main() {
     root,
     cwd: root,
     fetch: !args.includes('--no-fetch'),
+    minAgeHours: ageArg(args),
     openBranches: args.includes('--no-gh') ? new Set() : openPrBranches,
   });
   for (const l of formatPlan(plan)) console.log(l);
