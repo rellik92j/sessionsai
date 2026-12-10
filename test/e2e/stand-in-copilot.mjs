@@ -27,7 +27,7 @@
 //                  then the slow reply
 //   anything else  a slow reply: REPLY_LINES lines, one every LINE_MS
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 
@@ -374,6 +374,20 @@ async function runtimeMain() {
     }
     return selected ?? DEFAULT_MODEL;
   };
+  // The runtime holds the session it resumed or made with an `inuse.<pid>.lock` in its folder until it lets go (SA-407),
+  // as Copilot CLI's does. A killed runtime leaves its lock, naming a pid that is gone.
+  let lock = '';
+  const holdSession = () => {
+    lock = path.join(path.dirname(file), `inuse.${process.pid}.lock`);
+    writeFileSync(lock, String(process.pid));
+  };
+  const letGo = () => {
+    if (lock) {
+      rmSync(lock, { force: true });
+      lock = '';
+    }
+  };
+  process.on('exit', letGo);
   const ask = (kind, extra) =>
     new Promise((resolve) => {
       const requestId = randomUUID();
@@ -479,6 +493,7 @@ async function runtimeMain() {
         const before = modelOfLog();
         current = { model: before };
         pending = [`--resume=${sid}`];
+        holdSession();
         event('session.resume', { resumeTime: new Date().toISOString(), selectedModel: before, context: { cwd: process.cwd() }, alreadyInUse: false });
         return reply({ sessionId: sid, modelState: { modelId: before } });
       }
@@ -490,6 +505,7 @@ async function runtimeMain() {
         current = { model: p.model || DEFAULT_MODEL };
         pending = [...(p.model ? [`--model=${p.model}`] : []), ...(p.inference?.reasoningEffort ? [`--reasoning-effort=${p.inference.reasoningEffort}`] : [])];
         pending.newSession = true;
+        holdSession();
         event('session.start', { sessionId: sid, version: 1, producer: 'copilot-agent', copilotVersion: '0.0.0-stand-in', startTime: new Date().toISOString(), selectedModel: current.model, context: { cwd: process.cwd() } });
         return reply({ sessionId: sid });
       }
@@ -522,6 +538,7 @@ async function runtimeMain() {
         if (file) {
           event('session.shutdown', { shutdownType: 'routine' });
         }
+        letGo();
         return reply({ success: true });
       case 'runtime.shutdown':
         reply(null);

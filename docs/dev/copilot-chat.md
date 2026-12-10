@@ -64,7 +64,8 @@ the `~/.copilot/logs/process-*.log` files the runs wrote, all deleted afterwards
   `test/copilotRuntime.test.js` checks that each of these leaves no runtime process.
 - **Holding the session.** The runtime holds the session (its `inuse.<pid>.lock`) between turns, as a Claude Code
   chat's process does, so `CopilotChat.active` is true while it is up and Continue in terminal and Resume end the chat
-  first. Rename Session sees the live lock and refuses while a tab's runtime is up (SA-407).
+  first. Rename Session ends an idle chat first too, and refuses while a reply runs (SA-407, see "Rename" below). The
+  e2e stand-in's runtime writes the same lock while it holds a session.
 - `models.list` answered "Not authenticated" right after `connect` (SA-393's concern; the chat does not use it).
 - **A broken stream never ends the chat.** `FrameReader` looks for `Content-Length:` anywhere in a header block, so
   text before a header (a stray line on stdout) is skipped. A body that is not JSON (a wrong length) is dropped, and
@@ -1045,7 +1046,13 @@ So Rename Session (`src/copilotRename.ts`):
 
 - refuses while any `inuse.<pid>.lock` in the session folder names a live process (`process.kill(pid, 0)`; a lock
   left by a crash names a dead one and is ignored), and says to use `/rename` in Copilot CLI. That covers a terminal
-  Resume, Continue in terminal and a Chat here turn in flight. The check runs again just before the write.
+  Resume and Continue in terminal. The check runs again just before the write.
+- ends this window's Chat here chat with the session first, when it is between turns (SA-407): its runtime holds the
+  lock until the chat ends (see "Long-lived chat"). The chat ends as Continue in terminal ends it (`session.detach`,
+  `runtime.shutdown`), so the runtime has let go before the write and cannot put its copy of the name back; the tab
+  stays, and its next message starts a new runtime. While a reply runs (`chatReplying`, also an ended chat still
+  finishing one) the rename is refused with a message naming the tab, before the name box and again after it
+  (`chatStepBeforeRename`).
 - rewrites only the `name` line (with any indented continuation lines of a block or multi-line value) and
   `user_named`, adding either one at the end if it is missing, and leaves every other line, their order and line
   endings alone;
