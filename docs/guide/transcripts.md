@@ -38,6 +38,8 @@ A message another Claude session sent to this one (from an agent team, for examp
 
 These messages aren't counted as prompts. On the session's sidebar card, the message count includes them (hover it to see how many came from other sessions), and search finds their text.
 
+In a GitHub Copilot CLI session, a message another agent sent into the conversation shows the same way, marked **agent message**, with the agent's name when it's one of the session's own subagents and "Another agent" otherwise. It isn't counted as a prompt either, and the sidebar card's count calls it a message from other agents. A subagent's own task is not one of these: it shows on the subagent's card.
+
 ### Subagents
 
 Subagents show as their own green speaker with the prompt Claude gave them and their reply. One that ran in the background shows twice: where Claude started it, and where its reply reached Claude, so you can see what Claude was doing in between and what it did with the reply.

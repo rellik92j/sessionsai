@@ -404,7 +404,8 @@ such as via a slash command or UI affordance". The record carries no id that tie
   per prompt. The real order above takes the second path.
 - A prompt is a `user.message` with no `agentId` and no `source`. The schema describes `user.message.source` as
   "e.g. `skill-pdf` for hidden skill injection" and also lists `agent-<agent-id>` for an inter-agent prompt. A
-  `skill-` one is not shown at all (see the next section); an `agent-` one still shows as a message.
+  `skill-` one is not shown at all (see the next section); an `agent-` one is a message from another agent (see
+  "Inter-agent messages" below), never a prompt.
 - If the same turn (up to the next prompt) also has a successful `skill` call for that skill, the prompt's
   `typedSkill` is dropped, so one use counts once. The call's name is `skillName ?? args.skill`, compared trimmed and
   case-insensitively with the typed skill's `copilotSkillSpellings`. A failed call (`skillCallLoaded` is false)
@@ -431,10 +432,42 @@ If one turns up, its `content` is the skill's text, which the user never typed. 
   injected "Base directory for this skill:" record is dropped the same way.
 - `CopilotLive.applyCopilot`: it never takes the running bubble's id, whatever order it comes in.
 
-Every other `source` is left as it was: `session-memory-rollover` has empty `content` and was never shown, and an
-`agent-<id>` message is real text sent to the session, so it still shows and still counts as a prompt in the session
-facts. A CLI that tagged the typed `/name …` line itself with a `skill-` source would lose that prompt; check this
+An `agent-<id>` message has its own rules (the next section). Every other `source` is left as it was:
+`session-memory-rollover` has empty `content` and was never shown, and an unknown one with text still shows and still
+counts as a prompt in the session facts. A CLI that tagged the typed `/name …` line itself with a `skill-` source would lose that prompt; check this
 again if a log ever shows a `skill-` source on a `user.message`.
+
+## Inter-agent messages (SA-386)
+
+The 1.0.122 schema lists `agent-<agent-id>` as a `user.message` `source` "for an inter-agent prompt". There are two
+cases, told apart by the record-level `agentId`:
+
+- **A subagent's own first message (`agentId` on the record).** Seen in a real interactive 1.0.122 session: the first
+  record of a `task` call's run. Its `source` named the *session's own* id (`agent-<session id>`), not the schema's
+  agent id. Its keys: `content`, `transformedContent`, `source`, `messageId`, `interactionId`, `turnId`,
+  `parentAgentTaskId`, `delivery`, `hasSubmittedTask`, `supportedNativeDocumentMimeTypes`, `responsesReasoning`,
+  `causalDependencies`. It is the run's brief, and SA-343 already handles it with every other `agentId` record: the
+  run's card shows it as its prompt, and so does the run's own tab. It is not a session prompt, not in the details
+  panel's prompts, and `CopilotLive.applyCopilot` skips it.
+- **A top-level one (no `agentId`).** Some agent writing into the main agent's conversation, such as a background run
+  reporting back. **Schema only:** no local log has one (the one real `agent-` message carries `agentId`), so its
+  shape is taken to be the record above without `agentId`. It is treated as Claude Code's messages from other sessions
+  are:
+  - `parseCopilotSession`: counted in `peerMessageCount`, not `promptCount`, and not `firstPrompt`/`lastPrompt`. The
+    first is `firstPeerMessage`, which titles a session with no workspace name, summary or prompt ("from: text"), as
+    `sessionParser` does. Search still finds its text.
+  - `parseCopilotTranscript`: a `role: 'peer'` entry, not a prompt and no turn, and it never takes a typed skill. So
+    the details panel's prompts, the panel's prompt count and a handoff leave it out with no change of their own. Its
+    images, if it has any, show on its row as a prompt's do. `from` is the display name (`agentDisplayName`, else a
+    named `agentType`) of the run whose agent id the `source` names, when that run's `subagent.started` is in the log,
+    and otherwise "Another agent". A run's own view is unchanged: the message is not one of its records.
+  - `CopilotLive.applyCopilot`: it never takes the running bubble's id, as a hidden skill injection does not.
+  - The row's pill says "agent message" for a Copilot CLI session ("session message" for Claude Code), and the
+    sidebar's comment chip counts it as a message "from other agents".
+
+`isAgentMessage` in `copilotCliParser.ts` (a `source` that starts with `agent-`, trimmed) is the test in all three.
+`test/fixtures/copilot-cli-agent-message` is synthetic: the subagent's message is in the real record's shape, and the
+top-level ones are that shape without `agentId`. If a real top-level one turns up with another shape, check it here.
 
 ## Images: not sent (SA-74)
 

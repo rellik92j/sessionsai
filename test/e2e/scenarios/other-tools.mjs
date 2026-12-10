@@ -363,6 +363,47 @@ function writeCopilotTodos(s, folder) {
   utimesSync(file, new Date(start + 8_000), new Date(start + 8_000));
 }
 
+// A Copilot CLI session another agent wrote into (SA-386), in the record shapes of
+// test/fixtures/copilot-cli-agent-message: a background run's brief (its `agentId`, on its card), a message from that
+// run into the main conversation, and one from an agent the log never started. The top-level shape is from the
+// 1.0.122 schema only. Its title and text avoid the other sessions' search words.
+const AGENTMSG = 'e2e0070a-0000-4000-8000-000000000007';
+const AGENTMSG_TITLE = 'Oagentmsg Copilot relay check';
+const AGENTMSG_PROMPTS = ['Oagentmsg count the trees in each row', 'Oagentmsg how many in total?'];
+const AGENTMSG_RUN = 'e2e0070a-a9e0-4000-8000-000000000007';
+const AGENTMSG_FROM_RUN = 'Oagentmsg row two is fenced off, should I skip it?';
+const AGENTMSG_FROM_OTHER = 'Oagentmsg hello from an agent this log never started.';
+
+function writeCopilotAgentMessages(s, folder) {
+  const dir = path.join(s.copilot, 'session-state', AGENTMSG);
+  mkdirSync(dir, { recursive: true });
+  const start = NOW - DAY - 3 * 3600 * 1000;
+  const at = (sec) => new Date(start + sec * 1000).toISOString();
+  let n = 0;
+  const rec = (sec, type, data, agentId) => ({ type, data, ...(agentId ? { agentId } : {}), id: `oa${String(++n).padStart(4, '0')}`, timestamp: at(sec) });
+  const task = { toolCallId: 'call_scout', name: 'task', arguments: { description: 'Walk the rows', prompt: 'Walk each row and count the trees.', agent_type: 'explore', name: 'scout', mode: 'background' }, type: 'function' };
+  const records = [
+    rec(0, 'session.start', { sessionId: AGENTMSG, version: 1, producer: 'copilot-agent', copilotVersion: '1.0.122', context: { cwd: folder } }),
+    rec(5, 'user.message', { content: AGENTMSG_PROMPTS[0], attachments: [] }),
+    rec(6, 'assistant.message', { messageId: 'm1', model: 'claude-sonnet-4.5', content: '', toolRequests: [task] }),
+    rec(6, 'tool.execution_start', { toolCallId: task.toolCallId, toolName: 'task', arguments: task.arguments }),
+    rec(7, 'subagent.started', { toolCallId: task.toolCallId, agentName: 'explore', agentDisplayName: 'scout', agentDescription: 'Walk the rows', agentType: 'explore', executionMode: 'background', resumable: false }, AGENTMSG_RUN),
+    rec(7, 'user.message', { content: task.arguments.prompt, source: `agent-${AGENTMSG}`, parentAgentTaskId: 't1', delivery: 'idle' }, AGENTMSG_RUN),
+    rec(8, 'tool.execution_complete', { toolCallId: task.toolCallId, success: true, result: { content: 'Started scout in the background.' } }),
+    rec(9, 'assistant.message', { messageId: 'm2', model: 'claude-sonnet-4.5', content: 'Scout is walking the rows.', toolRequests: [] }),
+    rec(20, 'user.message', { content: AGENTMSG_FROM_RUN, source: `agent-${AGENTMSG_RUN}`, parentAgentTaskId: 't1', delivery: 'idle' }),
+    rec(21, 'assistant.message', { messageId: 'm3', model: 'claude-sonnet-4.5', content: 'Skip row two.', toolRequests: [] }),
+    rec(30, 'user.message', { content: AGENTMSG_FROM_OTHER, source: 'agent-e2e0070a-dead-4000-8000-000000000009' }),
+    rec(31, 'subagent.completed', { toolCallId: task.toolCallId, agentName: 'explore', agentDisplayName: 'scout', totalToolCalls: 0 }, AGENTMSG_RUN),
+    rec(40, 'user.message', { content: AGENTMSG_PROMPTS[1], attachments: [] }),
+    rec(41, 'assistant.message', { messageId: 'm4', model: 'claude-sonnet-4.5', content: 'Twelve so far.', toolRequests: [] }),
+  ];
+  const file = path.join(dir, 'events.jsonl');
+  writeFileSync(file, records.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  writeFileSync(path.join(dir, 'workspace.yaml'), [`id: ${AGENTMSG}`, `cwd: ${folder}`, `summary: "${AGENTMSG_TITLE}"`, `created_at: ${at(0)}`, `updated_at: ${at(41)}`, ''].join('\n'));
+  utimesSync(file, new Date(start + 41_000), new Date(start + 41_000));
+}
+
 /** Writes the sessions into the sandbox. Run by the runner once, before VS Code starts. */
 function seed(s) {
   const cli = path.join(s.dir, 'work', 'otools-cli');
@@ -372,8 +413,10 @@ function seed(s) {
   const images = path.join(s.dir, 'work', 'oimages-cli');
   const subagents = path.join(s.dir, 'work', 'osubagents-cli');
   const todos = path.join(s.dir, 'work', 'otodos-cli');
+  const agentmsg = path.join(s.dir, 'work', 'oagentmsg-cli');
   mkdirSync(subagents, { recursive: true });
   mkdirSync(todos, { recursive: true });
+  mkdirSync(agentmsg, { recursive: true });
   mkdirSync(cli, { recursive: true });
   mkdirSync(chat, { recursive: true });
   mkdirSync(usage, { recursive: true });
@@ -386,6 +429,7 @@ function seed(s) {
   writeCopilotImages(s, images);
   writeCopilotSubagents(s, subagents);
   writeCopilotTodos(s, todos);
+  writeCopilotAgentMessages(s, agentmsg);
 }
 
 // ---------- steps ----------
@@ -828,6 +872,45 @@ const scenarios = [
           rmSync(lock, { force: true });
           writeFileSync(log, original);
           await closeTab(ctx.page, SUBAGENTS_TITLE);
+        }
+      });
+    },
+  },
+  {
+    // SA-386: a message another agent wrote into a Copilot CLI session is its own row, from that agent, marked "agent
+    // message", and not a prompt: the card counts it apart, and the conversation's prompts leave it out.
+    name: 'other-tools-copilot-agent-message',
+    prompt: 'E2E other tools copilot agent message',
+    async run(ctx) {
+      await withEveryTool(ctx, async (side) => {
+        await searchShows(side, 'source:copilot oagentmsg', [AGENTMSG]);
+        const tag = side.locator(`${cardSel(AGENTMSG)} .tag`, { has: side.locator('.codicon-comment') });
+        // tooltip.js moves a title to data-tip.
+        const tip = (await tag.getAttribute('data-tip')) ?? (await tag.getAttribute('title'));
+        assert(clean(await tag.textContent()) === '4', `the card's message count reads ${await tag.textContent()}`);
+        assert(tip === '2 prompts, 2 messages from other agents', `the card's message count says ${tip}`);
+        const frame = await open(ctx, side, AGENTMSG, AGENTMSG_TITLE);
+        try {
+          await waitFor('the two agent messages', async () => (await frame.$$('.msg.peer')).length === 2);
+          const peers = await frame.$$eval('.msg.peer', (els) =>
+            els.map((el) => ({
+              from: el.querySelector('.msg-meta strong')?.textContent?.trim(),
+              pill: el.querySelector('.msg-meta .pill')?.textContent?.trim(),
+              text: el.querySelector('.peer-card')?.textContent?.replace(/\s+/g, ' ').trim(),
+            })),
+          );
+          const want = [
+            { from: 'scout', pill: 'agent message', text: AGENTMSG_FROM_RUN },
+            { from: 'Another agent', pill: 'agent message', text: AGENTMSG_FROM_OTHER },
+          ];
+          assert(JSON.stringify(peers) === JSON.stringify(want), `the agent messages read ${JSON.stringify(peers)}`);
+          // The prompts are the two typed ones: neither agent message, nor the run's brief, which is on its card.
+          const users = await text(frame, '.msg.user .bubble');
+          assert(users.join('|') === AGENTMSG_PROMPTS.join('|'), `the prompts read ${JSON.stringify(users)}`);
+          const card = clean(await frame.textContent('.msg.subagent .subagent-prompt'));
+          assert(card.includes('Walk each row and count the trees.'), `the run's card shows ${card}`);
+        } finally {
+          await closeTab(ctx.page, AGENTMSG_TITLE);
         }
       });
     },

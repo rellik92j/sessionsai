@@ -608,11 +608,12 @@ test('details panel: a typed Copilot skill is dropped only for a successful call
   assert.deepEqual(counts(typed({ name: 'tidy', ...plugin }), prompt('/kit:tidy'), call('x', 'other'), done('x')), { 'kit:tidy': 1, other: 1 });
 });
 
-test('details panel: an agent-sourced Copilot user.message is shown but never takes a typed skill; a skill one is hidden', () => {
+test('details panel: an agent-sourced Copilot user.message shows as a message from another agent, never with a typed skill; a skill one is hidden', () => {
   const typedEvents = fs.readFileSync(path.join(__dirname, 'fixtures', 'copilot-cli-typed-skills', 'events.jsonl'), 'utf8');
   const entries = parseCopilotTranscript(typedEvents);
-  const relay = entries.find((e) => e.role === 'user' && e.parts[0].text === 'Report back to the lead.');
+  const relay = entries.find((e) => e.parts[0]?.text === 'Report back to the lead.');
   assert.ok(relay, 'the agent-sourced message still shows in the transcript');
+  assert.equal(relay.role, 'peer', 'on its own row, not as a prompt (SA-386)');
   assert.equal(relay.typedSkill, undefined);
   assert.ok(!entries.some((e) => e.role === 'user' && e.parts[0].text.startsWith('<skill-context')));
 });
@@ -629,10 +630,12 @@ const withoutInjections = (text) =>
 
 test('skill injection: a skill-sourced user.message is no prompt in the session facts or its title', () => {
   const s = parseCopilotSession(injectionEvents, 'f', INJECTION_ID);
-  // The two typed prompts and the agent-sourced message, which counts as before (a separate change).
-  assert.equal(s.promptCount, 3);
+  // The two typed prompts; the agent-sourced message counts as a message from another agent (SA-386).
+  assert.equal(s.promptCount, 2);
   assert.equal(s.firstPrompt, '/plant-guide the back bed');
-  assert.equal(s.lastPrompt, 'Tell the lead the beds are done.', 'an agent-sourced message still counts as before');
+  assert.equal(s.lastPrompt, 'Which need water today?');
+  assert.equal(s.peerMessageCount, 1);
+  assert.deepEqual(s.firstPeerMessage, { from: 'Another agent', text: 'Tell the lead the beds are done.' });
   assert.equal(s.title, '/plant-guide the back bed');
   assert.equal(s.titleSource, 'prompt');
   assert.doesNotMatch(s.searchText, /skill-context|Name each plant|watering log|Write it down/);
@@ -644,12 +647,16 @@ test('skill injection: the transcript and the details panel never show the skill
   const entries = parseCopilotTranscript(injectionEvents);
   assert.deepEqual(
     entries.filter((e) => e.role === 'user').map((e) => e.parts[0].text),
-    ['/plant-guide the back bed', 'Which need water today?', 'Tell the lead the beds are done.'],
+    ['/plant-guide the back bed', 'Which need water today?'],
   );
-  // The agent-sourced message is listed as it was before (a separate change).
+  // The agent-sourced message is its own row, not one of the prompts (SA-386).
+  assert.deepEqual(
+    entries.filter((e) => e.role === 'peer').map((e) => e.parts[0].text),
+    ['Tell the lead the beds are done.'],
+  );
   assert.deepEqual(
     collectInsights(entries).prompts.map((p) => p.text),
-    ['/plant-guide the back bed', 'Which need water today?', 'Tell the lead the beds are done.'],
+    ['/plant-guide the back bed', 'Which need water today?'],
   );
   assert.equal(entries[0].typedSkill, 'plant-guide', 'the skill is still listed with its prompt');
 });

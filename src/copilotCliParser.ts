@@ -104,13 +104,37 @@ export function copilotSkillSpellings(name: string, pluginName?: unknown): strin
 /**
  * Whether a `user.message`'s data is a hidden skill injection: the Copilot CLI 1.0.122 schema documents `source` as the
  * message's origin, "e.g. `skill-pdf` for hidden skill injection". Its `content` is the skill's text, which the user
- * never typed, so it is neither shown nor counted as a prompt (SA-363). Schema only: no log seen so far has one. Any
- * other `source` (`agent-<id>`, `session-memory-rollover`) is left as it was.
+ * never typed, so it is neither shown nor counted as a prompt (SA-363). Schema only: no log seen so far has one. An
+ * `agent-<id>` source is isAgentMessage's; any other (`session-memory-rollover`) is left as it was.
  */
 export function isHiddenSkillMessage(data: unknown): boolean {
-  const source = data && typeof data === 'object' ? (data as { source?: unknown }).source : undefined;
-  return typeof source === 'string' && source.trim().startsWith('skill-');
+  return sourceOfMessage(data).startsWith('skill-');
 }
+
+/**
+ * Whether a `user.message`'s data is an inter-agent message: the 1.0.122 schema documents a `source` of
+ * `agent-<agent-id>` for one. A subagent's own first message has one too, with `agentId` on the record (its brief,
+ * shown as its run's prompt, SA-343). One with no `agentId` is some agent writing into the main conversation: it shows
+ * as a message from another agent and is not counted as a prompt (SA-386). That case is from the schema only: no log
+ * seen so far has it.
+ */
+export function isAgentMessage(data: unknown): boolean {
+  return sourceOfMessage(data).startsWith('agent-');
+}
+
+/** The id an inter-agent message's `source` names (`agent-<id>`), or undefined. */
+function agentMessageSender(data: unknown): string | undefined {
+  const source = sourceOfMessage(data);
+  return source.startsWith('agent-') && source.length > 6 ? source.slice(6) : undefined;
+}
+
+function sourceOfMessage(data: unknown): string {
+  const source = data && typeof data === 'object' ? (data as { source?: unknown }).source : undefined;
+  return typeof source === 'string' ? source.trim() : '';
+}
+
+/** Who an inter-agent message is shown as from when its source names no run the log started (else that run's name). */
+const AGENT_MESSAGE_FROM = 'Another agent';
 
 /**
  * The text of a block scalar (`|` literal or `>` folded, with any chomping or indentation indicator) whose header is
@@ -494,6 +518,10 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
   };
 
   const usage = new CopilotUsageCollector();
+  // Each subagent run's name, by agent id, and the first message from another agent: who sent it is named after the
+  // loop, since the run it names may be logged after it.
+  const runNames = new Map<string, string>();
+  let firstPeer: { sender: string | undefined; text: string } | undefined;
 
   for (const r of records(text)) {
     if (!r || typeof r !== 'object' || typeof r.type !== 'string') {
@@ -577,14 +605,25 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
           info.model = d.chosenModel;
         }
         break;
+      case 'subagent.started': {
+        const name = runDisplayName(d);
+        if (typeof r.agentId === 'string' && r.agentId && name && !runNames.has(r.agentId)) {
+          runNames.set(r.agentId, name);
+        }
+        break;
+      }
       case 'user.message': {
         confirm();
         // `content` is what was typed; `transformedContent` adds the CLI's injected context.
         const content = typeof d.content === 'string' ? d.content.trim() : '';
         if (content && !isHiddenSkillMessage(d)) {
           // A subagent's prompt (`agentId`) is the main agent's brief, not one of the session's prompts; search still
-          // finds it, as the transcript shows it on the subagent's card (SA-343).
-          if (!r.agentId) {
+          // finds it, as the transcript shows it on the subagent's card (SA-343). Another agent's message to the main
+          // agent counts as a message from another agent, as Claude Code's peer messages do (SA-386).
+          if (!r.agentId && isAgentMessage(d)) {
+            info.peerMessageCount++;
+            firstPeer ??= { sender: agentMessageSender(d), text: content };
+          } else if (!r.agentId) {
             info.promptCount++;
             info.firstPrompt ??= content;
             info.lastPrompt = content;
@@ -701,6 +740,9 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
     info.gitBranch = ws.branch;
   }
   info.searchText = joinSearchText(searchParts);
+  if (firstPeer) {
+    info.firstPeerMessage = { from: (firstPeer.sender && runNames.get(firstPeer.sender)) || AGENT_MESSAGE_FROM, text: firstPeer.text };
+  }
 
   // `name` is generated from the first prompt unless the user renamed the session (`user_named: true`).
   const generated = ws.name ?? ws.summary;
@@ -712,6 +754,10 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
     info.titleSource = 'ai';
   } else if (info.firstPrompt) {
     info.title = oneLine(info.firstPrompt);
+    info.titleSource = 'prompt';
+  } else if (info.firstPeerMessage) {
+    // As a Claude Code session started by a message from another session is named.
+    info.title = oneLine(`${info.firstPeerMessage.from}: ${info.firstPeerMessage.text}`);
     info.titleSource = 'prompt';
   } else {
     info.title = '(empty session)';
@@ -739,6 +785,8 @@ interface CopilotRun {
   toolCallId?: string;
   /** agentName / agentType: "general-purpose", "explore", or a custom agent's name. */
   agentType?: string;
+  /** What a message it sends to the main agent is shown as from (runDisplayName). */
+  displayName?: string;
   description?: string;
   background: boolean;
   prompt?: string;
@@ -783,6 +831,11 @@ function runProgress(run: CopilotRun): SubagentProgress {
 
 /** A subagent card's name: a named agent's type, or none for a built-in one-off agent (shown as "Subagent"). */
 const runName = (type: string | undefined) => (type && type !== 'general-purpose' ? type : undefined);
+
+/** What a `subagent.started` record calls its run, for a message it sends: its display name, else a named agent's type. */
+function runDisplayName(d: any): string | undefined {
+  return str(d?.agentDisplayName)?.trim() ?? runName(str(d?.agentType)?.trim() ?? str(d?.agentName)?.trim());
+}
 
 /**
  * One subagent run of a Copilot CLI session, by agent id (SA-343), for its own tab: `file` is the session's log, which
@@ -852,9 +905,11 @@ export function parseCopilotTranscript(text: string, options: CopilotTranscriptO
   const toolUses = new Map<string, ToolUsePart>();
   // Successful `skill` calls not yet paired with the `skill.invoked` record that follows them, oldest first.
   const skillCalls: ToolUsePart[] = [];
-  // Prompts the user wrote, as opposed to a message the CLI wrote (`user.message` with a `source`, such as an
-  // inter-agent prompt's "agent-<id>"; a hidden skill injection's "skill-<name>" is not even shown).
+  // Prompts the user wrote, as opposed to a message the CLI wrote (`user.message` with a `source`; another agent's
+  // "agent-<id>" shows as its own row, and a hidden skill injection's "skill-<name>" is not even shown).
   const prompts = new Set<TranscriptEntry>();
+  // Messages from other agents (SA-386), with the agent id their source names, to name the sender once every run is read.
+  const agentMessages: { part: TranscriptPart & { kind: 'text' }; sender: string | undefined }[] = [];
   // The latest prompt, while nothing has answered it yet: a skill the user invokes is loaded before the model runs.
   let openPrompt: TranscriptEntry | undefined;
   // A user-invoked skill logged before its prompt, kept for the next one.
@@ -986,6 +1041,7 @@ export function parseCopilotTranscript(text: string, options: CopilotTranscriptO
       case 'subagent.started': {
         run.toolCallId ??= str(d.toolCallId);
         run.agentType ??= str(d.agentType) ?? str(d.agentName);
+        run.displayName ??= runDisplayName(d);
         run.description ??= str(d.agentDescription);
         run.background ||= d.executionMode === 'background';
         run.startedAt = ts ?? run.startedAt;
@@ -1138,18 +1194,26 @@ export function parseCopilotTranscript(text: string, options: CopilotTranscriptO
         // Its images (SA-341), not a subagent's: drawn as thumbnails, with a placeholder in the text as for Claude Code.
         const shown = r.agentId ? [] : copilotPromptImages(d.attachments, line, r.id, where);
         if (content || shown.length) {
-          const parts: TranscriptPart[] = [{ kind: 'text', text: content || imagesLabel(shown.length) }];
+          const first: TranscriptPart & { kind: 'text' } = { kind: 'text', text: content || imagesLabel(shown.length) };
+          const parts: TranscriptPart[] = [first];
           if (content && shown.length && !marksImages(content)) {
             parts.push({ kind: 'text', text: imagesLabel(shown.length) });
           }
-          const entry: TranscriptEntry = { role: 'user', timestamp: ts, parts };
+          // Another agent's message to the main agent (SA-386): its own row, from that agent, as Claude Code's peer
+          // messages show. Not a prompt and no turn. Who sent it is named after the loop, from the run its source names.
+          const fromAgent = !r.agentId && isAgentMessage(d);
+          if (fromAgent) {
+            first.from = AGENT_MESSAGE_FROM;
+            agentMessages.push({ part: first, sender: agentMessageSender(d) });
+          }
+          const entry: TranscriptEntry = { role: fromAgent ? 'peer' : 'user', timestamp: ts, parts };
           if (shown.length) {
             entry.images = shown;
             images.push(...shown);
           }
           entries.push(entry);
-          // Any other `source` ("agent-<id>", ...) marks a message the CLI wrote, not one the user typed: it is shown,
-          // but it is not a prompt.
+          // Any other `source` (a context rollover's, an unknown one) marks a message the CLI wrote, not one the user
+          // typed: it is shown, but it is not a prompt.
           const written = typeof d.source === 'string' && d.source.trim() !== '';
           if (!written && !r.agentId) {
             prompts.add(entry);
@@ -1309,6 +1373,12 @@ export function parseCopilotTranscript(text: string, options: CopilotTranscriptO
     }
   }
   returned.forEach(unclaimedReturn);
+  for (const m of agentMessages) {
+    const name = m.sender ? runs.get(m.sender)?.displayName : undefined;
+    if (name) {
+      m.part.from = name;
+    }
+  }
   for (const run of runs.values()) {
     const logged = !run.agentId.startsWith('call:');
     if (logged) {
