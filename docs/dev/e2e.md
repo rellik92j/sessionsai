@@ -169,6 +169,11 @@ when its view opens. Two VS Codes starting at once, two runs from two worktrees 
 VS Code then shows "Extension host did not start in 10 seconds", and a run's first scenario failed on the sidebar's
 loading skeleton after its 20 s wait for a card, while every later scenario passed (SA-400).
 
+The same goes for SessionsAI's listener for setting changes: it exists only once a view or command has activated the
+extension. A scenario that checks what a setting change does before it opens anything therefore opens the sidebar
+first. Otherwise it passes in an area run, where an earlier scenario activated SessionsAI, and fails alone with
+`--only` (`vault-server-not-a-vault`, SA-448).
+
 ## Between scenarios
 
 All scenarios share one VS Code window, so before each one the runner calls `resetWorkbench` (in `harness.mjs`): it
