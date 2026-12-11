@@ -967,6 +967,21 @@ total counts.
 | `vault-item-assignee-and-summary` | Someone else… and a typed name assign the item; Unassigned asks first ("… holds …"), and Unassign clears it on disk. The summary, double-clicked, edited and saved with Enter, is on disk and in the heading; a second edit left with Escape writes nothing. |
 | `vault-item-description` | Edit starts from the stored description; the preview draws the typed heading; Save writes it and closes the editor. A second edit: the outside writer changes the description meanwhile, the draft survives the live redraw and the text on disk shows under the editor; Save asks, and Overwrite writes the draft. |
 
+Sessions and items, both ways (SA-437, the guide's "Sessions and items"), in a block of their own at the end of the area.
+The seed adds a project `LINK` whose four to-do items (LINK-1 to LINK-4) each have an assignee `core-worker@<branch>`
+and a `branch` link, so their keys are known before the seed runs and none is ready, in progress or closed; LINK-1
+also has a HANDOFF. Each scenario's session is a synthetic Claude Code log with a known `gitBranch`, and the runs are
+synthetic subagent logs with a `vault_claim` signed `core-worker@<branch>`. The folder is set with `withSetting` and
+the Sessions view shown, which is what makes SessionsAI hold the vault for the rows.
+
+| Name | What it checks |
+|---|---|
+| `vault-session-row-chip` | A session on LINK-1's branch: its row's tag says `LINK-1`, To do in its tooltip, and opens LINK-1's panel. The outside writer moves LINK-1 to in progress and the tag follows with no reload; it is put back. |
+| `vault-transcript-chip-and-handoff` | The same kind of session's transcript: the header chip says LINK-1 and To do; the Vault items section in Session details has the item, "Latest HANDOFF", its author and its text; the chip opens LINK-1's panel. |
+| `vault-session-runs-items` | An orchestrator session on `main` with two runs that claimed LINK-2 and LINK-3: its row has "2 items" and no item tag; the tag's picker lists both, and LINK-2 opens its panel, whose Sessions row says "core-worker run in …" and "claimed"; the row opens the run's own tab, with LINK-2's chip and not LINK-3's. |
+| `vault-item-sessions` | LINK-4's panel, from the palette: its Sessions section lists the run that claimed it (newer) and then the session on its branch; a reviewer session written during the test, which only commented on LINK-4, is behind "Show 1 session that only touched it" and shows as touched once toggled. The session's row opens its transcript, the run's row the run's tab. The reviewer log is deleted afterwards. |
+| `vault-session-no-folder` | With the folder setting empty, a session on LINK-1's branch with a run that claimed LINK-3: no tag on its row, and no vault chip or Vault items section in its transcript. |
+
 ## Writing a scenario
 
 Add an entry to `scenarios` in the area's module under `test/e2e/scenarios/` (or make a new area, above):

@@ -3777,9 +3777,30 @@
       d?.querySelector('[data-more]')?.remove();
     }
     applyFills(sideBody);
+    openHandoffs(sideBody);
     wireSections();
     focus?.();
   }
+
+  /** The vault items' HANDOFFs shown whole (SA-437), by item key, so a redraw of Session details keeps them open. */
+  const handoffsOpen = new Set();
+  function openHandoffs(root) {
+    root.querySelectorAll('.side-handoff[data-handoff]').forEach((el) => {
+      const open = handoffsOpen.has(el.dataset.handoff);
+      el.classList.toggle('open', open);
+      const more = el.querySelector('[data-handoff-more]');
+      if (more) more.textContent = open ? 'Show less' : 'Show more';
+    });
+  }
+  document.addEventListener('click', (e) => {
+    const more = e.target.closest?.('[data-handoff-more]');
+    const box = more?.closest('.side-handoff[data-handoff]');
+    if (!box) return;
+    const key = box.dataset.handoff;
+    if (handoffsOpen.has(key)) handoffsOpen.delete(key);
+    else handoffsOpen.add(key);
+    openHandoffs(box.parentElement);
+  });
 
   /**
    * The ids of the Session details sections that group their rows while some are live (SA-286, SA-290), and so hold

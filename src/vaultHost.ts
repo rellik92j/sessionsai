@@ -11,6 +11,7 @@ import type {
 } from '../vendor/vault/host.cjs';
 import type { boardColumns, classifyOpen, isClosed, PRIORITIES, STATUSES, TRANSITIONS } from '../vendor/vault/rules.cjs';
 import { FolderProbe, vaultFolderProblem, vaultFolderState, VaultFolderState } from './vaultServer';
+import { buildLinkIndex, LinkIndex } from './vaultSessionLinks';
 
 /**
  * The agent vault opened in the extension host (SA-433), for the native vault views (SA-434 on). It reads and writes
@@ -129,6 +130,9 @@ export class AgentVaultHost {
   private steps: Promise<void> = Promise.resolve();
   private readonly stateListeners = new Set<(state: VaultHostState) => void>();
   private readonly changeListeners = new Set<(snapshot: VaultSnapshot) => void>();
+  /** Branch -> items, for the sessions' links (SA-437): built when the vault opens and on every change, dropped when it closes. */
+  private linkIdx: LinkIndex | undefined;
+  private readonly linkListeners = new Set<() => void>();
 
   constructor(private readonly deps: AgentVaultHostDeps) {}
 
@@ -195,6 +199,20 @@ export class AgentVaultHost {
     return { dispose: () => void this.changeListeners.delete(listener) };
   }
 
+  /**
+   * Which items each branch names (SA-437), from the vault as last read: undefined while it is not open. A new object
+   * after every change, so a cache keyed on it knows to start again.
+   */
+  get links(): LinkIndex | undefined {
+    return this.linkIdx;
+  }
+
+  /** The link index was built again, or dropped. */
+  onDidChangeLinks(listener: () => void): Disposable {
+    this.linkListeners.add(listener);
+    return { dispose: () => void this.linkListeners.delete(listener) };
+  }
+
   /** Stops the watcher and lets go of every holder and listener. For the extension's deactivate. */
   async dispose(): Promise<void> {
     this.disposed = true;
@@ -203,6 +221,7 @@ export class AgentVaultHost {
     await this.steps;
     this.stateListeners.clear();
     this.changeListeners.clear();
+    this.linkListeners.clear();
   }
 
   // ------------------------------------------------------------------ reads
@@ -326,8 +345,28 @@ export class AgentVaultHost {
     }
   }
 
+  /** Builds the link index from a snapshot (or drops it), and says so. */
+  private setLinks(snapshot: VaultSnapshot | undefined): void {
+    try {
+      this.linkIdx = snapshot === undefined ? undefined : buildLinkIndex(Array.isArray(snapshot?.items) ? snapshot.items : []);
+    } catch (err) {
+      this.linkIdx = undefined;
+      this.deps.log(`Agent vault: could not link sessions to items: ${message(err)}`);
+    }
+    for (const l of [...this.linkListeners]) {
+      try {
+        l();
+      } catch (err) {
+        this.deps.log(`Agent vault: a link listener failed: ${message(err)}`);
+      }
+    }
+  }
+
   private setState(next: VaultHostState): void {
     this.current = next;
+    if (next.kind !== 'open' && this.linkIdx) {
+      this.setLinks(undefined);
+    }
     for (const l of [...this.stateListeners]) {
       try {
         l(next);
@@ -374,10 +413,11 @@ export class AgentVaultHost {
     try {
       const service = this.ensureService();
       // open() stops the watcher on any vault it had, loads this one and starts watching it.
-      await service.open(root);
+      const snapshot = await service.open(root);
       this.watchingNow = true;
       this.deps.log(`Agent vault: opened ${root}.`);
       this.setState({ kind: 'open', root });
+      this.setLinks(snapshot);
     } catch (err) {
       // A vault that fails to load leaves the service on the one it had, still watched: stop that.
       this.watchingNow = true;
@@ -399,6 +439,7 @@ export class AgentVaultHost {
         if (this.current.kind !== 'open') {
           return;
         }
+        this.setLinks(snapshot);
         for (const l of [...this.changeListeners]) {
           try {
             l(snapshot);

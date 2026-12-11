@@ -230,6 +230,16 @@ body.header-pinned .topbar { box-shadow: none; background: var(--vscode-editor-b
 .chip.agent { color: var(--vscode-charts-orange, var(--claude)); border-color: color-mix(in srgb, var(--vscode-charts-orange, var(--claude)) 35%, transparent); }
 .chip.pr { color: var(--purple); border-color: color-mix(in srgb, var(--purple) 40%, transparent); cursor: pointer; }
 .chip.pr:hover { background: color-mix(in srgb, var(--purple) 14%, transparent); }
+/* The agent vault item the session worked on (SA-437): its key and status, coloured by the status; opens the item. */
+.chip.vault, .chip.vault-runs { --vault: var(--vscode-charts-blue, #3794ff); color: var(--vault); border-color: color-mix(in srgb, var(--vault) 40%, transparent); cursor: pointer; }
+.chip.vault:hover, .chip.vault-runs:hover { background: color-mix(in srgb, var(--vault) 14%, transparent); }
+.chip.vault.s-in_review { --vault: var(--purple); }
+.chip.vault.s-blocked { --vault: var(--vscode-charts-yellow, #cca700); }
+.chip.vault.s-done { --vault: var(--green); }
+.chip.vault.s-todo, .chip.vault.s-disregard { --vault: var(--muted); }
+.chip.vault .vault-status { opacity: 0.85; }
+.chip.vault .vault-status::before { content: '·'; margin-right: 5px; }
+.chip.vault .vault-more { font-weight: 600; }
 
 /* ---------- usage stats ---------- */
 
@@ -1234,6 +1244,20 @@ button.side-row:hover, a.side-row:hover { background: var(--vscode-list-hoverBac
   cursor: pointer;
 }
 .side-more:hover { text-decoration: underline; }
+/* Session details' vault items (SA-437): each item's status icon, and under the first, its latest HANDOFF. */
+.vault-item .vault-status-icon { margin-right: 5px; font-size: 12px; vertical-align: -1px; }
+.vault-item .side-tag { flex: none; background: var(--subtle); color: var(--muted); }
+.side-handoff { margin: 2px 14px 6px 33px; padding: 6px 8px; border-left: 2px solid var(--hairline); font-size: 12px; }
+.side-handoff-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; color: var(--muted); font-size: 11.5px; }
+.side-handoff-head > span:first-of-type { font-weight: 600; }
+.side-handoff-by { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.side-handoff-body { margin-top: 4px; overflow-wrap: anywhere; }
+.side-handoff-body > :first-child { margin-top: 0; }
+.side-handoff-body > :last-child { margin-bottom: 0; }
+/* About eight lines, then Show more; open, the whole of it. */
+.side-handoff.clamped .side-handoff-body { max-height: calc(8 * 1.5em); overflow: hidden; }
+.side-handoff.clamped.open .side-handoff-body { max-height: none; }
+.side-handoff .side-more { margin: 4px 0 0; }
 
 /* A prompt jumped to from the side panel flashes briefly. */
 .msg.user.flash .bubble { animation: flash 1.2s ease-out; }

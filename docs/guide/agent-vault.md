@@ -109,3 +109,23 @@ The vault belongs to the agents, and they may write to an item while you edit it
 One risk remains. If an agent writes the same item at almost the same moment as you, one of the two changes can be lost, even when they touch different fields. The panel reads the item again just before it writes, so this is rare, but it can't rule it out. After editing an item an agent is busy with, check that both changes are there.
 
 Comments can't be added from the panel yet.
+
+## Sessions and items
+
+With a vault folder set, SessionsAI connects each item with the sessions that worked on it, and each session with its items. It goes by git branch: an agent signs its vault writes with a name such as `ext-worker@my-branch`, and an item carries its branch in its assignee or in a link labelled `branch`. Nothing new is written to the vault, and no session id goes into it.
+
+A session is connected to an item when:
+
+- one of its agents signed a vault write with the item's branch, such as claiming it or adding a comment. This counts for each subagent run on its own, since an agent working in a run usually has its own branch;
+- an agent claimed the item, even if its branch isn't on the item yet;
+- the session itself ran on the item's branch, such as a session you started by hand in that branch's worktree.
+
+A session that only wrote to an item without owning it, such as an orchestrator commenting on many items or a reviewer, is listed with those items as **touched**.
+
+**In the Sessions view**, a session's row shows the item's key as a tag, coloured by its status. Click it to open the item's panel. If the session worked on more than one item, the tag shows **+N**. A session whose subagent runs worked on items, as an orchestrator's do, shows **N items** instead, which opens a list of them. On a row with a tag, right-click and choose **Open Vault Item…** to pick from every item the session worked on or touched.
+
+**In a transcript**, the header shows the same item chip; click it to open the item. A subagent run's own tab shows the item that run worked on. **Session details** has a **Vault items** section listing the items, with the first item's latest HANDOFF under it; **Show more** shows a long HANDOFF in full. Items the session only touched are listed under **Touched**.
+
+**In an item's panel**, the **Sessions** section lists the sessions and subagent runs that worked on the item, newest first. Each row says whether it **claimed** the item, **worked on** it, or ran **on its branch**. Click a row to open its transcript, or the run's own tab. Sessions that only touched the item are behind **Show N sessions that only touched it**.
+
+The tags and chips follow the vault as agents write to it. While the Sessions view is open and a folder is set, SessionsAI keeps the vault open for them, after the session list has loaded, so the list never waits for the vault. With no folder set, none of this is shown. Copilot CLI sessions are connected by their branch only.

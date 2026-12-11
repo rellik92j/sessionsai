@@ -41,7 +41,7 @@
   const statusWord = (s) => STATUS_WORDS[s] || cap(String(s).replace(/_/g, ' '));
 
   const app = document.getElementById('app');
-  const save = () => vscode.setState({ collapsed, scroll, drafts });
+  const save = () => vscode.setState({ collapsed, scroll, drafts, showTouched });
 
   const esc = (s) =>
     String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
@@ -164,6 +164,52 @@
     return `<button class="link attachment" data-attachment="${i}" title="${esc(`Open ${a.path}`)}"><i class="codicon codicon-file-binary"></i><span class="ltext">${esc(a.name)}</span>${size}</button>`;
   }
 
+  // ---------- sessions (SA-437) ----------
+
+  /** Whether the sessions that only touched the item are shown. */
+  let showTouched = !!saved.showTouched;
+  const SOURCE_ICONS = { claude: 'sparkle', 'copilot-cli': 'copilot', 'vscode-chat': 'chat-sparkle' };
+
+  function ago(t) {
+    const sec = Math.round((Date.now() - t) / 1000);
+    if (sec < 45) return 'now';
+    const min = Math.round(sec / 60);
+    if (min < 60) return `${min}m ago`;
+    const hr = Math.round(min / 60);
+    if (hr < 24) return `${hr}h ago`;
+    const day = Math.round(hr / 24);
+    if (day < 7) return `${day}d ago`;
+    return new Date(t).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+  }
+
+  /** One session or run that worked on the item; it opens the transcript, or the run's own tab. */
+  function sessionRow(r, i) {
+    const icon = r.run ? 'hubot' : SOURCE_ICONS[r.source] || 'sparkle';
+    const when = new Date(r.at);
+    return `<button class="session-row" data-session="${i}" title="${esc(`Open ${r.run ? 'the run' : 'the transcript'}: ${r.title}`)}">
+      <i class="codicon codicon-${icon}"></i>
+      <span class="stitle">${esc(r.title)}</span>
+      <span class="tag stag t-${esc(r.tag.replace(/\s+/g, '-'))}">${esc(r.tag)}</span>
+      <time datetime="${esc(Number.isNaN(when.getTime()) ? '' : when.toISOString())}" title="${esc(Number.isNaN(when.getTime()) ? '' : when.toLocaleString())}">${esc(ago(r.at))}</time>
+    </button>`;
+  }
+
+  /** The sessions on the item's branch, newest first; those that only touched it behind a toggle. */
+  function renderSessions(m) {
+    const rows = m.sessions.map((r, i) => ({ r, i }));
+    const owned = rows.filter((x) => x.r.role === 'owned');
+    const touched = rows.filter((x) => x.r.role !== 'owned');
+    const n = touched.length;
+    const toggle = n
+      ? `<button class="tool-btn touched-toggle" data-touched aria-expanded="${showTouched}">${showTouched ? `Hide the ${n} session${n === 1 ? '' : 's'} that only touched it` : `Show ${n} session${n === 1 ? '' : 's'} that only touched it`}</button>`
+      : '';
+    const body =
+      (owned.length ? owned.map((x) => sessionRow(x.r, x.i)).join('') : '<div class="none">No session worked on it on its branch.</div>') +
+      toggle +
+      (showTouched ? `<div class="touched">${touched.map((x) => sessionRow(x.r, x.i)).join('')}</div>` : '');
+    return section('sessions', 'Sessions', 'history', owned.length, body);
+  }
+
   function bytes(n) {
     if (n < 1024) return `${n} B`;
     if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
@@ -209,6 +255,7 @@
     if (m.children.length) parts.push(section('children', 'Children', 'list-tree', m.children.length, m.children.map((r) => relatedRow(r)).join('')));
     if (m.backlinks.length) parts.push(section('backlinks', 'Linked from', 'references', m.backlinks.length, m.backlinks.map((r) => relatedRow(r)).join('')));
     if (m.links.length) parts.push(section('links', 'Links', 'link', m.links.length, m.links.map(linkRow).join('')));
+    if (m.sessions?.length) parts.push(renderSessions(m));
     if (m.attachments.length) parts.push(section('attachments', 'Attachments', 'file-binary', m.attachments.length, m.attachments.map(attachmentRow).join('')));
     parts.push(
       section(
@@ -492,6 +539,19 @@
       vscode.postMessage({ type: 'openItem', key: it.dataset.item });
       return;
     }
+    const touchedToggle = e.target.closest('[data-touched]');
+    if (touchedToggle) {
+      showTouched = !showTouched;
+      save();
+      render();
+      app.querySelector('[data-touched]')?.focus({ preventScroll: true });
+      return;
+    }
+    const session = e.target.closest('[data-session]');
+    if (session) {
+      vscode.postMessage({ type: 'openSession', i: Number(session.dataset.session) });
+      return;
+    }
     const link = e.target.closest('button[data-link]');
     if (link) {
       vscode.postMessage({ type: 'openLink', i: Number(link.dataset.link) });
@@ -517,7 +577,7 @@
   /** A selector that finds the focused control again after a redraw, or null. */
   function focusKey(el) {
     if (!el || el === document.body) return null;
-    for (const attr of ['data-toggle', 'data-link', 'data-attachment', 'data-copy', 'data-edit', 'data-editor']) {
+    for (const attr of ['data-toggle', 'data-link', 'data-attachment', 'data-copy', 'data-edit', 'data-editor', 'data-session', 'data-touched']) {
       if (el.hasAttribute?.(attr)) return `[${attr}="${CSS.escape(el.getAttribute(attr))}"]`;
     }
     if (el.hasAttribute?.('data-rel')) {

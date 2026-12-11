@@ -8,6 +8,7 @@ import { LoggedPlan, loggedPlan, PLAN_TOOL_NAME, settleLoggedPlan } from './logg
 import { denialNote, isUserDenial } from './denyMessages';
 import { HookRun, loggedStartHook } from './loggedHooks';
 import { IdeContext, ideContextPlaceholder, splitIdeContext } from './editorContext';
+import { VaultCalls, VaultWork } from './vaultWork';
 
 export type TitleSource = 'custom' | 'ai' | 'prompt' | 'command' | 'none';
 
@@ -113,6 +114,11 @@ export interface SessionInfo {
   skills?: string[];
   /** Successful `git commit` runs, for `has:commits` (Claude Code and Copilot CLI). */
   commitCount?: number;
+  /**
+   * Claude Code only (SA-437): the agent vault items it and its subagent runs wrote to, and under which name, from the
+   * vault tool calls whose result was not an error. Unset when there were none.
+   */
+  vaultWork?: VaultWork[];
 }
 
 export type TranscriptPart =
@@ -1016,6 +1022,8 @@ export function parseSession(
   let commitCount = 0;
   /** Skill tool calls, counted once their result comes back without an error. */
   const skillCalls = new SkillCalls();
+  /** Agent vault writes, the session's own and its runs', counted once their result comes back without an error. */
+  const vaultCalls = new VaultCalls();
   const usage = new UsageCollector();
   /** Hand-backs already added to the search text, by delivery. */
   const handbacks = new HandbackDeliveries();
@@ -1187,6 +1195,7 @@ export function parseSession(
               changedFiles.add(file);
             }
             skillCalls.call(p);
+            vaultCalls.call(p, t);
             if (isShellTool(name) && typeof p.input.command === 'string' && isCommitCommand(p.input.command) && typeof p.id === 'string') {
               commitCalls.add(p.id);
             }
@@ -1201,11 +1210,12 @@ export function parseSession(
     if (spawned) {
       subagentOwners.set(spawned, owner);
     }
-    if ((commitCalls.size || skillCalls.size) && Array.isArray(r.message?.content)) {
+    if ((commitCalls.size || skillCalls.size || vaultCalls.size) && Array.isArray(r.message?.content)) {
       for (const p of r.message.content) {
         if (p?.type !== 'tool_result') {
           continue;
         }
+        vaultCalls.result(p);
         if (commitCalls.delete(p.tool_use_id) && !p.is_error) {
           commitCount++;
         }
@@ -1259,9 +1269,20 @@ export function parseSession(
     if (run.sessionId && run.sessionId !== id) {
       continue;
     }
+    // The run's own agent vault writes, under its agent id: a worker's claim is usually here, not in the main thread.
+    const runId = run.agentId;
     for (const r of records(log)) {
       if (r?.type === 'assistant') {
         usage.add(r, true);
+      }
+      if (runId && (r?.type === 'assistant' || r?.type === 'user') && Array.isArray(r.message?.content)) {
+        for (const p of r.message.content) {
+          if (p?.type === 'tool_use' && r.type === 'assistant') {
+            vaultCalls.call(p, parseTime(r.timestamp), runId);
+          } else if (p?.type === 'tool_result' && r.type === 'user') {
+            vaultCalls.result(p);
+          }
+        }
       }
     }
     // The transcript shows each subagent's reply, so a search for it should find the session.
@@ -1290,6 +1311,10 @@ export function parseSession(
   info.changedFiles = [...changedFiles];
   info.skills = [...skills];
   info.commitCount = commitCount;
+  const vaultWork = vaultCalls.done();
+  if (vaultWork) {
+    info.vaultWork = vaultWork;
+  }
   const recorded = info.lastPrompt ? undefined : lastPromptRecords.filter((p) => p.text && live(p.leaf)).pop();
   if (recorded) {
     info.lastPrompt = recorded.text;

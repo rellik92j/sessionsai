@@ -12846,3 +12846,76 @@ test('a config file path a shell could act on drops --additional-mcp-config: Cha
     await stopStandInsAndRemove(f.root, chats.map((c) => c.child));
   }
 });
+
+test('SA-437: a session on an item\'s branch gets its tag on the row, its chip and HANDOFF in the transcript, and a row in the item panel; with no folder, none of it', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-vault-links-'));
+  const projectsDir = path.join(root, 'claude');
+  const noSources = path.join(root, 'none');
+  const vault = path.join(root, 'vault');
+  const bundle = path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js');
+  const { VaultService } = require(path.join(__dirname, '..', 'vendor', 'vault', 'host.cjs'));
+  const svc = new VaultService({ log: () => undefined });
+  try {
+    await svc.init(vault);
+    await svc.createProject({ key: 'DEMO', name: 'Demo' });
+    await svc.createItem({ project: 'DEMO', summary: 'Synthetic linked thing', status: 'in_progress', assignee: 'ext-worker@synthetic-branch' });
+    await svc.read((v) => v.addComment('DEMO-1', 'HANDOFF\nState: synthetic handoff', 'ext-worker@synthetic-branch'));
+    await svc.stopWatching();
+    fs.writeFileSync(path.join(vault, 'PROTOCOL.md'), '# Protocol\n');
+    const cwd = path.join(root, 'demo');
+    fs.mkdirSync(cwd, { recursive: true });
+    writeSession(path.join(projectsDir, 'C--work-demo'), 'link-0001', [
+      { type: 'user', message: { content: 'Build the synthetic thing' }, cwd, gitBranch: 'synthetic-branch', timestamp: '2026-11-19T09:00:00.000Z' },
+    ]);
+    writeSession(path.join(projectsDir, 'C--work-demo'), 'link-0002', [
+      { type: 'user', message: { content: 'Something else' }, cwd, gitBranch: 'main', timestamp: '2026-11-19T08:00:00.000Z' },
+    ]);
+    const card = (posted, id) => posted.filter((m) => m.type === 'state' && m.loaded).pop()?.groups.flatMap((g) => g.sessions).find((c) => c.id === `claude:${id}`);
+
+    // No folder: no tag, and the vault is never opened for the rows.
+    {
+      const state = { projectsDir, config: { copilotDir: noSources, vscodeUserDir: noSources }, providers: {}, commands: {}, panels: [], panelPosts: [], errors: [], terminals: [] };
+      const { posted } = await activateWithSidebar(state);
+      await new Promise((r) => setTimeout(r, 200));
+      const c = card(posted, 'link-0001');
+      assert.ok(c, 'the session is listed');
+      assert.ok(!('vault' in c) && !('vaultRuns' in c), `a tag with no folder: ${JSON.stringify(c.vault)}`);
+      await state.commands['claudeSessions.openTranscript']({ sessionKey: 'claude:link-0001' });
+      await waitFor(() => /class="chips"/.test(state.panels[0]?.webview.html ?? ''), 'the transcript');
+      assert.doesNotMatch(state.panels[0].webview.html, /chip vault|data-section="vaultItems"/);
+      assert.deepEqual(state.errors, []);
+      await require(bundle).deactivate();
+    }
+
+    // With the folder: the row's tag, once the vault has opened after the first post.
+    const state = { projectsDir, config: { copilotDir: noSources, vscodeUserDir: noSources, 'agentVault.folder': vault }, providers: {}, commands: {}, panels: [], panelPosts: [], errors: [], terminals: [] };
+    const { posted, send } = await activateWithSidebar(state);
+    await waitFor(() => card(posted, 'link-0001')?.vault, 'the row\'s vault tag', 15000);
+    assert.deepEqual(card(posted, 'link-0001').vault, { key: 'DEMO-1', status: 'in_progress', summary: 'Synthetic linked thing', more: 0 });
+    assert.ok(!card(posted, 'link-0002').vault, 'a session on main got a tag');
+    const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8')).contributes;
+    assert.match(manifest.menus['webview/context'].find((m) => m.command === 'claudeSessions.openSessionVaultItem')?.when ?? '', /sessionVaultItems/);
+
+    // The tag opens the item's panel, through the extension's own list.
+    send({ type: 'run', command: 'openVaultItem', id: 'claude:link-0001' });
+    await waitFor(() => state.panels.some((p) => /data-key="DEMO-1"/.test(p.webview.html)), 'the item panel');
+    const itemPanel = state.panels.find((p) => /data-key="DEMO-1"/.test(p.webview.html));
+    await itemPanel.onMessage({ type: 'ready' });
+    await waitFor(() => state.panelPosts.some((m) => m.type === 'state' && m.state.kind === 'open' && m.state.model.sessions?.length), 'the Sessions section');
+    const model = state.panelPosts.filter((m) => m.type === 'state' && m.state.kind === 'open').pop().state.model;
+    assert.deepEqual(model.sessions.map((r) => [r.sessionKey, r.tag, r.role]), [['claude:link-0001', 'on its branch', 'owned']]);
+
+    // The transcript: the chip and the HANDOFF; its row opens the session's transcript.
+    await itemPanel.onMessage({ type: 'openSession', i: 0 });
+    await waitFor(() => state.panels.some((p) => /chip vault s-in_progress/.test(p.webview.html)), 'the transcript chip');
+    const html = state.panels.find((p) => /chip vault s-in_progress/.test(p.webview.html)).webview.html;
+    assert.match(html, /data-cmd="openVaultItem" data-arg="0"/);
+    assert.match(html, /data-section="vaultItems"/);
+    assert.match(html, /State: synthetic handoff/);
+    assert.deepEqual(state.errors, []);
+    await require(bundle).deactivate();
+  } finally {
+    await svc.stopWatching().catch(() => undefined);
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});

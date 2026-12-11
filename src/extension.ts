@@ -36,7 +36,8 @@ import { defaultCopilotDir, defaultProjectsDir, defaultVsCodeUserDirs, SessionSt
 import { canRename, canResumeIn, continueFolderWarning, CONTINUE_TARGETS, ContinueTarget, isClaude, oneClickContinueTarget, sessionKey, SOURCE_IDS, SOURCES, sourceOf, toSources } from './sources';
 import { parseTranscriptFor } from './transcripts';
 import { OverviewPanel } from './overviewPanel';
-import { SidebarView } from './sidebarView';
+import { SESSION_VAULT_ITEM_COMMAND, SidebarView } from './sidebarView';
+import { itemSessionViews, SessionVaultLinks, VAULT_STATUS_ICONS, vaultStatusWord } from './vaultSessionLinks';
 import { VaultItemPanels } from './vaultItemPanel';
 import { OPEN_VAULT_ITEM_COMMAND, revealVaultViewOnFirstFolder, VaultView } from './vaultView';
 import { terminalCommandParts } from './terminalCommand';
@@ -337,7 +338,34 @@ export function activate(context: vscode.ExtensionContext): void {
   // The agent vault's MCP server for the Claude Code (SA-430) and Copilot CLI (SA-431) processes started from here;
   // nothing while it is off.
   const vault = new VaultInjection(context, logChat);
+  // The agent vault for the vault views (SA-433): one per window. Creating it loads nothing; host.cjs is required from
+  // the extension's folder on the first view's acquire(), and the vault is watched only while a view holds it.
+  agentVaultHost = new AgentVaultHost({
+    load: (): VaultModules => ({
+      host: require(path.join(context.extensionUri.fsPath, BUNDLED_HOST_PATH)),
+      rules: require(path.join(context.extensionUri.fsPath, BUNDLED_RULES_PATH)),
+    }),
+    folder: () => vscode.workspace.getConfiguration(CONFIG).get<string>(VAULT_FOLDER_SETTING, '') ?? '',
+    probe: {
+      isDirectory: (p) => !!statSync(p, { throwIfNoEntry: false })?.isDirectory(),
+      isFile: (p) => !!statSync(p, { throwIfNoEntry: false })?.isFile(),
+    },
+    personalOk: (folder) => personalVaultConfirmed(context.globalState, folder),
+    log: logChat,
+  });
+  // Sessions and vault items, both ways (SA-437): the sessions sidebar holds the vault while it shows (and a folder is
+  // set), once its sessions are drawn; the rows, the transcripts and the item panels read the links from here.
+  const vaultLinks = new SessionVaultLinks({
+    host: agentVaultHost,
+    folder: () => vscode.workspace.getConfiguration(CONFIG).get<string>(VAULT_FOLDER_SETTING, '') ?? '',
+  });
+  context.subscriptions.push({ dispose: () => vaultLinks.dispose() });
   const transcripts = new TranscriptPanels(context.extensionUri, hasClaudeCode, model, composerTarget, {
+    vaultLinks: {
+      chip: (s, run) => vaultLinks.chip(s, run),
+      handoff: (key) => vaultLinks.handoff(key),
+      onDidChange: (listener) => vaultLinks.onDidChange(listener),
+    },
     vaultServer: {
       inline: (opts) => vault.inline(opts),
       fileNow: () => vault.fileNow(),
@@ -368,21 +396,6 @@ export function activate(context: vscode.ExtensionContext): void {
     editsFolder: context.globalStorageUri && path.join(context.globalStorageUri.fsPath, 'proposed-edits'),
   });
   disposeChats = () => transcripts.dispose();
-  // The agent vault for the vault views (SA-433): one per window. Creating it loads nothing; host.cjs is required from
-  // the extension's folder on the first view's acquire(), and the vault is watched only while a view holds it.
-  agentVaultHost = new AgentVaultHost({
-    load: (): VaultModules => ({
-      host: require(path.join(context.extensionUri.fsPath, BUNDLED_HOST_PATH)),
-      rules: require(path.join(context.extensionUri.fsPath, BUNDLED_RULES_PATH)),
-    }),
-    folder: () => vscode.workspace.getConfiguration(CONFIG).get<string>(VAULT_FOLDER_SETTING, '') ?? '',
-    probe: {
-      isDirectory: (p) => !!statSync(p, { throwIfNoEntry: false })?.isDirectory(),
-      isFile: (p) => !!statSync(p, { throwIfNoEntry: false })?.isFile(),
-    },
-    personalOk: (folder) => personalVaultConfirmed(context.globalState, folder),
-    log: logChat,
-  });
   const overview = new OverviewPanel(context.extensionUri, model);
 
   /**
@@ -505,7 +518,10 @@ export function activate(context: vscode.ExtensionContext): void {
     (s) => transcripts.keepWarmCard(s),
     // A transcript tab opened before this click or key leaves the keyboard in the sidebar when its page loads.
     () => transcripts.focusMovedElsewhere(),
+    { chip: (s) => vaultLinks.chip(s), want: (on) => vaultLinks.want(on) },
   );
+  // The vault opened, closed or changed: the rows' item tags follow.
+  context.subscriptions.push(vaultLinks.onDidChange(() => sidebar.postState()));
   // Keep-warm: the cards' cache tags and right-click entries, and the status bar item while any session is kept warm.
   const keepWarmItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
   keepWarmItem.name = 'SessionsAI: Prompt Caches Kept Warm';
@@ -537,11 +553,76 @@ export function activate(context: vscode.ExtensionContext): void {
   // The Agent Vault view (SA-434): it holds the vault only while visible, so a collapsed view loads nothing.
   const vaultView = new VaultView(context.extensionUri, agentVaultHost, logChat);
   // The item panels (SA-435): one per item, from a row or from the palette, each holding the vault while visible.
-  const vaultItems = new VaultItemPanels({ extensionUri: context.extensionUri, host: agentVaultHost, log: logChat, revealInOS });
+  const vaultItems = new VaultItemPanels({
+    extensionUri: context.extensionUri,
+    host: agentVaultHost,
+    log: logChat,
+    revealInOS,
+    // Its Sessions section (SA-437): from the sessions already loaded, with no scan of its own.
+    sessions: {
+      rows: (key) =>
+        itemSessionViews(vaultLinks.sessionsFor(key, model.allSessions), (k) => {
+          const s = model.find(k);
+          return s && { title: s.title, source: sourceOf(s) };
+        }),
+      open: (row) => {
+        const s = model.find(row.sessionKey);
+        if (!s) {
+          void vscode.window.showWarningMessage('That session is no longer in the sessions list.');
+        } else if (row.run) {
+          void transcripts.openSubagent(s, row.run);
+        } else {
+          void vscode.commands.executeCommand('claudeSessions.openTranscript', s);
+        }
+      },
+      onDidChange: (listener) => model.onDidChange(listener),
+    },
+  });
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider(VaultView.viewId, vaultView),
     vscode.commands.registerCommand(OPEN_VAULT_ITEM_COMMAND, (key: unknown) => vaultItems.openCommand(key)),
+    // A session's item (SA-437): from its row's tag or its transcript's chip ('primary'), from the "N items" tag
+    // ('pick'), or from the row's right-click Open Vault Item… (a picker when it has more than one).
+    vscode.commands.registerCommand(SESSION_VAULT_ITEM_COMMAND, (arg: unknown, mode?: unknown) => openSessionVaultItem(toSession(arg), mode)),
   );
+  const openSessionVaultItem = async (session: SessionInfo | undefined, mode: unknown) => {
+    if (!session) {
+      return;
+    }
+    const chip = vaultLinks.chip(session);
+    if (!chip?.owned.length && !chip?.touched.length) {
+      void vscode.window.showInformationMessage(`"${session.title}" has no agent vault item${vaultLinks.holding ? '' : ' that SessionsAI can see: the agent vault is not open'}.`);
+      return;
+    }
+    if (mode === 'primary' && chip.primary) {
+      void vscode.commands.executeCommand(OPEN_VAULT_ITEM_COMMAND, chip.primary.key);
+      return;
+    }
+    const items = vaultLinks.items(session);
+    const runOf = new Map(items.owned.map((o) => [o.key, o]));
+    type Row = vscode.QuickPickItem & { key?: string };
+    const row = (i: { key: string; status: string; summary: string }): Row => {
+      const o = runOf.get(i.key);
+      return {
+        label: `$(${VAULT_STATUS_ICONS[i.status] ?? 'circle-outline'}) ${i.key}`,
+        description: i.summary,
+        detail: `${vaultStatusWord(i.status)}${o?.name ? ` · ${o.name}` : o && !o.run ? ' · this session' : ''}`,
+        key: i.key,
+      };
+    };
+    const rows: Row[] = chip.owned.map(row);
+    if (mode !== 'pick' && chip.touched.length) {
+      rows.push({ label: 'Touched', kind: vscode.QuickPickItemKind.Separator }, ...chip.touched.map(row));
+    }
+    if (rows.length === 1 && rows[0].key) {
+      void vscode.commands.executeCommand(OPEN_VAULT_ITEM_COMMAND, rows[0].key);
+      return;
+    }
+    const picked = await vscode.window.showQuickPick(rows, { title: `Agent vault items of "${session.title}"`, placeHolder: 'The item to open' });
+    if (picked?.key) {
+      void vscode.commands.executeCommand(OPEN_VAULT_ITEM_COMMAND, picked.key);
+    }
+  };
   // The folder setting as this window last saw it, so a change from empty to a value can reveal the view (SA-452).
   const vaultFolderNow = () => vscode.workspace.getConfiguration(CONFIG).get<string>(VAULT_FOLDER_SETTING, '') ?? '';
   let vaultFolderBefore = vaultFolderNow();
@@ -669,6 +750,8 @@ export function activate(context: vscode.ExtensionContext): void {
       }
       if (e.affectsConfiguration(`${CONFIG}.${VAULT_FOLDER_SETTING}`)) {
         agentVaultHost?.folderChanged();
+        // A folder set while the sidebar shows holds the vault for its rows; one cleared lets it go.
+        vaultLinks.folderChanged();
         const folder = vaultFolderNow();
         revealVaultViewOnFirstFolder(vaultFolderBefore, folder, context.globalState, logChat);
         vaultFolderBefore = folder;

@@ -10,6 +10,14 @@ import { oneClickContinueTitle, sessionKey, SessionSource, SOURCE_IDS, SOURCES, 
 import { hoverDelayAttr } from './tooltips';
 import { reduceMotionClass, reduceMotionSetting } from './motion';
 import type { KeepWarmCard } from './transcriptPanel';
+import { CardVault, cardVault, SessionChip } from './vaultSessionLinks';
+
+/** The sessions sidebar's part of the agent vault (SA-437): the rows' items, and when it wants the vault held. */
+export interface SidebarVault {
+  chip(s: SessionInfo): SessionChip | undefined;
+  /** True once the view is shown with its sessions drawn; false when it is hidden or gone. */
+  want(on: boolean): void;
+}
 
 /** What a session card needs; kept small because the whole list is posted to the webview on every change. */
 export interface CardData {
@@ -44,6 +52,13 @@ export interface CardData {
   keepWarmOfferUntil?: number;
   /** Open in another Claude Code process right now: "Live in a terminal · idle", and whether a turn runs. */
   live?: LiveCard;
+  /**
+   * The agent vault item the session's own thread worked on (SA-437), with how many other items it or its runs did:
+   * shown as a tag that opens the item. Only while the vault is open.
+   */
+  vault?: CardVault;
+  /** With no `vault`: how many items its subagent runs worked on, shown as an "N items" tag that opens a picker. */
+  vaultRuns?: number;
 }
 
 export interface LiveCard {
@@ -51,7 +66,7 @@ export interface LiveCard {
   busy: boolean;
 }
 
-export function toCard(s: SessionInfo, live?: LiveCard, cache?: KeepWarmCard): CardData {
+export function toCard(s: SessionInfo, live?: LiveCard, cache?: KeepWarmCard, vault?: SessionChip): CardData {
   const p = projectPath(s);
   // The title is shown whole: the agent chip is the `--agent` definition, not the session's name.
   const title = s.title;
@@ -83,6 +98,7 @@ export function toCard(s: SessionInfo, live?: LiveCard, cache?: KeepWarmCard): C
     ...(cache?.keptWarm ? { keptWarm: cache.keptWarm } : {}),
     ...(cache?.canKeepWarm ? { canKeepWarm: true } : {}),
     ...(cache?.offerUntil !== undefined ? { keepWarmOfferUntil: cache.offerUntil } : {}),
+    ...cardVault(vault),
   };
 }
 
@@ -95,6 +111,9 @@ function cardText(c: CardData): string {
       .join('\0')
   );
 }
+
+/** Opens a session's vault item: its own (`'primary'`), or one picked from every item it and its runs worked on. */
+export const SESSION_VAULT_ITEM_COMMAND = 'claudeSessions.openSessionVaultItem';
 
 const PAGE_COMMANDS: Record<string, string> = {
   resume: 'claudeSessions.resume',
@@ -122,6 +141,8 @@ export class SidebarView implements vscode.WebviewViewProvider {
     private readonly keepWarmFor: (s: SessionInfo) => KeepWarmCard | undefined = () => undefined,
     /** The reader clicked or pressed a key in the sidebar, so the keyboard is here now. */
     private readonly onInput: () => void = () => undefined,
+    /** The agent vault items on the rows (SA-437); none without it. */
+    private readonly vault?: SidebarVault,
   ) {
     model.onDidChange(() => this.postState());
   }
@@ -141,11 +162,15 @@ export class SidebarView implements vscode.WebviewViewProvider {
     view.onDidChangeVisibility(() => {
       if (view.visible) {
         this.model.reload();
+      } else {
+        // Hidden, the rows need no vault: let it go (it comes back with the next post).
+        this.vault?.want(false);
       }
     });
     view.onDidDispose(() => {
       this.view = undefined;
       this.ready = false;
+      this.vault?.want(false);
     });
   }
 
@@ -184,7 +209,7 @@ export class SidebarView implements vscode.WebviewViewProvider {
       path: g.path,
       hue: g.path ? hueFor(g.path) : 0,
       expanded: g.expanded,
-      sessions: g.sessions.map((s) => toCard(s, this.liveFor(s), this.keepWarmFor(s))),
+      sessions: g.sessions.map((s) => toCard(s, this.liveFor(s), this.keepWarmFor(s), this.vault?.chip(s))),
     }));
     const total = groups.reduce((n, g) => n + g.sessions.length, 0);
     this.view.description = total ? String(total) : undefined;
@@ -213,6 +238,10 @@ export class SidebarView implements vscode.WebviewViewProvider {
       total,
       groups,
     });
+    // Only once the sessions are drawn does the vault open, so the list never waits on it; its rows' tags follow.
+    if (this.model.isLoaded && this.view.visible) {
+      this.vault?.want(true);
+    }
   }
 
   private onMessage(msg: any): void {
@@ -225,7 +254,10 @@ export class SidebarView implements vscode.WebviewViewProvider {
       case 'run': {
         const command = PAGE_COMMANDS[msg.command];
         const session = typeof msg.id === 'string' ? this.model.find(msg.id) : undefined;
-        if (command && session) {
+        if (session && (msg.command === 'openVaultItem' || msg.command === 'pickVaultItem')) {
+          // The row's item tag opens its item; the "N items" tag, a picker of them. The key is the host's, not the page's.
+          vscode.commands.executeCommand(SESSION_VAULT_ITEM_COMMAND, session, msg.command === 'openVaultItem' ? 'primary' : 'pick');
+        } else if (command && session) {
           // openTranscript also gets the current search words to highlight, and whether to keep it in its own tab.
           vscode.commands.executeCommand(
             command,

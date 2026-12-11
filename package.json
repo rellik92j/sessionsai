@@ -153,6 +153,11 @@
         "category": "SessionsAI"
       },
       {
+        "command": "claudeSessions.openSessionVaultItem",
+        "title": "Open Vault Item…",
+        "category": "SessionsAI"
+      },
+      {
         "command": "claudeSessions.copyId",
         "title": "Copy Session ID",
         "category": "SessionsAI"
@@ -365,6 +370,10 @@
           "when": "config.claudeSessions.agentVault.folder != ''"
         },
         {
+          "command": "claudeSessions.openSessionVaultItem",
+          "when": "false"
+        },
+        {
           "command": "claudeSessions.copyResumeCommand",
           "when": "false"
         },
@@ -460,6 +469,11 @@
           "command": "claudeSessions.openPr",
           "when": "webviewId == 'claudeSessions.list' && webviewSection == 'session' && sessionHasPr",
           "group": "1_main@7"
+        },
+        {
+          "command": "claudeSessions.openSessionVaultItem",
+          "when": "webviewId == 'claudeSessions.list' && webviewSection == 'session' && sessionVaultItems",
+          "group": "1_main@8"
         },
         {
           "command": "claudeSessions.keepWarm",

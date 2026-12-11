@@ -271,6 +271,32 @@ test('an edit from outside reaches onChanged while a view holds the vault', asyn
   await s.host.dispose();
 });
 
+test('the branch index is built when the vault opens, again on a change from outside, and dropped when it closes (SA-437)', async () => {
+  const root = await makeVault();
+  const s = makeHost(root);
+  let fired = 0;
+  s.host.onDidChangeLinks(() => fired++);
+  assert.equal(s.host.links, undefined, 'an index before the vault opened');
+  const hold = s.host.acquire();
+  await s.host.whenSettled();
+  const first = s.host.links;
+  assert.ok(first, 'no index once open');
+  assert.deepEqual(first.byBranch.get('else'), ['SA-6'], "SA-6's assignee someone@else names the branch");
+  assert.equal(first.items.get('SA-4').summary, 'Open work');
+  assert.ok(fired >= 1);
+
+  const other = new VaultService({ log: () => undefined });
+  await other.open(root);
+  await other.stopWatching();
+  await other.addLink('SA-4', { type: 'url', target: 'https://github.com/o/r/tree/open-work-branch', label: 'branch' });
+  await waitFor(() => s.host.links !== first && s.host.links?.byBranch.get('open-work-branch'), 'the index built again');
+  assert.deepEqual(s.host.links.byBranch.get('open-work-branch'), ['SA-4']);
+
+  hold.dispose();
+  await s.host.whenSettled();
+  assert.equal(s.host.links, undefined, 'the index outlived the vault');
+});
+
 test('fresh() re-reads the item from disk, so an edit checks against what another writer just wrote (SA-436)', async () => {
   const root = await makeVault();
   const s = makeHost(root);
