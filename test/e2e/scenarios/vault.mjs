@@ -12,7 +12,7 @@
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { assert, events, frameWith, modal, openCommandPalette, ROOT, waitFor } from '../harness.mjs';
+import { assert, clickCardAction, events, frameWith, modal, openCommandPalette, openTranscript, projectDirName, ROOT, sidebar, transcript, waitFor } from '../harness.mjs';
 import { withSetting } from './resume.mjs';
 
 const require = createRequire(import.meta.url);
@@ -62,6 +62,7 @@ async function seed(s) {
     await svc.createItem({ project: 'ARC', summary: 'E2E vault archived thing', status: 'done' });
     await svc.hideProject('ARC');
     await seedItemPanel(s, svc);
+    await seedSessionLinks(svc);
   } finally {
     await svc.stopWatching();
   }
@@ -816,7 +817,232 @@ const scenarios = [
       });
     },
   },
+  ...sessionLinkScenarios(),
 ];
+
+// ---------- sessions and items, both ways (SA-437) ----------
+// A block of its own: its items are in a project of their own (LINK), so their keys are known before the seed runs and
+// the session logs that name them can be written with the sandbox. Every item is a todo with an assignee, so none is
+// ready, in progress or closed, and the Agent Vault view's scenarios above see the groups they expect.
+
+const LINK_BRANCH = { row: 'e2e-row-branch', runOne: 'e2e-run-one', runTwo: 'e2e-run-two', panel: 'e2e-panel-branch' };
+const LINKED = { row: 'LINK-1', runOne: 'LINK-2', runTwo: 'LINK-3', panel: 'LINK-4' };
+const LINK_SUMMARY = { row: 'E2E vault session row item', runOne: 'E2E vault first run item', runTwo: 'E2E vault second run item', panel: 'E2E vault panel sessions item' };
+
+async function seedSessionLinks(svc) {
+  await svc.createProject({ key: 'LINK', name: 'Linked work' });
+  for (const k of Object.keys(LINKED)) {
+    const { key } = await svc.createItem({ project: 'LINK', summary: LINK_SUMMARY[k], assignee: `core-worker@${LINK_BRANCH[k]}` });
+    if (key !== LINKED[k]) throw new Error(`the seed expected ${LINKED[k]}, not ${key}`);
+    await svc.addLink(key, { type: 'url', target: `https://github.com/example/e2e/tree/${LINK_BRANCH[k]}`, label: 'branch' });
+  }
+  await svc.read((v) => v.addComment(LINKED.row, 'HANDOFF\nState: synthetic session handoff\nNext step: none', `core-worker@${LINK_BRANCH.row}`));
+}
+
+const iso = (hoursAgo, plusMs = 0) => new Date(Date.now() - hoursAgo * 3600_000 + plusMs).toISOString();
+const jsonl = (records) => records.map((r) => JSON.stringify(r)).join('\n') + '\n';
+
+/** A two-record Claude Code session on `branch`, as Claude Code writes one, `hoursAgo` hours old; `extra` after it. */
+function linkedLog({ id, cwd }, { prompt, branch, hoursAgo = 24, extra = [] }) {
+  const common = { isSidechain: false, userType: 'external', entrypoint: 'cli', cwd, sessionId: id, version: '2.1.332', gitBranch: branch };
+  const u1 = `${id.slice(0, 8)}-0000-4000-8000-000000000001`;
+  return jsonl([
+    { parentUuid: null, ...common, type: 'user', message: { role: 'user', content: prompt }, uuid: u1, timestamp: iso(hoursAgo) },
+    {
+      parentUuid: u1,
+      ...common,
+      type: 'assistant',
+      message: { model: 'claude-stand-in', id: `msg_link_${id.slice(-4)}`, type: 'message', role: 'assistant', content: [{ type: 'text', text: 'Ready when you are.' }], stop_reason: 'end_turn', usage: { input_tokens: 3, output_tokens: 5 } },
+      uuid: `${id.slice(0, 8)}-0000-4000-8000-000000000002`,
+      timestamp: iso(hoursAgo, 2000),
+    },
+    ...extra.map((r) => ({ ...common, ...r })),
+  ]);
+}
+
+/** A subagent run of session `id` that claims `key` as `agent`, `hoursAgo` hours ago, with its meta file. */
+function runFiles(id, { agentId, key, agent, hoursAgo }) {
+  const common = { isSidechain: true, agentId, sessionId: id, gitBranch: 'main', userType: 'external', version: '2.1.332' };
+  const call = `toolu_${agentId}`;
+  return {
+    [`${id}/subagents/agent-${agentId}.jsonl`]: jsonl([
+      { ...common, type: 'user', message: { role: 'user', content: `Build ${key}.` }, uuid: `${agentId}-u1`, timestamp: iso(hoursAgo) },
+      { ...common, type: 'assistant', message: { id: `msg_${agentId}_1`, role: 'assistant', model: 'claude-stand-in', content: [{ type: 'tool_use', id: call, name: 'mcp__agent-vault__vault_claim', input: { key, agent } }], usage: { input_tokens: 3, output_tokens: 5 } }, uuid: `${agentId}-a1`, timestamp: iso(hoursAgo, 1000) },
+      { ...common, type: 'user', message: { role: 'user', content: [{ tool_use_id: call, type: 'tool_result', content: [{ type: 'text', text: '{"claimed":true}' }] }] }, uuid: `${agentId}-u2`, timestamp: iso(hoursAgo, 2000) },
+      { ...common, type: 'assistant', message: { id: `msg_${agentId}_2`, role: 'assistant', model: 'claude-stand-in', content: [{ type: 'text', text: `Synthetic work on ${key} is done.` }], usage: { input_tokens: 3, output_tokens: 5 } }, uuid: `${agentId}-a2`, timestamp: iso(hoursAgo, 3000) },
+    ]),
+    [`${id}/subagents/agent-${agentId}.meta.json`]: JSON.stringify({ agentType: 'core-worker', description: `Build ${key}` }),
+  };
+}
+
+/** Runs `fn(side)` with the folder set and the sessions sidebar shown, so the sidebar holds the vault. */
+function withLinks(ctx, fn) {
+  return withSetting(ctx, FOLDER, vaultDir(ctx.s), async () => fn(await sidebar(ctx)));
+}
+
+/** A vault chip naming `key` in its tooltip (a title, or the data-tip tooltip.js moves it to). */
+const chipFor = (key) => `.chip.vault:is([data-tip*="${key}:"], [title*="${key}:"])`;
+/** The run's own transcript tab, by the chip back to its session, once it shows `key`'s vault chip. */
+const runTab = (ctx, key) => frameWith(ctx.page, `.hero .chips .chip.parent ~ ${chipFor(key)}`, `the run's tab with ${key}'s chip`, 20_000);
+
+function sessionLinkScenarios() {
+  const rowPrompt = 'E2E vault session row chip';
+  const transcriptPrompt = 'E2E vault transcript chip and handoff';
+  const runsPrompt = 'E2E vault session runs items';
+  const panelPrompt = 'E2E vault item sessions';
+  const noFolderPrompt = 'E2E vault session no folder';
+  return [
+    {
+      // A session the user ran on an item's branch: the row's tag names the item, opens it, and follows its status.
+      name: 'vault-session-row-chip',
+      prompt: rowPrompt,
+      log: (x) => linkedLog(x, { prompt: rowPrompt, branch: LINK_BRANCH.row }),
+      async run(ctx) {
+        await withLinks(ctx, async (side) => {
+          const card = `.card[data-id$=":${ctx.id}"]`;
+          await waitFor("the row's item tag", () => side.$(`${card} .tag.vault.s-todo`).catch(() => null), 20_000);
+          // tooltip.js moves a title to data-tip.
+          const tag = await side.$eval(`${card} .tag.vault`, (el) => ({ text: el.textContent.trim(), tip: el.dataset.tip || el.title }));
+          assert(tag.text === LINKED.row, `the tag says ${tag.text}`);
+          assert(tag.tip.includes(LINK_SUMMARY.row) && tag.tip.includes('To do'), `the tag's tooltip is ${tag.tip}`);
+          await clickCardAction(side, card, 'openVaultItem');
+          await itemPanel(ctx, LINKED.row);
+          try {
+            await withOutsideWriter(ctx.s, (svc) => svc.transition(LINKED.row, 'in_progress'));
+            await waitFor('the tag to follow the item to In progress', () => side.$(`${card} .tag.vault.s-in_progress`).catch(() => null), 15_000);
+          } finally {
+            await withOutsideWriter(ctx.s, async (svc) => {
+              if (svc.read((v) => v.getItem(LINKED.row)).status !== 'todo') await svc.transition(LINKED.row, 'todo');
+            });
+          }
+          await waitFor('the tag back at To do', () => side.$(`${card} .tag.vault.s-todo`).catch(() => null), 15_000);
+        });
+      },
+    },
+    {
+      // The transcript header's chip opens the item; Session details has the item and its latest HANDOFF.
+      name: 'vault-transcript-chip-and-handoff',
+      prompt: transcriptPrompt,
+      log: (x) => linkedLog(x, { prompt: transcriptPrompt, branch: LINK_BRANCH.row }),
+      async run(ctx) {
+        await withLinks(ctx, async (side) => {
+          await waitFor("the row's item tag", () => side.$(`.card[data-id$=":${ctx.id}"] .tag.vault`).catch(() => null), 20_000);
+          const frame = await openTranscript(ctx);
+          await waitFor('the header chip', () => frame.$('.hero .chips .chip.vault').catch(() => null), 15_000);
+          const chip = await frame.$eval('.hero .chips .chip.vault', (el) => el.textContent.replace(/\s+/g, ' ').trim());
+          assert(chip.startsWith(LINKED.row) && chip.includes('To do'), `the chip says ${chip}`);
+          const details = await frame.$eval('[data-section="vaultItems"]', (el) => el.textContent.replace(/\s+/g, ' '));
+          for (const want of [LINKED.row, LINK_SUMMARY.row, 'Latest HANDOFF', `core-worker@${LINK_BRANCH.row}`, 'State: synthetic session handoff']) {
+            assert(details.includes(want), `Session details has no "${want}": ${details.slice(0, 300)}`);
+          }
+          await frame.click('.hero .chips .chip.vault');
+          await itemPanel(ctx, LINKED.row);
+        });
+      },
+    },
+    {
+      // An orchestrator whose two worker runs claimed two items: "2 items" on its row, a picker, and each run's tab
+      // with its own item's chip, reached from the item panel's Sessions section.
+      name: 'vault-session-runs-items',
+      prompt: runsPrompt,
+      log: (x) => linkedLog(x, { prompt: runsPrompt, branch: 'main' }),
+      files: ({ id }) => ({
+        ...runFiles(id, { agentId: 'e2erunone000000001', key: LINKED.runOne, agent: `core-worker@${LINK_BRANCH.runOne}`, hoursAgo: 23 }),
+        ...runFiles(id, { agentId: 'e2eruntwo000000002', key: LINKED.runTwo, agent: `core-worker@${LINK_BRANCH.runTwo}`, hoursAgo: 22 }),
+      }),
+      async run(ctx) {
+        await withLinks(ctx, async (side) => {
+          const card = `.card[data-id$=":${ctx.id}"]`;
+          await waitFor('the "2 items" tag', async () => /2 items/.test((await side.$eval(`${card} .tag.vault-runs`, (el) => el.textContent).catch(() => '')) || ''), 20_000);
+          assert(!(await side.$(`${card} .tag.vault`)), 'an orchestrator row has an item tag of its own');
+          await clickCardAction(side, card, 'pickVaultItem');
+          const rows = await pickerRows(ctx, 'Agent vault items of');
+          assert(rows.some((r) => r.includes(LINKED.runOne)) && rows.some((r) => r.includes(LINKED.runTwo)), `the picker lists ${JSON.stringify(rows)}`);
+          await pickRow(ctx, LINKED.runOne, { prefix: true });
+          const panel = await itemPanel(ctx, LINKED.runOne);
+          await waitFor('the run in the Sessions section', () => panel.$('[data-section="sessions"] .session-row').catch(() => null), 15_000);
+          const row = await panel.$eval('[data-section="sessions"] .session-row', (el) => el.textContent.replace(/\s+/g, ' ').trim());
+          assert(row.includes(`core-worker run in ${runsPrompt}`) && row.includes('claimed'), `the Sessions row says ${row}`);
+          await panel.click('[data-section="sessions"] .session-row');
+          const run = await runTab(ctx, LINKED.runOne);
+          assert(!(await run.$(chipFor(LINKED.runTwo))), "the run's tab shows the other run's item");
+        });
+      },
+    },
+    {
+      // The item panel lists the session on its branch and a run that claimed it, newest first, each opening its own
+      // tab; a session that only commented on it is behind the toggle.
+      name: 'vault-item-sessions',
+      prompt: panelPrompt,
+      log: (x) => linkedLog(x, { prompt: panelPrompt, branch: LINK_BRANCH.panel, hoursAgo: 3 }),
+      files: ({ id }) => runFiles(id, { agentId: 'e2epanelrun0000003', key: LINKED.panel, agent: `core-worker@${LINK_BRANCH.panel}`, hoursAgo: 1 }),
+      async run(ctx) {
+        // A reviewer's session that only commented on the item, written now so no other scenario lists it.
+        const touchedId = 'e2e00000-0000-4000-8000-000000437437';
+        const touchedFile = path.join(ctx.s.claudeConfig, 'projects', projectDirName(ctx.s.work), `${touchedId}.jsonl`);
+        const call = 'toolu_e2e_touched';
+        writeFileSync(
+          touchedFile,
+          linkedLog({ id: touchedId, cwd: ctx.s.work }, {
+            prompt: 'E2E vault reviewer session',
+            branch: 'main',
+            hoursAgo: 2,
+            extra: [
+              { type: 'assistant', message: { id: 'msg_e2e_touched', role: 'assistant', model: 'claude-stand-in', content: [{ type: 'tool_use', id: call, name: 'mcp__agent-vault__vault_add_comment', input: { key: LINKED.panel, author: 'reviewer', body: 'A synthetic review' } }], usage: { input_tokens: 3, output_tokens: 5 } }, uuid: 'e2e-touched-a', timestamp: iso(2, 5000) },
+              { type: 'user', message: { role: 'user', content: [{ tool_use_id: call, type: 'tool_result', content: '{}' }] }, uuid: 'e2e-touched-u', timestamp: iso(2, 6000) },
+            ],
+          }),
+        );
+        try {
+          await withLinks(ctx, async () => {
+            await openItemFromPalette(ctx, LINKED.panel);
+            let panel = await itemPanel(ctx, LINKED.panel);
+            const rows = () => panel.$$eval('[data-section="sessions"] .session-row', (els) => els.map((e) => [e.querySelector('.stitle').textContent, e.querySelector('.stag').textContent]));
+            await waitFor('the session and the run, and the toggle', async () => (await rows()).length === 2 && !!(await panel.$('[data-touched]')), 20_000).catch(async () => {
+              throw new Error(`the Sessions section shows ${JSON.stringify(await rows())}`);
+            });
+            assert(
+              JSON.stringify(await rows()) === JSON.stringify([[`core-worker run in ${panelPrompt}`, 'claimed'], [panelPrompt, 'on its branch']]),
+              `the rows, newest first, are ${JSON.stringify(await rows())}`,
+            );
+            assert(/Show 1 session that only touched it/.test(await panel.$eval('[data-touched]', (el) => el.textContent)), 'the toggle does not say 1 session');
+            await panel.click('[data-touched]');
+            await waitFor('the touched session', async () => (await rows()).some(([t, tag]) => t === 'E2E vault reviewer session' && tag === 'touched'), 10_000);
+
+            // The session's row opens its transcript; the run's, the run's own tab.
+            await panel.click(`[data-section="sessions"] .session-row:has(.stag.t-on-its-branch)`);
+            await transcript(ctx);
+            await tabs(ctx, LINKED.panel).first().click();
+            panel = await itemPanel(ctx, LINKED.panel);
+            await panel.click(`[data-section="sessions"] .session-row:has(.stag.t-claimed)`);
+            await runTab(ctx, LINKED.panel);
+          });
+        } finally {
+          rmSync(touchedFile, { force: true });
+        }
+      },
+    },
+    {
+      // With no vault folder: the same kind of session shows no tag, no chip and no Vault items section.
+      name: 'vault-session-no-folder',
+      prompt: noFolderPrompt,
+      log: (x) => linkedLog(x, { prompt: noFolderPrompt, branch: LINK_BRANCH.row }),
+      files: ({ id }) => runFiles(id, { agentId: 'e2enofolder0000004', key: LINKED.runTwo, agent: `core-worker@${LINK_BRANCH.runTwo}`, hoursAgo: 23 }),
+      async run(ctx) {
+        await withSetting(ctx, FOLDER, undefined, async () => {
+          const side = await sidebar(ctx);
+          const card = `.card[data-id$=":${ctx.id}"]`;
+          // Time for a vault an earlier scenario left open to be let go of, and the rows drawn again.
+          await new Promise((r) => setTimeout(r, 2_000));
+          assert(!(await side.$(`${card} .tag.vault, ${card} .tag.vault-runs`)), 'a vault tag with no folder');
+          const frame = await openTranscript(ctx);
+          await new Promise((r) => setTimeout(r, 500));
+          assert(!(await frame.$('.chip.vault, .chip.vault-runs, [data-section="vaultItems"]')), 'a vault chip or section with no folder');
+        });
+      },
+    },
+  ];
+}
 
 /** The item as it is on disk now, read by the runner's own VaultService. */
 const onDisk = (ctx, key) => withOutsideWriter(ctx.s, async (svc) => svc.read((v) => v.getItem(key)));

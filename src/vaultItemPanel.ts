@@ -21,6 +21,7 @@ import {
 } from './vaultItemEdits';
 import { buildItemModel, ItemPanelModel, panelTitle, parseItemKey, sameModel } from './vaultItemModel';
 import { decideOpen, OpenKind } from './vaultOpen';
+import type { ItemSessionView } from './vaultSessionLinks';
 import { pageStateFor, VAULT_FOLDER_SETTING_ID, VaultPageState } from './vaultView';
 
 /**
@@ -84,6 +85,18 @@ export interface VaultItemPanelsDeps {
   log: (line: string) => void;
   /** Shows a folder (or a file) selected in the system's file manager; the extension's own, which e2e records. */
   revealInOS: (file: string) => Promise<void>;
+  /** The sessions that worked on an item (SA-437); the panel has no Sessions section without it. */
+  sessions?: ItemSessionsSource;
+}
+
+/** Where an item panel's Sessions section comes from (SA-437). */
+export interface ItemSessionsSource {
+  /** The rows for `key`, from the sessions already loaded. */
+  rows(key: string): ItemSessionView[];
+  /** Opens a row's transcript, or its run's. */
+  open(row: ItemSessionView): void;
+  /** The loaded sessions changed. */
+  onDidChange(listener: () => void): { dispose(): void };
 }
 
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
@@ -106,6 +119,9 @@ export class VaultItemPanels {
   constructor(private readonly deps: VaultItemPanelsDeps) {
     deps.host.onDidChangeState(() => this.refresh());
     deps.host.onChanged(() => this.refresh());
+    // The Sessions section (SA-437): the branch index is built after the vault opens, and sessions come and go.
+    deps.host.onDidChangeLinks?.(() => this.refresh());
+    deps.sessions?.onDidChange(() => this.refresh());
   }
 
   /** The keys of the panels open now, for tests. */
@@ -276,6 +292,7 @@ class ItemPanel {
             parent: item.parent ? host.item(item.parent) : undefined,
             rules: host.rules(),
             render: renderVaultMarkdown,
+            sessions: this.deps.sessions?.rows(this.key) ?? [],
           });
           state = { kind: 'open', model };
           this.panel.title = panelTitle(this.key, item.summary);
@@ -328,6 +345,15 @@ class ItemPanel {
       case 'openAttachment':
         await this.openAttachment(msg.i);
         break;
+      case 'openSession': {
+        // By its place in the Sessions section the panel drew, never a session key from the page.
+        const row = typeof msg.i === 'number' ? this.model?.sessions[msg.i] : undefined;
+        if (row) {
+          e2eRecord({ event: 'vault-open-session', key: this.key, session: row.sessionKey, run: row.run ?? null });
+          this.deps.sessions?.open(row);
+        }
+        break;
+      }
       case 'openHref':
         if (typeof msg.href === 'string') {
           await this.openTarget('external', msg.href);

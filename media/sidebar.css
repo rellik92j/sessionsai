@@ -372,6 +372,13 @@ time {
 .tag.agent { color: var(--vscode-charts-orange, var(--claude)); background: color-mix(in srgb, var(--vscode-charts-orange, var(--claude)) 14%, transparent); }
 .tag.pr { color: var(--vscode-charts-purple, #b180d7); background: color-mix(in srgb, var(--vscode-charts-purple, #b180d7) 15%, transparent); cursor: pointer; }
 .tag.pr:hover { background: color-mix(in srgb, var(--vscode-charts-purple, #b180d7) 28%, transparent); }
+/* The agent vault item the session worked on (SA-437), coloured by its status; "N items" for its runs' items. */
+.tag.vault, .tag.vault-runs { --vault: var(--vscode-charts-blue, #3794ff); color: var(--vault); background: color-mix(in srgb, var(--vault) 14%, transparent); cursor: pointer; }
+.tag.vault:hover, .tag.vault-runs:hover { background: color-mix(in srgb, var(--vault) 26%, transparent); }
+.tag.vault.s-in_review { --vault: var(--vscode-charts-purple, #b180d7); }
+.tag.vault.s-blocked { --vault: var(--vscode-charts-yellow, #cca700); }
+.tag.vault.s-done { --vault: var(--vscode-charts-green, #89d185); }
+.tag.vault.s-todo, .tag.vault.s-disregard { --vault: var(--vscode-descriptionForeground); }
 .tag.project { --hue: 210; color: hsl(var(--hue) 70% 70%); background: hsl(var(--hue) 55% 50% / 0.14); }
 body.vscode-light .tag.project { color: hsl(var(--hue) 60% 35%); }
 .tag.project .swatch { width: 6px; height: 6px; border-radius: 2px; background: currentColor; margin-right: 2px; }

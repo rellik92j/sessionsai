@@ -1,5 +1,6 @@
 import type { Item, ItemType, LinkType, Priority, RelatedItems, Status } from '../vendor/vault/host.cjs';
 import type { VaultRules } from './vaultHost';
+import type { ItemSessionView } from './vaultSessionLinks';
 
 /**
  * What the agent vault's item panel (SA-435, edits SA-436) shows for one item, worked out in the extension host as plain data the
@@ -94,9 +95,13 @@ export interface ItemPanelModel {
   backlinks: RelatedRow[];
   links: LinkView[];
   attachments: AttachmentView[];
+  /** The sessions and runs that worked on it (SA-437): owned first, then touched, each newest first. */
+  sessions: ItemSessionView[];
 }
 
 export interface ItemModelInputs {
+  /** The sessions and runs that worked on it (SA-437); none when left out. */
+  sessions?: ItemSessionView[];
   dependencies: Array<{ key: string; item: Item | undefined }>;
   dependents: readonly Item[];
   related: RelatedItems;
@@ -173,6 +178,7 @@ export function buildItemModel(item: Item, inputs: ItemModelInputs): ItemPanelMo
       path: a.path,
       ...(typeof a.bytes === 'number' ? { bytes: a.bytes } : {}),
     })),
+    sessions: [...(inputs.sessions ?? [])],
   };
 }
 

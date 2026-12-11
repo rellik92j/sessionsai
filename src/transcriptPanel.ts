@@ -137,7 +137,7 @@ import { fixImageRanges, readLoggedImages } from './loggedImages';
 import { renderLoggedAsk } from './loggedQuestions';
 import { renderLoggedPlan } from './loggedPlans';
 import { renderStartHooks } from './loggedHooks';
-import { renderMarkdown } from './markdown';
+import { renderMarkdown, renderVaultMarkdown } from './markdown';
 import { projectName, projectPath, SessionModel } from './model';
 import { PermissionDiffs } from './permissionDiff';
 import { diffFile } from './proposedEdit';
@@ -173,6 +173,9 @@ import { spendLimit, SpendView, spendView } from './apiSpend';
 import { openTextDiff } from './textDiff';
 import { filePathOf } from './tools';
 import { AGENT_VAULT_SERVER, copilotAgentVaultStatus, copilotMcpConfigArgs, embedVersionLabel, mcpConfigArgs, VaultServerRecord } from './vaultServer';
+import { LatestHandoff, SessionChip, VAULT_STATUS_ICONS, vaultStatusWord } from './vaultSessionLinks';
+import { OPEN_VAULT_ITEM_COMMAND as OPEN_VAULT_ITEM } from './vaultView';
+import { SESSION_VAULT_ITEM_COMMAND } from './sidebarView';
 
 type ToolPart = Extract<TranscriptPart, { kind: 'tool_use' }>;
 
@@ -209,6 +212,13 @@ interface TranscriptTab {
   runUnsent?: RunUnsent[];
   /** What the page was last drawn from, so a live update can tell whether the log changed and send only what did. */
   shown?: { file: string; sig: string; blocks: string[]; shape: string };
+  /**
+   * The agent vault items as last drawn (SA-437): the header's chips without the vault chip, the whole chips, and the
+   * keys the page's `openVaultItem` indexes name, owned first, then touched.
+   */
+  vaultDrawn?: { chipsBase: string; chips: string; keys: string[] };
+  /** A redraw of the vault items is waiting in the queue. */
+  vaultQueued?: boolean;
   /** When the page was last set (webview.html), which FOCUS_ON_LOAD_MS counts from. */
   pageSetAt?: number;
   /** TranscriptPanels.focusMoves when the tab was last opened or asked for: a change since means the keyboard went elsewhere. */
@@ -981,6 +991,24 @@ export interface ChatHooks {
   editsFolder?: string;
   /** The agent vault's MCP server for the Claude Code processes the chats and keep-warm start (SA-430). */
   vaultServer?: VaultServerHooks;
+  /** The agent vault items a session and its runs worked on (SA-437), for the header chip and Session details. */
+  vaultLinks?: TranscriptVaultHooks;
+}
+
+/** What the transcript tabs need from the extension for a session's vault items (SA-437). */
+export interface TranscriptVaultHooks {
+  /** The session's items; with `run`, that run's own. Undefined while the vault is not open or the session has none. */
+  chip(session: SessionInfo, run?: string): SessionChip | undefined;
+  /** An item's latest HANDOFF. */
+  handoff(key: string): LatestHandoff | undefined;
+  /** The items, or the vault, changed. */
+  onDidChange(listener: () => void): { dispose(): void };
+}
+
+/** A tab's vault items as last drawn: the chip and the rows, and the HANDOFF of the first. */
+interface TabVault {
+  chip: SessionChip;
+  handoff?: LatestHandoff & { key: string };
 }
 
 /** What the transcript tabs need from the extension for the agent vault server (SA-430). */
@@ -1278,6 +1306,8 @@ export class TranscriptPanels {
       }
     });
     vscode.window.onDidChangeActiveTerminal(() => this.focusMovedElsewhere());
+    // The agent vault opened, closed or changed: each tab's vault chip and items follow (SA-437).
+    hooks.vaultLinks?.onDidChange(() => this.refreshVaultItems());
     this.applyEditorContextSetting();
   }
 
@@ -1701,6 +1731,73 @@ export class TranscriptPanels {
   }
 
   /**
+   * The agent vault items the tab's session, or its run, worked on (SA-437), with the first one's latest HANDOFF; none
+   * for a new session's tab, or while the vault is not open.
+   */
+  private vaultItemsFor(tab: TranscriptTab): TabVault | undefined {
+    const links = this.hooks.vaultLinks;
+    if (!links || tab.draft) {
+      return undefined;
+    }
+    try {
+      const chip = links.chip(tab.session, tab.run?.agentId);
+      if (!chip) {
+        return undefined;
+      }
+      const first = chip.owned[0];
+      const handoff = first ? links.handoff(first.key) : undefined;
+      return { chip, ...(handoff && first ? { handoff: { ...handoff, key: first.key } } : {}) };
+    } catch (err) {
+      logChat(`Agent vault items of ${tab.session.id}: ${(err as Error).message}`);
+      return undefined;
+    }
+  }
+
+  /** The vault changed (SA-437): each tab's vault chip and Session details follow, without reading its log again. */
+  private refreshVaultItems(): void {
+    for (const tab of this.tabs()) {
+      if (tab.vaultQueued || tab.disposed || !tab.shown || !tab.vaultDrawn) {
+        continue;
+      }
+      tab.vaultQueued = true;
+      tab.queue = tab.queue
+        .then(async () => {
+          tab.vaultQueued = false;
+          const drawn = tab.vaultDrawn;
+          if (tab.disposed || !tab.shown || !tab.insights || !drawn) {
+            return;
+          }
+          const items = this.vaultItemsFor(tab);
+          const chips = drawn.chipsBase + renderVaultChip(items);
+          const progress = await this.subagentProgress(tab, tab.insights);
+          const side = renderSideSections(tab.insights, projectPath(tab.session), progress, this.vaultServerFor(tab), items);
+          tab.vaultDrawn = { chipsBase: drawn.chipsBase, chips, keys: vaultKeys(items) };
+          const update: { type: 'update'; chips?: string; side?: string } = { type: 'update' };
+          if (chips !== drawn.chips) {
+            update.chips = chips;
+          }
+          if (side !== tab.sideHtml) {
+            tab.sideHtml = side;
+            update.side = side;
+          }
+          if (update.chips !== undefined || update.side !== undefined) {
+            panelPost(tab, update);
+          }
+        })
+        .catch(() => undefined);
+    }
+  }
+
+  /** The page's vault chip or a Session details row: the item at that place in the tab's list, never a key from the page. */
+  private openVaultItem(tab: TranscriptTab, arg: unknown): void {
+    const i = typeof arg === 'string' && /^\d+$/.test(arg) ? Number(arg) : -1;
+    const key = tab.vaultDrawn?.keys[i];
+    if (key) {
+      void vscode.commands.executeCommand(OPEN_VAULT_ITEM, key);
+    }
+  }
+
+  /**
    * Brings the details panel's subagent rows (and the notice's steps) up to date after a subagent's log grew, without
    * reading the session's own log again: only what each subagent log gained is read.
    */
@@ -1716,7 +1813,7 @@ export class TranscriptPanels {
           return;
         }
         const progress = await this.subagentProgress(tab, tab.insights);
-        const side = renderSideSections(tab.insights, projectPath(tab.session), progress, this.vaultServerFor(tab));
+        const side = renderSideSections(tab.insights, projectPath(tab.session), progress, this.vaultServerFor(tab), this.vaultItemsFor(tab));
         if (side !== tab.sideHtml) {
           tab.sideHtml = side;
           panelPost(tab, { type: 'update', side });
@@ -2600,6 +2697,12 @@ export class TranscriptPanels {
           if (typeof msg.arg === 'string') {
             await this.openSubagent(tab.session, msg.arg);
           }
+          break;
+        case 'openVaultItem':
+          this.openVaultItem(tab, msg.arg);
+          break;
+        case 'pickVaultItem':
+          void vscode.commands.executeCommand(SESSION_VAULT_ITEM_COMMAND, tab.session, 'pick');
           break;
         case 'openParent':
           if (tab.run) {
@@ -4911,6 +5014,7 @@ export class TranscriptPanels {
       preview: tab.preview,
       insights,
       vaultServer: this.vaultServerFor(tab),
+      vaultItems: this.vaultItemsFor(tab),
       subagentProgress,
       hasClaudeCode: this.hasClaudeCode(),
       cspSource: webview.cspSource,
@@ -4949,6 +5053,7 @@ export class TranscriptPanels {
     tab.runStop = runStop;
     tab.liveHtml = options.liveNotice;
     tab.sideHtml = parts.side;
+    tab.vaultDrawn = { chipsBase: parts.chipsBase, chips: parts.chips, keys: vaultKeys(options.vaultItems) };
     tab.shown = { file, sig, blocks: parts.blocks, shape: parts.shape };
     tab.drawn = subagentProgress?.size ? { entries, showThinking, running: runningKey(entries, subagentProgress), subagent: options.subagent } : undefined;
     tab.images = { file, byId: promptImages(entries) };
@@ -5972,6 +6077,8 @@ interface HtmlOptions {
   insights?: SessionInsights;
   /** The agent vault server SessionsAI last started the session with, for the side panel (SA-430). */
   vaultServer?: VaultServerRecord;
+  /** The agent vault items the session (or the run) worked on, for the header chip and the side panel (SA-437). */
+  vaultItems?: TabVault;
   /** Search words for transcript.js to mark. */
   highlight?: string[];
   /** Shown in the shared preview tab: offer "Keep open". */
@@ -6939,7 +7046,7 @@ export function vaultServerRow(v: VaultServerRecord): string {
  * The session's side panel: what it changed and committed, what it used, and its prompts to jump between.
  * Every list comes from the transcript, so it shows what the log records, not what is on disk now.
  */
-export function renderSideSections(ins: SessionInsights, cwd: string, progress?: Map<string, RowProgress>, vault?: VaultServerRecord): string {
+export function renderSideSections(ins: SessionInsights, cwd: string, progress?: Map<string, RowProgress>, vault?: VaultServerRecord, vaultItems?: TabVault): string {
   const fileRow = (f: FileTouch, changed: boolean) => {
     const rel = shortPath(f.path, cwd);
     const name = rel.split('/').pop() ?? rel;
@@ -7094,6 +7201,7 @@ export function renderSideSections(ins: SessionInsights, cwd: string, progress?:
         return `<li><button class="side-row" data-cmd="openUrl" data-arg="${escapeHtml(url)}" title="${escapeHtml(url)}"><span class="side-main">${escapeHtml(m ? `${m[1]}#${m[2]}` : url)}</span></button></li>`;
       }),
     ),
+    vaultItemsSection(vaultItems),
     todosSection(),
     sideSection(
       'skills',
@@ -7152,6 +7260,70 @@ function renderSide(sections: string, width: number): string {
   <div class="side-head"><span>Session details</span><button class="icon-btn" id="side-close" title="Close" aria-label="Close session details"><i class="codicon codicon-close"></i></button></div>
   <div class="side-body" id="side-body">${sections}</div>
 </aside>`;
+}
+
+/** The keys a tab's `openVaultItem` indexes name (SA-437): the owned items, then the touched ones. */
+export function vaultKeys(v: TabVault | undefined): string[] {
+  return v ? [...v.chip.owned, ...v.chip.touched].map((i) => i.key) : [];
+}
+
+/**
+ * The header's agent vault chip (SA-437): the item the session (or this run) worked on, its key and status, which
+ * opens it; "+N" when it or its runs worked on more. With items only its runs own, "N items", which opens a picker.
+ * Nothing for a session that only touched items.
+ */
+export function renderVaultChip(v: TabVault | undefined): string {
+  const chip = v?.chip;
+  if (!chip?.owned.length) {
+    return '';
+  }
+  if (chip.primary) {
+    const p = chip.primary;
+    const more = chip.owned.length - 1;
+    const word = vaultStatusWord(p.status);
+    const tip = `Agent vault item ${p.key}: ${p.summary} (${word})${more ? `. Session details lists ${more} more` : ''}. Open it`;
+    return `<button class="chip vault s-${escapeHtml(p.status)}" data-cmd="openVaultItem" data-arg="0" title="${escapeHtml(tip)}"><i class="codicon codicon-${VAULT_STATUS_ICONS[p.status] ?? 'circle-outline'}"></i>${escapeHtml(p.key)}<span class="vault-status">${escapeHtml(word)}</span>${more ? `<span class="vault-more">+${more}</span>` : ''}</button>`;
+  }
+  const n = chip.owned.length;
+  return `<button class="chip vault-runs" data-cmd="pickVaultItem" title="Its subagent runs worked on ${n} agent vault item${n === 1 ? '' : 's'}. Pick one to open"><i class="codicon codicon-tasklist"></i>${n} item${n === 1 ? '' : 's'}</button>`;
+}
+
+/** How many lines of a HANDOFF Session details shows before Show more. */
+const HANDOFF_LINES = 8;
+
+/**
+ * Session details' Vault items section (SA-437): a row per item the session (or this run) worked on, opening it, the
+ * first one's latest HANDOFF, and under Touched the items it only wrote to, behind Show more when it owns any.
+ */
+function vaultItemsSection(v: TabVault | undefined): string {
+  if (!v) {
+    return '';
+  }
+  const { chip, handoff } = v;
+  const row = (i: SessionChip['owned'][number], n: number) =>
+    `<li><button class="side-row vault-item" data-cmd="openVaultItem" data-arg="${n}" title="Open ${escapeHtml(i.key)}: ${escapeHtml(i.summary)}"><span class="side-main"><i class="codicon codicon-${VAULT_STATUS_ICONS[i.status] ?? 'circle-outline'} vault-status-icon s-${escapeHtml(i.status)}"></i>${escapeHtml(i.key)} ${escapeHtml(i.summary)}</span><span class="side-tag">${escapeHtml(vaultStatusWord(i.status))}</span></button></li>`;
+  const owned = chip.owned.map((i, n) => row(i, n));
+  if (handoff && owned.length) {
+    // Under the first item's row, in its list item, so the heading's count stays the number of items.
+    const lines = handoff.body.trim().split(/\r?\n/).length;
+    const more = lines > HANDOFF_LINES ? `<button class="side-more handoff-more" data-handoff-more>Show more</button>` : '';
+    const at = handoff.at && !Number.isNaN(Date.parse(handoff.at)) ? ` · ${escapeHtml(formatDateTime(Date.parse(handoff.at)))}` : '';
+    // A function, so a `$` in the HANDOFF's text is never read as a replacement pattern.
+    owned[0] = owned[0].replace(
+      /<\/li>$/,
+      () => `<div class="side-handoff${more ? ' clamped' : ''}" data-handoff="${escapeHtml(handoff.key)}"><div class="side-handoff-head"><i class="codicon codicon-pinned"></i><span>Latest HANDOFF</span><span class="side-handoff-by">${escapeHtml(handoff.author)}${at}</span></div><div class="md side-handoff-body">${renderVaultMarkdown(handoff.body, 'user')}</div>${more}</div></li>`,
+    );
+  }
+  const touched = chip.touched.map((i, n) => row(i, chip.owned.length + n));
+  const rows = [...owned, ...touched];
+  const groups: SideGroup[] | undefined =
+    owned.length && touched.length
+      ? [
+          { key: 'owned', label: 'Worked on', rows: owned, shown: owned.length },
+          { key: 'touched', label: 'Touched', rows: touched, shown: 0 },
+        ]
+      : undefined;
+  return sideSection('vaultItems', 'tasklist', chip.owned.length === 1 && !touched.length ? 'Vault item' : 'Vault items', rows, true, '', groups);
 }
 
 /** A new session's header chips: the folder it starts in, the agent it starts as (if any), and that it has not started yet. */
@@ -7236,6 +7408,8 @@ export interface PageParts {
   title: string;
   blocks: string[];
   chips: string;
+  /** `chips` without the agent vault chip (SA-437), which a change to the vault redraws on its own. */
+  chipsBase: string;
   /** The usage tiles and cost breakdown under the title; empty for a run or a source without usage. */
   heroStats: string;
   /** The compact stats in the sticky top bar. */
@@ -7258,15 +7432,17 @@ export function pageParts(session: SessionInfo, entries: TranscriptEntry[], o: H
   const keepWarm = !sub && !!o.keepWarm;
   const strip = stripItems(sub ? { ...session, usage: undefined, model: undefined, permissionMode: undefined } : session, keepWarm).join('');
   const composer = sub ? undefined : composerData(session, o);
+  const chipsBase = o.draft ? renderDraftChips(session) : renderChips(session, entries, sub);
   return {
     title: sub ? `${sub.name}: ${sub.description ?? 'subagent run'}` : session.title,
     blocks: renderBlocks(session, entries, o),
-    chips: o.draft ? renderDraftChips(session) : renderChips(session, entries, sub),
+    chips: chipsBase + renderVaultChip(o.vaultItems),
+    chipsBase,
     heroStats: usage ? renderStats(usage, keepWarm) : '',
     strip,
     toolCount,
     toolLabel: toolLabelText(toolCount),
-    side: renderSideSections(o.insights ?? collectInsights(entries), projectPath(session), o.subagentProgress, sub ? undefined : o.vaultServer),
+    side: renderSideSections(o.insights ?? collectInsights(entries), projectPath(session), o.subagentProgress, sub ? undefined : o.vaultServer, o.vaultItems),
     composer: composer && { context: composer.context, cacheExpires: composer.cacheExpires, contextTokens: composer.contextTokens },
     shape: JSON.stringify([!!usage, toolCount > 0, !!strip]),
   };

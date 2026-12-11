@@ -176,6 +176,33 @@
     return tags;
   }
 
+  const VAULT_STATUS = {
+    todo: ['circle-large-outline', 'To do'],
+    in_progress: ['play-circle', 'In progress'],
+    in_review: ['eye', 'In review'],
+    blocked: ['debug-pause', 'Blocked'],
+    done: ['pass', 'Done'],
+    disregard: ['circle-slash', 'Disregarded'],
+  };
+
+  /**
+   * The agent vault item the session worked on (SA-437), as a tag with its status's icon and its key, which opens the
+   * item; or, for a session whose subagent runs worked on items, "N items", which opens a picker of them.
+   */
+  function vaultTag(s) {
+    if (s.vault) {
+      const [icon, word] = VAULT_STATUS[s.vault.status] || ['circle-outline', s.vault.status];
+      const more = s.vault.more > 0 ? ` +${s.vault.more}` : '';
+      const tip = `Agent vault item ${s.vault.key}: ${s.vault.summary} (${word})${s.vault.more > 0 ? `, and ${s.vault.more} more: right-click for them all` : ''}. Open it`;
+      return `<button class="tag vault s-${esc(s.vault.status)}" data-action="openVaultItem" title="${esc(tip)}"><i class="codicon codicon-${icon}"></i>${esc(s.vault.key)}${more}</button>`;
+    }
+    if (s.vaultRuns) {
+      const n = s.vaultRuns;
+      return `<button class="tag vault-runs" data-action="pickVaultItem" title="Its subagent runs worked on ${n} agent vault item${n === 1 ? '' : 's'}. Pick one to open"><i class="codicon codicon-tasklist"></i>${n} item${n === 1 ? '' : 's'}</button>`;
+    }
+    return '';
+  }
+
   function renderCard(s, showProject, toks, now) {
     const live = now - s.lastTime < LIVE_MS;
     const info = state.sourceInfo[s.source] || state.sourceInfo.claude;
@@ -189,6 +216,8 @@
       // Stop Keeping Warm while it is kept warm.
       sessionCanKeepWarm: !!s.canKeepWarm && (s.keepWarmOfferUntil === undefined || now < s.keepWarmOfferUntil),
       sessionKeptWarm: !!s.keptWarm,
+      // Open Vault Item… while the session or its runs worked on an agent vault item (SA-437).
+      sessionVaultItems: !!(s.vault || s.vaultRuns),
       preventDefaultContextMenuItems: true,
     });
     const meta = [
@@ -205,6 +234,7 @@
       s.prNumber
         ? `<button class="tag pr" data-action="openPr" title="Open pull request ${esc(s.prRepository || '')}#${s.prNumber}"><i class="codicon codicon-git-pull-request"></i>#${s.prNumber}</button>`
         : '',
+      vaultTag(s),
       ...statTags(s, now),
     ].join('');
     return `
