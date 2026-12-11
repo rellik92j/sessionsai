@@ -141,6 +141,9 @@ test('the description renders markdown with raw HTML off and images as links', (
   assert.match(m.descriptionHtml, /<a href="https:\/\/example\.com\/a\.png"[^>]*class="md-image">.*shot<\/a>/);
   assert.doesNotMatch(m.descriptionHtml, /<img|<script>/);
   assert.equal(build(item('SA-1', { description: '  \n' })).descriptionHtml, '');
+  // The editor starts from the markdown as stored (SA-436).
+  assert.equal(m.descriptionSource, '## Head\n\n- one\n\n```js\nconst x = 1;\n```\n\n![shot](https://example.com/a.png)\n\n<script>x</script>');
+  assert.equal(build(item('SA-1', { description: undefined })).descriptionSource, '');
   assert.equal(m.closed, false);
   assert.equal(build(item('SA-1', { status: 'disregard' })).closed, true);
 });

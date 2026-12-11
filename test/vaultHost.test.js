@@ -271,6 +271,24 @@ test('an edit from outside reaches onChanged while a view holds the vault', asyn
   await s.host.dispose();
 });
 
+test('fresh() re-reads the item from disk, so an edit checks against what another writer just wrote (SA-436)', async () => {
+  const root = await makeVault();
+  const s = makeHost(root);
+  s.host.acquire();
+  await s.host.whenSettled();
+  // Another writer with no watcher in between, so only the re-read can see it.
+  const other = new VaultService({ log: () => undefined });
+  await other.open(root);
+  await other.stopWatching();
+  await other.updateItem('SA-2', { description: 'Written elsewhere' });
+  const { item, items } = await s.host.fresh('SA-2');
+  assert.equal(item.description, 'Written elsewhere');
+  assert.ok(items.some((i) => i.key === 'SA-4'));
+  assert.equal((await s.host.fresh('SA-99')).item, undefined);
+  assert.deepEqual([...s.host.rules().PRIORITIES], ['highest', 'high', 'medium', 'low', 'lowest']);
+  await s.host.dispose();
+});
+
 test('the last release stops the watcher; the next acquire opens and watches again', async () => {
   const root = await makeVault();
   const s = makeHost(root);

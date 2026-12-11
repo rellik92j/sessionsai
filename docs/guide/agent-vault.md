@@ -83,3 +83,29 @@ Click any related item to open its panel. Click a section's title to collapse it
 - A note is shown as text. An Outlook link shows its id with a copy button.
 
 The panel follows the item as agents write to it. If the item is deleted or moved to another project, the panel says it is no longer in the vault. The panel reads the vault only while its tab is showing.
+
+## Editing an item
+
+You can change an item from its panel. Each change is written to the vault straight away, the same way an agent's change is, and the item's other fields are left as they are.
+
+- **Status:** click the status chip. The list offers only the moves the vault's workflow allows from the item's current status. For example, a to-do item can't go straight to In review.
+- **Priority:** click the priority chip and pick one.
+- **Assignee:** click the assignee chip, or **Assign…** when there is none. Pick **Unassigned**, a name already used in the vault, or **Someone else…** to type one. Replacing an assignee asks first, since an agent finds its work by its own name.
+- **Labels:** click a label chip, or **Labels…** / **Add label…**. Tick the labels the item should have, and tick **New label…** to type one. A label has at most 60 characters and no comma.
+- **Summary:** double-click it, or click the pencil beside it. **Enter** saves, **Escape** cancels.
+- **Description:** click **Edit** in the Description section. You edit the Markdown text, with a preview under it. **Save** (or **Ctrl+Enter**) writes it, and **Cancel** leaves it as it was.
+
+If the vault refuses a change, the panel shows the vault's reason.
+
+### When an agent changes the item at the same time
+
+The vault belongs to the agents, and they may write to an item while you edit it. The panel tries not to overwrite their changes by accident:
+
+- If the item's status changes while the status list is open, nothing is written, and the list opens again with the moves from the new status.
+- If the priority or assignee changes while you choose, the panel asks before it replaces it.
+- If the summary or description changes while you edit it, your draft stays, and the new text on disk is shown under the editor. **Save** then asks before it overwrites the new text.
+- An agent's change arriving while you type never clears what you have typed. A draft also survives switching to another tab and back.
+
+One risk remains. If an agent writes the same item at almost the same moment as you, one of the two changes can be lost, even when they touch different fields. The panel reads the item again just before it writes, so this is rare, but it can't rule it out. After editing an item an agent is busy with, check that both changes are there.
+
+Comments can't be added from the panel yet.

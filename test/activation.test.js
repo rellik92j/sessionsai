@@ -968,7 +968,7 @@ test('an item panel holds the vault only while it is visible, and one hold at mo
   }
 });
 
-test('the Agent Vault view (SA-434): its page, the vault held only while visible, its rows, and a row opening the item panel (SA-435)', async () => {
+test('the Agent Vault view (SA-434): its page, the vault held only while visible, its rows, and a row opening the item panel (SA-435) and its edits (SA-436)', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-vault-view-'));
   const projectsDir = path.join(root, 'claude');
   const noSources = path.join(root, 'none');
@@ -1099,6 +1099,118 @@ test('the Agent Vault view (SA-434): its page, the vault held only while visible
     await waitFor(() => itemState('DEMO-2'), 'the item link to open DEMO-2\'s panel');
     assert.equal(state.panels[1].title, 'DEMO-2 Synthetic taken thing');
     state.panels[1].dispose();
+
+    // Edits (SA-436). What is on disk is read back through a second VaultService, as an agent would see it.
+    const rules = require(path.join(__dirname, '..', 'vendor', 'vault', 'rules.cjs'));
+    const onDisk = async (key) => (await svc.snapshot()).items.find((i) => i.key === key);
+    const results = () => state.panelPosts.filter((m) => m.type === 'editResult');
+    const lastResult = () => results().at(-1);
+    // The page's message, and the panel's answer to it: the next editResult for that edit.
+    const opOf = (type) => ({ saveSummary: 'summary', saveDescription: 'description' })[type] ?? type.slice(4).toLowerCase();
+    const edit = async (msg) => {
+      const before = results().length;
+      panel.onMessage(msg);
+      await waitFor(() => results().slice(before).some((r) => r.op === opOf(msg.type)), `the answer to ${msg.type}`);
+    };
+    let modal;
+    vscode.window.showWarningMessage = async (m, ...rest) => {
+      warnings.push(m);
+      return typeof rest[0] === 'object' && rest[0]?.modal ? modal?.(m, rest.slice(1)) : undefined;
+    };
+    state.infos = [];
+
+    // A save carries no key the panel listens to: a forged one still writes DEMO-1 only.
+    await edit({ type: 'saveSummary', text: '  Renamed ready thing ', base: 'Synthetic ready thing', key: 'DEMO-2' });
+    assert.deepEqual(lastResult(), { type: 'editResult', op: 'summary', outcome: 'saved' });
+    assert.equal((await onDisk('DEMO-1')).summary, 'Renamed ready thing');
+    assert.equal((await onDisk('DEMO-2')).summary, 'Synthetic taken thing');
+    // A summary that isn't one line is refused here, before the vault.
+    await edit({ type: 'saveSummary', text: 'two\nlines', base: 'Renamed ready thing' });
+    assert.equal(lastResult().outcome, 'failed');
+    assert.match(lastResult().error, /one line/);
+
+    // The status picker offers only the workflow's moves from todo, and writes the one picked.
+    let offered;
+    state.pick = (items) => ((offered = items.map((i) => i.status)), items.find((i) => i.status === 'in_progress'));
+    await edit({ type: 'pickStatus' });
+    assert.deepEqual(offered, [...rules.TRANSITIONS.todo]);
+    assert.ok(!offered.includes('in_review'));
+    assert.equal((await onDisk('DEMO-1')).status, 'in_progress');
+    assert.equal(lastResult().outcome, 'saved');
+
+    // Another writer moves it while the picker is open: nothing is written, and the picker opens again from there.
+    const picks = [];
+    state.pick = async (items) => {
+      picks.push(items.map((i) => i.status));
+      if (picks.length === 1) {
+        await svc.transition('DEMO-1', 'blocked');
+        return items.find((i) => i.status === 'done');
+      }
+      return undefined;
+    };
+    await edit({ type: 'pickStatus' });
+    assert.deepEqual(picks, [[...rules.TRANSITIONS.in_progress], [...rules.TRANSITIONS.blocked]]);
+    assert.match(state.infos.at(-1), /DEMO-1 moved to Blocked while the picker was open/);
+    assert.equal((await onDisk('DEMO-1')).status, 'blocked');
+    assert.equal(lastResult().outcome, 'cancelled');
+
+    // Priority; and while one picker is open, a second edit is refused rather than run beside it.
+    let release;
+    state.pick = (items) => new Promise((r) => (release = () => r(items.find((i) => i.priority === 'high'))));
+    const first = edit({ type: 'pickPriority' });
+    await waitFor(() => release, 'the priority picker');
+    await edit({ type: 'pickLabels' });
+    assert.deepEqual(lastResult(), { type: 'editResult', op: 'labels', outcome: 'failed', error: 'Another change to this item is still being made.' });
+    release();
+    await first;
+    assert.equal((await onDisk('DEMO-1')).priority, 'high');
+
+    // Labels: ticked and new ones become labels to add and remove.
+    await svc.updateItem('DEMO-1', { labels: ['old-label'] });
+    state.pick = (items, options) => {
+      assert.equal(options.canPickMany, true);
+      assert.equal(items.find((i) => i.value === 'old-label').picked, true);
+      return items.filter((i) => i.label.includes('New label'));
+    };
+    state.input = (options) => (assert.equal(options.validateInput('a,b'), 'A label has no comma.'), 'fresh-label');
+    await edit({ type: 'pickLabels' });
+    assert.deepEqual((await onDisk('DEMO-1')).labels, ['fresh-label']);
+
+    // Assignee: typed, then replacing it asks first (Cancel keeps it; Unassign clears it).
+    state.pick = (items) => items.find((i) => i.label.includes('Someone else'));
+    state.input = (options) => (assert.equal(options.validateInput('me'), '"me" names nobody: use a name.'), 'ext-worker@typed');
+    await edit({ type: 'pickAssignee' });
+    assert.equal((await onDisk('DEMO-1')).assignee, 'ext-worker@typed');
+    state.pick = (items) => items.find((i) => i.value === null);
+    modal = () => undefined;
+    await edit({ type: 'pickAssignee' });
+    assert.equal((await onDisk('DEMO-1')).assignee, 'ext-worker@typed');
+    assert.match(warnings.at(-1), /ext-worker@typed holds DEMO-1\. Unassign it\?/);
+    modal = (m, actions) => actions[0];
+    await edit({ type: 'pickAssignee' });
+    assert.equal((await onDisk('DEMO-1')).assignee, undefined);
+
+    // The description changed on disk while it was being edited: Cancel writes nothing, Overwrite writes the draft.
+    await svc.updateItem('DEMO-1', { description: 'Written by an agent meanwhile' });
+    modal = () => undefined;
+    await edit({ type: 'saveDescription', text: 'My draft', base: '## Synthetic\n\nSee [the page](https://example.com/page).' });
+    assert.equal(lastResult().outcome, 'cancelled');
+    assert.match(warnings.at(-1), /DEMO-1's description changed on disk while you were editing it/);
+    assert.equal((await onDisk('DEMO-1')).description, 'Written by an agent meanwhile');
+    modal = (m, actions) => actions[0];
+    await edit({ type: 'saveDescription', text: 'My draft\r\n', base: '## Synthetic\n\nSee [the page](https://example.com/page).' });
+    assert.equal(lastResult().outcome, 'saved');
+    assert.equal((await onDisk('DEMO-1')).description, 'My draft');
+    // Unchanged since the editor opened (as core stores it): no question asked.
+    const asked = warnings.length;
+    await edit({ type: 'saveDescription', text: 'My second draft', base: 'My draft\r\n  ' });
+    assert.equal(warnings.length, asked);
+    assert.equal((await onDisk('DEMO-1')).description, 'My second draft');
+    // The preview is drawn by the panel's markdown renderer.
+    panel.onMessage({ type: 'preview', text: '## Previewed', n: 3 });
+    await waitFor(() => state.panelPosts.some((m) => m.type === 'preview' && m.n === 3), 'the preview');
+    assert.match(state.panelPosts.filter((m) => m.type === 'preview').at(-1).html, /<h2>Previewed<\/h2>/);
+    vscode.window.showWarningMessage = async (m) => void warnings.push(m);
 
     // From the palette: a typed key in any case; a key that names nothing opens nothing and says so.
     state.input = () => 'demo-2';

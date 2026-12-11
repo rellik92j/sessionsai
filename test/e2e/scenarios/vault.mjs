@@ -12,7 +12,7 @@
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { assert, events, frameWith, openCommandPalette, ROOT, waitFor } from '../harness.mjs';
+import { assert, events, frameWith, modal, openCommandPalette, ROOT, waitFor } from '../harness.mjs';
 import { withSetting } from './resume.mjs';
 
 const require = createRequire(import.meta.url);
@@ -678,7 +678,182 @@ const scenarios = [
       }
     },
   },
+  // ---------- edits (SA-436), each on a throwaway item, each checked on disk ----------
+  {
+    name: 'vault-item-status',
+    prompt: 'E2E vault item status',
+    async run(ctx) {
+      await withThrowaway(ctx, 'E2E vault status edit', {}, async (frame, key) => {
+        // A todo item: the picker offers the workflow's moves from todo, and no In review.
+        await frame.click('.chip.status');
+        let rows = await pickerRows(ctx, `Move ${key} from To do`);
+        assert(JSON.stringify(rows) === JSON.stringify(['In progress', 'Blocked', 'Done', 'Disregarded']), `the moves from To do are ${JSON.stringify(rows)}`);
+        await pickRow(ctx, 'In progress');
+        await waitFor('the chip and the file to say in progress', async () => (await chipText(frame, 'status')) === 'In progress' && (await onDisk(ctx, key)).status === 'in_progress', 15_000);
+
+        // Another writer moves it while the picker is open: Done writes nothing, and the picker opens from Blocked.
+        await frame.click('.chip.status');
+        await pickerRows(ctx, `Move ${key} from In progress`);
+        await withOutsideWriter(ctx.s, (svc) => svc.transition(key, 'blocked'));
+        await pickRow(ctx, 'Done');
+        await waitFor('the moved-meanwhile message', async () => new RegExp(`${key} moved to Blocked while the picker was open`).test(await toastText(ctx)), 15_000).catch(async () => {
+          throw new Error(`the toasts say: ${await toastText(ctx)}`);
+        });
+        rows = await pickerRows(ctx, `Move ${key} from Blocked`);
+        assert(JSON.stringify(rows) === JSON.stringify(['To do', 'In progress', 'Disregarded']), `the moves from Blocked are ${JSON.stringify(rows)}`);
+        await ctx.page.keyboard.press('Escape');
+        await new Promise((r) => setTimeout(r, 500));
+        assert((await onDisk(ctx, key)).status === 'blocked', 'a move was written after the item moved');
+      });
+    },
+  },
+  {
+    name: 'vault-item-priority-and-labels',
+    prompt: 'E2E vault item priority and labels',
+    async run(ctx) {
+      await withThrowaway(ctx, 'E2E vault priority and labels edit', { labels: ['e2e-old'] }, async (frame, key) => {
+        await frame.click('.chip.prio');
+        await pickerRows(ctx, `Priority of ${key}`);
+        await pickRow(ctx, 'High');
+        await waitFor('the file to say high', async () => (await onDisk(ctx, key)).priority === 'high', 15_000);
+        await waitFor('the chip to say High', async () => (await chipText(frame, 'prio')) === 'High', 15_000);
+
+        // Untick the old label, tick New label…, and type the new one.
+        await frame.click('.chip.add-label');
+        await pickerRows(ctx, `Labels of ${key}`);
+        await pickRow(ctx, 'e2e-old');
+        await pickRow(ctx, 'New label', { prefix: true });
+        await ctx.page.locator('.quick-input-widget .quick-input-box input').first().press('Enter');
+        const box = await inputBox(ctx, `New label for ${key}`);
+        await box.fill('e2e-new');
+        await box.press('Enter');
+        await waitFor('the file to have e2e-new and not e2e-old', async () => JSON.stringify((await onDisk(ctx, key)).labels) === '["e2e-new"]', 15_000).catch(async () => {
+          throw new Error(`the labels on disk are ${JSON.stringify((await onDisk(ctx, key)).labels)}`);
+        });
+        await waitFor('the label chips to follow', async () => JSON.stringify(await frame.$$eval('.chip.label', (els) => els.map((e) => e.textContent.trim()))) === '["e2e-new"]', 15_000);
+      });
+    },
+  },
+  {
+    name: 'vault-item-assignee-and-summary',
+    prompt: 'E2E vault item assignee and summary',
+    async run(ctx) {
+      await withThrowaway(ctx, 'E2E vault assignee and summary edit', {}, async (frame, key) => {
+        // Assign by typing a name.
+        await frame.click('.chip.add-assignee');
+        await pickerRows(ctx, `Assignee of ${key}`);
+        await pickRow(ctx, 'Someone else', { prefix: true });
+        const box = await inputBox(ctx, `Assignee of ${key}`);
+        await box.fill('e2e-assignee');
+        await box.press('Enter');
+        await waitFor('the file to name e2e-assignee', async () => (await onDisk(ctx, key)).assignee === 'e2e-assignee', 15_000);
+        await waitFor('the assignee chip', async () => (await chipText(frame, 'assignee')) === 'e2e-assignee', 15_000);
+
+        // Unassigned: replacing an assignee asks first.
+        await frame.click('.chip.assignee');
+        await pickerRows(ctx, `Assignee of ${key}`);
+        await pickRow(ctx, 'Unassigned');
+        const ask = await modal(ctx, `e2e-assignee holds ${key}`);
+        await ask.locator('.monaco-button', { hasText: /^Unassign$/ }).click();
+        await waitFor('the file to have no assignee', async () => (await onDisk(ctx, key)).assignee === undefined, 15_000);
+
+        // The summary, inline: Enter saves; a second edit, Escape, saves nothing.
+        await frame.dblclick('h1.summary');
+        await frame.fill('.summary-input', 'E2E vault summary edited inline');
+        await frame.press('.summary-input', 'Enter');
+        await waitFor('the file to have the new summary', async () => (await onDisk(ctx, key)).summary === 'E2E vault summary edited inline', 15_000);
+        await waitFor('the heading to follow', async () => (await frame.$eval('h1.summary', (el) => el.textContent).catch(() => '')) === 'E2E vault summary edited inline', 15_000);
+        await frame.dblclick('h1.summary');
+        await frame.fill('.summary-input', 'E2E vault summary not kept');
+        await frame.press('.summary-input', 'Escape');
+        await new Promise((r) => setTimeout(r, 500));
+        assert(!(await frame.$('.summary-input:not([hidden])').then((e) => e && e.isVisible())), 'the summary editor stayed open');
+        assert((await onDisk(ctx, key)).summary === 'E2E vault summary edited inline', 'Escape saved the summary');
+      });
+    },
+  },
+  {
+    name: 'vault-item-description',
+    prompt: 'E2E vault item description',
+    async run(ctx) {
+      await withThrowaway(ctx, 'E2E vault description edit', { description: 'The first synthetic text' }, async (frame, key) => {
+        // Edit, see the preview, save.
+        await frame.click('[data-edit="description"]');
+        await frame.waitForSelector('.desc-input', { timeout: 10_000 });
+        assert((await frame.inputValue('.desc-input')) === 'The first synthetic text', 'the editor did not start from the description');
+        await frame.fill('.desc-input', '## E2E heading\n\nSome synthetic text.');
+        await waitFor('the preview to draw the heading', async () => (await frame.$eval('.desc-preview h2', (el) => el.textContent).catch(() => '')) === 'E2E heading', 10_000);
+        await frame.click('[data-editor="save-description"]');
+        await waitFor('the file to have the new description', async () => (await onDisk(ctx, key)).description === '## E2E heading\n\nSome synthetic text.', 15_000);
+        await waitFor('the editor to close and the description to show', async () => !(await frame.$('.desc-editor')) && (await frame.$eval('[data-section="description"] .md h2', (el) => el.textContent).catch(() => '')) === 'E2E heading', 15_000);
+
+        // Another writer changes it while it is being edited: the draft survives the live redraw, the text on disk shows
+        // under it, and Save asks before overwriting.
+        await frame.click('[data-edit="description"]');
+        await frame.fill('.desc-input', 'My synthetic draft');
+        await withOutsideWriter(ctx.s, (svc) => svc.updateItem(key, { description: 'Written by a synthetic agent' }));
+        await waitFor('the text on disk to show under the editor', async () => /Written by a synthetic agent/.test(await frame.$eval('.on-disk', (el) => el.textContent).catch(() => '')), 15_000);
+        assert((await frame.inputValue('.desc-input')) === 'My synthetic draft', 'the live update lost the draft');
+        await frame.click('[data-editor="save-description"]');
+        const ask = await modal(ctx, `${key}'s description changed on disk while you were editing it`);
+        await ask.locator('.monaco-button', { hasText: /^Overwrite$/ }).click();
+        await waitFor('the file to have the draft', async () => (await onDisk(ctx, key)).description === 'My synthetic draft', 15_000);
+      });
+    },
+  },
 ];
+
+/** The item as it is on disk now, read by the runner's own VaultService. */
+const onDisk = (ctx, key) => withOutsideWriter(ctx.s, async (svc) => svc.read((v) => v.getItem(key)));
+
+/** A header chip's text ('status', 'prio', 'assignee'). */
+const chipText = (frame, cls) => frame.$eval(`.chip.${cls}`, (el) => el.textContent.trim()).catch(() => '');
+
+/**
+ * Runs `fn(frame, key)` on a throwaway item made by the outside writer and opened from the view, then deletes it, so
+ * the seeded items and the other scenarios' rows never change, and the edits (which cannot all be undone) go with it.
+ */
+async function withThrowaway(ctx, summary, more, fn) {
+  let key;
+  try {
+    await withVault(ctx, async (view) => {
+      key = await withOutsideWriter(ctx.s, async (svc) => (await svc.createItem({ project: 'DEMO', summary, ...more })).key);
+      await waitFor(`${key} in the view`, () => view.$(`.row[data-key="${key}"]`).catch(() => null), 15_000);
+      await view.click(`.row[data-key="${key}"]`);
+      await fn(await itemPanel(ctx, key), key);
+    });
+  } finally {
+    if (key) await withOutsideWriter(ctx.s, (svc) => svc.deleteItem(key, false)).catch(() => undefined);
+  }
+}
+
+/** Waits for the quick pick titled `title` and returns its rows' text. */
+async function pickerRows(ctx, title) {
+  const box = ctx.page.locator('.quick-input-widget');
+  await waitFor(`the picker "${title}"`, async () => (await box.isVisible()) && ((await box.locator('.quick-input-title').first().innerText().catch(() => '')) || '').includes(title), 10_000);
+  const rows = box.locator('.quick-input-list .monaco-list-row');
+  await rows.first().waitFor({ state: 'visible', timeout: 10_000 });
+  return (await rows.locator('.label-name').allTextContents()).map((t) => t.trim());
+}
+
+/**
+ * Clicks the picker's row whose label is `text` (in a multi-select, that ticks or unticks it); with `prefix`, whose
+ * label starts with it. Exact by default, so High is never taken for Highest.
+ */
+async function pickRow(ctx, text, { prefix = false } = {}) {
+  const escaped = text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const name = ctx.page.locator('.label-name', { hasText: new RegExp(`^\\s*${escaped}${prefix ? '' : '\\s*$'}`) });
+  const row = ctx.page.locator('.quick-input-widget .quick-input-list .monaco-list-row').filter({ has: name }).first();
+  await row.waitFor({ state: 'visible', timeout: 10_000 });
+  await row.click();
+}
+
+/** Waits for the input box titled `title` and returns its input. */
+async function inputBox(ctx, title) {
+  const box = ctx.page.locator('.quick-input-widget');
+  await waitFor(`the input box "${title}"`, async () => (await box.isVisible()) && ((await box.locator('.quick-input-title').first().innerText().catch(() => '')) || '').includes(title) && !(await box.locator('.quick-input-list .monaco-list-row').first().isVisible().catch(() => false)), 10_000);
+  return box.locator('.quick-input-box input').first();
+}
 
 /** The editor tabs whose label has `text`. */
 const tabs = (ctx, text) => ctx.page.locator('.part.editor .tabs-container .tab', { hasText: text });

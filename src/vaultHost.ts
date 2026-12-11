@@ -9,7 +9,7 @@ import type {
   VaultService,
   VaultSnapshot,
 } from '../vendor/vault/host.cjs';
-import type { boardColumns, classifyOpen, isClosed, STATUSES, TRANSITIONS } from '../vendor/vault/rules.cjs';
+import type { boardColumns, classifyOpen, isClosed, PRIORITIES, STATUSES, TRANSITIONS } from '../vendor/vault/rules.cjs';
 import { FolderProbe, vaultFolderProblem, vaultFolderState, VaultFolderState } from './vaultServer';
 
 /**
@@ -30,6 +30,8 @@ export const BUNDLED_RULES_PATH = 'vendor/vault/rules.cjs';
 export interface VaultRules {
   TRANSITIONS: typeof TRANSITIONS;
   STATUSES: typeof STATUSES;
+  /** The priorities, highest first (the item panel's priority picker, SA-436). */
+  PRIORITIES: typeof PRIORITIES;
   boardColumns: typeof boardColumns;
   isClosed: typeof isClosed;
   /** Whether a link's target may be opened (the item panel, SA-435, after SessionsAI's own path guard). */
@@ -249,6 +251,16 @@ export class AgentVaultHost {
     return this.open().read((v) => v.itemPath(key));
   }
 
+  /**
+   * The item as it is on disk now, with the whole vault: `snapshot()` re-reads every file, queued behind any write in
+   * flight. The item panel's edits (SA-436) check against this just before they write. `item` is undefined for a key
+   * that names nothing.
+   */
+  async fresh(key: string): Promise<{ item: Item | undefined; items: Item[] }> {
+    const snap = await this.snapshot();
+    return { item: snap.items.find((i) => i.key === key), items: snap.items };
+  }
+
   /** An attachment's stored path as an absolute path (core resolves one stored inside the vault against its folder). */
   resolveAttachment(stored: string): string {
     return this.open().resolveAttachment(stored);
@@ -271,8 +283,8 @@ export class AgentVaultHost {
 
   // ----------------------------------------------------------------- writes
   // Each goes through VaultService's queue, which reloads the item from disk before it writes. There is no
-  // addComment: VaultService.addComment takes no author, and a comment signed "me" breaks the vault protocol's
-  // signing rule. It comes once todo-vault's host forwards the author.
+  // addComment: VaultService.addComment takes no author before todo-vault's TV-75, and a comment signed "me" breaks
+  // the vault protocol's signing rule. It comes with SA-454, once the pin moves to a release that forwards it.
 
   transition(key: string, status: Status): Promise<Item> {
     return this.open().transition(key, status);
