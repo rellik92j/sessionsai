@@ -1,0 +1,157 @@
+import type { Item, Priority, Status } from '../vendor/vault/host.cjs';
+
+/**
+ * The edits the agent vault's item panel makes (SA-436), checked in the extension host before anything reaches the
+ * vault. A message from the page is never trusted: it names no key (every write goes to the panel's own item), and
+ * every value is checked here first. Core checks again when it writes, and its refusal is shown as it is
+ * (`coreErrorText`). No vscode import, so the tests run it as it is.
+ */
+
+/** A value that passed, or the sentence saying why it did not. */
+export type Checked<T> = { ok: true; value: T } | { ok: false; reason: string };
+
+const ok = <T>(value: T): Checked<T> => ({ ok: true, value });
+const no = <T>(reason: string): Checked<T> => ({ ok: false, reason });
+
+/** The longest summary the vault's MCP server accepts. */
+export const SUMMARY_MAX = 255;
+/** The longest assignee the vault's MCP server accepts. */
+export const ASSIGNEE_MAX = 120;
+/** The longest label core accepts. */
+export const LABEL_MAX = 60;
+/** A cap on a description from the panel, so one message cannot write an unbounded file. */
+export const DESCRIPTION_MAX = 100_000;
+
+const LINE_BREAK = /[\r\n\u2028\u2029]/;
+
+/** A summary: trimmed, one line, 1 to 255 characters. */
+export function checkSummary(text: unknown): Checked<string> {
+  if (typeof text !== 'string') return no('A summary is text.');
+  const v = text.trim();
+  if (!v) return no('A summary cannot be empty.');
+  if (LINE_BREAK.test(v)) return no('A summary is one line.');
+  if (v.length > SUMMARY_MAX) return no(`A summary is at most ${SUMMARY_MAX} characters.`);
+  return ok(v);
+}
+
+/** A description: markdown text, at most 100,000 characters. Empty clears it. */
+export function checkDescription(text: unknown): Checked<string> {
+  if (typeof text !== 'string') return no('A description is text.');
+  if (text.length > DESCRIPTION_MAX) return no(`A description is at most ${DESCRIPTION_MAX.toLocaleString('en-US')} characters.`);
+  return ok(text);
+}
+
+/**
+ * An assignee: trimmed, 1 to 120 characters, one line, and never "me" (the vault's anonymous default, which the
+ * protocol forbids). null or blank means unassigned.
+ */
+export function checkAssignee(text: unknown): Checked<string | null> {
+  if (text === null || text === undefined) return ok(null);
+  if (typeof text !== 'string') return no('An assignee is text.');
+  const v = text.trim();
+  if (!v) return ok(null);
+  if (LINE_BREAK.test(v)) return no('An assignee is one line.');
+  if (v.length > ASSIGNEE_MAX) return no(`An assignee is at most ${ASSIGNEE_MAX} characters.`);
+  if (v.toLowerCase() === 'me') return no('"me" names nobody: use a name.');
+  return ok(v);
+}
+
+/** A label: trimmed, 1 to 60 characters, one line, with no comma (the desktop app's form splits labels on commas). */
+export function checkLabel(text: unknown): Checked<string> {
+  if (typeof text !== 'string') return no('A label is text.');
+  const v = text.trim();
+  if (!v) return no('A label cannot be empty.');
+  if (LINE_BREAK.test(v)) return no('A label is one line.');
+  if (v.includes(',')) return no('A label has no comma.');
+  if (v.length > LABEL_MAX) return no(`A label is at most ${LABEL_MAX} characters.`);
+  return ok(v);
+}
+
+/** What to add and remove to go from `current` to `picked`, each once, in the order given. */
+export function labelDiff(current: readonly string[], picked: readonly string[]): { add: string[]; remove: string[] } {
+  const have = new Set(current);
+  const want = new Set(picked);
+  return {
+    add: [...want].filter((l) => !have.has(l)),
+    remove: [...have].filter((l) => !want.has(l)),
+  };
+}
+
+/**
+ * Text as core stores it, for "did it change on disk" checks: line endings as LF and no surrounding whitespace. Core
+ * turns CRLF into LF and trims a description's end, so comparing raw text would see a change that isn't one.
+ */
+export function normalizeText(text: string | undefined): string {
+  return String(text ?? '')
+    .replace(/\r\n?/g, '\n')
+    .trim();
+}
+
+/** Whether the field's value on disk still matches the text the editor was seeded from. */
+export function unchangedSince(base: string, onDisk: string | undefined): boolean {
+  return normalizeText(base) === normalizeText(onDisk);
+}
+
+/** A save from the page: the field, the new text and the text the editor started from. */
+export interface TextSave {
+  field: 'summary' | 'description';
+  text: string;
+  base: string;
+}
+
+/** A `saveSummary` or `saveDescription` message from the page, checked; anything else is refused. */
+export function parseTextSave(msg: unknown): Checked<TextSave> {
+  const m = (msg ?? {}) as { type?: unknown; text?: unknown; base?: unknown };
+  const field = m.type === 'saveSummary' ? 'summary' : m.type === 'saveDescription' ? 'description' : undefined;
+  if (!field) return no('Not a save.');
+  if (typeof m.base !== 'string') return no('The save has no starting text.');
+  const checked = field === 'summary' ? checkSummary(m.text) : checkDescription(m.text);
+  return checked.ok ? ok({ field, text: checked.value, base: m.base }) : no(checked.reason);
+}
+
+/** The vault's assignees and labels, each once and sorted, for the pickers. "me" is left out. */
+export function knownValues(items: readonly Pick<Item, 'assignee' | 'labels'>[]): { assignees: string[]; labels: string[] } {
+  const assignees = new Set<string>();
+  const labels = new Set<string>();
+  for (const i of items) {
+    if (i.assignee && i.assignee.toLowerCase() !== 'me') assignees.add(i.assignee);
+    for (const l of i.labels ?? []) labels.add(l);
+  }
+  const sort = (s: Set<string>) => [...s].sort((a, b) => a.localeCompare(b));
+  return { assignees: sort(assignees), labels: sort(labels) };
+}
+
+/** The statuses the workflow allows from `from`, as rules.cjs `TRANSITIONS` says; none for a status it doesn't know. */
+export function legalMoves(transitions: Readonly<Record<string, readonly Status[]>>, from: string): readonly Status[] {
+  return Object.prototype.hasOwnProperty.call(transitions, from) ? transitions[from] : [];
+}
+
+/** Whether `to` is one of the vault's priorities. */
+export function isPriority(priorities: readonly string[], to: unknown): to is Priority {
+  return typeof to === 'string' && priorities.includes(to);
+}
+
+/**
+ * Core's refusal as a sentence. A validation failure arrives as a zod issue list in JSON; each issue becomes
+ * "field: message". Anything else is core's own sentence, shown as it is.
+ */
+export function coreErrorText(err: unknown): string {
+  const text = err instanceof Error ? err.message : String(err);
+  const trimmed = text.trim();
+  if (trimmed.startsWith('[')) {
+    try {
+      const issues = JSON.parse(trimmed) as Array<{ path?: unknown; message?: unknown }>;
+      if (Array.isArray(issues) && issues.length && issues.every((i) => i && typeof i.message === 'string')) {
+        return issues
+          .map((i) => {
+            const where = Array.isArray(i.path) ? i.path.filter((p) => typeof p === 'string' || typeof p === 'number').join('.') : '';
+            return where ? `${where}: ${i.message}` : String(i.message);
+          })
+          .join('; ');
+      }
+    } catch {
+      // Not JSON after all: shown as it is.
+    }
+  }
+  return text;
+}

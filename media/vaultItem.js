@@ -2,6 +2,11 @@
 // own answers) and sends back what to open. Links and attachments are sent by their index in the model, never by
 // value, so the page cannot ask for anything the item does not list; a link inside rendered markdown goes through the
 // host's URL rule.
+//
+// Edits (SA-436): the status, priority, assignee and label chips ask the host for its pickers; the summary and the
+// description are edited here and sent with the text they started from, so the host can tell whether another writer
+// changed them meanwhile. The editors are kept as DOM nodes outside render()'s string and put back after each redraw,
+// so a live update never loses what is being typed; their drafts are saved with setState too.
 (function () {
   const vscode = acquireVsCodeApi();
   const saved = vscode.getState() || {};
@@ -11,6 +16,14 @@
   let state = null;
   /** The last item drawn, kept under the "no longer in the vault" notice. */
   let lastModel = null;
+  /** The drafts being edited: { text, base } for the summary and the description, or null. */
+  const drafts = { summary: saved.drafts?.summary || null, description: saved.drafts?.description || null };
+  /** Edits waiting for the host's answer: op -> true. */
+  const busy = {};
+  /** The last refusal per op, shown beside its control until the next try. */
+  const errors = {};
+  /** A note per text editor, such as "Not saved: your draft is kept". */
+  const notes = {};
 
   const TYPE_ICONS = { epic: 'rocket', story: 'bookmark', task: 'tasklist', bug: 'bug', subtask: 'list-tree' };
   const PRIORITY_ICONS = { highest: 'arrow-up', high: 'chevron-up', medium: 'dash', low: 'chevron-down', lowest: 'arrow-down' };
@@ -28,7 +41,7 @@
   const statusWord = (s) => STATUS_WORDS[s] || cap(String(s).replace(/_/g, ' '));
 
   const app = document.getElementById('app');
-  const save = () => vscode.setState({ collapsed, scroll });
+  const save = () => vscode.setState({ collapsed, scroll, drafts });
 
   const esc = (s) =>
     String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
@@ -47,17 +60,25 @@
     return `<span class="chip ${cls}" title="${esc(tip)}">${icon ? `<i class="codicon codicon-${icon}"></i>` : ''}<span>${esc(text)}</span></span>`;
   }
 
-  function header(m) {
+  /** A chip that opens one of the host's pickers (`op`), or a plain chip when the item can't be edited now. */
+  function editChip(live, op, cls, icon, text, tip, label) {
+    if (!live) return chip(cls, icon, text, tip);
+    return `<button class="chip editable ${cls}${busy[op] ? ' busy' : ''}" data-edit="${esc(op)}" title="${esc(tip)}" aria-label="${esc(label)}">${icon ? `<i class="codicon codicon-${icon}"></i>` : ''}<span>${esc(text)}</span><i class="codicon codicon-edit edit-hint" aria-hidden="true"></i></button>`;
+  }
+
+  function header(m, live) {
     const f = m.fields;
     const chips = [
       chip(`type t-${esc(f.type)}`, TYPE_ICONS[f.type] || 'circle-outline', cap(f.type), `Type: ${cap(f.type)}`),
-      chip(`status s-${esc(f.status)}`, STATUS_ICONS[f.status] || 'circle-outline', statusWord(f.status), `Status: ${statusWord(f.status)}`),
-      chip(`prio p-${esc(f.priority)}`, PRIORITY_ICONS[f.priority], cap(f.priority), `Priority: ${cap(f.priority)}`),
+      editChip(live, 'status', `status s-${esc(f.status)}`, STATUS_ICONS[f.status] || 'circle-outline', statusWord(f.status), `Status: ${statusWord(f.status)}`, `Status: ${statusWord(f.status)}. Change the status`),
+      editChip(live, 'priority', `prio p-${esc(f.priority)}`, PRIORITY_ICONS[f.priority], cap(f.priority), `Priority: ${cap(f.priority)}`, `Priority: ${cap(f.priority)}. Change the priority`),
     ];
-    if (f.assignee) chips.push(chip('assignee', 'account', f.assignee, `Assignee: ${f.assignee}`));
+    if (f.assignee) chips.push(editChip(live, 'assignee', 'assignee', 'account', f.assignee, `Assignee: ${f.assignee}`, `Assignee: ${f.assignee}. Change the assignee`));
+    else if (live) chips.push(editChip(live, 'assignee', 'add-assignee', 'person-add', 'Assign…', 'Unassigned. Assign it', 'Assign it'));
     if (f.reporter) chips.push(chip('reporter', 'person', f.reporter, `Reporter: ${f.reporter}`));
     if (f.category) chips.push(chip('category', 'folder-library', f.category, `Category: ${f.category}`));
-    for (const l of f.labels) chips.push(chip('label', 'tag', l, `Label: ${l}`));
+    for (const l of f.labels) chips.push(editChip(live, 'labels', 'label', 'tag', l, `Label: ${l}`, `Label: ${l}. Change the labels`));
+    if (live) chips.push(editChip(live, 'labels', 'add-label', 'add', f.labels.length ? 'Labels…' : 'Add label…', 'Add or remove labels', 'Add or remove labels'));
     if (f.parent) {
       const p = f.parent;
       const tip = p.missing ? `Parent: ${p.key} (no such item)` : `Parent: ${p.key} ${p.summary}`;
@@ -70,12 +91,17 @@
     if (f.cadence) chips.push(chip('cadence', 'sync', cap(f.cadence), `Repeats: ${f.cadence}`));
     if (typeof f.estimate === 'number') chips.push(chip('estimate', 'dashboard', String(f.estimate), `Estimate: ${f.estimate}`));
     const times = [f.created && `Created ${f.created}`, f.updated && `Updated ${f.updated}`].filter(Boolean).join('\n');
+    const title =
+      live && drafts.summary
+        ? '<div class="slot" data-slot="summary"></div>'
+        : `<h1 class="summary">${esc(m.summary)}</h1>${live ? '<button class="icon-btn edit-summary" data-edit="summary" title="Edit the summary" aria-label="Edit the summary"><i class="codicon codicon-edit"></i></button>' : ''}`;
     return `<header class="head">
       <div class="title-line">
         <span class="key" title="${esc(times || m.key)}">${esc(m.key)}</span>
-        <h1 class="summary">${esc(m.summary)}</h1>
+        ${title}
       </div>
       <div class="chips" aria-label="Fields">${chips.join('')}</div>
+      ${errorLine('picker')}
     </header>`;
   }
 
@@ -157,9 +183,27 @@
     </section>`;
   }
 
-  function item(m) {
-    const parts = [header(m), pinnedCard(m)];
-    parts.push(section('description', 'Description', 'note', null, m.descriptionHtml ? `<div class="md">${m.descriptionHtml}</div>` : '<div class="none">No description.</div>'));
+  /** The refusal last given for `op`, as a line under its control. */
+  function errorLine(op) {
+    return errors[op] ? `<div class="edit-error" role="alert" data-error="${esc(op)}"><i class="codicon codicon-error"></i><span>${esc(errors[op])}</span></div>` : '';
+  }
+
+  function descriptionBody(m, live) {
+    const rendered = m.descriptionHtml ? `<div class="md">${m.descriptionHtml}</div>` : '<div class="none">No description.</div>';
+    if (!live) return rendered;
+    if (drafts.description) {
+      // The editor; under it, when the description changed on disk since the editor opened, the text there now.
+      const changed = norm(m.descriptionSource) !== norm(drafts.description.base);
+      return `<div class="slot" data-slot="description"></div>${
+        changed ? `<div class="on-disk"><div class="on-disk-head"><i class="codicon codicon-warning"></i>Changed on disk since you started editing. It says now:</div>${rendered}</div>` : ''
+      }`;
+    }
+    return `<div class="desc-tools"><button class="tool-btn" data-edit="description" title="Edit the description as Markdown"><i class="codicon codicon-edit"></i><span>Edit</span></button></div>${rendered}`;
+  }
+
+  function item(m, live) {
+    const parts = [header(m, live), pinnedCard(m)];
+    parts.push(section('description', 'Description', 'note', null, descriptionBody(m, live)));
     if (m.dependsOn.length) parts.push(section('dependsOn', 'Depends on', 'debug-pause', m.dependsOn.length, m.dependsOn.map((r) => relatedRow(r, true)).join('')));
     if (m.dependents.length) parts.push(section('dependents', 'Needed by', 'debug-step-out', m.dependents.length, m.dependents.map((r) => relatedRow(r)).join('')));
     if (m.children.length) parts.push(section('children', 'Children', 'list-tree', m.children.length, m.children.map((r) => relatedRow(r)).join('')));
@@ -191,6 +235,7 @@
 
   function render() {
     const kind = state?.kind;
+    const active = document.activeElement;
     if (!state || kind === 'opening') {
       app.innerHTML = '<main class="page"><div class="skeleton"></div><div class="skeleton short"></div><div class="skeleton"></div></main>';
       return;
@@ -214,11 +259,176 @@
     }
     if (kind === 'gone') {
       const notice = `<div class="gone" role="status"><i class="codicon codicon-warning"></i>${esc(state.key)} is no longer in the vault.</div>`;
-      app.innerHTML = `<main class="page is-gone">${notice}${lastModel ? `<div class="stale">${item(lastModel)}</div>` : ''}</main>`;
+      app.innerHTML = `<main class="page is-gone">${notice}${lastModel ? `<div class="stale">${item(lastModel, false)}</div>` : ''}</main>`;
       return;
     }
     lastModel = state.model;
-    app.innerHTML = `<main class="page${state.model.closed ? ' is-closed' : ''}">${item(state.model)}</main>`;
+    app.innerHTML = `<main class="page${state.model.closed ? ' is-closed' : ''}">${item(state.model, true)}</main>`;
+    placeEditors(active);
+  }
+
+  // ---------- editors ----------
+
+  /** Text as core stores it, for "changed on disk" checks: LF line endings and no surrounding whitespace. */
+  const norm = (s) => String(s ?? '').replace(/\r\n?/g, '\n').trim();
+
+  const el = (tag, attrs, html) => {
+    const e = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs || {})) e.setAttribute(k, v);
+    if (html) e.innerHTML = html;
+    return e;
+  };
+
+  /** The summary's editor: one input, Enter saves, Escape cancels. Made once, moved into each redraw. */
+  const summaryEditor = el('div', { class: 'summary-editor' });
+  const summaryInput = el('input', { type: 'text', class: 'summary-input', 'aria-label': 'Summary', maxlength: '255', spellcheck: 'true' });
+  const summaryActions = el(
+    'div',
+    { class: 'editor-actions' },
+    '<button class="btn primary" data-editor="save-summary">Save</button><button class="btn" data-editor="cancel-summary">Cancel</button><span class="hint">Enter saves, Escape cancels</span>',
+  );
+  const summaryNote = el('div', { class: 'editor-note' });
+  summaryEditor.append(summaryInput, summaryActions, summaryNote);
+
+  /** The description's editor: Markdown in a textarea, its preview under it. */
+  const descEditor = el('div', { class: 'desc-editor' });
+  const descInput = el('textarea', { class: 'desc-input', 'aria-label': 'Description, in Markdown', rows: '12', spellcheck: 'true' });
+  const descActions = el(
+    'div',
+    { class: 'editor-actions' },
+    '<button class="btn primary" data-editor="save-description">Save</button><button class="btn" data-editor="cancel-description">Cancel</button><span class="hint">Ctrl+Enter saves</span>',
+  );
+  const descNote = el('div', { class: 'editor-note' });
+  const descPreview = el('div', { class: 'desc-preview md', 'aria-label': 'Preview' });
+  descEditor.append(descInput, descActions, descNote, el('div', { class: 'preview-head' }, '<i class="codicon codicon-preview"></i>Preview'), descPreview);
+
+  /** Puts the editors back in their slots after a redraw, keeping focus, the caret and what is typed. */
+  function placeEditors(active) {
+    for (const [slotName, node, input, field] of [
+      ['summary', summaryEditor, summaryInput, 'summary'],
+      ['description', descEditor, descInput, 'description'],
+    ]) {
+      const slot = app.querySelector(`[data-slot="${slotName}"]`);
+      if (!slot) continue;
+      const hadFocus = active === input;
+      const start = input.selectionStart;
+      const end = input.selectionEnd;
+      if (input.value !== drafts[field].text) input.value = drafts[field].text;
+      slot.replaceWith(node);
+      const saving = !!busy[field];
+      node.querySelectorAll('[data-editor^="save"]').forEach((b) => (b.disabled = saving));
+      node.classList.toggle('busy', saving);
+      const note = field === 'summary' ? summaryNote : descNote;
+      note.innerHTML = errors[field]
+        ? `<span class="edit-error" role="alert" data-error="${field}"><i class="codicon codicon-error"></i>${esc(errors[field])}</span>`
+        : notes[field]
+          ? `<span class="note-text">${esc(notes[field])}</span>`
+          : '';
+      if (hadFocus) {
+        input.focus({ preventScroll: true });
+        try {
+          input.setSelectionRange(start, end);
+        } catch {
+          // Not a text input any more.
+        }
+      }
+    }
+  }
+
+  function startEdit(field) {
+    if (state?.kind !== 'open' || drafts[field]) return;
+    const m = state.model;
+    const base = field === 'summary' ? m.summary : m.descriptionSource;
+    drafts[field] = { text: base, base };
+    errors[field] = '';
+    notes[field] = '';
+    save();
+    render();
+    const input = field === 'summary' ? summaryInput : descInput;
+    input.focus();
+    if (field === 'summary') input.select();
+    else requestPreview();
+  }
+
+  function stopEdit(field) {
+    drafts[field] = null;
+    errors[field] = '';
+    notes[field] = '';
+    busy[field] = false;
+    save();
+    render();
+    app.querySelector(field === 'summary' ? '[data-edit="summary"]' : '[data-edit="description"]')?.focus({ preventScroll: true });
+  }
+
+  function saveEdit(field) {
+    const d = drafts[field];
+    if (!d || busy[field] || state?.kind !== 'open') return;
+    busy[field] = true;
+    errors[field] = '';
+    notes[field] = '';
+    render();
+    vscode.postMessage({ type: field === 'summary' ? 'saveSummary' : 'saveDescription', text: d.text, base: d.base });
+  }
+
+  let previewN = 0;
+  let previewTimer = 0;
+  function requestPreview() {
+    clearTimeout(previewTimer);
+    previewTimer = setTimeout(() => vscode.postMessage({ type: 'preview', text: descInput.value, n: ++previewN }), 300);
+  }
+
+  summaryInput.addEventListener('input', () => {
+    if (drafts.summary) {
+      drafts.summary.text = summaryInput.value;
+      save();
+    }
+  });
+  summaryInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.isComposing) {
+      e.preventDefault();
+      saveEdit('summary');
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      stopEdit('summary');
+    }
+  });
+  descInput.addEventListener('input', () => {
+    if (drafts.description) {
+      drafts.description.text = descInput.value;
+      save();
+      requestPreview();
+    }
+  });
+  descInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.isComposing) {
+      e.preventDefault();
+      saveEdit('description');
+    } else if (e.key === 'Escape' && drafts.description && drafts.description.text === drafts.description.base) {
+      // Escape leaves only an untouched draft; a changed one needs Cancel, so a stray key loses nothing.
+      e.preventDefault();
+      stopEdit('description');
+    }
+  });
+
+  /** The host's answer to an edit. */
+  function onEditResult(msg) {
+    const op = msg.op;
+    busy[op] = false;
+    const text = op === 'summary' || op === 'description';
+    if (msg.outcome === 'saved') {
+      if (text) {
+        stopEdit(op);
+        return;
+      }
+      errors.picker = '';
+    } else if (msg.outcome === 'failed') {
+      if (text) errors[op] = msg.error || 'Not saved.';
+      else errors.picker = msg.error || 'Not changed.';
+    } else if (text) {
+      // The draft and the text it started from both stay, so the next Save asks again while they differ.
+      notes[op] = 'Not saved: your draft is kept.';
+    }
+    render();
   }
 
   // ---------- input ----------
@@ -258,6 +468,25 @@
       return;
     }
     if (state?.kind !== 'open') return;
+    const editor = e.target.closest('[data-editor]');
+    if (editor) {
+      const [verb, field] = editor.dataset.editor.split('-');
+      if (verb === 'save') saveEdit(field);
+      else stopEdit(field);
+      return;
+    }
+    const edit = e.target.closest('[data-edit]');
+    if (edit) {
+      const op = edit.dataset.edit;
+      if (op === 'summary' || op === 'description') {
+        startEdit(op);
+      } else if (!busy[op]) {
+        busy[op] = true;
+        errors.picker = '';
+        vscode.postMessage({ type: `pick${op.charAt(0).toUpperCase()}${op.slice(1)}` });
+      }
+      return;
+    }
     const it = e.target.closest('[data-item]');
     if (it) {
       vscode.postMessage({ type: 'openItem', key: it.dataset.item });
@@ -272,6 +501,10 @@
     if (att) vscode.postMessage({ type: 'openAttachment', i: Number(att.dataset.attachment) });
   });
 
+  app.addEventListener('dblclick', (e) => {
+    if (state?.kind === 'open' && e.target.closest('h1.summary')) startEdit('summary');
+  });
+
   window.addEventListener(
     'scroll',
     () => {
@@ -284,7 +517,7 @@
   /** A selector that finds the focused control again after a redraw, or null. */
   function focusKey(el) {
     if (!el || el === document.body) return null;
-    for (const attr of ['data-toggle', 'data-link', 'data-attachment', 'data-copy']) {
+    for (const attr of ['data-toggle', 'data-link', 'data-attachment', 'data-copy', 'data-edit', 'data-editor']) {
       if (el.hasAttribute?.(attr)) return `[${attr}="${CSS.escape(el.getAttribute(attr))}"]`;
     }
     if (el.hasAttribute?.('data-rel')) {
@@ -298,6 +531,19 @@
   let restored = false;
   window.addEventListener('message', (e) => {
     const msg = e.data;
+    if (msg?.type === 'editResult') {
+      const y = window.scrollY;
+      const focused = focusKey(document.activeElement);
+      onEditResult(msg);
+      if (focused) app.querySelector(focused)?.focus({ preventScroll: true });
+      window.scrollTo(0, y);
+      return;
+    }
+    if (msg?.type === 'preview') {
+      // Only the newest preview is drawn; its HTML is the host's markdown renderer's, raw HTML off.
+      if (msg.n === previewN) descPreview.innerHTML = msg.html || '<div class="none">Nothing to preview.</div>';
+      return;
+    }
     if (msg?.type === 'state') {
       const y = window.scrollY;
       const focused = focusKey(document.activeElement);
@@ -320,4 +566,9 @@
 
   render();
   vscode.postMessage({ type: 'ready' });
+  // A draft kept while the tab was hidden comes back with its preview.
+  if (drafts.description) {
+    descInput.value = drafts.description.text;
+    requestPreview();
+  }
 })();

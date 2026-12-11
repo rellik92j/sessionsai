@@ -78,8 +78,22 @@ activation, and making it loads nothing.
   opened, and watched, while at least one hold is out. The last release, a change of the folder setting, `dispose()`
   and the extension's `deactivate` each call `stopWatching()`.
 - **Writes** go through `VaultService`, which queues them and reloads before writing, so fields SessionsAI does not
-  know are kept. There is no comment write yet: `VaultService.addComment` takes no author, and a comment signed "me"
-  breaks the vault protocol's signing rule.
+  know are kept. There is no comment write yet: `VaultService.addComment` takes no author before todo-vault's TV-75,
+  and a comment signed "me" breaks the vault protocol's signing rule (SA-454 adds it once the pin moves, SA-453).
+- **The item panel's edits** (`src/vaultItemPanel.ts`, checks in `src/vaultItemEdits.ts`). Status, priority, assignee
+  and labels are chosen in VS Code pickers run in the extension host; the summary and description come from the page
+  as text, with the text the editor started from. A message names no key: every write goes to the panel's own item.
+  Each edit is one field (labels as `addLabels`/`removeLabels`, which core resolves against the item as it reloads
+  it). Before writing, `AgentVaultHost.fresh()` re-reads the vault (`snapshot()`), and the edit stops or asks if the
+  field changed since the edit began: a stale status picker writes nothing and opens again from the new status;
+  priority and assignee ask; summary and description ask Overwrite or Cancel, comparing text as core stores it (LF,
+  trimmed). The status picker offers `TRANSITIONS[status]` only, and core checks the move again when it writes.
+  Core's zod issue lists are shown as "field: message" (`coreErrorText`).
+- **What the re-read does not close.** VaultService's reload-before-write is last-write-wins, and there is no
+  compare-and-set. A write from another process landing between SessionsAI's re-read and its write is lost, and
+  todo-vault's TV-79 (found when a comment reverted a claim 0.3 s earlier) means a write can also revert another
+  process's write from a moment before, even to a different field. SessionsAI does not work around this; the guide
+  tells users to check an item an agent is busy with after editing it. It goes away when TV-79 is fixed and pinned.
 - **The views call rules.cjs in the extension host.** `rules.cjs` is CommonJS and the webview pages load no bundle,
   so the Agent Vault view (`src/vaultView.ts`, `src/vaultItems.ts`) groups and orders the rows with
   `AgentVaultHost.rules()` (`boardColumns`, `isClosed`) and posts them ready to draw. Its ready set comes from

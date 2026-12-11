@@ -2,7 +2,7 @@ import type { Item, ItemType, LinkType, Priority, RelatedItems, Status } from '.
 import type { VaultRules } from './vaultHost';
 
 /**
- * What the agent vault's item panel (SA-435) shows for one item, worked out in the extension host as plain data the
+ * What the agent vault's item panel (SA-435, edits SA-436) shows for one item, worked out in the extension host as plain data the
  * page draws. Dependencies, dependents, children, backlinks and the status of each linked item are core's own answers
  * (AgentVaultHost.dependencies, dependents, related); closed is rules `isClosed`. No vscode import, so the tests run it
  * as it is.
@@ -81,6 +81,8 @@ export interface ItemPanelModel {
   closed: boolean;
   fields: ItemFields;
   descriptionHtml: string;
+  /** The description's markdown as stored, which the editor starts from (SA-436); "" when there is none. */
+  descriptionSource: string;
   /** Oldest first, as stored. */
   comments: CommentRow[];
   /** The index in `comments` of the latest HANDOFF (the last in stored order, as core picks it), or null. */
@@ -151,6 +153,7 @@ export function buildItemModel(item: Item, inputs: ItemModelInputs): ItemPanelMo
     closed: rules.isClosed(item.status),
     fields,
     descriptionHtml: item.description?.trim() ? render(item.description, 'assistant') : '',
+    descriptionSource: item.description ?? '',
     comments,
     pinned,
     dependsOn: inputs.dependencies.map((d) =>
