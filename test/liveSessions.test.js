@@ -180,6 +180,12 @@ test('on this machine: a running pid is live and the pid of an exited process is
   assert.equal(sessions.forSession('here', [process.pid]).length, 0, "this extension's own chat is not somewhere else");
   assert.equal(sessions.ownFor('here', [process.pid])?.pid, process.pid);
   assert.equal(changes, 1);
+  // The exited pid is free for Windows to hand to any new process, and on a loaded machine it did, during the start-time
+  // lookup above (up to its 15 s timeout): the entry, with no start time to check, then came alive on the next refresh
+  // (SA-445). Its check is done, so its file goes before the refresh that must see nothing change. The clock is frozen
+  // so a lookup that timed out is still backing off then, however long the machine stalls.
+  fs.rmSync(path.join(dir, `${exited}.json`));
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   await sessions.refresh();
   assert.equal(changes, 1, 'no change, no event');
   fs.rmSync(path.join(dir, `${process.pid}.json`));
