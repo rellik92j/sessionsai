@@ -34,6 +34,11 @@ async function seed(s) {
   const svc = new VaultService({ log: () => undefined });
   try {
     await svc.init(dir);
+    // No watcher while seeding: its reload is queued, but the comments below go around the queue (svc.read), so a reload
+    // fired by an earlier write could read DEMO-4 between two comments and put the older copy back (SA-458).
+    // `snapshot()` waits for any reload already started.
+    await svc.stopWatching();
+    await svc.snapshot();
     await svc.createProject({ key: 'DEMO', name: 'Demo work' });
     await svc.createProject({ key: 'OTHER', name: 'Other work' });
     await svc.createProject({ key: 'ARC', name: 'Archived work' });
@@ -61,6 +66,16 @@ async function seed(s) {
     await svc.stopWatching();
   }
   writeFileSync(path.join(dir, 'PROTOCOL.md'), '# Synthetic protocol for the end-to-end tests\n');
+  await checkSeed(s);
+}
+
+/** Reads DEMO-4 back from disk with a fresh service and fails the seed when a write was lost (SA-458). */
+async function checkSeed(s) {
+  const four = await withOutsideWriter(s, async (svc) => svc.read((v) => v.getItem('DEMO-4')));
+  const authors = four.comments.map((c) => c.author);
+  const want = ['ext-worker@e2e-older', 'reviewer', 'ext-worker@e2e-branch', 'orchestrator'];
+  if (JSON.stringify(authors) !== JSON.stringify(want)) throw new Error(`the seed lost a comment on DEMO-4: ${JSON.stringify(authors)}`);
+  if (four.links.length !== Object.keys(LINK).length) throw new Error(`the seed lost a link on DEMO-4: ${four.links.length} of ${Object.keys(LINK).length}`);
 }
 
 /** The synthetic files and folder DEMO-4's links name, outside the vault. */
