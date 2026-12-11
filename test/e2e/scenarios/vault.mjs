@@ -340,6 +340,67 @@ const scenarios = [
     },
   },
   {
+    // SA-450: a vault change redraws the list without losing the focused row, even when the row moves to another
+    // group, and a row whose item panel took focus is focused again when the view gets focus back.
+    name: 'vault-keyboard-focus',
+    prompt: 'E2E vault keyboard focus',
+    async run(ctx) {
+      await withVault(ctx, async (frame) => {
+        const focused = () =>
+          frame.evaluate(() => {
+            const el = document.activeElement;
+            const list = document.querySelector('main#list');
+            return {
+              key: el?.dataset?.key ?? null,
+              group: el?.closest?.('.group')?.dataset.group ?? null,
+              top: el && list ? el.getBoundingClientRect().top - list.getBoundingClientRect().top : null,
+              scrollTop: list.scrollTop,
+              maxScroll: list.scrollHeight - list.clientHeight,
+            };
+          });
+        try {
+          // The keyboard on DEMO-7, in Blocked: the filter box first, so the page has focus.
+          await frame.click('#q');
+          await frame.focus('.group[data-group="blocked"] .row[data-key="DEMO-7"]');
+          const before = await focused();
+          assert(before.key === 'DEMO-7', `the focus is on ${before.key}`);
+
+          // A change that redraws and leaves DEMO-7 where it is.
+          await withOutsideWriter(ctx.s, (svc) => svc.updateItem('DEMO-4', { priority: 'low' }));
+          await waitFor('DEMO-4 to show low priority', () => frame.$('.row[data-key="DEMO-4"] .prio.p-low').catch(() => null), 15_000);
+          const same = await focused();
+          assert(same.key === 'DEMO-7' && same.group === 'blocked', `after a redraw the focus is on ${same.group}/${same.key}`);
+          assert(Math.abs(same.top - before.top) <= 1 && same.scrollTop === before.scrollTop, `DEMO-7 moved from ${before.top} to ${same.top}, scroll ${before.scrollTop} to ${same.scrollTop}`);
+
+          // DEMO-7 moves to In Progress: the focus follows its key there.
+          await withOutsideWriter(ctx.s, (svc) => svc.transition('DEMO-7', 'in_progress'));
+          await waitFor('DEMO-7 in In Progress', async () => (await groupKeys(frame, 'in_progress')).includes('DEMO-7'), 15_000);
+          const moved = await focused();
+          assert(moved.key === 'DEMO-7' && moved.group === 'in_progress', `after the move the focus is on ${moved.group}/${moved.key}`);
+          const pinned = Math.abs(moved.top - before.top) <= 1 || moved.scrollTop <= 0 || moved.scrollTop >= moved.maxScroll - 1;
+          assert(pinned, `DEMO-7 moved on screen from ${before.top} to ${moved.top} with room to scroll (${moved.scrollTop} of ${moved.maxScroll})`);
+
+          // A click opens DEMO-7's panel, which takes focus; a change redraws the view; focusing the view puts it back on DEMO-7.
+          await frame.click('.row[data-key="DEMO-7"]');
+          await itemPanel(ctx, 'DEMO-7');
+          await withOutsideWriter(ctx.s, (svc) => svc.updateItem('DEMO-4', { priority: 'high' }));
+          await waitFor('DEMO-4 to show high priority', () => frame.$('.row[data-key="DEMO-4"] .prio.p-high').catch(() => null), 15_000);
+          await runCommand(ctx, 'Focus on Agent Vault View');
+          await waitFor('the focus back on DEMO-7', async () => (await focused()).key === 'DEMO-7', 10_000).catch(async () => {
+            throw new Error(`the view's focus is on ${JSON.stringify(await focused())}`);
+          });
+        } finally {
+          await withOutsideWriter(ctx.s, async (svc) => {
+            const now = svc.listItems({ project: 'DEMO', limit: 500 }).items;
+            if (now.find((i) => i.key === 'DEMO-7')?.status !== 'blocked') await svc.transition('DEMO-7', 'blocked');
+            if (now.find((i) => i.key === 'DEMO-4')?.priority !== 'high') await svc.updateItem('DEMO-4', { priority: 'high' });
+          });
+        }
+        await waitFor('the view to show the vault as it was', async () => (await groupKeys(frame, 'blocked')).includes('DEMO-7'), 15_000);
+      });
+    },
+  },
+  {
     name: 'vault-no-folder',
     prompt: 'E2E vault no folder',
     async run(ctx) {
@@ -580,6 +641,15 @@ const toastText = (ctx) => ctx.page.locator('.notifications-toasts .notification
 /** The item panel's frame for `key`, once it shows the item. */
 function itemPanel(ctx, key) {
   return frameWith(ctx.page, `#app[data-key="${key}"] .head`, `the item panel of ${key}`, 20_000);
+}
+
+/** Runs the palette command whose label has `label`. */
+async function runCommand(ctx, label) {
+  await openCommandPalette(ctx.page);
+  await ctx.page.keyboard.type(label);
+  const row = ctx.page.locator('.quick-input-list .monaco-list-row', { hasText: label }).first();
+  await row.waitFor({ state: 'visible', timeout: 10_000 });
+  await row.click();
 }
 
 /** Runs SessionsAI: Open Agent Vault Item… from the palette and types `key` into its box. */

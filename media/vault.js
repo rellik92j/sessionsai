@@ -108,7 +108,92 @@
 
   const SETTING_BUTTON = '<button class="btn" data-action="openSetting"><i class="codicon codicon-gear"></i>Open Setting</button>';
 
+  // ---------- keeping keyboard focus across a redraw ----------
+
+  /**
+   * Where the list's focus was when a redraw replaced it while the view did not have focus (say a row was clicked and
+   * its item panel took focus, then the vault changed). Put back when the view gets focus again, not before, so a
+   * redraw never takes focus from the editor.
+   */
+  let lostFocus = null;
+  /**
+   * The row or header in the list that last had focus, while nothing outside the list has taken it since. When the
+   * view loses focus, the webview leaves nothing focused in the page, so this is what tells where the focus was.
+   */
+  let lastFocused = null;
+
+  /** A row by its key and group (a key can show twice, in Ready and in its status) or a group header, with its place in the focus order and its offset from the list's top. */
+  function markOf(el) {
+    const all = focusables();
+    const top = el.getBoundingClientRect().top - $list.getBoundingClientRect().top;
+    if (el.dataset.toggle) return { toggle: el.dataset.toggle, index: all.indexOf(el), top };
+    if (el.dataset.key) return { key: el.dataset.key, group: el.closest('.group')?.dataset.group, index: all.indexOf(el), top };
+    return null;
+  }
+
+  /** Where the list's focus is, or was when the view lost focus, so a redraw can find it again; null when it is elsewhere. */
+  function focusMark() {
+    const el = document.activeElement;
+    if (el && el !== document.body) return $list.contains(el) ? markOf(el) : null;
+    // Nothing focused while the page has focus: the user put it nowhere (say a click on blank space).
+    if (document.hasFocus()) return null;
+    if (lastFocused?.isConnected && $list.contains(lastFocused)) return markOf(lastFocused);
+    return lostFocus;
+  }
+
+  /** The element a mark names in the redrawn list: the same row in the same group, else that key anywhere, else the one now in its place. */
+  function findMark(m) {
+    if (m.toggle) {
+      const header = $list.querySelector(`[data-toggle="${CSS.escape(m.toggle)}"]`);
+      if (header) return header;
+    } else if (m.key) {
+      const key = `.row[data-key="${CSS.escape(m.key)}"]`;
+      const row = (m.group && $list.querySelector(`.group[data-group="${CSS.escape(m.group)}"] ${key}`)) || $list.querySelector(key);
+      if (row) return row;
+    }
+    const all = focusables();
+    return all.length ? all[Math.min(Math.max(m.index, 0), all.length - 1)] : null;
+  }
+
+  /** Focuses what a mark names, scrolling the list so it stays where it was on screen. */
+  function restoreFocus(m) {
+    const el = findMark(m);
+    if (!el) return;
+    el.focus({ preventScroll: true });
+    if (typeof m.top === 'number') $list.scrollTop += el.getBoundingClientRect().top - $list.getBoundingClientRect().top - m.top;
+    reveal(el);
+  }
+
+  // The view gets focus back with nothing focused in it: back to the row (or header) it had, redrawn or not.
+  window.addEventListener('focus', () => {
+    const m = lostFocus;
+    lostFocus = null;
+    if (document.activeElement && document.activeElement !== document.body) return;
+    if (m) restoreFocus(m);
+    else if (lastFocused?.isConnected && $list.contains(lastFocused)) lastFocused.focus({ preventScroll: true });
+  });
+  // Focus put anywhere makes an older place moot.
+  document.addEventListener('focusin', (e) => {
+    lostFocus = null;
+    lastFocused = $list.contains(e.target) ? e.target : null;
+  });
+
+  /** Redraws the list, keeping the focused row (or header) focused and its place on screen, and the scroll position. */
   function render() {
+    const mark = focusMark();
+    const top = $list.scrollTop;
+    draw();
+    $list.scrollTop = top;
+    if (!mark) return;
+    if (document.hasFocus()) {
+      lostFocus = null;
+      restoreFocus(mark);
+    } else {
+      lostFocus = mark;
+    }
+  }
+
+  function draw() {
     document.getElementById('clear').hidden = !query;
     renderProjects();
     const kind = state?.kind;
