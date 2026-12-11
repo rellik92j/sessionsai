@@ -180,13 +180,20 @@ test('refused while a message waits behind the turn; the queue is kept as it was
   assert.equal(chat.status.queued, 1);
 });
 
-test('refused while another rewind waits for its reply; a reply that never comes is given up on', async () => {
+test('refused while another rewind waits for its reply; a reply that never comes is given up on', async (t) => {
   const { chat, spawns } = makeChat({ rewindReplyWaitMs: 30 });
   await chat.readyForRewind();
   const child = spawns[0].child;
+  // The reply wait runs on fake time (SA-413): on real time, a loaded machine could let its 30 ms pass before the
+  // check below, and the rewind was no longer under way. The stall stands in for that load.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const first = chat.rewindFiles(PROMPT, true);
+  for (const until = Date.now() + 50; Date.now() < until; );
   await tick();
   assert.equal(chat.rewindRefusal(), REWIND_IN_FLIGHT_REASON);
+  t.mock.timers.tick(29);
+  assert.equal(chat.rewindRefusal(), REWIND_IN_FLIGHT_REASON);
+  t.mock.timers.tick(1);
   const r = await first;
   assert.equal(r.canRewind, false);
   assert.match(r.error, /did not answer the rewind/);
@@ -306,21 +313,36 @@ test('SA-421: what the chat says when Stop Them and Rewind stopped the shells bu
   assert.equal(stopFirstRefusal(0, 'commands queued.'), 'The rewind could not go: commands queued. The conversation and files are as they were.');
 });
 
-test('SA-421: waitForRewind waits out a turn Claude Code starts by itself, and gives up at its cap', async () => {
+test('SA-421: waitForRewind waits out a turn Claude Code starts by itself, and gives up at its cap', async (t) => {
   const { chat } = makeChat();
   // Nothing refuses: it resolves at once, with no turn to watch for.
   assert.equal(await chat.waitForRewind(0, 1000, 5), undefined);
+  // The clock and the timers are fake (SA-413): on real ones a loaded machine could read the clock past the wait's
+  // limits before the turn's timers had run, so the wait gave up early and the turn ended during the next one.
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const settle = async (p) => {
+    let out;
+    p.then((v) => (out = { v }));
+    while (!out) {
+      t.mock.timers.tick(5);
+      await tick();
+    }
+    return out.v;
+  };
   // A turn starts a little after the stops and ends a little later.
   let refusal;
   chat.rewindRefusal = () => refusal;
   setTimeout(() => (refusal = REWIND_BUSY_REASON), 20);
   setTimeout(() => (refusal = undefined), 80);
   const started = Date.now();
-  assert.equal(await chat.waitForRewind(200, 2000, 5), undefined);
-  assert.ok(Date.now() - started >= 75, 'it waited for the turn to end');
+  assert.equal(await settle(chat.waitForRewind(200, 2000, 5)), undefined);
+  const waited = Date.now() - started;
+  assert.ok(waited >= 80 && waited < 200, `it waited for the turn to end, and no longer (${waited} ms)`);
   // A turn that does not end: the refusal still standing at the cap.
   refusal = REWIND_BUSY_REASON;
-  assert.equal(await chat.waitForRewind(0, 60, 5), REWIND_BUSY_REASON);
+  const capped = Date.now();
+  assert.equal(await settle(chat.waitForRewind(0, 60, 5)), REWIND_BUSY_REASON);
+  assert.ok(Date.now() - capped >= 60, 'it gave up at the cap');
 });
 
 test('what the chat says after a rewind', () => {
