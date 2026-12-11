@@ -170,6 +170,7 @@ Every pull request to `dev` or `main`, and every push to either, runs `.github/w
   - `coverage/lcov.info` is uploaded as the run artifact `coverage-lcov`, kept for 14 days. Its paths are rewritten with forward slashes, so tools on any OS can read it. No outside service is involved.
   - The check fails when a test fails, never on a coverage figure: there is no threshold, and the summary and upload steps cannot fail the job.
 - On Ubuntu and macOS: only `test/copilotProcess.test.js`, because stopping a Copilot CLI turn kills its process group there, which Windows can't exercise.
+  - The macOS leg never fails the run (`continue-on-error`). GitHub cancels it after 15 minutes when no hosted macOS runner is free, so a red `process-tree (macos-latest)` with 0 steps run means a missing runner, not a failure. A real macOS failure shows only on that check, so look at it before a release.
 
 Two more workflows run outside pull requests:
 

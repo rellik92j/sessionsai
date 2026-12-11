@@ -99,6 +99,11 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    # macOS only: GitHub cancels a hosted macOS job it cannot find a runner for within 15 minutes ("not acquired by
+    # Runner of type hosted"), before any step runs, which used to turn the whole run red (SA-446). The trade-off,
+    # chosen by the maintainer: the macOS check itself still shows cancelled/failed in the PR's checks list, and a real
+    # macOS test failure no longer fails the run either, so read that check before a release. Ubuntu still fails the run.
+    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
