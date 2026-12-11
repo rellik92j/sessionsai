@@ -204,7 +204,13 @@
       return;
     }
     if (kind === 'none') {
-      $list.innerHTML = message('book', 'No agent vault folder is set', 'Set the folder of your agent vault, the one agents track their work in, to see its items here.', SETTING_BUTTON);
+      // The welcome (SA-452): pick the folder in a dialog, or type its path in the setting.
+      $list.innerHTML = message(
+        'book',
+        'No agent vault folder is set',
+        'Pick the folder of your agent vault, the one agents track their work in, to see its items here.',
+        `<div class="actions"><button class="btn" data-action="pickFolder"><i class="codicon codicon-folder-opened"></i>Pick Vault Folder…</button><button class="btn secondary" data-action="openSetting"><i class="codicon codicon-gear"></i>Open Setting</button></div>`,
+      );
       return;
     }
     if (kind === 'refused') {

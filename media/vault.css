@@ -236,6 +236,8 @@ body.scrolled .toolbar { border-bottom-color: var(--hairline); }
   cursor: pointer;
 }
 .btn:hover { background: var(--vscode-button-hoverBackground); }
+.btn.secondary { background: var(--vscode-button-secondaryBackground, var(--subtle-2)); color: var(--vscode-button-secondaryForeground, var(--vscode-foreground)); }
+.btn.secondary:hover { background: var(--vscode-button-secondaryHoverBackground, var(--subtle-2)); }
 
 /* Reduced motion follows VS Code's Reduce Motion (workbench.reduceMotion), as in sidebar.css. */
 body.reduce-motion-on, body.reduce-motion-on *, body.reduce-motion-on *::before, body.reduce-motion-on *::after {
