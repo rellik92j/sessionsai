@@ -1146,6 +1146,82 @@ test('the Agent Vault view (SA-434): its page, the vault held only while visible
   }
 });
 
+test('SA-452: the Agent Vault view is revealed once when its folder is first set, and its welcome picks the folder', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-vault-reveal-'));
+  const projectsDir = path.join(root, 'claude');
+  const noSources = path.join(root, 'none');
+  const vault = path.join(root, 'vault');
+  try {
+    fs.mkdirSync(path.join(vault, 'items'), { recursive: true });
+    writeSession(path.join(projectsDir, 'C--work-demo'), 'reveal-0001', [
+      { type: 'user', message: { content: 'Plan the work' }, cwd: path.join(root, 'demo'), timestamp: '2026-11-19T09:00:00.000Z' },
+    ]);
+    const state = { projectsDir, config: { copilotDir: noSources, vscodeUserDir: noSources }, providers: {}, commands: {}, panels: [], panelPosts: [], errors: [], terminals: [], memento: {} };
+    const { vscode } = await activateWithSidebar(state);
+    const reveals = [];
+    state.commands['claudeSessions.vault.focus'] = (options) => reveals.push(options);
+    const vaultFiles = /[\\/]vendor[\\/]vault[\\/](host|rules)\.cjs$/;
+    const loaded = () => Object.keys(require.cache).filter((f) => vaultFiles.test(f));
+    const before = loaded().length;
+
+    // Another setting changing reveals nothing.
+    state.changeConfig('sources');
+    assert.deepEqual(reveals, []);
+    // Empty to a value: revealed once, without taking focus, and remembered. Nothing of the vault is loaded for it.
+    state.config['agentVault.folder'] = vault;
+    state.changeConfig('agentVault.folder');
+    assert.deepEqual(reveals, [{ preserveFocus: true }]);
+    assert.equal(state.memento['agentVault.viewRevealed'], true);
+    assert.equal(loaded().length, before);
+    // A value to another value is not "first set"; nor is empty to a value again once it has been revealed.
+    state.config['agentVault.folder'] = projectsDir;
+    state.changeConfig('agentVault.folder');
+    delete state.config['agentVault.folder'];
+    state.changeConfig('agentVault.folder');
+    state.config['agentVault.folder'] = vault;
+    state.changeConfig('agentVault.folder');
+    assert.equal(reveals.length, 1);
+
+    // The welcome's Pick Vault Folder…: a folder dialog, and the folder it returns written to the user settings.
+    delete state.config['agentVault.folder'];
+    const posted = [];
+    let send;
+    const view = {
+      visible: true,
+      webview: { ...vscode._webview(posted), onDidReceiveMessage: (f) => ((send = f), { dispose() {} }) },
+      onDidChangeVisibility: () => ({ dispose() {} }),
+      onDidDispose: () => ({ dispose() {} }),
+      show() {},
+    };
+    state.providers['claudeSessions.vault'].resolveWebviewView(view);
+    send({ type: 'ready' });
+    await waitFor(() => posted.at(-1)?.state?.kind === 'none', 'the no-folder state');
+    const dialogs = [];
+    let answer;
+    vscode.window.showOpenDialog = async (options) => (dialogs.push(options), answer);
+    state.updates = [];
+    // Cancelled: nothing is written.
+    send({ type: 'pickFolder' });
+    await waitFor(() => dialogs.length === 1, 'the folder dialog');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(state.updates, []);
+    assert.equal(dialogs[0].canSelectFolders, true);
+    assert.equal(dialogs[0].canSelectFiles, false);
+    assert.equal(dialogs[0].canSelectMany, false);
+    // Picked: the folder goes in the user settings, and the view follows the change.
+    answer = [vscode.Uri.file(vault)];
+    state.reportUpdates = true;
+    send({ type: 'pickFolder' });
+    await waitFor(() => state.updates.length === 1, 'the setting to be written');
+    assert.deepEqual(state.updates, [['agentVault.folder', vault]]);
+    assert.equal(state.updateTargets.at(-1), vscode.ConfigurationTarget.Global);
+    await waitFor(() => posted.at(-1)?.state?.kind !== 'none' && posted.at(-1)?.state?.kind !== undefined, 'the view to leave the no-folder state');
+    assert.deepEqual(state.errors, []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
 test("the sidebar and the transcript follow VS Code's Reduce Motion setting, at load and on change", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-reduce-motion-'));
   const projectsDir = path.join(root, 'claude');

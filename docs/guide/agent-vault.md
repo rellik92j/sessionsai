@@ -50,7 +50,7 @@ Both settings can be set only in your user settings, not in a workspace's `.vsco
 
 ## The Agent Vault view
 
-The **Agent Vault** view sits in the SessionsAI side bar under **Sessions**. It starts collapsed: click its title to open it. It shows the vault in `claudeSessions.agentVault.folder`, whether or not `giveToSessions` is on, and it reads the vault only while it is open.
+The **Agent Vault** view sits in the SessionsAI side bar under **Sessions**. It starts collapsed: click its title to open it. The first time you set a vault folder, SessionsAI opens the view for you, once, without moving the keyboard from where you are; if you collapse it again, it stays collapsed. It shows the vault in `claudeSessions.agentVault.folder`, whether or not `giveToSessions` is on, and it reads the vault only while it is open.
 
 - **Ready** comes first: the items an agent could pick up next, in the order agents take them. These are the same items the vault server's `vault_ready` lists. The view's title shows how many there are, such as "3 ready".
 - Below Ready, the items are grouped by status: **In Progress**, **In Review**, **Blocked** and **To Do**. **Done** and **Disregard** start collapsed. Within a group, items are in project order, then in the order they were ranked on the board.
@@ -59,7 +59,7 @@ The **Agent Vault** view sits in the SessionsAI side bar under **Sessions**. It 
 - The view follows the vault as agents write to it, so you don't need to refresh it. An update keeps your place: the row you were on keeps the keyboard focus, even when it moves to another group, and the list doesn't jump. When you come back to the view from an item's panel, the focus is back on the row you opened.
 - Click a row, or press **Enter** on it, to open the item in its own panel (see below). The arrow keys move between rows, and **Left** and **Right** close and open a group.
 
-If no folder is set, or the folder isn't a vault, the view says so and offers **Open Setting**. If the vault could not be opened, it shows the error with **Retry**. If some files in the vault could not be read, a line at the top says how many.
+If no folder is set, the view offers **Pick Vault Folder…**, which opens a folder picker and saves the folder you choose in your user settings, and **Open Setting**, to type the path instead. If the folder isn't a vault, the view says why and offers **Open Setting**. If the vault could not be opened, it shows the error with **Retry**. If some files in the vault could not be read, a line at the top says how many.
 
 ## The item panel
 

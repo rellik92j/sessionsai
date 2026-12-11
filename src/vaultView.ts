@@ -1,15 +1,46 @@
 import { randomBytes } from 'crypto';
 import * as vscode from 'vscode';
 import type { VaultSnapshot } from '../vendor/vault/host.cjs';
+import { e2eRecord } from './e2eEnv';
 import { reduceMotionClass, reduceMotionSetting } from './motion';
 import { hoverDelayAttr } from './tooltips';
 import type { AgentVaultHost, Disposable, VaultHostState } from './vaultHost';
 import { buildVaultView, VaultViewModel } from './vaultItems';
+import { VAULT_FOLDER_SETTING } from './vaultServer';
 
 /** The setting the view's no-vault states open. */
-export const VAULT_FOLDER_SETTING_ID = 'claudeSessions.agentVault.folder';
+export const VAULT_FOLDER_SETTING_ID = `claudeSessions.${VAULT_FOLDER_SETTING}`;
 /** Opens an item's panel (SA-435): a row's key, or with none, a key typed into an input box. */
 export const OPEN_VAULT_ITEM_COMMAND = 'claudeSessions.vault.openItem';
+
+const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+/** globalState: true once the view has been revealed for a newly set folder (SA-452), so it is revealed only once. */
+export const VAULT_VIEW_REVEALED_KEY = 'agentVault.viewRevealed';
+
+/**
+ * The view is contributed collapsed at the bottom of the sidebar, so setting the folder gives no sign of it. The first
+ * time the folder setting goes from empty to a value, this expands and reveals it once, without taking focus (the user
+ * may still be typing the path in the Settings editor). True when it did. Remembered in `memento`, so a view the user
+ * collapses again stays collapsed; with no memento there is nowhere to remember it, so it does nothing.
+ */
+export function revealVaultViewOnFirstFolder(
+  before: string,
+  after: string,
+  memento: Pick<vscode.Memento, 'get' | 'update'> | undefined,
+  log: (line: string) => void = () => undefined,
+): boolean {
+  if (before.trim() || !after.trim() || !memento || memento.get(VAULT_VIEW_REVEALED_KEY)) {
+    return false;
+  }
+  void Promise.resolve(memento.update(VAULT_VIEW_REVEALED_KEY, true)).catch((err) => log(`Agent vault view: ${message(err)}`));
+  e2eRecord({ event: 'vaultViewRevealed' });
+  // VS Code's own focus command for the view; preserveFocus opens and expands it but leaves the focus where it is.
+  void Promise.resolve(vscode.commands.executeCommand(`${VaultView.viewId}.focus`, { preserveFocus: true })).catch((err) =>
+    log(`Agent vault view: could not reveal it: ${message(err)}`),
+  );
+  return true;
+}
 
 /** What the page is told about the vault: not open (and why), opening, or open with the rows. */
 export type VaultPageState =
@@ -32,8 +63,6 @@ export function pageStateFor(state: VaultHostState): VaultPageState {
       return { kind: 'opening' };
   }
 }
-
-const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 /**
  * The Agent Vault view (SA-434), in SessionsAI's activity bar container beside Sessions: the ready set, then the items
@@ -138,9 +167,36 @@ export class VaultView implements vscode.WebviewViewProvider {
       case 'openSetting':
         void vscode.commands.executeCommand('workbench.action.openSettings', VAULT_FOLDER_SETTING_ID);
         break;
+      case 'pickFolder':
+        void this.pickFolder();
+        break;
       case 'retry':
         this.host.folderChanged();
         break;
+    }
+  }
+
+  /**
+   * Pick vault folder… (SA-452): a folder picker that writes the chosen folder to the setting, in the user settings
+   * (it is machine-scoped). The setting's change then reopens the view on it, as a typed path would.
+   */
+  private async pickFolder(): Promise<void> {
+    try {
+      const picked = await vscode.window.showOpenDialog({
+        canSelectFolders: true,
+        canSelectFiles: false,
+        canSelectMany: false,
+        openLabel: 'Use as Agent Vault',
+        title: 'Pick the folder of your agent vault',
+      });
+      const folder = picked?.[0]?.fsPath;
+      if (!folder) {
+        return;
+      }
+      await vscode.workspace.getConfiguration('claudeSessions').update(VAULT_FOLDER_SETTING, folder, vscode.ConfigurationTarget.Global);
+    } catch (err) {
+      this.log(`Agent vault view: ${message(err)}`);
+      void vscode.window.showErrorMessage(`The agent vault folder could not be set: ${message(err)}`);
     }
   }
 

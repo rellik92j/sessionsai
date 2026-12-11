@@ -38,7 +38,7 @@ import { parseTranscriptFor } from './transcripts';
 import { OverviewPanel } from './overviewPanel';
 import { SidebarView } from './sidebarView';
 import { VaultItemPanels } from './vaultItemPanel';
-import { OPEN_VAULT_ITEM_COMMAND, VaultView } from './vaultView';
+import { OPEN_VAULT_ITEM_COMMAND, revealVaultViewOnFirstFolder, VaultView } from './vaultView';
 import { terminalCommandParts } from './terminalCommand';
 import { keptWarmStatus, keptWarmSummary } from './keepWarmView';
 import { ComposerTarget, logChat, registerEditContentProvider, registerGitContentProvider, timeOfDay, TranscriptPanels } from './transcriptPanel';
@@ -542,6 +542,9 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.window.registerWebviewViewProvider(VaultView.viewId, vaultView),
     vscode.commands.registerCommand(OPEN_VAULT_ITEM_COMMAND, (key: unknown) => vaultItems.openCommand(key)),
   );
+  // The folder setting as this window last saw it, so a change from empty to a value can reveal the view (SA-452).
+  const vaultFolderNow = () => vscode.workspace.getConfiguration(CONFIG).get<string>(VAULT_FOLDER_SETTING, '') ?? '';
+  let vaultFolderBefore = vaultFolderNow();
 
   // The registry changes when a process starts, exits cleanly, or goes busy or idle; a crashed process leaves its file
   // behind, which only the timer's pid check notices.
@@ -666,6 +669,9 @@ export function activate(context: vscode.ExtensionContext): void {
       }
       if (e.affectsConfiguration(`${CONFIG}.${VAULT_FOLDER_SETTING}`)) {
         agentVaultHost?.folderChanged();
+        const folder = vaultFolderNow();
+        revealVaultViewOnFirstFolder(vaultFolderBefore, folder, context.globalState, logChat);
+        vaultFolderBefore = folder;
       }
       if (
         e.affectsConfiguration(`${CONFIG}.projectsDir`) ||

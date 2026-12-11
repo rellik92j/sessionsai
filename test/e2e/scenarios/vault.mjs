@@ -176,7 +176,49 @@ async function typeFilter(frame, text) {
   await frame.dispatchEvent('#q', 'input');
 }
 
+/** The Agent Vault pane's header in the SessionsAI sidebar, and whether it says it is expanded. */
+const vaultHeader = (ctx) => ctx.page.locator('.pane-header', { hasText: 'Agent Vault' }).first();
+const vaultExpanded = async (ctx) => (await vaultHeader(ctx).getAttribute('aria-expanded').catch(() => null)) === 'true';
+/** Whether the keyboard is in a text editor (not in a view or a webview). */
+const editorHasFocus = (ctx) => ctx.page.evaluate(() => !!document.activeElement?.closest('.editor-group-container .monaco-editor'));
+
 const scenarios = [
+  {
+    // SA-452. First in the area, before any scenario here opens the view. In a run of this scenario alone the sandbox
+    // has never had the folder set, so setting it reveals the view; in a full run an earlier area has set it already,
+    // so the view must stay collapsed: once per user, never again.
+    name: 'vault-reveal-on-first-folder',
+    prompt: 'E2E vault reveal on first folder',
+    async run(ctx) {
+      const before = events(ctx.s).filter((e) => e.event === 'vaultViewRevealed').length;
+      await runCommand(ctx, 'Focus on Sessions View');
+      await vaultHeader(ctx).waitFor({ state: 'visible', timeout: 10_000 });
+      if (await vaultExpanded(ctx)) {
+        await vaultHeader(ctx).click();
+        await waitFor('the Agent Vault view to collapse', async () => !(await vaultExpanded(ctx)), 5_000);
+      }
+      // The keyboard in an editor, where the user would be typing the path in the Settings editor.
+      await runCommand(ctx, 'File: New Untitled Text File');
+      await waitFor('an editor to have the keyboard', () => editorHasFocus(ctx), 10_000);
+      try {
+        await withSetting(ctx, FOLDER, vaultDir(ctx.s), async () => {
+          if (before === 0) {
+            await waitFor('the view to be revealed', () => events(ctx.s).some((e) => e.event === 'vaultViewRevealed'), 10_000);
+            await waitFor('the Agent Vault view to expand', () => vaultExpanded(ctx), 10_000);
+            const frame = await frameWith(ctx.page, PAGE, 'the Agent Vault view');
+            await waitFor('the view to show the vault\'s rows', () => frame.$('.row[data-key="DEMO-4"]').catch(() => null), 20_000);
+            assert(await editorHasFocus(ctx), 'revealing the view took the keyboard from the editor');
+          } else {
+            await new Promise((r) => setTimeout(r, 1_500));
+            assert(!(await vaultExpanded(ctx)), 'the view was revealed a second time');
+          }
+          assert(events(ctx.s).filter((e) => e.event === 'vaultViewRevealed').length <= 1, 'the view was revealed more than once');
+        });
+      } finally {
+        await runCommand(ctx, 'View: Revert and Close Editor').catch(() => undefined);
+      }
+    },
+  },
   {
     name: 'vault-ready-set',
     prompt: 'E2E vault ready set',
@@ -408,6 +450,11 @@ const scenarios = [
         const frame = await vaultView(ctx);
         await waitFor('the no-folder state', async () => /No agent vault folder is set/.test(await frame.$eval(PAGE, (el) => el.textContent)), 15_000);
         assert(!(await frame.isVisible('#q')), 'the filter shows with no vault');
+        // The welcome (SA-452): Pick Vault Folder… first. Not clicked: it opens the OS folder dialog, which the runner
+        // cannot drive; the activation test covers what it writes.
+        const pick = await frame.$('[data-action="pickFolder"]');
+        assert(pick && (await pick.isVisible()), 'no Pick Vault Folder… button');
+        assert(/Pick Vault Folder…/.test(await pick.textContent()), `the pick button says ${await pick.textContent()}`);
         await frame.click('[data-action="openSetting"]');
         const settings = ctx.page.locator('.settings-editor');
         await settings.waitFor({ state: 'visible', timeout: 10_000 });
