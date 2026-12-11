@@ -172,6 +172,10 @@
     if (m) restoreFocus(m);
     else if (lastFocused?.isConnected && $list.contains(lastFocused)) lastFocused.focus({ preventScroll: true });
   });
+  // A press of the mouse puts focus where it lands, so the view gets no place from before a redraw back. Restoring one
+  // there scrolled the list to that row under the pointer, between the press and the release, and the click landed on
+  // another row or on the toolbar: no item opened (SA-458). Capture, so this runs before the window's focus event.
+  window.addEventListener('pointerdown', () => (lostFocus = null), true);
   // Focus put anywhere makes an older place moot.
   document.addEventListener('focusin', (e) => {
     lostFocus = null;
