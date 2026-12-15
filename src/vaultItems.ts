@@ -39,6 +39,8 @@ export interface VaultRow {
   category?: string;
   /** The item's unmet dependencies; empty for a closed item. */
   waitingOn: WaitingOn[];
+  /** In the ready set, in whichever section the row shows: it gets Start a Worker (SA-438). */
+  ready: boolean;
 }
 
 export interface VaultGroup {
@@ -92,6 +94,7 @@ export function buildVaultView(
 ): VaultViewModel {
   const hidden = new Set(snapshot.projects.filter((p) => p.hidden).map((p) => p.key));
   const shown = (i: Item) => !hidden.has(i.project);
+  const readyKeys = new Set(ready.map((i) => i.key));
   const toRow = (i: Item): VaultRow => {
     const waitingOn = rules.isClosed(i.status)
       ? []
@@ -109,6 +112,7 @@ export function buildVaultView(
       labels: [...(i.labels ?? [])],
       ...(i.category ? { category: i.category } : {}),
       waitingOn,
+      ready: readyKeys.has(i.key),
     };
   };
   const projects = snapshot.projects.filter((p) => !p.hidden);

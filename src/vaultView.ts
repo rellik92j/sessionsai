@@ -7,6 +7,7 @@ import { hoverDelayAttr } from './tooltips';
 import type { AgentVaultHost, Disposable, VaultHostState } from './vaultHost';
 import { buildVaultView, VaultViewModel } from './vaultItems';
 import { VAULT_FOLDER_SETTING } from './vaultServer';
+import { START_WORKER_COMMAND } from './vaultWorker';
 
 /** The setting the view's no-vault states open. */
 export const VAULT_FOLDER_SETTING_ID = `claudeSessions.${VAULT_FOLDER_SETTING}`;
@@ -163,6 +164,12 @@ export class VaultView implements vscode.WebviewViewProvider {
         break;
       case 'open':
         void vscode.commands.executeCommand(OPEN_VAULT_ITEM_COMMAND, msg.key);
+        break;
+      case 'startWorker':
+        // The key is only which item was clicked: the command reads it fresh and refuses one that is not ready (SA-438).
+        if (typeof msg.key === 'string' && msg.key) {
+          void vscode.commands.executeCommand(START_WORKER_COMMAND, msg.key);
+        }
         break;
       case 'openSetting':
         void vscode.commands.executeCommand('workbench.action.openSettings', VAULT_FOLDER_SETTING_ID);

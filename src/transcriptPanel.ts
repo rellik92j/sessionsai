@@ -370,6 +370,11 @@ interface TranscriptTab {
   draft?: { cwd: string; sessionId?: string; agent?: string; oneClick?: boolean; name?: string };
   /** The stand-in's key, for the first page drawn after adopt, so the page carries over what was typed in its box. */
   adoptedFrom?: string;
+  /**
+   * A worker's tab (SA-438): the `--settings` JSON each of its Claude Code processes gets, built fresh at every start
+   * (the repo's `.claude` settings, which a worktree does not load itself). Kept for the tab's life, in memory only.
+   */
+  workerSettings?: () => string | undefined;
 }
 
 /** The most image ids one request from the page may name; the page asks for what has come into view. */
@@ -2470,9 +2475,13 @@ export class TranscriptPanels {
     oneClick = false,
     name?: string,
     source: 'claude' | 'copilot-cli' = 'claude',
+    workerSettings?: () => string | undefined,
   ): Promise<'sent' | 'unsent' | 'closed'> {
     const tab = this.create({ ...draftSession(cwd, undefined, source), agent, ...(name ? { title: name } : {}) }, [], false);
     tab.draft = { cwd, agent, ...(oneClick ? { oneClick } : {}), ...(name ? { name } : {}) };
+    if (workerSettings) {
+      tab.workerSettings = workerSettings;
+    }
     await this.render(tab);
     if (first === undefined) {
       return 'unsent';
@@ -3354,7 +3363,9 @@ export class TranscriptPanels {
                 if (inline && id) {
                   this.hooks.vaultServer?.record(id, { ...inline.record, status: undefined });
                 }
-                return inline ? mcpConfigArgs(inline.json) : [];
+                // A worker's tab (SA-438): its repo's settings, read again for each process. `--settings` takes one value.
+                const settings = tab.workerSettings?.();
+                return [...(inline ? mcpConfigArgs(inline.json) : []), ...(settings ? ['--settings', settings] : [])];
               },
               onInit: (init) => {
                 if (!vaultStart || !init.agentVault) {

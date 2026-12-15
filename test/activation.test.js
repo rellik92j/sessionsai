@@ -1010,6 +1010,13 @@ test('the Agent Vault view (SA-434): its page, the vault held only while visible
     assert.deepEqual(manifest.views.claudeSessions.map((v) => v.id), ['claudeSessions.list', 'claudeSessions.vault']);
     assert.equal(manifest.views.claudeSessions[1].visibility, 'collapsed');
     assert.equal(manifest.menus.commandPalette.find((m) => m.command === 'claudeSessions.vault.openItem')?.when, "config.claudeSessions.agentVault.folder != ''");
+    // Start a Worker (SA-438): registered, in the palette once a folder is set, with its three settings.
+    assert.ok(state.commands['claudeSessions.vault.startWorker'], 'and its start-a-worker command');
+    assert.equal(manifest.menus.commandPalette.find((m) => m.command === 'claudeSessions.vault.startWorker')?.when, "config.claudeSessions.agentVault.folder != ''");
+    const props = (Array.isArray(manifest.configuration) ? manifest.configuration[0] : manifest.configuration).properties;
+    assert.equal(props['claudeSessions.agentVault.startWorkerIn'].default, 'chatHere');
+    assert.equal(props['claudeSessions.agentVault.workerWorktree'].default, true);
+    assert.equal(props['claudeSessions.agentVault.projects'].scope, 'machine');
 
     const posted = [];
     let send;

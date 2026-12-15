@@ -9,11 +9,12 @@
 // and it is removed afterwards, so the chat and resume areas' vault scenarios are unaffected. Scenarios find rows by
 // key, never by total counts.
 
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { assert, clickCardAction, events, frameWith, modal, openCommandPalette, openTranscript, projectDirName, ROOT, sidebar, transcript, waitFor } from '../harness.mjs';
-import { withSetting } from './resume.mjs';
+import { assertVaultEntry, withSetting } from './resume.mjs';
 
 const require = createRequire(import.meta.url);
 const HOST = path.join(ROOT, 'vendor', 'vault', 'host.cjs');
@@ -818,7 +819,226 @@ const scenarios = [
     },
   },
   ...sessionLinkScenarios(),
+  ...startWorkerScenarios(),
 ];
+
+// ---------- Start a worker on a ready item (SA-438) ----------
+// A throwaway git repo in the sandbox (`worker-repo`) with a project agent and a settings file in its gitignored
+// `.claude/`, named in `agentVault.projects` for DEMO and OTHER, so the start asks nothing. Each start makes a worktree
+// under the repo's `.claude/worktrees/`; the repo is deleted after each scenario. No scenario here changes an item's
+// status or readiness: the refused one assigns DEMO-2 and takes the assignee away again.
+
+/** A repo of its own per scenario: a worker left running in an earlier one's worktree holds that folder on Windows. */
+const workerRepo = (s, id) => path.join(s.dir, `worker-repo-${String(id).replace(/[^a-zA-Z0-9]/g, '').slice(-12)}`);
+const WORKER_AGENT = 'e2e-worker';
+const RELATIVE_HOOK = 'node e2e-relative-hook.js';
+
+function makeWorkerRepo(s, id) {
+  const repo = workerRepo(s, id);
+  rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  mkdirSync(path.join(repo, '.claude', 'agents'), { recursive: true });
+  writeFileSync(path.join(repo, '.gitignore'), '.claude/\n');
+  writeFileSync(path.join(repo, 'README.md'), '# Synthetic repo for the end-to-end tests\n');
+  writeFileSync(path.join(repo, '.claude', 'agents', `${WORKER_AGENT}.md`), `---\nname: ${WORKER_AGENT}\ndescription: Synthetic worker agent for the end-to-end tests.\n---\n\nSynthetic.\n`);
+  writeFileSync(path.join(repo, '.claude', 'settings.json'), JSON.stringify({ permissions: { allow: ['Bash(echo e2e)'] } }));
+  writeFileSync(path.join(repo, '.claude', 'settings.local.json'), JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: 'command', command: RELATIVE_HOOK }] }] } }));
+  const git = (...args) => execFileSync('git', ['-c', 'user.name=e2e', '-c', 'user.email=e2e@example.com', ...args], { cwd: repo, stdio: 'pipe' });
+  git('init', '-q');
+  git('add', '.');
+  git('commit', '-q', '-m', 'synthetic');
+  return repo;
+}
+
+/** Runs `fn(repo)` with the repo made, named for DEMO and OTHER, the vault server on, and the view on the seeded vault. */
+function withWorkerRepo(ctx, fn, settings = {}) {
+  const repo = makeWorkerRepo(ctx.s, ctx.id);
+  const projects = { DEMO: { folder: repo, agent: WORKER_AGENT }, OTHER: { folder: repo, agent: WORKER_AGENT } };
+  const inner = () =>
+    withSetting(ctx, 'agentVault.projects', projects, () =>
+      withSetting(ctx, 'agentVault.giveToSessions', true, () =>
+        settings.startWorkerIn ? withSetting(ctx, 'agentVault.startWorkerIn', settings.startWorkerIn, () => withVault(ctx, (frame) => fn(repo, frame))) : withVault(ctx, (frame) => fn(repo, frame)),
+      ),
+    );
+  return inner().finally(() => {
+    try {
+      rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    } catch {
+      // A process still in the worktree holds it on Windows; the sandbox goes at the end of the run.
+    }
+  });
+}
+
+/** The events since `since`. */
+const eventsSince = (ctx, since) => events(ctx.s).filter((e) => e.i >= since);
+const markNow = (ctx) => {
+  const all = events(ctx.s);
+  return all.length ? all[all.length - 1].i + 1 : 0;
+};
+
+/** Hovers a row and clicks its Start a Worker. */
+async function clickStart(frame, key) {
+  const wrap = frame.locator(`.row-wrap:has(.row[data-key="${key}"])`).first();
+  await wrap.hover();
+  await wrap.locator(`[data-start="${key}"]`).click();
+}
+
+/** A worker's worktree folder: under the repo's `.claude/worktrees/`, named for the key. */
+const assertWorktree = (repo, cwd, key) => {
+  const prefix = path.join(repo, '.claude', 'worktrees', `worker-${key.toLowerCase()}-`);
+  assert(typeof cwd === 'string' && cwd.toLowerCase().startsWith(prefix.toLowerCase()), `the worker started in ${cwd}, not a worktree under ${prefix}`);
+  assert(existsSync(path.join(cwd, '.git')), `${cwd} is not a git worktree`);
+};
+
+/** The `--settings` value: one JSON with both of the repo's files in it. */
+function assertSettings(value, what) {
+  let s;
+  try {
+    s = JSON.parse(value.trim().startsWith('{') ? value : readFileSync(value, 'utf8'));
+  } catch (err) {
+    throw new Error(`${what}: --settings is not JSON: ${err.message}`);
+  }
+  assert(s.hooks?.SessionStart?.[0]?.hooks?.[0]?.command === RELATIVE_HOOK, `${what}: the local file's hook is missing: ${JSON.stringify(s)}`);
+  assert(JSON.stringify(s.permissions?.allow) === JSON.stringify(['Bash(echo e2e)']), `${what}: the shared file's permissions are missing: ${JSON.stringify(s)}`);
+}
+
+/** The session log a stand-in wrote for `session`, in any projects folder, once it has a line with `needle`. */
+function logWith(ctx, session, needle) {
+  const projects = path.join(ctx.s.claudeConfig, 'projects');
+  return waitFor(`the worker's log to have "${needle}"`, () => {
+    for (const d of existsSync(projects) ? readdirSync(projects) : []) {
+      const f = path.join(projects, d, `${session}.jsonl`);
+      if (existsSync(f)) {
+        const text = readFileSync(f, 'utf8');
+        if (text.includes(needle)) return text;
+      }
+    }
+    return undefined;
+  }, 20_000);
+}
+
+const quickInput = (ctx) => ctx.page.locator('.quick-input-widget');
+async function pickerTitled(ctx, title) {
+  await waitFor(`the picker "${title}"`, async () => (await quickInput(ctx).isVisible()) && ((await quickInput(ctx).locator('.quick-input-title').first().innerText().catch(() => '')) || '').includes(title), 15_000, 200);
+}
+
+function startWorkerScenarios() {
+  return [
+    {
+      name: 'vault-start-worker-chat-here',
+      prompt: 'E2E vault start worker chat here',
+      async run(ctx) {
+        await withWorkerRepo(ctx, async (repo, frame) => {
+          const since = markNow(ctx);
+          await clickStart(frame, 'DEMO-5');
+          const started = await waitFor('the worker to start', () => eventsSince(ctx, since).find((e) => e.event === 'vault-start-worker' && e.key === 'DEMO-5'), 30_000);
+          assert(started.how === 'chatHere' && started.agent === WORKER_AGENT, `started ${JSON.stringify(started)}`);
+          assertWorktree(repo, started.cwd, 'DEMO-5');
+          const ev = await waitFor('the stand-in to start', () => eventsSince(ctx, since).find((e) => e.event === 'start' && e.args.includes('--agent')), 20_000);
+          const { args } = ev;
+          // `--mcp-config` first, since it is variadic; `--settings` right after it, before chatArgs' first option.
+          assert(args[0] === '--mcp-config' && args[2] === '--settings' && args[4] === '-p', `the arguments were ${JSON.stringify(args.map((a) => a.slice(0, 40)))}`);
+          assertVaultEntry(ev.mcpConfig, vaultDir(ctx.s), 'the worker');
+          assertSettings(args[3], 'the worker');
+          assert(args[args.indexOf('--agent') + 1] === WORKER_AGENT, `--agent was ${args[args.indexOf('--agent') + 1]}`);
+          assert(args[args.indexOf('--name') + 1] === 'DEMO-5 worker: E2E vault urgent ready bug', `--name was ${args[args.indexOf('--name') + 1]}`);
+          const log = await logWith(ctx, ev.session, 'Claim this item, not the first ready one');
+          assert(log.includes('Work DEMO-5: \\"E2E vault urgent ready bug\\"'), 'the first message does not name DEMO-5');
+          const cwd = log
+            .split('\n')
+            .filter((l) => l.includes('Claim this item'))
+            .map((l) => {
+              try {
+                return JSON.parse(l);
+              } catch {
+                return {};
+              }
+            })
+            .find((r) => typeof r.cwd === 'string')?.cwd;
+          assert(cwd, 'the first message has no cwd in the log');
+          assert(cwd.toLowerCase() === started.cwd.toLowerCase(), `the session ran in ${cwd}, not ${started.cwd}`);
+          await waitFor('the start to be told', async () => (await toastText(ctx)).includes('Started a worker on DEMO-5 as e2e-worker'), 10_000);
+          assert((await toastText(ctx)).includes("with a relative command won't run there"), 'the relative hook is not mentioned');
+        });
+      },
+    },
+    {
+      name: 'vault-start-worker-terminal',
+      prompt: 'E2E vault start worker terminal',
+      async run(ctx) {
+        await withWorkerRepo(
+          ctx,
+          async (repo) => {
+            const since = markNow(ctx);
+            await openItemFromPalette(ctx, 'OTHER-1');
+            const panel = await itemPanel(ctx, 'OTHER-1');
+            await panel.locator('.start-worker').click();
+            const ev = await waitFor('the terminal stub to be run', () => eventsSince(ctx, since).find((e) => e.event === 'terminal-resume'), 30_000);
+            const { argv } = ev;
+            assert(argv[0] === '--mcp-config' && /agent-vault-[0-9a-f]{12}\.json$/.test(argv[1] ?? ''), `the terminal ran ${JSON.stringify(argv.map((a) => a.slice(0, 60)))}`);
+            assertVaultEntry(ev.mcpConfig, vaultDir(ctx.s), 'the worker terminal');
+            assert(argv[2] === '--settings' && /settings-[0-9a-f]{16}\.json$/.test(argv[3] ?? ''), `no --settings file: ${JSON.stringify(argv.slice(0, 6))}`);
+            assertSettings(argv[3], 'the worker terminal');
+            assert(argv[4] === '--session-id' && /^[0-9a-f-]{36}$/.test(argv[5]), `no --session-id: ${JSON.stringify(argv.slice(4, 6))}`);
+            assert(JSON.stringify(argv.slice(6, 10)) === JSON.stringify(['--agent', WORKER_AGENT, '--name', 'OTHER-1 worker: E2E vault other project thing']), `the terminal ran ${JSON.stringify(argv.slice(6, 10))}`);
+            const prompt = argv[10];
+            assert(argv.length === 11 && prompt.startsWith('Work OTHER-1: "E2E vault other project thing". Claim this item, not the first ready one.'), `the prompt was ${String(prompt).slice(0, 120)}`);
+            assertWorktree(repo, ev.cwd, 'OTHER-1');
+          },
+          { startWorkerIn: 'terminal' },
+        );
+      },
+    },
+    {
+      name: 'vault-start-worker-hidden-when-not-ready',
+      prompt: 'E2E vault start worker hidden when not ready',
+      async run(ctx) {
+        await withVault(ctx, async (frame) => {
+          const ready = await coreReady(ctx.s);
+          const starts = await frame.$$eval('[data-start]', (els) => els.map((e) => e.dataset.start));
+          // Ready items have it in Ready and in their status group alike; nothing else has it.
+          for (const k of starts) assert(ready.includes(k), `${k} has Start a Worker but is not ready`);
+          for (const k of ['DEMO-5', 'DEMO-2']) assert(starts.filter((s) => s === k).length === 2, `${k} has Start a Worker ${starts.filter((s) => s === k).length} times, not in Ready and To Do`);
+          for (const k of ['DEMO-3', 'DEMO-4', 'DEMO-9', 'DEMO-10', 'DEMO-11']) {
+            assert(await frame.$(`.row[data-key="${k}"]`), `${k} is not shown`);
+            assert(!starts.includes(k), `${k} is not ready but has Start a Worker`);
+          }
+          await openItemFromPalette(ctx, 'DEMO-4');
+          const notReady = await itemPanel(ctx, 'DEMO-4');
+          assert(!(await notReady.$('.start-worker')), "DEMO-4's panel has Start a Worker");
+          await openItemFromPalette(ctx, 'DEMO-5');
+          const isReady = await itemPanel(ctx, 'DEMO-5');
+          await isReady.locator('.start-worker').waitFor({ state: 'visible', timeout: 10_000 });
+        });
+      },
+    },
+    {
+      name: 'vault-start-worker-refused-when-assigned',
+      prompt: 'E2E vault start worker refused when assigned',
+      async run(ctx) {
+        await withWorkerRepo(ctx, async (repo) => {
+          const since = markNow(ctx);
+          await runCommand(ctx, 'Start a Worker on Vault Item');
+          await pickerTitled(ctx, 'Start a Worker on Vault Item');
+          // The list was drawn with DEMO-2 ready; another agent claims it before it is picked.
+          await withOutsideWriter(ctx.s, (svc) => svc.updateItem('DEMO-2', { assignee: 'ext-worker@e2e-race-winner' }));
+          try {
+            const row = ctx.page.locator('.quick-input-list .monaco-list-row', { hasText: 'DEMO-2' }).first();
+            await row.waitFor({ state: 'visible', timeout: 10_000 });
+            await row.click();
+            await waitFor('the refusal naming the holder', async () => (await toastText(ctx)).includes('DEMO-2 is assigned to ext-worker@e2e-race-winner'), 15_000);
+            await new Promise((r) => setTimeout(r, 1_500));
+            const opened = eventsSince(ctx, since).filter((e) => ['vault-start-worker', 'start', 'terminal-resume'].includes(e.event));
+            assert(!opened.length, `something started anyway: ${JSON.stringify(opened)}`);
+            assert(eventsSince(ctx, since).some((e) => e.event === 'vault-start-worker-refused' && e.key === 'DEMO-2'), 'no refusal was recorded');
+            assert(!existsSync(path.join(repo, '.claude', 'worktrees')), 'a worktree was made for a refused start');
+          } finally {
+            await withOutsideWriter(ctx.s, (svc) => svc.updateItem('DEMO-2', { assignee: null }));
+          }
+        });
+      },
+    },
+  ];
+}
 
 // ---------- sessions and items, both ways (SA-437) ----------
 // A block of its own: its items are in a project of their own (LINK), so their keys are known before the seed runs and

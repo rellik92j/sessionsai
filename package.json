@@ -153,6 +153,12 @@
         "category": "SessionsAI"
       },
       {
+        "command": "claudeSessions.vault.startWorker",
+        "title": "Start a Worker on Vault Item…",
+        "category": "SessionsAI",
+        "icon": "$(play)"
+      },
+      {
         "command": "claudeSessions.openSessionVaultItem",
         "title": "Open Vault Item…",
         "category": "SessionsAI"
@@ -367,6 +373,10 @@
         },
         {
           "command": "claudeSessions.vault.openItem",
+          "when": "config.claudeSessions.agentVault.folder != ''"
+        },
+        {
+          "command": "claudeSessions.vault.startWorker",
           "when": "config.claudeSessions.agentVault.folder != ''"
         },
         {
@@ -661,6 +671,43 @@
           "default": false,
           "scope": "machine",
           "markdownDescription": "Give the Claude Code and GitHub Copilot CLI sessions SessionsAI starts (**Chat here**, **Resume**, **Continue**, **Send**, **New Claude Code Session**) the agent vault MCP server bundled with SessionsAI, as `agent-vault`, for the folder in `#claudeSessions.agentVault.folder#`. Turning it on gives the server to both tools' sessions. **This replaces any `agent-vault` server in your own Claude Code or Copilot CLI config** for those sessions. Sessions you start yourself, and a copied resume command, keep your own config."
+        },
+        "claudeSessions.agentVault.projects": {
+          "type": "object",
+          "default": {},
+          "scope": "machine",
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "folder": {
+                "type": "string",
+                "description": "The folder of the repo this project's work is done in."
+              },
+              "agent": {
+                "type": "string",
+                "description": "The Claude Code agent its workers start as (claude --agent)."
+              }
+            }
+          },
+          "markdownDescription": "Where **Start a Worker** starts workers for each agent vault project, by project key: the folder of the repo its work is done in, and the Claude Code agent a worker starts as, such as `{ \"SA\": { \"folder\": \"C:/code/my-repo\", \"agent\": \"ext-worker\" } }`. A project with no entry, or one whose folder is gone, is asked for, and SessionsAI offers to remember the answer here."
+        },
+        "claudeSessions.agentVault.startWorkerIn": {
+          "type": "string",
+          "enum": [
+            "chatHere",
+            "terminal"
+          ],
+          "enumDescriptions": [
+            "A Chat here tab in SessionsAI.",
+            "A terminal running the Claude Code CLI."
+          ],
+          "default": "chatHere",
+          "markdownDescription": "Where **Start a Worker** runs the worker's Claude Code session."
+        },
+        "claudeSessions.agentVault.workerWorktree": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Start each worker in a git worktree of its own, which SessionsAI makes under the repo's `.claude/worktrees/` on a detached HEAD, so a worker that switches branches never moves your own checkout. SessionsAI does not remove these worktrees. Off, a worker starts in the repo's folder itself."
         },
         "claudeSessions.apiSpendLimitUsd": {
           "type": "number",

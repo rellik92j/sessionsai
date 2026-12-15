@@ -58,13 +58,18 @@
     const assignee = r.assignee
       ? `<span class="assignee" title="${esc(`Assignee: ${r.assignee}`)}"><i class="codicon codicon-account"></i><span>${esc(role)}</span></span>`
       : '';
-    return `<button class="row" data-key="${esc(r.key)}" data-status="${esc(r.status)}" title="${esc(`${r.key}: ${r.summary}`)}">
+    // A ready item's Start a Worker (SA-438): beside the row, not in it, since a button can't hold another. It shows
+    // on hover and on focus, and Tab reaches it from the row.
+    const start = r.ready
+      ? `<button class="icon-btn start-worker" data-start="${esc(r.key)}" title="${esc(`Start a worker on ${r.key}`)}" aria-label="${esc(`Start a worker on ${r.key}`)}"><i class="codicon codicon-play"></i></button>`
+      : '';
+    return `<div class="row-wrap${r.ready ? ' has-start' : ''}"><button class="row" data-key="${esc(r.key)}" data-status="${esc(r.status)}" title="${esc(`${r.key}: ${r.summary}`)}">
       <i class="codicon codicon-${typeIcon} type t-${esc(r.type)}" title="${esc(cap(r.type))}"></i>
       <span class="prio p-${esc(r.priority)}" title="${esc(`${cap(r.priority)} priority`)}">${prioIcon ? `<i class="codicon codicon-${prioIcon}"></i>` : ''}</span>
       <span class="key">${esc(r.key)}</span>
       <span class="text">${esc(r.summary)}</span>
       ${waiting}${assignee}
-    </button>`;
+    </button>${start}</div>`;
   }
 
   /** One collapsible section: its header with the count, and its rows unless collapsed. */
@@ -304,6 +309,11 @@
       save();
       render();
       $list.querySelector(`[data-toggle="${CSS.escape(key)}"]`)?.focus({ preventScroll: true });
+      return;
+    }
+    const start = e.target.closest('[data-start]');
+    if (start) {
+      vscode.postMessage({ type: 'startWorker', key: start.dataset.start });
       return;
     }
     const r = e.target.closest('.row[data-key]');

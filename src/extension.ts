@@ -1,6 +1,6 @@
 import { execFile } from 'child_process';
-import { randomUUID } from 'crypto';
-import { appendFileSync, existsSync, statSync } from 'fs';
+import { createHash, randomBytes, randomUUID } from 'crypto';
+import { appendFileSync, existsSync, readFileSync, statSync } from 'fs';
 import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
@@ -8,7 +8,7 @@ import * as vscode from 'vscode';
 import { AgentInfo, claudeNewSessionArgs, claudeResumeArgs, claudeStartArgs, listAgents, Overrides, userAgentsDir } from './agents';
 import { EFFORTS, unsafeClaudeSessionId, userSetValue } from './claudeChat';
 import { claudeDefaults, settingsFiles } from './claudeSettings';
-import { e2eEnv, honourE2eEnv } from './e2eEnv';
+import { e2eEnv, e2eRecord, honourE2eEnv } from './e2eEnv';
 import {
   COPILOT_EFFORTS,
   copilotEffortArgs,
@@ -38,7 +38,10 @@ import { parseTranscriptFor } from './transcripts';
 import { OverviewPanel } from './overviewPanel';
 import { SESSION_VAULT_ITEM_COMMAND, SidebarView } from './sidebarView';
 import { itemSessionViews, SessionVaultLinks, VAULT_STATUS_ICONS, vaultStatusWord } from './vaultSessionLinks';
+import { parseItemKey } from './vaultItemModel';
 import { VaultItemPanels } from './vaultItemPanel';
+import { START_WORKER_COMMAND, START_WORKER_IN_SETTING, WORKER_PROJECTS_SETTING, WORKER_WORKTREE_SETTING } from './vaultWorker';
+import { WorkerStarter } from './vaultWorkerStart';
 import { OPEN_VAULT_ITEM_COMMAND, revealVaultViewOnFirstFolder, VaultView } from './vaultView';
 import { terminalCommandParts } from './terminalCommand';
 import { keptWarmStatus, keptWarmSummary } from './keepWarmView';
@@ -49,6 +52,7 @@ import {
   copilotMcpConfigArgs,
   copilotMcpConfigTyped,
   copilotResumeLineWithConfig,
+  GIVE_TO_SESSIONS_SETTING,
   mcpConfigArgs,
   resumeLineWithConfig,
   VAULT_FOLDER_SETTING,
@@ -932,6 +936,168 @@ export function activate(context: vscode.ExtensionContext): void {
     void vault.record(sessionId, file.record);
     return copilotMcpConfigArgs(file.path);
   };
+
+  // ---------- Start a worker on a ready vault item (SA-438) ----------
+
+  /**
+   * A worker terminal's `--settings` file: the JSON written under the extension's storage, named by its content, so a
+   * start never half-reads another's. Older ones are removed after a day. Undefined when it could not be written.
+   */
+  const workerSettingsFile = async (json: string): Promise<string | undefined> => {
+    const storage = context.globalStorageUri?.fsPath;
+    if (!storage) {
+      return undefined;
+    }
+    const dir = path.join(storage, 'worker-settings');
+    const file = path.join(dir, `settings-${createHash('sha256').update(json).digest('hex').slice(0, 16)}.json`);
+    try {
+      await fs.mkdir(dir, { recursive: true });
+      if (!existsSync(file)) {
+        const tmp = `${file}.${randomBytes(4).toString('hex')}.tmp`;
+        await fs.writeFile(tmp, json, 'utf8');
+        await fs.rename(tmp, file).catch(async (err) => {
+          await fs.rm(tmp, { force: true });
+          if (!existsSync(file)) {
+            throw err;
+          }
+        });
+      }
+      const now = new Date();
+      await fs.utimes(file, now, now);
+      const cutoff = Date.now() - 24 * 3600_000;
+      for (const name of await fs.readdir(dir).catch(() => [] as string[])) {
+        const p = path.join(dir, name);
+        if (p !== file && (statSync(p, { throwIfNoEntry: false })?.mtimeMs ?? Infinity) < cutoff) {
+          await fs.rm(p, { force: true }).catch(() => undefined);
+        }
+      }
+      return file;
+    } catch (err) {
+      logChat(`Start a worker: the settings file could not be written: ${(err as Error).message}`);
+      return undefined;
+    }
+  };
+  const workerHost = agentVaultHost;
+  const workers = new WorkerStarter({
+    fresh: async (key) => {
+      const { item } = await workerHost.fresh(key);
+      if (!item) {
+        return { item: undefined, ready: false, unmet: [] };
+      }
+      const rules = workerHost.rules();
+      const unmet = workerHost
+        .dependencies(key)
+        .filter((d) => !d.item || !rules.isClosed(d.item.status))
+        .map((d) => (d.item ? { key: d.key, status: d.item.status } : { key: d.key }));
+      return { item, ready: workerHost.isReady(key), unmet };
+    },
+    settings: () => {
+      const c = config();
+      return {
+        projects: c.get<unknown>(WORKER_PROJECTS_SETTING),
+        startIn: c.get<string>(START_WORKER_IN_SETTING) === 'terminal' ? 'terminal' : 'chatHere',
+        worktree: c.get<boolean>(WORKER_WORKTREE_SETTING, true) !== false,
+        giveToSessions: c.get<boolean>(GIVE_TO_SESSIONS_SETTING, false) === true,
+      };
+    },
+    setProjects: (value) => Promise.resolve(config().update(WORKER_PROJECTS_SETTING, value, vscode.ConfigurationTarget.Global)),
+    setGiveToSessions: (on) => Promise.resolve(config().update(GIVE_TO_SESSIONS_SETTING, on, vscode.ConfigurationTarget.Global)),
+    isDirectory: (p) => !!statSync(p, { throwIfNoEntry: false })?.isDirectory(),
+    readFile: (p) => {
+      try {
+        return readFileSync(p, 'utf8');
+      } catch {
+        return undefined;
+      }
+    },
+    folderCandidates: (project) => {
+      const out = (vscode.workspace.workspaceFolders ?? []).filter((f) => f.uri.scheme === 'file').map((f) => f.uri.fsPath);
+      const linked = model.allSessions
+        .filter((s) => vaultLinks.items(s).owned.some((o) => o.key.startsWith(`${project}-`)))
+        .sort((a, b) => sortTime(b) - sortTime(a))
+        .map((s) => projectPath(s))
+        .filter((p): p is string => !!p);
+      return [...out, ...linked.slice(0, 20)];
+    },
+    agents: (folder) => agentsIn(folder),
+    git: (args, cwd) =>
+      new Promise((resolve, reject) =>
+        execFile('git', args, { cwd, timeout: 30_000, windowsHide: true }, (err, stdout, stderr) =>
+          err ? reject(new Error(String(stderr || err.message).trim())) : resolve(stdout),
+        ),
+      ),
+    start: async (how, opts) => {
+      if (how === 'chatHere') {
+        const sent = await transcripts.openNew(opts.cwd, opts.agent, opts.prompt, false, opts.name, 'claude', opts.settings);
+        if (sent !== 'sent') {
+          vscode.window.showWarningMessage(
+            sent === 'unsent'
+              ? "The worker's first message could not be sent. It is in the new tab's message box: send it from there."
+              : 'The new tab closed before the worker started, so no session was started.',
+          );
+        }
+        return sent === 'sent';
+      }
+      const json = opts.settings();
+      const settingsFile = json ? await workerSettingsFile(json) : undefined;
+      const [shellPath, ...shellArgs] = claudeCommandParts();
+      const vaultArgs = await vaultTerminalArgs();
+      // `--mcp-config` is variadic, so `--settings` (one value) follows it before any other option, never the prompt.
+      const lead = [...vaultArgs.lead, ...(settingsFile ? ['--settings', settingsFile] : [])];
+      const terminal = vscode.window.createTerminal({
+        ...claudeTerminalOptions(`Claude Code · ${opts.name.slice(0, 40)}`, opts.cwd),
+        shellPath,
+        shellArgs: [...shellArgs, ...claudeNewSessionArgs({ agent: opts.agent }, opts.name, opts.prompt, lead, vaultArgs.sessionId)],
+      });
+      terminal.show();
+      return true;
+    },
+    pick: (rows, opts) => Promise.resolve(vscode.window.showQuickPick(rows, { ...opts, matchOnDescription: true, matchOnDetail: true })),
+    chooseFolder: async (title) =>
+      (await vscode.window.showOpenDialog({ title, canSelectFiles: false, canSelectFolders: true, canSelectMany: false, openLabel: 'Start Workers Here' }))?.[0]?.fsPath,
+    ask: (text, detail, actions) => Promise.resolve(vscode.window.showWarningMessage(text, { modal: true, ...(detail ? { detail } : {}) }, ...actions)),
+    warn: (text) => void vscode.window.showWarningMessage(text),
+    inform: (text, actions = []) => Promise.resolve(vscode.window.showInformationMessage(text, ...actions)),
+    log: logChat,
+    now: () => Date.now(),
+    randomHex: () => randomBytes(3).toString('hex'),
+    record: e2eRecord,
+  });
+
+  /**
+   * Start a Worker on Vault Item…: a key from a row or a panel, or with none, one picked from the ready set. The vault
+   * is held for the whole start, so the item can be read fresh at each step even with the view collapsed.
+   */
+  const startWorker = async (arg: unknown): Promise<void> => {
+    const hold = workerHost.acquire();
+    try {
+      const state = await workerHost.whenSettled();
+      if (state.kind !== 'open') {
+        const why = state.kind === 'refused' ? state.reason : state.kind === 'failed' ? state.message : 'it is still opening.';
+        void vscode.window.showWarningMessage(`Could not start a worker: the agent vault is not open. ${why}`);
+        return;
+      }
+      let key = typeof arg === 'string' && arg ? (parseItemKey(arg) ?? arg) : undefined;
+      if (!key) {
+        const ready = workerHost.ready().items;
+        if (!ready.length) {
+          void vscode.window.showInformationMessage('Nothing in the agent vault is ready to pick up.');
+          return;
+        }
+        const picked = await vscode.window.showQuickPick(
+          ready.map((i) => ({ label: i.key, description: i.summary, detail: [i.type, i.priority, i.category].filter(Boolean).join(' · '), key: i.key })),
+          { title: 'Start a Worker on Vault Item', placeHolder: 'A ready item, in work order', matchOnDescription: true },
+        );
+        key = picked?.key;
+      }
+      if (key) {
+        await workers.start(key);
+      }
+    } finally {
+      hold.dispose();
+    }
+  };
+  context.subscriptions.push(vscode.commands.registerCommand(START_WORKER_COMMAND, (key: unknown) => startWorker(key)));
 
   /**
    * Resumes a CLI session with `message` as its next prompt, sent at once. Claude Code runs as the terminal's own

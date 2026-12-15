@@ -29,6 +29,11 @@ const noRelated = { children: [], backlinks: [], linked: {} };
 const build = (it, more = {}) =>
   buildItemModel(it, { dependencies: [], dependents: [], related: noRelated, rules, render: renderVaultMarkdown, ...more });
 
+test('ready is core\'s answer passed in, and false when left out (SA-438)', () => {
+  assert.equal(build(item('SA-1'), { ready: true }).ready, true);
+  assert.equal(build(item('SA-1')).ready, false);
+});
+
 test('the bundled rules.cjs isHandoff is the rule the panel uses: the trimmed first line of the trimmed body is exactly HANDOFF', () => {
   assert.equal(typeof rules.isHandoff, 'function', 'rules.cjs exports isHandoff');
   for (const body of ['HANDOFF\nState: x', '\n\n  HANDOFF\nState: x', 'HANDOFF   \nState: x', 'HANDOFF  \nState...', 'HANDOFF\r\nState: x', 'HANDOFF', '  HANDOFF  ']) {

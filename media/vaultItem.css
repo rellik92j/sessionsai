@@ -40,6 +40,9 @@ button { font: inherit; color: inherit; }
 .title-line .key { flex: none; color: var(--muted); font-variant-numeric: tabular-nums; }
 .summary { margin: 0; font-size: 1.45em; font-weight: 600; line-height: 1.3; overflow-wrap: anywhere; }
 .chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 10px; }
+/* A ready item's Start a Worker (SA-438). */
+.head-actions { display: flex; gap: 6px; }
+.head-actions .btn { margin-top: 12px; }
 .chip {
   display: inline-flex;
   align-items: center;
