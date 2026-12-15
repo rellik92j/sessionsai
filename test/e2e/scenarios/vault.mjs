@@ -34,8 +34,8 @@ async function seed(s) {
   const svc = new VaultService({ log: () => undefined });
   try {
     await svc.init(dir);
-    // No watcher while seeding: its reload is queued, but the comments below go around the queue (svc.read), so a reload
-    // fired by an earlier write could read DEMO-4 between two comments and put the older copy back (SA-458).
+    // No watcher while seeding: every write below goes through the service's queue, but a reload fired by an earlier
+    // write has nothing to tell the seed, and leaving it off keeps the seed from racing one (SA-458).
     // `snapshot()` waits for any reload already started.
     await svc.stopWatching();
     await svc.snapshot();
@@ -111,8 +111,8 @@ async function seedItemPanel(s, svc) {
     dueDate: '2027-01-15',
     dependsOn: ['DEMO-1'],
   });
-  // Authors through core's own Vault.addComment, which takes one (VaultService.addComment does not yet, TV-75).
-  const comment = (body, author) => svc.read((v) => v.addComment('DEMO-4', body, author));
+  // Signed through VaultService.addComment's author (todo-vault 0.12.0), so each goes through the service's queue.
+  const comment = (body, author) => svc.addComment('DEMO-4', body, author);
   await comment('HANDOFF\nState: first synthetic handoff', 'ext-worker@e2e-older');
   await comment('A plain synthetic comment', 'reviewer');
   await comment('HANDOFF\nState: second synthetic handoff\nNext step: none', 'ext-worker@e2e-branch');
@@ -836,7 +836,7 @@ async function seedSessionLinks(svc) {
     if (key !== LINKED[k]) throw new Error(`the seed expected ${LINKED[k]}, not ${key}`);
     await svc.addLink(key, { type: 'url', target: `https://github.com/example/e2e/tree/${LINK_BRANCH[k]}`, label: 'branch' });
   }
-  await svc.read((v) => v.addComment(LINKED.row, 'HANDOFF\nState: synthetic session handoff\nNext step: none', `core-worker@${LINK_BRANCH.row}`));
+  await svc.addComment(LINKED.row, 'HANDOFF\nState: synthetic session handoff\nNext step: none', `core-worker@${LINK_BRANCH.row}`);
 }
 
 const iso = (hoursAgo, plusMs = 0) => new Date(Date.now() - hoursAgo * 3600_000 + plusMs).toISOString();

@@ -19,6 +19,8 @@ const {
   cardVault,
 } = require('../out/vaultSessionLinks');
 
+const rules = require(path.join(__dirname, '..', 'vendor', 'vault', 'rules.cjs'));
+
 const dir = path.join(__dirname, 'fixtures', 'claude-vault', 'C--repo');
 const ID = '6c6c6c6c-1111-4222-8333-944455556666';
 const RUN1 = 'b1111111111111111';
@@ -238,9 +240,10 @@ test('the latest HANDOFF is the last comment with HANDOFF alone on its first lin
     { author: 'b', at: '2', body: 'HANDOFF notes are not one' },
     { author: 'c', at: '3', body: '  HANDOFF  \r\nState: second' },
     { author: 'd', at: '4', body: 'A plain comment' },
-  ]);
+  ], rules.isHandoff);
   assert.deepEqual([h.author, h.at], ['c', '3']);
-  assert.equal(latestHandoff([{ body: 'HANDOFF:' }]), undefined);
+  assert.equal(latestHandoff([{ body: 'HANDOFF:' }], rules.isHandoff), undefined);
+  assert.equal(latestHandoff([{ author: 'e' }], rules.isHandoff), undefined, 'a comment with no body');
 });
 
 test('SessionVaultLinks holds the vault only while wanted and a folder is set, and is empty while it is not open', () => {
@@ -257,6 +260,7 @@ test('SessionVaultLinks holds the vault only while wanted and a folder is set, a
       return { dispose: () => held-- };
     },
     item: (key) => (key === 'SYN-1' ? { comments: [{ author: 'w@syn-branch-one', at: 'x', body: 'HANDOFF\nState: s' }] } : undefined),
+    rules: () => rules,
     state: { kind: 'closed' },
   };
   const v = new SessionVaultLinks({ host, folder: () => folder });

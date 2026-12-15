@@ -18,6 +18,7 @@ const {
   normalizeText,
   parseTextSave,
   unchangedSince,
+  withSlowNotice,
 } = require('../out/vaultItemEdits');
 
 const rules = require(path.join(__dirname, '..', 'vendor', 'vault', 'rules.cjs'));
@@ -137,4 +138,92 @@ test('coreErrorText: core\'s zod issue list as "field: message", its own sentenc
   assert.equal(coreErrorText(new Error('[not json')), '[not json');
   assert.equal(coreErrorText('plain'), 'plain');
   assert.equal(coreErrorText(new Error('[{"message":"m","path":["labels",0]}]')), 'labels.0: m');
+});
+
+test('withSlowNotice: a quick write shows nothing; a slow one gets a notice that ends with it, failed or not', async () => {
+  let notices = 0;
+  assert.equal(await withSlowNotice(async () => 'quick', () => notices++, 40), 'quick');
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(notices, 0, 'a quick write showed a notice');
+
+  let finish;
+  let ended = false;
+  const slow = withSlowNotice(
+    () => new Promise((r) => (finish = r)),
+    (done) => {
+      notices++;
+      void done.then(() => (ended = true));
+    },
+    20,
+  );
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(notices, 1);
+  assert.equal(ended, false, 'the notice ended before the write');
+  finish('slow');
+  assert.equal(await slow, 'slow');
+  await new Promise((r) => setImmediate(r));
+  assert.equal(ended, true);
+
+  let failEnded = false;
+  const failing = withSlowNotice(
+    () => new Promise((_, reject) => setTimeout(() => reject(new Error('refused')), 60)),
+    (done) => void done.then(() => (failEnded = true)),
+    20,
+  );
+  await assert.rejects(failing, /refused/);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(failEnded, true, 'a failed write left its notice up');
+});
+
+// todo-vault 0.12.0's cross-process write lock, as the item panel meets it: a held lock makes a write wait 30 s, then
+// fail with a sentence naming the lock; a lock left by a crashed writer is broken; the service's watcher never
+// reloads for the lock folder. Takes about 30 s, the length of core's wait.
+test('the vault write lock: a held one refuses after 30 s in words, a stale one is broken, and neither reloads the vault', { timeout: 90_000 }, async () => {
+  const { VaultService } = require(path.join(__dirname, '..', 'vendor', 'vault', 'host.cjs'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sessionsai-vault-lock-'));
+  const svc = new VaultService({ log: () => undefined });
+  const lock = path.join(dir, '.write-lock');
+  let heartbeat;
+  try {
+    await svc.init(dir);
+    await svc.createProject({ key: 'DEMO', name: 'Demo' });
+    const { key } = await svc.createItem({ project: 'DEMO', summary: 'Synthetic' });
+    await new Promise((r) => setTimeout(r, 800));
+    let reloads = 0;
+    svc.on('changed', () => reloads++);
+
+    // Another writer holds the lock and keeps it fresh, as a live one does.
+    fs.mkdirSync(lock);
+    heartbeat = setInterval(() => {
+      const now = new Date();
+      try {
+        fs.utimesSync(lock, now, now);
+      } catch {
+        // Gone already.
+      }
+    }, 2000);
+    const t0 = Date.now();
+    const err = await svc.updateItem(key, { priority: 'high' }).then(() => assert.fail('wrote through a held lock'), (e) => e);
+    const waited = Date.now() - t0;
+    assert.ok(waited >= 29_000 && waited < 45_000, `waited ${waited} ms`);
+    assert.equal(err.name, 'VaultError');
+    const text = coreErrorText(err);
+    assert.match(text, /over 30s/);
+    assert.ok(text.includes(lock), text);
+    assert.doesNotMatch(text, /[[{]/);
+    assert.equal(reloads, 0, 'the lock folder reloaded the vault');
+    clearInterval(heartbeat);
+
+    // A crashed writer's lock: a minute old, so the next write breaks it and goes ahead.
+    const old = new Date(Date.now() - 60_000);
+    fs.utimesSync(lock, old, old);
+    const t1 = Date.now();
+    await svc.updateItem(key, { priority: 'high' });
+    assert.ok(Date.now() - t1 < 10_000, 'a stale lock was not broken');
+    assert.equal(fs.existsSync(lock), false, 'the lock was left behind');
+  } finally {
+    clearInterval(heartbeat);
+    await svc.stopWatching();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
-const { buildItemModel, isHandoff, panelTitle, parseItemKey, sameModel } = require('../out/vaultItemModel');
+const { buildItemModel, panelTitle, parseItemKey, sameModel } = require('../out/vaultItemModel');
 const { renderVaultMarkdown } = require('../out/markdown');
 
 const rules = require(path.join(__dirname, '..', 'vendor', 'vault', 'rules.cjs'));
@@ -29,13 +29,18 @@ const noRelated = { children: [], backlinks: [], linked: {} };
 const build = (it, more = {}) =>
   buildItemModel(it, { dependencies: [], dependents: [], related: noRelated, rules, render: renderVaultMarkdown, ...more });
 
-test('isHandoff is core\'s rule: the trimmed first line of the trimmed body is exactly HANDOFF', () => {
+test('the bundled rules.cjs isHandoff is the rule the panel uses: the trimmed first line of the trimmed body is exactly HANDOFF', () => {
+  assert.equal(typeof rules.isHandoff, 'function', 'rules.cjs exports isHandoff');
   for (const body of ['HANDOFF\nState: x', '\n\n  HANDOFF\nState: x', 'HANDOFF   \nState: x', 'HANDOFF  \nState...', 'HANDOFF\r\nState: x', 'HANDOFF', '  HANDOFF  ']) {
-    assert.equal(isHandoff({ body }), true, JSON.stringify(body));
+    assert.equal(rules.isHandoff({ body }), true, JSON.stringify(body));
+    assert.equal(build(item('SA-1', { comments: [{ author: 'a', at: 'x', body }] })).comments[0].handoff, true, JSON.stringify(body));
   }
   for (const body of ['HANDOFF:', 'HANDOFF: State', 'Handoff\nState', 'handoff', 'HANDOFF State: x', 'HANDOFF notes are in the PR', 'Note\nHANDOFF', '']) {
-    assert.equal(isHandoff({ body }), false, JSON.stringify(body));
+    assert.equal(rules.isHandoff({ body }), false, JSON.stringify(body));
+    assert.equal(build(item('SA-1', { comments: [{ author: 'a', at: 'x', body }] })).comments[0].handoff, false, JSON.stringify(body));
   }
+  // A comment with no body is read as an empty one, not a crash.
+  assert.equal(build(item('SA-1', { comments: [{ author: 'a', at: 'x' }] })).comments[0].handoff, false);
 });
 
 test('the latest HANDOFF is pinned by its place in the list, older ones are marked, plain comments are not', () => {

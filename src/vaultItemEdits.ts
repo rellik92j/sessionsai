@@ -155,3 +155,27 @@ export function coreErrorText(err: unknown): string {
   }
   return text;
 }
+
+/** How long a write may take before the panel says it is still being made. */
+export const SLOW_WRITE_MS = 1000;
+
+/**
+ * Runs `write`, and calls `notice` with a promise that settles with it if it is still running after `afterMs`. A
+ * write normally takes milliseconds, so nothing is shown; one waiting on the vault's write lock (another process is
+ * writing, or a crashed one left the lock, for up to 30 s) gets a progress notice instead of a panel that looks
+ * stuck. Resolves or rejects as `write` does.
+ */
+export function withSlowNotice<T>(
+  write: () => Promise<T>,
+  notice: (done: Promise<void>) => void,
+  afterMs = SLOW_WRITE_MS,
+): Promise<T> {
+  const work = write();
+  const done = work.then(
+    () => undefined,
+    () => undefined,
+  );
+  const timer = setTimeout(() => notice(done), afterMs);
+  void done.then(() => clearTimeout(timer));
+  return work;
+}

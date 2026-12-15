@@ -4916,6 +4916,8 @@ declare class Vault {
 	private projects;
 	private loaded;
 	private lastCommitError?;
+	/** Set inside freshWrite, so a nested write knows the lock is already held. */
+	private readonly writing;
 	constructor(root: string, options?: VaultOptions);
 	get itemsDir(): string;
 	get projectsDir(): string;
@@ -4960,6 +4962,59 @@ declare class Vault {
 		errors: string[];
 		notices: string[];
 	}>;
+	/** Swapped in synchronously, so no `await` falls between it and a caller's next step. */
+	private swapIndex;
+	private readIndex;
+	/**
+	 * Run one read-modify-write of existing items under the vault's write lock,
+	 * on copies of them read from disk just now (TV-79).
+	 *
+	 * Every item write builds the whole item from the copy in `this.items` and
+	 * writes all of it back. That copy is as old as this process's last
+	 * `load()`: the MCP server reloads before each call, but a full load reads
+	 * every file in the vault, and on a vault of a few hundred items that takes
+	 * long enough for another process to write one of them after it was read.
+	 * The write then put back the old values of every field it did not mean to
+	 * touch. That is how a comment on SA-436 undid a claim made 0.3s earlier.
+	 *
+	 * So the items a write is about to change are re-read from their files after
+	 * the lock is taken, and the lock is held until the write and its commit are
+	 * done. Another process running this build cannot write in between, so a
+	 * change to one field never reverts a change to another. Two writes to the
+	 * same field still both land, in turn, and the later one is what stays.
+	 *
+	 * `keys` may instead be a function that lists them once the lock is held,
+	 * for a write whose set of items is itself something another process can
+	 * change (`moveItem` may respace every item in a project, including one
+	 * created a moment ago).
+	 *
+	 * Re-entrant within one call chain (transition calls updateItem, addComment
+	 * calls addComments), so an inner write runs inside the outer one's lock
+	 * rather than waiting on it forever. Two unrelated calls in one process are
+	 * separate chains and take turns like two processes.
+	 */
+	private freshWrite;
+	/**
+	 * Every item `moveItem` can read or write for `key`: the item, the named
+	 * neighbours (checked to be in its project), and every item of its project,
+	 * since `renumber` may respace them all and `bounds` reads all their ranks.
+	 * Listed under the lock, so an item another process created there a moment
+	 * ago is included.
+	 *
+	 * A project's items are its `<PROJECT>-<n>.md` files, because a key is
+	 * issued from its project and re-keyed when the item moves (`rekeyItems`).
+	 * The items the index already places in the project are added too, so a
+	 * hand edit that broke that rule leaves nothing out that the index would
+	 * have used. Reading only these, not the whole vault, keeps the lock held
+	 * for a project's worth of files rather than every file in the vault.
+	 */
+	private projectItemKeys;
+	/**
+	 * The current file of each key, or `null` for one that is no longer on disk
+	 * (deleted or re-keyed by another process). A file that will not parse is
+	 * left out, so the index keeps whatever it had, as `load()` would have.
+	 */
+	private readItemFiles;
 	private assertLoaded;
 	getItem(key: string): Item;
 	hasItem(key: string): boolean;
@@ -5056,10 +5111,10 @@ declare class Vault {
 	/**
 	 * `rawPatch` is an UpdateItemInput, optionally with `addLabels` and
 	 * `removeLabels` (see LabelEdits). Those two are resolved against the item
-	 * as last loaded (the MCP server reloads just before the call), so a caller
-	 * adding one label never has to read the list first and cannot clobber a
-	 * label another writer added since the caller's own read. This does not
-	 * reload, so a write landing during the call is still last-write-wins.
+	 * as it is on disk at the moment of the write (freshWrite re-reads it under
+	 * the write lock), so a caller adding one label never has to read the list
+	 * first and cannot clobber a label another writer added, even one added
+	 * during this call by another process on this build.
 	 * Passing them together with `labels` is refused: a replace and an
 	 * edit of the same list in one call has no single obvious meaning.
 	 */
@@ -5067,7 +5122,7 @@ declare class Vault {
 	/**
 	 * Turns `addDependsOn`/`removeDependsOn` (see DependsOnEdits) into the
 	 * edited `dependsOn` list, by the same rules as applyLabelEdits: resolved
-	 * against the item as last loaded, a no-op add or remove is silent, and a
+	 * against the item as re-read under the write lock, a no-op add or remove is silent, and a
 	 * key in both lists, or either list beside `dependsOn`, is refused.
 	 *
 	 * The list comes back beside the patch rather than inside it, because the
@@ -5129,10 +5184,11 @@ declare class Vault {
 	 * a success that writes nothing and reports `alreadyHeld`, so a worker that
 	 * crashed between its claim and its own check can simply claim again.
 	 *
-	 * This is a check against the vault as last loaded, not a lock. The MCP
-	 * server reloads just before calling it, but two processes claiming the same
-	 * item in the same instant can both pass the check, and the later write
-	 * wins. Readiness (open blocked-by links) is not checked here either.
+	 * The check runs on the item as re-read from disk under the vault's write
+	 * lock (freshWrite), so of two processes on this build claiming the same
+	 * item at once, the second is refused. A process on an older build takes
+	 * no lock, and against one of those the later write still wins. Readiness
+	 * (open blocked-by links) is not checked here.
 	 */
 	claim(key: string, agent: string): Promise<{
 		item: Item;
@@ -6014,7 +6070,16 @@ export declare class VaultService extends EventEmitter {
 		after?: string;
 		before?: string;
 	}): Promise<Item>;
-	addComment(key: string, body: string): Promise<Item>;
+	/**
+	 * Append a comment, signed by `author` (TV-75). An agent embedding the host
+	 * passes its own name, since PROTOCOL.md has every write carry one; omitted,
+	 * the comment is signed core's default `"me"`, which is what the desktop
+	 * app does. The author is trimmed, and a blank one or one over 120
+	 * characters (an assignee's limit, as core's claim uses) rejects with
+	 * nothing written. Core alone would refuse only the empty string, and with
+	 * a raw schema error; it would store a whitespace-only or overlong name.
+	 */
+	addComment(key: string, body: string, author?: string): Promise<Item>;
 	addLink(key: string, link: {
 		type: string;
 		target: string;

@@ -50,6 +50,7 @@ __export(rules_entry_exports, {
   groupIntoBands: () => groupIntoBands,
   initialValues: () => initialValues,
   isClosed: () => isClosed,
+  isHandoff: () => isHandoff,
   labelChanged: () => labelChanged,
   legalParents: () => legalParents,
   relabelLinkArgs: () => relabelLinkArgs,
@@ -397,4 +398,10 @@ function withoutStream(name) {
 function extensionOf(name) {
   const dot = name.lastIndexOf(".");
   return dot > 0 ? name.slice(dot).toLowerCase() : "";
+}
+
+// packages/core/dist/handoff.js
+function isHandoff(comment) {
+  const firstLine = comment.body.trim().split(/\r?\n/, 1)[0];
+  return firstLine.trim() === "HANDOFF";
 }

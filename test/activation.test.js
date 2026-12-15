@@ -12859,7 +12859,7 @@ test('SA-437: a session on an item\'s branch gets its tag on the row, its chip a
     await svc.init(vault);
     await svc.createProject({ key: 'DEMO', name: 'Demo' });
     await svc.createItem({ project: 'DEMO', summary: 'Synthetic linked thing', status: 'in_progress', assignee: 'ext-worker@synthetic-branch' });
-    await svc.read((v) => v.addComment('DEMO-1', 'HANDOFF\nState: synthetic handoff', 'ext-worker@synthetic-branch'));
+    await svc.addComment('DEMO-1', 'HANDOFF\nState: synthetic handoff', 'ext-worker@synthetic-branch');
     await svc.stopWatching();
     fs.writeFileSync(path.join(vault, 'PROTOCOL.md'), '# Protocol\n');
     const cwd = path.join(root, 'demo');
