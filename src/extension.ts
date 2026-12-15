@@ -1,5 +1,5 @@
 import { execFile } from 'child_process';
-import { createHash, randomBytes, randomUUID } from 'crypto';
+import { randomBytes, randomUUID } from 'crypto';
 import { appendFileSync, existsSync, readFileSync, statSync } from 'fs';
 import * as fs from 'fs/promises';
 import * as os from 'os';
@@ -41,6 +41,7 @@ import { itemSessionViews, SessionVaultLinks, VAULT_STATUS_ICONS, vaultStatusWor
 import { parseItemKey } from './vaultItemModel';
 import { VaultItemPanels } from './vaultItemPanel';
 import { START_WORKER_COMMAND, START_WORKER_IN_SETTING, WORKER_PROJECTS_SETTING, WORKER_WORKTREE_SETTING } from './vaultWorker';
+import { WorkerSettingsFiles } from './vaultWorkerFiles';
 import { WorkerStarter } from './vaultWorkerStart';
 import { OPEN_VAULT_ITEM_COMMAND, revealVaultViewOnFirstFolder, VaultView } from './vaultView';
 import { terminalCommandParts } from './terminalCommand';
@@ -940,43 +941,9 @@ export function activate(context: vscode.ExtensionContext): void {
   // ---------- Start a worker on a ready vault item (SA-438) ----------
 
   /**
-   * A worker terminal's `--settings` file: the JSON written under the extension's storage, named by its content, so a
-   * start never half-reads another's. Older ones are removed after a day. Undefined when it could not be written.
+   * The workers' `--settings` files, Chat here and terminal alike: only a path goes on a command line (SA-438).
    */
-  const workerSettingsFile = async (json: string): Promise<string | undefined> => {
-    const storage = context.globalStorageUri?.fsPath;
-    if (!storage) {
-      return undefined;
-    }
-    const dir = path.join(storage, 'worker-settings');
-    const file = path.join(dir, `settings-${createHash('sha256').update(json).digest('hex').slice(0, 16)}.json`);
-    try {
-      await fs.mkdir(dir, { recursive: true });
-      if (!existsSync(file)) {
-        const tmp = `${file}.${randomBytes(4).toString('hex')}.tmp`;
-        await fs.writeFile(tmp, json, 'utf8');
-        await fs.rename(tmp, file).catch(async (err) => {
-          await fs.rm(tmp, { force: true });
-          if (!existsSync(file)) {
-            throw err;
-          }
-        });
-      }
-      const now = new Date();
-      await fs.utimes(file, now, now);
-      const cutoff = Date.now() - 24 * 3600_000;
-      for (const name of await fs.readdir(dir).catch(() => [] as string[])) {
-        const p = path.join(dir, name);
-        if (p !== file && (statSync(p, { throwIfNoEntry: false })?.mtimeMs ?? Infinity) < cutoff) {
-          await fs.rm(p, { force: true }).catch(() => undefined);
-        }
-      }
-      return file;
-    } catch (err) {
-      logChat(`Start a worker: the settings file could not be written: ${(err as Error).message}`);
-      return undefined;
-    }
-  };
+  const workerFiles = new WorkerSettingsFiles(context.globalStorageUri && path.join(context.globalStorageUri.fsPath, 'worker-settings'), logChat);
   const workerHost = agentVaultHost;
   const workers = new WorkerStarter({
     fresh: async (key) => {
@@ -1023,12 +990,16 @@ export function activate(context: vscode.ExtensionContext): void {
     git: (args, cwd) =>
       new Promise((resolve, reject) =>
         execFile('git', args, { cwd, timeout: 30_000, windowsHide: true }, (err, stdout, stderr) =>
-          err ? reject(new Error(String(stderr || err.message).trim())) : resolve(stdout),
+          // git missing or not runnable (ENOENT, EACCES) is told apart from git refusing the folder (SA-438).
+          err
+            ? reject(Object.assign(new Error(String(stderr || err.message).trim()), typeof err.code === 'string' ? { notRun: true } : {}))
+            : resolve(stdout),
         ),
       ),
     start: async (how, opts) => {
       if (how === 'chatHere') {
-        const sent = await transcripts.openNew(opts.cwd, opts.agent, opts.prompt, false, opts.name, 'claude', opts.settings);
+        // The tab holds its settings file for its whole life, and lets go of it when it closes.
+        const sent = await transcripts.openNew(opts.cwd, opts.agent, opts.prompt, false, opts.name, 'claude', workerFiles.handle(opts.settings));
         if (sent !== 'sent') {
           vscode.window.showWarningMessage(
             sent === 'unsent'
@@ -1038,17 +1009,24 @@ export function activate(context: vscode.ExtensionContext): void {
         }
         return sent === 'sent';
       }
-      const json = opts.settings();
-      const settingsFile = json ? await workerSettingsFile(json) : undefined;
+      // The terminal holds its settings file until it closes.
+      const settings = workerFiles.handle(opts.settings);
       const [shellPath, ...shellArgs] = claudeCommandParts();
       const vaultArgs = await vaultTerminalArgs();
       // `--mcp-config` is variadic, so `--settings` (one value) follows it before any other option, never the prompt.
-      const lead = [...vaultArgs.lead, ...(settingsFile ? ['--settings', settingsFile] : [])];
+      const lead = [...vaultArgs.lead, ...settings.args()];
       const terminal = vscode.window.createTerminal({
         ...claudeTerminalOptions(`Claude Code · ${opts.name.slice(0, 40)}`, opts.cwd),
         shellPath,
         shellArgs: [...shellArgs, ...claudeNewSessionArgs({ agent: opts.agent }, opts.name, opts.prompt, lead, vaultArgs.sessionId)],
       });
+      const closed = vscode.window.onDidCloseTerminal((t) => {
+        if (t === terminal) {
+          settings.dispose();
+          closed.dispose();
+        }
+      });
+      context.subscriptions.push(closed);
       terminal.show();
       return true;
     },

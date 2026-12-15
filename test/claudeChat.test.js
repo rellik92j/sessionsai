@@ -681,6 +681,34 @@ test('startArgs go first on every start, asked again each time, and init reports
   await chat.end(50);
 });
 
+test("a worker tab's settings reach the process as a file's path: neither the arguments nor the log carry them (SA-438)", async () => {
+  const { WorkerSettingsFiles } = require('../out/vaultWorkerFiles');
+  const os = require('os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'worker-chat-'));
+  try {
+    const secret = 'synthetic-secret-in-settings-local';
+    const settings = JSON.stringify({ env: { TOKEN: secret }, hooks: { SessionStart: [{ hooks: [{ type: 'command', command: 'node "C:/x.js"' }] }] } });
+    const handle = new WorkerSettingsFiles(path.join(dir, 'worker-settings'), () => undefined).handle(() => settings);
+    const { chat, spawns, logs } = makeChat({ sessionId: undefined, mode: 'acceptEdits', startArgs: () => handle.args() });
+    chat.send('Say ok.');
+    await tick();
+    const args = spawns[0].args;
+    assert.equal(args[0], '--settings');
+    assert.equal(fs.readFileSync(args[1], 'utf8'), settings);
+    assert.ok(!args.some((a) => a.includes(secret) || a.includes('SessionStart')), 'the settings are in the arguments');
+    const started = logs.filter((l) => l.startsWith('Starting:'));
+    assert.equal(started.length, 1);
+    assert.ok(started[0].includes(args[1]), 'the log line names the file');
+    assert.ok(!logs.join('\n').includes(secret) && !logs.join('\n').includes('SessionStart'), 'the settings are in the log');
+    spawns[0].child.say(result());
+    await tick();
+    await chat.end(50);
+    handle.dispose();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
 test('a new session whose first init names no usable id keeps starting new ones, and is never told an unsafe id', async () => {
   const ids = [];
   const { chat, spawns } = makeChat({ sessionId: undefined, onSessionId: (id) => ids.push(id) });

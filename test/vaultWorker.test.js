@@ -172,11 +172,12 @@ function harness(opts = {}) {
     isDirectory: (p) => (opts.dirs ?? [REPO]).includes(p),
     readFile: (p) => files[p],
     folderCandidates: () => opts.candidates ?? [],
-    agents: async () => opts.agents ?? [{ name: 'demo-worker', scope: 'project' }, { name: 'reviewer', scope: 'project' }],
+    agents: async (folder) => ((calls.agentsFor = [...(calls.agentsFor ?? []), folder]), opts.agents) ?? [{ name: 'demo-worker', scope: 'project' }, { name: 'reviewer', scope: 'project' }],
     git: async (args, cwd) => {
       calls.git.push({ args, cwd });
       if (opts.notGit && args[0] === 'rev-parse') throw new Error('not a git repository');
-      return args[0] === 'rev-parse' ? `${REPO}\n` : '';
+      if (opts.noGit) throw Object.assign(new Error('spawn git ENOENT'), { notRun: true });
+      return args[0] === 'rev-parse' ? (opts.revParse ?? `${path.join(REPO, '.git')}\n${cwd}\n`) : '';
     },
     start: async (how, o) => {
       calls.start.push({ how, ...o, settingsJson: o.settings() });
@@ -208,7 +209,7 @@ test('a ready item with a remembered folder and agent starts in a new worktree w
   assert.equal(await starter.start('DEMO-2'), true);
   const wt = path.join(REPO, '.claude', 'worktrees', 'worker-demo-2-abc123');
   assert.deepEqual(calls.git, [
-    { args: ['rev-parse', '--show-toplevel'], cwd: REPO },
+    { args: ['rev-parse', '--path-format=absolute', '--git-common-dir', '--show-toplevel'], cwd: REPO },
     { args: ['worktree', 'add', '--detach', wt, 'HEAD'], cwd: REPO },
   ]);
   assert.equal(calls.start.length, 1);
@@ -242,7 +243,8 @@ test('an item claimed while the pickers were open is refused at the second read'
   assert.equal(await starter.start('DEMO-2'), false);
   assert.equal(reads, 2);
   assert.match(calls.warn[0], /assigned to ext-worker@fast/);
-  assert.equal(calls.git.length, 0, 'no worktree for a lost race');
+  assert.ok(!calls.git.some((g) => g.args[0] === 'worktree'), 'no worktree for a lost race');
+  assert.equal(calls.start.length, 0);
 });
 
 test('a second start within 15 minutes asks first', async () => {
@@ -306,6 +308,30 @@ test('a folder that is not a git repo: Cancel starts nothing; Start in the Folde
   assert.equal(await h.starter.start('DEMO-2'), true);
   assert.equal(h.calls.start[0].cwd, REPO);
   assert.equal(h.calls.start[0].settingsJson, undefined, 'the folder loads its own settings');
+});
+
+test('a folder that is itself a worktree: the new worktree, the agents and the settings come from the main checkout', async () => {
+  const other = path.join(REPO, '.claude', 'worktrees', 'worker-old');
+  const { starter, calls } = harness({
+    settings: { projects: { DEMO: { folder: other, agent: 'demo-worker' } } },
+    dirs: [REPO, other],
+    revParse: `${path.join(REPO, '.git')}\n${other}\n`,
+  });
+  assert.equal(await starter.start('DEMO-2'), true);
+  assert.deepEqual(calls.agentsFor, [REPO]);
+  assert.equal(calls.git[1].cwd, REPO);
+  assert.equal(calls.start[0].cwd, path.join(REPO, '.claude', 'worktrees', 'worker-demo-2-abc123'));
+  assert.ok(calls.start[0].settingsJson, "the main checkout's settings are passed");
+});
+
+test('git that cannot be run is told apart from a folder that is not a repo', async () => {
+  let h = harness({ noGit: true });
+  assert.equal(await h.starter.start('DEMO-2'), false);
+  assert.match(h.calls.ask[0].message, /git could not be run \(spawn git ENOENT\)/);
+  assert.doesNotMatch(h.calls.ask[0].message, /not a git repo/);
+  h = harness({ notGit: true });
+  assert.equal(await h.starter.start('DEMO-2'), false);
+  assert.match(h.calls.ask[0].message, /is not a git repo/);
 });
 
 test('worktrees off: the worker starts in the folder, with no git and no settings passed', async () => {

@@ -938,6 +938,8 @@ function startWorkerScenarios() {
           // `--mcp-config` first, since it is variadic; `--settings` right after it, before chatArgs' first option.
           assert(args[0] === '--mcp-config' && args[2] === '--settings' && args[4] === '-p', `the arguments were ${JSON.stringify(args.map((a) => a.slice(0, 40)))}`);
           assertVaultEntry(ev.mcpConfig, vaultDir(ctx.s), 'the worker');
+          // A file's path, never the settings themselves, which the "Starting:" log line would show.
+          assert(/settings-[0-9a-f]{16}\.json$/.test(args[3] ?? ''), `--settings is not a settings file: ${String(args[3]).slice(0, 60)}`);
           assertSettings(args[3], 'the worker');
           assert(args[args.indexOf('--agent') + 1] === WORKER_AGENT, `--agent was ${args[args.indexOf('--agent') + 1]}`);
           assert(args[args.indexOf('--name') + 1] === 'DEMO-5 worker: E2E vault urgent ready bug', `--name was ${args[args.indexOf('--name') + 1]}`);

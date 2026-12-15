@@ -173,6 +173,7 @@ import { spendLimit, SpendView, spendView } from './apiSpend';
 import { openTextDiff } from './textDiff';
 import { filePathOf } from './tools';
 import { AGENT_VAULT_SERVER, copilotAgentVaultStatus, copilotMcpConfigArgs, embedVersionLabel, mcpConfigArgs, VaultServerRecord } from './vaultServer';
+import type { WorkerSettingsHandle } from './vaultWorkerFiles';
 import { LatestHandoff, SessionChip, VAULT_STATUS_ICONS, vaultStatusWord } from './vaultSessionLinks';
 import { OPEN_VAULT_ITEM_COMMAND as OPEN_VAULT_ITEM } from './vaultView';
 import { SESSION_VAULT_ITEM_COMMAND } from './sidebarView';
@@ -371,10 +372,11 @@ interface TranscriptTab {
   /** The stand-in's key, for the first page drawn after adopt, so the page carries over what was typed in its box. */
   adoptedFrom?: string;
   /**
-   * A worker's tab (SA-438): the `--settings` JSON each of its Claude Code processes gets, built fresh at every start
-   * (the repo's `.claude` settings, which a worktree does not load itself). Kept for the tab's life, in memory only.
+   * A worker's tab (SA-438): the `--settings <file>` each of its Claude Code processes gets, the repo's `.claude`
+   * settings (which a worktree does not load itself) written again at every start. Only the file's path goes on the
+   * command line, so the settings never reach the "Starting:" log line. Held for the tab's life, in memory only.
    */
-  workerSettings?: () => string | undefined;
+  workerSettings?: WorkerSettingsHandle;
 }
 
 /** The most image ids one request from the page may name; the page asks for what has come into view. */
@@ -2475,7 +2477,7 @@ export class TranscriptPanels {
     oneClick = false,
     name?: string,
     source: 'claude' | 'copilot-cli' = 'claude',
-    workerSettings?: () => string | undefined,
+    workerSettings?: WorkerSettingsHandle,
   ): Promise<'sent' | 'unsent' | 'closed'> {
     const tab = this.create({ ...draftSession(cwd, undefined, source), agent, ...(name ? { title: name } : {}) }, [], false);
     tab.draft = { cwd, agent, ...(oneClick ? { oneClick } : {}), ...(name ? { name } : {}) };
@@ -2571,6 +2573,8 @@ export class TranscriptPanels {
     }
     panel.onDidDispose(() => {
       tab.disposed = true;
+      // A worker's tab lets go of its settings file (SA-438), which a later cleanup may then remove.
+      tab.workerSettings?.dispose();
       this.setFocused(tab, false);
       tab.watcher?.disposable.dispose();
       tab.watcher = undefined;
@@ -3363,9 +3367,8 @@ export class TranscriptPanels {
                 if (inline && id) {
                   this.hooks.vaultServer?.record(id, { ...inline.record, status: undefined });
                 }
-                // A worker's tab (SA-438): its repo's settings, read again for each process. `--settings` takes one value.
-                const settings = tab.workerSettings?.();
-                return [...(inline ? mcpConfigArgs(inline.json) : []), ...(settings ? ['--settings', settings] : [])];
+                // A worker's tab (SA-438): its repo's settings, written again for each process, as a file's path.
+                return [...(inline ? mcpConfigArgs(inline.json) : []), ...(tab.workerSettings?.args() ?? [])];
               },
               onInit: (init) => {
                 if (!vaultStart || !init.agentVault) {

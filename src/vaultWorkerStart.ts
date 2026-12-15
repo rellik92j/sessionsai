@@ -149,8 +149,15 @@ export class WorkerStarter {
       }
     }
 
+    // The repo: the main checkout, even for a folder that is itself a worktree, so agents, settings and the new
+    // worktree all come from it. Asked here, before anything else is, when the folder is not a repo.
+    const where = await this.repoOf(folder, settings.worktree);
+    if (!where) {
+      return false;
+    }
+
     // The agent: the setting's when the folder has it, else picked.
-    const agents = await d.agents(folder);
+    const agents = await d.agents(where.repo);
     const names = agents.map((a) => a.name);
     let agent: string | undefined;
     let agentFromSetting = false;
@@ -200,8 +207,8 @@ export class WorkerStarter {
       return false;
     }
 
-    const where = await this.workFolder(key, folder, settings.worktree);
-    if (!where) {
+    const cwd = where.worktree ? await this.makeWorktree(key, where.repo) : where.repo;
+    if (!cwd) {
       return false;
     }
     const settingsDir = path.join(where.repo, '.claude');
@@ -221,11 +228,11 @@ export class WorkerStarter {
       return mergeSettings(read('settings.json'), read('settings.local.json'));
     };
     // In the repo itself Claude Code reads its own settings; only a worktree needs them passed.
-    const carry = where.cwd !== where.repo;
+    const carry = cwd !== where.repo;
     const relative = carry ? relativeHookCommands(merged()) : [];
     const how = settings.startIn;
     const ok = await d.start(how, {
-      cwd: where.cwd,
+      cwd,
       agent,
       prompt: workerPrompt(key, item.summary, !!agent),
       name: workerName(key, item.summary),
@@ -241,8 +248,8 @@ export class WorkerStarter {
       return false;
     }
     this.starts.set(key, d.now());
-    d.record?.({ event: 'vault-start-worker', key, how, cwd: where.cwd, agent: agent ?? null });
-    const parts = [`Started a worker on ${key}${agent ? ` as ${agent}` : ''}${how === 'terminal' ? ' in a terminal' : ''}, in ${where.cwd}.`];
+    d.record?.({ event: 'vault-start-worker', key, how, cwd, agent: agent ?? null });
+    const parts = [`Started a worker on ${key}${agent ? ` as ${agent}` : ''}${how === 'terminal' ? ' in a terminal' : ''}, in ${cwd}.`];
     if (relative.length) {
       parts.push(`${relative.length === 1 ? 'A hook' : `${relative.length} hooks`} in ${settingsDir} with a relative command won't run there.`);
     }
@@ -285,27 +292,40 @@ export class WorkerStarter {
   }
 
   /**
-   * Where the session runs: a new worktree of `folder`'s repo under `<repo>/.claude/worktrees/`, on a detached HEAD the
-   * worker branches from; or the folder itself when worktrees are off, or when the user chooses it for a folder that is
-   * not a git repo. Undefined when cancelled or when the worktree could not be made.
+   * The repo a worker for `folder` belongs to, and whether it gets a worktree. With worktrees on, the main checkout,
+   * found with `--git-common-dir`, so a folder that is itself a worktree (a worker's, say) still gives the main
+   * checkout: the new worktree goes under its `.claude/worktrees/`, and its settings and agents are read. When git
+   * cannot be run, or the folder is not a repo, the user may start in the folder itself; undefined when cancelled.
    */
-  private async workFolder(key: string, folder: string, worktree: boolean): Promise<{ cwd: string; repo: string } | undefined> {
+  private async repoOf(folder: string, worktree: boolean): Promise<{ repo: string; worktree: boolean } | undefined> {
     const d = this.deps;
     if (!worktree) {
-      return { cwd: folder, repo: folder };
+      return { repo: folder, worktree: false };
     }
-    let repo: string;
+    let out: string;
     try {
-      repo = path.resolve((await d.git(['rev-parse', '--show-toplevel'], folder)).trim());
-    } catch {
+      out = await d.git(['rev-parse', '--path-format=absolute', '--git-common-dir', '--show-toplevel'], folder);
+    } catch (err) {
       const HERE = 'Start in the Folder Itself';
+      const notRun = !!(err as { notRun?: unknown })?.notRun;
       const choice = await d.ask(
-        `${folder} is not a git repo, so SessionsAI cannot make the worker a worktree of its own.`,
+        notRun
+          ? `git could not be run (${message(err)}), so SessionsAI cannot make the worker a worktree of its own. Is git installed and on the PATH?`
+          : `${folder} is not a git repo, so SessionsAI cannot make the worker a worktree of its own.`,
         'A worker that branches would then work in this folder directly.',
         [HERE],
       );
-      return choice === HERE ? { cwd: folder, repo: folder } : undefined;
+      return choice === HERE ? { repo: folder, worktree: false } : undefined;
     }
+    const [common, top] = out.split(/\r?\n/).map((l) => l.trim());
+    // A normal repo's common dir is `<main checkout>/.git`; a bare one's is the repo itself, so the top level it is.
+    const repo = common && path.basename(common) === '.git' ? path.dirname(common) : top;
+    return { repo: path.resolve(repo || folder), worktree: true };
+  }
+
+  /** A new worktree of `repo` under its `.claude/worktrees/`, on a detached HEAD the worker branches from; undefined on failure. */
+  private async makeWorktree(key: string, repo: string): Promise<string | undefined> {
+    const d = this.deps;
     const dir = path.join(repo, '.claude', 'worktrees', worktreeName(key, d.randomHex()));
     try {
       await d.git(['worktree', 'add', '--detach', dir, 'HEAD'], repo);
@@ -314,6 +334,6 @@ export class WorkerStarter {
       d.warn(`Could not make a worktree for the worker on ${key}: ${message(err)}`);
       return undefined;
     }
-    return { cwd: dir, repo };
+    return dir;
   }
 }
