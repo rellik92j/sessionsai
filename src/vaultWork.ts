@@ -103,7 +103,8 @@ export class VaultCalls {
 
   /**
    * One vault call by its id, its short tool name (`vaultToolName`, `copilotVaultToolName`) and its arguments. A call
-   * already waiting or already settled under this id is left as it is, so a call a log announces twice counts once.
+   * already waiting, or one that already went through, under this id is left as it is, so a call a log announces twice
+   * counts once.
    */
   add(id: unknown, tool: string | undefined, input: any, at: number | undefined, run?: string): void {
     if (!tool || typeof id !== 'string' || !input || typeof input !== 'object' || Array.isArray(input) || this.pending.has(id) || this.settled.has(id)) {
@@ -131,10 +132,12 @@ export class VaultCalls {
       return;
     }
     this.pending.delete(id as string);
-    this.settled.add(id as string);
+    // Only a call that went through is settled: one whose result was an error can come back (a resumed log repeats
+    // the tool_use id with a later result) and still count.
     if (!ok) {
       return;
     }
+    this.settled.add(id as string);
     for (const key of p.keys) {
       const id = `${key}\0${p.run ?? ''}\0${p.name ?? ''}`;
       const w = this.found.get(id);

@@ -115,6 +115,26 @@ test('add and settle: a call counts once however often it is announced, and a re
   assert.deepEqual(calls.done(), [{ key: 'XY-1', name: 'w@b', branch: 'b', claim: true, at: 1, n: 1 }]);
 });
 
+test('a call whose result was an error still counts once when it comes back with a good result', () => {
+  // A resumed Claude Code log can repeat a tool_use id with a later result.
+  const claude = new VaultCalls();
+  const part = { id: 't1', name: 'mcp__agent-vault__vault_claim', input: { key: 'XY-1', agent: 'w@b' } };
+  claude.call(part, 1);
+  claude.result({ tool_use_id: 't1', is_error: true });
+  claude.call(part, 2);
+  claude.result({ tool_use_id: 't1', content: '{}' });
+  claude.call(part, 3);
+  claude.result({ tool_use_id: 't1', content: '{}' });
+  assert.deepEqual(claude.done(), [{ key: 'XY-1', name: 'w@b', branch: 'b', claim: true, at: 2, n: 1 }]);
+  // The same through add and settle.
+  const copilot = new VaultCalls();
+  copilot.add('c1', 'claim', { key: 'XY-2', agent: 'w@b' }, 1);
+  copilot.settle('c1', false);
+  copilot.add('c1', 'claim', { key: 'XY-2', agent: 'w@b' }, 2);
+  copilot.settle('c1', true);
+  assert.deepEqual(copilot.done(), [{ key: 'XY-2', name: 'w@b', branch: 'b', claim: true, at: 2, n: 1 }]);
+});
+
 const item = (key, more = {}) => ({ key, status: 'todo', summary: `Synthetic ${key}`, type: 'task', ...more });
 
 test("through SA-437's matching, the session owns its branch's item and the run owns its own", () => {
