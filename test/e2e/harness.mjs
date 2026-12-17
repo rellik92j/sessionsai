@@ -16,6 +16,8 @@ export const OUT = path.join(ROOT, '.e2e-out');
 const STAND_IN = path.join(ROOT, 'test', 'e2e', 'stand-in-claude.mjs');
 /** Stands in for one Copilot CLI turn in Chat here (SESSIONSAI_E2E_COPILOT). */
 const STAND_IN_COPILOT = path.join(ROOT, 'test', 'e2e', 'stand-in-copilot.mjs');
+/** Stands in for gh when a worker worktree's branch is checked for an open PR (SESSIONSAI_E2E_GH, SA-459). */
+const STAND_IN_GH = path.join(ROOT, 'test', 'e2e', 'stand-in-gh.mjs');
 /** Stands in for the Claude Code extension, so "Open in Claude Code Chat" is offered; it only records being asked. */
 const CLAUDE_CODE_STUB = path.join(ROOT, 'test', 'e2e', 'claude-code-stub');
 
@@ -66,6 +68,8 @@ export function makeSandbox(sessions) {
     work: path.join(dir, 'work', 'demo'),
     bin: path.join(dir, 'bin'),
     events: path.join(dir, 'events.jsonl'),
+    // The branches the stand-in gh says have an open PR: a JSON list a scenario writes (SA-459).
+    ghOpen: path.join(dir, 'gh-open-prs.json'),
     // Stands in for the system's managed settings folder (SA-236): empty, so there are none, unless a scenario writes one.
     managed: path.join(dir, 'managed-settings'),
   };
@@ -247,6 +251,8 @@ function vscodeEnv(s) {
     COPILOT_HOME: s.copilot,
     SESSIONSAI_E2E_CLAUDE: STAND_IN,
     SESSIONSAI_E2E_COPILOT: STAND_IN_COPILOT,
+    SESSIONSAI_E2E_GH: STAND_IN_GH,
+    SESSIONSAI_E2E_GH_OPEN: s.ghOpen,
     SESSIONSAI_E2E_EVENTS: s.events,
     // Reveal Log appends a `reveal-log` line here instead of opening the system's file manager.
     SESSIONSAI_E2E_REVEAL: s.events,

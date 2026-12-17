@@ -52,6 +52,8 @@ import {
 import { threshold, WORKER_USAGE_MAX_AGE_MS, WORKER_USAGE_WARN_DEFAULTS } from './workerUsageGate';
 import { WorkerSettingsFiles } from './vaultWorkerFiles';
 import { WorkerStarter } from './vaultWorkerStart';
+import { discardUnusedWorktree } from './workerWorktrees';
+import { registerWorkerWorktrees } from './workerWorktreesWiring';
 import { OPEN_VAULT_ITEM_COMMAND, revealVaultViewOnFirstFolder, VaultView } from './vaultView';
 import { terminalCommandParts } from './terminalCommand';
 import { keptWarmStatus, keptWarmSummary } from './keepWarmView';
@@ -957,6 +959,27 @@ export function activate(context: vscode.ExtensionContext): void {
    */
   const workerFiles = new WorkerSettingsFiles(context.globalStorageUri && path.join(context.globalStorageUri.fsPath, 'worker-settings'), logChat);
   const workerHost = agentVaultHost;
+  /** git for the workers' worktrees, with no shell. */
+  const workerGit = (args: string[], cwd: string): Promise<string> =>
+    new Promise((resolve, reject) =>
+      execFile('git', args, { cwd, timeout: 30_000, windowsHide: true, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) =>
+        // git missing or not runnable (ENOENT, EACCES) is told apart from git refusing the folder (SA-438).
+        err
+          ? reject(Object.assign(new Error(String(stderr || err.message).trim()), typeof err.code === 'string' ? { notRun: true, code: err.code } : {}))
+          : resolve(stdout),
+      ),
+    );
+  // The worktrees it makes, offered for removal once their items close, and the settings files' sweep (SA-459).
+  const worktreeCleaner = registerWorkerWorktrees(context, {
+    host: workerHost,
+    git: workerGit,
+    openFolders: () => transcripts.openFolders(),
+    sessions: () => model.allSessions.map((s) => ({ folder: projectPath(s), lastTime: sortTime(s) })),
+    sweep: () => workerFiles.sweep(),
+    config,
+    log: logChat,
+    record: e2eRecord,
+  });
   const workers = new WorkerStarter({
     fresh: async (key) => {
       const { item } = await workerHost.fresh(key);
@@ -1008,15 +1031,7 @@ export function activate(context: vscode.ExtensionContext): void {
       return [...out, ...linked.slice(0, 20)];
     },
     agents: (folder) => agentsIn(folder),
-    git: (args, cwd) =>
-      new Promise((resolve, reject) =>
-        execFile('git', args, { cwd, timeout: 30_000, windowsHide: true }, (err, stdout, stderr) =>
-          // git missing or not runnable (ENOENT, EACCES) is told apart from git refusing the folder (SA-438).
-          err
-            ? reject(Object.assign(new Error(String(stderr || err.message).trim()), typeof err.code === 'string' ? { notRun: true } : {}))
-            : resolve(stdout),
-        ),
-      ),
+    git: workerGit,
     start: async (how, opts) => {
       if (how === 'chatHere') {
         // The tab holds its settings file for its whole life, and lets go of it when it closes.
@@ -1028,7 +1043,7 @@ export function activate(context: vscode.ExtensionContext): void {
               : 'The new tab closed before the worker started, so no session was started.',
           );
         }
-        return sent === 'sent';
+        return sent === 'sent' ? true : sent === 'closed' ? 'closed' : false;
       }
       // The terminal holds its settings file until it closes.
       const settings = workerFiles.handle(opts.settings);
@@ -1061,6 +1076,8 @@ export function activate(context: vscode.ExtensionContext): void {
     now: () => Date.now(),
     randomHex: () => randomBytes(3).toString('hex'),
     record: e2eRecord,
+    worktreeMade: (rec) => worktreeCleaner.add({ ...rec, createdAt: Date.now() }),
+    discardWorktree: (repo, dir) => discardUnusedWorktree(repo, dir, workerGit),
   });
 
   /**

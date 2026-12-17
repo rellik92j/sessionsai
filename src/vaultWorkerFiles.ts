@@ -65,7 +65,7 @@ export class WorkerSettingsFiles {
       this.log(`Start a worker: the settings file could not be written: ${(err as Error).message}`);
       return undefined;
     }
-    this.prune(file);
+    this.sweep(file);
     return file;
   }
 
@@ -115,8 +115,11 @@ export class WorkerSettingsFiles {
     };
   }
 
-  /** Removes this module's files older than a day that nothing here holds, and touches the held ones. */
-  private prune(keep: string): void {
+  /**
+   * Removes this module's files older than a day that nothing here holds, and touches the held ones, so another
+   * window's sweep spares them. Run at each write, and on a timer (SA-459), so the files go even when no worker starts.
+   */
+  sweep(keep?: string): void {
     if (!this.dir) {
       return;
     }
