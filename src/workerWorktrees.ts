@@ -161,27 +161,51 @@ export async function checkWorktree(rec: WorkerWorktreeRecord, d: WorktreeCheckD
   const branch = listed.branch;
   try {
     if (branch) {
+      // The names a PR from it could have as its head: the branch's own, when a remote has it
+      // (`refs/remotes/<remote>/<branch>`; a remote's name may hold a slash), and its upstream's, which a push such as
+      // `git push -u origin HEAD:other` names differently.
+      const heads = new Set<string>();
       const remotes = (await d.git(['for-each-ref', '--format=%(refname)', 'refs/remotes'], rec.repo)).split(/\r?\n/).filter(Boolean);
-      // A PR needs the branch on a remote: `refs/remotes/<remote>/<branch>` (a remote's name may hold a slash).
       if (remotes.some((r) => r.endsWith(`/${branch}`))) {
+        heads.add(branch);
+      }
+      const [upstream = '', remote = ''] = (await d.git(['for-each-ref', '--format=%(upstream) %(upstream:remotename)', `refs/heads/${branch}`], rec.repo)).trim().split(' ');
+      if (upstream.startsWith('refs/remotes/')) {
+        const prefix = `refs/remotes/${remote}/`;
+        // An upstream on a remote whose name can't be told from the ref: can't tell which branch, so it is kept.
+        if (!remote || !upstream.startsWith(prefix) || upstream.length === prefix.length) {
+          return { remove: false, reason: `could not tell which branch ${branch}'s upstream ${upstream} is, to check it for an open PR`, status };
+        }
+        heads.add(upstream.slice(prefix.length));
+      }
+      for (const head of heads) {
         let open: unknown;
         try {
-          open = JSON.parse(await d.gh(['pr', 'list', '--head', branch, '--state', 'open', '--json', 'number'], rec.path));
+          open = JSON.parse(await d.gh(['pr', 'list', '--head', head, '--state', 'open', '--json', 'number'], rec.path));
         } catch (err) {
-          return { remove: false, reason: `could not check for an open PR on ${branch} (${firstLine(err)})`, status };
+          return { remove: false, reason: `could not check for an open PR on ${head} (${firstLine(err)})`, status };
         }
         if (!Array.isArray(open)) {
-          return { remove: false, reason: `could not check for an open PR on ${branch} (gh gave no list)`, status };
+          return { remove: false, reason: `could not check for an open PR on ${head} (gh gave no list)`, status };
         }
         if (open.length) {
-          return { remove: false, reason: `${branch} has an open PR`, status };
+          return { remove: false, reason: `${head} has an open PR`, status };
         }
       }
     }
-    // Commits of its HEAD that no remote and no other local branch has (the worktree's own branch is kept when it goes,
-    // but it is left out here, as in scripts/prune-worktrees.mjs), and whose subject no remote has either (squash and
-    // rebase merges give new hashes).
-    const own = await d.git(['rev-list', '--no-merges', '--format=%s', 'HEAD', '--not', '--remotes', ...(branch ? [`--exclude=refs/heads/${branch}`] : []), '--branches'], rec.path);
+    if (!branch) {
+      // A detached HEAD: once the worktree goes, nothing but its own reflog held a commit that no branch, remote branch
+      // or tag has, so any such commit keeps it, whatever its subject.
+      const loose = (await d.git(['rev-list', 'HEAD', '--not', '--branches', '--remotes', '--tags'], rec.path)).split(/\r?\n/).filter(Boolean);
+      if (loose.length) {
+        return { remove: false, reason: `${loose.length === 1 ? 'a commit' : `${loose.length} commits`} on its detached HEAD that no branch, remote or tag has`, status };
+      }
+      return { remove: true, status };
+    }
+    // On a branch, which is kept when the worktree goes: commits that no remote and no other local branch has (its own
+    // branch left out, as in scripts/prune-worktrees.mjs), and whose subject no remote has either (squash and rebase
+    // merges give new hashes).
+    const own = await d.git(['rev-list', '--no-merges', '--format=%s', 'HEAD', '--not', '--remotes', `--exclude=refs/heads/${branch}`, '--branches'], rec.path);
     const subjects = own.split(/\r?\n/).filter((l) => l && !/^commit [0-9a-f]{40,64}$/.test(l));
     if (subjects.length) {
       const merged = new Set((await d.git(['log', '--no-merges', '--format=%s', '--remotes'], rec.repo)).split(/\r?\n/).filter(Boolean));
@@ -193,7 +217,7 @@ export async function checkWorktree(rec: WorkerWorktreeRecord, d: WorktreeCheckD
   } catch (err) {
     return { remove: false, reason: `git could not check its commits (${firstLine(err)})`, status };
   }
-  return { remove: true, status, ...(branch ? { branch } : {}) };
+  return { remove: true, status, branch };
 }
 
 /** An error from `git worktree remove` that is about a path too long to delete, and nothing else. */
@@ -291,6 +315,8 @@ export class WorkerWorktreeCleaner {
   /** Worktrees the toast has offered in this window: each is offered once. */
   private readonly offered = new Set<string>();
   private busy = false;
+  /** The closed items of a change that came while a pass ran: looked at once that pass is done. */
+  private pending: ReadonlySet<string> | undefined;
 
   constructor(private readonly d: CleanerDeps) {}
 
@@ -321,11 +347,16 @@ export class WorkerWorktreeCleaner {
    * now done or disregarded, from the snapshot the vault last sent, so only their worktrees are checked.
    */
   async offer(closedKeys: ReadonlySet<string>): Promise<void> {
-    if (this.busy || !this.d.offerOn()) {
+    if (this.busy) {
+      this.pending = closedKeys;
+      return;
+    }
+    if (!this.d.offerOn()) {
       return;
     }
     const candidates = this.d.records().filter((r) => closedKeys.has(r.key) && !this.offered.has(norm(r.path)));
     if (!candidates.length) {
+      this.d.record?.({ event: 'vault-worker-worktree-offer-pass', checked: [], offered: [] });
       return;
     }
     this.busy = true;
@@ -335,11 +366,18 @@ export class WorkerWorktreeCleaner {
     } finally {
       this.busy = false;
     }
-    if (!ready.length) {
-      return;
-    }
+    // e2e: that the pass ran, which worktrees it looked at and which it offers, so a scenario can tell "not offered".
+    this.d.record?.({ event: 'vault-worker-worktree-offer-pass', checked: candidates.map((r) => r.key), offered: ready.map((r) => r.rec.key) });
     for (const r of ready) {
       this.offered.add(norm(r.rec.path));
+    }
+    const next = this.pending;
+    this.pending = undefined;
+    if (next) {
+      void this.offer(next);
+    }
+    if (!ready.length) {
+      return;
     }
     const names = ready.map((r) => `${r.rec.key} (${statusWord(r.verdict.status)})`);
     const message =

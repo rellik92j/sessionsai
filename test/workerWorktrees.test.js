@@ -54,7 +54,8 @@ function deps(o = {}) {
         return o.listing ?? listing(o);
       }
       if (a === 'status --porcelain') return o.status ?? '';
-      if (a.startsWith('for-each-ref')) return (o.remotes ?? ['refs/remotes/origin/main']).join('\n');
+      if (a === 'for-each-ref --format=%(refname) refs/remotes') return (o.remotes ?? ['refs/remotes/origin/main']).join('\n');
+      if (a.startsWith('for-each-ref --format=%(upstream) %(upstream:remotename) refs/heads/')) return o.upstream ?? ' ';
       if (args[0] === 'rev-list' && args.includes('--format=%s')) return (o.own ?? []).map((s) => `commit ${'b'.repeat(40)}\n${s}`).join('\n');
       if (args[0] === 'rev-list') return o.unreferenced ?? '';
       if (args[0] === 'log') return (o.merged ?? []).join('\n');
@@ -188,15 +189,60 @@ test('an open PR keeps it; gh failing or timing out keeps it; a branch on no rem
   assert.equal((await checkWorktree(REC, d)).remove, true);
 });
 
-test('commits no remote or other branch has keep it, unless a remote has the same subject', async () => {
-  await keep({ own: ['Synthetic unpushed work'] }, /a commit on no remote and no other branch, such as "Synthetic unpushed work"/);
-  await keep({ own: ['One', 'Two'], merged: ['One'] }, /a commit on no remote.*"Two"/);
-  await keep({ own: ['One', 'Two'] }, /2 commits/);
+test('on a branch: commits no remote or other branch has keep it, unless a remote has the same subject', async () => {
+  const onBranch = { branch: 'feat-x' };
+  await keep({ ...onBranch, own: ['Synthetic unpushed work'] }, /a commit on no remote and no other branch, such as "Synthetic unpushed work"/);
+  await keep({ ...onBranch, own: ['One', 'Two'], merged: ['One'] }, /a commit on no remote.*"Two"/);
+  await keep({ ...onBranch, own: ['One', 'Two'] }, /2 commits/);
   const { d, calls } = deps({ branch: 'feat-x', own: ['Squashed in'], merged: ['Squashed in'] });
   assert.equal((await checkWorktree(REC, d)).remove, true);
   const revList = calls.git.find((c) => c.args[0] === 'rev-list');
   assert.deepEqual(revList.args, ['rev-list', '--no-merges', '--format=%s', 'HEAD', '--not', '--remotes', '--exclude=refs/heads/feat-x', '--branches']);
   assert.equal(revList.cwd, WT);
+});
+
+test('on a detached HEAD, any commit no ref has keeps it, even one whose subject a remote has', async () => {
+  // Removing the worktree drops the reflog that is all that holds it, so no subject matching here.
+  const v = await keep({ unreferenced: `${'c'.repeat(40)}\n`, own: ['wip'], merged: ['wip'] }, /a commit on its detached HEAD that no branch, remote or tag has/);
+  assert.equal(v.status, 'done');
+  await keep({ unreferenced: `${'c'.repeat(40)}\n${'d'.repeat(40)}\n` }, /2 commits on its detached HEAD/);
+  const { d, calls } = deps({ unreferenced: '' });
+  assert.equal((await checkWorktree(REC, d)).remove, true);
+  const revList = calls.git.filter((c) => c.args[0] === 'rev-list');
+  assert.deepEqual(revList.map((c) => c.args), [['rev-list', 'HEAD', '--not', '--branches', '--remotes', '--tags']]);
+  assert.ok(!calls.git.some((c) => c.args[0] === 'log'), 'no subjects are compared for a detached HEAD');
+});
+
+test("gh is asked about the branch's upstream too when it was pushed under another name; an unclear upstream keeps it", async () => {
+  // Pushed as `git push -u origin HEAD:e2e-other`: no refs/remotes/*/feat-x, an upstream of origin/e2e-other.
+  const pushedAs = { branch: 'feat-x', remotes: ['refs/remotes/origin/main', 'refs/remotes/origin/e2e-other'], upstream: 'refs/remotes/origin/e2e-other origin' };
+  let { d, calls } = deps({ ...pushedAs, gh: '[{"number":3}]' });
+  let v = await checkWorktree(REC, d);
+  assert.equal(v.remove, false);
+  assert.match(v.reason, /e2e-other has an open PR/);
+  assert.deepEqual(calls.gh.map((c) => c.args[3]), ['e2e-other']);
+  // Both names when the same-name branch is on a remote too, and a remote with a slash in its name.
+  ({ d, calls } = deps({ branch: 'feat-x', remotes: ['refs/remotes/team/fork/feat-x'], upstream: 'refs/remotes/team/fork/other team/fork', gh: '[]' }));
+  assert.equal((await checkWorktree(REC, d)).remove, true);
+  assert.deepEqual(calls.gh.map((c) => c.args[3]).sort(), ['feat-x', 'other']);
+  // gh failing on the upstream's name keeps it.
+  await keep({ ...pushedAs, ghFails: 'HTTP 502' }, /could not check for an open PR on e2e-other/);
+  // An upstream whose remote can't be told from the ref: kept without asking.
+  ({ d, calls } = deps({ branch: 'feat-x', upstream: 'refs/remotes/origin/x ' }));
+  v = await checkWorktree(REC, d);
+  assert.equal(v.remove, false);
+  assert.match(v.reason, /could not tell which branch feat-x's upstream/);
+  assert.equal(calls.gh.length, 0);
+  // A local upstream (refs/heads/…) can have no PR: not asked.
+  ({ d, calls } = deps({ branch: 'feat-x', upstream: 'refs/heads/main ', ghFails: 'should not run' }));
+  assert.equal((await checkWorktree(REC, d)).remove, true);
+  // for-each-ref failing: kept.
+  ({ d } = deps({ branch: 'feat-x' }));
+  const git = d.git;
+  d.git = async (args, cwd) => (args[0] === 'for-each-ref' && args[2]?.startsWith('refs/heads/') ? Promise.reject(new Error('fatal: bad ref')) : git(args, cwd));
+  v = await checkWorktree(REC, d);
+  assert.equal(v.remove, false);
+  assert.match(v.reason, /git could not check its commits/);
 });
 
 test('removal is git worktree remove with no --force, after a fresh check', async () => {
@@ -317,6 +363,31 @@ test('Remove in the toast removes and drops the record; Don\'t Ask Again turns t
   await t.c.offer(new Set(['DEMO-2']));
   assert.equal(t.calls.offOff, 1);
   assert.equal(t.calls.removed.length, 0);
+});
+
+test('each pass says what it looked at; a change during a pass is looked at once it ends', async () => {
+  const events = [];
+  const t = cleaner();
+  t.c.d.record = (e) => void events.push(e);
+  let release;
+  const gate = new Promise((r) => (release = r));
+  const status = t.c.d.itemStatus;
+  t.c.d.itemStatus = async (k) => (await gate, status(k));
+  const first = t.c.offer(new Set(['DEMO-9']));
+  await first;
+  assert.deepEqual(events.pop(), { event: 'vault-worker-worktree-offer-pass', checked: [], offered: [] });
+  const running = t.c.offer(new Set(['DEMO-2']));
+  // DEMO-2 closes while the pass runs: not dropped.
+  await t.c.offer(new Set(['DEMO-2']));
+  release();
+  await running;
+  await new Promise((r) => setImmediate(r));
+  const passes = events.filter((e) => e.event === 'vault-worker-worktree-offer-pass');
+  assert.deepEqual(passes, [
+    { event: 'vault-worker-worktree-offer-pass', checked: ['DEMO-2'], offered: ['DEMO-2'] },
+    { event: 'vault-worker-worktree-offer-pass', checked: [], offered: [] },
+  ]);
+  assert.equal(t.calls.toast.length, 1);
 });
 
 test('two worktrees are offered in one toast', async () => {

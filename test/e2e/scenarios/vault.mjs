@@ -1193,6 +1193,13 @@ const listsWorktree = (repo, wt) =>
     .split(/\r?\n/)
     .some((l) => l.startsWith('worktree ') && path.resolve(l.slice(9)).toLowerCase() === path.resolve(wt).toLowerCase());
 
+/** Waits for the offer pass that looked at `key`'s worktree after `since`, and checks it offered nothing. */
+async function passFor(ctx, since, key) {
+  const pass = await waitFor(`the offer pass to look at ${key}`, () => eventsSince(ctx, since).find((e) => e.event === 'vault-worker-worktree-offer-pass' && e.checked.includes(key)), 30_000);
+  assert(!pass.offered.length, `the pass offered ${JSON.stringify(pass.offered)}`);
+  assert(!eventsSince(ctx, since).some((e) => e.event === 'vault-worker-worktree-offer'), `${key}'s worktree was offered`);
+}
+
 /** Runs Remove Finished Worker Worktrees… and returns its `vault-worker-worktrees-checked` verdict for `wt`. */
 async function checkedVerdict(ctx, wt) {
   const since = markNow(ctx);
@@ -1221,17 +1228,18 @@ function workerWorktreeScenarios() {
           for (const b of ['Remove', 'Review…', "Don't Ask Again"]) {
             assert(await toast.locator('.monaco-button', { hasText: b }).count(), `the toast has no ${b}`);
           }
+          // Offered once: another change to the vault, while the toast is still up, runs a pass that offers nothing.
+          const again = markNow(ctx);
+          await withOutsideWriter(ctx.s, (svc) => svc.updateItem(key, { priority: 'low' }));
+          const pass = await waitFor('the next offer pass', () => eventsSince(ctx, again).find((e) => e.event === 'vault-worker-worktree-offer-pass'), 30_000);
+          assert(!pass.checked.includes(key) && !pass.offered.length, `the next pass was ${JSON.stringify(pass)}`);
+          assert(!eventsSince(ctx, again).some((e) => e.event === 'vault-worker-worktree-offer'), 'offered again');
           await toast.locator('.monaco-button', { hasText: /^Remove$/ }).click();
           const removed = await waitFor('the worktree to be removed', () => eventsSince(ctx, since).find((e) => e.event === 'vault-worker-worktree-removed' && e.key === key), 30_000);
           assert(removed.how === 'git', `removed by ${removed.how}`);
           assert(!existsSync(wt), `${wt} is still there`);
           assert(!listsWorktree(repo, wt), 'git still lists the worktree');
           await waitFor('the result', async () => (await toastText(ctx)).includes('Removed 1 worker worktree.'), 10_000);
-          // Offered once: another change to the vault brings no second toast for it.
-          const again = markNow(ctx);
-          await withOutsideWriter(ctx.s, (svc) => svc.updateItem(key, { priority: 'low' }));
-          await new Promise((r) => setTimeout(r, 4_000));
-          assert(!eventsSince(ctx, again).some((e) => e.event === 'vault-worker-worktree-offer'), 'offered again');
         });
       },
     },
@@ -1243,7 +1251,7 @@ function workerWorktreeScenarios() {
           writeFileSync(path.join(wt, 'e2e-untracked-notes.txt'), 'synthetic work in progress\n');
           const since = markNow(ctx);
           await closeItem(ctx, key, 'disregard');
-          await new Promise((r) => setTimeout(r, 4_000));
+          await passFor(ctx, since, key);
           assert(!eventsSince(ctx, since).some((e) => e.event === 'vault-worker-worktree-offer'), 'a worktree with an untracked file was offered');
           const v = await checkedVerdict(ctx, wt);
           assert(!v.remove && /untracked files/.test(v.reason), `the verdict was ${JSON.stringify(v)}`);
@@ -1268,7 +1276,7 @@ function workerWorktreeScenarios() {
             writeFileSync(ctx.s.ghOpen, JSON.stringify([branch]));
             const since = markNow(ctx);
             await closeItem(ctx, key);
-            await new Promise((r) => setTimeout(r, 4_000));
+            await passFor(ctx, since, key);
             assert(!eventsSince(ctx, since).some((e) => e.event === 'vault-worker-worktree-offer'), 'a worktree with an open PR was offered');
             const v = await checkedVerdict(ctx, wt);
             assert(!v.remove && v.reason === `${branch} has an open PR`, `the verdict was ${JSON.stringify(v)}`);

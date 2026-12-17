@@ -150,8 +150,8 @@ Once a worker's item is **Done** or **Disregard**, SessionsAI offers to remove t
 Nothing is removed until you click. SessionsAI checks each worktree again just before it removes it, and keeps any worktree that:
 
 - has uncommitted changes, or untracked files that aren't gitignored. Ignored files such as `node_modules` don't count;
-- is on a branch with an open pull request. SessionsAI asks the GitHub CLI (`gh`) when the branch has been pushed. If `gh` isn't installed, isn't signed in, or doesn't answer within 15 seconds, the worktree is kept;
-- has commits that no remote and no other local branch has;
+- is on a branch with an open pull request. SessionsAI asks the GitHub CLI (`gh`) when the branch has been pushed, under its own name and under the name of the branch it tracks. If `gh` isn't installed, isn't signed in, or doesn't answer within 15 seconds, the worktree is kept;
+- has commits that no remote and no other local branch has. On a detached HEAD, with no branch of its own, any commit that no branch, remote branch or tag has keeps it;
 - is locked (`git worktree lock`);
 - is open in a SessionsAI tab, a running terminal or the workspace, or holds a session that was active in the last hour.
 
