@@ -4680,22 +4680,42 @@ const SCENARIOS = [
       // for setting changes. Run first in a window (`--only`), the switch went on before the extension was active, so
       // nothing heard it (SA-448). Opening the sidebar activates it, as an earlier scenario in an area run already has.
       await sidebar(ctx);
-      await withAgentVault(
-        ctx,
-        async (dir) => {
-          // The switch went on with the folder already set: the extension said why, once.
-          await waitFor('the warning that the folder is not a vault', async () => /did not give its sessions the agent vault server.*is not a vault/s.test(await toastText(ctx)), 10_000);
-          const frame = await openTranscript(ctx);
-          await chatHere(frame);
-          await send(frame, 'Say ok quickly.');
-          const start = await waitEvent(ctx.s, ctx.id, 'start');
-          assert(!start.args.includes('--mcp-config'), `the chat got --mcp-config for ${dir}, which is not a vault`);
-          await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
-          const warned = (await toastText(ctx)).split('is not a vault').length - 1;
-          assert(warned === 1, `the warning showed ${warned} times`);
-        },
-        { vault: false },
-      );
+      // VS Code takes a warning toast away after 12 s of the window having focus, so by the end of a slow chat turn the
+      // one shown may be gone (SA-466). The warnings are counted as their toasts come in, then, not as the end shows them.
+      await ctx.page.evaluate(() => {
+        const toasts = () => [...document.querySelectorAll('.notifications-toasts .notification-toast')];
+        const before = new Set(toasts());
+        const seen = new Set();
+        const look = () => {
+          for (const t of toasts()) {
+            if (!before.has(t) && /did not give its sessions the agent vault server.*is not a vault/s.test(t.textContent || '')) seen.add(t);
+          }
+        };
+        const watch = new MutationObserver(look);
+        watch.observe(document.body, { subtree: true, childList: true, characterData: true });
+        window.__e2eNotVaultToasts = { seen, watch };
+      });
+      const warned = () => ctx.page.evaluate(() => window.__e2eNotVaultToasts.seen.size);
+      try {
+        await withAgentVault(
+          ctx,
+          async (dir) => {
+            // The switch went on with the folder already set: the extension said why, once.
+            await waitFor('the warning that the folder is not a vault', async () => (await warned()) > 0, 10_000);
+            const frame = await openTranscript(ctx);
+            await chatHere(frame);
+            await send(frame, 'Say ok quickly.');
+            const start = await waitEvent(ctx.s, ctx.id, 'start');
+            assert(!start.args.includes('--mcp-config'), `the chat got --mcp-config for ${dir}, which is not a vault`);
+            await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
+            const times = await warned();
+            assert(times === 1, `the warning showed ${times} times`);
+          },
+          { vault: false },
+        );
+      } finally {
+        await ctx.page.evaluate(() => window.__e2eNotVaultToasts?.watch.disconnect()).catch(() => undefined);
+      }
     },
   },
   {
@@ -4860,15 +4880,20 @@ const SCENARIOS = [
       const typed = 'What did it find?';
       const frame = await openTranscript(ctx);
       await chatHere(frame);
-      await send(frame, 'Start a background agent to count the notes.');
+      // The report's turn holds after its first line until released (SA-466): unheld, it ran about 2 s, and in a slow
+      // window it had ended before the message below was typed, which then went at once and never showed as queued.
+      await send(frame, 'Start a background agent to count the notes until released.');
       await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 20_000);
       await waitFor('the chat to be ready after the first turn', async () => /^Ready/.test(await chatState(ctx)), 10_000);
       await waitEvent(ctx.s, ctx.id, 'handback-turn-start', undefined, 15_000);
       await waitFor('Stop to show for the turn Claude Code started', async () => (await transcript(ctx)).isVisible('#chat-stop'), 5_000);
       assert(/working…/.test(await chatState(ctx)), `the chat bar says "${await chatState(ctx)}"`);
-      await send(await transcript(ctx), typed);
+      // The first turn's Agent call is the log's first tool call, which changes the page's shape, so the log read after
+      // it draws the page anew, in a slow window as this message is typed; one typed then can be lost, hence sendChecked.
+      await sendChecked(ctx, typed);
       await waitFor('the message to show as queued', async () => (await queuedShown(ctx)).some((t) => t.includes(typed)), 5_000);
       assert(!(await liveText(ctx)).includes('agent-message'), 'the report shows as a message of the user');
+      await releaseReply(ctx);
       // It goes once that turn has ended, as a turn of its own.
       const start = await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text === typed, 30_000);
       const ends = events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end' && e.i < start.i).length;
@@ -4931,8 +4956,10 @@ const SCENARIOS = [
       await send(frame, 'Start a messageable agent to watch the notes.');
       const { agentId } = await waitEvent(ctx.s, ctx.id, 'subagent-running', undefined, 20_000);
       await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 20_000);
-      // A main turn that holds on a permission card, so a message sent now waits in the queue.
-      await send(await transcript(ctx), 'Run a command that needs permission.');
+      // A main turn that holds on a permission card, so a message sent now waits in the queue. The first turn's Agent
+      // call is the log's first tool call, which changes the page's shape, so the log read after it draws the page anew;
+      // a message typed as that happens was lost (SA-466), so it goes with sendChecked.
+      await sendChecked(ctx, 'Run a command that needs permission.');
       await waitEvent(ctx.s, ctx.id, 'permission-asked', undefined, 15_000);
       await openRun(ctx, agentId);
       await waitFor('the run\'s box to take a message', async () => !(await runBox(ctx, agentId)).disabled, 15_000);
@@ -9207,14 +9234,33 @@ const SCENARIOS = [
       await holdSent(ctx);
       await send(await transcript(ctx), second);
       await waitFor('the extension to take the second message', async () => (await heldSent(ctx)) === 1, 15_000);
+      // The seeded reply is scrolled into view first. Quote in reply is placed under the selection, `position: fixed`,
+      // and by now the replies streamed in below may have pushed the seeded one above the window: the button was then
+      // above it too, where no click can reach it (SA-466). The conversation scrolls in <body> (SA-291), and only that is
+      // scrolled, not VS Code's box around the page (see unscrollWebviews).
       const selected = await (await transcript(ctx)).evaluate(() => {
         const reply = [...document.querySelectorAll('.conversation .msg.assistant .md p')].find((p) => /Ready when you are/.test(p.textContent || ''));
         if (!reply) return '';
+        // A third of the way down the window, clear of the header pinned at the top and the message box at the bottom.
+        document.body.scrollTop += (reply.getBoundingClientRect().top - window.innerHeight / 3) / (Number(document.body.style.zoom) || 1);
         window.getSelection().selectAllChildren(reply);
         return window.getSelection().toString().trim();
       });
       assert(selected === 'Ready when you are.', `the reply to quote was not found: ${JSON.stringify(selected)}`);
-      await waitFor('Quote in reply to show', () => transcript(ctx).then((f) => f.$eval('#quote-reply', (b) => !b.hidden)), 5_000);
+      const quoteButton = () =>
+        transcript(ctx).then((f) =>
+          f.$eval('#quote-reply', (b) => {
+            const r = b.getBoundingClientRect();
+            return { hidden: b.hidden, top: Math.round(r.top), bottom: Math.round(r.bottom), height: window.innerHeight };
+          }),
+        );
+      let button;
+      await waitFor('Quote in reply to show in the window', async () => {
+        button = await quoteButton();
+        return !button.hidden && button.top >= 0 && button.bottom <= button.height;
+      }, 5_000).catch((e) => {
+        throw new Error(`${e.message}: ${JSON.stringify(button)}`);
+      });
       await (await transcript(ctx)).click('#quote-reply');
       const quote = '> Ready when you are.';
       await waitFor('the quote alone in the box', async () => (await composerText(ctx)).trim() === quote, 5_000);
