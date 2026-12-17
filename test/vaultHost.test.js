@@ -409,6 +409,64 @@ test('dispose stops the watcher and refuses later holders', async () => {
   assert.throws(() => s.host.acquire(), /disposed/);
 });
 
+test('the last release and dispose wait for a reload the watcher started, so nothing still works in the folder (SA-464)', async () => {
+  const root = await makeVault();
+  const s = makeHost(root);
+  const hold = s.host.acquire();
+  await s.host.whenSettled();
+  // A reload the watcher has just started, held part-way: each one reads the vault and runs git in its folder.
+  const service = s.host.service;
+  const realRead = service.readSnapshot.bind(service);
+  let reading = false;
+  let finished = false;
+  let release1;
+  const gate = new Promise((r) => (release1 = r));
+  service.readSnapshot = async () => {
+    reading = true;
+    await gate;
+    const snap = await realRead();
+    finished = true;
+    return snap;
+  };
+  service.emitSnapshot();
+  await waitFor(() => reading, 'the reload to start');
+
+  hold.dispose();
+  let settled = false;
+  const closing = s.host.whenSettled().then(() => (settled = true));
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(settled, false, 'the release finished while a reload was still reading the folder');
+  assert.equal(serviceWatcher(s.host), undefined, 'the watcher is closed first');
+  release1();
+  await closing;
+  assert.equal(finished, true);
+  assert.deepEqual(s.host.state, { kind: 'closed' });
+
+  // dispose (the extension's deactivate) waits the same way.
+  s.host.acquire();
+  await s.host.whenSettled();
+  finished = false;
+  reading = false;
+  let release2;
+  const gate2 = new Promise((r) => (release2 = r));
+  service.readSnapshot = async () => {
+    reading = true;
+    await gate2;
+    const snap = await realRead();
+    finished = true;
+    return snap;
+  };
+  service.emitSnapshot();
+  await waitFor(() => reading, 'the second reload to start');
+  let disposed = false;
+  const disposing = s.host.dispose().then(() => (disposed = true));
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(disposed, false, 'dispose finished while a reload was still reading the folder');
+  release2();
+  await disposing;
+  assert.equal(finished, true);
+});
+
 test('a bundle that fails to load leaves the host failed, saying why', async () => {
   const root = await makeVault();
   const s = makeHost(root, {

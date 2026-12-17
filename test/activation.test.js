@@ -365,6 +365,33 @@ async function waitFor(condition, what, timeout = 10000) {
   }
 }
 
+/** The extension's deactivate, on the bundle the last activateWithSidebar loaded: what closing the window runs. */
+function deactivateBundle() {
+  return require(path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js')).deactivate();
+}
+
+/**
+ * Removes a test's temp folder, for the tests that open an agent vault in it (SA-464). On Windows, Node 24's rmSync
+ * gave up on EPERM within a few milliseconds whatever maxRetries said, so the retries are here, for a few seconds
+ * (a virus scanner or the indexer opening a new file). A folder that still will not go is left and noted rather than
+ * failing a test that passed: what held it is tested where it lives (vaultHost.test.js).
+ */
+async function removeTempFolder(root, t, ms = 5000) {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    try {
+      fs.rmSync(root, { recursive: true, force: true });
+      return;
+    } catch (err) {
+      if (Date.now() > deadline || !['EPERM', 'EBUSY', 'EACCES', 'ENOTEMPTY'].includes(err.code)) {
+        t.diagnostic(`left the temp folder ${path.basename(root)}: ${err.code ?? err.message}`);
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
+}
+
 /** The sidebar's last `state` post, once the session store has finished loading. */
 async function waitForLoadedState(posted) {
   const last = () => posted.filter((m) => m.type === 'state').pop();
@@ -968,7 +995,7 @@ test('an item panel holds the vault only while it is visible, and one hold at mo
   }
 });
 
-test('the Agent Vault view (SA-434): its page, the vault held only while visible, its rows, and a row opening the item panel (SA-435) and its edits (SA-436)', async () => {
+test('the Agent Vault view (SA-434): its page, the vault held only while visible, its rows, and a row opening the item panel (SA-435) and its edits (SA-436)', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-vault-view-'));
   const projectsDir = path.join(root, 'claude');
   const noSources = path.join(root, 'none');
@@ -1304,8 +1331,10 @@ test('the Agent Vault view (SA-434): its page, the vault held only while visible
     assert.deepEqual(state.errors, []);
   } finally {
     await svc.stopWatching();
-    // Windows: the vault's last auto-commit can still hold a file for a moment on a busy machine (EPERM).
-    fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
+    // SA-464: however the test ended, the window closes. A view or panel still holding the vault (a test that failed
+    // part-way) leaves its watcher open, which can hold the folder and keeps this process from exiting.
+    await deactivateBundle();
+    await removeTempFolder(root, t);
   }
 });
 
@@ -12905,7 +12934,7 @@ test('a config file path a shell could act on drops --additional-mcp-config: Cha
   }
 });
 
-test('SA-437: a session on an item\'s branch gets its tag on the row, its chip and HANDOFF in the transcript, and a row in the item panel; with no folder, none of it', async () => {
+test('SA-437: a session on an item\'s branch gets its tag on the row, its chip and HANDOFF in the transcript, and a row in the item panel; with no folder, none of it', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-vault-links-'));
   const projectsDir = path.join(root, 'claude');
   const noSources = path.join(root, 'none');
@@ -12974,6 +13003,8 @@ test('SA-437: a session on an item\'s branch gets its tag on the row, its chip a
     await require(bundle).deactivate();
   } finally {
     await svc.stopWatching().catch(() => undefined);
-    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    // SA-464: the window closes however the test ended, so no watcher outlives it; the folder goes once the vault lets go.
+    await deactivateBundle();
+    await removeTempFolder(root, t);
   }
 });
