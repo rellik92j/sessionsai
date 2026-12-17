@@ -993,6 +993,13 @@ total counts.
 | `vault-item-assignee-and-summary` | Someone else… and a typed name assign the item; Unassigned asks first ("… holds …"), and Unassign clears it on disk. The summary, double-clicked, edited and saved with Enter, is on disk and in the heading; a second edit left with Escape writes nothing. |
 | `vault-item-description` | Edit starts from the stored description; the preview draws the typed heading; Save writes it and closes the editor. A second edit: the outside writer changes the description meanwhile, the draft survives the live redraw and the text on disk shows under the editor; Save asks, and Overwrite writes the draft. |
 
+Comments and the write lock (SA-454), in a block of their own after the edits, each on a throwaway item as above.
+
+| Name | What it checks |
+|---|---|
+| `vault-item-comment` | With `agentVault.commentAuthor` set to `e2e-reviewer`: the composer's button says "Comment as e2e-reviewer" and is disabled while the box is empty; a comment sent with Ctrl+Enter is on disk, exactly once, signed `e2e-reviewer` with its text, shows in Comments with that author, and the box empties. With the setting `me`: the composer says it names nobody, offers Open Setting and no send button, and Ctrl+Enter writes nothing. |
+| `vault-item-write-waits-on-lock` | A fresh `.write-lock/` folder in the seeded vault, as another writer would hold it; High picked in the priority picker waits for it. A "Still saving …" notification shows while the lock is still there; the lock is removed after about 3 s, the priority is high on disk, the notification closes and the chip says High. |
+
 Sessions and items, both ways (SA-437, the guide's "Sessions and items"), in a block of their own at the end of the area.
 The seed adds a project `LINK` whose five to-do items (LINK-1 to LINK-5) each have an assignee `core-worker@<branch>`
 and a `branch` link, so their keys are known before the seed runs and none is ready, in progress or closed; LINK-1

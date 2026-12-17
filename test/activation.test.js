@@ -1113,7 +1113,7 @@ test('the Agent Vault view (SA-434): its page, the vault held only while visible
     const results = () => state.panelPosts.filter((m) => m.type === 'editResult');
     const lastResult = () => results().at(-1);
     // The page's message, and the panel's answer to it: the next editResult for that edit.
-    const opOf = (type) => ({ saveSummary: 'summary', saveDescription: 'description' })[type] ?? type.slice(4).toLowerCase();
+    const opOf = (type) => ({ saveSummary: 'summary', saveDescription: 'description', addComment: 'comment' })[type] ?? type.slice(4).toLowerCase();
     const edit = async (msg) => {
       const before = results().length;
       panel.onMessage(msg);
@@ -1217,6 +1217,44 @@ test('the Agent Vault view (SA-434): its page, the vault held only while visible
     panel.onMessage({ type: 'preview', text: '## Previewed', n: 3 });
     await waitFor(() => state.panelPosts.some((m) => m.type === 'preview' && m.n === 3), 'the preview');
     assert.match(state.panelPosts.filter((m) => m.type === 'preview').at(-1).html, /<h2>Previewed<\/h2>/);
+
+    // Comments (SA-454): signed with the comment author setting, "user" when unset, at application scope; never "me".
+    assert.equal(props['claudeSessions.agentVault.commentAuthor'].default, 'user');
+    assert.equal(props['claudeSessions.agentVault.commentAuthor'].scope, 'application');
+    assert.deepEqual(itemState('DEMO-1').state.commentAs, { author: 'user' });
+    const commentsOn = async (key) => ((await onDisk(key)).comments ?? []).map((c) => [c.author, c.body]);
+    const before = (await commentsOn('DEMO-1')).length;
+    // A forged key is not read: the comment goes on the panel's own item.
+    await edit({ type: 'addComment', body: '  A synthetic review  ', key: 'DEMO-2' });
+    assert.deepEqual(lastResult(), { type: 'editResult', op: 'comment', outcome: 'saved' });
+    assert.deepEqual((await commentsOn('DEMO-1')).at(-1), ['user', 'A synthetic review']);
+    assert.deepEqual(await commentsOn('DEMO-2'), []);
+    // A blank body is refused before the vault.
+    await edit({ type: 'addComment', body: ' \n ' });
+    assert.equal(lastResult().outcome, 'failed');
+    assert.match(lastResult().error, /empty/);
+    assert.match(warnings.at(-1), /^Could not add the comment to DEMO-1: /);
+    // "me" in the setting: the page is told why, and nothing is signed with it.
+    state.config['agentVault.commentAuthor'] = 'me';
+    state.changeConfig('agentVault.commentAuthor');
+    await waitFor(() => 'problem' in (itemState('DEMO-1')?.state.commentAs ?? {}), 'the page to be told "me" is no name');
+    assert.match(itemState('DEMO-1').state.commentAs.problem, /names nobody/);
+    await edit({ type: 'addComment', body: 'Would be unsigned' });
+    assert.equal(lastResult().outcome, 'failed');
+    assert.match(lastResult().error, /names nobody.*Comment Author/);
+    // A name: the page says it, and the next comment carries it.
+    state.config['agentVault.commentAuthor'] = '  e2e-reviewer ';
+    state.changeConfig('agentVault.commentAuthor');
+    await waitFor(() => itemState('DEMO-1')?.state.commentAs?.author === 'e2e-reviewer', 'the page to be told the new name');
+    await edit({ type: 'addComment', body: 'HANDOFF\nState: synthetic, from the panel' });
+    assert.equal(lastResult().outcome, 'saved');
+    assert.equal((await commentsOn('DEMO-1')).length, before + 2);
+    assert.deepEqual((await commentsOn('DEMO-1')).at(-1), ['e2e-reviewer', 'HANDOFF\nState: synthetic, from the panel']);
+    delete state.config['agentVault.commentAuthor'];
+    let openedCommentSetting;
+    state.commands['workbench.action.openSettings'] = (q) => (openedCommentSetting = q);
+    await panel.onMessage({ type: 'openCommentSetting' });
+    assert.equal(openedCommentSetting, 'claudeSessions.agentVault.commentAuthor');
     vscode.window.showWarningMessage = async (m) => void warnings.push(m);
 
     // From the palette: a typed key in any case; a key that names nothing opens nothing and says so.
@@ -1261,7 +1299,8 @@ test('the Agent Vault view (SA-434): its page, the vault held only while visible
     assert.deepEqual(state.errors, []);
   } finally {
     await svc.stopWatching();
-    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    // Windows: the vault's last auto-commit can still hold a file for a moment on a busy machine (EPERM).
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
   }
 });
 

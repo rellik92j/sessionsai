@@ -7,6 +7,11 @@ const os = require('node:os');
 const path = require('node:path');
 const {
   checkAssignee,
+  checkCommentBody,
+  commentAuthor,
+  COMMENT_AUTHOR_DEFAULT,
+  SIGNED_COMMENTS_SINCE,
+  versionAtLeast,
   checkDescription,
   checkLabel,
   checkSummary,
@@ -68,6 +73,54 @@ test('a label is trimmed, one line, 1 to 60 characters, with no comma', () => {
   refused(checkLabel('a,b'), /comma/);
   refused(checkLabel('a\nb'), /one line/);
   refused(checkLabel(['a']));
+});
+
+// SA-454: comments from the panel's composer.
+test('a comment body is trimmed text that is not blank, up to 100,000 characters', () => {
+  assert.equal(value(checkCommentBody('  A synthetic review\n\n- point one\n')), 'A synthetic review\n\n- point one');
+  assert.equal(value(checkCommentBody('HANDOFF\nState: synthetic')), 'HANDOFF\nState: synthetic');
+  assert.equal(value(checkCommentBody('x'.repeat(100_000))).length, 100_000);
+  refused(checkCommentBody('x'.repeat(100_001)), /100,000/);
+  refused(checkCommentBody(''), /empty/);
+  refused(checkCommentBody(' \n\t '), /empty/);
+  refused(checkCommentBody(undefined));
+  refused(checkCommentBody({ body: 'x' }));
+});
+
+test('the comment author is the setting trimmed, "user" when unset, and never "me", blank or too long', () => {
+  assert.equal(COMMENT_AUTHOR_DEFAULT, 'user');
+  assert.equal(value(commentAuthor(undefined)), 'user');
+  assert.equal(value(commentAuthor(null)), 'user');
+  assert.equal(value(commentAuthor('  e2e-reviewer ')), 'e2e-reviewer');
+  assert.equal(value(commentAuthor('x'.repeat(120))).length, 120);
+  refused(commentAuthor('x'.repeat(121)), /120/);
+  refused(commentAuthor('me'), /names nobody/);
+  refused(commentAuthor(' Me '), /names nobody/);
+  refused(commentAuthor(''), /empty/);
+  refused(commentAuthor('   '), /empty/);
+  refused(commentAuthor('a\nb'), /one line/);
+  refused(commentAuthor(5), /not text/);
+});
+
+test('versionAtLeast compares major.minor.patch as numbers', () => {
+  assert.equal(versionAtLeast('0.12.0', '0.12.0'), true);
+  assert.equal(versionAtLeast('0.12.1', '0.12.0'), true);
+  assert.equal(versionAtLeast('0.13.0-beta.1', '0.12.0'), true);
+  assert.equal(versionAtLeast('1.0.0', '0.12.0'), true);
+  assert.equal(versionAtLeast('0.11.9', '0.12.0'), false);
+  assert.equal(versionAtLeast('0.9.0', '0.12.0'), false, 'not compared as text');
+  assert.equal(versionAtLeast(undefined, '0.12.0'), false);
+  assert.equal(versionAtLeast('nonsense', '0.12.0'), false);
+});
+
+test('the vendored vault bundle is a release whose addComment stores the author (TV-75)', () => {
+  const { readEmbedVersion } = require('../out/vaultServer');
+  const manifest = readEmbedVersion(fs.readFileSync(path.join(__dirname, '..', 'vendor', 'vault', 'embed-manifest.json'), 'utf8'));
+  assert.ok(manifest, 'embed-manifest.json has a version');
+  assert.ok(versionAtLeast(manifest.version, SIGNED_COMMENTS_SINCE), `vendor/vault is ${manifest.version}, older than ${SIGNED_COMMENTS_SINCE}: its comments would all be signed "me"`);
+  // And its types take the author, so AgentVaultHost.addComment compiles only against them.
+  const types = fs.readFileSync(path.join(__dirname, '..', 'vendor', 'vault', 'host.d.cts'), 'utf8');
+  assert.match(types, /addComment\(key: string, body: string, author\?: string\): Promise<Item>;/);
 });
 
 test('labelDiff: what to add and remove, each once', () => {

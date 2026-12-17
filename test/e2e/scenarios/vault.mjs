@@ -818,9 +818,89 @@ const scenarios = [
       });
     },
   },
+  ...commentScenarios(),
   ...sessionLinkScenarios(),
   ...startWorkerScenarios(),
 ];
+
+// ---------- comments and the write lock (SA-454) ----------
+// Each on a throwaway item (withThrowaway), so a comment, which cannot be removed, goes when the item does.
+
+/** The composer's send button's text, or '' when there is none. */
+const sendButtonText = (frame) => frame.$eval('[data-editor="send-comment"]', (el) => el.textContent.trim()).catch(() => '');
+
+function commentScenarios() {
+  return [
+    {
+      // A comment typed in the panel is on disk signed with Agent Vault: Comment Author; "me" there signs nothing.
+      name: 'vault-item-comment',
+      prompt: 'E2E vault item comment',
+      async run(ctx) {
+        await withSetting(ctx, 'agentVault.commentAuthor', 'e2e-reviewer', () =>
+          withThrowaway(ctx, 'E2E vault comment', {}, async (frame, key) => {
+            await waitFor('the composer to name the author', async () => (await sendButtonText(frame)) === 'Comment as e2e-reviewer', 15_000).catch(async () => {
+              throw new Error(`the send button says "${await sendButtonText(frame)}"`);
+            });
+            assert(await frame.$eval('[data-editor="send-comment"]', (el) => el.disabled), 'Send is enabled with nothing written');
+            await frame.fill('.comment-input', 'A synthetic review\n\n- one point');
+            await frame.press('.comment-input', 'Control+Enter');
+            const body = 'A synthetic review\n\n- one point';
+            await waitFor('the comment on disk, signed e2e-reviewer', async () => JSON.stringify(((await onDisk(ctx, key)).comments ?? []).map((c) => [c.author, c.body])) === JSON.stringify([['e2e-reviewer', body]]), 15_000).catch(async () => {
+              throw new Error(`the comments on disk are ${JSON.stringify((await onDisk(ctx, key)).comments)}`);
+            });
+            await waitFor('the comment in the panel, and the box empty', async () =>
+              (await frame.$$eval('[data-section="comments"] .comment .author', (els) => els.map((e) => e.textContent.trim())).catch(() => [])).join() === 'e2e-reviewer' &&
+              (await frame.inputValue('.comment-input')) === '', 15_000);
+
+            // "me" names nobody: the composer says so, with no send button, and Ctrl+Enter writes nothing.
+            await withSetting(ctx, 'agentVault.commentAuthor', 'me', async () => {
+              await waitFor('the composer to say "me" is no name', async () => /names nobody/.test(await frame.$eval('.composer-problem', (el) => el.textContent).catch(() => '')), 15_000);
+              assert(!(await frame.$('[data-editor="send-comment"]')), 'a send button is offered for "me"');
+              assert(await frame.$('[data-action="openCommentSetting"]'), 'no Open Setting button');
+              await frame.fill('.comment-input', 'Would be signed me');
+              await frame.press('.comment-input', 'Control+Enter');
+              await new Promise((r) => setTimeout(r, 1000));
+              assert(((await onDisk(ctx, key)).comments ?? []).length === 1, 'a comment was added with "me" as the author');
+            });
+          }),
+        );
+      },
+    },
+    {
+      // SA-453's notice: a panel write that waits on another process's write lock says so after a second, the notice
+      // goes when the write ends, and the edit lands. The lock is a fresh `.write-lock/` folder, removed after ~3 s.
+      name: 'vault-item-write-waits-on-lock',
+      prompt: 'E2E vault item write waits on lock',
+      async run(ctx) {
+        const lock = path.join(vaultDir(ctx.s), '.write-lock');
+        let timer;
+        try {
+          await withThrowaway(ctx, 'E2E vault write waits on lock', {}, async (frame, key) => {
+            const notice = `Still saving ${key}`;
+            mkdirSync(lock);
+            await frame.click('.chip.prio');
+            await pickerRows(ctx, `Priority of ${key}`);
+            await pickRow(ctx, 'High');
+            timer = setTimeout(() => rmSync(lock, { recursive: true, force: true }), 3000);
+            await waitFor('the still-saving notice', async () => (await toastText(ctx)).includes(notice), 10_000).catch(async () => {
+              throw new Error(`the toasts say: ${await toastText(ctx)}`);
+            });
+            assert(existsSync(lock), 'the notice came only after the lock was gone');
+            await waitFor('the lock to be removed', () => !existsSync(lock), 10_000);
+            await waitFor('the edit on disk', async () => (await onDisk(ctx, key)).priority === 'high', 15_000);
+            await waitFor('the still-saving notice to close', async () => !(await toastText(ctx)).includes(notice), 10_000).catch(async () => {
+              throw new Error(`the toasts still say: ${await toastText(ctx)}`);
+            });
+            await waitFor('the chip to say High', async () => (await chipText(frame, 'prio')) === 'High', 15_000);
+          });
+        } finally {
+          clearTimeout(timer);
+          rmSync(lock, { recursive: true, force: true });
+        }
+      },
+    },
+  ];
+}
 
 // ---------- Start a worker on a ready item (SA-438) ----------
 // A throwaway git repo in the sandbox (`worker-repo`) with a project agent and a settings file in its gitignored

@@ -231,7 +231,31 @@ test('a write goes through the service, is on disk, and shows in the next read a
   assert.equal(relabelled.links[0].label, 'two');
   const unlinked = await s.host.removeLink('SA-2', { type: 'url', target: 'https://example.com/a', label: 'two' });
   assert.equal(unlinked.links.length, 0);
-  assert.equal(typeof s.host.addComment, 'undefined', 'no comment writes until the host takes an author');
+  await s.host.dispose();
+});
+
+test('a comment is stored signed with the author given, never "me" (SA-454, TV-75)', async () => {
+  const root = await makeVault();
+  const s = makeHost(root);
+  s.host.acquire();
+  await s.host.whenSettled();
+  const item = await s.host.addComment('SA-2', 'A synthetic review\n\n- one point', 'user');
+  assert.deepEqual(item.comments.map((c) => [c.author, c.body]), [['user', 'A synthetic review\n\n- one point']]);
+  await s.host.addComment('SA-2', 'A second synthetic note', 'e2e-reviewer');
+  // Read back from disk by a service of its own, as an agent would see it.
+  const other = new VaultService({ log: () => undefined });
+  try {
+    await other.open(root);
+    const onDisk = other.read((v) => v.getItem('SA-2'));
+    assert.deepEqual(onDisk.comments.map((c) => c.author), ['user', 'e2e-reviewer']);
+    assert.ok(!onDisk.comments.some((c) => c.author === 'me'), 'a comment was signed "me"');
+  } finally {
+    await other.stopWatching();
+  }
+  assert.match(fs.readFileSync(s.host.service.itemPath('SA-2'), 'utf8'), /e2e-reviewer/);
+  // Core's own refusal of a blank author, with nothing written.
+  await assert.rejects(s.host.addComment('SA-2', 'Unsigned', '  '));
+  assert.equal(s.host.item('SA-2').comments.length, 2);
   await s.host.dispose();
 });
 

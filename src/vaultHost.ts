@@ -308,8 +308,7 @@ export class AgentVaultHost {
   // ----------------------------------------------------------------- writes
   // Each goes through VaultService's queue and takes the vault's cross-process write lock (todo-vault 0.12.0), which
   // re-reads the item from disk under the lock before it writes. A write can wait up to 30 s for another process to
-  // let go, then fails with a VaultError that names the lock folder. There is no addComment yet: it comes with SA-454,
-  // which signs it through VaultService.addComment's author, since a comment signed "me" breaks the protocol.
+  // let go, then fails with a VaultError that names the lock folder.
 
   transition(key: string, status: Status): Promise<Item> {
     return this.open().transition(key, status);
@@ -317,6 +316,15 @@ export class AgentVaultHost {
 
   updateItem(key: string, patch: ItemPatch): Promise<Item> {
     return this.open().updateItem(key, patch);
+  }
+
+  /**
+   * Appends a comment signed `author` (SA-454). The author is required here, and passed as VaultService's third
+   * argument, which only todo-vault 0.12.0's types have: against v0.11.0's, whose host signed every comment "me" (a
+   * comment the protocol forbids), this does not compile.
+   */
+  addComment(key: string, body: string, author: string): Promise<Item> {
+    return this.open().addComment(key, body, author);
   }
 
   addLink(key: string, link: { type: LinkType; target: string; label?: string }): Promise<Item> {

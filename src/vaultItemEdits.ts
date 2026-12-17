@@ -156,6 +156,57 @@ export function coreErrorText(err: unknown): string {
   return text;
 }
 
+// ------------------------------------------------------------ comments (SA-454)
+
+/** A cap on a comment from the panel, so one message cannot write an unbounded file. */
+export const COMMENT_MAX = 100_000;
+
+/** The comment author setting, under `claudeSessions`, and what it is when unset. */
+export const COMMENT_AUTHOR_SETTING = 'agentVault.commentAuthor';
+export const COMMENT_AUTHOR_DEFAULT = 'user';
+
+/**
+ * The first todo-vault release whose `VaultService.addComment` stores the author it is given (TV-75). v0.11.0 and
+ * before take the argument and sign every comment "me"; the tests hold the vendored manifest to this.
+ */
+export const SIGNED_COMMENTS_SINCE = '0.12.0';
+
+/** A comment's body: text that is not blank, at most 100,000 characters, with surrounding whitespace trimmed. */
+export function checkCommentBody(text: unknown): Checked<string> {
+  if (typeof text !== 'string') return no('A comment is text.');
+  const v = text.trim();
+  if (!v) return no('A comment cannot be empty.');
+  if (v.length > COMMENT_MAX) return no(`A comment is at most ${COMMENT_MAX.toLocaleString('en-US')} characters.`);
+  return ok(v);
+}
+
+/**
+ * The name the panel signs comments with, from the setting: trimmed, one line, 1 to 120 characters, and never "me",
+ * the vault's anonymous default, which the protocol forbids. Unset is the default, "user".
+ */
+export function commentAuthor(setting: unknown): Checked<string> {
+  if (setting === undefined || setting === null) return ok(COMMENT_AUTHOR_DEFAULT);
+  if (typeof setting !== 'string') return no('Comment Author is not text.');
+  const v = setting.trim();
+  if (!v) return no('Comment Author is empty.');
+  if (LINE_BREAK.test(v)) return no('Comment Author is one line.');
+  if (v.length > ASSIGNEE_MAX) return no(`Comment Author is at most ${ASSIGNEE_MAX} characters.`);
+  if (v.toLowerCase() === 'me') return no('"me" names nobody: Comment Author needs a name.');
+  return ok(v);
+}
+
+/** Whether version `v` ("0.12.0", "1.2.3-beta") is at least `min`, by its numeric major.minor.patch. */
+export function versionAtLeast(v: string | undefined, min: string): boolean {
+  const parse = (s: string) => /^(\d+)\.(\d+)\.(\d+)/.exec(s)?.slice(1).map(Number);
+  const a = v === undefined ? undefined : parse(v);
+  const b = parse(min);
+  if (!a || !b) return false;
+  for (let i = 0; i < 3; i++) {
+    if (a[i] !== b[i]) return a[i] > b[i];
+  }
+  return true;
+}
+
 /** How long a write may take before the panel says it is still being made. */
 export const SLOW_WRITE_MS = 1000;
 

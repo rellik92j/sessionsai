@@ -78,8 +78,15 @@ activation, and making it loads nothing.
   opened, and watched, while at least one hold is out. The last release, a change of the folder setting, `dispose()`
   and the extension's `deactivate` each call `stopWatching()`.
 - **Writes** go through `VaultService`, which queues them and reloads before writing, so fields SessionsAI does not
-  know are kept. There is no comment write yet: SA-454 adds it, signed through `VaultService.addComment`'s `author`
-  (in the bundle since v0.12.0), since a comment signed "me" breaks the vault protocol's signing rule.
+  know are kept.
+- **Signed comments.** The item panel's composer adds comments through `AgentVaultHost.addComment(key, body, author)`,
+  signed with `claudeSessions.agentVault.commentAuthor` (application scope, default `user`; blank, `me` and over 120
+  characters are refused before anything is written), since a comment signed "me" breaks the vault protocol's signing
+  rule. The author is a required third argument passed to `VaultService.addComment`, which only the v0.12.0 types
+  declare, so the call does not compile against v0.11.0's, whose host stored every author as "me" (TV-75). There is no
+  runtime version check: host.cjs and `embed-manifest.json` ship together, and `test/vaultItemEdits.test.js` holds the
+  vendored manifest to `SIGNED_COMMENTS_SINCE`, while `test/vaultHost.test.js` reads a comment back from disk through
+  the real host.cjs and checks its author.
 - **The write lock (v0.12.0).** Every write takes a cross-process lock, the folder `.write-lock/` at the vault root,
   and re-reads the items it changes under it. So SessionsAI's host and the bundled MCP server it gives to sessions
   are locking writers, and another writer on 0.12.0 or later can no longer revert their fields (TV-79). A write
