@@ -1127,14 +1127,24 @@ function startWorkerScenarios() {
 // the session logs that name them can be written with the sandbox. Every item is a todo with an assignee, so none is
 // ready, in progress or closed, and the Agent Vault view's scenarios above see the groups they expect.
 
-const LINK_BRANCH = { row: 'e2e-row-branch', runOne: 'e2e-run-one', runTwo: 'e2e-run-two', panel: 'e2e-panel-branch', search: 'e2e-search-branch' };
-const LINKED = { row: 'LINK-1', runOne: 'LINK-2', runTwo: 'LINK-3', panel: 'LINK-4', search: 'LINK-5' };
+const LINK_BRANCH = {
+  row: 'e2e-row-branch',
+  runOne: 'e2e-run-one',
+  runTwo: 'e2e-run-two',
+  panel: 'e2e-panel-branch',
+  search: 'e2e-search-branch',
+  copilotRow: 'e2e-copilot-row',
+  copilotRun: 'e2e-copilot-run',
+};
+const LINKED = { row: 'LINK-1', runOne: 'LINK-2', runTwo: 'LINK-3', panel: 'LINK-4', search: 'LINK-5', copilotRow: 'LINK-6', copilotRun: 'LINK-7' };
 const LINK_SUMMARY = {
   row: 'E2E vault session row item',
   runOne: 'E2E vault first run item',
   runTwo: 'E2E vault second run item',
   panel: 'E2E vault panel sessions item',
   search: 'E2E vault sidebar search item',
+  copilotRow: 'E2E vault Copilot session item',
+  copilotRun: 'E2E vault Copilot run item',
 };
 
 async function seedSessionLinks(svc) {
@@ -1183,6 +1193,41 @@ function runFiles(id, { agentId, key, agent, hoursAgo }) {
   };
 }
 
+/**
+ * A Copilot CLI session (SA-457) on no git branch whose one vault write is a claim of `key` as `agent`: by its own
+ * thread, or with `run` by a `task` subagent run with that agent id. The record shapes are Copilot CLI 1.0.123's.
+ */
+function copilotVaultLog({ id, cwd }, { prompt, key, agent, run, hoursAgo = 24 }) {
+  const rec = (n, type, data, more = {}) => ({ type, data, id: `${id.slice(0, 8)}-c${n}`, timestamp: iso(hoursAgo, n * 1000), ...more });
+  const call = `call_e2e_${id.slice(-6)}`;
+  const task = `call_e2e_task_${id.slice(-6)}`;
+  const mine = run ? { agentId: run } : {};
+  const vault = { mcpServerName: 'agent-vault', mcpToolName: 'vault_claim' };
+  return jsonl([
+    rec(0, 'session.start', { sessionId: id, version: 1, producer: 'copilot-agent', copilotVersion: '1.0.123', context: { cwd } }),
+    rec(1, 'user.message', { content: prompt, transformedContent: prompt }),
+    ...(run
+      ? [
+          rec(2, 'assistant.message', { messageId: 'm1', model: 'copilot-stand-in', content: '', toolRequests: [{ toolCallId: task, name: 'task', arguments: { description: `Build ${key}`, name: 'e2e-helper', agent_type: 'general-purpose', prompt: `Build ${key}.` }, type: 'function' }] }),
+          rec(3, 'tool.execution_start', { toolCallId: task, toolName: 'task', arguments: { description: `Build ${key}`, name: 'e2e-helper', agent_type: 'general-purpose', prompt: `Build ${key}.` } }),
+          rec(4, 'subagent.started', { toolCallId: task, agentName: 'general-purpose', agentDisplayName: 'e2e-helper', agentDescription: `Build ${key}`, agentType: 'general-purpose' }, mine),
+          rec(5, 'user.message', { content: `Build ${key}.`, transformedContent: `Build ${key}.` }, mine),
+        ]
+      : []),
+    rec(6, 'assistant.message', { messageId: 'm2', model: 'copilot-stand-in', content: '', toolRequests: [{ toolCallId: call, name: 'agent-vault-vault_claim', arguments: { key, agent }, type: 'function', ...vault }] }, mine),
+    rec(7, 'tool.execution_start', { toolCallId: call, toolName: 'agent-vault-vault_claim', arguments: { key, agent }, ...vault }, mine),
+    rec(8, 'tool.execution_complete', { toolCallId: call, success: true, result: { content: '{"claimed":true}', structuredContent: '{"claimed":true}' } }, mine),
+    rec(9, 'assistant.message', { messageId: 'm3', model: 'copilot-stand-in', content: `Synthetic work on ${key} is done.`, toolRequests: [] }, mine),
+    ...(run
+      ? [
+          rec(10, 'subagent.completed', { toolCallId: task, agentName: 'general-purpose', agentDisplayName: 'e2e-helper', totalToolCalls: 1 }, mine),
+          rec(11, 'tool.execution_complete', { toolCallId: task, success: true, result: { content: 'Done.', detailedContent: 'Done.' } }),
+          rec(12, 'assistant.message', { messageId: 'm4', model: 'copilot-stand-in', content: 'The helper is done.', toolRequests: [] }),
+        ]
+      : []),
+  ]);
+}
+
 /** Runs `fn(side)` with the folder set and the sessions sidebar shown, so the sidebar holds the vault. */
 function withLinks(ctx, fn) {
   return withSetting(ctx, FOLDER, vaultDir(ctx.s), async () => fn(await sidebar(ctx)));
@@ -1200,6 +1245,8 @@ function sessionLinkScenarios() {
   const panelPrompt = 'E2E vault item sessions';
   const noFolderPrompt = 'E2E vault session no folder';
   const searchPrompt = 'E2E vault session search';
+  const copilotRowPrompt = 'E2E vault Copilot session row chip';
+  const copilotRunPrompt = 'E2E vault Copilot run chip';
   return [
     {
       // vault:KEY in the sidebar search (SA-456): the session on the item's branch and one that only commented on it,
@@ -1344,6 +1391,55 @@ function sessionLinkScenarios() {
           await panel.click('[data-section="sessions"] .session-row');
           const run = await runTab(ctx, LINKED.runOne);
           assert(!(await run.$(chipFor(LINKED.runTwo))), "the run's tab shows the other run's item");
+        });
+      },
+    },
+    {
+      // A Copilot CLI session (SA-457) on no branch that claimed an item through the agent vault tools: its row's tag
+      // and its transcript's chip name the item, and the item panel's Sessions section lists it.
+      name: 'vault-copilot-session-row-chip',
+      prompt: copilotRowPrompt,
+      source: 'copilot-cli',
+      log: (x) => copilotVaultLog(x, { prompt: copilotRowPrompt, key: LINKED.copilotRow, agent: `core-worker@${LINK_BRANCH.copilotRow}` }),
+      async run(ctx) {
+        await withLinks(ctx, async (side) => {
+          const card = `.card[data-id$=":${ctx.id}"]`;
+          await waitFor("the Copilot row's item tag", () => side.$(`${card} .tag.vault`).catch(() => null), 20_000);
+          const tag = await side.$eval(`${card} .tag.vault`, (el) => ({ text: el.textContent.trim(), tip: el.dataset.tip || el.title }));
+          assert(tag.text === LINKED.copilotRow, `the tag says ${tag.text}`);
+          assert(tag.tip.includes(LINK_SUMMARY.copilotRow), `the tag's tooltip is ${tag.tip}`);
+          const frame = await openTranscript(ctx);
+          await waitFor('the header chip', () => frame.$('.hero .chips .chip.vault').catch(() => null), 15_000);
+          const chip = await frame.$eval('.hero .chips .chip.vault', (el) => el.textContent.replace(/\s+/g, ' ').trim());
+          assert(chip.startsWith(LINKED.copilotRow), `the chip says ${chip}`);
+          await frame.click('.hero .chips .chip.vault');
+          const panel = await itemPanel(ctx, LINKED.copilotRow);
+          await waitFor('the session in the Sessions section', () => panel.$('[data-section="sessions"] .session-row').catch(() => null), 15_000);
+          const rows = await panel.$$eval('[data-section="sessions"] .session-row', (els) => els.map((e) => e.textContent.replace(/\s+/g, ' ').trim()));
+          assert(rows.length === 1 && rows[0].includes(copilotRowPrompt) && rows[0].includes('claimed'), `the Sessions rows are ${JSON.stringify(rows)}`);
+        });
+      },
+    },
+    {
+      // A Copilot CLI session (SA-457) whose `task` run claimed an item: "1 item" on the row, and the item panel's run
+      // row opens the run's own tab with the item's chip.
+      name: 'vault-copilot-run-chip',
+      prompt: copilotRunPrompt,
+      source: 'copilot-cli',
+      log: (x) =>
+        copilotVaultLog(x, { prompt: copilotRunPrompt, key: LINKED.copilotRun, agent: `core-worker@${LINK_BRANCH.copilotRun}`, run: 'e2ec0911-0000-4000-8000-000000000457', hoursAgo: 23 }),
+      async run(ctx) {
+        await withLinks(ctx, async (side) => {
+          const card = `.card[data-id$=":${ctx.id}"]`;
+          await waitFor('the "1 item" tag', async () => /1 item/.test((await side.$eval(`${card} .tag.vault-runs`, (el) => el.textContent).catch(() => '')) || ''), 20_000);
+          assert(!(await side.$(`${card} .tag.vault`)), 'the row has an item tag of its own');
+          await openItemFromPalette(ctx, LINKED.copilotRun);
+          const panel = await itemPanel(ctx, LINKED.copilotRun);
+          await waitFor('the run in the Sessions section', () => panel.$('[data-section="sessions"] .session-row').catch(() => null), 15_000);
+          const row = await panel.$eval('[data-section="sessions"] .session-row', (el) => el.textContent.replace(/\s+/g, ' ').trim());
+          assert(row.includes(copilotRunPrompt) && row.includes('claimed'), `the Sessions row says ${row}`);
+          await panel.click('[data-section="sessions"] .session-row');
+          await runTab(ctx, LINKED.copilotRun);
         });
       },
     },

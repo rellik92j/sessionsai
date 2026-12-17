@@ -39,6 +39,33 @@ export function vaultToolName(name: unknown): string | undefined {
   return m && WRITES.has(m[1]) ? m[1] : undefined;
 }
 
+/** A server name SessionsAI and the protocol use (`agent-vault`), or one that ends in it (a plugin's). */
+const SERVER = /^(?:[\w-]*?[_-])?agent[-_]vault$/;
+
+/**
+ * An agent vault tool's short name from a Copilot CLI tool call's record data, or undefined for any other tool. Copilot
+ * CLI 1.0.123 logs the server and tool apart (`mcpServerName: "agent-vault"`, `mcpToolName: "vault_claim"`) beside the
+ * joined `<server>-<tool>` name (`toolName` on `tool.execution_start`, `name` on an `assistant.message` tool
+ * request). The separate fields are read first; the joined name only when they are missing. The server is matched by
+ * the same rule as Claude Code's.
+ */
+export function copilotVaultToolName(data: unknown): string | undefined {
+  if (!data || typeof data !== 'object') {
+    return undefined;
+  }
+  const d = data as Record<string, unknown>;
+  if (typeof d.mcpServerName === 'string' && typeof d.mcpToolName === 'string') {
+    const m = /^vault_([a-z_]+)$/.exec(d.mcpToolName);
+    return SERVER.test(d.mcpServerName) && m && WRITES.has(m[1]) ? m[1] : undefined;
+  }
+  const joined = typeof d.toolName === 'string' ? d.toolName : d.name;
+  if (typeof joined !== 'string') {
+    return undefined;
+  }
+  const m = /^(?:[\w-]*?[_-])?agent[-_]vault-vault_([a-z_]+)$/.exec(joined);
+  return m && WRITES.has(m[1]) ? m[1] : undefined;
+}
+
 const KEY = /^[A-Z][A-Z0-9]{1,9}-\d+$/;
 const text = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
 
@@ -57,22 +84,30 @@ interface Pending {
 }
 
 /**
- * Collects a log's vault writes: `call` for each tool_use part, `result` for each tool_result part, and `done()` at the
- * end. A call counts once its result comes back without `is_error`; a refused claim (a lost race) counts for nothing.
- * Malformed input is skipped.
+ * Collects a log's vault writes: `call` for each Claude Code tool_use part and `result` for each tool_result part, or
+ * `add` and `settle` for Copilot CLI's records, and `done()` at the end. A call counts once its result comes back
+ * without an error; a refused claim (a lost race) counts for nothing. Malformed input is skipped.
  */
 export class VaultCalls {
   private readonly pending = new Map<string, Pending>();
   private readonly found = new Map<string, VaultWork>();
+  private readonly settled = new Set<string>();
 
   get size(): number {
     return this.pending.size;
   }
 
   call(part: any, at: number | undefined, run?: string): void {
-    const tool = vaultToolName(part?.name);
-    const input = part?.input;
-    if (!tool || typeof part.id !== 'string' || !input || typeof input !== 'object') {
+    this.add(part?.id, vaultToolName(part?.name), part?.input, at, run);
+  }
+
+  /**
+   * One vault call by its id, its short tool name (`vaultToolName`, `copilotVaultToolName`) and its arguments. A call
+   * already waiting, or one that already went through, under this id is left as it is, so a call a log announces twice
+   * counts once.
+   */
+  add(id: unknown, tool: string | undefined, input: any, at: number | undefined, run?: string): void {
+    if (!tool || typeof id !== 'string' || !input || typeof input !== 'object' || Array.isArray(input) || this.pending.has(id) || this.settled.has(id)) {
       return;
     }
     const keys: string[] = (tool === 'add_comment' && Array.isArray(input.keys) ? (input.keys as unknown[]) : [input.key as unknown]).filter(
@@ -83,18 +118,26 @@ export class VaultCalls {
     }
     const name = tool === 'claim' ? text(input.agent) : tool === 'add_comment' ? text(input.author) : tool === 'update_item' ? text(input.assignee) : undefined;
     // A comment signed with the default "me" names nobody.
-    this.pending.set(part.id, { keys: [...new Set(keys)], name: name === 'me' ? undefined : name, claim: tool === 'claim', run, at });
+    this.pending.set(id, { keys: [...new Set(keys)], name: name === 'me' ? undefined : name, claim: tool === 'claim', run, at });
   }
 
   result(part: any): void {
-    const p = typeof part?.tool_use_id === 'string' ? this.pending.get(part.tool_use_id) : undefined;
+    this.settle(part?.tool_use_id, !part?.is_error);
+  }
+
+  /** A call's outcome by its id: `ok` counts it; otherwise (a refused claim, an error) it counts for nothing. */
+  settle(id: unknown, ok: boolean): void {
+    const p = typeof id === 'string' ? this.pending.get(id) : undefined;
     if (!p) {
       return;
     }
-    this.pending.delete(part.tool_use_id);
-    if (part.is_error) {
+    this.pending.delete(id as string);
+    // Only a call that went through is settled: one whose result was an error can come back (a resumed log repeats
+    // the tool_use id with a later result) and still count.
+    if (!ok) {
       return;
     }
+    this.settled.add(id as string);
     for (const key of p.keys) {
       const id = `${key}\0${p.run ?? ''}\0${p.name ?? ''}`;
       const w = this.found.get(id);
@@ -127,6 +170,7 @@ export class VaultCalls {
   /** Every write found, or undefined when there were none. Calls still waiting for a result are dropped. */
   done(): VaultWork[] | undefined {
     this.pending.clear();
+    this.settled.clear();
     return this.found.size ? [...this.found.values()] : undefined;
   }
 }

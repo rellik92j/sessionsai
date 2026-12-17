@@ -1001,10 +1001,12 @@ Comments and the write lock (SA-454), in a block of their own after the edits, e
 | `vault-item-write-waits-on-lock` | A fresh `.write-lock/` folder in the seeded vault, as another writer would hold it; High picked in the priority picker waits for it. A "Still saving …" notification shows while the lock is still there; the lock is removed after about 3 s, the priority is high on disk, the notification closes and the chip says High. |
 
 Sessions and items, both ways (SA-437, the guide's "Sessions and items"), in a block of their own at the end of the area.
-The seed adds a project `LINK` whose five to-do items (LINK-1 to LINK-5) each have an assignee `core-worker@<branch>`
+The seed adds a project `LINK` whose seven to-do items (LINK-1 to LINK-7) each have an assignee `core-worker@<branch>`
 and a `branch` link, so their keys are known before the seed runs and none is ready, in progress or closed; LINK-1
 also has a HANDOFF. Each scenario's session is a synthetic Claude Code log with a known `gitBranch`, and the runs are
-synthetic subagent logs with a `vault_claim` signed `core-worker@<branch>`. The folder is set with `withSetting` and
+synthetic subagent logs with a `vault_claim` signed `core-worker@<branch>`. The two `vault-copilot-*` scenarios
+(SA-457) seed a Copilot CLI session instead (`source: 'copilot-cli'` with a `log` of its own), on no branch, whose
+claim is an `agent-vault-vault_claim` call in Copilot CLI 1.0.123's record shape, in its own thread or in a `task` run. The folder is set with `withSetting` and
 the Sessions view shown, which is what makes SessionsAI hold the vault for the rows.
 
 | Name | What it checks |
@@ -1013,6 +1015,8 @@ the Sessions view shown, which is what makes SessionsAI hold the vault for the r
 | `vault-session-row-chip` | A session on LINK-1's branch: its row's tag says `LINK-1`, To do in its tooltip, and opens LINK-1's panel. The outside writer moves LINK-1 to in progress and the tag follows with no reload; it is put back. |
 | `vault-transcript-chip-and-handoff` | The same kind of session's transcript: the header chip says LINK-1 and To do; the Vault items section in Session details has the item, "Latest HANDOFF", its author and its text; the chip opens LINK-1's panel. |
 | `vault-session-runs-items` | An orchestrator session on `main` with two runs that claimed LINK-2 and LINK-3: its row has "2 items" and no item tag; the tag's picker lists both, and LINK-2 opens its panel, whose Sessions row says "core-worker run in …" and "claimed"; the row opens the run's own tab, with LINK-2's chip and not LINK-3's. |
+| `vault-copilot-session-row-chip` | A Copilot CLI session on no branch whose own thread claimed LINK-6 through the agent vault tools, signed with LINK-6's branch: its row's tag says `LINK-6` with the item's summary in its tooltip, its transcript's header chip says LINK-6 and opens LINK-6's panel, whose Sessions section lists the session as "claimed". |
+| `vault-copilot-run-chip` | A Copilot CLI session whose `task` run claimed LINK-7: its row has "1 item" and no item tag; LINK-7's panel, from the palette, lists the run as "claimed", and its row opens the run's own tab with LINK-7's chip. |
 | `vault-item-sessions` | LINK-4's panel, from the palette: its Sessions section lists the run that claimed it (newer) and then the session on its branch; a reviewer session written during the test, which only commented on LINK-4, is behind "Show 1 session that only touched it" and shows as touched once toggled. The session's row opens its transcript, the run's row the run's tab. The reviewer log is deleted afterwards. |
 | `vault-session-no-folder` | With the folder setting empty, a session on LINK-1's branch with a run that claimed LINK-3: no tag on its row, and no vault chip or Vault items section in its transcript. |
 
