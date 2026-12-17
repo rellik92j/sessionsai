@@ -1144,12 +1144,21 @@ function sessionLinkScenarios() {
             ],
           }),
         );
+        // A session in the same folder linked to no item, with the reviewer's words in its title: vault:LINK-5 has to
+        // hide it, so no list check can pass on the words alone, or before any results have come back.
+        const unlinkedId = 'e2e00000-0000-4000-8000-000000456457';
+        const unlinkedFile = path.join(ctx.s.claudeConfig, 'projects', projectDirName(ctx.s.work), `${unlinkedId}.jsonl`);
+        writeFileSync(
+          unlinkedFile,
+          linkedLog({ id: unlinkedId, cwd: ctx.s.work }, { prompt: 'E2E vault search unlinked reviewer session', branch: 'e2e-unlinked-branch', hoursAgo: 2 }),
+        );
         const owner = `.card[data-id$=":${ctx.id}"]`;
         const toucher = `.card[data-id$=":${touchedId}"]`;
         try {
           await withLinks(ctx, async (side) => {
             await waitFor("the owner's item tag", () => side.$(`${owner} .tag.vault`).catch(() => null), 20_000);
             await waitFor('the reviewer session in the list', () => side.$(toucher).catch(() => null), 20_000);
+            await waitFor('the unlinked session in the list', () => side.$(`.card[data-id$=":${unlinkedId}"]`).catch(() => null), 20_000);
             assert(await side.$('[data-insert="vault:"]'), 'the filter help has no vault:');
             const shown = () => side.$$eval('.card:not(.skeleton)', (els) => els.map((e) => e.dataset.id.slice(e.dataset.id.lastIndexOf(':') + 1)).sort());
             const showsOnly = async (query, ids) => {
@@ -1161,11 +1170,13 @@ function sessionLinkScenarios() {
             };
             try {
               await showsOnly(`vault:${LINKED.search.toLowerCase()}`, [ctx.id, touchedId]);
-              // The owner's own tag names the item already; the reviewer's row says it only touched it.
+              // The reviewer's row says it only touched the item; the owner's own tag names it already, with no second one.
+              const mark = () => side.$eval(`${toucher} .tag.vault-match.touched`, (el) => el.textContent.trim()).catch(() => '');
+              await waitFor('the reviewer row marked touched', async () => (await mark()) === `touched ${LINKED.search}`, 15_000).catch(async () => {
+                throw new Error(`the reviewer's row is marked "${await mark()}"`);
+              });
               assert((await side.$eval(`${owner} .tag.vault`, (el) => el.textContent.trim())) === LINKED.search, "the owner's tag does not name the item");
               assert(!(await side.$(`${owner} .tag.vault-match`)), 'the owner has a second tag for the item');
-              const mark = await side.$eval(`${toucher} .tag.vault-match.touched`, (el) => el.textContent.trim()).catch(() => '');
-              assert(mark === `touched ${LINKED.search}`, `the reviewer's row is marked "${mark}"`);
               await showsOnly(`vault:${LINKED.search} reviewer`, [touchedId]);
               await showsOnly(`vault:${LINKED.search} -reviewer`, [ctx.id]);
             } finally {
@@ -1175,6 +1186,7 @@ function sessionLinkScenarios() {
           });
         } finally {
           rmSync(touchedFile, { force: true });
+          rmSync(unlinkedFile, { force: true });
         }
       },
     },
