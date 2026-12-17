@@ -201,6 +201,8 @@ function harness(opts = {}) {
     now: () => now,
     randomHex: () => 'abc123',
     ...(opts.usage ? { usage: async () => ((calls.usage = (calls.usage ?? 0) + 1), opts.usage()) } : {}),
+    worktreeMade: async (rec) => void (calls.made = [...(calls.made ?? []), rec]),
+    discardWorktree: async (repo, dir) => ((calls.discarded = [...(calls.discarded ?? []), { repo, dir }]), true),
   };
   return { starter: new WorkerStarter(deps), calls, advance: (ms) => (now += ms), setItem: (i) => (item = i) };
 }
@@ -227,6 +229,33 @@ test('a ready item with a remembered folder and agent starts in a new worktree w
   assert.match(calls.inform[0].m, /Started a worker on DEMO-2 as demo-worker/);
   assert.match(calls.inform[0].m, /A hook .* with a relative command won't run there/);
   assert.deepEqual(calls.inform[0].actions, [], 'nothing to remember');
+  assert.deepEqual(calls.made, [{ path: wt, repo: REPO, key: 'DEMO-2' }], 'the worktree is recorded (SA-459)');
+  assert.equal(calls.discarded, undefined);
+});
+
+test('a start where nothing ran gives its worktree back; one whose message waits in the tab keeps it, recorded (SA-459)', async () => {
+  const wt = path.join(REPO, '.claude', 'worktrees', 'worker-demo-2-abc123');
+  let h = harness({ startOk: 'closed' });
+  assert.equal(await h.starter.start('DEMO-2'), false);
+  assert.deepEqual(h.calls.discarded, [{ repo: REPO, dir: wt }]);
+  assert.equal(h.calls.made, undefined, 'never recorded');
+  // Not given back (it holds something): recorded, so it is offered later.
+  h = harness({ startOk: 'closed' });
+  h.starter.deps.discardWorktree = async () => false;
+  assert.equal(await h.starter.start('DEMO-2'), false);
+  assert.deepEqual(h.calls.made, [{ path: wt, repo: REPO, key: 'DEMO-2' }]);
+  // 'unsent': the tab is open with the first message in its box, so its worktree may still be used.
+  h = harness({ startOk: false });
+  assert.equal(await h.starter.start('DEMO-2'), false);
+  assert.equal(h.calls.discarded, undefined);
+  assert.deepEqual(h.calls.made, [{ path: wt, repo: REPO, key: 'DEMO-2' }]);
+  // In the folder itself there is no worktree to give back or record.
+  h = harness({ startOk: 'closed', settings: { worktree: false } });
+  assert.equal(await h.starter.start('DEMO-2'), false);
+  assert.equal(h.calls.discarded, undefined);
+  h = harness({ settings: { worktree: false } });
+  assert.equal(await h.starter.start('DEMO-2'), true);
+  assert.equal(h.calls.made, undefined);
 });
 
 test('an item assigned when read fresh is refused, naming the holder, and nothing is made', async () => {

@@ -76,6 +76,37 @@ test('cleanup removes day-old files nothing holds, and spares and touches the on
   live.dispose();
 });
 
+test('a sweep with no start removes day-old unheld files and touches held ones (SA-459)', () => {
+  const dir = tempDir();
+  let now = Date.now();
+  const files = new WorkerSettingsFiles(dir, () => undefined, () => now);
+  const live = files.handle(() => json({ n: 'live' }));
+  const [, held] = live.args();
+  const closed = files.handle(() => json({ n: 'closed' }));
+  const [, free] = closed.args();
+  closed.dispose();
+  const fresh = files.handle(() => json({ n: 'fresh' }));
+  const [, recent] = fresh.args();
+  fresh.dispose();
+  const old = new Date(now - WORKER_SETTINGS_MAX_AGE_MS - 60_000);
+  for (const f of [held, free]) fs.utimesSync(f, old, old);
+  fs.writeFileSync(path.join(dir, 'settings-notours.json'), 'x');
+  fs.utimesSync(path.join(dir, 'settings-notours.json'), old, old);
+  now += 1000;
+  const before = fs.readdirSync(dir).length;
+  files.sweep();
+  assert.ok(fs.existsSync(held), 'a held file was removed');
+  assert.ok(fs.statSync(held).mtimeMs > old.getTime(), 'a held file is touched');
+  assert.ok(!fs.existsSync(free), 'a day-old unheld file is kept');
+  assert.ok(fs.existsSync(recent), 'an unheld file under a day old was removed');
+  assert.ok(fs.existsSync(path.join(dir, 'settings-notours.json')), 'a file of another name was removed');
+  assert.equal(fs.readdirSync(dir).length, before - 1);
+  live.dispose();
+  // With no folder at all, a sweep does nothing.
+  new WorkerSettingsFiles(path.join(dir, 'missing'), () => undefined).sweep();
+  new WorkerSettingsFiles(undefined, () => undefined).sweep();
+});
+
 test('a file removed anyway is written again at the next start', () => {
   const files = new WorkerSettingsFiles(tempDir(), () => undefined);
   const h = files.handle(() => json());

@@ -137,11 +137,27 @@ Only ready items have the button. When you start a worker, SessionsAI reads the 
 
 **The vault server.** The worker claims the item through the agent vault MCP server. If `giveToSessions` is off, SessionsAI asks: **Turn It On and Start** turns the setting on, and **Start Anyway** leaves it off, for when your own Claude Code config has an `agent-vault` server.
 
-**A worktree of its own.** A worker usually switches to a branch of its own, which would move your checkout off the branch you are on. So SessionsAI starts each worker in a new git worktree of the repo, under `.claude/worktrees/` in the repo, on the commit you have checked out, and the worker makes its branch there. SessionsAI doesn't remove these worktrees when the work is done: remove them with `git worktree remove`. Turn `claudeSessions.agentVault.workerWorktree` off to start workers in the repo's folder itself. For a folder that isn't a git repo, SessionsAI asks whether to start in the folder itself.
+**A worktree of its own.** A worker usually switches to a branch of its own, which would move your checkout off the branch you are on. So SessionsAI starts each worker in a new git worktree of the repo, under `.claude/worktrees/` in the repo, on the commit you have checked out, and the worker makes its branch there. When the work is finished, SessionsAI offers to remove the worktree (see [Removing a worker's worktree](#removing-a-workers-worktree)). Turn `claudeSessions.agentVault.workerWorktree` off to start workers in the repo's folder itself. For a folder that isn't a git repo, SessionsAI asks whether to start in the folder itself.
 
 Claude Code finds the repo's agents from the worktree, but it doesn't load the repo's `.claude/settings.json` and `.claude/settings.local.json` there. SessionsAI reads both each time the worker's Claude Code starts and passes them in, so their hooks and permissions apply. It writes them, together, to a file in its own storage folder and gives Claude Code that file, so the settings never appear on a command line or in SessionsAI's logs. A file stays while its worker's tab or terminal is open, and one that nothing has used for a day is removed. If you pick a folder that is itself a worktree, SessionsAI uses the repo's main checkout. A hook whose command uses a relative path, such as `node .claude/hooks/check.js`, runs from the worktree, where that path may not exist; SessionsAI says so when it starts the worker. Use an absolute path in such a hook.
 
 **Where it runs.** In a **Chat here** tab by default. Set `claudeSessions.agentVault.startWorkerIn` to `terminal` to start it in a terminal instead.
+
+### Removing a worker's worktree
+
+Once a worker's item is **Done** or **Disregard**, SessionsAI offers to remove the worktree it made for that worker. Click **Remove** in the message to remove it, **Review…** to choose which ones to remove, or **Don't Ask Again** to stop the offers, which turns `claudeSessions.agentVault.offerWorkerWorktreeRemoval` off. Each worktree is offered once per VS Code window, and only while the Agent Vault view is open. You can also remove them at any time with **SessionsAI: Remove Finished Worker Worktrees…**, from the Command Palette or the Agent Vault view's **…** menu. It lists the worktrees that can go, all ticked.
+
+Nothing is removed until you click. SessionsAI checks each worktree again just before it removes it, and keeps any worktree that:
+
+- has uncommitted changes, or untracked files that aren't gitignored. Ignored files such as `node_modules` don't count;
+- is on a branch with an open pull request. SessionsAI asks the GitHub CLI (`gh`) when the branch has been pushed. If `gh` isn't installed, isn't signed in, or doesn't answer within 15 seconds, the worktree is kept;
+- has commits that no remote and no other local branch has;
+- is locked (`git worktree lock`);
+- is open in a SessionsAI tab, a running terminal or the workspace, or holds a session that was active in the last hour.
+
+When a worktree is kept, SessionsAI writes the reason to its **SessionsAI Chat** output. A worktree is removed with `git worktree remove`, never forced. Its branch is kept. SessionsAI only removes worktrees it made itself when it started a worker. Other worktrees, including any made before this feature, are never touched.
+
+If a worker never starts because its tab closed first, its new worktree is removed straight away, but only while it still holds nothing but the commit it was made on.
 
 ## Sessions and items
 

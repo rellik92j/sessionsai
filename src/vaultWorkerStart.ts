@@ -72,8 +72,15 @@ export interface WorkerStartDeps {
   agents(folder: string): Promise<Array<{ name: string; description?: string; scope: 'project' | 'user' }>>;
   /** Runs git with `args` in `cwd` (no shell); rejects on a non-zero exit. */
   git(args: string[], cwd: string): Promise<string>;
-  /** Starts the session. `settings` builds the `--settings` JSON, fresh, for each process; undefined for none. */
-  start(how: 'chatHere' | 'terminal', opts: { cwd: string; agent?: string; prompt: string; name: string; settings: () => string | undefined }): Promise<boolean>;
+  /**
+   * Starts the session. `settings` builds the `--settings` JSON, fresh, for each process; undefined for none. 'closed'
+   * when nothing ran: the new tab closed before the worker started.
+   */
+  start(how: 'chatHere' | 'terminal', opts: { cwd: string; agent?: string; prompt: string; name: string; settings: () => string | undefined }): Promise<boolean | 'closed'>;
+  /** A worktree was made for a worker that started (SA-459): recorded, so it can be offered for removal later. */
+  worktreeMade?(rec: { path: string; repo: string; key: string }): Promise<void>;
+  /** Removes the worktree of a start where nothing ran, if it holds only what was checked out; true when removed. */
+  discardWorktree?(repo: string, dir: string): Promise<boolean>;
   pick<T>(rows: PickRow<T>[], opts: { title: string; placeHolder: string }): Promise<PickRow<T> | undefined>;
   chooseFolder(title: string): Promise<string | undefined>;
   /** A modal question: the action chosen, or undefined for Cancel. */
@@ -256,6 +263,21 @@ export class WorkerStarter {
         return m ? JSON.stringify(m) : undefined;
       },
     });
+    const made = cwd !== where.repo;
+    if (ok === 'closed') {
+      // Nothing ran in it, so the worktree made for it goes again; one still holding anything is recorded (SA-459).
+      if (made && !(await d.discardWorktree?.(where.repo, cwd))) {
+        await d.worktreeMade?.({ path: cwd, repo: where.repo, key });
+      } else if (made) {
+        d.log(`Start a worker on ${key}: removed ${cwd}, the worktree made for a worker that never started.`);
+      }
+      return false;
+    }
+    // Recorded, so it can be offered for removal once the item closes: also when the first message waits in the new
+    // tab's box (ok false), since it may be sent from there.
+    if (made) {
+      await d.worktreeMade?.({ path: cwd, repo: where.repo, key });
+    }
     if (!ok) {
       return false;
     }
