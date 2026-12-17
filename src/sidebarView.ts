@@ -10,7 +10,7 @@ import { oneClickContinueTitle, sessionKey, SessionSource, SOURCE_IDS, SOURCES, 
 import { hoverDelayAttr } from './tooltips';
 import { reduceMotionClass, reduceMotionSetting } from './motion';
 import type { KeepWarmCard } from './transcriptPanel';
-import { CardVault, cardVault, SessionChip } from './vaultSessionLinks';
+import { CardVault, cardVault, SessionChip, vaultRoleOf } from './vaultSessionLinks';
 
 /** The sessions sidebar's part of the agent vault (SA-437): the rows' items, and when it wants the vault held. */
 export interface SidebarVault {
@@ -291,16 +291,21 @@ export class SidebarView implements vscode.WebviewViewProvider {
         // matching ids, snippets for transcript-only matches, and the words to highlight.
         const query = typeof msg.query === 'string' ? msg.query : '';
         const q = parseQuery(query);
+        // vault:KEY terms are answered from the rows' vault links (SA-456), the same ones their item tags show.
         const snippets: Record<string, string> = {};
+        const vault: Record<string, { key: string; role: string }[]> = {};
         const ids: string[] = [];
-        for (const hit of this.model.search(q, (s) => cardText(toCard(s)))) {
+        for (const hit of this.model.search(q, (s) => cardText(toCard(s)), (s) => vaultRoleOf(this.vault?.chip(s)))) {
           const key = sessionKey(hit.session);
           ids.push(key);
           if (hit.snippet) {
             snippets[key] = hit.snippet;
           }
+          if (hit.vault) {
+            vault[key] = hit.vault;
+          }
         }
-        this.view?.webview.postMessage({ type: 'searchResults', query, ids, snippets, highlight: q.highlight });
+        this.view?.webview.postMessage({ type: 'searchResults', query, ids, snippets, vault, highlight: q.highlight });
         break;
       }
     }

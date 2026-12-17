@@ -379,6 +379,9 @@ time {
 .tag.vault.s-blocked { --vault: var(--vscode-charts-yellow, #cca700); }
 .tag.vault.s-done { --vault: var(--vscode-charts-green, #89d185); }
 .tag.vault.s-todo, .tag.vault.s-disregard { --vault: var(--vscode-descriptionForeground); }
+/* While a vault:KEY search shows the row (SA-456): worked on the item, or only touched it (dimmed, dashed). */
+.tag.vault-match.owned { color: var(--vscode-charts-blue, #3794ff); }
+.tag.vault-match.touched { opacity: 0.8; outline: 1px dashed color-mix(in srgb, currentColor 45%, transparent); outline-offset: -1px; }
 .tag.project { --hue: 210; color: hsl(var(--hue) 70% 70%); background: hsl(var(--hue) 55% 50% / 0.14); }
 body.vscode-light .tag.project { color: hsl(var(--hue) 60% 35%); }
 .tag.project .swatch { width: 6px; height: 6px; border-radius: 2px; background: currentColor; margin-right: 2px; }

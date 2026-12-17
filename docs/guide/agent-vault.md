@@ -159,4 +159,6 @@ A session that only wrote to an item without owning it, such as an orchestrator 
 
 **In an item's panel**, the **Sessions** section lists the sessions and subagent runs that worked on the item, newest first. Each row says whether it **claimed** the item, **worked on** it, or ran **on its branch**. Click a row to open its transcript, or the run's own tab. Sessions that only touched the item are behind **Show N sessions that only touched it**.
 
+**In the Sessions view's search**, type `vault:` and an item's key, such as `vault:SA-12`, to list only the sessions connected to that item. A session that only touched it shows a **touched SA-12** tag; one whose subagent runs worked on it shows **worked on SA-12**. It works with the other [search filters](sidebar-and-search.md#search), so `vault:SA-12 has:pr` finds the ones that opened a pull request.
+
 The tags and chips follow the vault as agents write to it. While the Sessions view is open and a folder is set, SessionsAI keeps the vault open for them, after the session list has loaded, so the list never waits for the vault. With no folder set, none of this is shown. Copilot CLI sessions are connected by their branch only.

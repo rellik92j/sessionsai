@@ -1,7 +1,7 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { DATE_BUCKETS, dateBucket, isInside, normalizePath } from './format';
-import { evaluate, fieldsMatch, Query, snippet, sourceAllowed } from './query';
+import { evaluate, fieldsMatch, Query, snippet, sourceAllowed, VaultRole, vaultKeys, VaultRoleOf } from './query';
 import { SessionInfo } from './sessionParser';
 import { SessionStore, sortTime } from './sessionStore';
 import { isClaude, isEmptySession, NO_FOLDER, sessionFolder, sessionKey, SessionSource, SOURCE_IDS, sourceOf } from './sources';
@@ -22,6 +22,8 @@ export interface SearchHit {
   session: SessionInfo;
   /** Matching passage from the transcript, when the match isn't visible otherwise. */
   snippet?: string;
+  /** For each `vault:KEY` in the query, how the session is linked to that item. */
+  vault?: { key: string; role: VaultRole }[];
 }
 
 /** The folder a session was started in; '' when unknown (only possible outside Claude Code). */
@@ -134,17 +136,29 @@ export class SessionModel {
 
   /**
    * Visible sessions matching the query in what the caller shows for them (`shownText`) or in their transcript.
-   * A snippet is included when the shown text alone doesn't explain the match.
+   * A snippet is included when the shown text alone doesn't explain the match. `vaultRoleOf` answers `vault:` terms
+   * from the agent vault's links; without it, no session is linked to any item.
    */
-  search(q: Query, shownText: (s: SessionInfo) => string): SearchHit[] {
+  search(q: Query, shownText: (s: SessionInfo) => string, vaultRoleOf?: (s: SessionInfo) => VaultRoleOf | undefined): SearchHit[] {
     const hits: SearchHit[] = [];
+    const keys = vaultKeys(q);
+    const wantsVault = q.fields.some((f) => f.kind === 'vault');
     for (const s of this.visibleSessions()) {
-      if (!sourceAllowed(q, sourceOf(s)) || !fieldsMatch(q, s)) {
+      if (!sourceAllowed(q, sourceOf(s))) {
+        continue;
+      }
+      const role = wantsVault ? vaultRoleOf?.(s) : undefined;
+      if (!fieldsMatch(q, s, role)) {
         continue;
       }
       const shown = shownText(s);
       if (evaluate(q, [shown, s.searchText])) {
-        hits.push({ session: s, snippet: evaluate(q, [shown]) ? undefined : snippet(s.searchText, q) });
+        const vault = role ? keys.flatMap((key) => (role(key) ? [{ key, role: role(key)! }] : [])) : [];
+        hits.push({
+          session: s,
+          snippet: evaluate(q, [shown]) ? undefined : snippet(s.searchText, q),
+          ...(vault.length ? { vault } : {}),
+        });
       }
     }
     return hits;

@@ -76,6 +76,9 @@
 // as a meta record, as Claude Code does.
 // While <CLAUDE_CONFIG_DIR>/e2e-session-start-hooks lists hooks, each process runs them as its SessionStart hooks
 // before its first turn (sessionStartHooks, SA-417).
+// "until released" in a slow reply's message makes it hold after HELD_LINES lines, and in a "long tool" message makes
+// its tool run, until <CLAUDE_CONFIG_DIR>/e2e-release-<session id> exists (the scenario writes it once in position) or
+// an interrupt comes; noted as `reply-held` and `reply-released` (SA-384).
 // "lingering" in a message (either script) makes the process wait LINGER_MS after its last turn ends and stdin has
 // closed, before it exits: a window in which the reply is over but the process is still there.
 // An interrupt control request stops either script where it is, as Claude Code does.
@@ -954,20 +957,60 @@ function result(started, ok) {
   );
 }
 
-/** Streams `lines` as one text block, one every `pace` ms; returns the text sent, and whether it was cut short by an interrupt. */
-async function streamText(messageId, index, lines, pace = LINE_MS) {
+/**
+ * Streams `lines` as one text block, one every `pace` ms; returns the text sent, and whether an interrupt cut it short.
+ * With `holdAfter`, it holds after that many lines until the scenario releases it (holdUntilReleased). An interrupt
+ * that comes once every line is out cuts nothing (SA-384): the turn completes, so a Stop that came too late shows as a
+ * missing `turn-end` `interrupted`, not as a whole reply logged after an interrupted turn.
+ */
+async function streamText(messageId, index, lines, pace = LINE_MS, holdAfter = 0) {
   stream({ type: 'content_block_start', index, content_block: { type: 'text', text: '' } }, messageId);
   let text = '';
+  let sent = 0;
   for (const line of lines) {
+    if (holdAfter && sent === holdAfter && !turn.interrupted) {
+      await holdUntilReleased();
+    }
     if (turn.interrupted) {
       break;
     }
     const chunk = (text ? '\n\n' : '') + line;
     text += chunk;
+    sent++;
     stream({ type: 'content_block_delta', index, delta: { type: 'text_delta', text: chunk } }, messageId);
     await sleep(pace);
   }
-  return { text, cut: turn.interrupted };
+  return { text, cut: turn.interrupted && sent < lines.length };
+}
+
+/** How many lines a held reply streams before it holds: up to FIRST_LINE in the chat scenarios, line 2. */
+const HELD_LINES = 2;
+/** The longest a hold waits for its release, so a scenario that failed first leaves no process held for good. */
+const HOLD_MAX_MS = 90_000;
+/** The file a scenario writes to release this session's held turn; the stand-in removes it once taken. */
+const releaseFile = () => path.join(process.env.CLAUDE_CONFIG_DIR ?? '', `e2e-release-${sessionId}`);
+
+/**
+ * Holds the running turn (an "until released" message, SA-384) until <CLAUDE_CONFIG_DIR>/e2e-release-<session id>
+ * exists, or the turn is interrupted, which ends the hold at once. Noted as `reply-held`, then `reply-released` when the
+ * file was taken (it is removed, so a later held turn waits for its own), or `hold-timed-out` after HOLD_MAX_MS.
+ */
+async function holdUntilReleased() {
+  note('reply-held');
+  const file = releaseFile();
+  const until = Date.now() + HOLD_MAX_MS;
+  while (!turn.interrupted) {
+    if (existsSync(file)) {
+      rmSync(file, { force: true });
+      note('reply-released');
+      return;
+    }
+    if (Date.now() > until) {
+      note('hold-timed-out');
+      return;
+    }
+    await sleep(50);
+  }
 }
 
 function interrupted(started, messageId, partial) {
@@ -981,11 +1024,11 @@ function interrupted(started, messageId, partial) {
   note('turn-end', { how: 'interrupted' });
 }
 
-async function slowReply(started, n, limits = false, slowly = false) {
+async function slowReply(started, n, limits = false, slowly = false, held = false) {
   const messageId = `msg_e2e_${n}a`;
   stream({ type: 'message_start', message: { id: messageId, role: 'assistant', model, content: [] } }, messageId);
   const lines = Array.from({ length: REPLY_LINES }, (_, i) => (i === REPLY_LINES - 1 ? `Line ${i + 1} of the stand-in reply. Done.` : `Line ${i + 1} of the stand-in reply.`));
-  const { text, cut } = await streamText(messageId, 0, lines, slowly ? SLOW_LINE_MS : LINE_MS);
+  const { text, cut } = await streamText(messageId, 0, lines, slowly ? SLOW_LINE_MS : LINE_MS, held ? HELD_LINES : 0);
   if (cut) {
     return interrupted(started, messageId, text);
   }
@@ -1361,13 +1404,17 @@ const LONG_TOOL_MS = 5000;
  * replay, which comes next, and a `queue-operation` `remove`. One reply answers every prompt and one result ends the turn.
  * Interrupted while the tool runs, the lines it took in run as the next turns anyway.
  */
-async function longToolReply(started, n) {
+async function longToolReply(started, n, held = false) {
   const toolUseId = `toolu_e2e_${n}`;
   const finish = toolCall(`msg_e2e_${n}a`, toolUseId, 'Bash', { command: 'sleep 5', description: 'Wait a while' }, { type: 'tool_result', tool_use_id: toolUseId, content: '', is_error: false });
   turn.joined = [];
   turn.toolRunning = true;
   note('tool-running');
-  for (let waited = 0; waited < LONG_TOOL_MS && !turn.interrupted; waited += 100) {
+  if (held) {
+    // "until released" (SA-384): the tool runs until the scenario lets it finish, or an interrupt.
+    await holdUntilReleased();
+  }
+  for (let waited = 0; !held && waited < LONG_TOOL_MS && !turn.interrupted; waited += 100) {
     await sleep(100);
   }
   turn.toolRunning = false;
@@ -2126,7 +2173,7 @@ async function runTurn(text, blocks, composed = false) {
   } else if (/permission/i.test(text)) {
     await permissionReply(started, n, /slowly/i.test(text), /session/i.test(text), /remote answers/i.test(text));
   } else if (/\blong tool\b/i.test(text)) {
-    await longToolReply(started, n);
+    await longToolReply(started, n, /\buntil released\b/i.test(text));
   } else if (/\btodo\b/i.test(text)) {
     await todoReply(started, n);
   } else if (/\bhook\b/i.test(text)) {
@@ -2147,7 +2194,7 @@ async function runTurn(text, blocks, composed = false) {
   } else if (/\bbackground shells\b/i.test(text)) {
     await backgroundShellsReply(started, n);
   } else {
-    await slowReply(started, n, /limits/i.test(text), /\bslowly\b/i.test(text));
+    await slowReply(started, n, /limits/i.test(text), /\bslowly\b/i.test(text), /\buntil released\b/i.test(text));
   }
   turn = undefined;
 }
