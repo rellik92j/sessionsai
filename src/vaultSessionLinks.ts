@@ -3,7 +3,7 @@
 // `<role>@<branch>`, and an item carries its branch as a `branch` link and in its assignee. The vault is read through
 // AgentVaultHost (SA-433) only; this module gets its items as data. No VS Code imports, so the tests run it as it is.
 
-import type { VaultRoleOf } from './query';
+import type { VaultRole, VaultRoleOf } from './query';
 import type { SessionInfo } from './sessionParser';
 import type { AgentVaultHost, Disposable, VaultRules } from './vaultHost';
 import { branchOfName, VaultWork } from './vaultWork';
@@ -299,6 +299,15 @@ export function vaultRoleOf(chip: SessionChip | undefined): VaultRoleOf | undefi
     const k = key.toUpperCase();
     return owned.has(k) ? 'owned' : touched.has(k) ? 'touched' : undefined;
   };
+}
+
+/**
+ * The Search Sessions quick pick's mark for a `vault:KEY` hit (SA-461), put before the row's description: for each item
+ * asked for, "touched" or "worked on", as the sidebar's tags say. The pick's rows have no item tag of their own, so
+ * every hit is marked. Empty with no `vault:` term.
+ */
+export function vaultMark(vault: readonly { key: string; role: VaultRole }[] | undefined): string {
+  return (vault ?? []).map((m) => (m.role === 'touched' ? `$(eye) touched ${m.key}` : `$(tasklist) worked on ${m.key}`)).join(' · ');
 }
 
 /** A sidebar row's item tag (SA-437). */

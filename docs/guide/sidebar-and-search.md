@@ -107,7 +107,7 @@ Right-click a file in the Explorer, or right-click its editor tab, and choose **
 
 ### From the Command Palette
 
-**SessionsAI: Search Sessions…** opens the same search in a box at the top of the window, transcripts included, with the same filters. Enter opens the transcript of the session you pick, and the ▶ button on a row resumes it.
+**SessionsAI: Search Sessions…** opens the same search in a box at the top of the window, transcripts included, with the same filters, `vault:` among them. Enter opens the transcript of the session you pick, and the ▶ button on a row resumes it.
 
 ## Keyboard
 

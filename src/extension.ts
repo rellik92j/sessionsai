@@ -30,14 +30,14 @@ import { launchFolder } from './launchFolder';
 import { liveLabel, LiveSessions, liveWarning, readRunningTasks, registryDirFor, tasksOf } from './liveSessions';
 import { GroupBy, projectName, projectPath, SessionModel, workspaceFolderPaths } from './model';
 import { NewChatModeItem, newChatModeItems, settingValueFor } from './newChatMode';
-import { isEmptyQuery, parseQuery } from './query';
+import { isEmptyQuery, parseQuery, VaultRoleOf } from './query';
 import { SessionInfo, SessionSource } from './sessionParser';
 import { defaultCopilotDir, defaultProjectsDir, defaultVsCodeUserDirs, SessionStore, SourceRoots, sortTime, writeCustomTitle } from './sessionStore';
 import { canRename, canResumeIn, continueFolderWarning, CONTINUE_TARGETS, ContinueTarget, isClaude, oneClickContinueTarget, sessionKey, SOURCE_IDS, SOURCES, sourceOf, toSources } from './sources';
 import { parseTranscriptFor } from './transcripts';
 import { OverviewPanel } from './overviewPanel';
 import { SESSION_VAULT_ITEM_COMMAND, SidebarView } from './sidebarView';
-import { itemSessionViews, SessionVaultLinks, VAULT_STATUS_ICONS, vaultStatusWord } from './vaultSessionLinks';
+import { itemSessionViews, SessionVaultLinks, vaultMark, VAULT_STATUS_ICONS, vaultRoleOf, vaultStatusWord } from './vaultSessionLinks';
 import { parseItemKey } from './vaultItemModel';
 import { COMMENT_AUTHOR_SETTING } from './vaultItemEdits';
 import { VaultItemPanels } from './vaultItemPanel';
@@ -1820,7 +1820,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('claudeSessions.resetTranscriptZoom', () => transcripts.zoomBy(0)),
     // The message box's right-click menu (package.json, webviewSection 'composer'); hidden from the palette.
     vscode.commands.registerCommand('claudeSessions.pastePlainText', () => transcripts.pastePlainText()),
-    vscode.commands.registerCommand('claudeSessions.search', () => searchSessions(model)),
+    vscode.commands.registerCommand('claudeSessions.search', () => searchSessions(model, (s) => vaultRoleOf(vaultLinks.chip(s)))),
     vscode.commands.registerCommand('claudeSessions.groupByProject', () => setConfig('groupBy', 'project')),
     vscode.commands.registerCommand('claudeSessions.groupByDate', () => setConfig('groupBy', 'date')),
     vscode.commands.registerCommand('claudeSessions.showCurrentWorkspaceOnly', () => setConfig('currentWorkspaceOnly', true)),
@@ -2246,12 +2246,13 @@ async function pickSession(
 
 const RESUME_BUTTON: vscode.QuickInputButton = { iconPath: new vscode.ThemeIcon('play'), tooltip: 'Resume in terminal' };
 
-async function searchSessions(model: SessionModel): Promise<void> {
+/** `vaultRole` answers vault:KEY from the sidebar's links (SA-461), so only while the sidebar or an item panel holds the vault. */
+async function searchSessions(model: SessionModel, vaultRole: (s: SessionInfo) => VaultRoleOf | undefined): Promise<void> {
   if (!model.allSessions.length) {
     await model.reload();
   }
   const qp = vscode.window.createQuickPick<SessionPick>();
-  qp.placeholder = 'Search sessions and transcripts ("exact phrase", -exclude, a OR b, source:copilot, file:a.ts, skill:x, has:commits) — Enter opens the transcript';
+  qp.placeholder = 'Search sessions and transcripts ("exact phrase", -exclude, a OR b, source:copilot, file:a.ts, skill:x, has:commits, vault:SA-12) — Enter opens the transcript';
   qp.matchOnDescription = true;
   qp.matchOnDetail = true;
   const basePicks = toPicks(model.visibleSessions()).map((p) => ({ ...p, buttons: [RESUME_BUTTON] }));
@@ -2270,10 +2271,11 @@ async function searchSessions(model: SessionModel): Promise<void> {
       .search(q, (s) => {
         const p = byKey.get(sessionKey(s));
         return p ? [p.label, p.description, p.detail].join('\0') : '';
-      })
+      }, vaultRole)
       .flatMap((hit) => {
         const p = byKey.get(sessionKey(hit.session));
-        return p ? [{ ...p, alwaysShow: true, detail: hit.snippet ? `$(quote) ${hit.snippet}` : p.detail }] : [];
+        const description = [vaultMark(hit.vault), p?.description].filter(Boolean).join(' · ');
+        return p ? [{ ...p, alwaysShow: true, description, detail: hit.snippet ? `$(quote) ${hit.snippet}` : p.detail }] : [];
       });
   });
   qp.onDidTriggerItemButton((e) => {
