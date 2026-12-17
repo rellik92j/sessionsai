@@ -975,6 +975,8 @@ test('the Agent Vault view (SA-434): its page, the vault held only while visible
   const vault = path.join(root, 'vault');
   const { VaultService } = require(path.join(__dirname, '..', 'vendor', 'vault', 'host.cjs'));
   const svc = new VaultService({ log: () => undefined });
+  // How long a wait on the vault gets: see `edit` below.
+  const VAULT_WAIT_MS = 30_000;
   try {
     await svc.init(vault);
     await svc.createProject({ key: 'DEMO', name: 'Demo' });
@@ -1049,7 +1051,7 @@ test('the Agent Vault view (SA-434): its page, the vault held only while visible
     visibility();
     send({ type: 'ready' });
     const open = () => posted.filter((m) => m.type === 'state' && m.state.kind === 'open').pop();
-    await waitFor(() => open(), 'the view to post the open vault');
+    await waitFor(() => open(), 'the view to post the open vault', VAULT_WAIT_MS);
     const model = open().state.model;
     assert.deepEqual(model.ready.map((r) => r.key), ['DEMO-1']);
     assert.deepEqual(model.groups.find((g) => g.status === 'todo').rows.map((r) => [r.key, r.assignee]), [['DEMO-1', undefined], ['DEMO-2', 'ext-worker@a-branch']]);
@@ -1076,7 +1078,7 @@ test('the Agent Vault view (SA-434): its page, the vault held only while visible
     assert.match(panelHtml, /<body class="reduce-motion-[a-z]+"/);
     await panel.onMessage({ type: 'ready' });
     const itemState = (key) => state.panelPosts.filter((m) => m.type === 'state' && m.state.kind === 'open' && m.state.model.key === key).pop();
-    await waitFor(() => itemState('DEMO-1'), 'the panel to post the item');
+    await waitFor(() => itemState('DEMO-1'), 'the panel to post the item', VAULT_WAIT_MS);
     const item = itemState('DEMO-1').state.model;
     assert.equal(panel.title, 'DEMO-1 Synthetic ready thing');
     assert.equal(item.pinned, 0);
@@ -1103,7 +1105,7 @@ test('the Agent Vault view (SA-434): its page, the vault held only while visible
     await panel.onMessage({ type: 'openLink', i: 2 });
     assert.equal(state.panels.length, 2);
     await state.panels[1].onMessage({ type: 'ready' });
-    await waitFor(() => itemState('DEMO-2'), 'the item link to open DEMO-2\'s panel');
+    await waitFor(() => itemState('DEMO-2'), 'the item link to open DEMO-2\'s panel', VAULT_WAIT_MS);
     assert.equal(state.panels[1].title, 'DEMO-2 Synthetic taken thing');
     state.panels[1].dispose();
 
@@ -1114,10 +1116,13 @@ test('the Agent Vault view (SA-434): its page, the vault held only while visible
     const lastResult = () => results().at(-1);
     // The page's message, and the panel's answer to it: the next editResult for that edit.
     const opOf = (type) => ({ saveSummary: 'summary', saveDescription: 'description', addComment: 'comment' })[type] ?? type.slice(4).toLowerCase();
+    // Each write is a vault commit, a git process. Under load (32 test processes and 24 CPU burners, SA-465) an answer
+    // took up to 8.8 s, near the default 10 s deadline, and a full suite beside other workers is busier still. The
+    // answer is the signal; the longer deadline only says how long a stuck write gets before the test names it.
     const edit = async (msg) => {
       const before = results().length;
       panel.onMessage(msg);
-      await waitFor(() => results().slice(before).some((r) => r.op === opOf(msg.type)), `the answer to ${msg.type}`);
+      await waitFor(() => results().slice(before).some((r) => r.op === opOf(msg.type)), `the answer to ${msg.type}`, VAULT_WAIT_MS);
     };
     let modal;
     vscode.window.showWarningMessage = async (m, ...rest) => {
@@ -1237,7 +1242,7 @@ test('the Agent Vault view (SA-434): its page, the vault held only while visible
     // "me" in the setting: the page is told why, and nothing is signed with it.
     state.config['agentVault.commentAuthor'] = 'me';
     state.changeConfig('agentVault.commentAuthor');
-    await waitFor(() => 'problem' in (itemState('DEMO-1')?.state.commentAs ?? {}), 'the page to be told "me" is no name');
+    await waitFor(() => 'problem' in (itemState('DEMO-1')?.state.commentAs ?? {}), 'the page to be told "me" is no name', VAULT_WAIT_MS);
     assert.match(itemState('DEMO-1').state.commentAs.problem, /names nobody/);
     await edit({ type: 'addComment', body: 'Would be unsigned' });
     assert.equal(lastResult().outcome, 'failed');
@@ -1245,7 +1250,7 @@ test('the Agent Vault view (SA-434): its page, the vault held only while visible
     // A name: the page says it, and the next comment carries it.
     state.config['agentVault.commentAuthor'] = '  e2e-reviewer ';
     state.changeConfig('agentVault.commentAuthor');
-    await waitFor(() => itemState('DEMO-1')?.state.commentAs?.author === 'e2e-reviewer', 'the page to be told the new name');
+    await waitFor(() => itemState('DEMO-1')?.state.commentAs?.author === 'e2e-reviewer', 'the page to be told the new name', VAULT_WAIT_MS);
     await edit({ type: 'addComment', body: 'HANDOFF\nState: synthetic, from the panel' });
     assert.equal(lastResult().outcome, 'saved');
     assert.equal((await commentsOn('DEMO-1')).length, before + 2);
