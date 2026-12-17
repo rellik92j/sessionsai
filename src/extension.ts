@@ -39,6 +39,7 @@ import { OverviewPanel } from './overviewPanel';
 import { SESSION_VAULT_ITEM_COMMAND, SidebarView } from './sidebarView';
 import { itemSessionViews, SessionVaultLinks, VAULT_STATUS_ICONS, vaultStatusWord } from './vaultSessionLinks';
 import { parseItemKey } from './vaultItemModel';
+import { COMMENT_AUTHOR_SETTING } from './vaultItemEdits';
 import { VaultItemPanels } from './vaultItemPanel';
 import { START_WORKER_COMMAND, START_WORKER_IN_SETTING, WORKER_PROJECTS_SETTING, WORKER_WORKTREE_SETTING } from './vaultWorker';
 import { WorkerSettingsFiles } from './vaultWorkerFiles';
@@ -752,6 +753,9 @@ export function activate(context: vscode.ExtensionContext): void {
       }
       if (e.affectsConfiguration(`${CONFIG}.agentVault`)) {
         vault.settingsChanged();
+      }
+      if (e.affectsConfiguration(`${CONFIG}.${COMMENT_AUTHOR_SETTING}`)) {
+        vaultItems.commentAuthorChanged();
       }
       if (e.affectsConfiguration(`${CONFIG}.${VAULT_FOLDER_SETTING}`)) {
         agentVaultHost?.folderChanged();

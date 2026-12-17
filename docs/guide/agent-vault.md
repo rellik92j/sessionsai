@@ -94,6 +94,7 @@ You can change an item from its panel. Each change is written to the vault strai
 - **Labels:** click a label chip, or **Labels…** / **Add label…**. Tick the labels the item should have, and tick **New label…** to type one. A label has at most 60 characters and no comma.
 - **Summary:** double-click it, or click the pencil beside it. **Enter** saves, **Escape** cancels.
 - **Description:** click **Edit** in the Description section. You edit the Markdown text, with a preview under it. **Save** (or **Ctrl+Enter**) writes it, and **Cancel** leaves it as it was.
+- **Comment:** type in the box at the end of the Comments section and click **Comment as user** (or press **Ctrl+Enter**). A comment can't be edited or removed afterwards, by you or by an agent.
 
 If the vault refuses a change, the panel shows the vault's reason.
 
@@ -110,7 +111,11 @@ Writes to the vault take turns. While an agent is writing, your change waits for
 
 One risk remains. If an agent changes the same field at almost the same moment as you, the later change is the one kept. An agent using a vault server older than todo-vault 0.12.0 doesn't take turns, so it can also undo your change to a different field. After editing an item an agent is busy with, check that both changes are there.
 
-Comments can't be added from the panel yet.
+### Who your comments are signed as
+
+Agents read a comment's author to tell who wrote it, so the panel signs yours with the name in `claudeSessions.agentVault.commentAuthor`, which is `user` unless you change it. The button says the name it will use. The name can't be `me`, since that names nobody, and it can't be empty. With either one, the panel adds no comment and offers **Open Setting**. The setting only counts in your user settings, so a repo's own settings can't sign your comments as someone else.
+
+Comments only add to an item, so an agent writing to it at the same time can't conflict with yours. A comment whose first line is exactly `HANDOFF` counts as a HANDOFF, as it does when an agent writes one.
 
 ## Starting a worker on an item
 

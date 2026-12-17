@@ -9,7 +9,11 @@ import type { AgentVaultHost, Disposable } from './vaultHost';
 import type { Item, Status } from '../vendor/vault/host.cjs';
 import {
   checkAssignee,
+  checkCommentBody,
   checkLabel,
+  COMMENT_AUTHOR_DEFAULT,
+  COMMENT_AUTHOR_SETTING,
+  commentAuthor,
   coreErrorText,
   DESCRIPTION_MAX,
   isPriority,
@@ -63,7 +67,19 @@ const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 const statusWord = (s: string) => STATUS_WORDS[s] ?? cap(s.replace(/_/g, ' '));
 
 /** The edits the page can ask for (SA-436). Pickers run here, in the extension host; saves carry their text. */
-export type EditOp = 'status' | 'priority' | 'assignee' | 'labels' | 'summary' | 'description';
+export type EditOp = 'status' | 'priority' | 'assignee' | 'labels' | 'summary' | 'description' | 'comment';
+
+/** The comment author setting's full id, which the composer's Open Setting button opens. */
+export const COMMENT_AUTHOR_SETTING_ID = `claudeSessions.${COMMENT_AUTHOR_SETTING}`;
+
+/** Who the composer signs comments as, from the setting, or why it cannot sign them (SA-454). */
+export type CommentAs = { author: string } | { problem: string };
+
+/** The comment author setting as it is now: the name, or why it is not one. */
+export function commentAsNow(): CommentAs {
+  const c = commentAuthor(vscode.workspace.getConfiguration('claudeSessions').get<unknown>(COMMENT_AUTHOR_SETTING, COMMENT_AUTHOR_DEFAULT));
+  return c.ok ? { author: c.value } : { problem: c.reason };
+}
 
 /** How an edit ended: written (or nothing to write), given up by the user, or refused with a reason. */
 type Outcome = { outcome: 'saved' } | { outcome: 'cancelled' } | { outcome: 'failed'; error: string };
@@ -79,7 +95,10 @@ const PICKERS: Record<string, EditOp> = {
 };
 
 /** What the page is told: the item, the item gone from the vault, or the vault not open (and why). */
-export type ItemPageState = Exclude<VaultPageState, { kind: 'open' }> | { kind: 'open'; model: ItemPanelModel } | { kind: 'gone'; key: string };
+export type ItemPageState =
+  | Exclude<VaultPageState, { kind: 'open' }>
+  | { kind: 'open'; model: ItemPanelModel; commentAs: CommentAs }
+  | { kind: 'gone'; key: string };
 
 export interface VaultItemPanelsDeps {
   extensionUri: vscode.Uri;
@@ -114,6 +133,9 @@ const message = (err: unknown) => (err instanceof Error ? err.message : String(e
  * item, never to a key a message names, after the checks in vaultItemEdits.ts and a fresh re-read of the item, and
  * through AgentVaultHost, so core reloads before it writes. A field another writer changed since the edit began is
  * not overwritten without asking.
+ *
+ * Comments (SA-454): the page's composer sends the body only; the panel signs it with the comment author setting,
+ * never "me", and appends it through the same write path.
  */
 export class VaultItemPanels {
   private readonly panels = new Map<string, ItemPanel>();
@@ -186,6 +208,11 @@ export class VaultItemPanels {
     } finally {
       hold.dispose();
     }
+  }
+
+  /** The comment author setting changed: every open panel's composer says the new name, or why there is none. */
+  commentAuthorChanged(): void {
+    this.refresh();
   }
 
   /** Applies a changed `workbench.reduceMotion` to every open panel. */
@@ -297,7 +324,7 @@ class ItemPanel {
             sessions: this.deps.sessions?.rows(this.key) ?? [],
             ready: host.isReady(this.key),
           });
-          state = { kind: 'open', model };
+          state = { kind: 'open', model, commentAs: commentAsNow() };
           this.panel.title = panelTitle(this.key, item.summary);
           this.panel.iconPath = new vscode.ThemeIcon(TYPE_ICONS[item.type] ?? 'note');
         }
@@ -328,6 +355,9 @@ class ItemPanel {
       case 'saveSummary':
       case 'saveDescription':
         await this.edit(msg.type === 'saveSummary' ? 'summary' : 'description', () => this.saveText(msg));
+        break;
+      case 'addComment':
+        await this.edit('comment', () => this.saveComment(msg));
         break;
       case 'preview':
         this.preview(msg);
@@ -374,6 +404,9 @@ class ItemPanel {
       case 'openSetting':
         void vscode.commands.executeCommand('workbench.action.openSettings', VAULT_FOLDER_SETTING_ID);
         break;
+      case 'openCommentSetting':
+        void vscode.commands.executeCommand('workbench.action.openSettings', COMMENT_AUTHOR_SETTING_ID);
+        break;
       case 'retry':
         this.deps.host.folderChanged();
         break;
@@ -402,7 +435,9 @@ class ItemPanel {
     }
     if (result.outcome === 'failed') {
       this.deps.log(`Agent vault item ${this.key}: ${op} not changed. ${result.error}`);
-      void vscode.window.showWarningMessage(`Could not change the ${op} of ${this.key}: ${result.error}`);
+      void vscode.window.showWarningMessage(
+        op === 'comment' ? `Could not add the comment to ${this.key}: ${result.error}` : `Could not change the ${op} of ${this.key}: ${result.error}`,
+      );
     }
     e2eRecord({ event: 'vault-edit', key: this.key, op, outcome: result.outcome });
     this.postEdit(op, result);
@@ -634,6 +669,25 @@ class ItemPanel {
       return CANCELLED;
     }
     await this.write(() => this.deps.host.updateItem(this.key, field === 'summary' ? { summary: text } : { description: text }));
+    return SAVED;
+  }
+
+  /**
+   * A comment from the page's composer (SA-454), signed with the comment author setting as it is now, not as the page
+   * last showed it. Comments only append, so there is nothing on disk to compare against; the item is re-read so a
+   * comment on an item that is gone says so.
+   */
+  private async saveComment(msg: any): Promise<Outcome> {
+    const body = checkCommentBody(msg?.body);
+    if (!body.ok) {
+      return { outcome: 'failed', error: body.reason };
+    }
+    const as = commentAsNow();
+    if ('problem' in as) {
+      return { outcome: 'failed', error: `${as.problem} Set Agent Vault: Comment Author to sign comments.` };
+    }
+    await this.current();
+    await this.write(() => this.deps.host.addComment(this.key, body.value, as.author));
     return SAVED;
   }
 

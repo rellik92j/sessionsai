@@ -666,6 +666,13 @@
           "scope": "machine",
           "markdownDescription": "The folder of your agent vault: the one agents track their work in, with `PROTOCOL.md` at its root. Empty means none. The **Agent Vault** view shows its items, and `#claudeSessions.agentVault.giveToSessions#` uses it too."
         },
+        "claudeSessions.agentVault.commentAuthor": {
+          "type": "string",
+          "default": "user",
+          "scope": "application",
+          "maxLength": 120,
+          "markdownDescription": "The name your comments are signed with when you add one from an agent vault item's panel. Agents see it as the comment's author. `me` names nobody and is refused, and so is an empty name: the panel then asks you to set one before it adds a comment. Only your user settings count, so a repo's own settings cannot sign your comments as someone else."
+        },
         "claudeSessions.agentVault.giveToSessions": {
           "type": "boolean",
           "default": false,

@@ -17,7 +17,12 @@
   /** The last item drawn, kept under the "no longer in the vault" notice. */
   let lastModel = null;
   /** The drafts being edited: { text, base } for the summary and the description, or null. */
-  const drafts = { summary: saved.drafts?.summary || null, description: saved.drafts?.description || null };
+  // The comment being written (SA-454) is a plain string: comments only append, so it has no text to start from.
+  const drafts = {
+    summary: saved.drafts?.summary || null,
+    description: saved.drafts?.description || null,
+    comment: typeof saved.drafts?.comment === 'string' ? saved.drafts.comment : '',
+  };
   /** Edits waiting for the host's answer: op -> true. */
   const busy = {};
   /** The last refusal per op, shown beside its control until the next try. */
@@ -264,7 +269,8 @@
         'Comments',
         'comment-discussion',
         m.comments.length,
-        m.comments.length ? m.comments.map((c, i) => comment(c, i, m.pinned)).join('') : '<div class="none">No comments.</div>',
+        (m.comments.length ? m.comments.map((c, i) => comment(c, i, m.pinned)).join('') : '<div class="none">No comments.</div>') +
+          (live ? '<div class="slot" data-slot="composer"></div>' : ''),
       ),
     );
     return parts.join('');
@@ -313,6 +319,7 @@
     lastModel = state.model;
     app.innerHTML = `<main class="page${state.model.closed ? ' is-closed' : ''}">${item(state.model, true)}</main>`;
     placeEditors(active);
+    placeComposer(active);
   }
 
   // ---------- editors ----------
@@ -382,6 +389,77 @@
       }
     }
   }
+
+  // ---------- the comment composer (SA-454) ----------
+
+  /**
+   * At the end of Comments: a textarea and a button naming who the comment is signed as. Made once and moved into each
+   * redraw like the editors, so a live update never loses what is being written. The host signs and checks the comment;
+   * the page only says the name the host last told it, or why there is none.
+   */
+  const composer = el('div', { class: 'comment-composer' });
+  const commentInput = el('textarea', { class: 'comment-input', 'aria-label': 'Add a comment, in Markdown', rows: '3', spellcheck: 'true', placeholder: 'Add a comment…' });
+  const composerActions = el('div', { class: 'editor-actions' });
+  const composerNote = el('div', { class: 'editor-note' });
+  composer.append(commentInput, composerActions, composerNote);
+  commentInput.value = drafts.comment;
+
+  /** Who the comment is signed as, from the host's last state; null when the setting is not a name. */
+  const commentAuthorNow = () => (state?.kind === 'open' && state.commentAs && typeof state.commentAs.author === 'string' ? state.commentAs.author : null);
+
+  /** The composer's buttons and note for the state now; the textarea itself is never redrawn. */
+  function drawComposer() {
+    const author = commentAuthorNow();
+    const sending = !!busy.comment;
+    const html = author
+      ? `<button class="btn primary" data-editor="send-comment"${sending || !commentInput.value.trim() ? ' disabled' : ''} title="${esc(`Add the comment, signed ${author}`)}">Comment as ${esc(author)}</button><span class="hint">Ctrl+Enter sends</span>`
+      : `<span class="composer-problem" role="status"><i class="codicon codicon-warning"></i>${esc(state?.commentAs?.problem || 'Comment Author is not set.')} Set Agent Vault: Comment Author to sign comments.</span><button class="btn" data-action="openCommentSetting"><i class="codicon codicon-gear"></i>Open Setting</button>`;
+    // Only when it changed, so a focused button is not swapped for a copy on every keystroke.
+    if (composerActions.innerHTML !== html) composerActions.innerHTML = html;
+    commentInput.readOnly = sending;
+    composer.classList.toggle('busy', sending);
+    const note = errors.comment ? `<span class="edit-error" role="alert" data-error="comment"><i class="codicon codicon-error"></i>${esc(errors.comment)}</span>` : '';
+    if (composerNote.innerHTML !== note) composerNote.innerHTML = note;
+  }
+
+  function placeComposer(active) {
+    const slot = app.querySelector('[data-slot="composer"]');
+    if (!slot) return;
+    const hadFocus = active === commentInput;
+    const start = commentInput.selectionStart;
+    const end = commentInput.selectionEnd;
+    slot.replaceWith(composer);
+    drawComposer();
+    if (hadFocus) {
+      commentInput.focus({ preventScroll: true });
+      try {
+        commentInput.setSelectionRange(start, end);
+      } catch {
+        // Nothing to restore.
+      }
+    }
+  }
+
+  function sendComment() {
+    const body = commentInput.value;
+    if (busy.comment || state?.kind !== 'open' || !commentAuthorNow() || !body.trim()) return;
+    busy.comment = true;
+    errors.comment = '';
+    drawComposer();
+    vscode.postMessage({ type: 'addComment', body });
+  }
+
+  commentInput.addEventListener('input', () => {
+    drafts.comment = commentInput.value;
+    save();
+    drawComposer();
+  });
+  commentInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.isComposing) {
+      e.preventDefault();
+      sendComment();
+    }
+  });
 
   function startEdit(field) {
     if (state?.kind !== 'open' || drafts[field]) return;
@@ -462,6 +540,19 @@
   function onEditResult(msg) {
     const op = msg.op;
     busy[op] = false;
+    if (op === 'comment') {
+      // Added: the box empties, and the comment comes with the live update. Refused: the text stays, with the reason.
+      if (msg.outcome === 'saved') {
+        commentInput.value = '';
+        drafts.comment = '';
+        errors.comment = '';
+        save();
+      } else if (msg.outcome === 'failed') {
+        errors.comment = msg.error || 'Not added.';
+      }
+      drawComposer();
+      return;
+    }
     const text = op === 'summary' || op === 'description';
     if (msg.outcome === 'saved') {
       if (text) {
@@ -519,7 +610,8 @@
     const editor = e.target.closest('[data-editor]');
     if (editor) {
       const [verb, field] = editor.dataset.editor.split('-');
-      if (verb === 'save') saveEdit(field);
+      if (verb === 'send') sendComment();
+      else if (verb === 'save') saveEdit(field);
       else stopEdit(field);
       return;
     }
