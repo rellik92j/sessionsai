@@ -13013,7 +13013,7 @@ test('SA-437: a session on an item\'s branch gets its tag on the row, its chip a
   }
 });
 
-test('SA-461: vault:KEY in the Search Sessions quick pick lists the sidebar\'s sessions, touched ones marked; with no folder, none', async (t) => {
+test('SA-461: vault:KEY in the Search Sessions quick pick lists the sidebar\'s sessions, each marked worked on or touched; with no folder, none', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-vault-pick-'));
   const projectsDir = path.join(root, 'claude');
   const noSources = path.join(root, 'none');
@@ -13072,7 +13072,7 @@ test('SA-461: vault:KEY in the Search Sessions quick pick lists the sidebar\'s s
       await require(bundle).deactivate();
     }
 
-    // With the folder and the sidebar holding the vault: the worker's session and the reviewer's, the second marked.
+    // With the folder and the sidebar holding the vault: the worker's session, marked worked on, and the reviewer's, marked touched.
     const state = { projectsDir, config: { copilotDir: noSources, vscodeUserDir: noSources, 'agentVault.folder': vault }, providers: {}, commands: {}, panels: [], panelPosts: [], errors: [], terminals: [] };
     const { posted } = await activateWithSidebar(state);
     await waitFor(() => card(posted, 'pick-0001')?.vault, 'the row\'s vault tag', 15000);
@@ -13082,6 +13082,7 @@ test('SA-461: vault:KEY in the Search Sessions quick pick lists the sidebar\'s s
     const [, touched] = all.find(([label]) => label.startsWith('Review'));
     const [, owned] = all.find(([label]) => label.startsWith('Build'));
     assert.match(touched, /^\$\(eye\) touched DEMO-1 · /);
+    assert.match(owned, /^\$\(tasklist\) worked on DEMO-1 · /);
     assert.doesNotMatch(owned, /touched|eye/);
     assert.deepEqual(review.map(([label]) => label), ['Review the synthetic thing'], 'with a word as well, only the sessions both hold for');
     assert.equal(cleared.length, 3, 'an empty box lists every session again');

@@ -302,12 +302,12 @@ export function vaultRoleOf(chip: SessionChip | undefined): VaultRoleOf | undefi
 }
 
 /**
- * The Search Sessions quick pick's mark for a `vault:KEY` hit (SA-461), put before the row's description: the items the
- * session only touched, as the sidebar's "touched" tags say. Empty when it worked on every item asked for.
+ * The Search Sessions quick pick's mark for a `vault:KEY` hit (SA-461), put before the row's description: for each item
+ * asked for, "touched" or "worked on", as the sidebar's tags say. The pick's rows have no item tag of their own, so
+ * every hit is marked. Empty with no `vault:` term.
  */
-export function touchedMark(vault: readonly { key: string; role: VaultRole }[] | undefined): string {
-  const keys = (vault ?? []).filter((m) => m.role === 'touched').map((m) => m.key);
-  return keys.length ? `$(eye) touched ${keys.join(', ')}` : '';
+export function vaultMark(vault: readonly { key: string; role: VaultRole }[] | undefined): string {
+  return (vault ?? []).map((m) => (m.role === 'touched' ? `$(eye) touched ${m.key}` : `$(tasklist) worked on ${m.key}`)).join(' · ');
 }
 
 /** A sidebar row's item tag (SA-437). */

@@ -37,7 +37,7 @@ import { canRename, canResumeIn, continueFolderWarning, CONTINUE_TARGETS, Contin
 import { parseTranscriptFor } from './transcripts';
 import { OverviewPanel } from './overviewPanel';
 import { SESSION_VAULT_ITEM_COMMAND, SidebarView } from './sidebarView';
-import { itemSessionViews, SessionVaultLinks, touchedMark, VAULT_STATUS_ICONS, vaultRoleOf, vaultStatusWord } from './vaultSessionLinks';
+import { itemSessionViews, SessionVaultLinks, vaultMark, VAULT_STATUS_ICONS, vaultRoleOf, vaultStatusWord } from './vaultSessionLinks';
 import { parseItemKey } from './vaultItemModel';
 import { COMMENT_AUTHOR_SETTING } from './vaultItemEdits';
 import { VaultItemPanels } from './vaultItemPanel';
@@ -2274,7 +2274,7 @@ async function searchSessions(model: SessionModel, vaultRole: (s: SessionInfo) =
       }, vaultRole)
       .flatMap((hit) => {
         const p = byKey.get(sessionKey(hit.session));
-        const description = [touchedMark(hit.vault), p?.description].filter(Boolean).join(' · ');
+        const description = [vaultMark(hit.vault), p?.description].filter(Boolean).join(' · ');
         return p ? [{ ...p, alwaysShow: true, description, detail: hit.snippet ? `$(quote) ${hit.snippet}` : p.detail }] : [];
       });
   });

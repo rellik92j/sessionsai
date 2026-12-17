@@ -1349,7 +1349,7 @@ function sessionLinkScenarios() {
               await side.press('#q', 'Escape');
             }
             // The same search in SessionsAI: Search Sessions… (SA-461), while the sidebar holds the vault: the same two
-            // sessions, the reviewer's marked touched at the start of its description, the owner's not.
+            // sessions, the reviewer's marked touched at the start of its description and the owner's worked on.
             await openCommandPalette(ctx.page);
             await ctx.page.keyboard.type('SessionsAI: Search Sessions');
             const widget = ctx.page.locator('.quick-input-widget');
@@ -1376,7 +1376,7 @@ function sessionLinkScenarios() {
               const touched = listed.find((r) => r.label === reviewer).description;
               const owned = listed.find((r) => r.label === searchPrompt).description;
               assert(touched.startsWith(`touched ${LINKED.search} · `), `the reviewer's row says "${touched}"`);
-              assert(!owned.includes('touched'), `the owner's row says "${owned}"`);
+              assert(owned.startsWith(`worked on ${LINKED.search} · `) && !owned.includes('touched'), `the owner's row says "${owned}"`);
             } finally {
               await ctx.page.keyboard.press('Escape');
             }
