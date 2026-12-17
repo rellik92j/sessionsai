@@ -87,11 +87,15 @@ export interface ItemPanelModel {
   attachments: AttachmentView[];
   /** The sessions and runs that worked on it (SA-437): owned first, then touched, each newest first. */
   sessions: ItemSessionView[];
+  /** Ready by core's rule: the header gets Start a Worker (SA-438). */
+  ready: boolean;
 }
 
 export interface ItemModelInputs {
   /** The sessions and runs that worked on it (SA-437); none when left out. */
   sessions?: ItemSessionView[];
+  /** Core's isReady for the item (SA-438); false when left out. */
+  ready?: boolean;
   dependencies: Array<{ key: string; item: Item | undefined }>;
   dependents: readonly Item[];
   related: RelatedItems;
@@ -169,6 +173,7 @@ export function buildItemModel(item: Item, inputs: ItemModelInputs): ItemPanelMo
       ...(typeof a.bytes === 'number' ? { bytes: a.bytes } : {}),
     })),
     sessions: [...(inputs.sessions ?? [])],
+    ready: inputs.ready === true,
   };
 }
 

@@ -101,6 +101,7 @@
         ${title}
       </div>
       <div class="chips" aria-label="Fields">${chips.join('')}</div>
+      ${m.ready ? '<div class="head-actions"><button class="btn start-worker" data-action="startWorker" title="Start a Claude Code session that claims this item and works it"><i class="codicon codicon-play"></i>Start a Worker</button></div>' : ''}
       ${errorLine('picker')}
     </header>`;
   }

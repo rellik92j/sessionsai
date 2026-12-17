@@ -42,6 +42,9 @@ Every SessionsAI setting starts with `claudeSessions.`. Open them with **Setting
 | --- | --- | --- |
 | `claudeSessions.agentVault.folder` | `""` | Your agent vault's folder, with `PROTOCOL.md` at its root. Empty means none. The **Agent Vault** view shows its items. User settings only. See [The Agent Vault view](agent-vault.md#the-agent-vault-view). |
 | `claudeSessions.agentVault.giveToSessions` | `false` | Give the Claude Code and GitHub Copilot CLI sessions SessionsAI starts the agent vault MCP server that comes with SessionsAI, as `agent-vault`, for that folder. Turning it on gives the server to both tools' sessions. This replaces any `agent-vault` server in your own Claude Code or Copilot CLI config for those sessions; sessions you start yourself and a copied resume command keep your config. User settings only. See [The agent vault server](agent-vault.md). |
+| `claudeSessions.agentVault.projects` | `{}` | Where **Start a Worker** starts workers for each vault project, by project key: the repo's `folder` and the `agent` a worker starts as, such as `{ "SA": { "folder": "C:/code/my-repo", "agent": "ext-worker" } }`. A project with no entry is asked for, with an offer to remember it here. User settings only. See [Starting a worker on an item](agent-vault.md#starting-a-worker-on-an-item). |
+| `claudeSessions.agentVault.startWorkerIn` | `chatHere` | Where **Start a Worker** runs the worker: `chatHere` (a Chat here tab) or `terminal`. |
+| `claudeSessions.agentVault.workerWorktree` | `true` | Start each worker in a new git worktree of the repo, under its `.claude/worktrees/`, so it never moves your own checkout to another branch. SessionsAI doesn't remove these worktrees. Off, a worker starts in the repo's folder itself. |
 
 ## Keep warm
 

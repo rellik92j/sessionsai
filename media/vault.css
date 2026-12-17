@@ -185,6 +185,21 @@ body.scrolled .toolbar { border-bottom-color: var(--hairline); }
 }
 .row .assignee { color: var(--muted); background: var(--subtle); max-width: 40%; }
 
+/* A ready row's Start a Worker (SA-438): over the row's right end, shown on hover and on focus. */
+.row-wrap { position: relative; }
+.row-wrap .start-worker {
+  position: absolute;
+  top: 50%;
+  right: 6px;
+  transform: translateY(-50%);
+  opacity: 0;
+  color: var(--vscode-charts-green, #89d185);
+  background: var(--vscode-sideBar-background);
+}
+.row-wrap:hover .start-worker, .row-wrap:focus-within .start-worker { opacity: 1; }
+.row-wrap .start-worker:hover { background: var(--vscode-toolbar-hoverBackground, var(--subtle-2)); color: var(--vscode-charts-green, #89d185); }
+.row-wrap.has-start .row { padding-right: 32px; }
+
 .row.skeleton { pointer-events: none; padding: 6px 14px; }
 .row.skeleton div {
   height: 10px;

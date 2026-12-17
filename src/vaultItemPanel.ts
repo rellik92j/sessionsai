@@ -24,6 +24,7 @@ import { buildItemModel, ItemPanelModel, panelTitle, parseItemKey, sameModel } f
 import { decideOpen, OpenKind } from './vaultOpen';
 import type { ItemSessionView } from './vaultSessionLinks';
 import { pageStateFor, VAULT_FOLDER_SETTING_ID, VaultPageState } from './vaultView';
+import { START_WORKER_COMMAND } from './vaultWorker';
 
 /**
  * End-to-end tests only (docs/dev/e2e.md): a file the item panel appends a `vault-open-external` line to instead of
@@ -294,6 +295,7 @@ class ItemPanel {
             rules: host.rules(),
             render: renderVaultMarkdown,
             sessions: this.deps.sessions?.rows(this.key) ?? [],
+            ready: host.isReady(this.key),
           });
           state = { kind: 'open', model };
           this.panel.title = panelTitle(this.key, item.summary);
@@ -364,6 +366,10 @@ class ItemPanel {
         if (typeof msg.text === 'string') {
           await vscode.env.clipboard.writeText(msg.text);
         }
+        break;
+      case 'startWorker':
+        // The panel's own item, never a key from the page; the command reads it fresh and refuses it unless ready (SA-438).
+        void vscode.commands.executeCommand(START_WORKER_COMMAND, this.key);
         break;
       case 'openSetting':
         void vscode.commands.executeCommand('workbench.action.openSettings', VAULT_FOLDER_SETTING_ID);

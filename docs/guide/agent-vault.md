@@ -112,6 +112,30 @@ One risk remains. If an agent changes the same field at almost the same moment a
 
 Comments can't be added from the panel yet.
 
+## Starting a worker on an item
+
+A ready item can be handed to a new Claude Code session that claims it and works it, the way an orchestrator agent starts its workers. Start one from any of these:
+
+- the **▷** button on a ready item's row in the **Agent Vault** view. It shows when you hover over the row or move to it with the keyboard, then **Tab**. It is on every ready item, in **Ready** and in its status group;
+- **Start a Worker** in a ready item's panel, under its fields;
+- **SessionsAI: Start a Worker on Vault Item…** from the Command Palette, which lists the ready items to pick from. It shows once a vault folder is set.
+
+Only ready items have the button. When you start a worker, SessionsAI reads the item from the vault again first. If an agent has claimed it since, or it is no longer ready, nothing starts, and a message says why, naming whoever holds it. If you started a worker on the same item less than 15 minutes ago and nobody has claimed it yet, SessionsAI asks before it starts a second one.
+
+**The folder.** The worker runs in the repo the item's project works in. SessionsAI takes that from `claudeSessions.agentVault.projects`. A project that isn't in it, or whose folder is gone, is asked for: pick one of the workspace's folders, a folder that sessions on this project's items ran in, or **Choose a folder…**. Afterwards SessionsAI offers **Remember**, which saves the folder, and the agent, for that project.
+
+**The agent.** The session starts as a Claude Code agent (`claude --agent`), picked from the agents in that folder's `.claude/agents/` and your own `~/.claude/agents/`. The list starts on the agent saved for the project, or else on the only agent whose name ends in `worker`. Pick **Default (no agent)** to start with none: the session is then told to follow the vault's `PROTOCOL.md`. A folder with no agents starts with no agent and no question.
+
+**The first message** names the item: claim this item and no other, stop without changing anything if it is already assigned, and work it through to an open pull request.
+
+**The vault server.** The worker claims the item through the agent vault MCP server. If `giveToSessions` is off, SessionsAI asks: **Turn It On and Start** turns the setting on, and **Start Anyway** leaves it off, for when your own Claude Code config has an `agent-vault` server.
+
+**A worktree of its own.** A worker usually switches to a branch of its own, which would move your checkout off the branch you are on. So SessionsAI starts each worker in a new git worktree of the repo, under `.claude/worktrees/` in the repo, on the commit you have checked out, and the worker makes its branch there. SessionsAI doesn't remove these worktrees when the work is done: remove them with `git worktree remove`. Turn `claudeSessions.agentVault.workerWorktree` off to start workers in the repo's folder itself. For a folder that isn't a git repo, SessionsAI asks whether to start in the folder itself.
+
+Claude Code finds the repo's agents from the worktree, but it doesn't load the repo's `.claude/settings.json` and `.claude/settings.local.json` there. SessionsAI reads both each time the worker's Claude Code starts and passes them in, so their hooks and permissions apply. It writes them, together, to a file in its own storage folder and gives Claude Code that file, so the settings never appear on a command line or in SessionsAI's logs. A file stays while its worker's tab or terminal is open, and one that nothing has used for a day is removed. If you pick a folder that is itself a worktree, SessionsAI uses the repo's main checkout. A hook whose command uses a relative path, such as `node .claude/hooks/check.js`, runs from the worktree, where that path may not exist; SessionsAI says so when it starts the worker. Use an absolute path in such a hook.
+
+**Where it runs.** In a **Chat here** tab by default. Set `claudeSessions.agentVault.startWorkerIn` to `terminal` to start it in a terminal instead.
+
 ## Sessions and items
 
 With a vault folder set, SessionsAI connects each item with the sessions that worked on it, and each session with its items. It goes by git branch: an agent signs its vault writes with a name such as `ext-worker@my-branch`, and an item carries its branch in its assignee or in a link labelled `branch`. Nothing new is written to the vault, and no session id goes into it.

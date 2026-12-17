@@ -154,6 +154,7 @@ test('a row carries what the page shows, and its unmet dependencies only', async
     assignee: 'ext-worker@some-branch',
     labels: [],
     waitingOn: [],
+    ready: false,
   });
   assert.deepEqual(rows.get('DEMO-2').labels, ['parsers']);
   assert.equal(rows.get('DEMO-5').category, 'ui');
@@ -162,6 +163,19 @@ test('a row carries what the page shows, and its unmet dependencies only', async
   assert.deepEqual(rows.get('DEMO-5').waitingOn, [], 'a disregarded dependency is met');
   assert.deepEqual(rows.get('DEMO-3').waitingOn, [{ key: 'DEMO-4', status: 'in_progress' }]);
   assert.deepEqual(rows.get('DEMO-9').waitingOn, [{ key: 'DEMO-10' }], 'a key that names nothing is unmet');
+});
+
+test('a row is ready wherever it shows, by the ready set (SA-438)', async () => {
+  const host = await sharedHost();
+  const view = await viewOf(host);
+  const ready = new Set(keys(view.ready));
+  assert.ok(view.ready.every((r) => r.ready === true), 'the Ready section');
+  for (const g of view.groups) {
+    for (const r of g.rows) {
+      assert.equal(r.ready, ready.has(r.key), `${r.key} in ${g.status}`);
+    }
+  }
+  assert.ok(view.groups.some((g) => g.rows.some((r) => r.ready)), 'a ready item in its status group is ready too');
 });
 
 test('archived projects lose their chip; parse errors are counted', async () => {
