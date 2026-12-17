@@ -193,23 +193,41 @@ test('coreErrorText: core\'s zod issue list as "field: message", its own sentenc
   assert.equal(coreErrorText(new Error('[{"message":"m","path":["labels",0]}]')), 'labels.0: m');
 });
 
+// The slow writes end only once their notice has been shown, not after a fixed sleep. A write that failed on a timer
+// of its own (60 ms against the notice's 20 ms) could fail first on a busy Windows machine: the process stalled for
+// 200 to 300 ms between setting the two timers, so both were due at once, the write's first, and its notice was
+// cleared before it showed (SA-465).
 test('withSlowNotice: a quick write shows nothing; a slow one gets a notice that ends with it, failed or not', async () => {
+  // Resolves when `fire` is called; rejects with a named message if that has not happened within the deadline.
+  const signal = (what, ms = 10_000) => {
+    let fire;
+    const fired = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`timed out after ${ms} ms waiting for ${what}`)), ms);
+      fire = () => (clearTimeout(timer), resolve());
+    });
+    return { fired, fire };
+  };
+
   let notices = 0;
   assert.equal(await withSlowNotice(async () => 'quick', () => notices++, 40), 'quick');
+  // Only time can show a notice never comes. A stall here can only let a wrongly kept timer fire, so it cannot fail a
+  // correct withSlowNotice; the 80 ms is twice the notice's 40 ms.
   await new Promise((r) => setTimeout(r, 80));
   assert.equal(notices, 0, 'a quick write showed a notice');
 
   let finish;
   let ended = false;
+  const slowShown = signal('the slow write\'s notice');
   const slow = withSlowNotice(
     () => new Promise((r) => (finish = r)),
     (done) => {
       notices++;
       void done.then(() => (ended = true));
+      slowShown.fire();
     },
     20,
   );
-  await new Promise((r) => setTimeout(r, 60));
+  await slowShown.fired;
   assert.equal(notices, 1);
   assert.equal(ended, false, 'the notice ended before the write');
   finish('slow');
@@ -218,9 +236,16 @@ test('withSlowNotice: a quick write shows nothing; a slow one gets a notice that
   assert.equal(ended, true);
 
   let failEnded = false;
+  const failShown = signal('the failing write\'s notice');
   const failing = withSlowNotice(
-    () => new Promise((_, reject) => setTimeout(() => reject(new Error('refused')), 60)),
-    (done) => void done.then(() => (failEnded = true)),
+    async () => {
+      await failShown.fired;
+      throw new Error('refused');
+    },
+    (done) => {
+      void done.then(() => (failEnded = true));
+      failShown.fire();
+    },
     20,
   );
   await assert.rejects(failing, /refused/);

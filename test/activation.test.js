@@ -12554,9 +12554,16 @@ process.stdin.on('end', () => {
 
     // The session it started becomes the tab's, and the sidebar lists it.
     await waitFor(() => panel.webview.html.includes(`data-session="copilot-cli:${NEW_ID}"`), 'the tab to take the new session');
+    // The tab takes the session on the stand-in's stdout `user.message`, and reloads at once. The stand-in appends that
+    // line to the log just after printing it, so on a busy machine the reload can find only `session.start`, a session
+    // the sidebar hides as empty (SA-465). VS Code's watcher then reports the log's change; the fake one does not, so
+    // once the turn has ended, and its log with it, the test reports the change as VS Code would.
+    await waitFor(() => spawned[0].exitCode !== null, 'the first turn to end');
+    const stateWatcher = state.watchers.find((w) => !w.disposed && w.pattern.pattern === '*/{events.jsonl,workspace.yaml}');
+    assert.ok(stateWatcher, 'the session-state folder is watched');
+    stateWatcher.create.forEach((f) => f());
     await waitFor(() => sidebarIds().includes(`copilot-cli:${NEW_ID}`), 'the sidebar to list the new session');
     await waitFor(() => panel.title === 'Start a Copilot session', 'the tab to be titled by its first prompt');
-    await waitFor(() => spawned[0].exitCode !== null, 'the first turn to end');
 
     // The next message resumes it, and both prompts are in one log.
     assert.equal(await chatSend('And a second one'), 'sent');
