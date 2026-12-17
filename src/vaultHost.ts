@@ -395,10 +395,19 @@ export class AgentVaultHost {
     this.steps = this.steps.then(() => this.apply(reopen)).catch((err) => this.deps.log(`Agent vault: ${message(err)}`));
   }
 
+  /**
+   * Stops the watcher, then waits for the work already queued on the service to finish (SA-464). Closing the watcher
+   * does not end a reload it started just before: that reload still reads the vault and runs four git processes in its
+   * folder (the snapshot's git status), so stop, dispose and deactivate would return while the folder is still in
+   * use. `listScratch` is the cheapest call that joins the service's one queue, behind everything already in it; with
+   * the watcher closed, nothing new joins it from the watcher's side.
+   */
   private async stop(): Promise<void> {
     if (this.watchingNow && this.service) {
       this.watchingNow = false;
-      await this.service.stopWatching();
+      const service = this.service;
+      await service.stopWatching();
+      await service.listScratch().catch(() => undefined);
     }
   }
 
