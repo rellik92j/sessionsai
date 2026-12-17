@@ -77,7 +77,8 @@
 // While <CLAUDE_CONFIG_DIR>/e2e-session-start-hooks lists hooks, each process runs them as its SessionStart hooks
 // before its first turn (sessionStartHooks, SA-417).
 // "until released" in a slow reply's message makes it hold after HELD_LINES lines, in a "long tool" message makes
-// its tool run, and in a "background agent" message makes the report's own turn hold after its first line (SA-466),
+// its tool run, in a "background agent" message makes the report's own turn hold after its first line (SA-466), and
+// in a "todo" message makes the turn hold after each TodoWrite (SA-470),
 // until <CLAUDE_CONFIG_DIR>/e2e-release-<session id> exists (the scenario writes it once in position) or an interrupt
 // comes; noted as `reply-held` and `reply-released` (SA-384).
 // "lingering" in a message (either script) makes the process wait LINGER_MS after its last turn ends and stdin has
@@ -1499,9 +1500,11 @@ async function closingText(started, messageId, lines, holdAfter = 0) {
 
 /**
  * A "todo" turn: three TodoWrite calls in Claude Code's shape (doc section 17), TODO_STEP_MS apart: three steps with the
- * first in progress, then the first done and the second in progress, then all done. Then a short reply.
+ * first in progress, then the first done and the second in progress, then all done. Then a short reply. With `held`
+ * ("until released" in the message, SA-470), it holds after each call until the scenario releases it, in place of
+ * TODO_STEP_MS, so three releases see it through.
  */
-async function todoReply(started, n) {
+async function todoReply(started, n, held) {
   const steps = [
     ['in_progress', 'pending', 'pending'],
     ['completed', 'in_progress', 'pending'],
@@ -1520,7 +1523,8 @@ async function todoReply(started, n) {
     toolCall(`msg_e2e_${n}t${k}`, toolUseId, 'TodoWrite', { todos }, { type: 'tool_result', tool_use_id: toolUseId, content }, { log: { toolUseResult: useResult }, out: { tool_use_result: useResult } })();
     note('todo-write', { step: k + 1 });
     before = todos;
-    await sleep(TODO_STEP_MS);
+    if (held) await holdUntilReleased();
+    else await sleep(TODO_STEP_MS);
   }
   return closingText(started, `msg_e2e_${n}z`, ['All three steps are done.']);
 }
@@ -2177,7 +2181,7 @@ async function runTurn(text, blocks, composed = false) {
   } else if (/\blong tool\b/i.test(text)) {
     await longToolReply(started, n, /\buntil released\b/i.test(text));
   } else if (/\btodo\b/i.test(text)) {
-    await todoReply(started, n);
+    await todoReply(started, n, /\buntil released\b/i.test(text));
   } else if (/\bhook\b/i.test(text)) {
     await hookReply(started, n, /slowly/i.test(text));
   } else if (/\bforeground subagent\b/i.test(text)) {
