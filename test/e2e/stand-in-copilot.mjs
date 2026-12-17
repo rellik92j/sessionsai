@@ -31,6 +31,10 @@
 //   "todos"        two sql calls that write the session's session.db to-do list and send session.todos_changed
 //                  (SA-389, todosScript), the second held TODOS_CALL_MS before it completes; then the slow reply
 //   anything else  a slow reply: REPLY_LINES lines, one every LINE_MS
+//
+// With "until released" in the message as well, a Chat here turn's reply (the --headless runtime) holds after
+// HELD_LINES lines until <COPILOT_HOME>/e2e-release-<session id> exists or the turn is aborted, noting `reply-held` and
+// `reply-released`, as the stand-in claude's held reply does (SA-470). A one-shot turn has no hold.
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -39,6 +43,10 @@ import { randomUUID } from 'node:crypto';
 const REPLY_LINES = 12;
 const LINE_MS = 450;
 const HOLD_MS = 30_000;
+/** With "until released", the Chat here runtime's reply holds after this many lines until the scenario releases it. */
+const HELD_LINES = 2;
+/** How long a held reply waits for its release before it goes on anyway, so a failed scenario leaves nothing held. */
+const RELEASE_MAX_MS = 90_000;
 const MODEL = 'copilot-stand-in';
 /** What `help config` lists under `model`. */
 const HELP_MODELS = ['e2e-model-one', 'e2e-model-two', 'e2e-refused'];
@@ -488,6 +496,29 @@ async function runtimeMain() {
       answers.set(requestId, resolve);
       event('permission.requested', { requestId, permissionRequest: { kind, ...extra } });
     });
+  /**
+   * Holds the reply of an "until released" turn (SA-470) until <COPILOT_HOME>/e2e-release-<session id> exists, or the
+   * turn is aborted, which ends the hold at once. Noted as `reply-held`, then `reply-released` when the file was taken
+   * (it is removed, so a later held turn waits for its own), or `hold-timed-out` after RELEASE_MAX_MS. Stop It Now kills
+   * the runtime, which ends the hold with it.
+   */
+  const holdUntilReleased = async () => {
+    note('reply-held', { session: sid });
+    const release = path.join(home, `e2e-release-${sid}`);
+    const until = Date.now() + RELEASE_MAX_MS;
+    while (!aborted) {
+      if (existsSync(release)) {
+        rmSync(release, { force: true });
+        note('reply-released', { session: sid });
+        return;
+      }
+      if (Date.now() > until) {
+        note('hold-timed-out', { session: sid });
+        return;
+      }
+      await pause(50);
+    }
+  };
   const endAborted = (taken) => {
     event('abort', { reason: 'user_initiated' });
     event('session.idle', { aborted: true, mode: 'interactive' }, { ephemeral: true });
@@ -570,6 +601,9 @@ async function runtimeMain() {
       text += chunk;
       event('assistant.message_delta', { messageId: replyId, deltaContent: chunk }, { ephemeral: true });
       await pause(LINE_MS);
+      if (i === HELD_LINES - 1 && /\buntil released\b/i.test(prompt)) {
+        await holdUntilReleased();
+      }
     }
     event('assistant.message', { messageId: replyId, model: MODEL, providerId: 'copilot', content: text, toolRequests: [], interactionId, turnId: '0', phase: 'final_answer' });
     event('assistant.turn_end', { turnId: '0' });

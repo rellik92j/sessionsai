@@ -530,12 +530,13 @@ const HELD_REPLY = 'Tell me twelve lines, until released.';
 
 /**
  * Lets the session's held turn go on (a slow reply's next lines, or a long tool's result), once the scenario is in
- * position, and waits until the stand-in has taken the release. Only a turn held since the last release counts.
+ * position, and waits until the stand-in has taken the release. Only a turn held since the last release counts. A
+ * Copilot CLI tab's stand-in looks for the file in its own home (`dir: ctx.s.copilot`, SA-470).
  */
-async function releaseReply(ctx) {
+async function releaseReply(ctx, dir = ctx.s.claudeConfig) {
   const since = events(ctx.s, ctx.id).findLast((e) => e.event === 'reply-released')?.i ?? -1;
   await waitEvent(ctx.s, ctx.id, 'reply-held', (e) => e.i > since, 10_000);
-  writeFileSync(path.join(ctx.s.claudeConfig, `e2e-release-${ctx.id}`), '');
+  writeFileSync(path.join(dir, `e2e-release-${ctx.id}`), '');
   await waitEvent(ctx.s, ctx.id, 'reply-released', (e) => e.i > since, 10_000);
 }
 
@@ -834,17 +835,32 @@ const runBox = async (ctx, agentId) =>
     };
   });
 
-/** Opens the transcript's Session details panel, if it is shut. */
-async function openSide(ctx) {
-  const page = await transcript(ctx);
-  if (!(await page.$eval('body', (b) => b.classList.contains('side-open')))) await page.click('#side-toggle');
+/**
+ * Clicks the Session details toggle until the panel is `open` (or shut). A page drawn anew (a running subagent's log
+ * growing, say) can take the frame away mid-click, and Playwright then fails with "Frame was detached" (SA-470). A new
+ * page starts with the panel shut, so the state is read again on the page now in front, and the toggle is clicked
+ * only when it is not yet as wanted.
+ */
+async function setSide(ctx, open) {
+  const gone = /Frame (was|has been) detached|Execution context was destroyed|Cannot find context with specified id/;
+  const end = Date.now() + 15_000;
+  for (;;) {
+    try {
+      const page = await transcript(ctx);
+      if ((await page.$eval('body', (b) => b.classList.contains('side-open'))) === open) return;
+      await page.click('#side-toggle', { timeout: 5_000 });
+      return;
+    } catch (err) {
+      if (!gone.test(err.message) || Date.now() > end) throw err;
+    }
+  }
 }
 
+/** Opens the transcript's Session details panel, if it is shut. */
+const openSide = (ctx) => setSide(ctx, true);
+
 /** Shuts the Session details panel, if it is open: in the e2e window it lies over the conversation. */
-async function closeSide(ctx) {
-  const page = await transcript(ctx);
-  if (await page.$eval('body', (b) => b.classList.contains('side-open'))) await page.click('#side-toggle');
-}
+const closeSide = (ctx) => setSide(ctx, false);
 
 /**
  * Presses a subagent's Stop (`press`), waits for the confirm, which names it as `name`, and answers it: `Cancel` or
@@ -1850,12 +1866,18 @@ const copilotTerminalTab = (ctx) => ctx.page.locator('.tabs-container .tab', { h
 
 /** Opens the ⌃ menu next to Send and picks Continue in terminal, checking it is there. */
 async function openToTerminalItem(ctx) {
-  const frame = await transcript(ctx);
-  if (await frame.$eval('#composer-menu', (m) => m.hidden)) await frame.click('#composer-more');
-  assert(
-    (await frame.$eval('#composer-menu [data-to-terminal]', (b) => b.textContent.trim())) === 'Continue in terminal',
-    'the ⌃ menu has no Continue in terminal',
-  );
+  // The item is drawn with the menu from the chat's state, so a page drawn anew just before can open it without the
+  // item for a moment; the menu is looked at again, on the page now in front, until it has it (SA-470).
+  let frame;
+  let items = '';
+  await waitFor('Continue in terminal in the ⌃ menu', async () => {
+    frame = await transcript(ctx);
+    if (await frame.$eval('#composer-menu', (m) => m.hidden)) await frame.click('#composer-more');
+    items = await frame.$eval('#composer-menu', (m) => [...m.querySelectorAll('button')].map((b) => b.textContent.trim()).join(' | '));
+    return (await frame.$eval('#composer-menu [data-to-terminal]', (b) => b.textContent.trim()).catch(() => '')) === 'Continue in terminal';
+  }, 5_000).catch((err) => {
+    throw new Error(`${err.message}: the menu has ${items || 'nothing'}`);
+  });
   await frame.click('#composer-menu [data-to-terminal]');
 }
 
@@ -3029,7 +3051,9 @@ const COPILOT_SCENARIOS = [
       await withTerminalStayingUp(ctx, async () => {
         const frame = await openTranscript(ctx);
         await chatHere(frame);
-        await send(frame, 'Tell me twelve lines.');
+        // Held, so the reply is still running when Stop It Now is pressed, however slow the window (SA-470). Stop It
+        // Now kills the turn, which ends the hold, so it is never released.
+        await send(frame, HELD_REPLY);
         await midReply(ctx);
         const { pid } = starts(ctx)[0];
         const since = (events(ctx.s).at(-1)?.i ?? -1) + 1;
@@ -3064,12 +3088,14 @@ const COPILOT_SCENARIOS = [
       const NAME = 'Renamed while its tab was open';
       const frame = await openTranscript(ctx);
       await chatHere(frame);
-      await send(frame, 'Tell me twelve lines.');
+      // Held until the refusal has been seen, so the reply is still running when Rename Session is picked (SA-470).
+      await send(frame, HELD_REPLY);
       await midReply(ctx);
       await sidebarMenu(ctx, 'Rename Session…');
       await waitFor('the warning that Copilot is replying in the tab', async () => /replying in the Chat here tab/.test(await toastText(ctx)), 10_000);
       const box = ctx.page.locator('.quick-input-widget');
       assert(!(await box.isVisible()), 'the Rename Session box opened mid-reply');
+      await releaseReply(ctx, ctx.s.copilot);
       await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
       await waitFor('the turn to be over in the tab', async () => LAST_TURN.test(await chatState(ctx)), 10_000);
       const runtime = starts(ctx)[0].pid;
@@ -4756,7 +4782,9 @@ const SCENARIOS = [
       await chatHere(frame);
       const before = await panel();
       assert(before && before.hidden, `the to-do panel showed before there was a list: ${JSON.stringify(before)}`);
-      await send(frame, 'Work through a todo list.');
+      // Held after each list, so each is still the newest when the scenario looks, however slow the window: unheld,
+      // the lists came 1.5 s apart and a slow window saw the turn end before the second (SA-470).
+      await send(frame, 'Work through a todo list, until released.');
       await waitFor('the first list in the panel', async () => {
         const p = await panel();
         return !p.hidden && /0 of 3 done/.test(p.head);
@@ -4773,6 +4801,7 @@ const SCENARIOS = [
         const q = await panel();
         return q.folded && !q.listShown && !q.hidden;
       }, 5_000);
+      await releaseReply(ctx);
       await waitFor('the second list', async () => /1 of 3 done/.test((await panel()).head), 15_000);
       p = await panel();
       assert(p.folded && !p.listShown, `the update unfolded the list: ${JSON.stringify(p)}`);
@@ -4782,7 +4811,10 @@ const SCENARIOS = [
       p = await panel();
       assert(p.items[0] === 'done: Read the notes' && p.items[1] === 'active: Write the summary', `the list is ${JSON.stringify(p.items)}`);
       // All done: shown while the turn runs, then hidden once it is over.
+      await releaseReply(ctx);
       await waitFor('every item done', async () => /3 of 3 done/.test((await panel()).head), 15_000);
+      assert((await panel())?.hidden === false, 'the finished list hid while the turn still ran');
+      await releaseReply(ctx);
       await waitFor('the finished list to hide once the turn is over', async () => (await panel()).hidden, 20_000);
       assert(/^Ready/.test(await chatState(ctx)), `the chat bar says "${await chatState(ctx)}"`);
       assert(events(ctx.s, ctx.id).filter((e) => e.event === 'todo-write').length === 3, 'the stand-in did not write three lists');
@@ -5282,7 +5314,28 @@ const SCENARIOS = [
       }, 15_000).catch((e) => {
         throw new Error(`${e.message}: the notice line: ${JSON.stringify(n)}`);
       });
-      await confirmStop(ctx, () => click(ctx, `#live-elsewhere [data-cmd="stopSubagent"][data-arg="${agentId}"]`), 'subagent "Watch the stand-in notes"', 'Stop Subagent');
+      // The notice is back at its own width for the click. At 1000 px its Stop sat past the window's right edge (about
+      // 930 px into a 790 px wide page), so Playwright had to scroll to it, and the running agent's notice is drawn
+      // anew every 2 s or so, each time a new button: in a slow window the click could not land before the button it
+      // scrolled to was replaced, and timed out (SA-470).
+      const stopButton = `#live-elsewhere [data-cmd="stopSubagent"][data-arg="${agentId}"]`;
+      let where;
+      await waitFor('Stop on the notice line inside the window', async () => {
+        const f = await transcript(ctx);
+        await f.evaluate(() => {
+          const el = document.getElementById('live-elsewhere');
+          el.style.removeProperty('width');
+          el.style.removeProperty('box-sizing');
+        });
+        where = await f.$eval(stopButton, (b) => {
+          const r = b.getBoundingClientRect();
+          return { left: r.left, right: r.right, width: innerWidth };
+        }).catch(() => undefined);
+        return where && where.left >= 0 && where.right <= where.width;
+      }, 10_000).catch((e) => {
+        throw new Error(`${e.message}: ${JSON.stringify(where)}`);
+      });
+      await confirmStop(ctx, () => click(ctx, stopButton), 'subagent "Watch the stand-in notes"', 'Stop Subagent');
       const stop = await waitEvent(ctx.s, ctx.id, 'stop-task', undefined, 5_000);
       assert(stop.taskId === agentId && stop.running, `stop_task was ${JSON.stringify(stop)}`);
       await waitFor('the stopped subagent to leave the notice', async () => !(await line()), 20_000);
@@ -5593,7 +5646,9 @@ const SCENARIOS = [
               }),
           )
           .catch((err) => `the page was rebuilt before it showed: ${err.message}`);
-        await send(frame, 'Make a todo list of the notes.');
+        // Held after each list, so the turn is still running when the row is measured mid-turn, however slow the
+        // window (SA-470); the three lists are released once the watch below is in place.
+        await send(frame, 'Make a todo list of the notes, until released.');
         const started = await waitEvent(ctx.s, ctx.id, 'session-start-hooks');
         assert(started.count === 3, `the stand-in ran ${started.count} hooks`);
         const live = await liveSeen;
@@ -5626,6 +5681,7 @@ const SCENARIOS = [
           window.__startHooksWatch = new MutationObserver(look);
           window.__startHooksWatch.observe(document.body, { childList: true, subtree: true, attributes: true, characterData: true });
         });
+        for (let k = 0; k < 3; k++) await releaseReply(ctx);
         await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
         const [atEnd] = await rows();
         await waitFor('the reply in the logged conversation', () => logged(ctx, 'All three steps are done.'), 20_000);
