@@ -400,10 +400,51 @@ export async function launch(s, { args = [] } = {}) {
     env: vscodeEnv(s),
     timeout: 90_000,
   });
-  const page = await app.firstWindow();
+  let page;
+  try {
+    page = await app.firstWindow();
+  } catch (err) {
+    // VS Code logs the mutex wait to main.log only, not to its stdout or stderr.
+    const why = updateMutexError(mainLogs(s.userData));
+    if (!why) throw err;
+    await app.close().catch(() => undefined);
+    throw new Error(why);
+  }
   await page.waitForSelector('.monaco-workbench', { timeout: 90_000 });
   await waitForExtensionHost(s);
   return { app, page };
+}
+
+/** The text of every main.log under a user-data folder, or '' (VS Code writes one per start, in logs/<time>/). */
+function mainLogs(userData) {
+  const logs = path.join(userData, 'logs');
+  let text = '';
+  try {
+    for (const dir of readdirSync(logs)) {
+      try {
+        text += readFileSync(path.join(logs, dir, 'main.log'), 'utf8');
+      } catch {}
+    }
+  } catch {}
+  return text;
+}
+
+/**
+ * The error to give when VS Code would not open a window because another VS Code's update holds the `vscode-updating`
+ * mutex, or null when `text` (its main.log) does not say so. On Windows, an update the installed VS Code
+ * has downloaded runs its setup in the background, which holds that mutex until every window of the installed VS Code
+ * is closed and the update is applied. VS Code 1.123 to 1.130 check it in a zip build as well, wait 30 s and quit, so a
+ * run pinned to one of them (E2E_VSCODE_VERSION) fails on `firstWindow` with a bare timeout. From 1.131 a zip build
+ * skips the check. See docs/dev/e2e.md, under E2E_VSCODE_VERSION.
+ */
+export function updateMutexError(text) {
+  if (!/vscode-updating|is currently being updated/i.test(text)) return null;
+  const version = process.env.E2E_VSCODE_VERSION || 'stable';
+  return (
+    `VS Code ${version} would not start: the installed VS Code is applying an update and holds the "vscode-updating" ` +
+    'mutex, and this version refuses to open while it is held. Let the installed VS Code finish its update (restart ' +
+    'it, or close all its windows and wait for it to come back), then rerun. See docs/dev/e2e.md, under E2E_VSCODE_VERSION.'
+  );
 }
 
 /** How long a run waits for the extension host to start before its first scenario (see waitForExtensionHost). */
