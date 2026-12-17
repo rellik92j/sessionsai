@@ -37,7 +37,8 @@
 //                 after the turn ends, takes in messages passed on to it, and ends by itself later ("quick": sooner)
 //   "background shells" two Bash calls with `run_in_background: true` (SA-294), each launched as Claude Code 2.1.337
 //                 launches one (task_started, local_bash, backgrounded; the result's backgroundTaskId), then a one-line
-//                 reply; the shells "run" until stopped. Noted as `shells-running` with their task ids
+//                 reply; the shells "run" until stopped. Noted as `shells-running` with their task ids; "background
+//                 shells that report" (SA-439): stopping one queues a turn of the stand-in's own (shellReportTurn)
 // A stop_task control request stops either kind of subagent where it is (SA-280): its task events at once, its log and
 // meta file as Claude Code leaves a stopped run's; a foreground one's call gets Claude Code's stop text as its result
 // and the turn goes on, and a background one's stop starts a turn of its own (stoppedTurn). Noted as `stop-task` and
@@ -1897,9 +1898,10 @@ const shells = new Map();
  * A "background shells" turn (SA-294): two Bash calls with `run_in_background: true`, each as Claude Code 2.1.337 makes
  * one (doc section 1b): the call, `task_started` with `task_type: local_bash` and `is_backgrounded`, and the result
  * whose `toolUseResult.backgroundTaskId` is the task id, then a one-line reply. Writes the registry entry, so the
- * notice lists the shells as this chat's. Noted as `shells-running`.
+ * notice lists the shells as this chat's. Noted as `shells-running`. `report`: "background shells that report"
+ * (SA-439), whose stop queues a turn of the stand-in's own (shellReportTurn).
  */
-async function backgroundShellsReply(started, n) {
+async function backgroundShellsReply(started, n, report = false) {
   register();
   const specs = [
     { command: 'npm run watch -- --notes', description: 'Watch the stand-in notes' },
@@ -1917,7 +1919,7 @@ async function backgroundShellsReply(started, n) {
     });
     out({ type: 'system', subtype: 'task_started', task_id: taskId, task_type: 'local_bash', tool_use_id: toolUseId, description: spec.description, is_backgrounded: true, uuid: randomUUID(), session_id: sessionId });
     done();
-    shells.set(taskId, { toolUseId, description: spec.description });
+    shells.set(taskId, { toolUseId, description: spec.description, report });
     ids.push(taskId);
     await sleep(100);
   }
@@ -1940,6 +1942,38 @@ function stopShell(taskId) {
   const output = path.join(path.dirname(logFile), sessionId, 'tasks', `${taskId}.output`);
   const text = `<task-notification>\n<task-id>${taskId}</task-id>\n<tool-use-id>${shell.toolUseId}</tool-use-id>\n<output-file>${output}</output-file>\n<status>killed</status>\n<summary>Task "${shell.description}" was stopped by the user or by the app connected to this session</summary>\n</task-notification>`;
   appendFileSync(logFile, JSON.stringify({ type: 'queue-operation', operation: 'enqueue', timestamp: now(), sessionId, content: text }) + '\n');
+  if (shell.report && !queue.some((q) => q.shellReport)) {
+    // "background shells that report" (SA-439): a turn the stand-in runs by itself, queued at once and started
+    // SHELL_REPORT_DELAY_MS later, so a rewind_conversation sent meanwhile is refused with commands_queued. One turn
+    // for the first such shell stopped.
+    queue.push({ shellReport: { taskId, toolUseId: shell.toolUseId, description: shell.description, text } });
+    setTimeout(() => void pump(), SHELL_REPORT_DELAY_MS);
+  }
+}
+
+/** How long after the stop the turn a reporting shell's stop queues starts (SA-439). */
+const SHELL_REPORT_DELAY_MS = 1000;
+/** How long that turn holds before its reply: time to look at both message boxes while the rewind waits on it. */
+const SHELL_REPORT_HOLD_MS = 5000;
+
+/**
+ * The turn a stopped "background shells that report" shell queues (SA-439): a test device, standing for any turn
+ * Claude Code queues by itself while a rewind waits (the probe saw one after an agent's stop, docs/dev/
+ * rewind-and-checkpoints.md). Its prompt is the shell's `<task-notification>`, as stoppedTurn's is, then it holds
+ * SHELL_REPORT_HOLD_MS and gives a one-line reply. Noted as `shell-report-turn-start` and `turn-end`.
+ */
+async function shellReportTurn({ taskId, text }) {
+  const n = ++turnSeq;
+  const started = Date.now();
+  turn = { interrupted: false };
+  note('shell-report-turn-start', { taskId });
+  out({ type: 'system', subtype: 'init', session_id: sessionId, model, permissionMode, tools: ['Bash', 'Edit', 'Read', 'Write'], claude_code_version: VERSION, cwd });
+  const origin = { kind: 'task-notification' };
+  const uuid = logRecord({ type: 'user', message: { role: 'user', content: text }, origin });
+  out({ type: 'user', message: { role: 'user', content: text }, session_id: sessionId, parent_tool_use_id: null, uuid, timestamp: now(), isReplay: true, isSynthetic: true, origin });
+  await sleep(SHELL_REPORT_HOLD_MS);
+  await closingText(started, `msg_e2e_${n}a`, ['The background shell was stopped.']);
+  turn = undefined;
 }
 
 /** How long a "messageable agent" turn's agent spends on each of its steps. */
@@ -2198,7 +2232,7 @@ async function runTurn(text, blocks, composed = false) {
   } else if (/\bmessageable agent\b/i.test(text)) {
     await messageableAgentReply(started, n, /\bquick\b/i.test(text));
   } else if (/\bbackground shells\b/i.test(text)) {
-    await backgroundShellsReply(started, n);
+    await backgroundShellsReply(started, n, /\bbackground shells that report\b/i.test(text));
   } else {
     await slowReply(started, n, /limits/i.test(text), /\bslowly\b/i.test(text), /\buntil released\b/i.test(text));
   }
@@ -2225,6 +2259,8 @@ async function pump() {
       await handbackTurn(next.handback);
     } else if (next.stoppedNote) {
       await stoppedTurn(next.stoppedNote);
+    } else if (next.shellReport) {
+      await shellReportTurn(next.shellReport);
     } else {
       await runTurn(next.text, next.content, next.composed);
     }
