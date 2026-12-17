@@ -303,17 +303,20 @@ function fakeVscode(state) {
       // Tests answer quick picks by setting state.pick to a function of the items and options.
       showQuickPick: async (items, options) => state.pick?.(items, options),
       // A quick pick built by hand is answered the same way: state.pick gets its items and { title, placeHolder,
-      // activeItems }, and what it returns is accepted (undefined dismisses it).
+      // activeItems }, and what it returns is accepted (undefined dismisses it). Each one is kept in state.quickPicks;
+      // its type(value) runs its onDidChangeValue listeners, as typing in the box does.
       createQuickPick: () => {
         const accept = [];
         const hide = [];
+        const change = [];
         const qp = {
           items: [],
           activeItems: [],
           selectedItems: [],
+          type: (value) => ((qp.value = value), change.forEach((f) => f(value))),
           onDidAccept: (f) => (accept.push(f), disposable),
           onDidHide: (f) => (hide.push(f), disposable),
-          onDidChangeValue: () => disposable,
+          onDidChangeValue: (f) => (change.push(f), disposable),
           onDidTriggerItemButton: () => disposable,
           hide: () => hide.forEach((f) => f()),
           dispose() {},
@@ -327,6 +330,7 @@ function fakeVscode(state) {
               }
             }),
         };
+        (state.quickPicks ??= []).push(qp);
         return qp;
       },
       // The status bar items made, so a test can read what they show.
@@ -12999,6 +13003,89 @@ test('SA-437: a session on an item\'s branch gets its tag on the row, its chip a
     assert.match(html, /data-cmd="openVaultItem" data-arg="0"/);
     assert.match(html, /data-section="vaultItems"/);
     assert.match(html, /State: synthetic handoff/);
+    assert.deepEqual(state.errors, []);
+    await require(bundle).deactivate();
+  } finally {
+    await svc.stopWatching().catch(() => undefined);
+    // SA-464: the window closes however the test ended, so no watcher outlives it; the folder goes once the vault lets go.
+    await deactivateBundle();
+    await removeTempFolder(root, t);
+  }
+});
+
+test('SA-461: vault:KEY in the Search Sessions quick pick lists the sidebar\'s sessions, touched ones marked; with no folder, none', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sessions-vault-pick-'));
+  const projectsDir = path.join(root, 'claude');
+  const noSources = path.join(root, 'none');
+  const vault = path.join(root, 'vault');
+  const bundle = path.join(process.env.EXT_DIR || path.join(__dirname, '..'), 'dist', 'extension.js');
+  const { VaultService } = require(path.join(__dirname, '..', 'vendor', 'vault', 'host.cjs'));
+  const svc = new VaultService({ log: () => undefined });
+  try {
+    await svc.init(vault);
+    await svc.createProject({ key: 'DEMO', name: 'Demo' });
+    await svc.createItem({ project: 'DEMO', summary: 'Synthetic linked thing', status: 'in_progress', assignee: 'ext-worker@synthetic-branch' });
+    await svc.stopWatching();
+    fs.writeFileSync(path.join(vault, 'PROTOCOL.md'), '# Protocol\n');
+    const cwd = path.join(root, 'demo');
+    fs.mkdirSync(cwd, { recursive: true });
+    const dir = path.join(projectsDir, 'C--work-demo');
+    writeSession(dir, 'pick-0001', [
+      { type: 'user', message: { content: 'Build the synthetic thing' }, cwd, gitBranch: 'synthetic-branch', timestamp: '2026-11-19T09:00:00.000Z' },
+    ]);
+    // A reviewer's session on main that only commented on the item.
+    writeSession(dir, 'pick-0002', [
+      { type: 'user', message: { content: 'Review the synthetic thing' }, cwd, gitBranch: 'main', timestamp: '2026-11-19T08:00:00.000Z' },
+      { type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_pick_1', name: 'mcp__agent-vault__vault_add_comment', input: { key: 'DEMO-1', author: 'reviewer', body: 'A synthetic review' } }] }, cwd, gitBranch: 'main', timestamp: '2026-11-19T08:00:01.000Z' },
+      { type: 'user', message: { role: 'user', content: [{ tool_use_id: 'toolu_pick_1', type: 'tool_result', content: '{}' }] }, cwd, gitBranch: 'main', timestamp: '2026-11-19T08:00:02.000Z' },
+    ]);
+    writeSession(dir, 'pick-0003', [
+      { type: 'user', message: { content: 'Review something else' }, cwd, gitBranch: 'elsewhere', timestamp: '2026-11-19T07:00:00.000Z' },
+    ]);
+    const card = (posted, id) => posted.filter((m) => m.type === 'state' && m.loaded).pop()?.groups.flatMap((g) => g.sessions).find((c) => c.id === `claude:${id}`);
+    /** Opens Search Sessions, types each query in turn, and gives back the rows each one leaves: [title, description]. */
+    const search = async (state, ...queries) => {
+      const results = [];
+      state.pick = () => {
+        const qp = state.quickPicks.at(-1);
+        for (const q of queries) {
+          qp.type(q);
+          results.push(qp.items.map((p) => [p.label, p.description]));
+        }
+        return undefined;
+      };
+      await state.commands['claudeSessions.search']();
+      await waitFor(() => results.length === queries.length, 'the quick pick');
+      return { placeholder: state.quickPicks.at(-1).placeholder, results };
+    };
+
+    // No folder: vault:DEMO-1 matches nothing, -vault:DEMO-1 everything, as in the sidebar.
+    {
+      const state = { projectsDir, config: { copilotDir: noSources, vscodeUserDir: noSources }, providers: {}, commands: {}, panels: [], panelPosts: [], errors: [], terminals: [] };
+      const { posted } = await activateWithSidebar(state);
+      await waitFor(() => card(posted, 'pick-0003'), 'the sessions');
+      const { placeholder, results } = await search(state, 'vault:DEMO-1', '-vault:DEMO-1');
+      assert.match(placeholder, /vault:SA-12/);
+      assert.deepEqual(results[0], []);
+      assert.equal(results[1].length, 3);
+      assert.deepEqual(state.errors, []);
+      await require(bundle).deactivate();
+    }
+
+    // With the folder and the sidebar holding the vault: the worker's session and the reviewer's, the second marked.
+    const state = { projectsDir, config: { copilotDir: noSources, vscodeUserDir: noSources, 'agentVault.folder': vault }, providers: {}, commands: {}, panels: [], panelPosts: [], errors: [], terminals: [] };
+    const { posted } = await activateWithSidebar(state);
+    await waitFor(() => card(posted, 'pick-0001')?.vault, 'the row\'s vault tag', 15000);
+    const { results } = await search(state, 'vault:demo-1', 'vault:DEMO-1 review', '');
+    const [all, review, cleared] = results;
+    assert.deepEqual(all.map(([label]) => label).sort(), ['Build the synthetic thing', 'Review the synthetic thing']);
+    const [, touched] = all.find(([label]) => label.startsWith('Review'));
+    const [, owned] = all.find(([label]) => label.startsWith('Build'));
+    assert.match(touched, /^\$\(eye\) touched DEMO-1 · /);
+    assert.doesNotMatch(owned, /touched|eye/);
+    assert.deepEqual(review.map(([label]) => label), ['Review the synthetic thing'], 'with a word as well, only the sessions both hold for');
+    assert.equal(cleared.length, 3, 'an empty box lists every session again');
+    assert.ok(cleared.every(([, d]) => !/touched/.test(d)), 'with the box cleared, no mark');
     assert.deepEqual(state.errors, []);
     await require(bundle).deactivate();
   } finally {
