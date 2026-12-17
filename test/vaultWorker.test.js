@@ -197,9 +197,10 @@ function harness(opts = {}) {
       calls.inform.push({ m, actions });
       return opts.inform ? opts.inform(m, actions) : undefined;
     },
-    log: () => undefined,
+    log: (line) => void (calls.log = [...(calls.log ?? []), line]),
     now: () => now,
     randomHex: () => 'abc123',
+    ...(opts.usage ? { usage: async () => ((calls.usage = (calls.usage ?? 0) + 1), opts.usage()) } : {}),
   };
   return { starter: new WorkerStarter(deps), calls, advance: (ms) => (now += ms), setItem: (i) => (item = i) };
 }
@@ -254,6 +255,54 @@ test('a second start within 15 minutes asks first', async () => {
   assert.equal(await starter.start('DEMO-2'), false);
   assert.match(calls.ask[0].message, /started on DEMO-2 4 minutes ago and has not claimed it yet/);
   assert.equal(calls.start.length, 1);
+});
+
+// ---------- the usage warning (SA-460) ----------
+
+const HIGH = () => ({ limits: { at: 1_000_000, windows: [{ id: 'five_hour', usedPct: 90, resetsAt: 1_000_000 + 3_600_000 }, { id: 'seven_day', usedPct: 40 }] } });
+
+test('usage over a threshold asks first, and Cancel starts nothing: no picker, no git, no worktree', async () => {
+  const { starter, calls } = harness({ usage: HIGH, settings: { projects: {} } });
+  assert.equal(await starter.start('DEMO-2'), false);
+  assert.equal(calls.ask.length, 1);
+  assert.match(calls.ask[0].message, /^Your plan's usage is high: 5-hour 90% \(resets .*in 1 h\)\. Start a worker on DEMO-2 anyway\?$/);
+  assert.deepEqual(calls.ask[0].actions, ['Start Anyway']);
+  assert.equal(calls.pick.length, 0, 'no picker was opened');
+  assert.equal(calls.git.length, 0);
+  assert.equal(calls.start.length, 0);
+  assert.ok(calls.log.some((l) => /plan usage 5-hour 90%.*cancelled/.test(l)));
+});
+
+test('Start Anyway goes on with the start', async () => {
+  const { starter, calls } = harness({ usage: HIGH, ask: (_m, actions) => actions[0] });
+  assert.equal(await starter.start('DEMO-2'), true);
+  assert.equal(calls.start.length, 1);
+  assert.ok(calls.log.some((l) => /started anyway/.test(l)));
+});
+
+test('usage under the thresholds asks nothing', async () => {
+  const { starter, calls } = harness({ usage: () => ({ limits: { at: 1_000_000, windows: [{ id: 'five_hour', usedPct: 84 }, { id: 'seven_day', usedPct: 96 }] } }) });
+  assert.equal(await starter.start('DEMO-2'), true);
+  assert.equal(calls.ask.length, 0);
+  assert.equal(calls.usage, 1);
+});
+
+test('the thresholds come from the settings, and 0 for both reads no usage at all', async () => {
+  const lower = harness({ usage: () => ({ limits: { at: 1_000_000, windows: [{ id: 'seven_day', usedPct: 64 }] } }), settings: { usageWarn: { fiveHour: 85, weekly: 60 } } });
+  assert.equal(await lower.starter.start('DEMO-2'), false);
+  assert.match(lower.calls.ask[0].message, /weekly 64%/);
+  const off = harness({ usage: HIGH, settings: { usageWarn: { fiveHour: 0, weekly: 0 } } });
+  assert.equal(await off.starter.start('DEMO-2'), true);
+  assert.equal(off.calls.usage, undefined, 'usage was read with the warning off');
+});
+
+test('usage that cannot be read never stops a start, and the log says why', async () => {
+  for (const usage of [() => ({ error: 'Claude Code did not answer within 20s.' }), () => Promise.reject(new Error('boom')), () => ({ limits: { at: 1, windows: [] } })]) {
+    const { starter, calls } = harness({ usage });
+    assert.equal(await starter.start('DEMO-2'), true);
+    assert.equal(calls.ask.length, 0);
+    assert.ok(calls.log.some((l) => /plan usage could not be read \(.+\), so the start goes ahead/.test(l)), calls.log.join('\n'));
+  }
 });
 
 test('with giveToSessions off: Cancel starts nothing, Turn It On sets it, Start Anyway leaves it', async () => {

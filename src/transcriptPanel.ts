@@ -166,7 +166,8 @@ import {
   sourceOf,
 } from './sources';
 import { UsageSummary } from './usage';
-import { autoCheckDue, shortReason, USAGE_AUTO_LOOK_MS, UsageChecker } from './usageCheck';
+import { autoCheckDue, shortReason, USAGE_AUTO_LOOK_MS, UsageChecker, UsageCheckResult } from './usageCheck';
+import { usageFresh } from './workerUsageGate';
 import { Billing, BillingInfo, normalizeBilling, sameBilling, StoredBilling } from './loginBilling';
 import { LimitsView, limitsView, mergeLimits, normalizeLimits, UsageLimits } from './usageLimits';
 import { spendLimit, SpendView, spendView } from './apiSpend';
@@ -2119,10 +2120,10 @@ export class TranscriptPanels {
    * that it is checking, then the new figures or why there are none; the old figures stay. A click while a check is
    * running is ignored.
    */
-  private async checkLimits(auto = false): Promise<void> {
+  private async checkLimits(auto = false): Promise<UsageCheckResult | undefined> {
     const check = this.usageChecker.check();
     if (!check) {
-      return;
+      return undefined;
     }
     this.usageTriedAt = Date.now();
     this.postLimits({ type: 'limitsCheck', checking: true });
@@ -2140,6 +2141,32 @@ export class TranscriptPanels {
     // A long reason (a stderr line, a path) is cut to fit the line; the output channel has the whole of it. A check
     // that started by itself fails quietly: the reason is only in the output channel.
     this.postLimits({ type: 'limitsCheck', checking: false, error: r.ok || auto ? undefined : shortReason(r.error) });
+    return r;
+  }
+
+  /**
+   * The plan's usage figures for Start a Worker's warning (SA-460): the stored ones when read within `maxAgeMs` and no
+   * window has reset since; otherwise the same check as Check now (no turn, no tokens), whose figures are stored and
+   * shown on every tab's Plan usage line as Check now's are. A check already running is waited on, never doubled. It
+   * settles within the checker's own timeout. `progress` wraps the wait, when there is one. `error` says why none.
+   */
+  async freshLimits(maxAgeMs: number, progress: <T>(p: Promise<T>) => Promise<T> = (p) => p): Promise<{ limits?: UsageLimits; error?: string }> {
+    const stored = this.currentLimits();
+    if (usageFresh(stored, Date.now(), maxAgeMs)) {
+      return { limits: stored };
+    }
+    const r = await progress(this.usageChecker.current ?? this.checkLimits(true));
+    if (!r) {
+      return { error: 'the usage check could not be started' };
+    }
+    if (!r.ok) {
+      return { error: r.error };
+    }
+    if (!r.limits) {
+      return { error: r.billing.billing === 'usage' ? 'this login is billed by usage, so no plan limits apply' : 'this login is billed through the API, so no plan limits apply' };
+    }
+    // The merged figures, as stored: what the Plan usage line now shows.
+    return { limits: this.currentLimits() ?? r.limits };
   }
 
   /**

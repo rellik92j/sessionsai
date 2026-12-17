@@ -516,7 +516,7 @@ two carries them is for that item to settle.
 | **Show the item a running agent claimed.** When a session calls `vault_claim` (an `mcp__agent-vault__vault_claim` tool call in its log, which `src/handoff.ts` already lists by server), link the session to that key. | Either way: it is read from the session's log. |
 | **Open the session from an item.** The item's detail panel lists the sessions on its branch, and opens their transcripts. | Needs the integration (the panel would be the companion's or SA's own). |
 | **Review state.** An item `in_review` with a `PR #N` link shows the PR's checks beside the session. | Either way. |
-| **Usage gate for workers.** `scripts/usage-now.mjs`'s thresholds shown before starting a worker. | Either way. |
+| **Usage gate for workers.** `scripts/usage-now.mjs`'s thresholds shown before starting a worker. Built in SA-460 (`src/workerUsageGate.ts`): the stored Plan usage figures, or Check now's `UsageChecker` when they are over five minutes old, against `agentVault.workerUsageWarnFiveHour`/`Weekly` (85/97). | Either way. |
 
 ## 6. Decision and build order
 

@@ -46,6 +46,8 @@ Every SessionsAI setting starts with `claudeSessions.`. Open them with **Setting
 | `claudeSessions.agentVault.projects` | `{}` | Where **Start a Worker** starts workers for each vault project, by project key: the repo's `folder` and the `agent` a worker starts as, such as `{ "SA": { "folder": "C:/code/my-repo", "agent": "ext-worker" } }`. A project with no entry is asked for, with an offer to remember it here. User settings only. See [Starting a worker on an item](agent-vault.md#starting-a-worker-on-an-item). |
 | `claudeSessions.agentVault.startWorkerIn` | `chatHere` | Where **Start a Worker** runs the worker: `chatHere` (a Chat here tab) or `terminal`. |
 | `claudeSessions.agentVault.workerWorktree` | `true` | Start each worker in a new git worktree of the repo, under its `.claude/worktrees/`, so it never moves your own checkout to another branch. SessionsAI doesn't remove these worktrees. Off, a worker starts in the repo's folder itself. |
+| `claudeSessions.agentVault.workerUsageWarnFiveHour` | `85` | **Start a Worker** asks first when at least this percentage of the plan's 5-hour usage window is used. `0` never asks. |
+| `claudeSessions.agentVault.workerUsageWarnWeekly` | `97` | **Start a Worker** asks first when at least this percentage of the plan's weekly usage window is used. `0` never asks. |
 
 ## Keep warm
 

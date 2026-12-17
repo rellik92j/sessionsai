@@ -13,6 +13,9 @@ export const WORKER_PROJECTS_SETTING = 'agentVault.projects';
 export const START_WORKER_IN_SETTING = 'agentVault.startWorkerIn';
 /** On: each worker starts in a git worktree of its own that SessionsAI makes; off: in the folder itself. */
 export const WORKER_WORKTREE_SETTING = 'agentVault.workerWorktree';
+/** Start a Worker asks first at or over these % of the 5-hour and weekly windows (SA-460); 0 never asks. */
+export const WORKER_USAGE_WARN_FIVE_HOUR_SETTING = 'agentVault.workerUsageWarnFiveHour';
+export const WORKER_USAGE_WARN_WEEKLY_SETTING = 'agentVault.workerUsageWarnWeekly';
 
 /** How long after a start a second start on the same, still unassigned, item asks first. */
 export const RECENT_START_MS = 15 * 60 * 1000;

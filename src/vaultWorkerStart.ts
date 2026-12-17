@@ -12,6 +12,8 @@ import {
   workerRefusal,
   worktreeName,
 } from './vaultWorker';
+import type { UsageLimits } from './usageLimits';
+import { usageGate, usageWarning, usageWarnOff, UsageWarnThresholds, WORKER_USAGE_WARN_DEFAULTS, windowText } from './workerUsageGate';
 
 /**
  * Start a worker on a ready agent vault item (SA-438): the flow from a row's, a panel's or the palette's Start a
@@ -20,7 +22,8 @@ import {
  *
  * 1. The item is read fresh from the vault and refused, saying why, when it is not ready (assigned, not To do,
  *    waiting, an umbrella). The view's own `ready` flag only decides whether the button shows.
- * 2. A second start on the same item within 15 minutes, while it is still unassigned, asks first.
+ * 2. A second start on the same item within 15 minutes, while it is still unassigned, asks first. So does a plan whose
+ *    5-hour or weekly usage is at or over the user's thresholds (SA-460); figures that cannot be read never stop it.
  * 3. The folder: the projects setting's, else a picker. The agent: the setting's, else a picker of the agents found.
  * 4. With `agentVault.giveToSessions` off, a modal: turn it on, start anyway, or cancel.
  * 5. The item is read fresh again (the pickers took time), then a git worktree is made for the worker (by default),
@@ -51,7 +54,12 @@ export interface WorkerStartDeps {
   /** The item as it is on disk now, with core's readiness and its unmet dependencies; throws when the vault is not open. */
   fresh(key: string): Promise<{ item: WorkerItemInfo | undefined; ready: boolean; unmet: Array<{ key: string; status?: string }> }>;
   /** The settings this flow reads. */
-  settings(): { projects: unknown; startIn: 'chatHere' | 'terminal'; worktree: boolean; giveToSessions: boolean };
+  settings(): { projects: unknown; startIn: 'chatHere' | 'terminal'; worktree: boolean; giveToSessions: boolean; usageWarn?: UsageWarnThresholds };
+  /**
+   * The plan's usage figures for the warning (SA-460): the stored ones when fresh, else a Check now style check (no
+   * turn, no tokens), which settles within its own timeout. `error` says why there are none. Absent: no warning.
+   */
+  usage?(): Promise<{ limits?: UsageLimits; error?: string }>;
   /** Writes the projects setting (user settings) or turns giveToSessions on. */
   setProjects(value: Record<string, unknown>): Promise<void>;
   setGiveToSessions(on: boolean): Promise<void>;
@@ -136,6 +144,10 @@ export class WorkerStarter {
       }
     }
     const settings = d.settings();
+    // The plan's usage: asked before any picker, so nothing is picked or made for a start that is then cancelled.
+    if (!(await this.usageAllows(key, settings.usageWarn ?? WORKER_USAGE_WARN_DEFAULTS))) {
+      return false;
+    }
     const entry = projectEntry(settings.projects, item.project);
     const title = `Start a Worker on ${key}`;
 
@@ -264,6 +276,37 @@ export class WorkerStarter {
       }
     });
     return true;
+  }
+
+  /**
+   * The usage warning (SA-460): false when the 5-hour or weekly figure is at or over its threshold and the user did not
+   * choose Start Anyway. Figures that cannot be read never stop a start; the log says why.
+   */
+  private async usageAllows(key: string, t: UsageWarnThresholds): Promise<boolean> {
+    const d = this.deps;
+    if (!d.usage || usageWarnOff(t)) {
+      return true;
+    }
+    let got: { limits?: UsageLimits; error?: string };
+    try {
+      got = await d.usage();
+    } catch (err) {
+      got = { error: message(err) };
+    }
+    if (!got.limits?.windows.length) {
+      d.log(`Start a worker on ${key}: plan usage could not be read (${got.error ?? 'no 5-hour or weekly figures'}), so the start goes ahead.`);
+      return true;
+    }
+    const now = d.now();
+    const hits = usageGate(got.limits, now, t);
+    if (!hits.length) {
+      return true;
+    }
+    const ANYWAY = 'Start Anyway';
+    const { message: text, detail } = usageWarning(key, hits, t, now);
+    const choice = await d.ask(text, detail, [ANYWAY]);
+    d.log(`Start a worker on ${key}: plan usage ${hits.map((w) => windowText(w, now)).join(', ')}; ${choice === ANYWAY ? 'started anyway' : 'cancelled'}.`);
+    return choice === ANYWAY;
   }
 
   /** The folder picker: the setting's stale path named in the title, then the candidates, then Choose a folder…. */

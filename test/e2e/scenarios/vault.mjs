@@ -929,14 +929,22 @@ function makeWorkerRepo(s, id) {
   return repo;
 }
 
-/** Runs `fn(repo)` with the repo made, named for DEMO and OTHER, the vault server on, and the view on the seeded vault. */
+/**
+ * Runs `fn(repo)` with the repo made, named for DEMO and OTHER, the vault server on, and the view on the seeded vault.
+ * The usage warning's thresholds (SA-460) are 100% unless `settings.usageWarn` says otherwise: the start still reads the
+ * plan's usage, through the stand-in's Check now answer when none is stored, but no figure a scenario leaves stored
+ * (the chat's 86%, say) makes it ask.
+ */
 function withWorkerRepo(ctx, fn, settings = {}) {
   const repo = makeWorkerRepo(ctx.s, ctx.id);
   const projects = { DEMO: { folder: repo, agent: WORKER_AGENT }, OTHER: { folder: repo, agent: WORKER_AGENT } };
+  const warn = { fiveHour: 100, weekly: 100, ...settings.usageWarn };
+  const view = () =>
+    settings.startWorkerIn ? withSetting(ctx, 'agentVault.startWorkerIn', settings.startWorkerIn, () => withVault(ctx, (frame) => fn(repo, frame))) : withVault(ctx, (frame) => fn(repo, frame));
   const inner = () =>
     withSetting(ctx, 'agentVault.projects', projects, () =>
       withSetting(ctx, 'agentVault.giveToSessions', true, () =>
-        settings.startWorkerIn ? withSetting(ctx, 'agentVault.startWorkerIn', settings.startWorkerIn, () => withVault(ctx, (frame) => fn(repo, frame))) : withVault(ctx, (frame) => fn(repo, frame)),
+        withSetting(ctx, 'agentVault.workerUsageWarnFiveHour', warn.fiveHour, () => withSetting(ctx, 'agentVault.workerUsageWarnWeekly', warn.weekly, view)),
       ),
     );
   return inner().finally(() => {
@@ -1067,6 +1075,35 @@ function startWorkerScenarios() {
             assertWorktree(repo, ev.cwd, 'OTHER-1');
           },
           { startWorkerIn: 'terminal' },
+        );
+      },
+    },
+    {
+      // SA-460: at 1% for both windows, any figure warns: the stand-in's Check now answer (23% and 64%) when nothing is
+      // stored, or what an earlier scenario left. Cancel starts nothing. DEMO-2, which no scenario starts: a start on
+      // DEMO-5 (chat-here's) within 15 minutes would ask "Start another?" first.
+      name: 'vault-start-worker-usage-warn',
+      prompt: 'E2E vault start worker usage warn',
+      async run(ctx) {
+        await withWorkerRepo(
+          ctx,
+          async (repo, frame) => {
+            const since = markNow(ctx);
+            await clickStart(frame, 'DEMO-2');
+            const box = await waitFor('the usage warning', () => modal(ctx, "Your plan's usage is high").catch(() => undefined), 30_000, 500);
+            const text = (await box.textContent()) || '';
+            assert(/5-hour \d+%/.test(text) && /weekly \d+%/.test(text), `the warning does not show both figures: ${text}`);
+            assert(/resets /.test(text), `the warning does not show a reset time: ${text}`);
+            assert(text.includes('Start a worker on DEMO-2 anyway?'), `the warning does not name DEMO-2: ${text}`);
+            const buttons = await box.locator('.monaco-button').allTextContents();
+            assert(JSON.stringify(buttons.map((b) => b.trim()).filter((b) => b !== 'Cancel')) === JSON.stringify(['Start Anyway']), `the buttons: ${buttons.join(', ')}`);
+            await box.locator('.monaco-button', { hasText: 'Cancel' }).first().click();
+            await new Promise((r) => setTimeout(r, 2_000));
+            const opened = eventsSince(ctx, since).filter((e) => ['vault-start-worker', 'start', 'terminal-resume'].includes(e.event));
+            assert(!opened.length, `something started anyway: ${JSON.stringify(opened)}`);
+            assert(!existsSync(path.join(repo, '.claude', 'worktrees')), 'a worktree was made for a cancelled start');
+          },
+          { usageWarn: { fiveHour: 1, weekly: 1 } },
         );
       },
     },

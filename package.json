@@ -716,6 +716,20 @@
           "default": true,
           "markdownDescription": "Start each worker in a git worktree of its own, which SessionsAI makes under the repo's `.claude/worktrees/` on a detached HEAD, so a worker that switches branches never moves your own checkout. SessionsAI does not remove these worktrees. Off, a worker starts in the repo's folder itself."
         },
+        "claudeSessions.agentVault.workerUsageWarnFiveHour": {
+          "type": "number",
+          "default": 85,
+          "minimum": 0,
+          "maximum": 100,
+          "markdownDescription": "**Start a Worker** asks before it starts when your plan has used this much of its 5-hour usage window, in percent, or more. The default matches the threshold the orchestrator agent uses before it starts a worker. `0` never asks. Figures that can't be read (an API key login, no Claude Code found) never stop a start."
+        },
+        "claudeSessions.agentVault.workerUsageWarnWeekly": {
+          "type": "number",
+          "default": 97,
+          "minimum": 0,
+          "maximum": 100,
+          "markdownDescription": "**Start a Worker** asks before it starts when your plan has used this much of its weekly usage window, in percent, or more. The default matches the threshold the orchestrator agent uses before it starts a worker. `0` never asks. Per-model weekly windows are not counted."
+        },
         "claudeSessions.apiSpendLimitUsd": {
           "type": "number",
           "default": 0,
