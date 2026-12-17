@@ -33,6 +33,15 @@ while it runs; leave it alone until it closes. The first run downloads VS Code (
 unpacked, into one folder shared by every checkout and worktree; later runs reuse it. `E2E_VSCODE_VERSION=1.148.0`
 pins a version.
 
+On Windows, a run pinned to VS Code 1.123 to 1.130 (the oldest supported version is 1.123) can fail before its first
+scenario with `VS Code 1.123.0 would not start: the installed VS Code is applying an update and holds the
+"vscode-updating" mutex`. When the VS Code installed on the machine has downloaded an update, its setup runs in the
+background and holds a system-wide mutex named `vscode-updating` until every window of the installed VS Code has
+closed and the update is applied. VS Code 1.123 to 1.130 check that mutex even in the zip build the e2e run uses:
+they wait 30 seconds, then quit without opening a window. From 1.131 a zip build skips the check, so runs on stable
+are not affected. To get past it, let the installed VS Code finish its update: restart it (or close all its windows
+and wait for it to update), then rerun. A reboot also clears it. Do not try to release the mutex yourself.
+
 The shared folder is `%LOCALAPPDATA%\sessionsai-e2e\vscode` on Windows and `~/.cache/sessionsai-e2e/vscode`
 elsewhere. Set `SESSIONSAI_E2E_CACHE` to use another folder. To clear it, delete that folder (nothing is running
 while no e2e run is open); the next run downloads again. It is kept outside the checkout because its deep paths break
