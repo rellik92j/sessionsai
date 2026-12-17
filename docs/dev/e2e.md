@@ -322,6 +322,14 @@ above-normal priority), or beside other e2e runs, the page loaded 170 to 765 ms 
 `FOCUS_ON_LOAD_MS`, and the tab was focused each time. And the re-focus skipped because the window lost focus: in the
 reproduction VS Code never reported the loss, so `focusMoves` did not change and the extension did focus the tab.
 
+The re-focus can also close a picker. The page's buttons can be clicked before its `load` event, and a focus moving into
+the webview closes an open quick pick, leaving its rows in the page, hidden. With another e2e window and busy CPU
+threads running, the re-focus came only 70 to 130 ms before `transcript-copy-and-reveal-from-chevron` clicked the ⌄.
+Focusing the webview with the ⌄ menu open closed it, and a click on a row then failed as that scenario once did, with
+`locator.click: Timeout` (SA-471). So that scenario opens its tab with `openTranscriptSettled(ctx)` in
+`scenarios/transcript.mjs`, which waits for the tab's `focus-on-load` line and, when it says `refocused: true`, for the
+page to have the keyboard. A scenario that opens a picker as soon as its new tab is open should do the same.
+
 A Chat here message is traced the same way, from the extension's side, so a first message that never starts the
 stand-in shows where it stopped (SA-293: once, `subagent-message-stopped` timed out waiting for `subagent-running` with
 the box emptied and no `start` from the stand-in). Each line carries the `session`:
