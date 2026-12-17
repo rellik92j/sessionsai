@@ -1039,13 +1039,19 @@ export async function send(frame, text) {
  * again cannot send it twice: it is sent once more from the page now in front, with a `note:` line that says whether
  * the first page was replaced (its frame detached), what its box held, and the workbench's state. A message the
  * extension did get is never sent again.
+ *
+ * A page drawn anew while the message is typed (its shape changed, as with the log's first tool call) can also
+ * detach the frame between the typing and the Enter, and Playwright then fails the key with "Frame was detached"
+ * (SA-466). That counts as a send that may not have gone: the same check decides.
  */
 export async function sendChecked(ctx, text) {
   const since = events(ctx.s).at(-1)?.i ?? -1;
   const got = () => events(ctx.s, ctx.id).some((e) => e.i > since && e.event === 'chat-send');
   for (let attempt = 1; ; attempt++) {
     const frame = await transcript(ctx);
-    await send(frame, text);
+    await send(frame, text).catch((err) => {
+      if (!/Frame (was|has been) detached|Execution context was destroyed|Cannot find context with specified id/.test(err.message)) throw err;
+    });
     if (await waitFor('the extension to get the message', got, 10_000, 100).catch(() => false)) return frame;
     const detached = frame.isDetached();
     const box = detached ? null : await frame.$eval('#composer-input', (el) => el.value).catch((err) => `unreadable: ${err.message.slice(0, 80)}`);

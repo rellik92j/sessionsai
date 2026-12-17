@@ -76,9 +76,10 @@
 // as a meta record, as Claude Code does.
 // While <CLAUDE_CONFIG_DIR>/e2e-session-start-hooks lists hooks, each process runs them as its SessionStart hooks
 // before its first turn (sessionStartHooks, SA-417).
-// "until released" in a slow reply's message makes it hold after HELD_LINES lines, and in a "long tool" message makes
-// its tool run, until <CLAUDE_CONFIG_DIR>/e2e-release-<session id> exists (the scenario writes it once in position) or
-// an interrupt comes; noted as `reply-held` and `reply-released` (SA-384).
+// "until released" in a slow reply's message makes it hold after HELD_LINES lines, in a "long tool" message makes
+// its tool run, and in a "background agent" message makes the report's own turn hold after its first line (SA-466),
+// until <CLAUDE_CONFIG_DIR>/e2e-release-<session id> exists (the scenario writes it once in position) or an interrupt
+// comes; noted as `reply-held` and `reply-released` (SA-384).
 // "lingering" in a message (either script) makes the process wait LINGER_MS after its last turn ends and stdin has
 // closed, before it exits: a window in which the reply is over but the process is still there.
 // An interrupt control request stops either script where it is, as Claude Code does.
@@ -1483,9 +1484,9 @@ async function planReply(started, n) {
 }
 
 /** A closing text block and the turn's result. */
-async function closingText(started, messageId, lines) {
+async function closingText(started, messageId, lines, holdAfter = 0) {
   stream({ type: 'message_start', message: { id: messageId, role: 'assistant', model, content: [] } }, messageId);
-  const { text, cut } = await streamText(messageId, 0, lines);
+  const { text, cut } = await streamText(messageId, 0, lines, LINE_MS, holdAfter);
   if (cut) {
     return interrupted(started, messageId, text);
   }
@@ -1805,9 +1806,10 @@ const BACKGROUND_AGENT_MS = 2500;
 /**
  * A "background agent" turn (SA-233): an Agent call with `run_in_background: true`, whose result says it was launched,
  * and a short reply that ends the turn. BACKGROUND_AGENT_MS later the agent reports back, and Claude Code starts a turn
- * of its own for the report, ahead of any line written meanwhile (handbackTurn).
+ * of its own for the report, ahead of any line written meanwhile (handbackTurn). With `held` ("until released" in the
+ * message, SA-466), that turn holds after its first line until the scenario releases it.
  */
-async function backgroundAgentReply(started, n) {
+async function backgroundAgentReply(started, n, held = false) {
   const toolUseId = `toolu_e2e_${n}`;
   const agentId = `ae2e${sessionId.replace(/[^a-f0-9]/g, '').slice(-8)}${String(n).padStart(4, '0')}`;
   const launched = toolCall(
@@ -1820,7 +1822,7 @@ async function backgroundAgentReply(started, n) {
   );
   launched();
   setTimeout(() => {
-    queue.unshift({ handback: { agentId, toolUseId: `toolu_e2e_${n}_back` } });
+    queue.unshift({ handback: { agentId, toolUseId: `toolu_e2e_${n}_back`, held } });
     void pump();
   }, BACKGROUND_AGENT_MS).unref?.();
   return closingText(started, `msg_e2e_${n}b`, ['The agent is counting the notes in the background.']);
@@ -1829,9 +1831,9 @@ async function backgroundAgentReply(started, n) {
 /**
  * The turn Claude Code starts by itself for a background agent's report: its `init`, the report as a replay with
  * `isSynthetic` (handBack), and a reply about it, streamed slowly, then its own `result`. Noted as `handback-turn-start`
- * and `turn-end`.
+ * and `turn-end`. `held` holds it after the first line (holdUntilReleased).
  */
-async function handbackTurn({ agentId, toolUseId }) {
+async function handbackTurn({ agentId, toolUseId, held = false }) {
   const n = ++turnSeq;
   const started = Date.now();
   turn = { interrupted: false };
@@ -1839,7 +1841,7 @@ async function handbackTurn({ agentId, toolUseId }) {
   out({ type: 'system', subtype: 'init', session_id: sessionId, model, permissionMode, tools: ['Bash', 'Edit', 'Read', 'Write'], claude_code_version: VERSION, cwd });
   await sleep(150);
   handBack(agentId, SUBAGENT_REPLY, toolUseId, true);
-  await closingText(started, `msg_e2e_${n}a`, ['The background agent reported back.', 'It says the notes have three lines.', 'Nothing else to do there.', 'That is all.']);
+  await closingText(started, `msg_e2e_${n}a`, ['The background agent reported back.', 'It says the notes have three lines.', 'Nothing else to do there.', 'That is all.'], held ? 1 : 0);
   turn = undefined;
 }
 
@@ -2188,7 +2190,7 @@ async function runTurn(text, blocks, composed = false) {
       /\bwith a type\b/i.test(text),
     );
   } else if (/\bbackground agent\b/i.test(text)) {
-    await backgroundAgentReply(started, n);
+    await backgroundAgentReply(started, n, /\buntil released\b/i.test(text));
   } else if (/\bmessageable agent\b/i.test(text)) {
     await messageableAgentReply(started, n, /\bquick\b/i.test(text));
   } else if (/\bbackground shells\b/i.test(text)) {
