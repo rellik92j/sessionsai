@@ -332,6 +332,11 @@ export interface TaskTracker {
    * turn the `source_uuid` of its `queued_command` attachment, where such a rewind cuts. Empty when the log has neither.
    */
   launchedFrom(target: string): Set<string>;
+  /**
+   * The agents a conversation rewind ended (SA-439): Claude Code stopped them because the rewind cut their launch
+   * (SA-421). One resumed since is taken out, whether or not it has ended again.
+   */
+  cutByRewind(): Set<string>;
 }
 
 /** `sidechain`: the log is a subagent's own, whose records are all sidechain records; otherwise those are skipped. */
@@ -370,6 +375,8 @@ export function trackTasks(options: { sidechain?: boolean } = {}): TaskTracker {
   /** When each task's latest notice or end was logged: a resume notice no later than that is a copy delivered late. */
   const lastWord = new Map<string, number>();
   let ended = 0;
+  /** The agents a rewind ended (cutByRewind). */
+  const cutAgents = new Set<string>();
   const heard = (id: string, at: number | undefined) => {
     if (at !== undefined && at > (lastWord.get(id) ?? -Infinity)) {
       lastWord.set(id, at);
@@ -403,6 +410,7 @@ export function trackTasks(options: { sidechain?: boolean } = {}): TaskTracker {
     if (!task) {
       return;
     }
+    cutAgents.delete(id);
     const { waiting: _w, waitingSince: _s, waitingNote: _n, orphaned: _o, afterHandback: _h, resumedAt: _r, ...rest } = task;
     const again: Tracked = { ...rest, since: at ?? task.since };
     // The mark outlives the end that follows a resume, so a second resume of the same agent keeps it.
@@ -444,6 +452,7 @@ export function trackTasks(options: { sidechain?: boolean } = {}): TaskTracker {
       if (r.rewound === true && typeof r.cutUuid === 'string' && r.cutUuid) {
         for (const t of launchedUnder(r.cutUuid, 'agent')) {
           end(t.id, undefined);
+          cutAgents.add(t.id);
         }
       }
       return;
@@ -577,6 +586,7 @@ export function trackTasks(options: { sidechain?: boolean } = {}): TaskTracker {
       const root = known.has(target) ? target : queuedAt.get(target);
       return new Set(root ? launchedUnder(root).map((t) => t.id) : []);
     },
+    cutByRewind: () => new Set(cutAgents),
   };
 }
 

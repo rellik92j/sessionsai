@@ -2341,6 +2341,68 @@ const REWIND_SCENARIOS = [
     },
   },
   {
+    // SA-439: Stop Them and Rewind, and a turn Claude Code queues by itself after the stops (the stand-in's "shells that
+    // report"): the first rewind_conversation is refused commands_queued, and it is tried again once that turn has
+    // ended. Meanwhile neither the main box nor the run view of an agent from a kept turn sends anything.
+    name: 'rewind-stop-then-retry',
+    prompt: 'E2E stop background shells, then retry the rewind',
+    async run(ctx) {
+      const frame = await openTranscript(ctx);
+      await chatHere(frame);
+      await send(frame, 'Start a messageable agent to watch the notes.');
+      const { agentId } = await waitEvent(ctx.s, ctx.id, 'subagent-running', undefined, 20_000);
+      await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 20_000);
+      // The agent's run view, open behind the session's tab: it is from a kept turn and still runs.
+      await openRun(ctx, agentId);
+      await waitFor("the run's box to take a message", async () => !(await runBox(ctx, agentId)).disabled, 15_000);
+      await (await runFrame(ctx, agentId)).click('.topbar [data-cmd="openParent"]');
+      await waitFor('the chat to be idle', async () => /^Ready/.test(await chatState(ctx)), 15_000);
+      const prompt = 'Start two background shells that report when stopped.';
+      await sendChecked(ctx, prompt);
+      const { taskIds } = await waitEvent(ctx.s, ctx.id, 'shells-running', undefined, 20_000);
+      await waitFor('the second turn to end', () => events(ctx.s, ctx.id).filter((e) => e.event === 'turn-end').length === 2, 20_000);
+      await waitFor('the chat to be idle', async () => /^Ready/.test(await chatState(ctx)), 15_000);
+      const { box, buttons } = await rewindConfirmShown(ctx, prompt);
+      assert(buttons.includes('Stop Them and Rewind'), `the buttons: ${buttons.join(', ')}`);
+      await box.locator('.monaco-button', { hasText: 'Stop Them and Rewind' }).first().click();
+      const retry = await waitEvent(ctx.s, ctx.id, 'rewind', (e) => e.phase === 'retry', 15_000);
+      assert(retry.reason === 'commands_queued', `the retry's record: ${JSON.stringify(retry)}`);
+      // While the rewind waits for the queued turn: the main box keeps what is typed and sends nothing.
+      const typed = 'Hold this until the rewind is done.';
+      const page = await transcript(ctx);
+      await page.fill('#composer-input', typed);
+      assert(await page.$eval('#composer-send', (b) => b.disabled), 'Send is offered while the rewind waits');
+      await page.press('#composer-input', 'Enter');
+      // And the run's box is off, saying why, with nothing passed on.
+      await waitFor("the run's box to hold while the rewind waits", async () => {
+        const b = await runBox(ctx, agentId);
+        return b.disabled && /rewind is under way/.test(b.reason);
+      }, 5_000);
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'rewind-conversation' && e.rewound), 'the rewind went before the checks above');
+      const done = await waitEvent(ctx.s, ctx.id, 'rewind', (e) => e.phase === 'done', 30_000);
+      assert(done.stopped === 2, `the rewind's record: ${JSON.stringify(done)}`);
+      // The order the stand-in got them in: both stops, the refused conversation, the queued turn, then the retry.
+      const order = events(ctx.s, ctx.id)
+        .filter((e) => ['stop-task', 'rewind-conversation', 'shell-report-turn-start'].includes(e.event))
+        .map((e) => (e.event === 'stop-task' ? `stop:${e.taskId}` : e.event === 'shell-report-turn-start' ? 'report' : e.rewound ? 'conversation' : `refused:${e.reason}`));
+      const want = [...taskIds.map((id) => `stop:${id}`).sort(), 'refused:commands_queued', 'report', 'conversation'];
+      assert(JSON.stringify([...order.slice(0, 2).sort(), ...order.slice(2)]) === JSON.stringify(want), `the stand-in got: ${order.join(', ')}`);
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-start' && e.text === typed), 'the typed message was sent');
+      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'relay'), 'a message was passed on to the agent');
+      await waitFor('the second prompt to leave the transcript for the Rewound line', async () => {
+        const l = await loggedPrompts(ctx);
+        return l.rewound && !l.prompts.some((p) => p.includes('report when stopped'));
+      }, 15_000);
+      // The cut prompt comes back ahead of what was typed during the wait.
+      await waitFor('the prompt back in the box, with the typed text kept', async () => {
+        const t = await composerText(ctx);
+        return t.includes(prompt) && t.includes(typed) && t.indexOf(prompt) < t.indexOf(typed);
+      }, 5_000);
+      await waitFor("the run's box to take a message again", async () => !(await runBox(ctx, agentId)).disabled, 10_000);
+      await (await transcript(ctx)).fill('#composer-input', '');
+    },
+  },
+  {
     // The session open in a terminal: Rewind is greyed out and says to use /rewind there; pressing it starts nothing.
     name: 'rewind-terminal-open',
     prompt: 'E2E rewind while a terminal has the session',

@@ -26,6 +26,7 @@ const {
   REWIND_CODE,
   REWIND_STOP_FIRST,
   stopFirstRefusal,
+  rewindConversationAfterStops,
 } = require('../out/chatRewind');
 const { isRewindCommand, isClearCommand } = require('../out/claudeChat');
 const { parseTranscript } = require('../out/sessionParser');
@@ -343,6 +344,90 @@ test('SA-421: waitForRewind waits out a turn Claude Code starts by itself, and g
   const capped = Date.now();
   assert.equal(await settle(chat.waitForRewind(0, 60, 5)), REWIND_BUSY_REASON);
   assert.ok(Date.now() - capped >= 60, 'it gave up at the cap');
+});
+
+/** A rewind_conversation reply as rewindConversationReply gives it. */
+const refused = (reason, error) => ({ rewound: false, removedUserMessageUuids: [], reason, error });
+const rewound = { rewound: true, prefillText: 'Watch the notes.', removedUserMessageUuids: [PROMPT] };
+/** rewindConversationAfterStops with fakes: the replies in turn, the wait's answer, and what each was called. */
+async function afterStops(opts) {
+  const { replies, waits = [undefined], gone = false } = opts;
+  const calls = { rewind: 0, wait: 0, retry: [] };
+  const out = await rewindConversationAfterStops({
+    // Undefined when given so: a rewind with no Stop Them first.
+    stopped: 'stopped' in opts ? opts.stopped : 2,
+    rewind: async () => replies[calls.rewind++],
+    wait: async () => waits[calls.wait++],
+    gone: () => gone,
+    onRetry: (reason) => calls.retry.push(reason),
+  });
+  return { out, calls };
+}
+
+test('SA-439: after the stops, a commands_queued refusal is tried again once the turn ends, and goes', async () => {
+  const { out, calls } = await afterStops({ replies: [refused('commands_queued', 'commands queued'), rewound] });
+  assert.deepEqual(out, { conversation: rewound });
+  assert.deepEqual(calls, { rewind: 2, wait: 1, retry: ['commands_queued'] });
+  // turn_running is tried again the same way.
+  const running = await afterStops({ replies: [refused('turn_running', 'turn running'), rewound] });
+  assert.deepEqual(running.out, { conversation: rewound });
+  assert.deepEqual(running.calls.retry, ['turn_running']);
+});
+
+test('SA-439: refused again after the wait: the reason is in the chat and nothing is rewound', async () => {
+  const { out, calls } = await afterStops({ replies: [refused('commands_queued', 'commands queued'), refused('commands_queued', 'commands queued')] });
+  assert.equal(out.conversation, undefined);
+  assert.equal(out.notice, 'Stopped 2 background shells, but the rewind could not go: commands queued. The conversation and files are as they were.');
+  assert.equal(calls.rewind, 2, 'tried again only once');
+});
+
+test('SA-439: a wait that gives up, or a tab closed during it, sends no second rewind', async () => {
+  const capped = await afterStops({ replies: [refused('commands_queued', 'commands queued')], waits: [REWIND_BUSY_REASON] });
+  assert.equal(capped.out.notice, 'Stopped 2 background shells, but the rewind could not go: Wait for Claude to finish, or press Stop. The conversation and files are as they were.');
+  assert.equal(capped.calls.rewind, 1);
+  const closed = await afterStops({ replies: [refused('commands_queued', 'commands queued')], gone: true });
+  assert.deepEqual(closed.out, {});
+  assert.equal(closed.calls.rewind, 1);
+});
+
+test('SA-439: no retry for another refusal, or for a rewind with no stops before it', async () => {
+  const stale = await afterStops({ replies: [refused('stale_target', 'stale target')] });
+  assert.equal(stale.out.notice, 'Stopped 2 background shells, but the rewind could not go: stale target. The conversation and files are as they were.');
+  assert.deepEqual([stale.calls.rewind, stale.calls.wait], [1, 0]);
+  const plain = await afterStops({ stopped: undefined, replies: [refused('commands_queued', 'commands queued')] });
+  assert.equal(plain.out.notice, 'Could not rewind: commands queued.');
+  assert.deepEqual([plain.calls.rewind, plain.calls.wait], [1, 0]);
+  const ok = await afterStops({ stopped: undefined, replies: [rewound] });
+  assert.deepEqual(ok.out, { conversation: rewound });
+});
+
+test('SA-439: the retry through the chat: refused while Claude Code has a turn queued, sent again once that turn ends', async () => {
+  const { chat, spawns } = makeChat();
+  await chat.readyForRewind();
+  const child = spawns[0].child;
+  const step = rewindConversationAfterStops({
+    stopped: 2,
+    rewind: () => chat.rewindConversation(PROMPT, LATEST),
+    wait: () => chat.waitForRewind(2000, 5000, 5),
+    onRetry: () => {},
+  });
+  await tick();
+  const [first] = child.requests('rewind_conversation');
+  child.say(success(first.request_id, { rewound: false, prefillText: null, error: 'commands queued', reason: 'commands_queued' }));
+  await tick();
+  // The queued turn starts and ends; only then is the rewind sent again.
+  child.say({ type: 'system', subtype: 'init', session_id: SESSION, model: 'claude-haiku', permissionMode: 'default' });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(child.requests('rewind_conversation').length, 1, 'not sent again while the turn runs');
+  child.say({ type: 'result', subtype: 'success', is_error: false, result: 'ok', duration_ms: 10 });
+  for (let i = 0; i < 200 && child.requests('rewind_conversation').length < 2; i++) await new Promise((r) => setTimeout(r, 5));
+  const [, second] = child.requests('rewind_conversation');
+  assert.ok(second, 'sent again after the turn');
+  assert.equal(second.request.target_message_uuid, PROMPT);
+  child.say(success(second.request_id, { rewound: true, prefillText: 'Watch the notes.', removedUserMessageUuids: [PROMPT] }));
+  const out = await step;
+  assert.equal(out.conversation?.rewound, true);
+  assert.equal(out.conversation?.prefillText, 'Watch the notes.');
 });
 
 test('what the chat says after a rewind', () => {

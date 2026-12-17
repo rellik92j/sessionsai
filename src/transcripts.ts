@@ -29,7 +29,7 @@ export function parseTranscriptAndTasks(
   session: SessionInfo,
   text: string,
   subagents: SubagentRun[] = [],
-): { entries: TranscriptEntry[]; tasks?: RunningTask[]; copilotRuns?: Map<string, SubagentProgress> } {
+): { entries: TranscriptEntry[]; tasks?: RunningTask[]; cutByRewind?: Set<string>; copilotRuns?: Map<string, SubagentProgress> } {
   switch (sourceOf(session)) {
     case 'copilot-cli': {
       // A Copilot CLI session's subagent runs are in its own log (SA-343): their progress comes from the same pass.
@@ -41,7 +41,8 @@ export function parseTranscriptAndTasks(
     default: {
       const tracker = trackTasks();
       const entries = parseTranscript(text, { sessionId: session.id, subagents, onRecord: tracker.add });
-      return { entries, tasks: tracker.tasks() };
+      // The agents a rewind ended (SA-439): their run's message box is off whatever their own log says.
+      return { entries, tasks: tracker.tasks(), cutByRewind: tracker.cutByRewind() };
     }
   }
 }
