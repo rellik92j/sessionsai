@@ -48,7 +48,8 @@ export const sessionIdFor = (n) => `e2e00000-0000-4000-8000-${String(n).padStart
  * chat's "written moments ago" guard does not fire. A session with `log` ({ id, cwd }) => text gets that log instead,
  * and `files` ({ id, cwd }) => { 'path/relative/to/the/project/folder': text } adds files beside its log, the default
  * one or its own. A session with
- * `source: 'copilot-cli'` is a GitHub Copilot CLI session instead, in the sandbox's COPILOT_HOME.
+ * `source: 'copilot-cli'` is a GitHub Copilot CLI session instead, in the sandbox's COPILOT_HOME: its `log` is the
+ * events.jsonl text and its `files` are relative to the session's own folder.
  */
 export function makeSandbox(sessions) {
   const root = sandboxRoot();
@@ -89,8 +90,13 @@ export function makeSandbox(sessions) {
         { type: 'assistant.message', data: { messageId: `${id.slice(0, 8)}-m1`, model: 'copilot-stand-in', content: 'Ready when you are.', toolRequests: [] }, id: `${id.slice(0, 8)}-c3`, timestamp: at(2000), parentId: `${id.slice(0, 8)}-c2` },
       ];
       const file = path.join(dir, 'events.jsonl');
-      writeFileSync(file, records.map((r) => JSON.stringify(r)).join('\n') + '\n');
+      // `log` gives the events.jsonl text, and `files` more files in the session's folder (a workspace.yaml of its own).
+      writeFileSync(file, log ? log({ id, cwd: s.work }) : records.map((r) => JSON.stringify(r)).join('\n') + '\n');
       writeFileSync(path.join(dir, 'workspace.yaml'), `id: ${id}\ncwd: ${s.work}\ncreated_at: ${at(0)}\nupdated_at: ${at(2000)}\n`);
+      for (const [rel, text] of Object.entries(files ? files({ id, cwd: s.work }) : {})) {
+        mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+        writeFileSync(path.join(dir, rel), text);
+      }
       utimesSync(file, new Date(dayAgo), new Date(dayAgo));
       continue;
     }

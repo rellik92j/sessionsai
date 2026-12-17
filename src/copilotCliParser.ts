@@ -34,6 +34,7 @@ import {
 } from './tools';
 import { CopilotCall, CopilotUsageCollector, NANO_AIU_PER_USD } from './copilotUsage';
 import { SubagentProgress, toolStep } from './subagentProgress';
+import { VaultCalls, copilotVaultToolName } from './vaultWork';
 
 type ToolUsePart = Extract<TranscriptPart, { kind: 'tool_use' }>;
 
@@ -427,7 +428,16 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
   const skillCalls = new Map<string, string>();
   let commitCount = 0;
 
-  const noteToolCall = (id: unknown, name: unknown, rawArgs: unknown) => {
+  // The agent vault writes (SA-457): a call is announced by its `assistant.message` tool request and by its
+  // `tool.execution_start`, with the run's `agentId` on both for a subagent's call, and counts once its
+  // `tool.execution_complete` succeeds.
+  const vaultCalls = new VaultCalls();
+
+  const noteToolCall = (id: unknown, name: unknown, rawArgs: unknown, data?: unknown, at?: number, run?: unknown) => {
+    const vaultTool = copilotVaultToolName(data);
+    if (vaultTool) {
+      vaultCalls.add(id, vaultTool, parseArgs(rawArgs), at, typeof run === 'string' && run ? run : undefined);
+    }
     if (typeof id === 'string') {
       if (seenCalls.has(id)) {
         return;
@@ -648,14 +658,14 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
         }
         for (const req of Array.isArray(d.toolRequests) ? d.toolRequests : []) {
           if (req && typeof req === 'object') {
-            noteToolCall(req.toolCallId, req.name, req.arguments);
+            noteToolCall(req.toolCallId, req.name, req.arguments, req, t, r.agentId);
           }
         }
         break;
       }
       case 'tool.execution_start':
         // Usually announced already by the assistant message's toolRequests.
-        noteToolCall(d.toolCallId, d.toolName, d.arguments);
+        noteToolCall(d.toolCallId, d.toolName, d.arguments, d, t, r.agentId);
         break;
       case 'tool.execution_complete': {
         for (const edit of Array.isArray(d.fileEdits) ? d.fileEdits : []) {
@@ -665,6 +675,7 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
         }
         const id = typeof d.toolCallId === 'string' ? d.toolCallId : undefined;
         const ok = copilotCallSucceeded(d);
+        vaultCalls.settle(id, ok);
         if (id && commitCalls.delete(id) && ok) {
           commitCount++;
         }
@@ -727,6 +738,10 @@ export function parseCopilotSession(text: string, filePath: string, id: string, 
   // record, so this does not happen there.
   info.skills = [...skills].filter((s) => recordedSkills.has(s) || !pluginSkillAliases.has(s.toLowerCase()));
   info.commitCount = commitCount;
+  const vaultWork = vaultCalls.done();
+  if (vaultWork) {
+    info.vaultWork = vaultWork;
+  }
   // Tokens and an estimated cost (copilotUsage.ts); none when the log records no usage, rather than $0.
   const summary = usage.summary();
   if (summary) {
