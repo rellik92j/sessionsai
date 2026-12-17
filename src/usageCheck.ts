@@ -122,6 +122,11 @@ export class UsageChecker {
     return !!this.running;
   }
 
+  /** The running check's result, for a caller that wants to wait on it rather than start a second; undefined when none runs. */
+  get current(): Promise<UsageCheckResult> | undefined {
+    return this.running?.promise;
+  }
+
   /** Starts a check, or returns undefined when one is already running (or the checker is disposed). */
   check(): Promise<UsageCheckResult> | undefined {
     if (this.running || this.disposed) {

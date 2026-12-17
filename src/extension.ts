@@ -41,7 +41,15 @@ import { itemSessionViews, SessionVaultLinks, VAULT_STATUS_ICONS, vaultStatusWor
 import { parseItemKey } from './vaultItemModel';
 import { COMMENT_AUTHOR_SETTING } from './vaultItemEdits';
 import { VaultItemPanels } from './vaultItemPanel';
-import { START_WORKER_COMMAND, START_WORKER_IN_SETTING, WORKER_PROJECTS_SETTING, WORKER_WORKTREE_SETTING } from './vaultWorker';
+import {
+  START_WORKER_COMMAND,
+  START_WORKER_IN_SETTING,
+  WORKER_PROJECTS_SETTING,
+  WORKER_USAGE_WARN_FIVE_HOUR_SETTING,
+  WORKER_USAGE_WARN_WEEKLY_SETTING,
+  WORKER_WORKTREE_SETTING,
+} from './vaultWorker';
+import { threshold, WORKER_USAGE_MAX_AGE_MS, WORKER_USAGE_WARN_DEFAULTS } from './workerUsageGate';
 import { WorkerSettingsFiles } from './vaultWorkerFiles';
 import { WorkerStarter } from './vaultWorkerStart';
 import { OPEN_VAULT_ITEM_COMMAND, revealVaultViewOnFirstFolder, VaultView } from './vaultView';
@@ -969,8 +977,17 @@ export function activate(context: vscode.ExtensionContext): void {
         startIn: c.get<string>(START_WORKER_IN_SETTING) === 'terminal' ? 'terminal' : 'chatHere',
         worktree: c.get<boolean>(WORKER_WORKTREE_SETTING, true) !== false,
         giveToSessions: c.get<boolean>(GIVE_TO_SESSIONS_SETTING, false) === true,
+        usageWarn: {
+          fiveHour: threshold(c.get<unknown>(WORKER_USAGE_WARN_FIVE_HOUR_SETTING), WORKER_USAGE_WARN_DEFAULTS.fiveHour),
+          weekly: threshold(c.get<unknown>(WORKER_USAGE_WARN_WEEKLY_SETTING), WORKER_USAGE_WARN_DEFAULTS.weekly),
+        },
       };
     },
+    // The stored figures when fresh; else Check now's check, with a progress note while it runs (SA-460).
+    usage: () =>
+      transcripts.freshLimits(WORKER_USAGE_MAX_AGE_MS, (p) =>
+        Promise.resolve(vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: 'Checking plan usage…' }, () => p)),
+      ),
     setProjects: (value) => Promise.resolve(config().update(WORKER_PROJECTS_SETTING, value, vscode.ConfigurationTarget.Global)),
     setGiveToSessions: (on) => Promise.resolve(config().update(GIVE_TO_SESSIONS_SETTING, on, vscode.ConfigurationTarget.Global)),
     isDirectory: (p) => !!statSync(p, { throwIfNoEntry: false })?.isDirectory(),
