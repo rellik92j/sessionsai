@@ -4,7 +4,7 @@
 // AgentVaultHost (SA-433) only; this module gets its items as data. No VS Code imports, so the tests run it as it is.
 
 import type { SessionInfo } from './sessionParser';
-import type { AgentVaultHost, Disposable } from './vaultHost';
+import type { AgentVaultHost, Disposable, VaultRules } from './vaultHost';
 import { branchOfName, VaultWork } from './vaultWork';
 
 /** Each status's codicon and words, as the Agent Vault view and the item panel draw them. */
@@ -415,13 +415,16 @@ export interface LatestHandoff {
 }
 
 /**
- * The last comment whose body, trimmed, has `HANDOFF` alone on its first line: the vault's own rule (isHandoff in
- * vaultItemModel.ts, a copy of core's), applied to the comments in stored order.
+ * The last comment that is a HANDOFF by rules.cjs `isHandoff` (the vault's own rule: `HANDOFF` alone on the trimmed
+ * body's first line), applied to the comments in stored order.
  */
-export function latestHandoff(comments: ReadonlyArray<{ author?: string; at?: string; body?: string }>): LatestHandoff | undefined {
+export function latestHandoff(
+  comments: ReadonlyArray<{ author?: string; at?: string; body?: string }>,
+  isHandoff: VaultRules['isHandoff'],
+): LatestHandoff | undefined {
   for (let i = comments.length - 1; i >= 0; i--) {
     const c = comments[i];
-    if (String(c?.body ?? '').trim().split(/\r?\n/, 1)[0].trim() === 'HANDOFF') {
+    if (isHandoff({ body: String(c?.body ?? '') })) {
       return { author: c.author || 'me', at: c.at ?? '', body: String(c.body) };
     }
   }
@@ -429,7 +432,7 @@ export function latestHandoff(comments: ReadonlyArray<{ author?: string; at?: st
 }
 
 /** The part of AgentVaultHost the links use. */
-export type LinksHost = Pick<AgentVaultHost, 'links' | 'onDidChangeLinks' | 'acquire' | 'item' | 'state'>;
+export type LinksHost = Pick<AgentVaultHost, 'links' | 'onDidChangeLinks' | 'acquire' | 'item' | 'rules' | 'state'>;
 
 export interface SessionVaultLinksDeps {
   host: LinksHost;
@@ -518,7 +521,7 @@ export class SessionVaultLinks {
     }
     try {
       const item = this.deps.host.item(key);
-      return item ? latestHandoff(item.comments ?? []) : undefined;
+      return item ? latestHandoff(item.comments ?? [], this.deps.host.rules().isHandoff) : undefined;
     } catch {
       return undefined;
     }

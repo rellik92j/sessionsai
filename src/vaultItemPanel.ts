@@ -18,6 +18,7 @@ import {
   legalMoves,
   parseTextSave,
   unchangedSince,
+  withSlowNotice,
 } from './vaultItemEdits';
 import { buildItemModel, ItemPanelModel, panelTitle, parseItemKey, sameModel } from './vaultItemModel';
 import { decideOpen, OpenKind } from './vaultOpen';
@@ -407,6 +408,19 @@ class ItemPanel {
     }
   }
 
+  /**
+   * One write to the vault. Core holds it behind the vault's write lock while another process writes (up to 30 s, then
+   * a refusal naming the lock), so a write still running after a second shows a progress notification until it ends.
+   */
+  private write<T>(run: () => Promise<T>): Promise<T> {
+    return withSlowNotice(run, (done) => {
+      void vscode.window.withProgress(
+        { location: vscode.ProgressLocation.Notification, title: `Still saving ${this.key} to the agent vault: another process may be writing to it…` },
+        () => done,
+      );
+    });
+  }
+
   /** The item and the vault as they are on disk now; throws when the item is gone. */
   private async current(): Promise<{ item: Item; items: Item[] }> {
     const { item, items } = await this.deps.host.fresh(this.key);
@@ -453,7 +467,7 @@ class ItemPanel {
         item = now;
         continue;
       }
-      await this.deps.host.transition(this.key, picked.status);
+      await this.write(() => this.deps.host.transition(this.key, picked.status));
       return SAVED;
     }
   }
@@ -476,7 +490,7 @@ class ItemPanel {
     if (now.priority !== item.priority && !(await this.confirm(`${this.key}'s priority changed to ${cap(now.priority)} while you were choosing. Set it to ${cap(picked.priority)} anyway?`, 'Set Anyway'))) {
       return CANCELLED;
     }
-    await this.deps.host.updateItem(this.key, { priority: picked.priority });
+    await this.write(() => this.deps.host.updateItem(this.key, { priority: picked.priority }));
     return SAVED;
   }
 
@@ -534,7 +548,7 @@ class ItemPanel {
     if (nowAssignee !== base && !(await this.confirm(`${this.key}'s assignee changed to ${nowAssignee ?? 'nobody'} while you were choosing. ${next ? `Assign it to ${next}` : 'Unassign it'} anyway?`, 'Change Anyway'))) {
       return CANCELLED;
     }
-    await this.deps.host.updateItem(this.key, { assignee: next });
+    await this.write(() => this.deps.host.updateItem(this.key, { assignee: next }));
     return SAVED;
   }
 
@@ -591,7 +605,7 @@ class ItemPanel {
     if (!add.length && !remove.length) {
       return CANCELLED;
     }
-    await this.deps.host.updateItem(this.key, { ...(add.length ? { addLabels: add } : {}), ...(remove.length ? { removeLabels: remove } : {}) });
+    await this.write(() => this.deps.host.updateItem(this.key, { ...(add.length ? { addLabels: add } : {}), ...(remove.length ? { removeLabels: remove } : {}) }));
     return SAVED;
   }
 
@@ -613,7 +627,7 @@ class ItemPanel {
     if (!unchangedSince(base, onDisk) && !(await this.confirm(`${this.key}'s ${field} changed on disk while you were editing it.`, 'Overwrite', 'Overwrite replaces it with yours. Cancel keeps your draft open, with the new text in the panel.'))) {
       return CANCELLED;
     }
-    await this.deps.host.updateItem(this.key, field === 'summary' ? { summary: text } : { description: text });
+    await this.write(() => this.deps.host.updateItem(this.key, field === 'summary' ? { summary: text } : { description: text }));
     return SAVED;
   }
 

@@ -9,7 +9,7 @@ import type {
   VaultService,
   VaultSnapshot,
 } from '../vendor/vault/host.cjs';
-import type { boardColumns, classifyOpen, isClosed, PRIORITIES, STATUSES, TRANSITIONS } from '../vendor/vault/rules.cjs';
+import type { boardColumns, classifyOpen, isClosed, isHandoff, PRIORITIES, STATUSES, TRANSITIONS } from '../vendor/vault/rules.cjs';
 import { FolderProbe, vaultFolderProblem, vaultFolderState, VaultFolderState } from './vaultServer';
 import { buildLinkIndex, LinkIndex } from './vaultSessionLinks';
 
@@ -35,6 +35,11 @@ export interface VaultRules {
   PRIORITIES: typeof PRIORITIES;
   boardColumns: typeof boardColumns;
   isClosed: typeof isClosed;
+  /**
+   * Whether a comment is a HANDOFF, by core's own rule (the item panel's pinned handoff, the transcript's vault chip).
+   * Typed from rules.d.cts, so a pinned release whose rules.cjs lacks the export fails to compile.
+   */
+  isHandoff: typeof isHandoff;
   /** Whether a link's target may be opened (the item panel, SA-435, after SessionsAI's own path guard). */
   classifyOpen: typeof classifyOpen;
 }
@@ -301,9 +306,10 @@ export class AgentVaultHost {
   }
 
   // ----------------------------------------------------------------- writes
-  // Each goes through VaultService's queue, which reloads the item from disk before it writes. There is no
-  // addComment: VaultService.addComment takes no author before todo-vault's TV-75, and a comment signed "me" breaks
-  // the vault protocol's signing rule. It comes with SA-454, once the pin moves to a release that forwards it.
+  // Each goes through VaultService's queue and takes the vault's cross-process write lock (todo-vault 0.12.0), which
+  // re-reads the item from disk under the lock before it writes. A write can wait up to 30 s for another process to
+  // let go, then fails with a VaultError that names the lock folder. There is no addComment yet: it comes with SA-454,
+  // which signs it through VaultService.addComment's author, since a comment signed "me" breaks the protocol.
 
   transition(key: string, status: Status): Promise<Item> {
     return this.open().transition(key, status);

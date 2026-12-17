@@ -7243,12 +7243,12 @@ var require_dist = __commonJS({
         throw new Error(`Unknown format "${name}"`);
       return f;
     };
-    function addFormats(ajv, list, fs4, exportName) {
+    function addFormats(ajv, list, fs5, exportName) {
       var _a3;
       var _b;
       (_a3 = (_b = ajv.opts.code).formats) !== null && _a3 !== void 0 ? _a3 : _b.formats = (0, codegen_1._)`require("ajv-formats/dist/formats").${exportName}`;
       for (const f of list)
-        ajv.addFormat(f, fs4[f]);
+        ajv.addFormat(f, fs5[f]);
     }
     module2.exports = exports2 = formatsPlugin;
     Object.defineProperty(exports2, "__esModule", { value: true });
@@ -14137,14 +14137,14 @@ var require_parser = __commonJS({
             case "scalar":
             case "single-quoted-scalar":
             case "double-quoted-scalar": {
-              const fs4 = this.flowScalar(this.type);
+              const fs5 = this.flowScalar(this.type);
               if (atNextItem || it.value) {
-                map2.items.push({ start, key: fs4, sep: [] });
+                map2.items.push({ start, key: fs5, sep: [] });
                 this.onKeyLine = true;
               } else if (it.sep) {
-                this.stack.push(fs4);
+                this.stack.push(fs5);
               } else {
-                Object.assign(it, { key: fs4, sep: [] });
+                Object.assign(it, { key: fs5, sep: [] });
                 this.onKeyLine = true;
               }
               return;
@@ -14272,13 +14272,13 @@ var require_parser = __commonJS({
             case "scalar":
             case "single-quoted-scalar":
             case "double-quoted-scalar": {
-              const fs4 = this.flowScalar(this.type);
+              const fs5 = this.flowScalar(this.type);
               if (!it || it.value)
-                fc.items.push({ start: [], key: fs4, sep: [] });
+                fc.items.push({ start: [], key: fs5, sep: [] });
               else if (it.sep)
-                this.stack.push(fs4);
+                this.stack.push(fs5);
               else
-                Object.assign(it, { key: fs4, sep: [] });
+                Object.assign(it, { key: fs5, sep: [] });
               return;
             }
             case "flow-map-end":
@@ -43986,7 +43986,8 @@ var StdioServerTransport = class {
 };
 
 // packages/core/src/vault.ts
-var import_node_fs2 = require("node:fs");
+var import_node_async_hooks = require("node:async_hooks");
+var import_node_fs3 = require("node:fs");
 var import_node_path3 = __toESM(require("node:path"), 1);
 var import_node_child_process = require("node:child_process");
 var import_node_util = require("node:util");
@@ -44996,6 +44997,121 @@ function formatZodError(err) {
   return err instanceof Error ? err.message : String(err);
 }
 
+// packages/core/src/write-lock.ts
+var import_node_crypto2 = require("node:crypto");
+var import_node_fs2 = require("node:fs");
+var WRITE_LOCK_DIR = ".write-lock";
+var WRITE_LOCK_STALE_MS = 15e3;
+var WRITE_LOCK_HEARTBEAT_MS = 5e3;
+var WRITE_LOCK_WAIT_MS = 3e4;
+var WriteLockTimeoutError = class extends Error {
+  constructor(lockPath, waitMs = WRITE_LOCK_WAIT_MS) {
+    super(
+      `Another process has been writing to this vault for over ${Math.round(waitMs / 1e3)}s, so this write was not made. If nothing is writing, remove ${lockPath} and try again.`
+    );
+    this.lockPath = lockPath;
+    this.name = "WriteLockTimeoutError";
+  }
+  lockPath;
+};
+var MKDIR_ERROR_RETRIES = 3;
+var RELEASE_RETRY_DELAYS_MS = [10, 40, 100];
+var sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+async function acquireWriteLock(lockPath, opts = {}) {
+  const staleMs = opts.staleMs ?? WRITE_LOCK_STALE_MS;
+  const waitMs = opts.waitMs ?? WRITE_LOCK_WAIT_MS;
+  const heartbeatMs = opts.heartbeatMs ?? Math.min(WRITE_LOCK_HEARTBEAT_MS, Math.floor(staleMs / 3));
+  const deadline = Date.now() + waitMs;
+  let mkdirErrors = 0;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await import_node_fs2.promises.mkdir(lockPath);
+      const ino = await inodeOf(lockPath);
+      return holdWithHeartbeat(lockPath, ino, heartbeatMs);
+    } catch (err) {
+      const code = err.code;
+      if (code !== "EEXIST") {
+        const busy = (code === "EPERM" || code === "EACCES") && mkdirErrors < MKDIR_ERROR_RETRIES;
+        if (!busy) throw err;
+        mkdirErrors += 1;
+        await sleep(10 * 2 ** mkdirErrors);
+        continue;
+      }
+    }
+    const outcome = await breakIfStale(lockPath, staleMs);
+    if (Date.now() >= deadline) throw new WriteLockTimeoutError(lockPath, waitMs);
+    if (outcome === "broken") {
+      await sleep(1 + Math.random() * 4);
+      continue;
+    }
+    await sleep(5 + Math.random() * Math.min(100, 5 * 2 ** Math.min(attempt, 5)));
+  }
+}
+function holdWithHeartbeat(lockPath, ino, heartbeatMs) {
+  const timer = setInterval(() => {
+    const now = /* @__PURE__ */ new Date();
+    void import_node_fs2.promises.utimes(lockPath, now, now).catch(() => {
+    });
+  }, heartbeatMs);
+  timer.unref();
+  let released = false;
+  return async () => {
+    if (released) return;
+    released = true;
+    clearInterval(timer);
+    await release(lockPath, ino);
+  };
+}
+async function inodeOf(target) {
+  try {
+    return (await import_node_fs2.promises.stat(target, { bigint: true })).ino;
+  } catch {
+    return void 0;
+  }
+}
+async function release(lockPath, ino) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const current = await inodeOf(lockPath);
+      if (current === void 0) return;
+      if (ino !== void 0 && ino !== 0n && current !== ino) return;
+      await import_node_fs2.promises.rmdir(lockPath);
+      return;
+    } catch (err) {
+      if (hasCode(err, "ENOENT")) return;
+      if (attempt >= RELEASE_RETRY_DELAYS_MS.length) return;
+      await sleep(RELEASE_RETRY_DELAYS_MS[attempt]);
+    }
+  }
+}
+function hasCode(err, code) {
+  return err?.code === code;
+}
+async function breakIfStale(lockPath, staleMs) {
+  let stat;
+  try {
+    stat = await import_node_fs2.promises.stat(lockPath, { bigint: true });
+  } catch {
+    return "broken";
+  }
+  if (Date.now() - Number(stat.mtimeMs) < staleMs) return "held";
+  const aside = `${lockPath}.stale-${process.pid}-${(0, import_node_crypto2.randomUUID)().slice(0, 8)}`;
+  try {
+    await import_node_fs2.promises.rename(lockPath, aside);
+  } catch {
+    return "held";
+  }
+  const moved = await import_node_fs2.promises.stat(aside, { bigint: true }).catch(() => void 0);
+  if (moved && moved.ino !== 0n && moved.ino !== stat.ino) {
+    await import_node_fs2.promises.rename(aside, lockPath).catch(() => {
+    });
+    return "held";
+  }
+  await import_node_fs2.promises.rm(aside, { recursive: true, force: true }).catch(() => {
+  });
+  return "broken";
+}
+
 // packages/core/src/vault.ts
 var execFileAsync = (0, import_node_util.promisify)(import_node_child_process.execFile);
 var VaultError = class extends Error {
@@ -45022,6 +45138,8 @@ var Vault = class _Vault {
   projects = /* @__PURE__ */ new Map();
   loaded = false;
   lastCommitError;
+  /** Set inside freshWrite, so a nested write knows the lock is already held. */
+  writing = new import_node_async_hooks.AsyncLocalStorage();
   constructor(root, options = {}) {
     this.root = import_node_path3.default.resolve(root);
     this.options = options;
@@ -45081,9 +45199,9 @@ var Vault = class _Vault {
   // --------------------------------------------------------------- loading
   static async init(root, options = {}) {
     const vault2 = new _Vault(root, options);
-    await import_node_fs2.promises.mkdir(vault2.itemsDir, { recursive: true });
-    await import_node_fs2.promises.mkdir(vault2.projectsDir, { recursive: true });
-    await import_node_fs2.promises.mkdir(vault2.attachmentsDir, { recursive: true });
+    await import_node_fs3.promises.mkdir(vault2.itemsDir, { recursive: true });
+    await import_node_fs3.promises.mkdir(vault2.projectsDir, { recursive: true });
+    await import_node_fs3.promises.mkdir(vault2.attachmentsDir, { recursive: true });
     if (!await pathExists(vault2.countersPath)) {
       await writeFileAtomic(vault2.countersPath, "{}\n");
     }
@@ -45113,6 +45231,17 @@ var Vault = class _Vault {
    * old contents, then the new ones.
    */
   async load() {
+    const read = await this.readIndex();
+    this.swapIndex(read);
+    return { items: this.items.size, projects: this.projects.size, errors: read.errors, notices: read.notices };
+  }
+  /** Swapped in synchronously, so no `await` falls between it and a caller's next step. */
+  swapIndex(read) {
+    this.items = read.items;
+    this.projects = read.projects;
+    this.loaded = true;
+  }
+  async readIndex() {
     const errors = [];
     const notices = [];
     const items = /* @__PURE__ */ new Map();
@@ -45123,7 +45252,7 @@ var Vault = class _Vault {
     ]) {
       let entries = [];
       try {
-        entries = await import_node_fs2.promises.readdir(dir);
+        entries = await import_node_fs3.promises.readdir(dir);
       } catch {
         continue;
       }
@@ -45131,7 +45260,7 @@ var Vault = class _Vault {
         if (!entry.endsWith(".md")) continue;
         const filePath = import_node_path3.default.join(dir, entry);
         try {
-          const raw = await import_node_fs2.promises.readFile(filePath, "utf8");
+          const raw = await import_node_fs3.promises.readFile(filePath, "utf8");
           const { data, body } = parseFrontmatter(raw);
           if (isProject) {
             const parsed = ProjectSchema.parse(data);
@@ -45151,10 +45280,118 @@ var Vault = class _Vault {
         }
       }
     }
-    this.items = items;
-    this.projects = projects;
-    this.loaded = true;
-    return { items: this.items.size, projects: this.projects.size, errors, notices };
+    return { items, projects, errors, notices };
+  }
+  /**
+   * Run one read-modify-write of existing items under the vault's write lock,
+   * on copies of them read from disk just now (TV-79).
+   *
+   * Every item write builds the whole item from the copy in `this.items` and
+   * writes all of it back. That copy is as old as this process's last
+   * `load()`: the MCP server reloads before each call, but a full load reads
+   * every file in the vault, and on a vault of a few hundred items that takes
+   * long enough for another process to write one of them after it was read.
+   * The write then put back the old values of every field it did not mean to
+   * touch. That is how a comment on SA-436 undid a claim made 0.3s earlier.
+   *
+   * So the items a write is about to change are re-read from their files after
+   * the lock is taken, and the lock is held until the write and its commit are
+   * done. Another process running this build cannot write in between, so a
+   * change to one field never reverts a change to another. Two writes to the
+   * same field still both land, in turn, and the later one is what stays.
+   *
+   * `keys` may instead be a function that lists them once the lock is held,
+   * for a write whose set of items is itself something another process can
+   * change (`moveItem` may respace every item in a project, including one
+   * created a moment ago).
+   *
+   * Re-entrant within one call chain (transition calls updateItem, addComment
+   * calls addComments), so an inner write runs inside the outer one's lock
+   * rather than waiting on it forever. Two unrelated calls in one process are
+   * separate chains and take turns like two processes.
+   */
+  async freshWrite(keys, fn) {
+    if (this.writing.getStore()) return fn();
+    return this.writing.run(true, async () => {
+      let release2;
+      try {
+        release2 = await acquireWriteLock(import_node_path3.default.join(this.root, WRITE_LOCK_DIR));
+      } catch (err) {
+        if (err instanceof WriteLockTimeoutError) throw new VaultError(err.message);
+        throw err;
+      }
+      try {
+        const fresh = await this.readItemFiles(typeof keys === "function" ? await keys() : keys);
+        for (const [key, item] of fresh) {
+          if (item) this.items.set(key, item);
+          else this.items.delete(key);
+        }
+        return await fn();
+      } finally {
+        await release2();
+      }
+    });
+  }
+  /**
+   * Every item `moveItem` can read or write for `key`: the item, the named
+   * neighbours (checked to be in its project), and every item of its project,
+   * since `renumber` may respace them all and `bounds` reads all their ranks.
+   * Listed under the lock, so an item another process created there a moment
+   * ago is included.
+   *
+   * A project's items are its `<PROJECT>-<n>.md` files, because a key is
+   * issued from its project and re-keyed when the item moves (`rekeyItems`).
+   * The items the index already places in the project are added too, so a
+   * hand edit that broke that rule leaves nothing out that the index would
+   * have used. Reading only these, not the whole vault, keeps the lock held
+   * for a project's worth of files rather than every file in the vault.
+   */
+  async projectItemKeys(key, neighbours) {
+    const projects = /* @__PURE__ */ new Set([key.slice(0, key.lastIndexOf("-"))]);
+    const known = this.items.get(key)?.project;
+    if (known) projects.add(known);
+    const keys = /* @__PURE__ */ new Set([key]);
+    for (const n of neighbours) if (n) keys.add(n);
+    let files = [];
+    try {
+      files = await import_node_fs3.promises.readdir(this.itemsDir);
+    } catch {
+    }
+    for (const file2 of files) {
+      if (!file2.endsWith(".md")) continue;
+      const fileKey = file2.slice(0, -3);
+      if ([...projects].some((p) => fileKey.startsWith(`${p}-`))) keys.add(fileKey);
+    }
+    for (const item of this.items.values()) {
+      if (projects.has(item.project)) keys.add(item.key);
+    }
+    return [...keys];
+  }
+  /**
+   * The current file of each key, or `null` for one that is no longer on disk
+   * (deleted or re-keyed by another process). A file that will not parse is
+   * left out, so the index keeps whatever it had, as `load()` would have.
+   */
+  async readItemFiles(keys) {
+    const fresh = /* @__PURE__ */ new Map();
+    await Promise.all(
+      [...new Set(keys)].filter((key) => ITEM_KEY_RE.test(key)).map(async (key) => {
+        let raw;
+        try {
+          raw = await import_node_fs3.promises.readFile(this.itemPath(key), "utf8");
+        } catch (err) {
+          if (hasErrorCode(err, "ENOENT")) fresh.set(key, null);
+          return;
+        }
+        try {
+          const { data, body } = parseFrontmatter(raw);
+          const parsed = ItemFrontmatterSchema.parse(data);
+          if (parsed.key === key) fresh.set(key, { ...parsed, description: body });
+        } catch {
+        }
+      })
+    );
+    return fresh;
   }
   assertLoaded() {
     if (!this.loaded) {
@@ -45572,21 +45809,23 @@ var Vault = class _Vault {
   /**
    * `rawPatch` is an UpdateItemInput, optionally with `addLabels` and
    * `removeLabels` (see LabelEdits). Those two are resolved against the item
-   * as last loaded (the MCP server reloads just before the call), so a caller
-   * adding one label never has to read the list first and cannot clobber a
-   * label another writer added since the caller's own read. This does not
-   * reload, so a write landing during the call is still last-write-wins.
+   * as it is on disk at the moment of the write (freshWrite re-reads it under
+   * the write lock), so a caller adding one label never has to read the list
+   * first and cannot clobber a label another writer added, even one added
+   * during this call by another process on this build.
    * Passing them together with `labels` is refused: a replace and an
    * edit of the same list in one call has no single obvious meaning.
    */
   async updateItem(key, rawPatch) {
-    const { patch, dependsOn } = this.applyDependsOnEdits(key, this.applyLabelEdits(key, rawPatch));
-    return this.persist(this.mergeUpdate(key, patch, dependsOn), `Update ${key}`);
+    return this.freshWrite([key], async () => {
+      const { patch, dependsOn } = this.applyDependsOnEdits(key, this.applyLabelEdits(key, rawPatch));
+      return this.persist(this.mergeUpdate(key, patch, dependsOn), `Update ${key}`);
+    });
   }
   /**
    * Turns `addDependsOn`/`removeDependsOn` (see DependsOnEdits) into the
    * edited `dependsOn` list, by the same rules as applyLabelEdits: resolved
-   * against the item as last loaded, a no-op add or remove is silent, and a
+   * against the item as re-read under the write lock, a no-op add or remove is silent, and a
    * key in both lists, or either list beside `dependsOn`, is refused.
    *
    * The list comes back beside the patch rather than inside it, because the
@@ -45661,37 +45900,39 @@ var Vault = class _Vault {
    * be acceptable.
    */
   async updateItems(keys, rawPatch) {
-    this.assertLoaded();
-    const patch = BulkUpdateInput.parse(rawPatch);
-    const candidates = [];
-    const skipped = [];
-    for (const key of keys) {
-      try {
-        const resolved = { ...patch };
-        if (patch.labels) {
-          const existing = this.getItem(key);
-          resolved.labels = resolveLabels(existing.labels, patch.labels);
+    return this.freshWrite(keys, async () => {
+      this.assertLoaded();
+      const patch = BulkUpdateInput.parse(rawPatch);
+      const candidates = [];
+      const skipped = [];
+      for (const key of keys) {
+        try {
+          const resolved = { ...patch };
+          if (patch.labels) {
+            const existing = this.getItem(key);
+            resolved.labels = resolveLabels(existing.labels, patch.labels);
+          }
+          candidates.push(this.mergeUpdate(key, resolved));
+        } catch (err) {
+          skipped.push({
+            key,
+            reason: err instanceof VaultError ? err.message : formatZodError(err)
+          });
         }
-        candidates.push(this.mergeUpdate(key, resolved));
-      } catch (err) {
-        skipped.push({
-          key,
-          reason: err instanceof VaultError ? err.message : formatZodError(err)
-        });
       }
-    }
-    const updated = [];
-    try {
-      for (const next of candidates) {
-        updated.push(await this.writeAndIndex(markDriftIfChanged(next)));
+      const updated = [];
+      try {
+        for (const next of candidates) {
+          updated.push(await this.writeAndIndex(markDriftIfChanged(next)));
+        }
+      } finally {
+        if (updated.length) {
+          const message = updated.length === 1 ? `Update ${updated[0].key}` : `Update ${updated.length} items`;
+          await this.commit(message);
+        }
       }
-    } finally {
-      if (updated.length) {
-        const message = updated.length === 1 ? `Update ${updated[0].key}` : `Update ${updated.length} items`;
-        await this.commit(message);
-      }
-    }
-    return { updated, skipped };
+      return { updated, skipped };
+    });
   }
   /**
    * Add a different set of `dependsOn` keys to each of several items, written
@@ -45710,40 +45951,42 @@ var Vault = class _Vault {
    * checked only against what is on disk.
    */
   async addDependencies(additions, message) {
-    this.assertLoaded();
-    const originals = /* @__PURE__ */ new Map();
-    const candidates = [];
-    const skipped = [];
-    for (const { key, add } of additions) {
+    return this.freshWrite(additions.map((a) => a.key), async () => {
+      this.assertLoaded();
+      const originals = /* @__PURE__ */ new Map();
+      const candidates = [];
+      const skipped = [];
+      for (const { key, add } of additions) {
+        try {
+          const existing = this.getItem(key);
+          const fresh = add.filter((dep) => !existing.dependsOn.includes(dep));
+          if (!fresh.length) continue;
+          const next = this.mergeUpdate(key, {}, [...existing.dependsOn, ...fresh]);
+          if (!originals.has(key)) originals.set(key, existing);
+          this.items.set(key, next);
+          candidates.push(next);
+        } catch (err) {
+          skipped.push({
+            key,
+            reason: err instanceof VaultError ? err.message : formatZodError(err)
+          });
+        }
+      }
+      const finals = [...new Map(candidates.map((c) => [c.key, c])).values()];
+      const updated = [];
       try {
-        const existing = this.getItem(key);
-        const fresh = add.filter((dep) => !existing.dependsOn.includes(dep));
-        if (!fresh.length) continue;
-        const next = this.mergeUpdate(key, {}, [...existing.dependsOn, ...fresh]);
-        if (!originals.has(key)) originals.set(key, existing);
-        this.items.set(key, next);
-        candidates.push(next);
-      } catch (err) {
-        skipped.push({
-          key,
-          reason: err instanceof VaultError ? err.message : formatZodError(err)
-        });
+        for (const next of finals) {
+          updated.push(await this.writeAndIndex(markDriftIfChanged(next)));
+        }
+      } finally {
+        const written = new Set(updated.map((i) => i.key));
+        for (const [key, original] of originals) {
+          if (!written.has(key)) this.items.set(key, original);
+        }
+        if (updated.length) await this.commit(message);
       }
-    }
-    const finals = [...new Map(candidates.map((c) => [c.key, c])).values()];
-    const updated = [];
-    try {
-      for (const next of finals) {
-        updated.push(await this.writeAndIndex(markDriftIfChanged(next)));
-      }
-    } finally {
-      const written = new Set(updated.map((i) => i.key));
-      for (const [key, original] of originals) {
-        if (!written.has(key)) this.items.set(key, original);
-      }
-      if (updated.length) await this.commit(message);
-    }
-    return { updated, skipped };
+      return { updated, skipped };
+    });
   }
   async transition(key, status) {
     return this.updateItem(key, { status });
@@ -45760,33 +46003,36 @@ var Vault = class _Vault {
    * a success that writes nothing and reports `alreadyHeld`, so a worker that
    * crashed between its claim and its own check can simply claim again.
    *
-   * This is a check against the vault as last loaded, not a lock. The MCP
-   * server reloads just before calling it, but two processes claiming the same
-   * item in the same instant can both pass the check, and the later write
-   * wins. Readiness (open blocked-by links) is not checked here either.
+   * The check runs on the item as re-read from disk under the vault's write
+   * lock (freshWrite), so of two processes on this build claiming the same
+   * item at once, the second is refused. A process on an older build takes
+   * no lock, and against one of those the later write still wins. Readiness
+   * (open blocked-by links) is not checked here.
    */
   async claim(key, agent) {
-    const name = agent.trim();
-    if (!name) throw new VaultError("An agent name is required to claim an item.");
-    if (name.length > 120) {
-      throw new VaultError("An agent name can be at most 120 characters, the same as an assignee.");
-    }
-    const existing = this.getItem(key);
-    const holder = existing.assignee?.trim() || void 0;
-    if (holder && holder !== name) {
-      throw new VaultError(`${key} is already claimed by ${holder} (status ${existing.status}).`);
-    }
-    if (holder === name && existing.status === "in_progress") {
-      return { item: existing, alreadyHeld: true };
-    }
-    if (existing.status !== "todo") {
-      throw new VaultError(`${key} is ${existing.status}, not todo, so it cannot be claimed.`);
-    }
-    const item = await this.persist(
-      this.mergeUpdate(key, { assignee: name, status: "in_progress" }),
-      `Claim ${key} for ${name}`
-    );
-    return { item, alreadyHeld: false };
+    return this.freshWrite([key], async () => {
+      const name = agent.trim();
+      if (!name) throw new VaultError("An agent name is required to claim an item.");
+      if (name.length > 120) {
+        throw new VaultError("An agent name can be at most 120 characters, the same as an assignee.");
+      }
+      const existing = this.getItem(key);
+      const holder = existing.assignee?.trim() || void 0;
+      if (holder && holder !== name) {
+        throw new VaultError(`${key} is already claimed by ${holder} (status ${existing.status}).`);
+      }
+      if (holder === name && existing.status === "in_progress") {
+        return { item: existing, alreadyHeld: true };
+      }
+      if (existing.status !== "todo") {
+        throw new VaultError(`${key} is ${existing.status}, not todo, so it cannot be claimed.`);
+      }
+      const item = await this.persist(
+        this.mergeUpdate(key, { assignee: name, status: "in_progress" }),
+        `Claim ${key} for ${name}`
+      );
+      return { item, alreadyHeld: false };
+    });
   }
   /**
    * Record that a recurring item was done for the period containing `on`.
@@ -45805,18 +46051,20 @@ var Vault = class _Vault {
    * frontmatter is already the authoritative record.
    */
   async tickItem(key, on = todayIso()) {
-    const existing = this.getItem(key);
-    if (existing.cadence === "none") {
-      throw new VaultError(
-        `${key} has no cadence, so a tick has no period to apply to. Give it one (${CADENCES.filter((c) => c !== "none").join("|")}), or transition it to done instead.`
+    return this.freshWrite([key], async () => {
+      const existing = this.getItem(key);
+      if (existing.cadence === "none") {
+        throw new VaultError(
+          `${key} has no cadence, so a tick has no period to apply to. Give it one (${CADENCES.filter((c) => c !== "none").join("|")}), or transition it to done instead.`
+        );
+      }
+      if (existing.completions.includes(on)) return existing;
+      const completions = [...existing.completions, on].sort();
+      return this.persist(
+        { ...existing, completions, updated: nowIso() },
+        `Complete ${key} (${existing.cadence} ${on})`
       );
-    }
-    if (existing.completions.includes(on)) return existing;
-    const completions = [...existing.completions, on].sort();
-    return this.persist(
-      { ...existing, completions, updated: nowIso() },
-      `Complete ${key} (${existing.cadence} ${on})`
-    );
+    });
   }
   /**
    * Remove one recorded completion. A ✓ with no undo is a trap, and a mis-tick
@@ -45826,16 +46074,18 @@ var Vault = class _Vault {
    * cadence should not strand the completions it already accumulated.
    */
   async untickItem(key, on = todayIso()) {
-    const existing = this.getItem(key);
-    if (!existing.completions.includes(on)) return existing;
-    return this.persist(
-      {
-        ...existing,
-        completions: existing.completions.filter((done) => done !== on),
-        updated: nowIso()
-      },
-      `Undo completion of ${key} (${on})`
-    );
+    return this.freshWrite([key], async () => {
+      const existing = this.getItem(key);
+      if (!existing.completions.includes(on)) return existing;
+      return this.persist(
+        {
+          ...existing,
+          completions: existing.completions.filter((done) => done !== on),
+          updated: nowIso()
+        },
+        `Undo completion of ${key} (${on})`
+      );
+    });
   }
   async addComment(key, body, author = "me") {
     return (await this.addComments([key], body, author))[0];
@@ -45853,44 +46103,46 @@ var Vault = class _Vault {
    * named twice gets one comment.
    */
   async addComments(keys, body, author = "me") {
-    this.assertLoaded();
-    if (keys.length === 0) {
-      throw new VaultError("Name at least one item to comment on");
-    }
-    const unique = [...new Set(keys)];
-    if (unique.length === 1) this.getItem(unique[0]);
-    const unknown2 = unique.filter((k) => !this.items.has(k));
-    if (unknown2.length) {
-      throw new VaultError(
-        `No comment was added. ${unknown2.length === 1 ? "This item does" : "These items do"} not exist: ${unknown2.join(", ")}`
-      );
-    }
-    const text = body.trim();
-    if (!text) {
-      throw new VaultError("A comment needs a body");
-    }
-    const at = nowIso();
-    const candidates = unique.map((k) => {
-      const existing = this.getItem(k);
-      return {
-        ...existing,
-        comments: [...existing.comments, { author, at, body: text }],
-        updated: at
-      };
-    });
-    const written = [];
-    try {
-      for (const next of candidates) {
-        written.push(await this.writeAndIndex(markDriftIfChanged(next)));
+    return this.freshWrite(keys, async () => {
+      this.assertLoaded();
+      if (keys.length === 0) {
+        throw new VaultError("Name at least one item to comment on");
       }
-    } finally {
-      if (written.length) {
-        await this.commit(
-          written.length === 1 ? `Comment on ${written[0].key}` : `Comment on ${written.length} items`
+      const unique = [...new Set(keys)];
+      if (unique.length === 1) this.getItem(unique[0]);
+      const unknown2 = unique.filter((k) => !this.items.has(k));
+      if (unknown2.length) {
+        throw new VaultError(
+          `No comment was added. ${unknown2.length === 1 ? "This item does" : "These items do"} not exist: ${unknown2.join(", ")}`
         );
       }
-    }
-    return written;
+      const text = body.trim();
+      if (!text) {
+        throw new VaultError("A comment needs a body");
+      }
+      const at = nowIso();
+      const candidates = unique.map((k) => {
+        const existing = this.getItem(k);
+        return {
+          ...existing,
+          comments: [...existing.comments, { author, at, body: text }],
+          updated: at
+        };
+      });
+      const written = [];
+      try {
+        for (const next of candidates) {
+          written.push(await this.writeAndIndex(markDriftIfChanged(next)));
+        }
+      } finally {
+        if (written.length) {
+          await this.commit(
+            written.length === 1 ? `Comment on ${written[0].key}` : `Comment on ${written.length} items`
+          );
+        }
+      }
+      return written;
+    });
   }
   async addLink(key, link) {
     return (await this.addLinkIfNew(key, link)).item;
@@ -45920,54 +46172,56 @@ var Vault = class _Vault {
    * written.
    */
   async addLinks(key, links) {
-    const existing = this.getItem(key);
-    if (links.length === 0) {
-      throw new VaultError("Name at least one link to add");
-    }
-    const missing = [
-      ...new Set(links.filter((l) => l.type === "item" && !this.items.has(l.target)).map((l) => l.target))
-    ];
-    if (missing.length === 1 && links.length === 1) {
-      throw new VaultError(`Cannot link to ${missing[0]} \u2014 no such item in this vault`);
-    }
-    if (missing.length) {
-      throw new VaultError(
-        `No link was added. ${missing.length === 1 ? "This item does" : "These items do"} not exist in this vault: ${missing.join(", ")}`
-      );
-    }
-    const identity = (l) => JSON.stringify([l.type, l.target, l.label ?? ""]);
-    const seen = new Set(existing.links.map(identity));
-    const at = nowIso();
-    const stored = [];
-    const results = links.map((link) => {
-      const id = identity(link);
-      const added = !seen.has(id);
-      if (added) {
-        seen.add(id);
-        stored.push({
+    return this.freshWrite([key, ...links.filter((l) => l.type === "item").map((l) => l.target)], async () => {
+      const existing = this.getItem(key);
+      if (links.length === 0) {
+        throw new VaultError("Name at least one link to add");
+      }
+      const missing = [
+        ...new Set(links.filter((l) => l.type === "item" && !this.items.has(l.target)).map((l) => l.target))
+      ];
+      if (missing.length === 1 && links.length === 1) {
+        throw new VaultError(`Cannot link to ${missing[0]} \u2014 no such item in this vault`);
+      }
+      if (missing.length) {
+        throw new VaultError(
+          `No link was added. ${missing.length === 1 ? "This item does" : "These items do"} not exist in this vault: ${missing.join(", ")}`
+        );
+      }
+      const identity = (l) => JSON.stringify([l.type, l.target, l.label ?? ""]);
+      const seen = new Set(existing.links.map(identity));
+      const at = nowIso();
+      const stored = [];
+      const results = links.map((link) => {
+        const id = identity(link);
+        const added = !seen.has(id);
+        if (added) {
+          seen.add(id);
+          stored.push({
+            type: link.type,
+            target: link.target,
+            ...link.label !== void 0 ? { label: link.label } : {},
+            addedAt: at
+          });
+        }
+        return {
           type: link.type,
           target: link.target,
           ...link.label !== void 0 ? { label: link.label } : {},
-          addedAt: at
-        });
-      }
-      return {
-        type: link.type,
-        target: link.target,
-        ...link.label !== void 0 ? { label: link.label } : {},
-        added
-      };
+          added
+        };
+      });
+      if (stored.length === 0) return { item: existing, results };
+      const item = await this.persist(
+        {
+          ...existing,
+          links: [...existing.links, ...stored],
+          updated: at
+        },
+        stored.length === 1 ? `Link ${key} -> ${stored[0].target}` : `Link ${key} -> ${stored.length} targets`
+      );
+      return { item, results };
     });
-    if (stored.length === 0) return { item: existing, results };
-    const item = await this.persist(
-      {
-        ...existing,
-        links: [...existing.links, ...stored],
-        updated: at
-      },
-      stored.length === 1 ? `Link ${key} -> ${stored[0].target}` : `Link ${key} -> ${stored.length} targets`
-    );
-    return { item, results };
   }
   /**
    * Remove the one link named by `target`, `type` and `label`. Links are
@@ -45987,15 +46241,17 @@ var Vault = class _Vault {
    * all of them go.
    */
   async removeLink(key, target, type, label) {
-    const existing = this.getItem(key);
-    const matches = (l) => l.target === target && (type === void 0 || l.type === type) && (label === void 0 || (l.label ?? "") === label);
-    const matched = existing.links.filter(matches);
-    if (matched.length === 0) throw noSuchLink(key, target, type, label);
-    if (matched.length > 1 && (type === void 0 || label === void 0)) {
-      throw ambiguousLinks(key, target, type, matched, "remove");
-    }
-    const links = existing.links.filter((l) => !matches(l));
-    return this.persist({ ...existing, links, updated: nowIso() }, `Unlink ${key} -> ${target}`);
+    return this.freshWrite([key], async () => {
+      const existing = this.getItem(key);
+      const matches = (l) => l.target === target && (type === void 0 || l.type === type) && (label === void 0 || (l.label ?? "") === label);
+      const matched = existing.links.filter(matches);
+      if (matched.length === 0) throw noSuchLink(key, target, type, label);
+      if (matched.length > 1 && (type === void 0 || label === void 0)) {
+        throw ambiguousLinks(key, target, type, matched, "remove");
+      }
+      const links = existing.links.filter((l) => !matches(l));
+      return this.persist({ ...existing, links, updated: nowIso() }, `Unlink ${key} -> ${target}`);
+    });
   }
   /**
    * Change one link's label where it stands (TV-12). A remove and an add would
@@ -46017,32 +46273,34 @@ var Vault = class _Vault {
    * link's label is in the pushable hash.
    */
   async relabelLink(key, link) {
-    const existing = this.getItem(key);
-    const { type, target, label, newLabel } = link;
-    const candidates = existing.links.map((l, index2) => ({ l, index: index2 })).filter(({ l }) => l.type === type && l.target === target);
-    const matched = candidates.filter(({ l }) => label === void 0 || (l.label ?? "") === label);
-    if (matched.length === 0) throw noSuchLink(key, target, type, label);
-    if (matched.length > 1) {
-      throw ambiguousLinks(
-        key,
-        target,
-        type,
-        matched.map(({ l }) => l),
-        "relabel"
-      );
-    }
-    const { l: old, index } = matched[0];
-    if ((old.label ?? "") === newLabel) return { item: existing, changed: false };
-    if (candidates.some(({ l }) => (l.label ?? "") === newLabel)) {
-      const taken = newLabel === "" ? "an unlabelled" : `a "${newLabel}"`;
-      throw new VaultError(`${key} already has ${taken} ${type} link to ${target}`);
-    }
-    const next = { ...old, label: newLabel };
-    if (newLabel === "") delete next.label;
-    const links = existing.links.slice();
-    links[index] = next;
-    const item = await this.persist({ ...existing, links, updated: nowIso() }, `Relabel ${key} -> ${target}`);
-    return { item, changed: true };
+    return this.freshWrite([key], async () => {
+      const existing = this.getItem(key);
+      const { type, target, label, newLabel } = link;
+      const candidates = existing.links.map((l, index2) => ({ l, index: index2 })).filter(({ l }) => l.type === type && l.target === target);
+      const matched = candidates.filter(({ l }) => label === void 0 || (l.label ?? "") === label);
+      if (matched.length === 0) throw noSuchLink(key, target, type, label);
+      if (matched.length > 1) {
+        throw ambiguousLinks(
+          key,
+          target,
+          type,
+          matched.map(({ l }) => l),
+          "relabel"
+        );
+      }
+      const { l: old, index } = matched[0];
+      if ((old.label ?? "") === newLabel) return { item: existing, changed: false };
+      if (candidates.some(({ l }) => (l.label ?? "") === newLabel)) {
+        const taken = newLabel === "" ? "an unlabelled" : `a "${newLabel}"`;
+        throw new VaultError(`${key} already has ${taken} ${type} link to ${target}`);
+      }
+      const next = { ...old, label: newLabel };
+      if (newLabel === "") delete next.label;
+      const links = existing.links.slice();
+      links[index] = next;
+      const item = await this.persist({ ...existing, links, updated: nowIso() }, `Relabel ${key} -> ${target}`);
+      return { item, changed: true };
+    });
   }
   /**
    * Attach a file. `copy: true` brings it into the vault (good for small
@@ -46054,12 +46312,12 @@ var Vault = class _Vault {
    * gesture lives in the caller.
    */
   async addAttachment(key, sourcePath, opts = {}) {
-    const existing = this.getItem(key);
+    this.getItem(key);
     const copy = opts.copy ?? true;
     const absSource = import_node_path3.default.resolve(sourcePath);
     let stat;
     try {
-      stat = await import_node_fs2.promises.stat(absSource);
+      stat = await import_node_fs3.promises.stat(absSource);
     } catch {
       throw new VaultError(`Cannot read ${absSource} \u2014 check the path exists`);
     }
@@ -46082,28 +46340,31 @@ var Vault = class _Vault {
       });
     }
     const destDir = this.attachmentDir(key);
-    await import_node_fs2.promises.mkdir(destDir, { recursive: true });
+    await import_node_fs3.promises.mkdir(destDir, { recursive: true });
     const destPath = import_node_path3.default.join(destDir, import_node_path3.default.basename(absSource));
-    await import_node_fs2.promises.copyFile(absSource, destPath);
+    await import_node_fs3.promises.copyFile(absSource, destPath);
     const relative = toPosixPath(import_node_path3.default.relative(this.root, destPath));
-    const replaced = existing.attachments.find((a) => a.path === relative);
-    return this.persist(
-      {
-        ...existing,
-        attachments: [
-          ...existing.attachments.filter((a) => a.path !== relative),
-          {
-            ...replaced,
-            path: relative,
-            title: opts.title ?? import_node_path3.default.basename(absSource),
-            bytes: stat.size,
-            addedAt: nowIso()
-          }
-        ],
-        updated: nowIso()
-      },
-      `Attach ${import_node_path3.default.basename(absSource)} to ${key}`
-    );
+    return this.freshWrite([key], async () => {
+      const existing = this.getItem(key);
+      const replaced = existing.attachments.find((a) => a.path === relative);
+      return this.persist(
+        {
+          ...existing,
+          attachments: [
+            ...existing.attachments.filter((a) => a.path !== relative),
+            {
+              ...replaced,
+              path: relative,
+              title: opts.title ?? import_node_path3.default.basename(absSource),
+              bytes: stat.size,
+              addedAt: nowIso()
+            }
+          ],
+          updated: nowIso()
+        },
+        `Attach ${import_node_path3.default.basename(absSource)} to ${key}`
+      );
+    });
   }
   /**
    * Records the outcome of a Jira push so drift detection has a baseline.
@@ -46113,22 +46374,24 @@ var Vault = class _Vault {
    * added to it survives an older build's push (TV-11).
    */
   async markPushed(key, jiraKey, jiraId) {
-    const existing = this.getItem(key);
-    return this.persist(
-      {
-        ...existing,
-        sync: {
-          ...existing.sync,
-          jiraKey,
-          jiraId,
-          lastPushedAt: nowIso(),
-          contentHash: contentHash(pushableFields(existing)),
-          state: "pushed"
+    return this.freshWrite([key], async () => {
+      const existing = this.getItem(key);
+      return this.persist(
+        {
+          ...existing,
+          sync: {
+            ...existing.sync,
+            jiraKey,
+            jiraId,
+            lastPushedAt: nowIso(),
+            contentHash: contentHash(pushableFields(existing)),
+            state: "pushed"
+          },
+          updated: nowIso()
         },
-        updated: nowIso()
-      },
-      `Mark ${key} pushed as ${jiraKey}`
-    );
+        `Mark ${key} pushed as ${jiraKey}`
+      );
+    });
   }
   // ------------------------------------------------------- manual ordering
   /**
@@ -46140,49 +46403,51 @@ var Vault = class _Vault {
    * higher rank.
    */
   async moveItem(key, position = {}) {
-    const item = this.getItem(key);
-    if (position.after === key || position.before === key) {
-      throw new VaultError(`Cannot position ${key} relative to itself`);
-    }
-    for (const k of [position.after, position.before]) {
-      const neighbour = k ? this.getItem(k) : void 0;
-      if (neighbour && neighbour.project !== item.project) {
-        throw new VaultError(
-          `${neighbour.key} is in ${neighbour.project}, not ${item.project} \u2014 ranks are per project`
-        );
+    return this.freshWrite(() => this.projectItemKeys(key, [position.after, position.before]), async () => {
+      const item = this.getItem(key);
+      if (position.after === key || position.before === key) {
+        throw new VaultError(`Cannot position ${key} relative to itself`);
       }
-    }
-    if ([...this.items.values()].some((i) => i.project === item.project && i.rank === void 0)) {
-      await this.renumber(item.project);
-    }
-    const bounds = () => {
-      const column = [...this.items.values()].filter((i) => i.project === item.project && i.key !== key).sort(compareByRank);
-      let above = position.after ? column.find((i) => i.key === position.after) : void 0;
-      let below = position.before ? column.find((i) => i.key === position.before) : void 0;
-      if (below && !above) {
-        const at = column.indexOf(below);
-        above = at > 0 ? column[at - 1] : void 0;
-      } else if (above && !below) {
-        const at = column.indexOf(above);
-        below = at >= 0 && at + 1 < column.length ? column[at + 1] : void 0;
-      } else if (!above && !below) {
-        above = column[column.length - 1];
+      for (const k of [position.after, position.before]) {
+        const neighbour = k ? this.getItem(k) : void 0;
+        if (neighbour && neighbour.project !== item.project) {
+          throw new VaultError(
+            `${neighbour.key} is in ${neighbour.project}, not ${item.project} \u2014 ranks are per project`
+          );
+        }
       }
-      return { lower: above?.rank, upper: below?.rank };
-    };
-    let { lower, upper } = bounds();
-    let rank = rankBetween(lower, upper);
-    if (rank === void 0) {
-      await this.renumber(item.project);
-      ({ lower, upper } = bounds());
-      rank = rankBetween(lower, upper);
+      if ([...this.items.values()].some((i) => i.project === item.project && i.rank === void 0)) {
+        await this.renumber(item.project);
+      }
+      const bounds = () => {
+        const column = [...this.items.values()].filter((i) => i.project === item.project && i.key !== key).sort(compareByRank);
+        let above = position.after ? column.find((i) => i.key === position.after) : void 0;
+        let below = position.before ? column.find((i) => i.key === position.before) : void 0;
+        if (below && !above) {
+          const at = column.indexOf(below);
+          above = at > 0 ? column[at - 1] : void 0;
+        } else if (above && !below) {
+          const at = column.indexOf(above);
+          below = at >= 0 && at + 1 < column.length ? column[at + 1] : void 0;
+        } else if (!above && !below) {
+          above = column[column.length - 1];
+        }
+        return { lower: above?.rank, upper: below?.rank };
+      };
+      let { lower, upper } = bounds();
+      let rank = rankBetween(lower, upper);
       if (rank === void 0) {
-        throw new VaultError(
-          `Could not find a rank between ${lower ?? "start"} and ${upper ?? "end"} even after renumbering`
-        );
+        await this.renumber(item.project);
+        ({ lower, upper } = bounds());
+        rank = rankBetween(lower, upper);
+        if (rank === void 0) {
+          throw new VaultError(
+            `Could not find a rank between ${lower ?? "start"} and ${upper ?? "end"} even after renumbering`
+          );
+        }
       }
-    }
-    return this.persist({ ...this.getItem(key), rank, updated: nowIso() }, `Reorder ${key}`);
+      return this.persist({ ...this.getItem(key), rank, updated: nowIso() }, `Reorder ${key}`);
+    });
   }
   /**
    * Respace every rank in a project to multiples of RANK_GAP, preserving the
@@ -46244,16 +46509,16 @@ var Vault = class _Vault {
     return out;
   }
   async trashOne(item) {
-    await import_node_fs2.promises.mkdir(this.itemTrashDir, { recursive: true });
+    await import_node_fs3.promises.mkdir(this.itemTrashDir, { recursive: true });
     const stamp = nowIso().replace(/[:.]/g, "-");
     const danglingBacklinks = this.backlinks(item.key).map((i) => i.key);
     const trashName = `${item.key}-${stamp}.md`;
-    await import_node_fs2.promises.rename(this.itemPath(item.key), import_node_path3.default.join(this.itemTrashDir, trashName));
+    await import_node_fs3.promises.rename(this.itemPath(item.key), import_node_path3.default.join(this.itemTrashDir, trashName));
     let attachmentsTrashedTo;
     const attachDir = this.attachmentDir(item.key);
     if (await pathExists(attachDir)) {
       const dirName = `${item.key}-${stamp}-attachments`;
-      await import_node_fs2.promises.rename(attachDir, import_node_path3.default.join(this.itemTrashDir, dirName));
+      await import_node_fs3.promises.rename(attachDir, import_node_path3.default.join(this.itemTrashDir, dirName));
       attachmentsTrashedTo = `.trash/items/${dirName}`;
     }
     this.items.delete(item.key);
@@ -46267,7 +46532,7 @@ var Vault = class _Vault {
   async listTrash() {
     let entries = [];
     try {
-      entries = await import_node_fs2.promises.readdir(this.itemTrashDir);
+      entries = await import_node_fs3.promises.readdir(this.itemTrashDir);
     } catch {
       return [];
     }
@@ -46278,7 +46543,7 @@ var Vault = class _Vault {
       if (!match) continue;
       let summary;
       try {
-        const raw = await import_node_fs2.promises.readFile(import_node_path3.default.join(this.itemTrashDir, file2), "utf8");
+        const raw = await import_node_fs3.promises.readFile(import_node_path3.default.join(this.itemTrashDir, file2), "utf8");
         const { data } = parseFrontmatter(raw);
         const value = data.summary;
         if (typeof value === "string") summary = value;
@@ -46302,7 +46567,7 @@ var Vault = class _Vault {
     const source = import_node_path3.default.join(this.itemTrashDir, file2);
     let raw;
     try {
-      raw = await import_node_fs2.promises.readFile(source, "utf8");
+      raw = await import_node_fs3.promises.readFile(source, "utf8");
     } catch {
       throw new VaultError(`Nothing called ${file2} in the trash`);
     }
@@ -46323,11 +46588,11 @@ var Vault = class _Vault {
         `${frontmatter.key} hangs off ${frontmatter.parent}, which is not in the vault. Restore that first.`
       );
     }
-    await import_node_fs2.promises.rename(source, this.itemPath(frontmatter.key));
+    await import_node_fs3.promises.rename(source, this.itemPath(frontmatter.key));
     const stamp = file2.slice(frontmatter.key.length + 1, -3);
     const attachSource = import_node_path3.default.join(this.itemTrashDir, `${frontmatter.key}-${stamp}-attachments`);
     if (await pathExists(attachSource)) {
-      await import_node_fs2.promises.rename(attachSource, this.attachmentDir(frontmatter.key));
+      await import_node_fs3.promises.rename(attachSource, this.attachmentDir(frontmatter.key));
     }
     const item = { ...frontmatter, description: body };
     this.items.set(item.key, item);
@@ -46353,7 +46618,7 @@ var Vault = class _Vault {
    * folder, and the desktop calls this before pointing its file watcher there.
    */
   async ensureScratchDir() {
-    await import_node_fs2.promises.mkdir(this.scratchDir, { recursive: true });
+    await import_node_fs3.promises.mkdir(this.scratchDir, { recursive: true });
   }
   /**
    * Every note, newest first. A file that will not parse is skipped and named in
@@ -46362,7 +46627,7 @@ var Vault = class _Vault {
   async listScratch() {
     let entries;
     try {
-      entries = await import_node_fs2.promises.readdir(this.scratchDir);
+      entries = await import_node_fs3.promises.readdir(this.scratchDir);
     } catch (err) {
       if (hasErrorCode(err, "ENOENT")) return { notes: [], errors: [] };
       throw err;
@@ -46373,7 +46638,7 @@ var Vault = class _Vault {
       if (!entry.endsWith(".md")) continue;
       const filePath = import_node_path3.default.join(this.scratchDir, entry);
       try {
-        notes.push(parseScratch(await import_node_fs2.promises.readFile(filePath, "utf8"), entry.slice(0, -3)));
+        notes.push(parseScratch(await import_node_fs3.promises.readFile(filePath, "utf8"), entry.slice(0, -3)));
       } catch (err) {
         if (hasErrorCode(err, "ENOENT")) continue;
         errors.push(`${toPosixPath(import_node_path3.default.relative(this.root, filePath))}: ${formatZodError(err)}`);
@@ -46415,7 +46680,7 @@ var Vault = class _Vault {
     const filePath = this.scratchPath(id);
     let raw;
     try {
-      raw = await import_node_fs2.promises.readFile(filePath, "utf8");
+      raw = await import_node_fs3.promises.readFile(filePath, "utf8");
     } catch (err) {
       if (hasErrorCode(err, "ENOENT")) throw new VaultError(`No scratch note ${id}`);
       throw err;
@@ -46485,9 +46750,9 @@ ${text}
   async trashScratchFile(id) {
     const stamp = nowIso().replace(/[:.]/g, "-");
     const file2 = `${id}-${stamp}.md`;
-    await import_node_fs2.promises.mkdir(this.scratchTrashDir, { recursive: true });
+    await import_node_fs3.promises.mkdir(this.scratchTrashDir, { recursive: true });
     try {
-      await import_node_fs2.promises.rename(this.scratchPath(id), import_node_path3.default.join(this.scratchTrashDir, file2));
+      await import_node_fs3.promises.rename(this.scratchPath(id), import_node_path3.default.join(this.scratchTrashDir, file2));
     } catch (err) {
       if (hasErrorCode(err, "ENOENT")) return void 0;
       throw err;
@@ -46497,7 +46762,7 @@ ${text}
   async listTrashedScratch() {
     let entries;
     try {
-      entries = await import_node_fs2.promises.readdir(this.scratchTrashDir);
+      entries = await import_node_fs3.promises.readdir(this.scratchTrashDir);
     } catch {
       return [];
     }
@@ -46508,7 +46773,7 @@ ${text}
       let preview;
       try {
         const note = parseScratch(
-          await import_node_fs2.promises.readFile(import_node_path3.default.join(this.scratchTrashDir, file2), "utf8"),
+          await import_node_fs3.promises.readFile(import_node_path3.default.join(this.scratchTrashDir, file2), "utf8"),
           match[1]
         );
         preview = firstLine(note.text);
@@ -46527,7 +46792,7 @@ ${text}
     const source = import_node_path3.default.join(this.scratchTrashDir, file2);
     let note;
     try {
-      note = parseScratch(await import_node_fs2.promises.readFile(source, "utf8"), match[1]);
+      note = parseScratch(await import_node_fs3.promises.readFile(source, "utf8"), match[1]);
     } catch (err) {
       if (hasErrorCode(err, "ENOENT")) throw new VaultError(`Nothing called ${file2} in the scratch trash`);
       throw new VaultError(`${file2} no longer reads as a scratch note: ${formatZodError(err)}`);
@@ -46536,8 +46801,8 @@ ${text}
     if (await pathExists(target)) {
       throw new VaultError(`Scratch note ${note.id} is already on the pad`);
     }
-    await import_node_fs2.promises.mkdir(this.scratchDir, { recursive: true });
-    await import_node_fs2.promises.rename(source, target);
+    await import_node_fs3.promises.mkdir(this.scratchDir, { recursive: true });
+    await import_node_fs3.promises.rename(source, target);
     await this.commit("Restore scratch note from trash");
     return note;
   }
@@ -46709,7 +46974,7 @@ ${text}
     });
     const renamed = { ...frontmatter, description: project.description };
     await this.writeProject(renamed);
-    await import_node_fs2.promises.rm(this.projectPath(oldKey), { force: true });
+    await import_node_fs3.promises.rm(this.projectPath(oldKey), { force: true });
     this.projects.delete(oldKey);
     this.projects.set(newKey, renamed);
     const counters = await this.readCounters();
@@ -46824,10 +47089,10 @@ ${text}
     for (const member of byDepth) {
       items.push(await this.trashOne(member));
     }
-    await import_node_fs2.promises.mkdir(this.projectTrashDir, { recursive: true });
+    await import_node_fs3.promises.mkdir(this.projectTrashDir, { recursive: true });
     const stamp = nowIso().replace(/[:.]/g, "-");
     const trashName = `${key}-${stamp}.md`;
-    await import_node_fs2.promises.rename(this.projectPath(key), import_node_path3.default.join(this.projectTrashDir, trashName));
+    await import_node_fs3.promises.rename(this.projectPath(key), import_node_path3.default.join(this.projectTrashDir, trashName));
     this.projects.delete(key);
     await this.commit(
       `Trash project ${key}` + (items.length ? ` and ${items.length} item(s)` : "")
@@ -46841,7 +47106,7 @@ ${text}
   async listTrashedProjects() {
     let entries = [];
     try {
-      entries = await import_node_fs2.promises.readdir(this.projectTrashDir);
+      entries = await import_node_fs3.promises.readdir(this.projectTrashDir);
     } catch {
       return [];
     }
@@ -46852,7 +47117,7 @@ ${text}
       if (!match) continue;
       let summary;
       try {
-        const raw = await import_node_fs2.promises.readFile(import_node_path3.default.join(this.projectTrashDir, file2), "utf8");
+        const raw = await import_node_fs3.promises.readFile(import_node_path3.default.join(this.projectTrashDir, file2), "utf8");
         const value = parseFrontmatter(raw).data.name;
         if (typeof value === "string") summary = value;
       } catch {
@@ -46872,7 +47137,7 @@ ${text}
     const source = import_node_path3.default.join(this.projectTrashDir, file2);
     let raw;
     try {
-      raw = await import_node_fs2.promises.readFile(source, "utf8");
+      raw = await import_node_fs3.promises.readFile(source, "utf8");
     } catch {
       throw new VaultError(`Nothing called ${file2} in the project trash`);
     }
@@ -46886,7 +47151,7 @@ ${text}
     if (this.projects.has(frontmatter.key)) {
       throw new VaultError(`Project ${frontmatter.key} exists again \u2014 restoring would overwrite it`);
     }
-    await import_node_fs2.promises.rename(source, this.projectPath(frontmatter.key));
+    await import_node_fs3.promises.rename(source, this.projectPath(frontmatter.key));
     const project = { ...frontmatter, description: body };
     this.projects.set(project.key, project);
     await this.commit(`Restore project ${project.key} from trash`);
@@ -46979,7 +47244,7 @@ ${text}
         claimed.push(item.key);
       } catch (err) {
         for (const key of claimed) {
-          await import_node_fs2.promises.rm(this.itemPath(key), { force: true });
+          await import_node_fs3.promises.rm(this.itemPath(key), { force: true });
           this.items.delete(key);
         }
         throw hasErrorCode(err, "EEXIST") ? new KeyTakenError(item.key) : err;
@@ -46987,8 +47252,8 @@ ${text}
     }
     for (const move of attachMoves) {
       if (await pathExists(move.from)) {
-        await import_node_fs2.promises.mkdir(import_node_path3.default.dirname(move.to), { recursive: true });
-        await import_node_fs2.promises.rename(move.from, move.to);
+        await import_node_fs3.promises.mkdir(import_node_path3.default.dirname(move.to), { recursive: true });
+        await import_node_fs3.promises.rename(move.from, move.to);
       }
     }
     const claimedSet = new Set(claimed);
@@ -46997,7 +47262,7 @@ ${text}
     }
     const live = new Set(rewritten.map((i) => this.itemPath(i.key)));
     for (const filePath of vacated) {
-      if (!live.has(filePath)) await import_node_fs2.promises.rm(filePath, { force: true });
+      if (!live.has(filePath)) await import_node_fs3.promises.rm(filePath, { force: true });
     }
     for (const from of mapping.keys()) {
       if (!rewritten.some((i) => i.key === from)) this.items.delete(from);
@@ -47438,7 +47703,7 @@ ${text}
    */
   async readCounters() {
     try {
-      return JSON.parse(await import_node_fs2.promises.readFile(this.countersPath, "utf8"));
+      return JSON.parse(await import_node_fs3.promises.readFile(this.countersPath, "utf8"));
     } catch {
       return {};
     }
@@ -47721,7 +47986,7 @@ function resolveLabels(existing, patch) {
 }
 
 // packages/core/src/jira.ts
-var import_node_fs3 = require("node:fs");
+var import_node_fs4 = require("node:fs");
 var import_yaml2 = __toESM(require_dist2(), 1);
 
 // packages/core/src/description.ts
@@ -48432,7 +48697,7 @@ var JiraMapSchema = external_exports.object({
 async function loadJiraMap(filePath) {
   let raw;
   try {
-    raw = await import_node_fs3.promises.readFile(filePath, "utf8");
+    raw = await import_node_fs4.promises.readFile(filePath, "utf8");
   } catch {
     throw new Error(
       `No Jira mapping found at ${filePath}. Copy jira-map.example.yaml and fill in your instance's field IDs.`
@@ -48693,6 +48958,12 @@ function safeGet(vault2, key) {
   }
 }
 
+// packages/core/src/handoff.ts
+function isHandoff(comment) {
+  const firstLine2 = comment.body.trim().split(/\r?\n/, 1)[0];
+  return firstLine2.trim() === "HANDOFF";
+}
+
 // packages/core/src/session-start.ts
 var NEEDS_USER_LABEL = "needs-user";
 var fold = (s) => s.trim().toLowerCase();
@@ -48711,10 +48982,6 @@ function agentMatches(assignee, agent) {
   if (a === me) return "exact";
   if (!me.includes("@") && a.startsWith(`${me}@`)) return "role";
   return null;
-}
-function isHandoff(comment) {
-  const firstLine2 = comment.body.trim().split(/\r?\n/, 1)[0];
-  return firstLine2.trim() === "HANDOFF";
 }
 function latestHandoff(item) {
   for (let i = item.comments.length - 1; i >= 0; i--) {
@@ -48762,7 +49029,7 @@ async function sessionStart(vault2, opts) {
 }
 
 // packages/core/src/version.generated.ts
-var VERSION = "0.11.0";
+var VERSION = "0.12.0";
 
 // packages/core/src/mcp-server.ts
 var import_node_path4 = __toESM(require("node:path"), 1);
@@ -49329,7 +49596,7 @@ Args:
 
 Returns: { updated: { key, status, assignee, labels, dependsOn?, changed: [field names] } } \u2014 assignee is null when unset. dependsOn is the item's list after the call, present whenever you passed dependsOn, addDependsOn or removeDependsOn: if it is absent, the server predates the field and dropped them. changed names the fields that differ from before the call, so it is [] for a patch that changed nothing, and it includes startDate when moving to in_progress stamped one. Other values are not echoed; for the full item, call vault_get_item.
 
-To add or remove a label, use addLabels/removeLabels rather than reading the list and passing labels back: they apply to the item as the server last loaded it (it reloads just before the call), so a label someone else added since your read survives. A write landing during the call is still last-write-wins. Passing labels together with addLabels or removeLabels is refused, and so is a label named in both addLabels and removeLabels. The same rules hold for dependsOn and addDependsOn/removeDependsOn.
+To add or remove a label, use addLabels/removeLabels rather than reading the list and passing labels back: they apply to the item as it is on disk at the moment of the write, so a label someone else added since your read survives, even one added during the call. A process on an older build (0.11.0 or before) takes no write lock, and a write from one of those landing during the call is still last-write-wins. Passing labels together with addLabels or removeLabels is refused, and so is a label named in both addLabels and removeLabels. The same rules hold for dependsOn and addDependsOn/removeDependsOn.
 
 Status moves are validated against the workflow. If a move is rejected the error names the statuses reachable from the current one. An item already pushed to Jira is flagged as drifted when its pushable content changes.
 
@@ -49424,7 +49691,7 @@ A 'todo' item already assigned to the same agent is claimed normally. Claiming a
 
 Moving to 'in_progress' stamps startDate to today if the item has none, as vault_transition_item does.
 
-This is a check-then-write against the vault reloaded just before the call, not a lock: two processes claiming the same item in the same instant can both succeed, and the later write wins. It does not check blocked-by links; whether an item is ready is a separate question.
+The check and the write run under the vault's write lock, on the item as it is on disk, so of two servers claiming one item at once the second is refused. A process on an older build (0.11.0 or before) takes no lock, and against one of those the later write still wins. It does not check blocked-by links; whether an item is ready is a separate question.
 
 Args:
   - key (string, required)

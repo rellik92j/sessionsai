@@ -26,7 +26,7 @@ The full contract (exports, manifest fields, Node target) is `EMBED.md` in the t
 The tag is in `package.json`:
 
 ```json
-"todoVault": { "release": "v0.11.0" }
+"todoVault": { "release": "v0.12.0" }
 ```
 
 A test checks that the committed folder is that release: the manifest's `version` matches the tag, every file's size
@@ -34,7 +34,7 @@ and SHA-256 match the manifest, and no file the manifest does not list is in the
 
 ## Moving to a new vault release
 
-1. Change `todoVault.release` in `package.json` to the new tag, for example `v0.12.0`.
+1. Change `todoVault.release` in `package.json` to the new tag, for example `v0.13.0`.
 2. Run `node scripts/sync-vault.mjs`. No token is needed: both repos are public.
 3. Run `npm test`, and `npx vsce ls` to see what the `.vsix` would contain.
 4. Commit `package.json` and `vendor/vault/` together.
@@ -78,8 +78,16 @@ activation, and making it loads nothing.
   opened, and watched, while at least one hold is out. The last release, a change of the folder setting, `dispose()`
   and the extension's `deactivate` each call `stopWatching()`.
 - **Writes** go through `VaultService`, which queues them and reloads before writing, so fields SessionsAI does not
-  know are kept. There is no comment write yet: `VaultService.addComment` takes no author before todo-vault's TV-75,
-  and a comment signed "me" breaks the vault protocol's signing rule (SA-454 adds it once the pin moves, SA-453).
+  know are kept. There is no comment write yet: SA-454 adds it, signed through `VaultService.addComment`'s `author`
+  (in the bundle since v0.12.0), since a comment signed "me" breaks the vault protocol's signing rule.
+- **The write lock (v0.12.0).** Every write takes a cross-process lock, the folder `.write-lock/` at the vault root,
+  and re-reads the items it changes under it. So SessionsAI's host and the bundled MCP server it gives to sessions
+  are locking writers, and another writer on 0.12.0 or later can no longer revert their fields (TV-79). A write
+  waits up to 30 s for the lock, then fails with a `VaultError` that says so and names the folder; a lock left by a
+  crashed writer is broken once it is 15 s stale. The item panel shows that refusal through `coreErrorText` as it
+  is, and a write still running after a second shows a progress notification (`withSlowNotice`) until it ends.
+  Core's watcher watches only `items/`, `projects/` and `scratch/`, so taking and releasing the lock never reloads
+  the vault or redraws a view. A writer older than 0.12.0 takes no lock and can still revert a field.
 - **The item panel's edits** (`src/vaultItemPanel.ts`, checks in `src/vaultItemEdits.ts`). Status, priority, assignee
   and labels are chosen in VS Code pickers run in the extension host; the summary and description come from the page
   as text, with the text the editor started from. A message names no key: every write goes to the panel's own item.
@@ -89,11 +97,11 @@ activation, and making it loads nothing.
   priority and assignee ask; summary and description ask Overwrite or Cancel, comparing text as core stores it (LF,
   trimmed). The status picker offers `TRANSITIONS[status]` only, and core checks the move again when it writes.
   Core's zod issue lists are shown as "field: message" (`coreErrorText`).
-- **What the re-read does not close.** VaultService's reload-before-write is last-write-wins, and there is no
-  compare-and-set. A write from another process landing between SessionsAI's re-read and its write is lost, and
-  todo-vault's TV-79 (found when a comment reverted a claim 0.3 s earlier) means a write can also revert another
-  process's write from a moment before, even to a different field. SessionsAI does not work around this; the guide
-  tells users to check an item an agent is busy with after editing it. It goes away when TV-79 is fixed and pinned.
+- **What the re-read does not close.** There is no compare-and-set between SessionsAI's re-read and its write: a
+  write to the same field from another process landing between them still wins or loses by order. Since v0.12.0
+  (TV-79, the write lock) a write no longer reverts another process's write to a different field, as long as both
+  writers run 0.12.0 or later; an older server or embed still can. The guide tells users to check an item an agent
+  is busy with after editing it.
 - **The views call rules.cjs in the extension host.** `rules.cjs` is CommonJS and the webview pages load no bundle,
   so the Agent Vault view (`src/vaultView.ts`, `src/vaultItems.ts`) groups and orders the rows with
   `AgentVaultHost.rules()` (`boardColumns`, `isClosed`) and posts them ready to draw. Its ready set comes from
@@ -103,7 +111,8 @@ activation, and making it loads nothing.
   schemes allowed are core's `ALLOWED_EXTERNAL_SCHEMES`. A `file` or `folder` path first meets SessionsAI's own guard
   (a `:` anywhere but a leading drive letter, a relative path, or a network path is refused), then `classifyOpen`. The
   guard runs first so NTFS stream names stay refused whatever the pinned release says about them (v0.10.0 let them
-  through; TV-71 fixed it in v0.11.0). The HANDOFF check in `src/vaultItemModel.ts` is a copy of core's `isHandoff`,
-  which rules.cjs does not export yet (TV-77); switch to the export once the pin moves to a release that has it.
+  through; TV-71 fixed it in v0.11.0). Whether a comment is a HANDOFF (the item panel's pin, the transcript's vault
+  chip) is rules.cjs `isHandoff` (exported since v0.12.0), through `AgentVaultHost.rules()`; `VaultRules` types it
+  from `rules.d.cts`, so a release without it fails to compile.
 - **Synced folders.** The host calls `useSyncedRoots` with the `OneDrive`, `OneDriveCommercial` and
   `OneDriveConsumer` environment variables, so a later attach can link a OneDrive file rather than copy it.

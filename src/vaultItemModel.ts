@@ -5,19 +5,9 @@ import type { ItemSessionView } from './vaultSessionLinks';
 /**
  * What the agent vault's item panel (SA-435, edits SA-436) shows for one item, worked out in the extension host as plain data the
  * page draws. Dependencies, dependents, children, backlinks and the status of each linked item are core's own answers
- * (AgentVaultHost.dependencies, dependents, related); closed is rules `isClosed`. No vscode import, so the tests run it
- * as it is.
+ * (AgentVaultHost.dependencies, dependents, related); closed is rules `isClosed`, and whether a comment is a HANDOFF
+ * is rules `isHandoff`. No vscode import, so the tests run it as it is.
  */
-
-/**
- * Whether a comment is a HANDOFF, by the vault's own rule: the body trimmed, its first line (split on `\r?\n`)
- * trimmed, equal to `HANDOFF`, case-sensitive. A copy of core's check (todo-vault session-start.ts, `isHandoff` in
- * mcp-server.cjs), which rules.cjs does not export yet; TV-77 exports it, and this switches to that once the pinned
- * release has it. "HANDOFF  \nState…" is one; "HANDOFF notes are…" and "HANDOFF:" are not.
- */
-export function isHandoff(comment: { body: string }): boolean {
-  return String(comment.body ?? '').trim().split(/\r?\n/, 1)[0].trim() === 'HANDOFF';
-}
 
 /** One row naming another item: a dependency, a dependent, a child, a backlink, or the parent. */
 export interface RelatedRow {
@@ -107,7 +97,7 @@ export interface ItemModelInputs {
   related: RelatedItems;
   /** The parent item, when the item has one and it exists. */
   parent?: Item;
-  rules: Pick<VaultRules, 'isClosed'>;
+  rules: Pick<VaultRules, 'isClosed' | 'isHandoff'>;
   /** Markdown to HTML: `kind` 'assistant' for the description, 'user' (line breaks kept) for comments. */
   render: (text: string, kind: 'assistant' | 'user') => string;
 }
@@ -122,7 +112,7 @@ export function buildItemModel(item: Item, inputs: ItemModelInputs): ItemPanelMo
     author: c.author || 'me',
     at: c.at,
     html: render(c.body ?? '', 'user'),
-    handoff: isHandoff(c),
+    handoff: rules.isHandoff({ body: String(c.body ?? '') }),
   }));
   let pinned: number | null = null;
   comments.forEach((c, i) => {
