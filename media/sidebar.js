@@ -8,9 +8,10 @@
   let state = null;
   /**
    * Latest results from the extension, which does the matching (query syntax, card text and transcripts):
-   * the query they answer, matching session ids, transcript snippets by id, and the words to highlight.
+   * the query they answer, matching session ids, transcript snippets by id, how each session is linked to the items
+   * its vault: terms name (by id), and the words to highlight.
    */
-  let search = { query: '', ids: null, snippets: {}, highlight: [] };
+  let search = { query: '', ids: null, snippets: {}, vault: {}, highlight: [] };
 
   const LIVE_MS = 3 * 60 * 1000;
 
@@ -24,6 +25,7 @@
     ['has:commits', 'Made git commits'],
     ['has:pr', 'Opened a pull request'],
     ['has:edits', 'Changed files'],
+    ['vault:', 'Linked to this agent vault item, as in vault:SA-12'],
   ];
 
   const app = document.getElementById('app');
@@ -40,7 +42,7 @@
         <ul>
           ${SEARCH_FILTERS.map(([insert, desc]) => `<li><button data-insert="${insert}"><code>${insert}</code></button><span>${desc}</span></li>`).join('')}
         </ul>
-        <p class="note">file:, skill: and has: are for Claude Code and Copilot CLI sessions. Start one with - for the opposite: -has:pr.</p>
+        <p class="note">file:, skill: and has: are for Claude Code and Copilot CLI sessions. Start one with - for the opposite: -has:pr. vault: needs an agent vault folder set.</p>
       </div>
       <div class="controls">
         <div class="segmented" role="radiogroup" aria-label="Group sessions by">
@@ -203,6 +205,22 @@
     return '';
   }
 
+  /**
+   * While a vault:KEY search shows the row (SA-456): whether the session worked on the item or only touched it. A row
+   * whose own item tag already names the key needs no second one for working on it.
+   */
+  function vaultMatchTags(s) {
+    if (!searching()) return '';
+    return (search.vault[s.id] || [])
+      .filter((m) => m.role === 'touched' || !(s.vault && s.vault.key === m.key))
+      .map((m) =>
+        m.role === 'touched'
+          ? `<span class="tag vault-match touched" title="Wrote to agent vault item ${esc(m.key)} without working on it, as an orchestrator or a reviewer does"><i class="codicon codicon-eye"></i>touched ${esc(m.key)}</span>`
+          : `<span class="tag vault-match owned" title="This session or one of its subagent runs worked on agent vault item ${esc(m.key)}"><i class="codicon codicon-tasklist"></i>worked on ${esc(m.key)}</span>`,
+      )
+      .join('');
+  }
+
   function renderCard(s, showProject, toks, now) {
     const live = now - s.lastTime < LIVE_MS;
     const info = state.sourceInfo[s.source] || state.sourceInfo.claude;
@@ -235,6 +253,7 @@
         ? `<button class="tag pr" data-action="openPr" title="Open pull request ${esc(s.prRepository || '')}#${s.prNumber}"><i class="codicon codicon-git-pull-request"></i>#${s.prNumber}</button>`
         : '',
       vaultTag(s),
+      vaultMatchTags(s),
       ...statTags(s, now),
     ].join('');
     return `
@@ -380,6 +399,12 @@
     } else if (!html && searchPending()) {
       // Transcript results are on their way; avoid flashing "No matches".
       $list.innerHTML = '';
+    } else if (!html && /(^|\s)vault:\S/i.test(query)) {
+      $list.innerHTML = emptyState(
+        'search',
+        'No matches',
+        `Nothing matches “${query}”. vault: finds the sessions linked to an agent vault item, which needs the agent vault folder set.`,
+      );
     } else if (!html) {
       $list.innerHTML = emptyState('search', 'No matches', `Nothing matches “${query}”. Try fewer words, or check the quotes and minus signs.`);
     } else {
@@ -660,7 +685,7 @@
       }
     } else if (msg?.type === 'searchResults') {
       if (msg.query === query) {
-        search = { query: msg.query, ids: new Set(msg.ids || []), snippets: msg.snippets || {}, highlight: msg.highlight || [] };
+        search = { query: msg.query, ids: new Set(msg.ids || []), snippets: msg.snippets || {}, vault: msg.vault || {}, highlight: msg.highlight || [] };
         render();
       }
     } else if (msg?.type === 'setQuery') {

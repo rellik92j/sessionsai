@@ -3,6 +3,7 @@
 // `<role>@<branch>`, and an item carries its branch as a `branch` link and in its assignee. The vault is read through
 // AgentVaultHost (SA-433) only; this module gets its items as data. No VS Code imports, so the tests run it as it is.
 
+import type { VaultRoleOf } from './query';
 import type { SessionInfo } from './sessionParser';
 import type { AgentVaultHost, Disposable, VaultRules } from './vaultHost';
 import { branchOfName, VaultWork } from './vaultWork';
@@ -281,6 +282,22 @@ export function sessionChip(items: SessionItems, index: LinkIndex | undefined, r
     ...(mine.length ? { primary: brief(mine[0].key) } : {}),
     owned: keys.map(brief),
     touched: touched.map((t) => brief(t.key)),
+  };
+}
+
+/**
+ * The sidebar search's `vault:KEY` answer for one session, from its chip (SA-456): `'owned'` when it or one of its runs
+ * worked on the item, `'touched'` when it only wrote to it. Undefined with no chip: no vault, or nothing linked.
+ */
+export function vaultRoleOf(chip: SessionChip | undefined): VaultRoleOf | undefined {
+  if (!chip) {
+    return undefined;
+  }
+  const owned = new Set(chip.owned.map((b) => b.key.toUpperCase()));
+  const touched = new Set(chip.touched.map((b) => b.key.toUpperCase()));
+  return (key) => {
+    const k = key.toUpperCase();
+    return owned.has(k) ? 'owned' : touched.has(k) ? 'touched' : undefined;
   };
 }
 

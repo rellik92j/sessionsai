@@ -1047,9 +1047,15 @@ function startWorkerScenarios() {
 // the session logs that name them can be written with the sandbox. Every item is a todo with an assignee, so none is
 // ready, in progress or closed, and the Agent Vault view's scenarios above see the groups they expect.
 
-const LINK_BRANCH = { row: 'e2e-row-branch', runOne: 'e2e-run-one', runTwo: 'e2e-run-two', panel: 'e2e-panel-branch' };
-const LINKED = { row: 'LINK-1', runOne: 'LINK-2', runTwo: 'LINK-3', panel: 'LINK-4' };
-const LINK_SUMMARY = { row: 'E2E vault session row item', runOne: 'E2E vault first run item', runTwo: 'E2E vault second run item', panel: 'E2E vault panel sessions item' };
+const LINK_BRANCH = { row: 'e2e-row-branch', runOne: 'e2e-run-one', runTwo: 'e2e-run-two', panel: 'e2e-panel-branch', search: 'e2e-search-branch' };
+const LINKED = { row: 'LINK-1', runOne: 'LINK-2', runTwo: 'LINK-3', panel: 'LINK-4', search: 'LINK-5' };
+const LINK_SUMMARY = {
+  row: 'E2E vault session row item',
+  runOne: 'E2E vault first run item',
+  runTwo: 'E2E vault second run item',
+  panel: 'E2E vault panel sessions item',
+  search: 'E2E vault sidebar search item',
+};
 
 async function seedSessionLinks(svc) {
   await svc.createProject({ key: 'LINK', name: 'Linked work' });
@@ -1113,7 +1119,65 @@ function sessionLinkScenarios() {
   const runsPrompt = 'E2E vault session runs items';
   const panelPrompt = 'E2E vault item sessions';
   const noFolderPrompt = 'E2E vault session no folder';
+  const searchPrompt = 'E2E vault session search';
   return [
+    {
+      // vault:KEY in the sidebar search (SA-456): the session on the item's branch and one that only commented on it,
+      // the second marked "touched"; with a word as well, only the sessions both hold for.
+      name: 'vault-session-search',
+      prompt: searchPrompt,
+      log: (x) => linkedLog(x, { prompt: searchPrompt, branch: LINK_BRANCH.search }),
+      async run(ctx) {
+        // A reviewer's session that only commented on the item, written now so no other scenario lists it.
+        const touchedId = 'e2e00000-0000-4000-8000-000000456456';
+        const touchedFile = path.join(ctx.s.claudeConfig, 'projects', projectDirName(ctx.s.work), `${touchedId}.jsonl`);
+        const call = 'toolu_e2e_search_touched';
+        writeFileSync(
+          touchedFile,
+          linkedLog({ id: touchedId, cwd: ctx.s.work }, {
+            prompt: 'E2E vault search reviewer session',
+            branch: 'main',
+            hoursAgo: 2,
+            extra: [
+              { type: 'assistant', message: { id: 'msg_e2e_search_touched', role: 'assistant', model: 'claude-stand-in', content: [{ type: 'tool_use', id: call, name: 'mcp__agent-vault__vault_add_comment', input: { key: LINKED.search, author: 'reviewer', body: 'A synthetic review' } }], usage: { input_tokens: 3, output_tokens: 5 } }, uuid: 'e2e-search-touched-a', timestamp: iso(2, 5000) },
+              { type: 'user', message: { role: 'user', content: [{ tool_use_id: call, type: 'tool_result', content: '{}' }] }, uuid: 'e2e-search-touched-u', timestamp: iso(2, 6000) },
+            ],
+          }),
+        );
+        const owner = `.card[data-id$=":${ctx.id}"]`;
+        const toucher = `.card[data-id$=":${touchedId}"]`;
+        try {
+          await withLinks(ctx, async (side) => {
+            await waitFor("the owner's item tag", () => side.$(`${owner} .tag.vault`).catch(() => null), 20_000);
+            await waitFor('the reviewer session in the list', () => side.$(toucher).catch(() => null), 20_000);
+            assert(await side.$('[data-insert="vault:"]'), 'the filter help has no vault:');
+            const shown = () => side.$$eval('.card:not(.skeleton)', (els) => els.map((e) => e.dataset.id.slice(e.dataset.id.lastIndexOf(':') + 1)).sort());
+            const showsOnly = async (query, ids) => {
+              await side.fill('#q', query);
+              const want = JSON.stringify([...ids].sort());
+              await waitFor(`searching ${query} to show ${want}`, async () => JSON.stringify(await shown()) === want, 15_000).catch(async () => {
+                throw new Error(`searching ${query} shows ${JSON.stringify(await shown())}, not ${want}`);
+              });
+            };
+            try {
+              await showsOnly(`vault:${LINKED.search.toLowerCase()}`, [ctx.id, touchedId]);
+              // The owner's own tag names the item already; the reviewer's row says it only touched it.
+              assert((await side.$eval(`${owner} .tag.vault`, (el) => el.textContent.trim())) === LINKED.search, "the owner's tag does not name the item");
+              assert(!(await side.$(`${owner} .tag.vault-match`)), 'the owner has a second tag for the item');
+              const mark = await side.$eval(`${toucher} .tag.vault-match.touched`, (el) => el.textContent.trim()).catch(() => '');
+              assert(mark === `touched ${LINKED.search}`, `the reviewer's row is marked "${mark}"`);
+              await showsOnly(`vault:${LINKED.search} reviewer`, [touchedId]);
+              await showsOnly(`vault:${LINKED.search} -reviewer`, [ctx.id]);
+            } finally {
+              await side.fill('#q', '');
+              await side.press('#q', 'Escape');
+            }
+          });
+        } finally {
+          rmSync(touchedFile, { force: true });
+        }
+      },
+    },
     {
       // A session the user ran on an item's branch: the row's tag names the item, opens it, and follows its status.
       name: 'vault-session-row-chip',

@@ -6,6 +6,7 @@
 //   source:copilot  only sessions from that tool (claude, copilot, chat); -source:chat leaves it out
 //   file:auth.ts  sessions that changed a file whose path contains it; skill:ship  that loaded a matching skill
 //   has:commits has:pr has:edits  sessions that committed, opened a pull request or changed files; -has:… the opposite
+//   vault:SA-12   sessions linked to that agent vault item: those that worked on it and those that only touched it
 // Terms separated by spaces must all match. No VS Code imports, so it can be unit-tested with plain Node.
 
 import { SessionSource, sourceAlias } from './sources';
@@ -23,7 +24,7 @@ export interface Query {
   highlight: string[];
   /** From `source:` terms: sessions must come from one of `include` (when any) and from none of `exclude`. */
   sources: { include: SessionSource[]; exclude: SessionSource[] };
-  /** From `file:`, `skill:` and `has:` terms; all must hold. */
+  /** From `file:`, `skill:`, `has:` and `vault:` terms; all must hold. */
   fields: FieldFilter[];
 }
 
@@ -31,7 +32,15 @@ export type HasWhat = 'commits' | 'pr' | 'edits';
 
 export type FieldFilter =
   | { kind: 'file' | 'skill'; value: string; negate: boolean }
-  | { kind: 'has'; value: HasWhat; negate: boolean };
+  | { kind: 'has'; value: HasWhat; negate: boolean }
+  /** An agent vault item key, upper-cased. */
+  | { kind: 'vault'; value: string; negate: boolean };
+
+/** How a session is linked to an agent vault item: it (or one of its runs) worked on it, or only touched it. */
+export type VaultRole = 'owned' | 'touched';
+
+/** A session's link to the item named, or undefined for none. */
+export type VaultRoleOf = (key: string) => VaultRole | undefined;
 
 /** What a session did, as the field filters see it (Claude Code and Copilot CLI sessions record these). */
 export interface SessionFacts {
@@ -55,7 +64,10 @@ const HAS_ALIASES: Record<string, HasWhat> = {
 /** Backslashes as forward slashes, so `file:src/a.ts` matches Windows paths. */
 const slashes = (p: string) => p.split('\\').join('/');
 
-const FIELD_TERM =/^(-?)(file|skill|has):(.+)$/i;
+const FIELD_TERM = /^(-?)(file|skill|has):(.+)$/i;
+
+/** `vault:KEY`, the key as the vault writes them (`SA-12`), in any case. */
+const VAULT_TERM = /^(-?)vault:([A-Za-z][A-Za-z0-9]{1,9}-\d+)$/i;
 
 const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
@@ -87,6 +99,12 @@ export function parseQuery(input: string): Query {
       const source = sm ? sourceAlias(sm[2]) : undefined;
       if (sm && source) {
         (sm[1] ? sources.exclude : sources.include).push(source);
+        continue;
+      }
+      // vault: takes an item key; anything else after it is searched for as text.
+      const vm = VAULT_TERM.exec(text);
+      if (vm) {
+        fields.push({ kind: 'vault', value: vm[2].toUpperCase(), negate: vm[1] === '-' });
         continue;
       }
       // Likewise a known has: value; file: and skill: take any value.
@@ -133,11 +151,16 @@ export function parseQuery(input: string): Query {
 export const isEmptyQuery = (q: Query) =>
   q.clauses.length === 0 && q.sources.include.length === 0 && q.sources.exclude.length === 0 && q.fields.length === 0;
 
-/** True when the session's facts satisfy every `file:`, `skill:` and `has:` term. */
-export function fieldsMatch(q: Query, s: SessionFacts): boolean {
+/**
+ * True when the session's facts satisfy every `file:`, `skill:`, `has:` and `vault:` term. With no `vaultRole` (no
+ * vault open), a session is linked to no item: `vault:KEY` matches nothing and `-vault:KEY` everything.
+ */
+export function fieldsMatch(q: Query, s: SessionFacts, vaultRole?: VaultRoleOf): boolean {
   return q.fields.every((f) => {
     let hit: boolean;
-    if (f.kind === 'file') {
+    if (f.kind === 'vault') {
+      hit = !!vaultRole?.(f.value);
+    } else if (f.kind === 'file') {
       hit = !!s.changedFiles?.some((p) => slashes(p.toLowerCase()).includes(f.value));
     } else if (f.kind === 'skill') {
       hit = !!s.skills?.some((k) => k.toLowerCase().includes(f.value));
@@ -151,6 +174,9 @@ export function fieldsMatch(q: Query, s: SessionFacts): boolean {
     return f.negate ? !hit : hit;
   });
 }
+
+/** The item keys of the query's positive `vault:` terms, once each, in the order typed. */
+export const vaultKeys = (q: Query): string[] => [...new Set(q.fields.flatMap((f) => (f.kind === 'vault' && !f.negate ? [f.value] : [])))];
 
 /** True when the query's `source:` terms allow this source. */
 export function sourceAllowed(q: Query, source: SessionSource): boolean {
