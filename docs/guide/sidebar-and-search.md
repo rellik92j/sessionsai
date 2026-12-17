@@ -95,6 +95,7 @@ Click the **?** in the search box for a list of the filters below. Click one to 
 | `file:auth.ts` | Claude Code and Copilot CLI sessions that changed a file whose path contains `auth.ts` (`file:src/auth` works too) |
 | `skill:ship` | Claude Code and Copilot CLI sessions that used a skill whose name contains `ship`, whether Claude loaded it or, in Claude Code, you typed it as `/ship-change` (Claude Code's own bundled skills, such as `/simplify`, count only when Claude loads them). A skill that failed to load, or was refused, doesn't count |
 | `has:commits`, `has:pr`, `has:edits` | Claude Code and Copilot CLI sessions that made a commit, opened a pull request or changed files; `-has:…` for the opposite |
+| `vault:SA-12` | sessions connected to that [agent vault](agent-vault.md#sessions-and-items) item: the ones that worked on it, and the ones that only touched it, marked **touched**; `-vault:SA-12` for the rest. Needs an agent vault folder set |
 
 VS Code chats never match `file:`, `skill:` or `has:`, and always match their `-` forms.
 
