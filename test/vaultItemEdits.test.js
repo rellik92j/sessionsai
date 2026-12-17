@@ -178,17 +178,33 @@ test('withSlowNotice: a quick write shows nothing; a slow one gets a notice that
 // todo-vault 0.12.0's cross-process write lock, as the item panel meets it: a held lock makes a write wait 30 s, then
 // fail with a sentence naming the lock; a lock left by a crashed writer is broken; the service's watcher never
 // reloads for the lock folder. Takes about 30 s, the length of core's wait.
+//
+// The vault is set up by one service and watched by a second. The setup's own writes reach a watcher late, after
+// awaitWriteFinish's 120 ms and the 150 ms debounce, and much later on a loaded Windows machine: counted from a fixed
+// pause, they showed up as reloads during the lock (SA-463). A fresh service opened on the finished vault has nothing
+// pending, and its watcher ignores files already there, so once it reports ready any reload is the lock's doing.
 test('the vault write lock: a held one refuses after 30 s in words, a stale one is broken, and neither reloads the vault', { timeout: 90_000 }, async () => {
   const { VaultService } = require(path.join(__dirname, '..', 'vendor', 'vault', 'host.cjs'));
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sessionsai-vault-lock-'));
+  const setup = new VaultService({ log: () => undefined });
   const svc = new VaultService({ log: () => undefined });
   const lock = path.join(dir, '.write-lock');
   let heartbeat;
   try {
-    await svc.init(dir);
-    await svc.createProject({ key: 'DEMO', name: 'Demo' });
-    const { key } = await svc.createItem({ project: 'DEMO', summary: 'Synthetic' });
-    await new Promise((r) => setTimeout(r, 800));
+    await setup.init(dir);
+    await setup.createProject({ key: 'DEMO', name: 'Demo' });
+    const { key } = await setup.createItem({ project: 'DEMO', summary: 'Synthetic' });
+    await setup.stopWatching();
+
+    await svc.open(dir);
+    // The watcher is private to the service, and chokidar's ready event is the only sign that it is watching. It can
+    // fire while open() is still reading the vault, before a listener could be added, so check chokidar's flag first.
+    const watcher = svc.watcher;
+    assert.equal(typeof watcher?.on, 'function', 'VaultService no longer keeps its watcher in `watcher`');
+    assert.equal(typeof watcher._readyEmitted, 'boolean', 'chokidar no longer keeps `_readyEmitted`');
+    if (!watcher._readyEmitted) await new Promise((r) => watcher.once('ready', r));
+    const seen = [];
+    watcher.on('all', (event, file) => seen.push(`${event} ${path.relative(dir, file)}`));
     let reloads = 0;
     svc.on('changed', () => reloads++);
 
@@ -211,7 +227,7 @@ test('the vault write lock: a held one refuses after 30 s in words, a stale one 
     assert.match(text, /over 30s/);
     assert.ok(text.includes(lock), text);
     assert.doesNotMatch(text, /[[{]/);
-    assert.equal(reloads, 0, 'the lock folder reloaded the vault');
+    assert.equal(reloads, 0, `the lock folder reloaded the vault; the watcher saw: ${seen.join(', ') || 'nothing'}`);
     clearInterval(heartbeat);
 
     // A crashed writer's lock: a minute old, so the next write breaks it and goes ahead.
@@ -223,6 +239,7 @@ test('the vault write lock: a held one refuses after 30 s in words, a stale one 
     assert.equal(fs.existsSync(lock), false, 'the lock was left behind');
   } finally {
     clearInterval(heartbeat);
+    await setup.stopWatching();
     await svc.stopWatching();
     fs.rmSync(dir, { recursive: true, force: true });
   }
