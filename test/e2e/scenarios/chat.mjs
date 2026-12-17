@@ -505,6 +505,24 @@ async function midReply(ctx) {
   }
 }
 
+/**
+ * A slow reply that holds after FIRST_LINE until `releaseReply` (SA-384): a scenario that acts while Claude replies
+ * sends it, so however slowly the window takes its steps, the reply is still running when they are done. A Stop needs
+ * no release: the interrupt ends the hold at once.
+ */
+const HELD_REPLY = 'Tell me twelve lines, until released.';
+
+/**
+ * Lets the session's held turn go on (a slow reply's next lines, or a long tool's result), once the scenario is in
+ * position, and waits until the stand-in has taken the release. Only a turn held since the last release counts.
+ */
+async function releaseReply(ctx) {
+  const since = events(ctx.s, ctx.id).findLast((e) => e.event === 'reply-released')?.i ?? -1;
+  await waitEvent(ctx.s, ctx.id, 'reply-held', (e) => e.i > since, 10_000);
+  writeFileSync(path.join(ctx.s.claudeConfig, `e2e-release-${ctx.id}`), '');
+  await waitEvent(ctx.s, ctx.id, 'reply-released', (e) => e.i > since, 10_000);
+}
+
 
 // ---------- a message sent while an ended chat finishes its reply ----------
 
@@ -673,8 +691,11 @@ const sendLabel = async (ctx) => (await transcript(ctx)).$eval('#composer-send s
 /** The text of each message in the pending part marked as waiting for the ended chat. */
 const waitingShown = async (ctx) => (await transcript(ctx)).$$eval('#chat-live .chat-pending.waiting', (els) => els.map((el) => el.textContent || ''));
 
-/** Starts a slow reply in Chat here and presses End chat during it; returns once the bar says it is finishing. */
-async function endMidReply(ctx, message = 'Tell me twelve lines.') {
+/**
+ * Starts a slow reply in Chat here and presses End chat during it; returns once the bar says it is finishing. By
+ * default the reply is held (HELD_REPLY), so the scenario calls `releaseReply` when it wants the reply to finish.
+ */
+async function endMidReply(ctx, message = HELD_REPLY) {
   const frame = await openTranscript(ctx);
   await chatHere(frame);
   await send(frame, message);
@@ -751,6 +772,7 @@ function letGoWhileWaiting({ name, prompt, from, open, choice }) {
       await waitFor('the waiting message to come back to the box', async () => (await composerText(ctx)) === text, 5_000);
       assert((await waitingShown(ctx)).length === 0, 'the message still shows as waiting after going back to the box');
       if (choice === 'wait') {
+        await releaseReply(ctx);
         await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 30_000);
         assert(!events(ctx.s, ctx.id).some((e) => e.event === 'interrupt'), 'Wait for the Reply interrupted it');
       } else {
@@ -2182,7 +2204,7 @@ const REWIND_SCENARIOS = [
     name: 'rewind-refused-while-busy',
     prompt: 'E2E rewind while Claude is replying',
     async run(ctx) {
-      await endMidReply(ctx, 'Tell me twelve lines.');
+      await endMidReply(ctx);
       await waitFor('Rewind greyed out while the reply finishes', async () => {
         const s = await rewindShown(ctx, ctx.title);
         return s?.disabled && /Wait for/.test(s.tip);
@@ -2196,6 +2218,7 @@ const REWIND_SCENARIOS = [
       await (await transcript(ctx)).click(rewindButton(ctx.title), { force: true });
       await new Promise((r) => setTimeout(r, 500));
       assert(!(await ctx.page.locator('.monaco-dialog-box').isVisible()), 'a confirm opened while the chat was busy');
+      await releaseReply(ctx);
       await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text === 'And then this.', 30_000);
       await waitFor('Rewind greyed out during the next turn', async () => {
         const s = await rewindShown(ctx, ctx.title);
@@ -3961,15 +3984,15 @@ const QUEUED_SCENARIOS = [
     async run(ctx) {
       const drop = 'Drop this one.';
       const keep = 'Keep this one.';
-      await queueBehindReply(ctx, [drop, keep], [{ name: 'a.png', type: 'image/png', data: PNG }]);
+      // The reply in front is held (SA-384), so every check below is made while it runs.
+      await queueBehindReply(ctx, [drop, keep], [{ name: 'a.png', type: 'image/png', data: PNG }], HELD_REPLY);
       await queuedAction(ctx, drop, 'remove');
       assert((await composerText(ctx)) === '' && (await thumbnails(ctx)).length === 0, 'Remove put something back in the box');
       assert((await queuedShown(ctx)).some((t) => t.includes(keep)), 'the other queued message went too');
-      // The bar counts one queued now (unless the turn has just ended and sent it).
-      await waitFor('the chat bar to count one queued', async () => /working… 1 queued|^Ready|^Last turn/.test(await chatState(ctx)), 5_000);
-      assert(!/2 queued/.test(await chatState(ctx)), `the chat bar says "${await chatState(ctx)}"`);
+      await waitFor('the chat bar to count one queued', async () => /working… 1 queued/.test(await chatState(ctx)), 5_000);
+      await releaseReply(ctx);
       await turnCarriedOn(ctx);
-      const next = await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text !== 'Tell me twelve lines.', 30_000);
+      const next = await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text !== HELD_REPLY, 30_000);
       assert(next.text === keep, `the next turn was "${next.text}"`);
       assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-start' && e.text === drop), 'the removed message was sent');
     },
@@ -4024,7 +4047,7 @@ const QUEUED_SCENARIOS = [
     async run(ctx) {
       const early = 'Send this one early.';
       const after = 'Then this one.';
-      await queueBehindReply(ctx, [early, after]);
+      await queueBehindReply(ctx, [early, after], undefined, HELD_REPLY);
       assert(JSON.stringify(await queuedButtons(ctx, early)) === '["send","edit","remove"]', `the queued bubble has ${JSON.stringify(await queuedButtons(ctx, early))}`);
       const tip = await (await transcript(ctx)).locator('#chat-live .chat-pending.queued', { hasText: early }).locator('button[data-queued="send"]').getAttribute('data-tip');
       assert(/If no tool call is running, it runs as its own turn once this reply ends/.test(tip ?? ''), `Send now's tooltip is "${tip}"`);
@@ -4035,10 +4058,11 @@ const QUEUED_SCENARIOS = [
       assert(JSON.stringify(await queuedButtons(ctx, after)) === '["send","edit","remove"]', `the queued one has ${JSON.stringify(await queuedButtons(ctx, after))}`);
       await waitFor('the chat bar to count one queued', async () => /working… 1 queued/.test(await chatState(ctx)), 5_000);
       // The reply carries on; the sent message is the next turn, ahead of the one still queued, in the same process.
+      await releaseReply(ctx);
       await turnCarriedOn(ctx);
       await waitEvent(ctx.s, ctx.id, 'turn-start', (e) => e.text === after, 40_000);
       const turns = events(ctx.s, ctx.id).filter((e) => e.event === 'turn-start').map((e) => e.text);
-      assert(JSON.stringify(turns) === JSON.stringify(['Tell me twelve lines.', early, after]), `the turns were ${JSON.stringify(turns)}`);
+      assert(JSON.stringify(turns) === JSON.stringify([HELD_REPLY, early, after]), `the turns were ${JSON.stringify(turns)}`);
       assert(events(ctx.s, ctx.id).filter((e) => e.event === 'start').length === 1, 'a new chat process started');
       await waitFor('the sent message to show once', async () => (await userBubbles(ctx, early)) === 1, 10_000);
     },
@@ -4048,7 +4072,8 @@ const QUEUED_SCENARIOS = [
     name: 'send-now-during-tool-call',
     prompt: 'E2E send a queued message now during a tool call',
     async run(ctx) {
-      const prompt = 'Run a long tool call, please.';
+      // Held (SA-384): the tool runs until released, so the steps below always land while it does.
+      const prompt = 'Run a long tool call until released, please.';
       const now = 'Also say how long it took.';
       const after = 'And list the files after.';
       const frame = await openTranscript(ctx);
@@ -4061,8 +4086,8 @@ const QUEUED_SCENARIOS = [
       }
       await queuedAction(ctx, now, 'send');
       await waitEvent(ctx.s, ctx.id, 'enqueued-mid-turn', (e) => e.text === now, 5_000);
-      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'joined-turn'), 'the tool call had already finished: the stand-in tool is too quick for this check');
       assert((await queuedShown(ctx)).some((t) => t.includes(after)), 'the other queued message went too');
+      await releaseReply(ctx);
       // Taken in at the tool result: one reply to both, one turn.
       await waitEvent(ctx.s, ctx.id, 'joined-turn', (e) => e.text === now, 15_000);
       await waitEvent(ctx.s, ctx.id, 'turn-end', undefined, 30_000);
@@ -6037,10 +6062,11 @@ const SCENARIOS = [
     async run(ctx) {
       const frame = await openTranscript(ctx);
       await chatHere(frame);
-      await send(frame, 'Tell me twelve lines.');
+      await send(frame, HELD_REPLY);
       await midReply(ctx);
       await click(ctx, '#chat-end');
       await waitFor('the chat bar to say the reply is finishing', async () => /Chat ended: Claude is finishing/.test(await chatState(ctx)), 5_000);
+      await releaseReply(ctx);
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 30_000);
       await waitEvent(ctx.s, ctx.id, 'exit');
       assert(!events(ctx.s, ctx.id).some((e) => e.event === 'interrupt'), 'End chat interrupted the reply');
@@ -6054,7 +6080,8 @@ const SCENARIOS = [
     async run(ctx) {
       const frame = await openTranscript(ctx);
       await chatHere(frame);
-      await send(frame, 'Tell me twelve lines.');
+      // Held, never released (SA-384): Stop ends the hold, so it always lands mid-reply.
+      await send(frame, HELD_REPLY);
       await midReply(ctx);
       await click(ctx, '#chat-stop');
       await waitEvent(ctx.s, ctx.id, 'interrupt', undefined, 5_000);
@@ -6850,12 +6877,13 @@ const SCENARIOS = [
     async run(ctx) {
       const frame = await openTranscript(ctx);
       await chatHere(frame);
-      await send(frame, 'Tell me twelve lines.');
+      await send(frame, HELD_REPLY);
       await midReply(ctx);
       const t = tab(ctx);
       await t.hover();
       await t.locator('.tab-actions .action-label').first().click();
       await waitFor('the transcript tab to close', async () => (await t.count()) === 0, 5_000);
+      await releaseReply(ctx);
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 30_000);
       await waitEvent(ctx.s, ctx.id, 'stdin-end');
       await waitEvent(ctx.s, ctx.id, 'exit');
@@ -6870,7 +6898,8 @@ const SCENARIOS = [
     async run(ctx) {
       const frame = await openTranscript(ctx);
       await chatHere(frame);
-      await send(frame, 'Tell me twelve lines.');
+      // Held, never released (SA-384): the reply is still running whenever the reopened tab is ready, and Stop ends it.
+      await send(frame, HELD_REPLY);
       await midReply(ctx);
       const t = tab(ctx);
       await t.hover();
@@ -6882,7 +6911,6 @@ const SCENARIOS = [
       assert(await (await transcript(ctx)).isVisible('#chat-stop'), 'Stop is hidden in the reopened tab');
       assert((await sendLabel(ctx)) === 'Queue', `the Send button reads "${await sendLabel(ctx)}", not Queue`);
       assert((await liveText(ctx)).includes(FIRST_LINE), 'the reopened tab does not show the reply');
-      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-end'), 'the turn had already ended: the stand-in reply is too quick for this check');
       // Stop there interrupts the finishing reply; once the process has exited the bar is the usual one.
       await click(ctx, '#chat-stop');
       await waitEvent(ctx.s, ctx.id, 'interrupt', undefined, 5_000);
@@ -6905,7 +6933,9 @@ const SCENARIOS = [
       const toasts = () => ctx.page.locator('.notifications-toasts .notification-toast');
       const frame = await openTranscript(ctx);
       await chatHere(frame);
-      await send(frame, 'Tell me twelve lines.');
+      // Held (SA-384): released only once the reopened tab is at the back, so the turn never ends with it in front
+      // (a turn that ends with its tab in front counts as seen, and is never notified).
+      await send(frame, HELD_REPLY);
       await midReply(ctx);
       const t = tab(ctx);
       await t.hover();
@@ -6914,10 +6944,10 @@ const SCENARIOS = [
       const again = await openTranscript(ctx);
       await chatHere(again);
       await waitFor('the reopened tab to say the reply is finishing', async () => /Chat ended: Claude is finishing/.test(await chatState(ctx)), 5_000);
-      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-end'), 'the turn had already ended: the stand-in reply is too quick for this check');
       // Another editor in front while the reply finishes.
       await openUntitledFile(ctx);
       await waitFor('the reopened tab to go to the back', async () => (await ctx.page.locator('.tabs-container .tab.active', { hasText: ctx.title }).count()) === 0, 10_000);
+      await releaseReply(ctx);
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 30_000);
       await waitFor('the notification that the reply finished', async () => /finished replying in "E2E notify the reopened tab"/.test(await toastText(ctx)), 10_000);
       const shown = await toasts().filter({ hasText: 'finished replying' }).count();
@@ -6933,11 +6963,12 @@ const SCENARIOS = [
     async run(ctx) {
       const frame = await openTranscript(ctx);
       await chatHere(frame);
-      await send(frame, 'Tell me twelve lines.');
+      await send(frame, HELD_REPLY);
       await midReply(ctx);
       await sidebarMenu(ctx, 'Resume Session');
       const box = await modal(ctx, 'Claude is still replying');
       await box.locator('.monaco-button', { hasText: 'Wait for the Reply' }).click();
+      await releaseReply(ctx);
       const end = await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 30_000);
       const exit = await waitEvent(ctx.s, ctx.id, 'exit');
       const term = await waitEvent(ctx.s, ctx.id, 'terminal-resume', undefined, 20_000);
@@ -6952,7 +6983,8 @@ const SCENARIOS = [
     async run(ctx) {
       const frame = await openTranscript(ctx);
       await chatHere(frame);
-      await send(frame, 'Tell me twelve lines.');
+      // Held, never released (SA-384): Stop It Now always lands before the reply's last line.
+      await send(frame, HELD_REPLY);
       await midReply(ctx);
       await sidebarMenu(ctx, 'Resume Session');
       const box = await modal(ctx, 'Claude is still replying');
@@ -6985,6 +7017,7 @@ const SCENARIOS = [
       });
       assert(below.reply, 'the finishing reply is not shown');
       assert(below.below, 'the waiting messages are not below the finishing reply');
+      await releaseReply(ctx);
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 30_000);
       assert(!events(ctx.s, ctx.id).some((e) => e.event === 'interrupt'), 'sending while it finished interrupted the reply');
       await newChatGets(ctx, [first, second]);
@@ -7013,6 +7046,7 @@ const SCENARIOS = [
       assert(shown.length === 1 && shown[0].includes(first), `the waiting message shows as ${JSON.stringify(shown)}`);
       assert(!events(ctx.s, ctx.id).some((e) => e.event === 'remote-control'), 'Remote Control was asked for on the ended chat');
       // The wait ends as before: the message starts the new chat, and the notice goes with the wait.
+      await releaseReply(ctx);
       await newChatGets(ctx, [first]);
       await waitFor('the notice to go', async () => !(await notice()), 10_000);
       assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-start' && /^\/rc/.test(e.text)), '/rc went to Claude as a turn');
@@ -7028,7 +7062,6 @@ const SCENARIOS = [
       // `/rc` with nothing waiting: taken at once, so the box empties and the chat shows Remote Control turning on
       // while the ended chat still finishes its reply.
       await send(await transcript(ctx), '/rc');
-      assert(!events(ctx.s, ctx.id).some((e) => e.event === 'exit'), 'the ended chat had already exited when /rc was sent: the stand-in reply is too quick for this check');
       await waitFor('the box to empty while the ended chat finishes (/rc taken at once)', async () => (await composerText(ctx)) === '', 5_000);
       assert(/Chat ended: Claude is finishing/.test(await chatState(ctx)), 'the box emptied only once the ended chat had stopped: /rc was not taken at once');
       await waitFor('the chat to show Remote Control turning on', async () => /Turning on Remote Control/.test(await infoText()), 5_000);
@@ -7036,6 +7069,7 @@ const SCENARIOS = [
       // Typed meanwhile: it stays in the box through the start.
       await (await transcript(ctx)).fill('#composer-input', typed);
       // The reply ends, the process exits, and a new chat starts with no message and takes Remote Control.
+      await releaseReply(ctx);
       const exit = await waitEvent(ctx.s, ctx.id, 'exit', undefined, 30_000);
       const rc = await waitEvent(ctx.s, ctx.id, 'remote-control', (e) => e.enabled === true, 15_000);
       assert(rc.i > exit.i, 'Remote Control was asked for before the ended chat had exited');
@@ -7061,6 +7095,7 @@ const SCENARIOS = [
       await box.locator('.monaco-button', { hasText: 'Wait for the Reply' }).click();
       await waitFor('/rc to come back to the box', async () => (await composerText(ctx)) === '/rc', 5_000);
       await waitFor('Remote Control to stop showing as turning on', async () => !/Turning on Remote Control/.test(await infoText()), 5_000);
+      await releaseReply(ctx);
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 30_000);
       const exit = await waitEvent(ctx.s, ctx.id, 'exit', undefined, 10_000);
       const opened = await waitEvent(ctx.s, ctx.id, 'terminal-resume', undefined, 20_000);
@@ -7092,6 +7127,7 @@ const SCENARIOS = [
       await waitFor('the box to empty after the second /rc', async () => (await composerText(ctx)) === '', 5_000);
       assert(!(await notice()), `the second /rc showed a notice: "${await notice()}"`);
       assert(/Turning on Remote Control/.test(await infoText()), 'Remote Control stopped showing as turning on after the second /rc');
+      await releaseReply(ctx);
       await newChatGets(ctx, [first]);
       const exit = events(ctx.s, ctx.id).find((e) => e.event === 'exit');
       const rc = await waitEvent(ctx.s, ctx.id, 'remote-control', (e) => e.enabled === true, 15_000);
@@ -8958,6 +8994,7 @@ const SCENARIOS = [
       await waitFor('the Send button to read Queue', async () => (await sendLabel(ctx)) === 'Queue', 5_000);
       await sendWhileFinishing(ctx, text, { button: true });
       await waitFor('the chat bar to say the message starts a new chat', async () => /Your message starts a new chat after it/.test(await chatState(ctx)), 5_000);
+      await releaseReply(ctx);
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 30_000);
       await newChatGets(ctx, [text]);
     },
@@ -8976,7 +9013,7 @@ const SCENARIOS = [
       assert(!events(ctx.s, ctx.id).some((e) => e.event === 'turn-end' && e.how === 'completed'), 'the reply ran to the end after Stop');
       await newChatGets(ctx, [text]);
       // At once: the new chat gets the message within a couple of seconds of Stop (a new process takes about one to
-      // start). About 4 s of the reply are left when Stop is pressed, so waiting for it to finish would take longer.
+      // start). The reply is held and never released, so it would never finish by itself.
       const got = events(ctx.s, ctx.id).find((e) => e.event === 'turn-start' && e.text === text);
       const took = got.t - stoppedAt;
       assert(took < 2_500, `the new chat got the message ${took} ms after Stop, not at once`);
@@ -9049,6 +9086,7 @@ const SCENARIOS = [
       await t.hover();
       await t.locator('.tab-actions .action-label').first().click();
       await waitFor('the transcript tab to close', async () => (await t.count()) === 0, 5_000);
+      await releaseReply(ctx);
       await waitEvent(ctx.s, ctx.id, 'turn-end', (e) => e.how === 'completed', 30_000);
       await waitEvent(ctx.s, ctx.id, 'exit');
       await neverSent(ctx, text);
