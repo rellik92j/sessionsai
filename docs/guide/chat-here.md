@@ -120,7 +120,7 @@ Rewind is greyed out, and its tooltip says why, while:
 - Claude is working, or a permission card waits for your answer. Press **Stop**, or wait for the turn to end.
 - messages are queued, or wait for an ended chat. Send or remove them first. A rewind never drops or reorders them.
 - the session is open in a terminal (use `/rewind` there) or in another Claude Code process.
-- another rewind is under way. Messages you send meanwhile stay in the box.
+- another rewind is under way. Messages you send meanwhile stay in the box, and so does a message typed in a subagent's own view, whose box is greyed out until the rewind has finished.
 
 Background subagents or shells that are still running don't stop a rewind. The dialog says what happens to each of them:
 

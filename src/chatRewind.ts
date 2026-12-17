@@ -181,6 +181,40 @@ export function stopFirstRefusal(stopped: number, why: string): string {
 }
 
 /**
+ * The conversation step of a rewind (SA-421, made testable in SA-439). `rewind` sends rewind_conversation. After Stop
+ * Them and Rewind's stops (`stopped` defined), a refusal because of a turn Claude Code runs or has queued by itself
+ * (`commands_queued`, `turn_running`) is tried again once, after `wait` (ClaudeChat.waitForRewind) says a rewind can
+ * go; `onRetry` hears of it first. Resolves the reply once the conversation has gone back. Otherwise it resolves the
+ * line for the chat: the wait's reason when it gave up, else the refusal's error. Once `gone` (the tab closed during
+ * the wait), it resolves neither, and nothing is tried again.
+ */
+export async function rewindConversationAfterStops<R extends { rewound: boolean; reason?: string; error?: string }>(s: {
+  stopped: number | undefined;
+  rewind: () => Promise<R>;
+  wait: () => Promise<string | undefined>;
+  gone?: () => boolean;
+  onRetry?: (reason: string) => void;
+}): Promise<{ conversation?: R; notice?: string }> {
+  let conversation = await s.rewind();
+  if (!conversation.rewound && s.stopped !== undefined && (conversation.reason === 'commands_queued' || conversation.reason === 'turn_running')) {
+    s.onRetry?.(conversation.reason);
+    const why = await s.wait();
+    if (s.gone?.()) {
+      return {};
+    }
+    if (why) {
+      return { notice: stopFirstRefusal(s.stopped, why) };
+    }
+    conversation = await s.rewind();
+  }
+  if (conversation.rewound) {
+    return { conversation };
+  }
+  const error = (conversation.error ?? '').replace(/\.?\s*$/, '.');
+  return { notice: s.stopped !== undefined ? stopFirstRefusal(s.stopped, error) : `Could not rewind: ${error}` };
+}
+
+/**
  * What the chat says once Code Only has gone (SA-330): the files restored, as many as the dry run listed, or why not.
  * The transcript and the message box are left as they were.
  */

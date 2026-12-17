@@ -60,10 +60,65 @@ test('a rewind marker naming nothing listed, or malformed, ends nothing', () => 
   }
 });
 
+test('SA-439: the agents a rewind ended are kept by id, and one resumed since is taken out', () => {
+  const cut = (text) => {
+    const tracker = live.trackTasks();
+    for (const l of text.split('\n').filter(Boolean)) tracker.add(JSON.parse(l));
+    return [...tracker.cutByRewind()];
+  };
+  assert.deepEqual(cut(beforeRewind), [], 'nothing before the rewind');
+  assert.deepEqual(cut(log), ['a421cut000000001'], 'not the shell from the cut turn, nor the agent from the kept one');
+  // Resumed from its transcript view after the rewind: listed again, so no longer one the rewind ended.
+  const resumed = JSON.stringify({
+    parentUuid: u(4),
+    isSidechain: false,
+    type: 'user',
+    message: { role: 'user', content: '<task-notification>\n<task-id>a421cut000000001</task-id>\n<summary>Agent "Sleep, then write" was resumed by the user</summary>\n</task-notification>' },
+    uuid: u(30),
+    timestamp: '2026-12-09T10:05:00.000Z',
+  });
+  assert.deepEqual(cut(`${log}\n${resumed}`), []);
+  assert.ok(ids(live.runningTasks(`${log}\n${resumed}`)).includes('a421cut000000001'));
+  // The transcript's one parse gives the same set.
+  const { parseTranscriptAndTasks } = require('../out/transcripts');
+  assert.deepEqual([...parseTranscriptAndTasks({ id: '5a421000-1111-4222-8333-944455556666', filePath: 'x.jsonl', source: 'claude' }, log).cutByRewind], ['a421cut000000001']);
+});
+
+test("SA-439: a cut agent's run box is off though its own log has no interrupt row", async () => {
+  const { SubagentProgressReader } = require('../out/subagentProgress');
+  const { runEnded, runMessageBlock, RUN_FINISHED_REASON, RUN_REWINDING_REASON } = require('../out/runMessage');
+  const own = await new SubagentProgressReader().read(path.join(fixtures, 'rewound-agent-no-interrupt', 'agent-a421cut000000001.jsonl'));
+  assert.equal(own.finished, false, 'its own log, with the row removed, says nothing of an end');
+  const tracker = live.trackTasks();
+  for (const l of lines) tracker.add(JSON.parse(l));
+  const tasks = tracker.tasks();
+  // After the re-read the transcript no longer lists it as a subagent, so nothing says it ran in the background.
+  const state = (cutByRewind) => ({ ownFinished: own.finished, listedBackground: false, running: tasks.some((t) => t.id === 'a421cut000000001'), cutByRewind });
+  assert.equal(runEnded(state(tracker.cutByRewind().has('a421cut000000001'))), true);
+  assert.equal(runMessageBlock({ finished: true, elsewhere: false, chat: true, background: true }), RUN_FINISHED_REASON);
+  // Without the rewind's word, as before SA-439: the box stayed on.
+  assert.equal(runEnded(state(false)), false);
+  // The other ways a run ends are as they were.
+  assert.equal(runEnded({ ownFinished: true, listedBackground: false, running: undefined, cutByRewind: false }), true);
+  assert.equal(runEnded({ ownFinished: false, listedBackground: true, running: false, cutByRewind: false }), true);
+  assert.equal(runEnded({ ownFinished: false, listedBackground: true, running: true, cutByRewind: false }), false);
+  assert.equal(runEnded({ ownFinished: false, listedBackground: true, running: undefined, cutByRewind: false }), false, 'the main log not read yet');
+  assert.equal(runMessageBlock({ finished: false, rewinding: true, elsewhere: false, chat: true, background: true }), RUN_REWINDING_REASON);
+});
+
 test('the existing fixtures list the same tasks: only an agent launched in a cut turn is dropped', () => {
   for (const name of fs.readdirSync(fixtures).filter((n) => n.endsWith('.jsonl') && n !== 'rewound-background-agent.jsonl')) {
     const text = fs.readFileSync(path.join(fixtures, name), 'utf8');
     const unmarked = text.split('\n').filter((l) => !l.includes('"rewound":true')).join('\n');
     assert.deepEqual(live.runningTasks(text), live.runningTasks(unmarked), name);
+    const tracker = live.trackTasks();
+    for (const l of text.split('\n')) {
+      try {
+        tracker.add(JSON.parse(l));
+      } catch {
+        // Not a record.
+      }
+    }
+    assert.equal(tracker.cutByRewind().size, 0, `${name}: no agent a rewind ended`);
   }
 });

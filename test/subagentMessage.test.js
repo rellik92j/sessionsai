@@ -14,6 +14,7 @@ const {
   RUN_FOREGROUND_REASON,
   RUN_MESSAGE_HELP,
   RUN_NO_CHAT_REASON,
+  RUN_REWINDING_REASON,
 } = require('../out/runMessage');
 const { subagentProgress } = require('../out/subagentProgress');
 
@@ -84,6 +85,18 @@ test('the box sends only to a running background run whose session has a chat he
   assert.equal(runMessageBlock({ ...here, chat: false, background: undefined }), RUN_NO_CHAT_REASON);
   assert.equal(runMessageBlock({ ...here, chat: true, background: false }), RUN_FOREGROUND_REASON);
   assert.equal(runMessageBlock({ ...here, chat: true, background: undefined }), RUN_FOREGROUND_REASON, 'not known to be in the background');
+});
+
+test("SA-439: the box holds its message while the main session's chat rewinds", () => {
+  // A message passed on now would be a turn of the main session, which the rewind then cuts.
+  for (const elsewhere of [true, false]) {
+    for (const chat of [true, false]) {
+      assert.equal(runMessageBlock({ finished: false, rewinding: true, elsewhere, chat, background: true }), RUN_REWINDING_REASON);
+      assert.equal(runMessageBlock({ finished: true, rewinding: true, elsewhere, chat, background: true }), RUN_FINISHED_REASON, 'finished still says so first');
+    }
+  }
+  assert.equal(runMessageBlock({ finished: false, rewinding: false, elsewhere: false, chat: true, background: true }), undefined, 'and sends again once it has finished');
+  assert.match(RUN_REWINDING_REASON, /rewind is under way/);
 });
 
 test('the box sends nothing while another process has the session open, even with a chat here (SA-305)', () => {

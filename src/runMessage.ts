@@ -42,15 +42,25 @@ export function relayUnsentNote(why: RelayUnsentWhy): string {
 }
 
 /**
- * Why a subagent run's message box cannot send now, or undefined when it can. `finished`: the run's own log has ended,
- * or the main session no longer lists it as running. `elsewhere`: another process has the main session open (SA-305);
- * it comes before `chat`, since starting a chat here would not help. `chat`: a chat with the main session has its
- * process up in this window. `background`: the run was started in the background; undefined when nothing says. Only a
- * running background run of a session with such a chat, and open nowhere else, can be sent to.
+ * Why the box cannot send: the main session's chat is rewinding (SA-439). The message would go as a turn of the main
+ * session, which the rewind then cuts, so it waits in the box until the rewind has finished.
  */
-export function runMessageBlock(s: { finished: boolean; elsewhere: boolean; chat: boolean; background: boolean | undefined }): string | undefined {
+export const RUN_REWINDING_REASON = 'A rewind is under way in the main session. Send this once it has finished.';
+
+/**
+ * Why a subagent run's message box cannot send now, or undefined when it can. `finished`: the run's own log has ended,
+ * or the main session no longer lists it as running (runEnded). `rewinding`: the main session's chat in this window is
+ * rewinding (SA-439). `elsewhere`: another process has the main session open (SA-305); it comes before `chat`, since
+ * starting a chat here would not help. `chat`: a chat with the main session has its process up in this window.
+ * `background`: the run was started in the background; undefined when nothing says. Only a running background run of
+ * a session with such a chat, and open nowhere else, can be sent to.
+ */
+export function runMessageBlock(s: { finished: boolean; rewinding?: boolean; elsewhere: boolean; chat: boolean; background: boolean | undefined }): string | undefined {
   if (s.finished) {
     return RUN_FINISHED_REASON;
+  }
+  if (s.rewinding) {
+    return RUN_REWINDING_REASON;
   }
   if (s.elsewhere) {
     return RUN_ELSEWHERE_REASON;
@@ -62,6 +72,18 @@ export function runMessageBlock(s: { finished: boolean; elsewhere: boolean; chat
     return RUN_FOREGROUND_REASON;
   }
   return undefined;
+}
+
+/**
+ * Whether a subagent run has ended, for its message box and Stop. `ownFinished`: its own log says so (it ends with a
+ * reply, or with Claude Code's "[Request interrupted by user…]" row). `listedBackground`: the main session's transcript
+ * lists it as a background run; `running`: the main log still has it running (undefined when that log has not been
+ * read). A background run the main session lists and no longer runs has been reported on or stopped. `cutByRewind`: a
+ * conversation rewind cut its launch, and Claude Code stopped it (SA-421); that needs neither the subagent list, which
+ * no longer has it, nor the row in its own log (SA-439).
+ */
+export function runEnded(s: { ownFinished: boolean; listedBackground: boolean; running: boolean | undefined; cutByRewind: boolean }): boolean {
+  return s.ownFinished || s.cutByRewind || (s.listedBackground && s.running === false);
 }
 
 /**
