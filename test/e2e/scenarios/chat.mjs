@@ -216,8 +216,24 @@ const newCopilotSessionTab = (ctx) => frameWith(ctx.page, 'body[data-session^="c
 // ---------- the Sessions view's … menu (SA-208) ----------
 
 const NEW_CHAT_MODE_TITLE = 'Permission Mode for New Chats';
-/** The Sessions view's … (More Actions) button, in the side bar's title. */
-const viewMenuButton = (page) => page.locator('.part.sidebar .title-actions a.action-label.codicon-toolbar-more').first();
+/**
+ * The Sessions view's header, in the side bar. With the Agent Vault view beside it, each view has a header of its own
+ * and the side bar's title "…" is the container's menu, listing the two views (SA-455).
+ */
+const sessionsHeader = (page) => page.locator('.part.sidebar .pane-header').filter({ has: page.locator('h3.title', { hasText: /^\s*Sessions\s*$/ }) }).first();
+/**
+ * The Sessions view's … (More Actions) button: in its own header, which VS Code shows only while the pointer is over
+ * the view or it has focus, so it is hovered first. If VS Code ever shows the Sessions view alone, its actions move
+ * into the side bar's title, and the button is taken from there.
+ */
+async function viewMenuButton(page) {
+  const header = sessionsHeader(page);
+  if (await header.count()) {
+    await header.hover();
+    return header.locator('.actions a.action-label.codicon-toolbar-more').first();
+  }
+  return page.locator('.part.sidebar .title-actions a.action-label.codicon-toolbar-more').first();
+}
 /** The rows of the menu showing, top to bottom: each item's label, and `---` for a separator. */
 const menuRows = (page) =>
   page.locator('.monaco-menu .actions-container').first().evaluate((ul) =>
@@ -228,7 +244,7 @@ const menuRows = (page) =>
 /** Opens the Sessions view's … menu and returns its rows (see menuRows); the menu stays open. */
 async function openViewMenu(ctx) {
   await sidebar(ctx);
-  await viewMenuButton(ctx.page).click();
+  await (await viewMenuButton(ctx.page)).click();
   await ctx.page.locator('.monaco-menu .action-item').first().waitFor({ state: 'visible', timeout: 10_000 });
   return menuRows(ctx.page);
 }
@@ -6726,9 +6742,11 @@ const SCENARIOS = [
         async () => ((await ctx.page.locator('.settings-editor .settings-header').first().textContent({ timeout: 1_000 }).catch(() => '')) || '').includes('@ext:rellik92j.sessionsai'),
         10_000,
       );
+      // The list draws only the rows in view, sorted by group, so it is checked for SessionsAI's settings, not one by
+      // name: the Agent Vault group, first, pushed Chat Permission Mode out of view (SA-455).
       await waitFor(
-        'the Settings editor to list Chat Permission Mode',
-        async () => ((await ctx.page.locator('.settings-editor .settings-body').first().textContent({ timeout: 1_000 }).catch(() => '')) || '').includes('Chat Permission Mode'),
+        "the Settings editor to list SessionsAI's settings",
+        async () => ((await ctx.page.locator('.settings-editor .settings-body').first().textContent({ timeout: 1_000 }).catch(() => '')) || '').includes('Claude Sessions ›'),
         10_000,
       );
       // Escape (twice, as the first may only leave the search box) closes it, so the sidebar can be clicked again.
