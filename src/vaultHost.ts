@@ -120,6 +120,31 @@ export function syncedRootsFromEnv(env: NodeJS.ProcessEnv): string[] {
 /** What the host calls that older todo-vault releases lack (both came in v0.13.0). */
 const NEEDED_METHODS = ['close', 'getDependencies'] as const;
 
+/** The most items one `VaultService.listItems` call returns; core refuses a larger limit. */
+const PAGE = 500;
+
+/**
+ * Every item `filter` matches, in work order, however many there are. One `listItems` call returns `PAGE` at most, so
+ * this reads page after page. The pages are of one moment: core reads its index synchronously, and nothing is awaited
+ * here, so no write or reload can land between two of them and drop or repeat an item.
+ */
+function listEvery(service: VaultService, filter: { project?: string; ready?: boolean } = {}): Item[] {
+  const out: Item[] = [];
+  for (;;) {
+    const { total, items } = service.listItems({ ...filter, sort: 'work', limit: PAGE, offset: out.length });
+    out.push(...items);
+    if (!items.length || out.length >= total) {
+      return out;
+    }
+  }
+}
+
+/**
+ * The snapshot with every item. Core's own `items` stops at 500 (todo-vault 0.13.0, SA-481), so they are read again
+ * with `listEvery` and replace it whole, never added to it: a release whose snapshot has them all changes nothing here.
+ */
+const withEveryItem = (service: VaultService, snapshot: VaultSnapshot): VaultSnapshot => ({ ...snapshot, items: listEvery(service) });
+
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 /**
@@ -235,18 +260,25 @@ export class AgentVaultHost {
 
   // ------------------------------------------------------------------ reads
 
-  /** The whole vault, re-read from disk, queued behind any write in flight. */
+  /** The whole vault, every item in it, re-read from disk, queued behind any write in flight. */
   snapshot(): Promise<VaultSnapshot> {
-    return this.open().snapshot();
+    const service = this.open();
+    return service.snapshot().then((snapshot) => {
+      if (this.service !== service) {
+        // Let go of while it was being read, so its items can no longer be listed. `open()` says why, if none is open.
+        this.open();
+        throw new Error('The agent vault was closed while it was being read.');
+      }
+      return withEveryItem(service, snapshot);
+    });
   }
 
   /**
    * The ready set: what `vault_ready` lists, by core's own `isReady` and in its work order (due date, priority, key).
-   * `total` counts them all when there are more than `limit`. The one place the views get the ready set from, so core's
-   * `VaultService.prime` can take its place here alone once the bundle has it.
+   * The one place the views get the ready set from, so core's `VaultService.prime` can take its place here alone.
    */
-  ready(project?: string, limit = 500): { total: number; items: Item[] } {
-    return this.open().listItems({ ...(project ? { project } : {}), ready: true, sort: 'work', limit });
+  ready(project?: string): Item[] {
+    return listEvery(this.open(), { ...(project ? { project } : {}), ready: true });
   }
 
   /** The item, or undefined for a key that names nothing. */
@@ -453,7 +485,7 @@ export class AgentVaultHost {
     await this.stop();
     try {
       this.service = this.createService();
-      const snapshot = await this.service.open(root);
+      const snapshot = withEveryItem(this.service, await this.service.open(root));
       this.deps.log(`Agent vault: opened ${root}.`);
       this.setState({ kind: 'open', root });
       this.setLinks(snapshot);
@@ -483,10 +515,11 @@ export class AgentVaultHost {
     });
     // Nothing here attaches files, so no copy can happen; this is the second guard for when something does.
     service.useSyncedRoots(syncedRootsFromEnv(this.deps.env ?? process.env));
-    service.onChanged((snapshot) => {
+    service.onChanged((changed) => {
       if (this.current.kind !== 'open') {
         return;
       }
+      const snapshot = withEveryItem(service, changed);
       this.setLinks(snapshot);
       for (const l of [...this.changeListeners]) {
         try {

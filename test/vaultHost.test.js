@@ -179,10 +179,9 @@ test("the ready set, dependencies, dependents and moves are core's own", async (
   await s.host.whenSettled();
 
   const ready = s.host.ready('SA');
-  assert.equal(ready.total, 2);
   // Work order: priority (SA-4 is high), then key.
-  assert.deepEqual(ready.items.map((i) => i.key), ['SA-4', 'SA-2']);
-  assert.deepEqual(s.host.ready().items.map((i) => i.key), ['SA-4', 'SA-2']);
+  assert.deepEqual(ready.map((i) => i.key), ['SA-4', 'SA-2']);
+  assert.deepEqual(s.host.ready().map((i) => i.key), ['SA-4', 'SA-2']);
   // The same answer the core gives directly.
   assert.deepEqual(
     s.host.service.read((v) => v.listItems({ ready: true }).items.map((i) => i.key)),
@@ -228,7 +227,7 @@ test('a write goes through the service, is on disk, and shows in the next read a
   s.host.onChanged((snap) => changed.push(snap));
   const item = await s.host.transition('SA-4', 'in_progress');
   assert.equal(item.status, 'in_progress');
-  assert.deepEqual(s.host.ready().items.map((i) => i.key), ['SA-2']);
+  assert.deepEqual(s.host.ready().map((i) => i.key), ['SA-2']);
   assert.equal((await s.host.snapshot()).items.find((i) => i.key === 'SA-4').status, 'in_progress');
   assert.match(fs.readFileSync(s.host.service.itemPath('SA-4'), 'utf8'), /status: in_progress/);
   // The watcher sees this window's own write too.

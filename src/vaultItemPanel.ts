@@ -496,7 +496,11 @@ class ItemPanel {
   /** The item and the vault as they are on disk now; throws when the item is gone, or the vault is another one. */
   private async current(): Promise<{ item: Item; items: Item[] }> {
     this.checkVault();
-    const { item, items } = await this.deps.host.fresh(this.key);
+    const { item, items } = await this.deps.host.fresh(this.key).catch((err) => {
+      // A vault let go of during the read fails it: say the folder changed when that is why.
+      this.checkVault();
+      throw err;
+    });
     this.checkVault();
     if (!item) {
       throw new Error(`${this.key} is no longer in the vault.`);

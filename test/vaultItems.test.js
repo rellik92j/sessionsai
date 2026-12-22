@@ -83,7 +83,7 @@ async function openHost(root) {
   return host;
 }
 
-const viewOf = async (host) => buildVaultView(await host.snapshot(), host.ready().items, (k) => host.dependencies(k), host.rules());
+const viewOf = async (host) => buildVaultView(await host.snapshot(), host.ready(), (k) => host.dependencies(k), host.rules());
 const keys = (rows) => rows.map((r) => r.key);
 
 let shared;
@@ -134,7 +134,7 @@ test('the groups come in the view order, closed ones marked, rows in the board o
 test("the ready rows are the host's ready set, in its work order", async () => {
   const host = await sharedHost();
   const view = await viewOf(host);
-  const fromHost = keys(host.ready().items).filter((k) => !k.startsWith('ARC-'));
+  const fromHost = keys(host.ready()).filter((k) => !k.startsWith('ARC-'));
   assert.deepEqual(keys(view.ready), fromHost);
   // Work order: priority (DEMO-5 is high), then key.
   assert.deepEqual(keys(view.ready), ['DEMO-5', 'DEMO-2', 'OTHER-1']);

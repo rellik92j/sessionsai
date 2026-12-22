@@ -88,6 +88,13 @@ activation, and making it loads nothing.
   compile here, and at run time leaves the host in state `failed`, naming what is missing.
 - **Dependencies** come from `VaultService.getDependencies` (v0.13.0), the function behind `vault_get_item`'s
   `dependencies` and `dependents`. Its rows have no item type, so `AgentVaultHost` looks each key's item up.
+- **Every item, not the first 500.** `VaultService.snapshot()` in v0.13.0 stops at 500 items, closed low-priority ones
+  left out first, and `listItems` returns 500 at most per call. `AgentVaultHost.snapshot()`, `fresh()`, `ready()` and
+  `onChanged` therefore page through `listItems` until they have them all. The pages are read with nothing awaited
+  between them, so no write or reload can move an item from one page to another. The pages replace the snapshot's
+  `items` and are never added to them, so a release whose snapshot is complete gives no item twice.
+  `test/vaultOver500.test.js` fails once the pinned release has no limit: the paging of the snapshot can then go.
+  `scripts/measure-vault-view.mjs` times it on a synthetic vault; nearly all of a refresh is core reading the files.
 - **Writes** go through `VaultService`, which queues them and reloads before writing, so fields SessionsAI does not
   know are kept.
 - **Signed comments.** The item panel's composer adds comments through `AgentVaultHost.addComment(key, body, author)`,
