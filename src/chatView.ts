@@ -622,7 +622,7 @@ export const REPORTED_MODE_SOURCE = 'Claude Code reports this mode, not the one 
  * `defaults` (Claude Code only, SA-86): what its own settings give, which the pickers show labelled as Claude Code's
  * default: the mode when no mode was picked, and the model and effort a process with no flag for them runs on.
  * `defaults.modeReported`: the mode is one Claude Code reported, not the one its settings files give.
- * `defaults.effortManaged` (SA-236): the effort is one managed settings fix, which a level picked here does not override.
+ * `defaults.effortManaged` (SA-236): the effort is one managed settings give, which a level picked here overrides (SA-475).
  * `defaults.effortCap` (SA-241): the `maxEffortLevel` Claude Code clamps any level above to, a picked one included, or
  * the organization's cap for the model when that is lower (SA-255, source `organization`).
  * `modeSeq` (SA-257): the number of the page's last mode pick the tab has handled. Until a state carries its number,
@@ -705,7 +705,7 @@ export function chatStateMessage(
     // Claude Code reports a level already capped, so one equal to the cap may be the cap's rather than the model's own:
     // the page names it as the level the model runs at under that cap.
     defaultEffortCapped: !!own?.level && own.level === defaults?.effortCap?.value,
-    // SA-236: managed settings fix the effort for this model, so the picker shows theirs and offers no other level.
+    // SA-236: managed settings give the effort for this model, so the picker's Default entry says it is theirs.
     effortManaged: !!defaults?.effort && !!defaults.effortManaged,
     // SA-241: the highest level Claude Code runs this model at, and the file whose maxEffortLevel says so; or (SA-255)
     // the organization, whose cap for the model on its account is the lower.

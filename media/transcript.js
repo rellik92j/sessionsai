@@ -525,7 +525,7 @@
 
     /** What the pickers add to the entry that shows what Claude Code's own settings give (SA-86). */
     const CLAUDE_DEFAULT = '(Claude Code default)';
-    /** What the effort picker adds to the level managed settings fix (SA-236). */
+    /** What the effort picker adds to the level managed settings give (SA-236). */
     const MANAGED = '(managed settings)';
     /** What the pickers add to what the session last ran with, from its log (SA-312). */
     const LAST_USED = '(last used)';
@@ -754,10 +754,9 @@
         return;
       }
       const used = s.usedEffort || '';
-      // Managed settings fix the level for this model (SA-236): they apply above every other level, a pick here
-      // included, so the chip shows theirs and the other levels cannot be picked.
+      // Managed settings give the level for this model (SA-236). It is only where a chat with none picked starts: a
+      // level picked here overrides it, up to any maxEffortLevel (SA-475), so it is named as theirs and locks nothing.
       const managed = !!s.effortManaged && !!s.defaultEffort;
-      const fixed = managed ? `Managed settings set the effort to ${effortName(s.defaultEffort)} for this model, so a level picked here would not override it` : '';
       // A maxEffortLevel caps the level for this model (SA-241): Claude Code runs any level above it at the cap, a level
       // picked here included, so those levels cannot be picked and the one shown says what it runs at.
       const cap = s.effortCap || '';
@@ -808,25 +807,24 @@
         } else {
           const last = e.value === used;
           e.note = [last ? '(last used)' : '', above(e.value) ? runsAt : ''].filter(Boolean).join(' ');
-          e.disabled = managed || above(e.value);
-          e.title = [effortAbout(e.value), last ? "The level this session's last request ran at" : '', fixed, above(e.value) ? capped : ''].filter(Boolean).join('. ');
+          e.disabled = above(e.value);
+          e.title = [effortAbout(e.value), last ? "The level this session's last request ran at" : '', above(e.value) ? capped : ''].filter(Boolean).join('. ');
         }
       }
-      effortPick.value = managed ? '' : s.effort || '';
+      effortPick.value = s.effort || '';
       // Extra high is Claude Code's xhigh, which its settings and the New Session picker call it.
       const shown = effortPick.value || s.defaultEffort || '';
       effortPick.lines = [
-        managed ? `${fixed} (${s.defaultEffortSource || ''}).` : '',
         // A level above the cap, picked or from the settings, runs at the cap; any cap is named, with its file.
         above(shown) ? `${effortName(shown)} is above the cap, so Claude Code runs at ${effortName(cap)}: ${capped}.` : cap ? `${capped}.` : '',
         // No level picked: where the one Claude Code's settings give comes from, which may be per model (SA-234).
-        !managed && !effortPick.value && own
+        !effortPick.value && own
           ? [`No level picked. ${ownWhy}`, skipped].filter(Boolean).join(' ')
-          : !managed && !effortPick.value && s.defaultEffort
-            ? `No level picked, so Claude Code's settings decide it for this model: ${s.defaultEffortSource || ''}.`
+          : !effortPick.value && s.defaultEffort
+            ? `No level picked, so Claude Code's settings decide it for this model: ${s.defaultEffortSource || ''}.${managed ? ` A level picked here overrides it${cap ? `, up to ${effortName(cap)}` : ''}.` : ''}`
             : '',
         // SA-312: nothing picked, so the level the session last ran at.
-        s.effortLastUsed && !managed ? 'No level picked, so a chat here starts at the level this session last ran at.' : '',
+        s.effortLastUsed ? 'No level picked, so a chat here starts at the level this session last ran at.' : '',
         shown === 'xhigh' ? "Extra high is Claude Code's xhigh level." : '',
       ];
       renderChip(effortPick);
@@ -961,8 +959,7 @@
         if (!b || b.disabled || !p) return;
         const entry = p.entries[Number(b.dataset.pick)];
         closePicker(true);
-        // The entry shown picks nothing. Under a managed effort that is Default, which the chip shows while the tab
-        // keeps its own pick for a model the managed settings do not name (SA-245), so Default there keeps that pick.
+        // The entry shown picks nothing.
         if (entry && entry.value !== p.value) choose(p, entry.value);
       });
       pickMenu.addEventListener('keydown', (e) => {

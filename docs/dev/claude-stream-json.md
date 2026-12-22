@@ -1947,11 +1947,11 @@ session's effort to a fixed level, which is returned before the table built from
 Not covered: the `effort` a real turn logs under a managed file (`applied` comes from the resolver a turn uses), a newer
 model than Opus 4.6, and managed settings from the registry, a plist or the server.
 
-**The chip does not follow this yet.** SA-236 read the documentation's general rule, that nothing overrides managed
-settings, as covering effort. With a managed effort for the chat's model, the chip shows that level marked **(managed
-settings)**, its tooltip says a level picked there would not override it, and the other levels in its list cannot be
-picked (`managedEffort` in `src/claudeSettings.ts`). The tab's own pick, if it had one, is kept and still passed on, so
-by this result the chat runs at the pick while the chip shows the managed level. SA-475 is to drop that lock.
+**The chip follows this (SA-475).** With a managed effort for the chat's model and nothing picked, the chip shows that
+level marked **(managed settings)**, and its tooltip says a level picked there overrides it (`managedEffort` in
+`src/claudeSettings.ts`). Every level up to the cap can be picked; the chip then shows the pick, which is what the chat
+is given. The level the session last ran at is not carried over a managed one (`lastUsedEffort` in `src/lastUsed.ts`):
+only a level picked in the tab overrides it. From SA-236 until SA-475 the chip locked on the managed level.
 
 **`maxEffortLevel` (SA-241), from a read-only search of 2.1.336's bundled code.** The setting's own description says
 any level above it (an `/effort` or `/model` pick, `--effort`, `CLAUDE_CODE_EFFORT_LEVEL`, a model default) is clamped
