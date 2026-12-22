@@ -733,7 +733,7 @@
         "claudeSessions.agentVault.offerWorkerWorktreeRemoval": {
           "type": "boolean",
           "default": true,
-          "markdownDescription": "Offer to remove a worktree **Start a Worker** made once its item is done or disregarded and it has nothing to lose: no uncommitted changes, no open pull request on its branch (asked of the GitHub CLI, `gh`), and no commit that no other branch or remote has. Nothing is removed until you click **Remove**. Off, **SessionsAI: Remove Finished Worker Worktrees…** still removes them."
+          "markdownDescription": "Offer to remove a worktree **Start a Worker** made once its item is done or disregarded and it has no work to lose: no uncommitted changes, no open pull request on its branch (asked of the GitHub CLI, `gh`), and no commit that no other branch or remote has. Nothing is removed until you click **Remove**; gitignored files in the worktree then go too. Off, **SessionsAI: Remove Finished Worker Worktrees…** still removes them."
         },
         "claudeSessions.agentVault.workerUsageWarnFiveHour": {
           "type": "number",

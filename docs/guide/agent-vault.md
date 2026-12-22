@@ -145,7 +145,7 @@ Claude Code finds the repo's agents from the worktree, but it doesn't load the r
 
 ### Removing a worker's worktree
 
-Once a worker's item is **Done** or **Disregard**, SessionsAI offers to remove the worktree it made for that worker. Click **Remove** in the message to remove it, **Review…** to choose which ones to remove, or **Don't Ask Again** to stop the offers, which turns `claudeSessions.agentVault.offerWorkerWorktreeRemoval` off. Each worktree is offered once per VS Code window, and only while the Agent Vault view is open. You can also remove them at any time with **SessionsAI: Remove Finished Worker Worktrees…**, from the Command Palette or the Agent Vault view's **…** menu. It lists the worktrees that can go, all ticked.
+Once a worker's item is **Done** or **Disregard**, SessionsAI offers to remove the worktree it made for that worker. Click **Remove** in the message to remove it, **Review…** to choose which ones to remove, or **Don't Ask Again** to stop the offers, which turns `claudeSessions.agentVault.offerWorkerWorktreeRemoval` off. Each worktree is offered once per VS Code window, and only while the Agent Vault view is open. You can also remove them at any time with **SessionsAI: Remove Finished Worker Worktrees…**, from the Command Palette or the Agent Vault view's **…** menu. It lists the worktrees that can go, all ticked. Removing one with a large `node_modules` can take a few minutes; a notification stays up until it is done.
 
 Nothing is removed until you click. SessionsAI checks each worktree again just before it removes it, and keeps any worktree that:
 
@@ -153,16 +153,18 @@ Nothing is removed until you click. SessionsAI checks each worktree again just b
 - has a rebase, merge, cherry-pick, revert or bisect in progress;
 - has files marked `skip-worktree` or `assume-unchanged`, since git doesn't report changes to those, or refs of its own under `refs/worktree/`;
 - has another git worktree inside it;
-- has an open pull request. SessionsAI asks the GitHub CLI (`gh`) about its branch's name, the branch it tracks, and every remote branch at the commit it has checked out, as far as your repo knows them. If `gh` isn't installed, isn't signed in, or doesn't answer within 15 seconds, the worktree is kept;
-- has commits that no remote and no other local branch has. On a detached HEAD, with no branch of its own, any commit that no branch, remote branch or tag has keeps it;
+- has an open pull request. SessionsAI asks the GitHub CLI (`gh`) about its branch's name, the branch it tracks, and every remote branch that contains the commit it has checked out, as far as your repo has fetched them. Once that commit is in the remote's default branch or in `main`, `master`, `dev` or `develop`, its work is merged, and only the branches exactly at it are asked about. If `gh` isn't installed, isn't signed in, or doesn't answer within 15 seconds, the worktree is kept;
+- has commits that no remote and no other local branch has. A commit whose subject line is on a remote counts as merged, also with a pull request number such as `(#12)` added, as a squash merge does. On a detached HEAD, with no branch of its own, any commit that no branch, remote branch or tag has keeps it;
 - is locked (`git worktree lock`);
-- is open in a SessionsAI tab, a running terminal or the workspace, or holds a session that was active in the last hour.
+- is open in a SessionsAI tab, a running terminal or the workspace, or holds a session that was active in the last hour. Only the tabs, terminals and folders of the VS Code window you are in count, so look in your other windows first.
+
+Two cases it can't get right. An open pull request is missed when its branch was pushed under another name and the worktree has since moved off the pushed commits, for example by amending them; the pushed commits stay on the remote. And when several commits were squashed into one and their remote branch is gone, the worktree is kept, since their subject lines are nowhere on the remote: remove it yourself with `git worktree remove`.
 
 When a worktree is kept, SessionsAI writes the reason to its **SessionsAI Chat** output. A worktree is removed with `git worktree remove`, never forced. Its branch is kept. If git can't delete the whole folder, for example because `node_modules` in it is a link to another folder, SessionsAI says so and leaves the rest for you to delete. SessionsAI only removes worktrees it made itself when it started a worker. Other worktrees, including any made before this feature, are never touched.
 
-Two things go with a removed worktree without a warning, so copy or commit them first if you need them:
+SessionsAI doesn't look for these two things, and they go with a removed worktree, so copy or commit them first if you need them:
 
-- **Gitignored files**, such as `node_modules`, a `.env` file, or a separate clone inside an ignored folder.
+- **Gitignored files**, such as `node_modules`, a `.env` file, or a separate clone inside an ignored folder. A repo you made with `git init` inside a tracked folder goes too.
 - **Commits you left behind on a detached HEAD.** If you commit with no branch checked out and then check out something else, reset or amend, only the worktree's own reflog still has the old commit, and that is deleted with the worktree. Commits made on a branch stay in that branch's reflog.
 
 If a worker never starts because its tab closed first, its new worktree is removed straight away, but only while it still holds nothing but the commit it was made on.

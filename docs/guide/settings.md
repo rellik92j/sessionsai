@@ -48,7 +48,7 @@ Every SessionsAI setting starts with `claudeSessions.`. Open them with **Setting
 | `claudeSessions.agentVault.workerWorktree` | `true` | Start each worker in a new git worktree of the repo, under its `.claude/worktrees/`, so it never moves your own checkout to another branch. SessionsAI offers to remove one once its item is done. Off, a worker starts in the repo's folder itself. |
 | `claudeSessions.agentVault.workerUsageWarnFiveHour` | `85` | **Start a Worker** asks first when at least this percentage of the plan's 5-hour usage window is used. `0` never asks. |
 | `claudeSessions.agentVault.workerUsageWarnWeekly` | `97` | **Start a Worker** asks first when at least this percentage of the plan's weekly usage window is used. `0` never asks. |
-| `claudeSessions.agentVault.offerWorkerWorktreeRemoval` | `true` | Offer to remove a worktree **Start a Worker** made once its item is done or disregarded and it has nothing to lose. Nothing is removed until you click **Remove**. Off, **SessionsAI: Remove Finished Worker Worktrees…** still removes them. See [Removing a worker's worktree](agent-vault.md#removing-a-workers-worktree). |
+| `claudeSessions.agentVault.offerWorkerWorktreeRemoval` | `true` | Offer to remove a worktree **Start a Worker** made once its item is done or disregarded and it has no work to lose. Nothing is removed until you click **Remove**; gitignored files in the worktree then go too. Off, **SessionsAI: Remove Finished Worker Worktrees…** still removes them. See [Removing a worker's worktree](agent-vault.md#removing-a-workers-worktree). |
 
 ## Keep warm
 

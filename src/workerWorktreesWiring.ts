@@ -1,11 +1,13 @@
 import { execFile } from 'child_process';
-import { existsSync, rmSync } from 'fs';
+import { existsSync } from 'fs';
 import * as vscode from 'vscode';
 import { e2eEnv } from './e2eEnv';
 import { AgentVaultHost } from './vaultHost';
 import {
+  freshStatuses,
   GH_TIMEOUT_MS,
   insideAny,
+  isClosed,
   OFFER_WORKTREE_REMOVAL_SETTING,
   readRecords,
   REMOVE_WORKER_WORKTREES_COMMAND,
@@ -33,7 +35,7 @@ const SWEEP_EVERY_MS = 30 * 60_000;
 
 export interface WorkerWorktreesWiring {
   host: AgentVaultHost;
-  git(args: string[], cwd: string): Promise<string>;
+  git(args: string[], cwd: string, timeoutMs?: number): Promise<string>;
   /** Folders of the open transcript tabs. */
   openFolders(): string[];
   /** Folder and last-written time of each loaded session. */
@@ -91,19 +93,19 @@ export function registerWorkerWorktrees(context: vscode.ExtensionContext, w: Wor
     git: w.git,
     gh,
     exists: (p) => existsSync(p),
-    itemStatus: async (key) => (await w.host.fresh(key)).item?.status,
+    itemStatus: async (key) => (await freshStatuses(w.host, [key])).get(key),
     inUse: (p) => inUse(p, w),
-    removeFolder: (p) => rmSync(p, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 }),
     records,
     save: (list) => Promise.resolve(context.globalState?.update(WORKER_WORKTREES_STATE, list)),
     offerOn: () => w.config().get<boolean>(OFFER_WORKTREE_REMOVAL_SETTING, true) !== false,
     turnOfferOff: () => Promise.resolve(w.config().update(OFFER_WORKTREE_REMOVAL_SETTING, false, vscode.ConfigurationTarget.Global)),
     toast: (message, actions) => Promise.resolve(vscode.window.showInformationMessage(message, ...actions)),
     pickMany: async (rows, title) => {
-      const picked = await vscode.window.showQuickPick(rows, { title, canPickMany: true, placeHolder: 'The worker worktrees to remove: items done or disregarded, with nothing to lose' });
+      const picked = await vscode.window.showQuickPick(rows, { title, canPickMany: true, placeHolder: 'The worker worktrees to remove. Gitignored files in them, such as node_modules or .env, go too.' });
       return picked?.map((r) => r.value);
     },
     info: (message) => void vscode.window.showInformationMessage(message),
+    progress: (title, task) => Promise.resolve(vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title }, task)),
     log: w.log,
     record: w.record,
   });
@@ -119,9 +121,8 @@ export function registerWorkerWorktrees(context: vscode.ExtensionContext, w: Wor
       if (w.host.state.kind !== 'open' || !records().length) {
         return;
       }
-      void w.host
-        .snapshot()
-        .then((snap) => cleaner.offer(new Set(snap.items.filter((i) => i.status === 'done' || i.status === 'disregard').map((i) => i.key))))
+      void freshStatuses(w.host, records().map((r) => r.key))
+        .then((statuses) => cleaner.offer(new Set([...statuses].filter(([, status]) => isClosed(status)).map(([key]) => key))))
         .catch((err) => w.log(`Worker worktrees: ${err instanceof Error ? err.message : String(err)}`));
     }, OFFER_DEBOUNCE_MS);
   };

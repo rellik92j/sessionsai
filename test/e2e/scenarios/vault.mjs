@@ -1221,7 +1221,7 @@ function workerWorktreeScenarios() {
           await closeItem(ctx, key);
           const offer = await waitFor('the offer', () => eventsSince(ctx, since).find((e) => e.event === 'vault-worker-worktree-offer' && e.keys.includes(key)), 30_000);
           assert(offer.paths.some((p) => path.resolve(p).toLowerCase() === path.resolve(wt).toLowerCase()), `the offer was for ${JSON.stringify(offer.paths)}`);
-          const text = `The worker worktree for ${key} (done) has no uncommitted changes and no open PR. Remove it?`;
+          const text = `The worker worktree for ${key} (done) has no uncommitted changes and no open PR. Remove it, along with any gitignored files in it, such as node_modules or .env?`;
           await waitFor('the toast', async () => (await toastText(ctx)).includes(text), 10_000);
           assert(existsSync(wt) && listsWorktree(repo, wt), 'the worktree went before Remove was clicked');
           const toast = ctx.page.locator('.notifications-toasts .notification-toast', { hasText: text }).first();
@@ -1235,8 +1235,7 @@ function workerWorktreeScenarios() {
           assert(!pass.checked.includes(key) && !pass.offered.length, `the next pass was ${JSON.stringify(pass)}`);
           assert(!eventsSince(ctx, again).some((e) => e.event === 'vault-worker-worktree-offer'), 'offered again');
           await toast.locator('.monaco-button', { hasText: /^Remove$/ }).click();
-          const removed = await waitFor('the worktree to be removed', () => eventsSince(ctx, since).find((e) => e.event === 'vault-worker-worktree-removed' && e.key === key), 30_000);
-          assert(removed.how === 'git', `removed by ${removed.how}`);
+          await waitFor('the worktree to be removed', () => eventsSince(ctx, since).find((e) => e.event === 'vault-worker-worktree-removed' && e.key === key), 30_000);
           assert(!existsSync(wt), `${wt} is still there`);
           assert(!listsWorktree(repo, wt), 'git still lists the worktree');
           await waitFor('the result', async () => (await toastText(ctx)).includes('Removed 1 worker worktree.'), 10_000);

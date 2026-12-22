@@ -102,6 +102,8 @@ export function withoutRecord(list: readonly WorkerWorktreeRecord[], p: string):
 const STATUS = ['-c', 'core.longpaths=true', 'status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=none'];
 /** Never `--force`. The settings are for the status git runs itself before it deletes anything, as in STATUS. */
 const removeArgs = (p: string) => ['-c', 'core.longpaths=true', '-c', 'status.showUntrackedFiles=normal', 'worktree', 'remove', p];
+/** No limit on the removal: a git stopped partway leaves a half-deleted folder it no longer lists as a worktree. */
+const NO_LIMIT = 0;
 
 /**
  * What a worktree's own git dir holds while an operation is stopped halfway. `git status` can be empty then, with a
@@ -149,8 +151,11 @@ const nestedIn = (listed: ListedWorktree, all: readonly ListedWorktree[]): Liste
   all.find((w) => w !== listed && isInside(path.resolve(w.path), path.resolve(listed.path)));
 
 export interface WorktreeCheckDeps {
-  /** git with `args` in `cwd`, no shell: stdout, or a rejection whose message is git's stderr. */
-  git(args: string[], cwd: string): Promise<string>;
+  /**
+   * git with `args` in `cwd`, no shell: stdout, or a rejection whose message is git's stderr. `timeoutMs` replaces the
+   * usual limit; 0 is none.
+   */
+  git(args: string[], cwd: string, timeoutMs?: number): Promise<string>;
   /** gh with `args` in `cwd`, no shell, with a timeout: stdout, or a rejection (not installed, not signed in, timed out). */
   gh(args: string[], cwd: string): Promise<string>;
   exists(p: string): boolean;
@@ -158,8 +163,6 @@ export interface WorktreeCheckDeps {
   itemStatus(key: string): Promise<string | undefined>;
   /** Why the folder is in use in this window (an open tab or terminal, a workspace folder, a session writing there), or undefined. */
   inUse(p: string): string | undefined;
-  /** Deletes a folder and everything in it. */
-  removeFolder(p: string): void;
 }
 
 export type WorktreeVerdict =
@@ -169,13 +172,27 @@ export type WorktreeVerdict =
 
 const firstLine = (err: unknown) => (err instanceof Error ? err.message : String(err)).split(/\r?\n/)[0].trim();
 
-const isClosed = (status: string) => status === 'done' || status === 'disregard';
+export const isClosed = (status: string | undefined): boolean => status === 'done' || status === 'disregard';
+
+/**
+ * The status of each item in `keys` as it is on disk now, undefined for one the vault does not have. Each is looked up
+ * by its key after the re-read: the snapshot's own list stops at 500 items and leaves out closed ones first.
+ */
+export async function freshStatuses(host: { snapshot(): Promise<unknown>; item(key: string): { status: string } | undefined }, keys: readonly string[]): Promise<Map<string, string | undefined>> {
+  await host.snapshot();
+  return new Map(keys.map((k) => [k, host.item(k)?.status]));
+}
+
+/** Branch names that finished work ends up in, beside each remote's default branch. */
+const TRUNKS = ['main', 'master', 'dev', 'develop'];
 
 /**
  * The names a PR from the worktree could have as its head: its branch's own, when a remote has one of that name; its
- * upstream's, which `git push -u origin HEAD:other` names differently; and that of every remote branch at its HEAD, on a
- * branch or detached, which `git push origin HEAD:other` leaves as the only trace. `unclear`: a ref whose branch can't
- * be told, since a remote's name may itself hold a slash.
+ * upstream's, which `git push -u origin HEAD:other` names differently; and that of every remote branch that contains its
+ * HEAD, on a branch or detached, which `git push origin HEAD:other` leaves as the only trace (the branch may have moved on
+ * since, as with GitHub's Update branch). Once a trunk contains HEAD, the work is merged and every later branch contains
+ * it too, so then only the branches right at HEAD count. `unclear`: a ref whose branch can't be told, since a remote's
+ * name may itself hold a slash.
  */
 async function pushedAs(branch: string | undefined, rec: WorkerWorktreeRecord, git: WorktreeCheckDeps['git']): Promise<string[] | { unclear: string }> {
   const heads = new Set<string>();
@@ -193,14 +210,17 @@ async function pushedAs(branch: string | undefined, rec: WorkerWorktreeRecord, g
       heads.add(upstream.slice(prefix.length));
     }
   }
-  // `<remote>/HEAD` only points at another of them, so symbolic refs are left out.
-  const atHead = lines(await git(['for-each-ref', '--points-at', 'HEAD', '--format=%(refname) %(symref)', 'refs/remotes'], rec.path))
-    .map((l) => l.split(' '))
-    .filter(([, symref]) => !symref)
-    .map(([ref]) => ref);
-  if (atHead.length) {
+  const remoteBranches = async (filter: '--contains' | '--points-at') =>
+    lines(await git(['for-each-ref', filter, 'HEAD', '--format=%(refname) %(symref)', 'refs/remotes'], rec.path)).map((l) => l.split(' '));
+  let refs = await remoteBranches('--contains');
+  if (refs.length) {
     const remotes = lines(await git(['remote'], rec.repo));
-    for (const ref of atHead) {
+    // `<remote>/HEAD` is a symbolic ref to the remote's default branch.
+    const trunks = new Set([...refs.map(([, symref]) => symref), ...remotes.flatMap((r) => TRUNKS.map((t) => `refs/remotes/${r}/${t}`))]);
+    if (refs.some(([ref]) => trunks.has(ref))) {
+      refs = await remoteBranches('--points-at');
+    }
+    for (const [ref] of refs.filter(([, symref]) => !symref)) {
       const names = remotes.map((r) => `refs/remotes/${r}/`).filter((p) => ref.startsWith(p) && ref.length > p.length);
       if (!names.length) {
         return { unclear: ref };
@@ -299,12 +319,13 @@ export async function checkWorktree(rec: WorkerWorktreeRecord, d: WorktreeCheckD
       return { remove: true, status };
     }
     // On a branch, which is kept when the worktree goes: commits that no remote and no other local branch has (its own
-    // branch left out, as in scripts/prune-worktrees.mjs), and whose subject no remote has either (squash and rebase
-    // merges give new hashes).
-    const own = await d.git(['rev-list', '--no-merges', '--format=%s', 'HEAD', '--not', '--remotes', `--exclude=refs/heads/${branch}`, '--branches'], rec.path);
-    const subjects = own.split(/\r?\n/).filter((l) => l && !/^commit [0-9a-f]{40,64}$/.test(l));
+    // branch left out; `--exclude` before `--branches` takes the name without refs/heads/), and whose subject no remote
+    // has either (squash and rebase merges give new hashes, and GitHub's squash adds " (#12)" to the subject).
+    const own = await d.git(['rev-list', '--no-merges', '--format=:%s', 'HEAD', '--not', '--remotes', `--exclude=${branch}`, '--branches'], rec.path);
+    // Each commit is a `commit <hash>` line, then its subject after a colon.
+    const subjects = lines(own).filter((l) => l.startsWith(':')).map((l) => l.slice(1));
     if (subjects.length) {
-      const merged = new Set((await d.git(['log', '--no-merges', '--format=%s', '--remotes'], rec.repo)).split(/\r?\n/).filter(Boolean));
+      const merged = new Set(lines(await d.git(['log', '--no-merges', '--format=%s', '--remotes'], rec.repo)).flatMap((s) => [s, s.replace(/ \(#\d+\)$/, '')]));
       const lost = subjects.filter((s) => !merged.has(s));
       if (lost.length) {
         return { remove: false, reason: `${lost.length === 1 ? 'a commit' : `${lost.length} commits`} on no remote and no other branch, such as "${lost[0]}"`, status };
@@ -316,18 +337,11 @@ export async function checkWorktree(rec: WorkerWorktreeRecord, d: WorktreeCheckD
   return { remove: true, status, branch };
 }
 
-/** An error from `git worktree remove` that is about a path too long to delete, and nothing else. */
-export function isPathTooLong(err: unknown): boolean {
-  const text = `${(err as { code?: unknown })?.code ?? ''} ${err instanceof Error ? err.message : String(err)}`;
-  return /ENAMETOOLONG|filename too long|file name too long|path too long|name too long/i.test(text);
-}
-
-export type RemoveResult = { removed: true; how: 'git' | 'folder' } | { removed: false; reason: string; gone?: boolean };
+export type RemoveResult = { removed: true } | { removed: false; reason: string; gone?: boolean };
 
 /**
  * Removes one worktree after checking it again: `git worktree remove` with no `--force`, so git refuses a dirty or
- * locked one on its own as well. Only when git failed on a path too long to delete (Windows) is the folder deleted
- * here, after a clean re-check, and then just its registration removed. Any other failure, a refusal included, keeps it.
+ * locked one on its own as well. Nothing is ever deleted any other way: when git fails, what is left stays.
  */
 export async function removeWorktree(rec: WorkerWorktreeRecord, d: WorktreeCheckDeps): Promise<RemoveResult> {
   const v = await checkWorktree(rec, d);
@@ -335,33 +349,18 @@ export async function removeWorktree(rec: WorkerWorktreeRecord, d: WorktreeCheck
     return { removed: false, reason: v.reason, ...(v.gone ? { gone: true } : {}) };
   }
   try {
-    await d.git(removeArgs(rec.path), rec.repo);
-    // git can succeed and still leave the folder, as with a junction in node_modules on Windows.
-    return d.exists(rec.path) ? { removed: false, reason: LEFTOVER } : { removed: true, how: 'git' };
+    await d.git(removeArgs(rec.path), rec.repo, NO_LIMIT);
   } catch (err) {
-    if (!isPathTooLong(err)) {
-      return { removed: false, reason: `git worktree remove failed (${firstLine(err)})` };
-    }
-    // Checked once more before anything is deleted by hand.
-    const again = await checkWorktree(rec, d);
-    if (!again.remove) {
-      return { removed: false, reason: again.reason };
-    }
-    try {
-      d.removeFolder(rec.path);
-      // The folder is gone, so this drops only its registration.
-      await d.git(removeArgs(rec.path), rec.repo);
-    } catch (e) {
-      return { removed: false, reason: `the folder could not be deleted (${firstLine(e)})` };
-    }
-    return d.exists(rec.path) ? { removed: false, reason: LEFTOVER } : { removed: true, how: 'folder' };
+    return { removed: false, reason: `git worktree remove failed (${firstLine(err)})` };
   }
+  // git can succeed and still leave the folder, as with a junction in node_modules on Windows.
+  return d.exists(rec.path) ? { removed: false, reason: LEFTOVER } : { removed: true };
 }
 
 /**
  * Removes the worktree a failed start made seconds ago, but only while it holds nothing but what `git worktree add`
  * checked out: still on a detached HEAD that some branch, remote branch or tag has, not locked, no other worktree inside
- * it, and nothing uncommitted. No fallback. True when removed, its folder included.
+ * it, and nothing uncommitted. True when removed, its folder included.
  */
 export async function discardUnusedWorktree(repo: string, dir: string, git: WorktreeCheckDeps['git'], exists: (p: string) => boolean = existsSync): Promise<boolean> {
   try {
@@ -376,7 +375,7 @@ export async function discardUnusedWorktree(repo: string, dir: string, git: Work
     if ((await git(['rev-list', 'HEAD', '--not', '--branches', '--remotes', '--tags'], dir)).trim()) {
       return false;
     }
-    await git(removeArgs(dir), repo);
+    await git(removeArgs(dir), repo, NO_LIMIT);
     return !exists(dir);
   } catch {
     return false;
@@ -399,6 +398,8 @@ export interface CleanerDeps extends WorktreeCheckDeps {
   /** A multi-select pick: the rows picked, or undefined when cancelled. */
   pickMany<T>(rows: Array<{ label: string; description?: string; detail?: string; picked?: boolean; value: T }>, title: string): Promise<T[] | undefined>;
   info(message: string): void;
+  /** Runs `task` with `title` shown until it ends: a large node_modules can take minutes to delete. */
+  progress<T>(title: string, task: () => Promise<T>): Promise<T>;
   log(line: string): void;
   record?(event: Record<string, unknown>): void;
 }
@@ -413,6 +414,8 @@ export class WorkerWorktreeCleaner {
   /** Worktrees the toast has offered in this window: each is offered once. */
   private readonly offered = new Set<string>();
   private busy = false;
+  /** Worktrees being removed now, which can take minutes: a second Remove meanwhile leaves them alone. */
+  private readonly removing = new Set<string>();
   /** The closed items of a change that came while a pass ran: looked at once that pass is done. */
   private pending: ReadonlySet<string> | undefined;
 
@@ -442,7 +445,7 @@ export class WorkerWorktreeCleaner {
 
   /**
    * The toast: offers the worktrees that may go and have not been offered in this window yet. `closedKeys` are the items
-   * now done or disregarded, from the snapshot the vault last sent, so only their worktrees are checked.
+   * now done or disregarded, so only their worktrees are checked.
    */
   async offer(closedKeys: ReadonlySet<string>): Promise<void> {
     if (this.busy) {
@@ -480,8 +483,8 @@ export class WorkerWorktreeCleaner {
     const names = ready.map((r) => `${r.rec.key} (${statusWord(r.verdict.status)})`);
     const message =
       ready.length === 1
-        ? `The worker worktree for ${names[0]} has no uncommitted changes and no open PR. Remove it?`
-        : `The worker worktrees for ${names.slice(0, -1).join(', ')} and ${names[names.length - 1]} have no uncommitted changes and no open PR. Remove them?`;
+        ? `The worker worktree for ${names[0]} has no uncommitted changes and no open PR. Remove it, along with any gitignored files in it, such as node_modules or .env?`
+        : `The worker worktrees for ${names.slice(0, -1).join(', ')} and ${names[names.length - 1]} have no uncommitted changes and no open PR. Remove them, along with any gitignored files in them, such as node_modules or .env?`;
     this.d.record?.({ event: 'vault-worker-worktree-offer', keys: ready.map((r) => r.rec.key), paths: ready.map((r) => r.rec.path) });
     const choice = await this.d.toast(message, [REMOVE, REVIEW, DONT_ASK]);
     if (choice === REMOVE) {
@@ -523,17 +526,30 @@ export class WorkerWorktreeCleaner {
     await this.removeAll(picked, keptNote);
   }
 
+  private async removeOne(rec: WorkerWorktreeRecord): Promise<RemoveResult> {
+    const key = norm(rec.path);
+    if (this.removing.has(key)) {
+      return { removed: false, reason: 'it is already being removed' };
+    }
+    this.removing.add(key);
+    try {
+      return await this.d.progress(`Removing the worker worktree for ${rec.key}. A large one can take a few minutes.`, () => removeWorktree(rec, this.d));
+    } finally {
+      this.removing.delete(key);
+    }
+  }
+
   private async removeAll(recs: WorkerWorktreeRecord[], note = ''): Promise<void> {
     let removed = 0;
     const failed: string[] = [];
     const dropped: string[] = [];
     for (const rec of recs) {
-      const r = await removeWorktree(rec, this.d);
+      const r = await this.removeOne(rec);
       if (r.removed) {
         removed++;
         dropped.push(rec.path);
-        this.d.log(`Removed the worker worktree ${rec.path} (${rec.key})${r.how === 'folder' ? ': its folder was deleted after git hit a path too long, then its registration removed' : ''}.`);
-        this.d.record?.({ event: 'vault-worker-worktree-removed', key: rec.key, path: rec.path, how: r.how });
+        this.d.log(`Removed the worker worktree ${rec.path} (${rec.key}).`);
+        this.d.record?.({ event: 'vault-worker-worktree-removed', key: rec.key, path: rec.path });
       } else {
         if (r.gone) {
           dropped.push(rec.path);

@@ -959,10 +959,10 @@ export function activate(context: vscode.ExtensionContext): void {
    */
   const workerFiles = new WorkerSettingsFiles(context.globalStorageUri && path.join(context.globalStorageUri.fsPath, 'worker-settings'), logChat);
   const workerHost = agentVaultHost;
-  /** git for the workers' worktrees, with no shell. */
-  const workerGit = (args: string[], cwd: string): Promise<string> =>
+  /** git for the workers' worktrees, with no shell. `timeout` 0 is none, for a removal. */
+  const workerGit = (args: string[], cwd: string, timeout = 30_000): Promise<string> =>
     new Promise((resolve, reject) =>
-      execFile('git', args, { cwd, timeout: 30_000, windowsHide: true, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) =>
+      execFile('git', args, { cwd, timeout, windowsHide: true, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) =>
         // git missing or not runnable (ENOENT, EACCES) is told apart from git refusing the folder (SA-438).
         err
           ? reject(Object.assign(new Error(String(stderr || err.message).trim()), typeof err.code === 'string' ? { notRun: true, code: err.code } : {}))
