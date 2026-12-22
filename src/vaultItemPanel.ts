@@ -125,8 +125,8 @@ const message = (err: unknown) => (err instanceof Error ? err.message : String(e
 /**
  * The agent vault's item panels (SA-435): one editor panel per item, opened from a row of the Agent Vault view or
  * from the palette's Open Agent Vault Item…, and revealed when that item's panel is already open. Each holds the
- * vault (`AgentVaultHost.acquire()`) only while it is visible, and redraws when its item, or anything it shows,
- * changes on disk.
+ * vault (`AgentVaultHost.acquire()`) only while it is visible, or while an edit made in it is still running, and
+ * redraws when its item, or anything it shows, changes on disk.
  *
  * Edits (SA-436): status, priority, assignee and labels through VS Code's pickers, run here; the summary and the
  * description through the page, which sends the text and the text it started from. Every write goes to the panel's own
@@ -418,7 +418,11 @@ class ItemPanel {
   /** True while an edit from this panel is being chosen or written: one at a time. */
   private editing = false;
 
-  /** Runs one edit, tells the page how it ended, and says why when core refused it. */
+  /**
+   * Runs one edit, tells the page how it ended, and says why when core refused it. The edit has its own hold on the
+   * vault: it re-reads the item before it writes, and hiding or closing the panel in between would otherwise close the
+   * vault under it and lose the save.
+   */
   private async edit(op: EditOp, run: () => Promise<Outcome>): Promise<void> {
     if (this.editing) {
       this.postEdit(op, { outcome: 'failed', error: 'Another change to this item is still being made.' });
@@ -426,11 +430,14 @@ class ItemPanel {
     }
     this.editing = true;
     let result: Outcome;
+    let hold: Disposable | undefined;
     try {
+      hold = this.deps.host.acquire();
       result = await run();
     } catch (err) {
       result = { outcome: 'failed', error: coreErrorText(err) };
     } finally {
+      hold?.dispose();
       this.editing = false;
     }
     if (result.outcome === 'failed') {

@@ -81,7 +81,10 @@ activation, and making it loads nothing.
   reload and git process already started, so nothing still works in the folder afterwards. A closed service is final,
   so the next open makes a new one, and its synchronous readers throw. `AgentVaultHost` therefore leaves state `open`
   and lets go of the service before it closes it: a view or panel refresh that arrives late gets the host's own "not
-  open" or "still opening", never the closed service. A host.cjs without `close` or `getDependencies` fails to
+  open" or "still opening", never the closed service. That also refuses a write, so code that reads and then writes
+  takes its own hold for the whole of it (the item panel's edits, Start a Worker): the view it was started from may be
+  hidden or closed in between. No hold outlives `dispose()`, so it first lets the reads already queued finish, and a
+  save re-reading its item as the window closes is still written. A host.cjs without `close` or `getDependencies` fails to
   compile here, and at run time leaves the host in state `failed`, naming what is missing.
 - **Dependencies** come from `VaultService.getDependencies` (v0.13.0), the function behind `vault_get_item`'s
   `dependencies` and `dependents`. Its rows have no item type, so `AgentVaultHost` looks each key's item up.

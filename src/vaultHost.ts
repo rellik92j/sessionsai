@@ -424,6 +424,11 @@ export class AgentVaultHost {
 
   private async apply(reopen: boolean): Promise<void> {
     if (this.holders === 0 || this.disposed) {
+      if (this.disposed && this.current.kind === 'open') {
+        // The window is closing, which no hold outlives. An edit may be re-reading its item just before it writes: stay
+        // open until the reads already queued are done, so its write is accepted, and `stop()` then waits for it.
+        await this.service?.listScratch().catch(() => undefined);
+      }
       if (this.current.kind !== 'closed') {
         this.setState({ kind: 'closed' });
       }
