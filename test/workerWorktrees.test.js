@@ -491,6 +491,10 @@ test('the command picks among the removable ones, says why the others are kept, 
 
 // ---------- real git, in throwaway repos ----------
 
+/** A git that takes longer than this is stopped, so a hang fails its own test. The extension's removal has no limit. */
+const GIT_LIMIT_MS = 60_000;
+const tooLong = (args) => `git ${args.join(' ')} was still running after ${GIT_LIMIT_MS / 1000} s`;
+
 /** Runs `fn` with a repo in the temp folder, a worker worktree in it, and deps that run real git there. gh finds no PR. */
 async function withRealWorktree(t, fn) {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'sa459-')));
@@ -498,7 +502,13 @@ async function withRealWorktree(t, fn) {
   // No config but the repo's own, and no GIT_DIR of a hook that runs the tests.
   const env = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.toUpperCase().startsWith('GIT_'))), GIT_CONFIG_GLOBAL: path.join(root, 'none'), GIT_CONFIG_NOSYSTEM: '1', GIT_EDITOR: 'true' };
   const id = ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false'];
-  const run = (cwd, ...args) => execFileSync('git', [...id, ...args], { cwd, env, encoding: 'utf8', stdio: 'pipe' });
+  const run = (cwd, ...args) => {
+    try {
+      return execFileSync('git', [...id, ...args], { cwd, env, encoding: 'utf8', stdio: 'pipe', timeout: GIT_LIMIT_MS });
+    } catch (err) {
+      throw err.code === 'ETIMEDOUT' ? new Error(tooLong(args)) : err;
+    }
+  };
   const repo = path.join(root, 'repo');
   fs.mkdirSync(repo);
   run(repo, 'init', '-q', '-b', 'main');
@@ -512,7 +522,10 @@ async function withRealWorktree(t, fn) {
   run(repo, 'worktree', 'add', '-q', '--detach', rec.path, 'HEAD');
   const gh = [];
   const d = {
-    git: (args, cwd, _timeoutMs) => new Promise((resolve, reject) => execFile('git', args, { cwd, env }, (err, out, stderr) => (err ? reject(new Error(String(stderr || err.message).trim())) : resolve(out)))),
+    git: (args, cwd, _timeoutMs) =>
+      new Promise((resolve, reject) =>
+        execFile('git', args, { cwd, env, timeout: GIT_LIMIT_MS }, (err, out, stderr) => (err ? reject(new Error(err.killed ? tooLong(args) : String(stderr || err.message).trim())) : resolve(out))),
+      ),
     gh: async (args) => (gh.push(args[3]), '[]'),
     exists: fs.existsSync,
     itemStatus: async () => 'done',
@@ -739,7 +752,13 @@ test("an item's status is found in a vault of more than 500 items, as it is on d
   const { AgentVaultHost, BUNDLED_HOST_PATH, BUNDLED_RULES_PATH } = require('../out/vaultHost');
   const load = (p) => require(path.join(__dirname, '..', p));
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sa459-vault-'));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  let host;
+  // In this order: deleting the folder while it is watched can start a watch on the temp folder that nothing closes,
+  // and then this process never ends (SA-492).
+  t.after(async () => {
+    await host?.dispose();
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
   const make = new (load(BUNDLED_HOST_PATH).VaultService)({ log: () => undefined });
   await make.init(root);
   await make.createProject({ key: 'DEMO', name: 'Synthetic' });
@@ -751,7 +770,7 @@ test("an item's status is found in a vault of more than 500 items, as it is on d
   const first = files(root).find((f) => path.basename(f).startsWith('DEMO-1.'));
   const text = fs.readFileSync(first, 'utf8');
   for (let n = 2; n <= 501; n++) fs.writeFileSync(first.replace(/DEMO-1\./, `DEMO-${n}.`), text.replace(/DEMO-1\b/g, `DEMO-${n}`));
-  const host = new AgentVaultHost({
+  host = new AgentVaultHost({
     load: () => ({ host: load(BUNDLED_HOST_PATH), rules: load(BUNDLED_RULES_PATH) }),
     folder: () => root,
     probe: { isDirectory: (p) => fs.existsSync(p) && fs.statSync(p).isDirectory(), isFile: (p) => fs.existsSync(p) && fs.statSync(p).isFile() },
@@ -759,7 +778,6 @@ test("an item's status is found in a vault of more than 500 items, as it is on d
     log: () => undefined,
     env: {},
   });
-  t.after(() => host.dispose());
   host.acquire();
   assert.equal((await host.whenSettled()).kind, 'open');
   // Closed on disk by another program; no waiting for the watcher.
@@ -769,7 +787,7 @@ test("an item's status is found in a vault of more than 500 items, as it is on d
   const statuses = await freshStatuses(spied, ['DEMO-1', 'DEMO-2', 'DEMO-999']);
   assert.deepEqual([...statuses], [['DEMO-1', 'done'], ['DEMO-2', 'todo'], ['DEMO-999', undefined]]);
   assert.ok(isClosed(statuses.get('DEMO-1')) && !isClosed(statuses.get('DEMO-999')));
-  assert.equal(snap.items.length, 501, 'the host lists every item (SA-481)');
+  assert.equal(snap.items.length, 501, 'the snapshot has every item');
 });
 
 test('real git: a junction git leaves behind is not said to be removed', { skip: process.platform !== 'win32' }, async (t) => {

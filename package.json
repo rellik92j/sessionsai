@@ -19,7 +19,7 @@
   ],
   "main": "./dist/extension.js",
   "todoVault": {
-    "release": "v0.13.0"
+    "release": "v0.13.1"
   },
   "activationEvents": [],
   "contributes": {
@@ -864,8 +864,8 @@
   "scripts": {
     "compile": "tsc -p .",
     "watch": "tsc -watch -p .",
-    "test": "npm run compile && npm run bundle && node --test test/*.test.js",
-    "coverage": "npm run compile && npm run bundle && mcr -c scripts/coverage.config.js node --test test/*.test.js",
+    "test": "npm run compile && npm run bundle && node --require ./test/helpers/fileLimit.cjs --test --test-timeout=180000 test/*.test.js",
+    "coverage": "npm run compile && npm run bundle && mcr -c scripts/coverage.config.js node --require ./test/helpers/fileLimit.cjs --test --test-timeout=180000 test/*.test.js",
     "test:e2e": "npm run bundle && node test/e2e/run.mjs",
     "screenshots": "npm run bundle && node scripts/screenshots.mjs",
     "package": "npm run compile && npm run bundle && vsce package --allow-missing-repository --out releases/",
