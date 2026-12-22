@@ -146,8 +146,13 @@ Windows is where it has been run. The harness has a POSIX terminal stub too, but
   folder does not exist until a scenario writes one, so every other scenario runs with no managed settings. A scenario
   that writes one removes it afterwards, as `claude-managed-effort-pick-overrides` does. The stand-in `claude`'s defaults probe
   reads it too, to report it as Claude Code's `policySettings` (SA-192); its chat processes do not.
-- **`SESSIONSAI_E2E_CLAUDE`, `SESSIONSAI_E2E_COPILOT`, `SESSIONSAI_E2E_REVEAL`, `SESSIONSAI_E2E_OPEN_EXTERNAL` and
-  `SESSIONSAI_E2E_MANAGED_SETTINGS` count in development mode only.** The extension honours them only when VS Code
+- **The GitHub CLI** is `test/e2e/stand-in-gh.mjs`, run on VS Code's own Node when `SESSIONSAI_E2E_GH` names it
+  (`gh` in `src/workerWorktreesWiring.ts`), so a test never runs the real `gh`. The extension asks it whether a worker
+  worktree's branch has an open PR (SA-459). It answers `pr list --head <branch>` with one open PR when the branch is
+  in the JSON list in `s.ghOpen` (`SESSIONSAI_E2E_GH_OPEN`), which a scenario writes and removes afterwards, as
+  `vault-worker-worktree-kept-open-pr` does, and with none otherwise. Each call is a `gh` line (`args`, `cwd`, `open`).
+- **`SESSIONSAI_E2E_CLAUDE`, `SESSIONSAI_E2E_COPILOT`, `SESSIONSAI_E2E_GH`, `SESSIONSAI_E2E_REVEAL`,
+  `SESSIONSAI_E2E_OPEN_EXTERNAL` and `SESSIONSAI_E2E_MANAGED_SETTINGS` count in development mode only.** The extension honours them only when VS Code
   loads it with `--extensionDevelopmentPath` (or as a test extension), as the harness does, and ignores them in an
   installed extension (`e2eEnv` in `src/e2eEnv.ts`). A script that loads it any other way gets the real `claude` and
   `copilot`, the system's file manager for Reveal Log, and the system's managed settings.

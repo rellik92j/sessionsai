@@ -2220,6 +2220,13 @@ export class TranscriptPanels {
     return [...this.pinned.values(), ...(this.preview ? [this.preview] : [])];
   }
 
+  /** The folder of each open transcript tab's session, a new chat's included (SA-459: a worktree in use is kept). */
+  openFolders(): string[] {
+    return this.tabs()
+      .map((t) => projectPath(t.session))
+      .filter((p): p is string => !!p);
+  }
+
   /**
    * Opens the transcript; `highlight` words are marked and the page opens at the first match.
    * `keepOpen` opens it in (or turns the preview into) a regular tab instead of the preview tab.

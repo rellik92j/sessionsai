@@ -821,6 +821,7 @@ const scenarios = [
   ...commentScenarios(),
   ...sessionLinkScenarios(),
   ...startWorkerScenarios(),
+  ...workerWorktreeScenarios(),
 ];
 
 // ---------- comments and the write lock (SA-454) ----------
@@ -1152,6 +1153,138 @@ function startWorkerScenarios() {
             assert(!existsSync(path.join(repo, '.claude', 'worktrees')), 'a worktree was made for a refused start');
           } finally {
             await withOutsideWriter(ctx.s, (svc) => svc.updateItem('DEMO-2', { assignee: null }));
+          }
+        });
+      },
+    },
+  ];
+}
+
+// ---------- removing a finished worker's worktree (SA-459) ----------
+// Each scenario makes a throwaway ready item, starts a worker on it in a terminal (the stub exits at once, so nothing
+// is left running in the worktree), closes the item, and deletes it afterwards, so the seeded items never change.
+
+/** Runs `fn(repo, key, worktree)` with a worker started on a throwaway item, in the worker repo. */
+function withStartedWorker(ctx, summary, fn) {
+  return withWorkerRepo(
+    ctx,
+    async (repo, frame) => {
+      let key;
+      try {
+        key = await withOutsideWriter(ctx.s, async (svc) => (await svc.createItem({ project: 'DEMO', summary })).key);
+        await waitFor(`${key} in the view`, () => frame.$(`.row[data-key="${key}"]`).catch(() => null), 15_000);
+        const since = markNow(ctx);
+        await clickStart(frame, key);
+        const started = await waitFor('the worker to start', () => eventsSince(ctx, since).find((e) => e.event === 'vault-start-worker' && e.key === key), 30_000);
+        assertWorktree(repo, started.cwd, key);
+        await waitFor('the terminal stub to run', () => eventsSince(ctx, since).find((e) => e.event === 'terminal-resume'), 30_000);
+        await fn(repo, key, started.cwd);
+      } finally {
+        if (key) await withOutsideWriter(ctx.s, (svc) => svc.deleteItem(key, false)).catch(() => undefined);
+      }
+    },
+    { startWorkerIn: 'terminal' },
+  );
+}
+
+const closeItem = (ctx, key, status = 'done') => withOutsideWriter(ctx.s, (svc) => svc.updateItem(key, { status }));
+const listsWorktree = (repo, wt) =>
+  execFileSync('git', ['worktree', 'list', '--porcelain'], { cwd: repo, encoding: 'utf8' })
+    .split(/\r?\n/)
+    .some((l) => l.startsWith('worktree ') && path.resolve(l.slice(9)).toLowerCase() === path.resolve(wt).toLowerCase());
+
+/** Waits for the offer pass that looked at `key`'s worktree after `since`, and checks it offered nothing. */
+async function passFor(ctx, since, key) {
+  const pass = await waitFor(`the offer pass to look at ${key}`, () => eventsSince(ctx, since).find((e) => e.event === 'vault-worker-worktree-offer-pass' && e.checked.includes(key)), 30_000);
+  assert(!pass.offered.length, `the pass offered ${JSON.stringify(pass.offered)}`);
+  assert(!eventsSince(ctx, since).some((e) => e.event === 'vault-worker-worktree-offer'), `${key}'s worktree was offered`);
+}
+
+/** Runs Remove Finished Worker Worktrees… and returns its `vault-worker-worktrees-checked` verdict for `wt`. */
+async function checkedVerdict(ctx, wt) {
+  const since = markNow(ctx);
+  await runCommand(ctx, 'Remove Finished Worker Worktrees');
+  const ev = await waitFor('the worktrees to be checked', () => eventsSince(ctx, since).find((e) => e.event === 'vault-worker-worktrees-checked'), 30_000);
+  const v = ev.verdicts.find((x) => path.resolve(x.path).toLowerCase() === path.resolve(wt).toLowerCase());
+  assert(v, `the command did not check ${wt}: ${JSON.stringify(ev.verdicts)}`);
+  return v;
+}
+
+function workerWorktreeScenarios() {
+  return [
+    {
+      name: 'vault-worker-worktree-offer',
+      prompt: 'E2E vault worker worktree offer',
+      async run(ctx) {
+        await withStartedWorker(ctx, 'E2E worktree offer item', async (repo, key, wt) => {
+          const since = markNow(ctx);
+          await closeItem(ctx, key);
+          const offer = await waitFor('the offer', () => eventsSince(ctx, since).find((e) => e.event === 'vault-worker-worktree-offer' && e.keys.includes(key)), 30_000);
+          assert(offer.paths.some((p) => path.resolve(p).toLowerCase() === path.resolve(wt).toLowerCase()), `the offer was for ${JSON.stringify(offer.paths)}`);
+          const text = `The worker worktree for ${key} (done) has no uncommitted changes and no open PR. Remove it, along with any gitignored files in it, such as node_modules or .env?`;
+          await waitFor('the toast', async () => (await toastText(ctx)).includes(text), 10_000);
+          assert(existsSync(wt) && listsWorktree(repo, wt), 'the worktree went before Remove was clicked');
+          const toast = ctx.page.locator('.notifications-toasts .notification-toast', { hasText: text }).first();
+          for (const b of ['Remove', 'Review…', "Don't Ask Again"]) {
+            assert(await toast.locator('.monaco-button', { hasText: b }).count(), `the toast has no ${b}`);
+          }
+          // Offered once: another change to the vault, while the toast is still up, runs a pass that offers nothing.
+          const again = markNow(ctx);
+          await withOutsideWriter(ctx.s, (svc) => svc.updateItem(key, { priority: 'low' }));
+          const pass = await waitFor('the next offer pass', () => eventsSince(ctx, again).find((e) => e.event === 'vault-worker-worktree-offer-pass'), 30_000);
+          assert(!pass.checked.includes(key) && !pass.offered.length, `the next pass was ${JSON.stringify(pass)}`);
+          assert(!eventsSince(ctx, again).some((e) => e.event === 'vault-worker-worktree-offer'), 'offered again');
+          await toast.locator('.monaco-button', { hasText: /^Remove$/ }).click();
+          await waitFor('the worktree to be removed', () => eventsSince(ctx, since).find((e) => e.event === 'vault-worker-worktree-removed' && e.key === key), 30_000);
+          assert(!existsSync(wt), `${wt} is still there`);
+          assert(!listsWorktree(repo, wt), 'git still lists the worktree');
+          await waitFor('the result', async () => (await toastText(ctx)).includes('Removed 1 worker worktree.'), 10_000);
+        });
+      },
+    },
+    {
+      name: 'vault-worker-worktree-kept-dirty',
+      prompt: 'E2E vault worker worktree kept dirty',
+      async run(ctx) {
+        await withStartedWorker(ctx, 'E2E worktree dirty item', async (repo, key, wt) => {
+          writeFileSync(path.join(wt, 'e2e-untracked-notes.txt'), 'synthetic work in progress\n');
+          const since = markNow(ctx);
+          await closeItem(ctx, key, 'disregard');
+          await passFor(ctx, since, key);
+          assert(!eventsSince(ctx, since).some((e) => e.event === 'vault-worker-worktree-offer'), 'a worktree with an untracked file was offered');
+          const v = await checkedVerdict(ctx, wt);
+          assert(!v.remove && /untracked files/.test(v.reason), `the verdict was ${JSON.stringify(v)}`);
+          await waitFor('the message', async () => (await toastText(ctx)).includes('No worker worktree can be removed now.'), 10_000);
+          assert(existsSync(path.join(wt, 'e2e-untracked-notes.txt')) && listsWorktree(repo, wt), 'the worktree was removed');
+        });
+      },
+    },
+    {
+      name: 'vault-worker-worktree-kept-open-pr',
+      prompt: 'E2E vault worker worktree kept open pr',
+      async run(ctx) {
+        await withStartedWorker(ctx, 'E2E worktree open PR item', async (repo, key, wt) => {
+          const branch = 'e2e-worker-pr-branch';
+          const origin = `${repo}-origin.git`;
+          const git = (cwd, ...args) => execFileSync('git', ['-c', 'user.name=e2e', '-c', 'user.email=e2e@example.com', ...args], { cwd, stdio: 'pipe' });
+          try {
+            git(repo, 'init', '-q', '--bare', origin);
+            git(repo, 'remote', 'add', 'origin', origin);
+            git(wt, 'switch', '-q', '-c', branch);
+            git(wt, 'push', '-q', '-u', 'origin', branch);
+            writeFileSync(ctx.s.ghOpen, JSON.stringify([branch]));
+            const since = markNow(ctx);
+            await closeItem(ctx, key);
+            await passFor(ctx, since, key);
+            assert(!eventsSince(ctx, since).some((e) => e.event === 'vault-worker-worktree-offer'), 'a worktree with an open PR was offered');
+            const v = await checkedVerdict(ctx, wt);
+            assert(!v.remove && v.reason === `${branch} has an open PR`, `the verdict was ${JSON.stringify(v)}`);
+            const asked = eventsSince(ctx, since).find((e) => e.event === 'gh');
+            assert(asked && asked.args.join(' ') === `pr list --head ${branch} --state open --json number` && asked.open, `gh was asked ${JSON.stringify(asked)}`);
+            assert(existsSync(wt) && listsWorktree(repo, wt), 'the worktree was removed');
+          } finally {
+            rmSync(ctx.s.ghOpen, { force: true });
+            rmSync(origin, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
           }
         });
       },

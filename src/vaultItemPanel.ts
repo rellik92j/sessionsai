@@ -125,8 +125,8 @@ const message = (err: unknown) => (err instanceof Error ? err.message : String(e
 /**
  * The agent vault's item panels (SA-435): one editor panel per item, opened from a row of the Agent Vault view or
  * from the palette's Open Agent Vault Item…, and revealed when that item's panel is already open. Each holds the
- * vault (`AgentVaultHost.acquire()`) only while it is visible, and redraws when its item, or anything it shows,
- * changes on disk.
+ * vault (`AgentVaultHost.acquire()`) only while it is visible, or while an edit made in it is still running, and
+ * redraws when its item, or anything it shows, changes on disk.
  *
  * Edits (SA-436): status, priority, assignee and labels through VS Code's pickers, run here; the summary and the
  * description through the page, which sends the text and the text it started from. Every write goes to the panel's own
@@ -417,8 +417,14 @@ class ItemPanel {
 
   /** True while an edit from this panel is being chosen or written: one at a time. */
   private editing = false;
+  /** The folder of the vault the running edit began in, the only one it may write to. */
+  private editRoot: string | undefined;
 
-  /** Runs one edit, tells the page how it ended, and says why when core refused it. */
+  /**
+   * Runs one edit, tells the page how it ended, and says why when core refused it. The edit has its own hold on the
+   * vault: it re-reads the item before it writes, and hiding or closing the panel in between would otherwise close the
+   * vault under it and lose the save. The edit belongs to the vault open when it began: see `checkVault()`.
+   */
   private async edit(op: EditOp, run: () => Promise<Outcome>): Promise<void> {
     if (this.editing) {
       this.postEdit(op, { outcome: 'failed', error: 'Another change to this item is still being made.' });
@@ -426,11 +432,20 @@ class ItemPanel {
     }
     this.editing = true;
     let result: Outcome;
+    let hold: Disposable | undefined;
     try {
+      const began = this.deps.host.state;
+      if (began.kind !== 'open') {
+        throw new Error('The agent vault was not open when this edit began. Nothing was changed.');
+      }
+      this.editRoot = began.root;
+      hold = this.deps.host.acquire();
       result = await run();
     } catch (err) {
       result = { outcome: 'failed', error: coreErrorText(err) };
     } finally {
+      hold?.dispose();
+      this.editRoot = undefined;
       this.editing = false;
     }
     if (result.outcome === 'failed') {
@@ -450,11 +465,27 @@ class ItemPanel {
   }
 
   /**
-   * One write to the vault. Core holds it behind the vault's write lock while another process writes (up to 30 s, then
-   * a refusal naming the lock), so a write still running after a second shows a progress notification until it ends.
+   * Refuses the running edit when the vault folder changed since it began, while a picker or question was open, say:
+   * the new vault can have an item with the same key, which the user never meant to change.
+   */
+  private checkVault(): void {
+    const s = this.deps.host.state;
+    if ('root' in s && s.root !== this.editRoot) {
+      throw new Error('The agent vault folder changed while this edit was open. Nothing was changed.');
+    }
+  }
+
+  /**
+   * One write to the vault the edit began in: nothing is awaited between that check and the write. Core holds it
+   * behind the vault's write lock while another process writes (up to 30 s, then a refusal naming the lock), so a write
+   * still running after a second shows a progress notification until it ends.
    */
   private write<T>(run: () => Promise<T>): Promise<T> {
-    return withSlowNotice(run, (done) => {
+    const checked = () => {
+      this.checkVault();
+      return run();
+    };
+    return withSlowNotice(checked, (done) => {
       void vscode.window.withProgress(
         { location: vscode.ProgressLocation.Notification, title: `Still saving ${this.key} to the agent vault: another process may be writing to it…` },
         () => done,
@@ -462,9 +493,11 @@ class ItemPanel {
     });
   }
 
-  /** The item and the vault as they are on disk now; throws when the item is gone. */
+  /** The item and the vault as they are on disk now; throws when the item is gone, or the vault is another one. */
   private async current(): Promise<{ item: Item; items: Item[] }> {
+    this.checkVault();
     const { item, items } = await this.deps.host.fresh(this.key);
+    this.checkVault();
     if (!item) {
       throw new Error(`${this.key} is no longer in the vault.`);
     }

@@ -4918,6 +4918,16 @@ declare class Vault {
 	private lastCommitError?;
 	/** Set inside freshWrite, so a nested write knows the lock is already held. */
 	private readonly writing;
+	/**
+	 * Bumped when an outermost freshWrite starts and again when it ends, so a
+	 * load() whose read overlapped any part of a write in this process sees it
+	 * changed and does not swap what it read over the write's index (TV-84).
+	 */
+	private writeGeneration;
+	/** Outermost freshWrites in flight in this process, waiting on the lock or holding it. */
+	private activeWrites;
+	/** Resolved when activeWrites drops to 0; load() waits on it. */
+	private writesIdle?;
 	constructor(root: string, options?: VaultOptions);
 	get itemsDir(): string;
 	get projectsDir(): string;
@@ -4955,6 +4965,26 @@ declare class Vault {
 	 * that threw "No item with key ...", losing the rest of the batch. Swapping
 	 * at the end means there is no window in which the index is wrong: it is the
 	 * old contents, then the new ones.
+	 *
+	 * Nor does it swap over a write in this process (TV-84). freshWrite re-reads
+	 * what it is about to change under the write lock and puts that in the
+	 * index, and a load whose read began before then, and ended while the write
+	 * was still running, would put the older copy back under it: a re-key
+	 * awaits allocateKey before rekeyItems walks the index, and would walk the
+	 * stale one. So a load first waits for this process's writes to finish, and
+	 * if one started or ended while it was reading, it reads again. A load that
+	 * keeps losing that race stops retrying after a few reads: it waits for the
+	 * writes to finish, swaps in its last read, and then reads again from disk,
+	 * under the write lock, every entry a write replaced while that read ran
+	 * (rereadReplaced). Writes only ever put new objects in the maps, so an
+	 * entry that is no longer the object it was when the read began is one a
+	 * write touched. Neither the read's copy of such an entry nor the write's
+	 * is sure to be the newer, since another process may have written it in
+	 * between; the file under the lock is. Every other entry, including one
+	 * another process changed, comes from the read. So the index left behind
+	 * is never staler than a plain read would leave it. A load inside a write
+	 * (which holds the lock) swaps at once, since waiting there would wait on
+	 * itself.
 	 */
 	load(): Promise<{
 		items: number;
@@ -4962,8 +4992,25 @@ declare class Vault {
 		errors: string[];
 		notices: string[];
 	}>;
+	/**
+	 * load()'s last attempt: the entries a write in this process replaced while
+	 * the read ran, read again from disk under the write lock (TV-84). The read
+	 * may hold an older copy of them than the write did, or a newer one, if
+	 * another process wrote the same item after the write ended and before the
+	 * read reached its file. Under the lock neither this process's writes nor
+	 * another process's can change them, so what is on disk then is the answer.
+	 * Items are re-read by key; projects, which are few, all at once.
+	 *
+	 * If the lock cannot be had (another process holds it past the wait, or the
+	 * root is read-only), the read stays as it was swapped in: what a plain
+	 * load() would leave, and the next load() reads them again.
+	 */
+	private rereadReplaced;
+	/** Resolves once no write in this process is waiting on the lock or holding it. */
+	private writesSettled;
 	/** Swapped in synchronously, so no `await` falls between it and a caller's next step. */
 	private swapIndex;
+	/** `projectsOnly` skips the items folder, for a write that reads no item (freshWrite "projects"). */
 	private readIndex;
 	/**
 	 * Run one read-modify-write of existing items under the vault's write lock,
@@ -4988,12 +5035,24 @@ declare class Vault {
 	 * change (`moveItem` may respace every item in a project, including one
 	 * created a moment ago).
 	 *
+	 * Two more forms cover the writes that read more than a known set of items
+	 * (TV-80). `"all"` re-reads the whole index, items and projects, as `load()`
+	 * does: for re-keying, deleting, restoring and hiding, which read a subtree,
+	 * backlinks or a project's open work and rewrite whatever references it.
+	 * `"projects"` re-reads only the project files, for a write that touches
+	 * projects and reads no item (update, unhide, reorder, restore a project).
+	 * An empty list takes the lock and re-reads nothing, for the scratch pad,
+	 * whose writes read their note from disk already and need only to not
+	 * interleave with each other.
+	 *
 	 * Re-entrant within one call chain (transition calls updateItem, addComment
 	 * calls addComments), so an inner write runs inside the outer one's lock
 	 * rather than waiting on it forever. Two unrelated calls in one process are
 	 * separate chains and take turns like two processes.
 	 */
 	private freshWrite;
+	private writeStarted;
+	private writeEnded;
 	/**
 	 * Every item `moveItem` can read or write for `key`: the item, the named
 	 * neighbours (checked to be in its project), and every item of its project,
@@ -5088,6 +5147,16 @@ declare class Vault {
 		dueDate?: string;
 		jiraProjectKey?: string;
 	}): Promise<Project>;
+	/**
+	 * The refusal for an exclusive create of a project file that found one
+	 * already there (TV-87). Under the write lock the index was just re-read, so
+	 * a file that parses would normally have been caught before the write: one
+	 * that is here anyway either failed to parse, and so appears in no view, or
+	 * was written a moment ago by a build that takes no lock. "Project OPS
+	 * already exists" would send the user looking for a project they cannot
+	 * find in the first case, so that one names the file instead.
+	 */
+	private projectFileTaken;
 	createItem(rawInput: unknown): Promise<Item>;
 	/**
 	 * Everything createItem does except the commit: validate, allocate a key,
@@ -5412,8 +5481,11 @@ declare class Vault {
 	 * `commit()` stages everything and the change would land in the next one.
 	 * Saving unchanged text writes and commits nothing.
 	 *
-	 * A note removed between the read and the write comes back with the new
-	 * text: a duplicate of what is in the trash, never a lost edit.
+	 * Runs under the write lock, as remove, restore and promote do, so on this
+	 * build a note cannot be removed between the read and the write (TV-80).
+	 * Against an older writer that takes no lock it still can, and the note
+	 * comes back with the new text: a duplicate of what is in the trash, never
+	 * a lost edit.
 	 */
 	updateScratch(id: string, rawText: string): Promise<ScratchNote>;
 	/** Move a note to `.trash/scratch/`. Recoverable with restoreScratch. */
@@ -5648,6 +5720,7 @@ declare class Vault {
 	 * race for a key into a retry rather than an overwritten item.
 	 */
 	private writeItem;
+	/** `exclusive` refuses to replace a file already there, as for `writeItem`. */
 	private writeProject;
 	/**
 	 * Allocates the next key for a project. Takes the max of the stored counter
@@ -5759,6 +5832,26 @@ export interface SessionStartOptions {
 	/** Rows of the ready set to return. `ready.total` always counts all of them. */
 	readyLimit?: number;
 }
+/**
+ * One key in an item's `dependsOn`, resolved: the item it names, by status
+ * and summary, or `missing: true` for a key that names no item (an older
+ * build's re-key, a hand edit, a trashed item), which counts as unmet.
+ */
+export type DependencyRow = {
+	key: string;
+	status: Status;
+	summary: string;
+} | {
+	key: string;
+	missing: true;
+};
+/** What an item waits on, and what waits on it. */
+export interface ItemDependencies {
+	/** One row per `dependsOn` key, in the order the list holds them. */
+	dependencies: DependencyRow[];
+	/** Keys of the items whose `dependsOn` names this one, in work order. */
+	dependents: string[];
+}
 declare const JiraMapSchema: z.ZodObject<{
 	jiraProjectKey: z.ZodString;
 	baseUrl: z.ZodOptional<z.ZodString>;
@@ -5807,9 +5900,10 @@ export type LinkRow = Pick<Link, "type" | "target" | "label">;
 /**
  * The shapes `VaultService` hands to a UI.
  *
- * Copied from the desktop's `src/shared/api.ts` (TV-49), which keeps its own
- * until it runs on this package (TV-50). They are plain data, so they cross
- * Electron's IPC and a VS Code webview's postMessage alike.
+ * This is their one home. The desktop's `src/shared/api.ts` re-exports them
+ * type-only rather than restating them (TV-67), so a field added here reaches
+ * its renderer too. They are plain data, so they cross Electron's IPC and a
+ * VS Code webview's postMessage alike.
  */
 export interface ProjectSummary extends Project {
 	openItems: number;
@@ -5893,14 +5987,25 @@ export interface VaultServiceOptions {
  * Host-neutral: it needs Node, `chokidar` and `todo-vault`, and nothing from
  * Electron or VS Code. The desktop's main process and an editor's extension
  * host both run it, and their UIs only ever see the plain-object snapshots it
- * produces. A host calls `stopWatching()` when it shuts down, since the
- * watcher's handles keep the process busy and hold folders open on Windows.
+ * produces. A host calls `close()` when it shuts down: it stops the watcher,
+ * whose handles keep the process busy and hold folders open on Windows, and
+ * waits for the git children of work already started. `stopWatching()` alone
+ * only pauses the watcher.
  */
 export declare class VaultService extends EventEmitter {
 	private vault;
 	private watcher;
 	private debounce;
 	private readonly log;
+	/** Set the moment `close()` is called, and never cleared: a closed service stays closed. */
+	private closed;
+	/** The one shutdown, so every `close()` call returns the same promise. */
+	private closing;
+	/**
+	 * Work running outside the queue that `close()` must still wait for:
+	 * `getHistory`'s `git log`, and an `open` or `init` part-way through.
+	 */
+	private readonly inflight;
 	constructor(options?: VaultServiceOptions);
 	/**
 	 * Subscribe to the snapshot sent after a change on disk, and get back the
@@ -5942,12 +6047,49 @@ export declare class VaultService extends EventEmitter {
 	useSyncedRoots(roots: string[]): void;
 	/** Which sync root holds this path, if any — the drop handler asks before copying. */
 	syncedRootFor(target: string): string | undefined;
+	/**
+	 * Open the vault at `root`. Refused once the service is closed, and refused
+	 * part-way if `close()` lands while it is opening: it then starts no
+	 * watcher, and `close()` waits for it before it resolves.
+	 */
 	open(root: string): Promise<VaultSnapshot>;
+	/** Make a vault at `root` and open it. Refused after `close()`, as `open` is. */
 	init(root: string): Promise<VaultSnapshot>;
+	private openWith;
 	private attach;
 	/** Manual refresh. `snapshot()` re-reads from disk itself. */
 	reload(): Promise<VaultSnapshot>;
 	private requireVault;
+	/**
+	 * `requireVault` for the public synchronous readers, which refuse once the
+	 * service is closed. Queued work uses `requireVault` itself, since work
+	 * accepted before `close()` still runs while close waits for it.
+	 */
+	private openVault;
+	private assertOpen;
+	/** Remember `p` until it settles, so `close()` can wait for it. */
+	private track;
+	/**
+	 * Shut the service down, and resolve once nothing it started is still
+	 * running (TV-89). In order: no new work is accepted, the watcher is
+	 * stopped and its pending reload cancelled, and then it waits for the
+	 * queue's tail (every write, reload and snapshot, with their `git` calls)
+	 * and for the work that runs outside the queue (`getHistory`'s `git log`,
+	 * and an `open` or `init` in flight). Then the vault is dropped, so
+	 * `isOpen` is false.
+	 *
+	 * Work queued before the call still finishes, and its callers get their
+	 * results. After it, every method that reads or writes the vault refuses
+	 * with a VaultError, the synchronous readers by throwing. Closed is final:
+	 * a host that wants another vault makes a new VaultService.
+	 *
+	 * It never rejects, and every call returns the same promise. A queued
+	 * write that hangs (a `git commit` that never exits) holds it up; a host
+	 * that wants a limit races it against a timer itself.
+	 */
+	close(): Promise<void>;
+	private shutDown;
+	private stopQuietly;
 	/**
 	 * Watch items/, projects/ and scratch/ so an edit from outside the app — an
 	 * external Claude, or Notepad — shows up without a manual refresh. A change
@@ -5961,6 +6103,11 @@ export declare class VaultService extends EventEmitter {
 	 */
 	private startWatching;
 	private emitSnapshot;
+	/**
+	 * Stop the watcher and cancel a pending reload. It does not wait for a
+	 * reload already running, or for any other git work: `close()` does. Safe
+	 * to call after `close()`, where it does nothing.
+	 */
 	stopWatching(): Promise<void>;
 	/**
 	 * The queued entry point. Callers outside this class use this one, so a
@@ -5995,6 +6142,25 @@ export declare class VaultService extends EventEmitter {
 	 */
 	getRelated(key: string): RelatedItems;
 	/**
+	 * What an item waits on and what waits on it: the `dependencies` and
+	 * `dependents` of the MCP server's `vault_get_item` reply (TV-78), built by
+	 * the same core function, so the two cannot drift. `dependencies` has one
+	 * row per `dependsOn` key, `{ key, status, summary }`, or `{ key, missing:
+	 * true }` for a key that names no item; `dependents` is the keys of the
+	 * items whose `dependsOn` names this one, in work order.
+	 *
+	 * A method of its own rather than more fields on `getRelated`, so an
+	 * embedder can feature-detect it with `typeof`, and so the desktop panel's
+	 * getRelated payload stays as it is.
+	 *
+	 * Synchronous and unqueued, like `getRelated`: it reads the in-memory vault
+	 * the watcher keeps current, and does not reload. A caller that needs it
+	 * current as of now awaits `snapshot()` or `reload()` first. Unlike
+	 * `getRelated`, an unknown key throws core's VaultError, as the tool does.
+	 * It writes nothing and emits no `changed` event.
+	 */
+	getDependencies(key: string): ItemDependencies;
+	/**
 	 * A page of commits. The one read here that deliberately skips `serialize`.
 	 *
 	 * `git log` reads the object database, which auto-commit only ever appends
@@ -6003,6 +6169,8 @@ export declare class VaultService extends EventEmitter {
 	 * behind a batch of attachment writes for an answer none of them can change.
 	 * `listTrash` is queued for the opposite reason: it reads the working tree,
 	 * which a write is part-way through rewriting.
+	 *
+	 * Unqueued but tracked, so `close()` still waits for its `git log` to exit.
 	 */
 	getHistory(query: HistoryQuery): Promise<HistoryPage>;
 	/**
