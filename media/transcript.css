@@ -1776,6 +1776,21 @@ body:not(.ask-stacked) .ask-many:not(.ask-last) [data-ask='submit'],
 body.ask-stacked .ask-many .perm-actions [data-ask-nav],
 body.ask-stacked .ask-many [data-ask-skip],
 body.ask-stacked .ask-missing { display: none; }
+/* One at a time, the heading with "1 of 3" stays in view while a card taller than the panel scrolls: under the top bar
+   (--bar-h) and the compact stats hanging below it (29px; tucked a little under them, so nothing shows between). It
+   covers the card's padding and has the card's own colour, made solid, so the question doesn't show through. Not under a
+   pinned header, whose height CSS can't know. */
+body:not(.ask-stacked, .header-pinned) .ask-many.active .perm-head {
+  position: sticky;
+  top: calc(var(--bar-h, 44px) + 26px);
+  z-index: 1;
+  margin: -9px -12px 0;
+  padding: 9px 12px 5px;
+  border-radius: 7px 7px 0 0;
+  background:
+    linear-gradient(color-mix(in srgb, var(--vscode-focusBorder) 8%, var(--subtle)) 0 0),
+    var(--vscode-editor-background);
+}
 .ask-skipped { display: flex; align-items: center; gap: 5px; margin-bottom: 4px; font-style: italic; }
 .ask-missing { margin-top: 9px; }
 .ask-skipped[hidden],

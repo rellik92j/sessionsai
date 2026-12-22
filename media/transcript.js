@@ -326,9 +326,6 @@
   /** Puts the running chat's permission mode on the top bar (SA-313); set by the message box, which knows the chat. */
   let renderStripMode = () => {};
 
-  /** Keeps the top of a question card in view as the page changes; set by the message box, as above. */
-  let askHoldTop = () => () => {};
-
   // ---------- message box ----------
 
   // Type the next message at the bottom of the transcript; it goes to this session or, when that isn't wise or
@@ -1040,7 +1037,6 @@
       // A question card being answered is drawn again whenever the chat changes: what was picked and typed stays.
       const kept = askKeep();
       const noted = noteKeep();
-      const holdTop = askHoldTop();
       patchLive(html);
       keepHooksOpen(chatLive);
       askRestore(kept);
@@ -1048,7 +1044,6 @@
       if (saved.asks && !chatLive.querySelector('.chat-ask.pending')) askSave();
       syncAskCards();
       if (following) scrollPageTo(pageHeight());
-      holdTop(following);
     }
 
     /** What the extension last sent for each top-level part of the pending part (a bubble, the notice), by element. */
@@ -1280,28 +1275,15 @@
       return card.getBoundingClientRect().top - readingTop() - strip - 6;
     }
 
-    // The cards that have opened (become the one waiting for an answer) in this page.
-    const askOpened = new Set();
     /**
-     * In a short panel, going to the page's end, or a redraw, would put the heading and "1 of 3" of a card shown one
-     * question at a time out of view. Called before the page changes; what it returns is called after, with whether the
-     * page went to its end, and brings the card's top back when the card just opened there or had its top in view. A
-     * reader who scrolled on to the card's buttons stays there.
+     * askGo keeps a tall card's top in view, which can leave the page short of its end, as if the reader had scrolled
+     * away. When they answer such a card or send a message, the page goes to its end, so it follows what comes. A reader
+     * who scrolled up until the card was out of view stays where they are.
      */
-    askHoldTop = () => {
-      const waiting = () => (askOne() && chatLive?.querySelector('.chat-ask.active.ask-many')) || undefined;
-      const was = waiting();
-      const seen = was && askAbove(was) > -8 ? was.dataset.request : undefined;
-      return (atEnd) => {
-        const card = waiting();
-        if (!card) return;
-        const r = card.dataset.request;
-        const opens = !askOpened.has(r);
-        askOpened.add(r);
-        const above = askAbove(card);
-        if (((atEnd && opens) || seen === r) && above < 0) scrollPageBy(above);
-      };
-    };
+    function askFollow() {
+      const card = askOne() && chatLive?.querySelector('.chat-ask.active.ask-many');
+      if (card && card.getBoundingClientRect().top < composer.getBoundingClientRect().top) scrollPageTo(pageHeight());
+    }
 
     /** Skip, one question at a time: marks the question shown skipped and goes to the next. It never sends the card. */
     function askSkipShown(card) {
@@ -1324,6 +1306,7 @@
       const b = card.querySelector(`button[data-ask="${how}"]`);
       if (!b || b.disabled) return;
       const picks = askPicks(card);
+      askFollow();
       card.querySelectorAll('.perm-actions button, .ask-pager button, .ask-missing button, input').forEach((x) => (x.disabled = true));
       liveTouched(card);
       keepKeyboardInChat();
@@ -1768,6 +1751,7 @@
       sendBtn.disabled = true;
       setMenu(false);
       if (target === 'here') {
+        askFollow();
         const sent = images.length ? images.map((im) => ({ mediaType: im.mediaType, data: im.data })) : undefined;
         // The editor context goes by the number of the snapshot its chip shows, so it is the one seen (SA-345). A slash
         // command or an @ mention takes none (contextHeld); the extension checks that again.
@@ -3676,7 +3660,6 @@
     // Open at the latest message, like a chat.
     scrollPageTo(pageHeight());
   }
-  askHoldTop()(!findBar);
   onScroll();
 
   // ---------- a prompt's images ----------
@@ -3917,7 +3900,6 @@
 
   function applyUpdate(u) {
     const following = fromBottom() <= AT_BOTTOM;
-    const holdTop = askHoldTop();
     const added = u.patch ? patchBlocks(u.patch) : 0;
     if (u.patch) {
       keepHooksOpen(document.body);
@@ -3953,7 +3935,6 @@
         setNewBelow(true);
       }
     }
-    holdTop(following && !!added);
     onScroll();
   }
 
